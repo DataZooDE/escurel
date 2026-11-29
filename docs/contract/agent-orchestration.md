@@ -640,7 +640,9 @@ fixes the source run, unchanged stored skill hash, owner-reviewed acceptance sui
 harness/model and bounded attempt configuration. The runner retains proposal
 attempt reservations and the first valid proposal in its existing private policy
 ledger so recovery cannot silently spend another proposal budget or revise a
-candidate after seeing acceptance cases.
+candidate after seeing acceptance cases. Completed evaluation receipts are retained
+before publication; a publication retry reuses the same result without rerunning
+the model. Proposal and receipt immutability apply across runs of the same request.
 
 The first implementation evaluates text-only instruction changes. In-process
 harness adapters opt into a single-turn, bounded, tool-free call; subprocess

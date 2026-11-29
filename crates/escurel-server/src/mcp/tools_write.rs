@@ -979,6 +979,20 @@ async fn update_page_checked(
         .await?
         .is_some()
         {
+            // A CRDT draft edit also takes this gate. Re-read after acquiring it:
+            // the draft snapshot loaded before waiting may no longer be current.
+            let current = indexer.get_draft(&draft.draft_id).await.map_err(|e| {
+                JsonRpcError::internal(format!("promote_draft current candidate: {e}"))
+            })?;
+            if current
+                .as_ref()
+                .is_none_or(|current| current.status != "open" || current.content != draft.content)
+            {
+                return Ok(super::skill_improvement::refusal(
+                    "improvement_evaluation_stale",
+                    "The candidate changed while approval was waiting. Review and evaluate its current bytes.",
+                ));
+            }
             // Evaluation authorizes only these exact bytes; an automatic merge is a new candidate.
             a.base_version = None;
             a.base_sha256 = draft.base_sha256.clone();

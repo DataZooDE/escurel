@@ -571,6 +571,50 @@ pub(crate) fn link_entries(
     Ok(())
 }
 
+/// Shared fixed boundary for in-process text evaluations. Input bytes conservatively
+/// bound tokens, and dropping the in-process future cancels its HTTP request.
+pub(crate) fn isolated_context(
+    instructions: &str,
+    input: &str,
+    cancel: Option<escurel_runner_core::Cancel>,
+) -> Result<TaskContext, HarnessError> {
+    if instructions.len().saturating_add(input.len())
+        > escurel_types::skill_improvement::MAX_INPUT_BYTES - 4096
+    {
+        return Err(HarnessError::Preflight {
+            harness: "isolated-text",
+            message: "budget_exhausted".into(),
+        });
+    }
+    Ok(TaskContext::isolated_text(
+        instructions.to_owned(),
+        input.to_owned(),
+        cancel,
+    ))
+}
+
+pub(crate) async fn isolated_run<F>(
+    task: &TaskContext,
+    future: F,
+) -> Result<HarnessOutcome, HarnessError>
+where
+    F: std::future::Future<Output = Result<HarnessOutcome, HarnessError>>,
+{
+    let cancelled = async {
+        match &task.cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(HarnessError::Cancelled { harness: "isolated-text" }),
+        result = tokio::time::timeout(std::time::Duration::from_millis(escurel_types::skill_improvement::TIMEOUT_MS), future) => {
+            result.unwrap_or(Err(HarnessError::Timeout { harness: "isolated-text", timeout_ms: escurel_types::skill_improvement::TIMEOUT_MS }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
@@ -771,49 +815,5 @@ mod cancel_tests {
         .await
         .expect("runs");
         assert_eq!(output.stdout, b"task+mid-run\n");
-    }
-}
-
-/// Shared fixed boundary for in-process text evaluations. Input bytes conservatively
-/// bound tokens, and dropping the in-process future cancels its HTTP request.
-pub(crate) fn isolated_context(
-    instructions: &str,
-    input: &str,
-    cancel: Option<escurel_runner_core::Cancel>,
-) -> Result<TaskContext, HarnessError> {
-    if instructions.len().saturating_add(input.len())
-        > escurel_types::skill_improvement::MAX_INPUT_BYTES - 4096
-    {
-        return Err(HarnessError::Preflight {
-            harness: "isolated-text",
-            message: "budget_exhausted".into(),
-        });
-    }
-    Ok(TaskContext::isolated_text(
-        instructions.to_owned(),
-        input.to_owned(),
-        cancel,
-    ))
-}
-
-pub(crate) async fn isolated_run<F>(
-    task: &TaskContext,
-    future: F,
-) -> Result<HarnessOutcome, HarnessError>
-where
-    F: std::future::Future<Output = Result<HarnessOutcome, HarnessError>>,
-{
-    let cancelled = async {
-        match &task.cancel {
-            Some(cancel) => cancel.cancelled().await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = cancelled => Err(HarnessError::Cancelled { harness: "isolated-text" }),
-        result = tokio::time::timeout(std::time::Duration::from_millis(escurel_types::skill_improvement::TIMEOUT_MS), future) => {
-            result.unwrap_or(Err(HarnessError::Timeout { harness: "isolated-text", timeout_ms: escurel_types::skill_improvement::TIMEOUT_MS }))
-        }
     }
 }

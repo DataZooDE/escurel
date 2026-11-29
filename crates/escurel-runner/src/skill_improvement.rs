@@ -42,6 +42,15 @@ struct Evidence {
     rationale: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedEvaluation {
+    body: Value,
+    provenance: Value,
+    target_page_id: Option<String>,
+    version: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     trigger: &Trigger,
@@ -66,6 +75,16 @@ pub(super) async fn execute(
         .next()
         .ok_or_else(|| ReconcileError::Permanent("source_evidence_unavailable".into()))?;
     let binding = &request.provenance["skill_improvement"];
+    // Restore our original result even if publication succeeded but its response
+    // was lost. Re-publishing the same immutable receipt is idempotent.
+    if let Some(recorded) = ledger
+        .evaluation(&trigger.event_id)
+        .map_err(|_| ReconcileError::Permanent("evaluation retention unavailable".into()))?
+    {
+        let recorded: RecordedEvaluation = serde_json::from_str(&recorded)
+            .map_err(|_| ReconcileError::Permanent("evaluation retention unavailable".into()))?;
+        return publish_recorded(service, &recorded, sink).await;
+    }
     // A receipt is terminal for this governed request. Explicit retries must not
     // spend its proposal budget again or learn from its holdout outcome.
     let previous = service
@@ -132,33 +151,60 @@ pub(super) async fn execute(
     if let Some(rationale) = &evidence.rationale {
         body["rationale"] = json!(rationale);
     }
+    let recorded = RecordedEvaluation {
+        body,
+        provenance,
+        target_page_id: evidence.draft.as_ref().map(|d| d.target_page_id.clone()),
+        version: evidence.draft.as_ref().map(|d| d.content_sha256.clone()),
+    };
+    if let Ok(mut sink) = sink.lock() {
+        sink.add_usage(Some(&evidence.usage));
+    }
+    ledger
+        .retain_evaluation(
+            run_id,
+            &trigger.event_id,
+            &serde_json::to_string(&recorded).expect("receipt serialization"),
+        )
+        .map_err(|_| ReconcileError::Permanent("evaluation retention unavailable".into()))?;
+    publish_recorded(service, &recorded, sink).await
+}
+
+async fn publish_recorded(
+    service: &Client,
+    recorded: &RecordedEvaluation,
+    sink: &std::sync::Mutex<AttemptSink>,
+) -> Result<ConfirmedEffect, ReconcileError> {
     service
         .capture_event(CaptureEventRequest {
             kind: "system".into(),
             source: "escurel-runner".into(),
             label_skill: "escurel:skill-evaluation".into(),
             title: "Skill evaluation".into(),
-            body: body.to_string(),
-            provenance: json!({"skill_improvement":provenance}),
+            body: recorded.body.to_string(),
+            provenance: json!({"skill_improvement":recorded.provenance}),
             ..Default::default()
         })
         .await
         .map_err(|e| gateway_error(&e))?;
+    let status = recorded.body["status"].as_str().unwrap_or("unavailable");
     if let Ok(mut sink) = sink.lock() {
-        sink.add_usage(Some(&evidence.usage));
         sink.summary = format!("Skill evaluation {status}");
     }
-    match (outcome, evidence.draft) {
-        (Ok(_), Some(draft)) => Ok(ConfirmedEffect {
-            instance_page_id: draft.target_page_id,
-            version: draft.content_sha256,
+    match (status, &recorded.target_page_id, &recorded.version) {
+        ("passed" | "failed", Some(target), Some(version)) => Ok(ConfirmedEffect {
+            instance_page_id: target.clone(),
+            version: version.clone(),
             held: true,
             result_ref: None,
         }),
-        (Err(EvaluationError::Reason("cancelled")), _) => {
-            Err(ReconcileError::Cancelled("cancelled".into()))
-        }
-        _ => Err(ReconcileError::Permanent(reason.into())),
+        ("cancelled", _, _) => Err(ReconcileError::Cancelled("cancelled".into())),
+        _ => Err(ReconcileError::Permanent(
+            recorded.body["reason"]
+                .as_str()
+                .unwrap_or("evaluation_failed")
+                .into(),
+        )),
     }
 }
 

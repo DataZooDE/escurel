@@ -402,6 +402,7 @@ impl Ledger {
              ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS improvement_request TEXT;
              ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS proposal_attempts INTEGER DEFAULT 0;
              ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS proposal TEXT;
+             ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS evaluation TEXT;
              CREATE TABLE IF NOT EXISTS run_predecessors (
                  run_id TEXT PRIMARY KEY,
                  predecessor_run_id TEXT NOT NULL
@@ -489,18 +490,53 @@ impl Ledger {
         request: &str,
         proposal: &str,
     ) -> Result<(), LedgerError> {
-        let conn = self.conn.lock().expect("run ledger mutex");
-        let changed = conn.execute("UPDATE run_policies SET proposal = $1 WHERE run_id = $2 AND improvement_request = $3 AND (proposal IS NULL OR proposal = $1)", duckdb::params![proposal, run_id, request])?;
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(LedgerError::PolicyConflict(run_id.into()))
+        self.retain_improvement_value(run_id, request, proposal, "proposal")
+    }
+
+    /// Persist the completed receipt before publishing, so retries never rerun holdouts.
+    pub fn retain_evaluation(
+        &self,
+        run_id: &str,
+        request: &str,
+        evaluation: &str,
+    ) -> Result<(), LedgerError> {
+        self.retain_improvement_value(run_id, request, evaluation, "evaluation")
+    }
+
+    fn retain_improvement_value(
+        &self,
+        run_id: &str,
+        request: &str,
+        value: &str,
+        column: &str,
+    ) -> Result<(), LedgerError> {
+        debug_assert!(matches!(column, "proposal" | "evaluation"));
+        let mut conn = self.conn.lock().expect("run ledger mutex");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(&format!("UPDATE run_policies SET improvement_request = $3, {column} = $1 WHERE run_id = $2 AND (improvement_request IS NULL OR improvement_request = $3) AND ({column} IS NULL OR {column} = $1) AND NOT EXISTS (SELECT 1 FROM run_policies WHERE improvement_request = $3 AND {column} IS NOT NULL AND {column} <> $1)"), duckdb::params![value, run_id, request])?;
+        if changed != 1 {
+            return Err(LedgerError::PolicyConflict(run_id.into()));
         }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn proposal(&self, request: &str) -> Result<Option<String>, LedgerError> {
+        self.improvement_value(request, "proposal")
+    }
+
+    pub fn evaluation(&self, request: &str) -> Result<Option<String>, LedgerError> {
+        self.improvement_value(request, "evaluation")
+    }
+
+    fn improvement_value(
+        &self,
+        request: &str,
+        column: &str,
+    ) -> Result<Option<String>, LedgerError> {
+        debug_assert!(matches!(column, "proposal" | "evaluation"));
         let conn = self.conn.lock().expect("run ledger mutex");
-        let mut statement = conn.prepare("SELECT proposal FROM run_policies WHERE improvement_request = $1 AND proposal IS NOT NULL LIMIT 1")?;
+        let mut statement = conn.prepare(&format!("SELECT {column} FROM run_policies WHERE improvement_request = $1 AND {column} IS NOT NULL ORDER BY run_id LIMIT 1"))?;
         let mut rows = statement.query([request])?;
         rows.next()?
             .map(|row| row.get(0).map_err(LedgerError::Store))

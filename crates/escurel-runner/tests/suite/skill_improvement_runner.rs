@@ -65,6 +65,16 @@ async fn overbudget_provider_usage_records_unavailable_without_active_changes() 
     scenario("overbudget").await;
 }
 
+#[tokio::test]
+async fn completed_receipt_recovers_without_model_calls() {
+    scenario("receipt").await;
+}
+
+#[tokio::test]
+async fn published_receipt_recovers_original_result_after_lost_response() {
+    scenario("published_receipt").await;
+}
+
 async fn scenario(mode: &str) {
     let p = EscurelProcess::spawn(Opts { auth: AuthMode::TestIssuer, config_overrides: escurel_test_support::ConfigOverrides { signing: true, ..Default::default() },
         fixtures: Some(FixtureBuilder::new().tenant("acme")
@@ -73,7 +83,7 @@ async fn scenario(mode: &str) {
             .skill("escurel-evaluation-suite", "---\nkind: skill\nid: escurel-evaluation-suite\nvisibility: owner\nowner_field: owner\n---\nPrivate cases.\n")
             .instance("note","source","---\nkind: instance\nskill: note\nid: source\n---\n12 km\n")
             .instance("escurel-evaluation-suite","note", "---\nkind: instance\nskill: escurel-evaluation-suite\nid: note\nowner: curator\n---\n{\"cases\":[{\"id\":\"units\",\"input\":\"HOLDOUT:12 km\",\"contains\":[\"12 km\"]},{\"id\":\"regression\",\"input\":\"HOLDOUT:hello\",\"contains\":[\"hello\"]}],\"acceptance\":{\"candidate_passes_all\":true,\"no_regressions\":true}}\n")
-            .done()), ..Default::default() }).await;
+            .done()) }).await;
     let service = p.mint_token_with_groups("acme", "runner", &["escurel:runner"], true);
     let admin = p.mint_token_with_sub("acme", Role::Admin, "curator");
     let source = call(&p,&admin,"capture_event",json!({"event_id":"source-event","label_skill":"note","instance_page_id":"markdown/instances/note/source.md","body":"Correction: retain units"})).await;
@@ -107,7 +117,7 @@ async fn scenario(mode: &str) {
     let ledger_id = ledger.identity().unwrap();
     drop(ledger);
     for title in ["run-started", "run-finished"] {
-        call(&p,&service,"capture_event",json!({"kind":"system","source":"escurel-runner","label_skill":"escurel:run","title":title,"body":"{}",
+        call(&p,&service,"capture_event",json!({"event_id":format!("run:{}:{}",run_id.as_str(), if title == "run-started" { "started" } else { "finished" }),"kind":"system","source":"escurel-runner","label_skill":"escurel:run","title":title,"body":"{}",
             "instance_page_id":"markdown/instances/note/source.md","provenance":{"runner":{"runner_ledger_id":ledger_id,"run_id":run_id.as_str(),"root_event_id":"source-event","event_id":"source-event","skill":"note","harness":"openai-compatible","model":"fixture-model","status":"failed","skill_revision":instructions.revision}}})).await;
     }
     let request = call(&p,&admin,"capture_event",json!({"label_skill":"escurel-skill-improvement","instance_page_id":PAGE,"body":"The correction says preserve units.","provenance":{"skill_improvement":{"source_run_id":run_id.as_str(),"suite_page_id":SUITE,"max_attempts":1}}})).await;
@@ -127,6 +137,26 @@ async fn scenario(mode: &str) {
         retained
             .retain_proposal(run_id.as_str(), request_id, &proposal)
             .unwrap();
+    }
+    if matches!(mode, "receipt" | "published_receipt") {
+        let retained = Ledger::open(&path).unwrap();
+        let request_id = request["event_id"].as_str().unwrap();
+        let events = call(
+            &p,
+            &admin,
+            "list_events",
+            json!({"event_id":request_id,"include_system":true}),
+        )
+        .await;
+        let mut binding = events["events"][0]["provenance"]["skill_improvement"].clone();
+        binding["request_event_id"] = json!(request_id);
+        retained.retain_evaluation(run_id.as_str(), request_id, &json!({
+            "body":{"status":"unavailable","reason":"proposal_failed","cases":[],"sample_count":0,"usage":{}},
+            "provenance":binding,"target_page_id":null,"version":null,
+        }).to_string()).unwrap();
+        if mode == "published_receipt" {
+            call(&p, &service, "capture_event", json!({"kind":"system","source":"escurel-runner","label_skill":"escurel:skill-evaluation","title":"Skill evaluation","body":json!({"status":"unavailable","reason":"proposal_failed","cases":[],"sample_count":0,"usage":{}}).to_string(),"provenance":{"skill_improvement":binding}})).await;
+        }
     }
     let mut script = vec![
         answer(proposal),
@@ -229,6 +259,9 @@ async fn scenario(mode: &str) {
             0
         }
     );
+    if matches!(mode, "receipt" | "published_receipt") {
+        assert_eq!(result["reason"], "proposal_failed");
+    }
     if mode == "overbudget" {
         assert_eq!(result["reason"], "budget_exhausted");
     }
@@ -272,11 +305,26 @@ async fn scenario(mode: &str) {
             }
         }).await.unwrap();
     }
+    if mode == "published_receipt" {
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = call(&p,&admin,"list_events",json!({"label_skill":"escurel:run","root_event_id":request["event_id"],"include_system":true})).await;
+                if let Some(event) = rows["events"].as_array().unwrap().iter().find(|e| e["title"] == "run-finished") { break event.clone(); }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        let finished_body: Value =
+            serde_json::from_str(finished["body"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            finished_body["summary"], "Skill evaluation unavailable",
+            "original result must be restored after a lost publish response: {finished}"
+        );
+    }
     let requests = &seen.lock().unwrap().requests;
     assert_eq!(
         requests.len(),
         match mode {
-            "missing" => 0,
+            "missing" | "receipt" | "published_receipt" => 0,
             "cached" => 4,
             "cancel" => 2,
             "overbudget" => 1,

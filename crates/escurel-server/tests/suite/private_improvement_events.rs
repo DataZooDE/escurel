@@ -42,7 +42,6 @@ async fn setup(mode: EventAclMode) -> (EscurelProcess, String) {
             .skill("escurel-evaluation-suite", "---\nkind: skill\nid: escurel-evaluation-suite\nvisibility: owner\nowner_field: owner\n---\nPrivate acceptance fixtures.\n")
             .instance("note", "source", "---\nkind: instance\nskill: note\nid: source\n---\n12 km\n")
             .instance("escurel-evaluation-suite", "note", SUITE_BODY).done()),
-        ..Default::default()
     }).await;
     let admin = p.mint_token_with_sub(TENANT, Role::Admin, "reviewer");
     call(&p, &admin, "capture_event", json!({"event_id":ROOT,"label_skill":"note","instance_page_id":PAGE,"body":"Keep the units"})).await;
