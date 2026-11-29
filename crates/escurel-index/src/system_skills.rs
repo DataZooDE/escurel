@@ -65,6 +65,22 @@ pub const SYSTEM_SKILL_PREFIX: &str = "escurel-";
 /// Every skill escurel ships. Adding one is adding a row.
 pub const SYSTEM_SKILLS: &[SystemSkill] = &[
     SystemSkill {
+        id: "escurel-skill-improvement",
+        page_id: "markdown/skills/escurel-skill-improvement.md",
+        markdown: include_str!("skill_improvement_skill.md"),
+        admin_only: true,
+        previous_sha256: &[],
+        legacy: None,
+    },
+    SystemSkill {
+        id: "escurel-evaluation-suite",
+        page_id: "markdown/skills/escurel-evaluation-suite.md",
+        markdown: include_str!("evaluation_suite_skill.md"),
+        admin_only: true,
+        previous_sha256: &[],
+        legacy: None,
+    },
+    SystemSkill {
         id: crate::meta_skill::META_SKILL_ID,
         page_id: crate::meta_skill::META_SKILL_PAGE_ID,
         markdown: crate::meta_skill::META_SKILL_MD,

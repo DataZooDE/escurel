@@ -277,8 +277,10 @@ export class ReviewController implements vscode.Disposable {
 
     this.contentProvider.setDraft(draft);
 
+    let improvement: unknown;
     try {
       const diff = await this.client().diffDraft({ draft_id: draft.draft_id });
+      improvement = diff.skill_improvement;
       const check = checkBaseMoved(diff);
       if (check.baseMoved && check.warning) {
         void vscode.window.showWarningMessage(`${check.warning}`);
@@ -296,7 +298,7 @@ export class ReviewController implements vscode.Disposable {
       await vscode.commands.executeCommand('vscode.diff', baseUri, proposedUri, title);
       await this.commentsController.loadCommentsForDraft(draft);
       // What companions add beside the diff is an addition: it must never cost the reviewer the diff.
-      await this.extensions?.preview?.show(draft).catch((err: unknown) => {
+      await this.extensions?.preview?.show(draft, improvement).catch((err: unknown) => {
         log().warn(`review: preview unavailable: ${describeError(err)}`);
       });
     } finally {

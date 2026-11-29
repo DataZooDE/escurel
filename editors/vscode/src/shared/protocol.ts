@@ -487,6 +487,7 @@ export interface SkillRevisionView {
 }
 
 export interface RunView {
+  skillImprovement?: { available: true } | { available: false; reason: string };
   /** Metadata only; the captured instructions remain in the runner's protected ledger. */
   skillRevision?: SkillRevisionView;
   skillChanged?: boolean;
@@ -554,6 +555,7 @@ export type RunHostToWebview =
   | { type: 'steer-result'; sent: boolean; message: string };
 
 export type RunWebviewToHost =
+  | { type: 'propose-skill-improvement' }
   | { type: 'ready' }
   | { type: 'load-more-calls'; after: number }
   | { type: 'open-page'; pageId: string }

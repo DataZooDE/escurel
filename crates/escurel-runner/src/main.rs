@@ -27,6 +27,8 @@
 //! observe the queue's effect; the harness-side consumer arrives in a
 //! later work-item, so for now a drain task empties the queue.
 
+mod skill_improvement;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -166,7 +168,8 @@ impl ControlDecisions {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = RunnerConfig::from_env()?;
+    let mut config = RunnerConfig::from_env()?;
+    config.labels.push("escurel:skill-improvement-v1".into());
 
     // Hold the telemetry guard for the whole process lifetime so the
     // OTLP exporter (if any) is flushed on shutdown. `init_telemetry`
@@ -272,6 +275,7 @@ async fn main() -> anyhow::Result<()> {
              dispatched (plus chat turns, workflow steps and manual starts)"
         );
     }
+    config.labels.push(format!("ledger:{}", ledger.identity()?));
     // The routing + claim gate (#818). Its holder id is the ledger's own
     // identity, so a restart on the same ledger keeps the leases it held.
     let gate: Option<Arc<RuntimeGate>> = match (config.tenant.as_ref(), tokens.as_ref()) {
@@ -2867,6 +2871,7 @@ async fn dispatch_loop(
         // P1): a projection of the ledger for the humans watching the run,
         // best-effort — a refusal is logged and counted, never acted on.
         let run_ctx = escurel_runner_core::RunEventCtx {
+            runner_ledger_id: ledger.identity().ok(),
             skill_revision: if trigger.chat.is_none() && preparation_error.is_none() {
                 captured.map(|i| i.revision.clone())
             } else {
@@ -2941,6 +2946,7 @@ async fn dispatch_loop(
                     &config,
                     &tokens,
                     step_harness.as_ref(),
+                    &ledger,
                     captured,
                     attempt,
                     Some(&run_claims),
@@ -3464,6 +3470,7 @@ async fn attempt_run(
     config: &RunnerConfig,
     tokens: &escurel_runner_core::TokenSource,
     harness: &dyn Harness,
+    ledger: &escurel_runner_core::Ledger,
     captured: Option<&escurel_runner_core::SkillInstructions>,
     attempt: u32,
     run: Option<&escurel_runner_core::RunClaims>,
@@ -3497,6 +3504,19 @@ async fn attempt_run(
         package_error_to_reconcile(e)
     })?;
     task.cancel = Some(cancel.clone());
+    if trigger.label_skill == "escurel-skill-improvement" {
+        return skill_improvement::execute(
+            trigger,
+            client,
+            config,
+            ledger,
+            run.map(|r| r.run_id.as_str()).unwrap_or(""),
+            &task,
+            cancel,
+            sink,
+        )
+        .await;
+    }
     task.inject = inject.cloned();
     let transcript = escurel_runner_core::TranscriptSink::new(attempt);
     task.transcript = Some(transcript.clone());

@@ -869,20 +869,21 @@ async fn event_push_allowed(
     caller: &WsCaller,
     event: &escurel_index::EventInfo,
 ) -> bool {
-    if state.event_acl == crate::server::EventAclMode::Off && !event.is_private_evolve_event() {
+    let Some(indexer) = state.indexer.as_ref().map(IndexerHandle::current) else {
+        return false;
+    };
+    let private = indexer
+        .requires_private_event_acl(event)
+        .await
+        .unwrap_or(true);
+    if state.event_acl == crate::server::EventAclMode::Off && !private {
         return true;
     }
-    let Some(indexer) = state.indexer.as_ref().map(IndexerHandle::current) else {
-        return true;
-    };
     let allowed = indexer
         .may_read_event(&caller.acl(), event)
         .await
         .unwrap_or(false);
-    if !allowed
-        && state.event_acl == crate::server::EventAclMode::Log
-        && !event.is_private_evolve_event()
-    {
+    if !allowed && state.event_acl == crate::server::EventAclMode::Log && !private {
         tracing::warn!(
             subject = %caller.subject(), event_id = %event.event_id,
             "event-ACL would withhold this push (log mode) — delivering"

@@ -144,3 +144,27 @@ enters `RunView`. Retained instructions are private to the runner ledger; the vi
 says they are unavailable here and retains the existing current-skill link. Missing
 or denied current skills remain unavailable rather than looking unchanged. Older
 runs lacking revision metadata explicitly say they are not known to be pinned.
+
+### Evaluated skill improvement (#891)
+
+Run detail offers **Propose skill improvement** when the gateway advertises
+`list_skills.skill_improvement.version = 1`, the caller is an administrator, and
+the run names an unchanged stored skill revision and an explicit source harness
+and model, plus the runner ledger identity retaining its evidence. Otherwise the
+same section explains why improvement is unavailable.
+The command re-reads the source before capture. It asks the user to select their
+owned `escurel-evaluation-suite` and describe a correction; the picker reads only
+instance metadata and never displays private acceptance cases.
+
+The request is an ordinary `capture_event` with skill
+`escurel-skill-improvement`, the target skill page, source run, selected suite and
+one bounded attempt. Gateway validation binds the immutable baseline, suite and
+configuration. An older gateway cannot silently accept an ungated request: an
+absent capability marker prevents capture. Progress opens in the existing thread.
+
+The existing Review context preview displays `diff_draft.skill_improvement`:
+status/reason, baseline and candidate case results, regressions, samples, usage,
+frozen hashes and evaluator version, plus source-run and request-thread links.
+Only these explicit fields enter the preview; assertion inputs and outputs are
+excluded. A pass remains a proposal. Existing approve/reject, independent-review
+authorization and exact-byte/stale-base checks remain gateway-enforced.

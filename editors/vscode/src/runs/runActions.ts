@@ -27,6 +27,10 @@ export function resolveRunAction(
 ): ResolvedRunAction | undefined {
   if (!message || typeof message !== 'object') return undefined;
   const m = message as Record<string, unknown>;
+  if (m.type === 'propose-skill-improvement') {
+    return view.skillImprovement?.available && Object.keys(m).length === 1
+      ? { command: 'escurel.proposeSkillImprovement', args: view.runId } : undefined;
+  }
   if (m.type === 'view-skill') {
     return view.skill &&
       m.skill === view.skill &&

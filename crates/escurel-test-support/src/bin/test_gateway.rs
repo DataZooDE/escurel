@@ -392,6 +392,7 @@ async fn main() {
             "reviewer_bearer": reviewer_bearer,
             "reviewer_admin_bearer": reviewer_admin_bearer,
             "operator_bearer": operator_bearer,
+            "runner_bearer": external.is_none().then(|| process.mint_token_with_groups(&args.tenant, "runner", &["escurel:runner"], true)),
             "service_bearer": mint_service_bearer(&process, &args),
             "tenant": args.tenant,
             "fixture_store_dir": args.tenant_export.then(|| process.fixture_store_dir())

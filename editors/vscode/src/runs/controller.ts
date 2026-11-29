@@ -1,3 +1,4 @@
+import { improvementAvailability } from './skillImprovement';
 import { quietly } from '../shared/quiet';
 import { runTabTitle } from './runTitle';
 import * as vscode from 'vscode';
@@ -156,6 +157,8 @@ export class RunController implements vscode.Disposable {
         // See ThreadController: a result for a panel that has been closed is for nobody.
         if (disposed || mine !== loadSeq) return;
         const next = carryCalls(loaded.view, view) as ActionRunView;
+        const marker = await this.services.client.callTool<{ skill_improvement?: unknown }>('list_skills', {}).catch(() => ({ skill_improvement: { readFailed: true } }));
+        next.skillImprovement = improvementAvailability({ ...next, harness: loaded.configuration?.harness, model: loaded.configuration?.model, runnerLedgerId: loaded.configuration?.runnerLedgerId }, marker.skill_improvement, await this.services.admin.get());
         next.controls = visibleRunControls({
           ...next,
           controls: runControls(next.status, await this.services.admin.get()),
@@ -255,6 +258,7 @@ export class RunController implements vscode.Disposable {
         }
         case 'run-control':
         case 'view-skill':
+        case 'propose-skill-improvement':
           return void this.handleWebviewMessage(runId, m);
         case 'load-transcript':
           post({ type: 'run-transcript', state: { status: 'loading' } });

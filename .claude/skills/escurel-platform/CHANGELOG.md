@@ -4,6 +4,11 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.41.0 — governed instruction improvement
+
+- Existing capture events, private acceptance-suite instances, held drafts and Review support bounded instruction experiments (references/11).
+- Exact source/base/suite repeats reuse the immutable experiment and its original result; promotion requires matching evaluated bytes and a separate human reviewer.
+
 ## 0.40.0 — a run's captures take the run's lineage
 
 - A per-run token's capture gets `provenance.runner` from the run's `run-started` (depth, paths, trace), whatever

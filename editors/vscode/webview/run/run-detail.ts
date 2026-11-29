@@ -840,6 +840,9 @@ export class EscurelRunDetail extends LitElement {
         }
         ${run.skillChanged ? html`<p>Skill has changed since this run.</p>` : nothing}
         <p>${run.skillRevisionUnavailable}</p>
+        ${run.skillImprovement?.available
+          ? html`<button class="jump propose-improvement" @click=${() => this.send({ type: 'propose-skill-improvement' })}>Propose skill improvement</button>`
+          : run.skillImprovement ? html`<p>${run.skillImprovement.reason}</p>` : nothing}
       </section>
       ${
         run.traceId

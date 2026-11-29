@@ -1,3 +1,4 @@
+import { registerSkillImprovement } from './runs/skillImprovementCommand';
 import { quietly } from './shared/quiet';
 import { exposedApi } from './shared/apiExposure';
 import * as vscode from 'vscode';
@@ -141,6 +142,7 @@ export function activate(
     () => awaiting.refresh(),
     () => services.subject(),
   );
+  registerSkillImprovement(context, services);
   const review = ReviewController.register(
     context,
     () => services.client,

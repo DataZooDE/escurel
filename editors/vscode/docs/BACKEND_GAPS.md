@@ -36,3 +36,13 @@ and cannot promise the precise revision from this record. Run detail therefore
 shows revision metadata, drift and an explicit unavailable message, with current
 skill navigation unchanged. A future retained-version link must enforce current
 read authorization and verify the exact revision before displaying its body.
+
+- **Evaluated skill revisions (#891):** use the optional
+  `list_skills.skill_improvement` version marker and
+  `diff_draft.skill_improvement` receipt envelope. Missing support, missing source
+  revision or retained ledger identity, changed skill or unspecified source model
+  means unavailable, never a
+  default baseline or an ordinary unvalidated capture. The first slice is a
+  human-admin request with an owned suite and one attempt; promotion is a separate
+  existing Review decision. Private cases are not fetched into the picker or
+  displayed in Review.

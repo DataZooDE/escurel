@@ -1101,6 +1101,34 @@ impl Indexer {
         }
     }
 
+    /// Private experiment roots protect their entire event lineage even in rollout modes.
+    pub async fn requires_private_event_acl(
+        &self,
+        event: &crate::EventInfo,
+    ) -> Result<bool, IndexerError> {
+        if event.requires_private_event_acl() {
+            return Ok(true);
+        }
+        Ok(self.improvement_root(event).await?.is_some())
+    }
+
+    async fn improvement_root(
+        &self,
+        event: &crate::EventInfo,
+    ) -> Result<Option<crate::EventInfo>, IndexerError> {
+        let Some(root_id) = event
+            .root_event_id
+            .as_deref()
+            .filter(|id| *id != event.event_id)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_event(root_id)
+            .await?
+            .filter(|root| root.label_skill == "escurel-skill-improvement"))
+    }
+
     /// Whether `caller` may see event `event`.
     ///
     /// **An event's visibility follows the record it belongs to; until it
@@ -1142,6 +1170,24 @@ impl Indexer {
         // A runner reads every event: it must see what it may claim (#828).
         if caller.is_admin || caller.may_keep_books() {
             return Ok(true);
+        }
+        // A private request remains the boundary for every output in its lineage,
+        // including ordinary run/review labels filed against a public skill page.
+        if let Some(root) = self.improvement_root(event).await? {
+            return Ok(root.provenance["captured_by"].as_str() == Some(caller.subject));
+        }
+        if event.label_skill == "escurel-skill-improvement" {
+            return Ok(event.provenance["captured_by"].as_str() == Some(caller.subject));
+        }
+        if event.label_skill == "escurel:skill-evaluation" {
+            let Some(id) = event.root_event_id.as_deref() else {
+                return Ok(false);
+            };
+            let Some(root) = self.get_event(id).await? else {
+                return Ok(false);
+            };
+            return Ok(root.label_skill == "escurel-skill-improvement"
+                && root.provenance["captured_by"].as_str() == Some(caller.subject));
         }
         // Evolve receipts are lineage-scoped, not page-targeted: the source
         // page can be deleted or change owner after the user action.

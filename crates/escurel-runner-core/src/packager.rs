@@ -309,6 +309,7 @@ pub struct TaskContext {
     /// minted, short-TTL" token) is a later concern — this field is the
     /// seam where that minting will land without changing the public shape.
     token: SecretString,
+    run_scoped: bool,
     /// The delegation seam for a `harness: delegate` step (async-ops Phase 4
     /// slice 3c): where to reach the agent's A2A endpoint, what capability to
     /// ask it for, and the runner→agent delegation token (aud=agent, minted by
@@ -388,6 +389,34 @@ impl std::fmt::Debug for Delegation {
 }
 
 impl TaskContext {
+    /// Whether orchestration received a newly minted run-bound credential.
+    pub fn has_run_token(&self) -> bool {
+        self.run_scoped
+    }
+
+    /// Text-only input: no gateway endpoint, bearer, tools, delegation or transcript.
+    pub fn isolated_text(
+        instructions: String,
+        input: String,
+        cancel: Option<crate::Cancel>,
+    ) -> Self {
+        Self {
+            instructions,
+            input,
+            cancel,
+            mcp_endpoint: String::new(),
+            allowed_tools: Vec::new(),
+            autonomy: Autonomy::Review,
+            inject: None,
+            transcript: None,
+            plan_mode: false,
+            prior_model_tokens: 0,
+            token: SecretString::from(String::new()),
+            run_scoped: false,
+            delegation: None,
+        }
+    }
+
     /// Expose the scoped bearer as a `&str`. The harness adapter (#155+)
     /// wires this into the `/mcp` auth header; the DoD integration test
     /// uses it to prove the packaged token is a usable agent bearer.
@@ -452,6 +481,7 @@ impl TaskContext {
             // silently exercises the committing surface.
             autonomy: Autonomy::Review,
             token,
+            run_scoped: false,
             delegation: None,
         }
     }
@@ -973,6 +1003,7 @@ pub async fn package_captured(
         mcp_endpoint: mcp_endpoint(&cfg.gateway_url),
         allowed_tools: tools.iter().map(|s| s.to_string()).collect(),
         token,
+        run_scoped: can_report_progress,
         delegation,
     })
 }
@@ -1836,6 +1867,7 @@ mod tests {
             allowed_tools: vec!["update_page".into()],
             autonomy: Autonomy::Auto,
             token: SecretString::from("super-secret-token".to_string()),
+            run_scoped: false,
             delegation: None,
         };
         let dbg = format!("{ctx:?}");

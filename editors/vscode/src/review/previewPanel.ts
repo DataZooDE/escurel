@@ -1,8 +1,9 @@
+import { evaluationSections } from '../runs/skillImprovement';
 import * as vscode from 'vscode';
 import type { Draft } from '../client';
 import type { GatewayClient } from '../api/types';
 import type { AugmentCommand } from '../shared/augment';
-import { COMMAND_ID } from '../shared/augment';
+import { COMMAND_ID, cleanSections } from '../shared/augment';
 import type { ReviewPreviewHostToWebview, ReviewPreviewWebviewToHost } from '../shared/protocol';
 import { safePost } from '../shared/safePost';
 import { THEME_CSS } from '../shared/themeTokens';
@@ -29,13 +30,23 @@ export class ReviewPreviewPanel implements vscode.Disposable {
 
   constructor(private readonly deps: ReviewPreviewDeps) {}
 
-  async show(draft: Draft): Promise<void> {
-    if (!this.deps.hooks.hasPreview) return;
-    const collected = await collectPreview(this.deps.hooks, {
+  async show(draft: Draft, improvement?: unknown): Promise<void> {
+    let collected = await collectPreview(this.deps.hooks, {
       draftId: draft.draft_id,
       targetPageId: draft.target_page_id,
       client: this.deps.gateway,
     });
+    const evaluation = evaluationSections(improvement);
+    if (evaluation.length) {
+      collected ??= { view: { sections: [], actions: [], forms: [] }, commands: new Map() };
+      const commands = collected.commands;
+      const sections = cleanSections(evaluation, (_section, command) => {
+        const key = `skill-improvement:${commands.size}`;
+        commands.set(key, command);
+        return key;
+      });
+      collected.view.sections.unshift(...sections);
+    }
     if (!collected) {
       this.shown = undefined;
       this.panel?.dispose();

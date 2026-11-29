@@ -338,12 +338,20 @@ impl GeminiHarness {
     }
 
     /// The whole run, minus the timeout wrapper.
-    async fn converse(&self, task: &TaskContext) -> Result<HarnessOutcome, HarnessError> {
+    async fn converse(
+        &self,
+        task: &TaskContext,
+        isolated: bool,
+    ) -> Result<HarnessOutcome, HarnessError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Self::upstream(format!("HTTP client: {e}")))?;
-        let decls = Self::function_declarations(&client, task).await?;
+        let decls = if isolated {
+            Vec::new()
+        } else {
+            Self::function_declarations(&client, task).await?
+        };
 
         let mut contents = vec![json!({
             "role": "user",
@@ -385,13 +393,21 @@ impl GeminiHarness {
             if task.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err(HarnessError::Cancelled { harness: NAME });
             }
-            let request = json!({
+            let mut request = json!({
                 "systemInstruction": { "parts": [{ "text": task.instructions }] },
                 "contents": contents,
                 "tools": [{ "functionDeclarations": decls }],
                 "generationConfig": { "maxOutputTokens":
                     MAX_OUTPUT_TOKENS_PER_TURN.min(self.max_total_tokens - billed_tokens) },
             });
+            if isolated {
+                request
+                    .as_object_mut()
+                    .expect("request object")
+                    .remove("tools");
+                request["generationConfig"]["maxOutputTokens"] =
+                    json!(escurel_types::skill_improvement::MAX_OUTPUT_TOKENS);
+            }
             let model_call = match &self.auth {
                 GeminiAuth::ApiKey(key) => client.post(&url).header("x-goog-api-key", key),
                 GeminiAuth::Metadata { url: metadata_url } => client
@@ -452,6 +468,14 @@ impl GeminiHarness {
                     tool_calls,
                     produced_instance,
                 });
+            }
+            if isolated
+                && (parts.iter().any(|p| p.get("functionCall").is_some())
+                    || body["candidates"][0]["finishReason"] != "STOP")
+            {
+                return Err(Self::upstream(
+                    "isolated evaluation refused tool call or incomplete answer",
+                ));
             }
             if parts.is_empty() {
                 // A MALFORMED function call is the model's mistake to
@@ -613,6 +637,20 @@ impl GeminiHarness {
 
 #[async_trait]
 impl Harness for GeminiHarness {
+    async fn run_isolated_text(
+        &self,
+        instructions: &str,
+        input: &str,
+        cancel: Option<escurel_runner_core::Cancel>,
+    ) -> Result<HarnessOutcome, HarnessError> {
+        let task = crate::harness::isolated_context(instructions, input, cancel)?;
+        let mut fixed = self.clone();
+        fixed.max_turns = 1;
+        fixed.max_total_tokens = (escurel_types::skill_improvement::MAX_INPUT_BYTES as u64)
+            + escurel_types::skill_improvement::MAX_OUTPUT_TOKENS;
+        crate::harness::isolated_run(&task, fixed.converse(&task, true)).await
+    }
+
     fn name(&self) -> &str {
         match self.auth {
             GeminiAuth::ApiKey(_) => NAME,
@@ -621,7 +659,7 @@ impl Harness for GeminiHarness {
     }
 
     async fn run(&self, task: &TaskContext) -> Result<HarnessOutcome, HarnessError> {
-        match tokio::time::timeout(self.timeout, self.converse(task)).await {
+        match tokio::time::timeout(self.timeout, self.converse(task, false)).await {
             Ok(result) => result,
             Err(_) => Err(HarnessError::Timeout {
                 harness: NAME,

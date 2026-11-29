@@ -7,6 +7,8 @@ export interface GatewayInfo {
   bearer: string;
   /** The same subject with the admin role: requeue, pause and resume are admin-only. */
   admin_bearer: string;
+  reviewer_admin_bearer?: string;
+  runner_bearer?: string;
   tenant: string;
 }
 

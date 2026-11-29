@@ -44,6 +44,7 @@ describe('the manifest and the code agree', () => {
         'escurel.cancelRun',
         'escurel.cancelRun',
         'escurel.pauseDispatch',
+        'escurel.proposeSkillImprovement',
         'escurel.requeue',
         'escurel.explainView',
         'escurel.resumeDispatch',

@@ -449,6 +449,14 @@ pub struct EventInfo {
 }
 
 impl EventInfo {
+    /// Governed experiment requests retain the requester boundary even while
+    /// ordinary event ACL enforcement is being rolled out.
+    pub fn requires_private_event_acl(&self) -> bool {
+        self.is_private_evolve_event()
+            || self.label_skill == "escurel-skill-improvement"
+            || self.label_skill == "escurel:skill-evaluation"
+    }
+
     /// Evolve validation clicks and outcomes are private to the requester's event lineage
     /// even when the general event ACL is still in rollout mode.
     pub fn is_private_evolve_event(&self) -> bool {

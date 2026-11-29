@@ -124,3 +124,12 @@ describe('ReviewPreviewPanel', () => {
     expect(posted.length).toBe(before + 1);
   });
 });
+
+it('shows the already-loaded evaluation beside the diff without an extra gateway read or a companion hook', async () => {
+  const { preview, created } = setup();
+  await preview.show(draft, { status: 'unavailable', reason: 'Evaluation pending', source_run_id: 'r1' });
+  expect(created).toHaveLength(1);
+  expect(JSON.stringify(created[0]!.posted)).toContain('Evaluation pending');
+  await preview.show({ ...draft, draft_id: 'ordinary' });
+  expect(created).toHaveLength(1);
+});

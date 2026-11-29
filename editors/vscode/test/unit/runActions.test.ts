@@ -222,3 +222,28 @@ describe('pageToOpen', () => {
     expect(pageToOpen(v, 'markdown/instances/escurel-runtime/box.md')).toBeUndefined();
   });
 });
+
+it('only host-authorized improvement actions may name this panel source run', () => {
+  const ready = { ...view('failed'), skillImprovement: { available: true as const } };
+  expect(resolveRunAction(ready, { type: 'propose-skill-improvement' })).toEqual({ command: 'escurel.proposeSkillImprovement', args: ready.runId });
+  expect(resolveRunAction(ready, { type: 'propose-skill-improvement', runId: 'forged' })).toBeUndefined();
+  expect(resolveRunAction(view('failed'), { type: 'propose-skill-improvement' })).toBeUndefined();
+});
+
+it('does not use a displayed or usage model as the source evaluation configuration', async () => {
+  const source = structuredClone(events);
+  const start = source.events.find((event) => event.title === 'run-started')!;
+  (start.provenance.runner as Record<string, unknown>).harness = 'explicit-harness';
+  (start.provenance.runner as Record<string, unknown>).model = 'explicit-model';
+  (start.provenance.runner as Record<string, unknown>).runner_ledger_id = 'ledger-1';
+  const client = {
+    listEvents: async () => source,
+    listLineage: async () => lineage,
+    getRunToolCalls: async () => calls,
+    listRuntimes: async () => ({ runtimes: [] }),
+  } as unknown as EscurelClient;
+  const loaded = await loadRun(client, started.run_id);
+  expect(loaded.configuration).toEqual({ harness: 'explicit-harness', model: 'explicit-model', runnerLedgerId: 'ledger-1' });
+  delete (start.provenance.runner as Record<string, unknown>).model;
+  expect((await loadRun(client, started.run_id)).configuration?.model).toBeUndefined();
+});
