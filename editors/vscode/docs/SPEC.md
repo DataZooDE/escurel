@@ -133,3 +133,26 @@ Each milestone ends with a VSIX release and passing tests.
 ## 9. Non-goals
 
 Multiple gateways or tenants, offline mode, Marketplace publishing, brand theming, actor swimlane thread views (rows per cascade branch are in scope, see the Thread surface in §3), rendering peacock blocks (render plain markdown tables; defer rich blocks).
+
+### Inbox admission explanations (#889)
+
+Inbox requests a single bounded `list_inbox` snapshot (100 rows) including optional
+admission diagnostics. Each row shows a concise reason and its tooltip includes
+observation time, evidence completeness, an Inspect runtimes link, and an Open skill link when the gateway confirms the skill is readable. Existing
+Runtimes remains the capability inspector. The existing visible-view ticker and
+live/manual refresh reread the snapshot; no per-row requests or new queue states.
+Absent diagnostics display “Diagnostics unavailable”; snapshots older than 90
+seconds display “Diagnostics stale”. Partial visibility never means no eligible
+runner exists. “Eligible” means capabilities match, not a scheduling guarantee.
+
+When `has_more` is true the Inbox message explicitly says more events exist;
+counts describe the displayed page only. Companion decorators receive the
+base description including the admission explanation and may replace it as
+before; the tooltip retains the evidence. An invalid/conflicting requirement
+can be explained even with partial runtime visibility because it depends only
+on the readable event and skill.
+
+A gateway rejecting `include_diagnostics` specifically is retried once without
+that optional key (at most two batch requests); permission and transport errors
+are never hidden by this fallback. Older gateways that simply omit evidence
+also show “Diagnostics unavailable”.
