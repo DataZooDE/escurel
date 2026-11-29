@@ -173,3 +173,85 @@ async fn private_run_push_hidden_in_off_mode() {
 async fn private_run_push_hidden_in_log_mode() {
     rooted_private_events(EventAclMode::Log, true).await;
 }
+
+/// Exercise persisted evidence, not only the event list: a run token records a
+/// real MCP call and uploads real transcript bytes through the public tools.
+async fn private_run_evidence(mode: EventAclMode, transcript: bool) {
+    let (p, admin) = setup(mode).await;
+    let root = call(&p, &admin, "capture_event", request(RUN)).await;
+    let root_id = root["event_id"].as_str().unwrap();
+    let run = "private-evidence-run";
+    let agent = p.mint_token_for_run(TENANT, Role::Agent, "agent:improvement", run, root_id);
+    let owner = p.mint_token_with_sub(TENANT, Role::Agent, "reviewer");
+    let stranger = p.mint_token_with_sub(TENANT, Role::Agent, "bob");
+    for title in ["run-started", "run-finished"] {
+        call(
+            &p,
+            &admin,
+            "capture_event",
+            json!({
+                "event_id":format!("run:{run}:{}", title.strip_prefix("run-").unwrap()),
+                "label_skill":"escurel:run", "kind":"system", "source":"escurel-runner",
+                "title":title, "body":"{}", "instance_page_id":SKILL_PAGE,
+                "provenance":{"runner":{"run_id":run,"root_event_id":root_id}}
+            }),
+        )
+        .await;
+    }
+    call(&p, &agent, "list_skills", json!({})).await;
+    let records = "{\"kind\":\"message\",\"summary\":\"private candidate evidence\"}\n";
+    let stored = call(
+        &p,
+        &agent,
+        "put_run_transcript",
+        json!({"run_id":run,"records":records}),
+    )
+    .await;
+    assert_eq!(stored["records"], 1);
+    if transcript {
+        // Run transcript reads use fetch_blob{run_id}; there is no separate
+        // get_run_transcript tool. Owner access proves bytes were persisted.
+        let own = call(&p, &owner, "fetch_blob", json!({"run_id":run})).await;
+        assert_eq!(own["blob"]["size"], stored["bytes"]);
+        let denied = rpc(&p, &stranger, "fetch_blob", json!({"run_id":run})).await;
+        assert_eq!(
+            denied["error"]["data"]["code"], "run_not_found",
+            "private transcript leaked: {denied}"
+        );
+    } else {
+        let own = call(&p, &owner, "get_run_tool_calls", json!({"run_id":run})).await;
+        assert!(
+            own["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["tool"] == "list_skills"),
+            "owner must see recorded calls: {own}"
+        );
+        let denied = call(&p, &stranger, "get_run_tool_calls", json!({"run_id":run})).await;
+        assert_eq!(
+            denied["calls"],
+            json!([]),
+            "private call records leaked: {denied}"
+        );
+        assert!(denied["next_after"].is_null());
+    }
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_run_tool_calls_hidden_in_off_mode() {
+    private_run_evidence(EventAclMode::Off, false).await;
+}
+#[tokio::test]
+async fn private_run_tool_calls_hidden_in_log_mode() {
+    private_run_evidence(EventAclMode::Log, false).await;
+}
+#[tokio::test]
+async fn private_run_transcript_hidden_in_off_mode() {
+    private_run_evidence(EventAclMode::Off, true).await;
+}
+#[tokio::test]
+async fn private_run_transcript_hidden_in_log_mode() {
+    private_run_evidence(EventAclMode::Log, true).await;
+}

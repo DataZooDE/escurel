@@ -124,13 +124,17 @@ pub(super) async fn readable_transcript(
     else {
         return Err(not_found());
     };
-    if event_acl != crate::server::EventAclMode::Off {
+    let private = indexer
+        .requires_private_event_acl(&finished)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("fetch_blob private acl: {e}")))?;
+    if event_acl != crate::server::EventAclMode::Off || private {
         let allowed = indexer
             .may_read_event(caller, &finished)
             .await
             .map_err(|e| JsonRpcError::internal(format!("fetch_blob acl: {e}")))?;
         if !allowed {
-            if event_acl != crate::server::EventAclMode::Log {
+            if event_acl != crate::server::EventAclMode::Log || private {
                 return Err(not_found());
             }
             tracing::warn!(
