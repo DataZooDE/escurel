@@ -70,7 +70,7 @@ describe('the inspector links to where a node leads', () => {
     expect(labels).to.deep.equal([
       'View skill: signal',
       'Open page: o1',
-      'Open run',
+      'Open run and outputs',
       'Open thread',
     ]);
     const sent: ThreadWebviewToHost[] = [];

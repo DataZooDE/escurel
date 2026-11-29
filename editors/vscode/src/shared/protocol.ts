@@ -423,7 +423,18 @@ export interface PlanStep {
   status: 'pending' | 'in_progress' | 'completed' | 'blocked';
 }
 
+export interface RunOutput {
+  branch?: string;
+  basePageId?: string;
+  currentUnavailable?: boolean;
+  disposition: 'committed' | 'proposed' | 'discarded' | 'unconfirmed';
+  pageId?: string;
+  version?: string;
+  draftId?: string;
+}
+
 export interface ToolCallRow {
+  output?: RunOutput;
   seq: number;
   tool: string;
   status: 'ok' | 'error' | 'rejected' | string;
@@ -556,6 +567,8 @@ export type RunHostToWebview =
 
 export type RunWebviewToHost =
   | { type: 'propose-skill-improvement' }
+
+  | { type: 'open-output'; seq: number }
   | { type: 'ready' }
   | { type: 'load-more-calls'; after: number }
   | { type: 'open-page'; pageId: string }

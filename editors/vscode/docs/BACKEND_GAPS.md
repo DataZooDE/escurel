@@ -47,6 +47,26 @@ read authorization and verify the exact revision before displaying its body.
   existing Review decision. Private cases are not fetched into the picker or
   displayed in Review.
 
+### Run output evidence (#890)
+
+`get_run_tool_calls` optionally returns structured `output` references independently of
+summary recording, with `coverage: "partial"`. Current draft state and page/draft ACLs are
+checked by the gateway. Historical calls and unsupported write tools can lack references;
+external actions and transcript text are never treated as confirmed commits. The extension
+keeps this limitation visible, including on older gateways. No rollback service is introduced.
+
+References currently cover direct `update_page` (including held/branch writes), `delete_page`,
+`create_draft`, `promote_draft`, and `discard_draft`. A changeset assembled using `create_draft`
+is visible through each member draft, including its later promotion/discard state. Calls that
+only promote/discard a pre-existing changeset, session edits (`apply_op`/`close_session`),
+`move_page`, branch merges, and external row write-back do not yet retain structured output
+references. Their call rows remain visible, but their effects are unknown in this section.
+
+Branch outputs retain the overlay page id, branch and recorded version. The fallback
+“Open current base page” opens only a separately ACL-checked current base page; it does
+not show historical overlay bytes or imply that the base changed. Missing or inaccessible current
+pages/drafts retain the recorded disposition without identifiers or a navigation link.
+
 ## Inbox eligibility (#889)
 
 `list_inbox.include_diagnostics` closes the missing admission explanation gap.

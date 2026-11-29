@@ -885,7 +885,7 @@ export class EscurelRunDetail extends LitElement {
             </div>`
           : nothing
       }
-      ${this.steerSection(run)}
+      ${this.outputsSection(run)} ${this.steerSection(run)}
       <div
         class="tabs"
         role="tablist"
@@ -914,6 +914,69 @@ export class EscurelRunDetail extends LitElement {
           : this.detailsPanel(run)
       }
     `;
+  }
+
+  private outputsSection(run: RunView): TemplateResult {
+    const drafts = new Set<string>();
+    const outputs = run.calls.filter((call) => {
+      const o = call.output;
+      if (!o) return false;
+      if (!o.draftId || o.disposition === 'unconfirmed') return true;
+      if (drafts.has(o.draftId)) return false;
+      drafts.add(o.draftId);
+      return true;
+    });
+    const committed = outputs.filter((call) => call.output?.disposition === 'committed').length;
+    const proposed = outputs.filter(
+      (call) => call.output?.disposition === 'proposed' && !call.output.currentUnavailable,
+    ).length;
+    const discarded = outputs.filter((call) => call.output?.disposition === 'discarded').length;
+    const unconfirmed = outputs.filter((call) => call.output?.disposition === 'unconfirmed').length;
+    return html`<section class="outputs" aria-label="Outputs">
+      <h2>Outputs</h2>
+      <p>
+        ${
+          outputs.length
+            ? html`Recorded: ${committed} committed ${committed === 1 ? 'change' : 'changes'};
+              ${proposed} ${proposed === 1 ? 'draft' : 'drafts'} awaiting review; ${discarded}
+              discarded; ${unconfirmed} unconfirmed`
+            : 'No recorded outputs — outcome unknown'
+        }
+      </p>
+      ${outputs.map(
+        (call) =>
+          html`<div>
+            ${call.output!.disposition} ·
+            ${
+              call.output!.draftId ||
+              (call.output!.branch ? call.output!.basePageId : call.output!.pageId)
+                ? html`<button
+                    class="link output-link"
+                    @click=${() => this.send({ type: 'open-output', seq: call.seq })}
+                  >
+                    ${call.output!.draftId ? 'Review' : call.output!.branch ? 'Open current base page' : 'Open current page'}
+                    ${pageSlug((call.output!.branch ? call.output!.basePageId : call.output!.pageId) ?? call.output!.draftId!)}
+                  </button>`
+                : call.output!.currentUnavailable
+                  ? 'Recorded outcome; current page or draft unavailable'
+                  : call.output!.branch
+                    ? 'Current base page unavailable'
+                    : 'Unconfirmed tool outcome'
+            }
+            ${call.output!.branch ? html`<span>Overlay: ${call.output!.pageId} (${call.output!.branch})</span>` : nothing}
+            ${call.output!.version ? html`<span> @ ${call.output!.version}</span>` : nothing}
+          </div>`,
+      )}
+      <p>
+        Coverage is partial: missing or expired records mean unknown, never no changes.
+        ${run.nextAfter !== null ? 'More call pages remain; load more in Details.' : ''}
+        Cancellation does not undo committed changes.
+      </p>
+      <p>
+        Use Review for drafts or open the page to prepare a correction. An automatic correction is
+        unavailable without the original base and exact proposed content.
+      </p>
+    </section>`;
   }
 
   private detailsPanel(run: RunView): TemplateResult {

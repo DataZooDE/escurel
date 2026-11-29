@@ -58,12 +58,19 @@ describe('run detail actions', () => {
         cursors.push(request.cursor);
         return request.cursor
           ? { ...lineage, nodes: lineage.nodes.filter((node) => node.type === 'run') }
-          : { ...lineage, nodes: [
-              ...lineage.nodes.filter((node) => node.type === 'event'),
-              ...Array.from({ length: 500 }, (_, i) => ({
-                id: `older-${i}`, type: 'event', parent: null, state: 'completed',
-              })),
-            ], next_cursor: 'after-500-events' };
+          : {
+              ...lineage,
+              nodes: [
+                ...lineage.nodes.filter((node) => node.type === 'event'),
+                ...Array.from({ length: 500 }, (_, i) => ({
+                  id: `older-${i}`,
+                  type: 'event',
+                  parent: null,
+                  state: 'completed',
+                })),
+              ],
+              next_cursor: 'after-500-events',
+            };
       },
       getRunToolCalls: async () => calls,
     } as unknown as EscurelClient;
@@ -246,4 +253,61 @@ it('does not use a displayed or usage model as the source evaluation configurati
   expect(loaded.configuration).toEqual({ harness: 'explicit-harness', model: 'explicit-model', runnerLedgerId: 'ledger-1' });
   delete (start.provenance.runner as Record<string, unknown>).model;
   expect((await loadRun(client, started.run_id)).configuration?.model).toBeUndefined();
+});
+
+it('opens only output references in the host view, using existing review for drafts', () => {
+  const v = {
+    ...base,
+    calls: [
+      {
+        seq: 8,
+        tool: 'create_draft',
+        status: 'ok',
+        at: '',
+        durationMs: 0,
+        bytes: { request: 0, response: 0 },
+        output: { disposition: 'proposed', pageId: 'markdown/instances/note/b.md', draftId: 'd1' },
+      },
+    ],
+  } as RunView;
+  expect(resolveRunAction(v, { type: 'open-output', seq: 8 })).toEqual({
+    command: 'escurel.openReview',
+    args: { draftId: 'd1' },
+  });
+  expect(resolveRunAction(v, { type: 'open-output', seq: 9 })).toBeUndefined();
+  expect(resolveRunAction(v, { type: 'open-output', seq: 8, draftId: 'forged' })).toBeUndefined();
+});
+
+it('loads every bounded call page so later outputs are not hidden by the first page', async () => {
+  const afters: unknown[] = [];
+  const client = {
+    listEvents: async () => ({ events: [], has_more: false }),
+    getRunToolCalls: async (req: { after?: number }) => {
+      afters.push(req.after);
+      return {
+        run_id: 'r',
+        calls: [{ ...calls.calls[0], seq: req.after ? 2 : 1 }],
+        next_after: req.after ? null : 1,
+      };
+    },
+  } as unknown as EscurelClient;
+  const loaded = await loadRun(client, 'r');
+  expect(afters).toEqual([undefined, 1]);
+  expect(loaded.view.calls).toHaveLength(2);
+});
+
+it('a branch output opens only its separately authorized current base page', () => {
+  const output = {
+    disposition: 'committed',
+    pageId: 'markdown/instances/note/a@trial.md',
+    branch: 'trial',
+    basePageId: 'markdown/instances/note/a.md',
+  };
+  const v = { ...base, calls: [{ seq: 1, output }] } as unknown as RunView;
+  expect(resolveRunAction(v, { type: 'open-output', seq: 1 })).toEqual({
+    command: 'escurel.openPage',
+    args: 'markdown/instances/note/a.md',
+  });
+  delete (output as { basePageId?: string }).basePageId;
+  expect(resolveRunAction(v, { type: 'open-output', seq: 1 })).toBeUndefined();
 });

@@ -91,36 +91,121 @@ pub(super) async fn tool_get_run_tool_calls(
     }
     let limit = a.limit.unwrap_or(100).clamp(1, TOOL_CALLS_MAX_LIMIT);
     if !may_read_run(indexer, &caller, event_acl, &a.run_id).await? {
-        return Ok(json!({ "run_id": a.run_id, "calls": [], "next_after": null }));
+        return Ok(
+            json!({ "run_id": a.run_id, "calls": [], "next_after": null, "coverage": "partial" }),
+        );
     }
     let page = indexer
         .list_run_tool_calls(&a.run_id, limit, a.after)
         .await
         .map_err(|e| JsonRpcError::internal(format!("get_run_tool_calls: {e}")))?;
-    let calls: Vec<Value> = page
-        .calls
-        .iter()
-        .map(|c| {
-            let mut row = json!({
-                "seq": c.seq,
-                "tool": c.tool,
-                "status": c.status,
-                "error_code": c.error_code,
-                "duration_ms": c.duration_ms,
-                "request_bytes": c.request_bytes,
-                "response_bytes": c.response_bytes,
-                "subject": c.subject,
-                "at": c.at,
+    let mut calls = Vec::new();
+    for c in &page.calls {
+        let mut row = json!({
+            "seq": c.seq,
+            "tool": c.tool,
+            "status": c.status,
+            "error_code": c.error_code,
+            "duration_ms": c.duration_ms,
+            "request_bytes": c.request_bytes,
+            "response_bytes": c.response_bytes,
+            "subject": c.subject,
+            "at": c.at,
+        });
+        // Present only when the gateway recorded them (`ESCUREL_TOOLCALL_DETAIL=summary`).
+        if let Some(a) = &c.args_summary {
+            row["args_summary"] = json!(a);
+        }
+        if let Some(r) = &c.result_summary {
+            row["result_summary"] = json!(r);
+        }
+        if let Some(raw) = &c.output_json
+            && let Ok(output) = serde_json::from_str::<Value>(raw)
+            && let Some(output) = readable_output(indexer, &caller, output).await?
+        {
+            row["output"] = output;
+        }
+        calls.push(row);
+    }
+    Ok(
+        json!({ "run_id": a.run_id, "calls": calls, "next_after": page.next_after, "coverage": "partial" }),
+    )
+}
+
+/// Output references obey current page/draft permissions independently of access to the run.
+async fn readable_output(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    mut output: Value,
+) -> Result<Option<Value>, JsonRpcError> {
+    if let Some(id) = output["draft_id"].as_str() {
+        let Some(draft) = indexer
+            .get_draft(id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("output draft: {e}")))?
+        else {
+            return Ok(Some(
+                json!({"disposition": output["disposition"], "current_unavailable": true}),
+            ));
+        };
+        if !super::tools_drafts::may_see(indexer, caller, &draft).await? {
+            return Ok(Some(
+                json!({"disposition": output["disposition"], "current_unavailable": true}),
+            ));
+        }
+        output["page_id"] = json!(draft.target_page_id);
+        if output["disposition"] != "unconfirmed" {
+            output["disposition"] = json!(match draft.status.as_str() {
+                "open" => "proposed",
+                "promoted" => "committed",
+                "discarded" => "discarded",
+                _ => "unconfirmed",
             });
-            // Present only when the gateway recorded them (`ESCUREL_TOOLCALL_DETAIL=summary`).
-            if let Some(a) = &c.args_summary {
-                row["args_summary"] = json!(a);
-            }
-            if let Some(r) = &c.result_summary {
-                row["result_summary"] = json!(r);
-            }
-            row
-        })
-        .collect();
-    Ok(json!({ "run_id": a.run_id, "calls": calls, "next_after": page.next_after }))
+        }
+        return Ok(Some(output));
+    }
+    if let Some(id) = output["page_id"].as_str() {
+        let Some(page) = indexer
+            .expand(id, None, output["branch"].as_str())
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("output page: {e}")))?
+        else {
+            return Ok(Some(
+                json!({"disposition": output["disposition"], "current_unavailable": true}),
+            ));
+        };
+        if page.page.page_kind == escurel_md::PageKind::Instance
+            && !indexer
+                .may_read_instance(caller, &page.page.skill, &page.frontmatter)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("output acl: {e}")))?
+        {
+            return Ok(Some(
+                json!({"disposition": output["disposition"], "current_unavailable": true}),
+            ));
+        }
+    }
+    // An overlay read grants no access to its current base twin. The extension's
+    // fallback navigation is exposed only after checking that separate resource.
+    if let Some(id) = output["base_page_id"].as_str() {
+        let readable = match indexer
+            .expand(id, None, None)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("output base: {e}")))?
+        {
+            Some(page) if page.page.page_kind == escurel_md::PageKind::Instance => indexer
+                .may_read_instance(caller, &page.page.skill, &page.frontmatter)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("output base acl: {e}")))?,
+            Some(_) => true,
+            None => false,
+        };
+        if !readable {
+            output
+                .as_object_mut()
+                .expect("output object")
+                .remove("base_page_id");
+        }
+    }
+    Ok(Some(output))
 }

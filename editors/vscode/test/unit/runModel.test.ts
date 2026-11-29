@@ -384,3 +384,38 @@ describe('captured skill revision', () => {
     expect(buildRunView(undefined, runEvents)).not.toHaveProperty('skillRevision');
   });
 });
+
+it('keeps committed and proposed outputs on a cancelled run without trusting summaries', () => {
+  const view = mergeToolCallPage(
+    buildRunView({ id: 'r', type: 'run', parent: null, state: 'cancelled' }, []),
+    {
+      run_id: 'r',
+      next_after: null,
+      coverage: 'partial',
+      calls: [
+        {
+          ...page1.calls[0]!,
+          seq: 1,
+          output: {
+            disposition: 'committed',
+            page_id: 'markdown/instances/note/a.md',
+            version: 'v1',
+          },
+        },
+        {
+          ...page1.calls[0]!,
+          seq: 2,
+          output: {
+            disposition: 'proposed',
+            page_id: 'markdown/instances/note/b.md',
+            draft_id: 'd1',
+          },
+        },
+        { ...page1.calls[0]!, seq: 3, result_summary: '{"ok":true,"page_id":"fake"}' },
+      ],
+    } as GetRunToolCallsResponse,
+  );
+  expect(view.calls[0]).toHaveProperty('output.disposition', 'committed');
+  expect(view.calls[1]).toHaveProperty('output.draftId', 'd1');
+  expect(view.calls[2]).not.toHaveProperty('output');
+});

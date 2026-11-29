@@ -25,3 +25,6 @@ CREATE INDEX IF NOT EXISTS run_tool_calls_run ON run_tool_calls (run_id, seq);
 -- Plain `ADD COLUMN IF NOT EXISTS`, no default: safe on every open.
 ALTER TABLE run_tool_calls ADD COLUMN IF NOT EXISTS args_summary VARCHAR;
 ALTER TABLE run_tool_calls ADD COLUMN IF NOT EXISTS result_summary VARCHAR;
+
+-- Structured result references, independent of optional human-readable summaries.
+ALTER TABLE run_tool_calls ADD COLUMN IF NOT EXISTS output_json VARCHAR;
