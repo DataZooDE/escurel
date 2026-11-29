@@ -4079,11 +4079,21 @@ pub(super) async fn tool_assign_event(
     // the CAS is what makes a claim at-most-once under a race, and it still
     // runs unchanged. This check only decides whether the caller is allowed
     // to attempt it at all.
-    if event_acl != crate::server::EventAclMode::Off {
-        let event = indexer
-            .get_event(&a.event_id)
+    let event = indexer
+        .get_event(&a.event_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
+    let private = if let Some(event) = event.as_ref() {
+        indexer
+            .requires_private_event_acl(event)
             .await
-            .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
+            .map_err(|e| JsonRpcError::internal(format!("assign_event private acl: {e}")))?
+    } else {
+        false
+    };
+    // Private lineage protection applies to assignment as well as reads,
+    // even while ordinary event ACLs are in Off/Log rollout mode.
+    if private || event_acl != crate::server::EventAclMode::Off {
         // Absent here is left to the CAS below, which reports it (and its
         // already-claimed sibling) with the precision the runner relies on.
         if let Some(event) = event {
@@ -4092,7 +4102,7 @@ pub(super) async fn tool_assign_event(
                 .await
                 .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
             if !allowed {
-                if event_acl == crate::server::EventAclMode::Log {
+                if event_acl == crate::server::EventAclMode::Log && !private {
                     tracing::warn!(
                         subject = %caller.subject, event_id = %a.event_id,
                         "event-ACL would refuse this claim (log mode) — allowing"
@@ -4138,7 +4148,7 @@ pub(super) async fn tool_assign_event(
                         .await
                         .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
                 if !target_ok {
-                    if event_acl == crate::server::EventAclMode::Log {
+                    if event_acl == crate::server::EventAclMode::Log && !private {
                         tracing::warn!(
                             subject = %caller.subject,
                             event_id = %a.event_id,

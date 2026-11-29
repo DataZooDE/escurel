@@ -40,6 +40,8 @@ async fn setup(mode: EventAclMode) -> (EscurelProcess, String) {
             .skill("note", SKILL)
             .skill("escurel-skill-improvement", "---\nkind: skill\nid: escurel-skill-improvement\n---\nPropose instruction changes from selected evidence.\n")
             .skill("escurel-evaluation-suite", "---\nkind: skill\nid: escurel-evaluation-suite\nvisibility: owner\nowner_field: owner\n---\nPrivate acceptance fixtures.\n")
+            .skill("filing", "---\nkind: skill\nid: filing\nvisibility: owner\nowner_field: owner\n---\nPrivate filing target.\n")
+            .instance("filing", "reviewer", "---\nkind: instance\nskill: filing\nid: reviewer\nowner: reviewer\n---\nOwner filing target.\n")
             .instance("note", "source", "---\nkind: instance\nskill: note\nid: source\n---\n12 km\n")
             .instance("escurel-evaluation-suite", "note", SUITE_BODY).done()),
     }).await;
@@ -254,4 +256,109 @@ async fn private_run_transcript_hidden_in_off_mode() {
 #[tokio::test]
 async fn private_run_transcript_hidden_in_log_mode() {
     private_run_evidence(EventAclMode::Log, true).await;
+}
+
+async fn private_assignment(mode: EventAclMode, kind: &str) {
+    let (p, admin) = setup(mode).await;
+    let root = call(&p, &admin, "capture_event", request(RUN)).await;
+    let owner = p.mint_token_with_sub(TENANT, Role::Agent, "reviewer");
+    let stranger = p.mint_token_with_sub(TENANT, Role::Agent, "bob");
+    let event = match kind {
+        "root" => root.clone(),
+        "result" => call(&p, &admin, "capture_event", json!({
+            "event_id":"private-assign-result", "label_skill":"escurel:run",
+            "kind":"system", "title":"run-finished", "body":"private result",
+            "provenance":{"runner":{"run_id":"private-assign-run","root_event_id":root["event_id"]}}
+        })).await,
+        "evaluation" => {
+            let runner = p.mint_token_with_groups(
+                TENANT,
+                root["provenance"]["skill_improvement"]["runner_subject"].as_str().unwrap(),
+                &["escurel:runner"],
+                true,
+            );
+            let content = SKILL.replace("Keep the supplied units.", "Always preserve supplied units.");
+            let draft = call(&p, &runner, "create_draft", json!({
+                "target_page_id":SKILL_PAGE,"content":content,"base_sha256":sha(SKILL),"event_id":root["event_id"]
+            })).await;
+            assert_eq!(draft["ok"], true, "{draft}");
+            let mut binding = root["provenance"]["skill_improvement"].clone();
+            binding["request_event_id"] = root["event_id"].clone();
+            binding["draft_id"] = draft["draft"]["draft_id"].clone();
+            binding["candidate_sha256"] = json!(sha(&content));
+            call(&p, &runner, "capture_event", json!({
+                "label_skill":"escurel:skill-evaluation","kind":"system","title":"evaluation-finished",
+                "body":json!({"status":"passed","cases":[{"id":"units","baseline_pass":false,"candidate_pass":true}],"sample_count":2,"usage":{"input_tokens":20,"output_tokens":10}}).to_string(),
+                "provenance":{"skill_improvement":binding}
+            })).await
+        }
+        _ => unreachable!(),
+    };
+    let id = event["event_id"].as_str().unwrap();
+    // The request is already filed against its skill. The result/receipt
+    // start unassigned: this must reject both idempotent probing and theft.
+    let target = event["instance_page_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("markdown/instances/filing/reviewer.md");
+    let args = json!({"event_id":id,"instance_page_id":target});
+    let denied = rpc(&p, &stranger, "assign_event", args.clone()).await;
+    let absent = rpc(
+        &p,
+        &stranger,
+        "assign_event",
+        json!({"event_id":"missing-private-event","instance_page_id":target}),
+    )
+    .await;
+    assert_eq!(
+        denied["error"]["data"]["code"], "event_not_found",
+        "stranger assigned private {kind}: {denied}"
+    );
+    assert_eq!(denied["error"]["code"], absent["error"]["code"]);
+    assert_eq!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .replace(id, "EVENT"),
+        absent["error"]["message"]
+            .as_str()
+            .unwrap()
+            .replace("missing-private-event", "EVENT")
+    );
+    let own = call(&p, &owner, "assign_event", args.clone()).await;
+    assert_eq!(
+        own["instance_page_id"], target,
+        "owner can file private {kind}"
+    );
+    let retry = call(&p, &owner, "assign_event", args).await;
+    assert_eq!(
+        retry, own,
+        "owner's idempotent assignment remains supported"
+    );
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_assignment_root_off() {
+    private_assignment(EventAclMode::Off, "root").await;
+}
+#[tokio::test]
+async fn private_assignment_root_log() {
+    private_assignment(EventAclMode::Log, "root").await;
+}
+#[tokio::test]
+async fn private_assignment_result_off() {
+    private_assignment(EventAclMode::Off, "result").await;
+}
+#[tokio::test]
+async fn private_assignment_result_log() {
+    private_assignment(EventAclMode::Log, "result").await;
+}
+#[tokio::test]
+async fn private_assignment_evaluation_off() {
+    private_assignment(EventAclMode::Off, "evaluation").await;
+}
+#[tokio::test]
+async fn private_assignment_evaluation_log() {
+    private_assignment(EventAclMode::Log, "evaluation").await;
 }

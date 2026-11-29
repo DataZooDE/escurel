@@ -25,7 +25,7 @@ afterEach(() => { vi.restoreAllMocks(); state.posted = []; });
 
 it('opens the host-authorized output fetched by Load more and rejects a forged target', async () => {
   const execute = vi.spyOn(vscode.commands, 'executeCommand');
-  const services = { client: { getRunToolCalls: async () => ({ run_id: 'r', next_after: null,
+  const services = { client: { callTool: async () => ({}), getRunToolCalls: async () => ({ run_id: 'r', next_after: null,
     calls: [{ seq: 1001, tool: 'create_draft', status: 'ok', at: '', duration_ms: 0, request_bytes: 0, response_bytes: 0,
       output: { disposition: 'proposed', draft_id: 'later-draft' } }],
   }) }, admin: { get: async () => 'not-admin', onDidChange: () => ({ dispose() {} }) }, onDidChange: () => ({ dispose() {} }) } as unknown as Services;
