@@ -308,6 +308,9 @@ pub enum ConfigError {
     /// malformed. Fatal at boot: a typo in a security allow-list must not start a gateway.
     #[error("invalid value for ESCUREL_AUTH_ROLE_TOOLS: {0}")]
     RoleTools(String),
+    /// Roles whose drafts must carry a signed run identity.
+    #[error("invalid value for ESCUREL_AUTH_ROLE_REQUIRES_RUN: {0}")]
+    RoleRequiresRun(String),
     /// `ESCUREL_SKILL_ADMIN_GROUPS` mixes `*` with group names or names a structural group.
     /// Fatal at boot: a typo must not leave the skill-page rule other than the operator meant.
     #[error("invalid value for ESCUREL_SKILL_ADMIN_GROUPS: {0}")]
@@ -1398,7 +1401,12 @@ impl EscurelConfig {
                     role_tools: crate::role_gate::RoleTools::parse(
                         &env.get("ESCUREL_AUTH_ROLE_TOOLS").unwrap_or_default(),
                     )
-                    .map_err(ConfigError::RoleTools)?,
+                    .map_err(ConfigError::RoleTools)?
+                    .with_required_runs(
+                        &env.get("ESCUREL_AUTH_ROLE_REQUIRES_RUN")
+                            .unwrap_or_default(),
+                    )
+                    .map_err(ConfigError::RoleRequiresRun)?,
                 })
             }
             _ => None,
@@ -1418,6 +1426,15 @@ impl EscurelConfig {
         // Two built-in roles sharing one value would grant one through the other.
         if let Some(a) = auth.as_ref() {
             let values = a.builtin_role_values();
+            if let Some(r) = a
+                .role_tools
+                .required_run_roles()
+                .find(|r| values.contains(r))
+            {
+                return Err(ConfigError::RoleRequiresRun(format!(
+                    "role `{r}` is a built-in role value (admin, operator, runner or bridge)"
+                )));
+            }
             for (i, v) in values.iter().enumerate() {
                 if values[..i].contains(v) {
                     return Err(ConfigError::InvalidValue {
@@ -3455,6 +3472,33 @@ mod tests {
     fn ingest_contextualize_defaults_to_structural() {
         let cfg = cfg_from(&[]);
         assert_eq!(cfg.ingest_contextualize, ContextualizeMode::Structural);
+    }
+
+    #[test]
+    fn required_run_roles_are_loaded_from_the_auth_config_source() {
+        let cfg = cfg_from(&[
+            ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
+            ("ESCUREL_AUTH_ROLE_REQUIRES_RUN", " app:worker, app:batch "),
+        ]);
+        let roles = cfg.auth.unwrap().role_tools;
+        assert!(roles.requires_run(&["app:worker".into()]));
+        assert!(roles.requires_run(&["app:batch".into()]));
+        assert!(!roles.requires_run(&["editors".into()]));
+        assert!(roles.restriction(&["app:worker".into()]).is_none());
+    }
+
+    #[test]
+    fn required_run_builtin_collision_names_the_correct_setting() {
+        let vars = HashMap::from([
+            ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
+            ("ESCUREL_AUTH_ADMIN_ROLE_VALUE", "app:boss"),
+            ("ESCUREL_AUTH_ROLE_REQUIRES_RUN", "app:boss"),
+        ]);
+        let result = EscurelConfig::from_source(&|k: &str| vars.get(k).map(|v| (*v).to_owned()));
+        assert!(
+            matches!(result, Err(ConfigError::RoleRequiresRun(_))),
+            "{result:?}"
+        );
     }
 
     // The write ACL is chosen through the config SOURCE, not the process environment, so an embedded

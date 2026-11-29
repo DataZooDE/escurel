@@ -20,6 +20,7 @@ use serde_json::json;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleTools {
     roles: BTreeMap<String, BTreeSet<String>>,
+    required_runs: BTreeSet<String>,
 }
 
 impl RoleTools {
@@ -63,12 +64,48 @@ impl RoleTools {
                 return Err(format!("role `{role}` is listed twice"));
             }
         }
-        Ok(Self { roles })
+        Ok(Self {
+            roles,
+            ..Self::default()
+        })
     }
 
-    /// The configured role values.
+    /// Require a signed run for drafts by any of these comma-separated service roles.
+    /// This is independent of the tool ceiling: it neither grants nor removes a tool.
+    ///
+    /// # Errors
+    /// A reserved or malformed role; reserved roles are stripped from minted child tokens.
+    pub fn with_required_runs(mut self, raw: &str) -> Result<Self, String> {
+        for role in raw.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+            if role.starts_with("escurel:")
+                || matches!(role, "public" | "owner" | "admin")
+                || role
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | ';'))
+            {
+                return Err(format!(
+                    "`{role}` is not a service role preserved in minted tokens"
+                ));
+            }
+            self.required_runs.insert(role.to_owned());
+        }
+        Ok(self)
+    }
+
+    /// Whether any of the caller's verified roles requires run-bound draft creation.
+    #[must_use]
+    pub fn requires_run(&self, groups: &[String]) -> bool {
+        groups.iter().any(|g| self.required_runs.contains(g))
+    }
+
+    /// The role values with a configured tool ceiling.
     pub fn roles(&self) -> impl Iterator<Item = &str> {
         self.roles.keys().map(String::as_str)
+    }
+
+    /// The role values requiring a run for draft creation.
+    pub fn required_run_roles(&self) -> impl Iterator<Item = &str> {
+        self.required_runs.iter().map(String::as_str)
     }
 
     /// The tools a caller with `groups` may call, or `None` when it carries no configured role
@@ -164,6 +201,25 @@ mod tests {
     fn an_empty_value_restricts_nobody() {
         let r = RoleTools::parse("").unwrap();
         assert!(r.restriction(&v(&["app:worker"])).is_none());
+    }
+
+    #[test]
+    fn required_runs_reject_roles_that_minted_tokens_cannot_preserve() {
+        for role in [
+            "escurel:admin",
+            "admin",
+            "owner",
+            "public",
+            "app:bad role",
+            "a=b",
+            "a;b",
+        ] {
+            assert!(
+                RoleTools::default().with_required_runs(role).is_err(),
+                "{role}"
+            );
+        }
+        assert!(!RoleTools::default().requires_run(&v(&["app:worker"])));
     }
 
     #[test]

@@ -192,6 +192,14 @@ async fn review_events_carry_the_drafts_trigger_event() {
     let p = start().await;
     let agent = p.mint_token_for_run(TENANT, Role::Agent, "agent:note", RUN, ROOT);
     let human = p.mint_token_with_sub(TENANT, Role::Agent, "alice");
+    // A trigger is a stored event in this signed run, not an invented id.
+    call(
+        &p,
+        &agent,
+        "capture_event",
+        json!({"event_id":"01HTRIGGER", "label_skill":"note", "body":"Revise this note."}),
+    )
+    .await;
     let mut args = draft_args("v2 answering an event.");
     args["event_id"] = json!("01HTRIGGER");
     args["new_changeset"] = json!(true);
