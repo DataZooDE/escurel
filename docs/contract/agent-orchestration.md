@@ -631,3 +631,35 @@ owner-only. Move an existing ledger and its WAL together while the runner is sto
 never discard admission history to change paths. The error identifies the directory.
 Hashes include `hash_kind` (`stored_markdown` or legacy-gateway `effective_skill`),
 so clients never compare a canonical expanded-content hash with stored Markdown bytes.
+
+### Governed instruction experiments
+
+`escurel-skill-improvement` is an ordinary captured request routed with runtime
+requirements to the source runner's existing ledger identity. Its gateway binding
+fixes the source run, unchanged stored skill hash, owner-reviewed acceptance suite,
+harness/model and bounded attempt configuration. The runner retains proposal
+attempt reservations and the first valid proposal in its existing private policy
+ledger so recovery cannot silently spend another proposal budget or revise a
+candidate after seeing acceptance cases. Completed evaluation receipts are retained
+before publication; a publication retry reuses the same result without rerunning
+the model. Proposal and receipt immutability apply across runs of the same request.
+
+The first implementation evaluates text-only instruction changes. In-process
+harness adapters opt into a single-turn, bounded, tool-free call; subprocess
+harnesses are unavailable. The model receives neither MCP credentials nor tools.
+Baseline and candidate use the same bound fixtures/settings; case assertions are
+deterministic string checks, while model outputs remain stochastic. Results report
+samples and available usage, without statistical quality claims. Provider failures
+can leave usage unknown.
+
+Candidates use existing held drafts, preserve all frontmatter, and retain the
+original requester for separation of duties. The source runner's service records
+one immutable `escurel:skill-evaluation` event per request. A passing result is
+necessary for human promotion, not authorization to self-promote. The gateway
+rechecks exact candidate/base/suite/configuration identity under the ordinary page
+write gate; it does not automatically merge evaluated instruction changes. A
+changeset containing an unevaluated candidate is refused before any member lands.
+Request, result and descendant bookkeeping inherit the request's private boundary.
+An exact repeated experiment returns the existing result; new evidence or a
+changed curated suite/base defines another experiment. There is no automatic
+publication, new-skill synthesis, or separate learning scheduler.

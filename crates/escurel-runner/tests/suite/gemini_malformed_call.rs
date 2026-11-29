@@ -406,3 +406,50 @@ async fn token_budget_case(limit: Option<u64>) {
         assert!(content.contains("OVER_BUDGET_WRITE"), "{response}");
     }
 }
+
+#[tokio::test]
+async fn isolated_gemini_refuses_malformed_calls_without_retry_or_gateway() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_stub_model(seen.clone(), true).await;
+    let harness = GeminiHarness::new("fixture-key").with_base_url(Some(base));
+    assert!(
+        harness
+            .run_isolated_text("Keep units", "12 km", None)
+            .await
+            .is_err()
+    );
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].get("tools").is_none());
+    assert_eq!(calls[0]["generationConfig"]["maxOutputTokens"], 4096);
+}
+
+#[tokio::test]
+async fn isolated_gemini_refuses_oversized_input_before_provider() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_stub_model(seen.clone(), true).await;
+    let harness = GeminiHarness::new("fixture-key").with_base_url(Some(base));
+    assert!(
+        harness
+            .run_isolated_text("Keep units", &"x".repeat(32768), None)
+            .await
+            .is_err()
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn isolated_gemini_cancellation_prevents_provider_call() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = spawn_stub_model(seen.clone(), true).await;
+    let harness = GeminiHarness::new("fixture-key").with_base_url(Some(base));
+    let cancel = escurel_runner_core::Cancel::default();
+    cancel.cancel();
+    assert!(
+        harness
+            .run_isolated_text("Keep units", "12 km", Some(cancel))
+            .await
+            .is_err()
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}

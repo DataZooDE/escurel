@@ -48,6 +48,7 @@ pub(super) async fn tool_list_skills(
     let mut value = to_value(resp)?;
     // Downstream Evolve may admit budget only when this gateway owns the
     // revision marker written by capture_event. Older gateways lack this.
+    value["skill_improvement"] = json!({"version":1,"evaluator":"text-assertions-v1"});
     value["evolve_revision_binding"] = json!("gateway-owned-v2");
     value["evolve_validation_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_preflight_revision_binding"] = json!("gateway-owned-v1");

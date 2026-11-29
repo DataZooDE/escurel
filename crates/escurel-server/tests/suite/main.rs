@@ -220,3 +220,7 @@ mod ws_event_filters;
 mod ws_event_subscribe;
 mod ws_search_subscribe;
 mod ws_session;
+
+mod skill_improvement;
+
+mod private_improvement_events;

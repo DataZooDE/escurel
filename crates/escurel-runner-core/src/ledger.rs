@@ -399,6 +399,10 @@ impl Ledger {
                  run_id TEXT PRIMARY KEY,
                  policy TEXT NOT NULL
              );
+             ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS improvement_request TEXT;
+             ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS proposal_attempts INTEGER DEFAULT 0;
+             ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS proposal TEXT;
+             ALTER TABLE run_policies ADD COLUMN IF NOT EXISTS evaluation TEXT;
              CREATE TABLE IF NOT EXISTS run_predecessors (
                  run_id TEXT PRIMARY KEY,
                  predecessor_run_id TEXT NOT NULL
@@ -450,10 +454,93 @@ impl Ledger {
             };
         }
         conn.execute(
-            "INSERT INTO run_policies VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO run_policies (run_id, policy) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             duckdb::params![run_id, serialized],
         )?;
         Ok(())
+    }
+
+    /// Reserve before calling a proposer. Charges survive crash and replacement runs
+    /// because captured policies are immutable history in this same private ledger.
+    pub fn reserve_proposal(
+        &self,
+        run_id: &str,
+        request: &str,
+        maximum: u32,
+    ) -> Result<bool, LedgerError> {
+        if !(1..=3).contains(&maximum) {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().expect("run ledger mutex");
+        let tx = conn.transaction()?;
+        let spent: i64 = tx.query_row("SELECT COALESCE(SUM(proposal_attempts), 0)::BIGINT FROM run_policies WHERE improvement_request = $1", [request], |row| row.get(0))?;
+        if spent >= i64::from(maximum) {
+            return Ok(false);
+        }
+        let changed = tx.execute("UPDATE run_policies SET improvement_request = $1, proposal_attempts = proposal_attempts + 1 WHERE run_id = $2 AND (improvement_request IS NULL OR improvement_request = $1)", duckdb::params![request, run_id])?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Keep the first valid proposal private so recovery never asks the proposer
+    /// again after seeing holdouts. The candidate and its explanation travel together.
+    pub fn retain_proposal(
+        &self,
+        run_id: &str,
+        request: &str,
+        proposal: &str,
+    ) -> Result<(), LedgerError> {
+        self.retain_improvement_value(run_id, request, proposal, "proposal")
+    }
+
+    /// Persist the completed receipt before publishing, so retries never rerun holdouts.
+    pub fn retain_evaluation(
+        &self,
+        run_id: &str,
+        request: &str,
+        evaluation: &str,
+    ) -> Result<(), LedgerError> {
+        self.retain_improvement_value(run_id, request, evaluation, "evaluation")
+    }
+
+    fn retain_improvement_value(
+        &self,
+        run_id: &str,
+        request: &str,
+        value: &str,
+        column: &str,
+    ) -> Result<(), LedgerError> {
+        debug_assert!(matches!(column, "proposal" | "evaluation"));
+        let mut conn = self.conn.lock().expect("run ledger mutex");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(&format!("UPDATE run_policies SET improvement_request = $3, {column} = $1 WHERE run_id = $2 AND (improvement_request IS NULL OR improvement_request = $3) AND ({column} IS NULL OR {column} = $1) AND NOT EXISTS (SELECT 1 FROM run_policies WHERE improvement_request = $3 AND {column} IS NOT NULL AND {column} <> $1)"), duckdb::params![value, run_id, request])?;
+        if changed != 1 {
+            return Err(LedgerError::PolicyConflict(run_id.into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn proposal(&self, request: &str) -> Result<Option<String>, LedgerError> {
+        self.improvement_value(request, "proposal")
+    }
+
+    pub fn evaluation(&self, request: &str) -> Result<Option<String>, LedgerError> {
+        self.improvement_value(request, "evaluation")
+    }
+
+    fn improvement_value(
+        &self,
+        request: &str,
+        column: &str,
+    ) -> Result<Option<String>, LedgerError> {
+        debug_assert!(matches!(column, "proposal" | "evaluation"));
+        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut statement = conn.prepare(&format!("SELECT {column} FROM run_policies WHERE improvement_request = $1 AND {column} IS NOT NULL ORDER BY run_id LIMIT 1"))?;
+        let mut rows = statement.query([request])?;
+        rows.next()?
+            .map(|row| row.get(0).map_err(LedgerError::Store))
+            .transpose()
     }
 
     /// Legacy runs return None; callers must not claim they were pinned.
@@ -1235,6 +1322,63 @@ fn now_iso() -> String {
 mod tests {
     use super::*;
     use crate::Lineage;
+
+    #[test]
+    fn proposal_reservations_survive_crash_and_run_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/ledger.duckdb");
+        let policy = crate::RunPolicy {
+            skill: crate::SkillContract::default(),
+            harness: "echo".into(),
+            model: None,
+            agent: None,
+        };
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.capture_policy("old", &policy).unwrap();
+        assert!(ledger.reserve_proposal("old", "request", 2).unwrap());
+        drop(ledger); // The provider may have billed before the process crashed.
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.capture_policy("new", &policy).unwrap();
+        assert!(ledger.reserve_proposal("new", "request", 2).unwrap());
+        assert!(!ledger.reserve_proposal("new", "request", 2).unwrap());
+        assert!(!ledger.reserve_proposal("missing", "other", 2).unwrap());
+        ledger
+            .retain_proposal("new", "request", "candidate+reason")
+            .unwrap();
+        assert!(
+            ledger
+                .retain_proposal("old", "request", "different")
+                .is_err()
+        );
+        assert!(
+            ledger
+                .retain_proposal("new", "request", "replacement")
+                .is_err()
+        );
+        drop(ledger);
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(
+            ledger.proposal("request").unwrap().as_deref(),
+            Some("candidate+reason")
+        );
+        ledger
+            .retain_evaluation("new", "request", "receipt")
+            .unwrap();
+        assert!(
+            ledger
+                .retain_evaluation("old", "request", "replacement")
+                .is_err()
+        );
+        drop(ledger);
+        assert_eq!(
+            Ledger::open(&path)
+                .unwrap()
+                .evaluation("request")
+                .unwrap()
+                .as_deref(),
+            Some("receipt")
+        );
+    }
 
     #[test]
     fn captured_policy_is_immutable_and_never_silently_replaced() {

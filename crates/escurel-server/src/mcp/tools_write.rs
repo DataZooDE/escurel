@@ -686,7 +686,7 @@ pub(super) async fn tool_update_page_ungated(
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
-    update_page_checked(state, indexer, caller, write_acl, args, true).await
+    update_page_checked(state, indexer, caller, write_acl, args, true, None).await
 }
 
 /// `update_page` for a write whose archive was already judged as part of a batch (a changeset
@@ -700,7 +700,19 @@ pub(super) async fn tool_update_page_batch_judged(
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
-    update_page_checked(state, indexer, caller, write_acl, args, false).await
+    update_page_checked(state, indexer, caller, write_acl, args, false, None).await
+}
+
+/// Promotion uses the same write gate to recheck the evaluated bytes and suite.
+pub(super) async fn tool_update_page_promoting_draft(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    args: Value,
+    draft: &escurel_index::drafts::DraftInfo,
+) -> Result<Value, JsonRpcError> {
+    update_page_checked(state, indexer, caller, write_acl, args, false, Some(draft)).await
 }
 
 async fn update_page_checked(
@@ -710,6 +722,7 @@ async fn update_page_checked(
     write_acl: crate::server::WriteAclMode,
     args: Value,
     relation_guard: bool,
+    promoting_draft: Option<&escurel_index::drafts::DraftInfo>,
 ) -> Result<Value, JsonRpcError> {
     let mut a: UpdatePageArgs = parse_args(args, "update_page")?;
 
@@ -951,6 +964,40 @@ async fn update_page_checked(
     // survivor). Held to the end of the version bump below; every early
     // return releases it on drop.
     let _cas_gate = state.update_page_gate.lock().await;
+
+    if let Some(draft) = promoting_draft {
+        if let Some(refused) =
+            super::skill_improvement::promotion_refusal(indexer, draft, &a.content).await?
+        {
+            return Ok(refused);
+        }
+        if super::skill_improvement::request_for_draft(
+            indexer,
+            draft.event_id.as_deref(),
+            draft.root_event_id.as_deref(),
+        )
+        .await?
+        .is_some()
+        {
+            // A CRDT draft edit also takes this gate. Re-read after acquiring it:
+            // the draft snapshot loaded before waiting may no longer be current.
+            let current = indexer.get_draft(&draft.draft_id).await.map_err(|e| {
+                JsonRpcError::internal(format!("promote_draft current candidate: {e}"))
+            })?;
+            if current
+                .as_ref()
+                .is_none_or(|current| current.status != "open" || current.content != draft.content)
+            {
+                return Ok(super::skill_improvement::refusal(
+                    "improvement_evaluation_stale",
+                    "The candidate changed while approval was waiting. Review and evaluate its current bytes.",
+                ));
+            }
+            // Evaluation authorizes only these exact bytes; an automatic merge is a new candidate.
+            a.base_version = None;
+            a.base_sha256 = draft.base_sha256.clone();
+        }
+    }
 
     // Content-hash CAS (#354): checked under the same gate as the
     // version CAS so the read-compare-write cannot interleave with a
@@ -2498,11 +2545,58 @@ pub(super) async fn tool_capture_event(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let mut a: CaptureEventArgs = parse_args(args, "capture_event")?;
+    if a.event_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("skill-evaluation:"))
+        && a.label_skill != "escurel:skill-evaluation"
+    {
+        return Err(JsonRpcError::invalid_params(
+            "The evaluation event-id namespace is reserved.".to_owned(),
+        ));
+    }
+
     agent_target_refusal(
         &caller,
         "capture_event",
         a.instance_page_id.as_deref().unwrap_or(""),
     )?;
+    if a.label_skill == "escurel:skill-evaluation" {
+        let receipt = super::skill_improvement::bind_receipt(
+            indexer,
+            &caller,
+            a.provenance.as_ref(),
+            &a.body,
+        )
+        .await?;
+        a.event_id = Some(receipt.event_id);
+        a.kind = Some("system".to_owned());
+        a.instance_page_id = None;
+        a.at = None;
+        a.source = "escurel-runner".to_owned();
+        a.body = receipt.body;
+        a.provenance = Some(json!({"skill_improvement":receipt.binding,
+            "runner":{"root_event_id":receipt.root}}));
+    }
+    if a.label_skill == super::skill_improvement::REQUEST_LABEL {
+        let bound = super::skill_improvement::bind_request(
+            indexer,
+            &caller,
+            a.instance_page_id.as_deref(),
+            a.provenance.as_ref(),
+        )
+        .await?;
+        if let Some(existing) = bound.existing {
+            return Ok(event_to_json(&existing));
+        }
+        a.event_id = Some(bound.event_id);
+        a.kind = Some("user".to_owned());
+        a.at = None;
+        // Do not carry caller-supplied runner/workflow/manual authority.
+        a.provenance = Some(json!({"requires": {
+            "labels": ["escurel:skill-improvement-v1", format!("ledger:{}", bound.binding["runner_ledger_id"].as_str().unwrap_or(""))],
+            "harness": bound.binding["configuration"]["harness"]
+        }, "skill_improvement": bound.binding}));
+    }
     // An event with no `label_skill` is unroutable: the runner selects its
     // system prompt by that label, and `{}` used to mint junk the inbox
     // could never dispatch (API review F4). Refuse at the door.
@@ -3089,7 +3183,11 @@ pub(super) async fn tool_capture_event(
     // that the id was taken. The owner's retry is untouched: it can read
     // the stored row, so it still gets the authoritative first-writer event
     // that makes a retry converge instead of forking.
-    let visible = event_acl == crate::server::EventAclMode::Off
+    let private = indexer
+        .requires_private_event_acl(&stored)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("capture_event acl: {e}")))?;
+    let visible = (event_acl == crate::server::EventAclMode::Off && !private)
         || indexer
             .may_read_event(&caller, &stored)
             .await
@@ -3100,7 +3198,7 @@ pub(super) async fn tool_capture_event(
             "event-ACL would hide this idempotent read-back (log mode) — showing"
         );
     }
-    let shows_stored = visible || event_acl == crate::server::EventAclMode::Log;
+    let shows_stored = visible || (event_acl == crate::server::EventAclMode::Log && !private);
     let mut event = if shows_stored {
         event_to_json(&stored)
     } else {
@@ -3621,7 +3719,11 @@ async fn acl_filter_events(
 ) -> Result<Vec<EventInfo>, JsonRpcError> {
     let mut out = Vec::with_capacity(events.len());
     for e in events {
-        if mode == crate::server::EventAclMode::Off && !e.is_private_evolve_event() {
+        let private = indexer
+            .requires_private_event_acl(&e)
+            .await
+            .map_err(|err| JsonRpcError::internal(format!("{tool} acl: {err}")))?;
+        if mode == crate::server::EventAclMode::Off && !private {
             out.push(e);
             continue;
         }
@@ -3631,7 +3733,7 @@ async fn acl_filter_events(
             .map_err(|err| JsonRpcError::internal(format!("{tool} acl: {err}")))?;
         if allowed {
             out.push(e);
-        } else if mode == crate::server::EventAclMode::Log && !e.is_private_evolve_event() {
+        } else if mode == crate::server::EventAclMode::Log && !private {
             tracing::warn!(
                 subject = %caller.subject, event_id = %e.event_id, tool,
                 "event-ACL would hide this event (log mode) — showing"
@@ -3977,11 +4079,21 @@ pub(super) async fn tool_assign_event(
     // the CAS is what makes a claim at-most-once under a race, and it still
     // runs unchanged. This check only decides whether the caller is allowed
     // to attempt it at all.
-    if event_acl != crate::server::EventAclMode::Off {
-        let event = indexer
-            .get_event(&a.event_id)
+    let event = indexer
+        .get_event(&a.event_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
+    let private = if let Some(event) = event.as_ref() {
+        indexer
+            .requires_private_event_acl(event)
             .await
-            .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
+            .map_err(|e| JsonRpcError::internal(format!("assign_event private acl: {e}")))?
+    } else {
+        false
+    };
+    // Private lineage protection applies to assignment as well as reads,
+    // even while ordinary event ACLs are in Off/Log rollout mode.
+    if private || event_acl != crate::server::EventAclMode::Off {
         // Absent here is left to the CAS below, which reports it (and its
         // already-claimed sibling) with the precision the runner relies on.
         if let Some(event) = event {
@@ -3990,7 +4102,7 @@ pub(super) async fn tool_assign_event(
                 .await
                 .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
             if !allowed {
-                if event_acl == crate::server::EventAclMode::Log {
+                if event_acl == crate::server::EventAclMode::Log && !private {
                     tracing::warn!(
                         subject = %caller.subject, event_id = %a.event_id,
                         "event-ACL would refuse this claim (log mode) — allowing"
@@ -4036,7 +4148,7 @@ pub(super) async fn tool_assign_event(
                         .await
                         .map_err(|e| JsonRpcError::internal(format!("assign_event acl: {e}")))?;
                 if !target_ok {
-                    if event_acl == crate::server::EventAclMode::Log {
+                    if event_acl == crate::server::EventAclMode::Log && !private {
                         tracing::warn!(
                             subject = %caller.subject,
                             event_id = %a.event_id,

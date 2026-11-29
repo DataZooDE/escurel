@@ -266,6 +266,18 @@ pub(super) async fn may_see(
     caller: &AclCaller<'_>,
     draft: &escurel_index::drafts::DraftInfo,
 ) -> Result<bool, JsonRpcError> {
+    if let Some(request) = super::skill_improvement::request_for_draft(
+        indexer,
+        draft.event_id.as_deref(),
+        draft.root_event_id.as_deref(),
+    )
+    .await?
+    {
+        return indexer
+            .may_read_event(caller, &request)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("improvement draft ACL: {e}")));
+    }
     // The person's own draft (under any of their subjects): they already have the bytes.
     if caller.is_admin || caller.is_same_person(&draft.author) {
         return Ok(true);
@@ -458,6 +470,42 @@ pub(super) async fn tool_create_draft(
              a change to an external row"
                 .to_owned(),
         ));
+    }
+
+    let improvement = super::skill_improvement::request_for_draft(
+        indexer,
+        a.event_id.as_deref(),
+        caller.root_event_id,
+    )
+    .await?;
+    if let Some(request) = &improvement {
+        if caller.run_id.is_some() && caller.root_event_id != Some(request.event_id.as_str()) {
+            return Err(JsonRpcError::forbidden(
+                "The improvement request must be the signed run root.".to_owned(),
+            )
+            .with_code("event_outside_run", false));
+        }
+        if !indexer
+            .may_read_event(&caller, request)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("create_draft improvement ACL: {e}")))?
+        {
+            return Err(JsonRpcError::forbidden(
+                "Improvement request unavailable".to_owned(),
+            ));
+        }
+        if let Some(refused) = super::skill_improvement::candidate_refusal(
+            indexer,
+            request,
+            &a.target_page_id,
+            &a.content,
+            a.base_sha256.as_deref(),
+        )
+        .await?
+        {
+            return Ok(refused);
+        }
+        a.event_id = Some(request.event_id.clone());
     }
 
     // Rule 1. Same call, same arguments and same three modes as
@@ -834,7 +882,12 @@ pub(super) async fn tool_create_draft(
             root_event_id: caller.root_event_id.map(str::to_owned),
             // Who an agent author acts for, an author too for separation of duties (`minter_of`).
             minted_by: minter_of(&caller),
-            requested_by: requester_of_run(indexer, &caller, "create_draft").await?,
+            requested_by: match improvement.as_ref() {
+                Some(request) => request.provenance["skill_improvement"]["requested_by"]
+                    .as_str()
+                    .map(str::to_owned),
+                None => requester_of_run(indexer, &caller, "create_draft").await?,
+            },
         })
         .await
         .map_err(|e| JsonRpcError::internal(format!("create_draft: {e}")))?;
@@ -991,6 +1044,19 @@ pub(super) async fn tool_promote_draft(
         }));
     }
 
+    if let Some(refused) = super::skill_improvement::promotion_refusal(
+        indexer,
+        &draft,
+        a.content
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or(&draft.content),
+    )
+    .await?
+    {
+        return Ok(refused);
+    }
+
     // Rule 2. `update_page` is the only write path; this is a call into it,
     // not a copy of it. `base_sha256` travels as the draft recorded it — a
     // target that moved since drafting conflicts here rather than silently
@@ -1143,8 +1209,8 @@ pub(super) async fn tool_promote_draft(
     let already_landed = head_markdown.as_deref() == Some(promoted.as_str());
     // A changeset member was judged with its batch before anything landed; a lone draft's archive
     // was judged above, before the upstream write-back.
-    let mut result = crate::mcp::tools_write::tool_update_page_batch_judged(
-        state, indexer, caller, write_acl, write_args,
+    let mut result = crate::mcp::tools_write::tool_update_page_promoting_draft(
+        state, indexer, caller, write_acl, write_args, &draft,
     )
     .await?;
 
@@ -1450,7 +1516,7 @@ pub(super) async fn tool_diff_draft(
         }));
     };
 
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "draft_id": draft.draft_id,
         "target_page_id": draft.target_page_id,
@@ -1460,7 +1526,13 @@ pub(super) async fn tool_diff_draft(
         "root_event_id": draft.root_event_id,
         "frontmatter_changes": frontmatter_changes(head_fm.as_ref(), &proposed.frontmatter.fields),
         "block_changes": block_changes(head.as_deref(), proposed.body),
-    }))
+    });
+    if let Some(evaluation) =
+        super::skill_improvement::evaluation_state(indexer, &draft, &draft.content).await?
+    {
+        result["skill_improvement"] = evaluation;
+    }
+    Ok(result)
 }
 
 /// The scoped-read denial shape shared by every draft verb: absence, never a
@@ -1754,6 +1826,11 @@ pub(super) async fn tool_promote_changeset(
         .collect();
     let mut issues = Vec::new();
     for m in &open {
+        if let Some(refused) =
+            super::skill_improvement::promotion_refusal(indexer, m, &m.content).await?
+        {
+            return Ok(refused);
+        }
         // A skill-page member the promoter may not write refuses the batch as a whole, before any
         // member lands (`ESCUREL_SKILL_ADMIN_GROUPS`): half a release is not a smaller release.
         if let Some(issue) = crate::mcp::tools_write::skill_page_batch_issue(

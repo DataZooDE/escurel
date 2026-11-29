@@ -600,6 +600,8 @@ export interface Changeset {
 }
 
 export interface DiffDraftResponse {
+  /** Optional verified evaluation envelope; the renderer explicitly allowlists its fields. */
+  skill_improvement?: unknown;
   ok: true;
   draft_id: string;
   target_page_id: string;

@@ -57,14 +57,18 @@ async fn may_read_run(
         // the calls are the run's, and the run is not there).
         return Ok(caller.is_admin);
     };
-    if event_acl == crate::server::EventAclMode::Off {
+    let private = indexer
+        .requires_private_event_acl(started)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("get_run_tool_calls private acl: {e}")))?;
+    if event_acl == crate::server::EventAclMode::Off && !private {
         return Ok(true);
     }
     let allowed = indexer
         .may_read_event(caller, started)
         .await
         .map_err(|e| JsonRpcError::internal(format!("get_run_tool_calls acl: {e}")))?;
-    if !allowed && event_acl == crate::server::EventAclMode::Log {
+    if !allowed && event_acl == crate::server::EventAclMode::Log && !private {
         // Log mode is audit-only everywhere else (`list_events`,
         // `list_lineage`): warn, and show — a rollout on log mode must not
         // lose this read (codex second-opinion review of P3).

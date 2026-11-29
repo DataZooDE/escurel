@@ -27,6 +27,8 @@ pub const RUN_EVENT_LABEL: &str = "escurel:run";
 /// What every run event says about its run (`provenance.runner`).
 #[derive(Debug, Clone)]
 pub struct RunEventCtx {
+    /// Stable identity of the existing private ledger retaining this run policy.
+    pub runner_ledger_id: Option<String>,
     pub skill_revision: Option<crate::SkillRevision>,
     pub predecessor_run_id: Option<String>,
     pub run_id: String,
@@ -111,6 +113,9 @@ pub fn now_ts() -> String {
 impl RunEventCtx {
     fn provenance(&self, extra: Value) -> Value {
         let mut rest = serde_json::Map::new();
+        if let Some(id) = &self.runner_ledger_id {
+            rest.insert("runner_ledger_id".into(), json!(id));
+        }
         if let Some(revision) = &self.skill_revision {
             rest.insert("skill_revision".to_owned(), json!(revision));
         }

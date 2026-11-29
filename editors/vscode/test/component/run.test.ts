@@ -1063,6 +1063,23 @@ describe('<escurel-run-detail> cost, transcript and steering', () => {
   });
 });
 
+describe('skill improvement entry', () => {
+  it('offers an authorized improvement without accepting a source id from the webview', async () => {
+    const el = await render({ ...recordedRunView, skillImprovement: { available: true } });
+    const sent: RunWebviewToHost[] = [];
+    el.addEventListener('escurel-message', (event) => sent.push((event as CustomEvent<RunWebviewToHost>).detail));
+    const button = q(el, '.propose-improvement') as HTMLButtonElement;
+    expect(button).not.to.equal(null);
+    button.click();
+    expect(sent).to.deep.equal([{ type: 'propose-skill-improvement' }]);
+  });
+  it('explains unavailable evidence without offering the action', async () => {
+    const el = await render({ ...recordedRunView, skillImprovement: { available: false, reason: 'No explicit model was recorded.' } });
+    expect(text(q(el, '[aria-label="Skill used"]'))).to.contain('No explicit model was recorded.');
+    expect(q(el, '.propose-improvement')).to.equal(null);
+  });
+});
+
 it('shows partial outputs after cancellation and links a proposed draft to review', async () => {
   const el = await render({
     ...recordedRunView,

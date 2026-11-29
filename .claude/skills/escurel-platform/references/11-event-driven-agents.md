@@ -1104,3 +1104,35 @@ authorization still governs every call. Explicit retry and restart re-drive crea
 new run IDs with current behavior; recovery never silently labels old runs pinned.
 VS Code shows the revision and current-skill drift, with retained-body unavailability
 explicit until an authorized exact-revision gateway API exists.
+
+## Governed instruction improvement
+
+A curator can request a bounded experiment from a recorded run using the existing
+`capture_event` tool with label `escurel-skill-improvement`, the skill's page id
+as `instance_page_id`, and `provenance.skill_improvement` containing `source_run_id`,
+`suite_page_id`, and `max_attempts` (1–3). `list_skills.skill_improvement.version = 1`
+advertises support; older gateways cannot safely execute this workflow.
+
+The source must record an explicit model, harness, stored-markdown skill revision,
+and runner ledger identity; the live skill must still match that revision. The
+request uses the existing runtime requirements to reach a compatible runner with
+the retained baseline. Missing history or unsupported harnesses are unavailable.
+The proposer receives the selected correction and source outcome categories, not
+private acceptance cases. The curated, owner-scoped `escurel-evaluation-suite`
+instance holds 1–20 text cases (`id`, `input`, `contains`) and fixed acceptance
+flags `candidate_passes_all: true` and `no_regressions: true`.
+
+The runner proposes instruction text only, preserving the skill's frontmatter,
+then evaluates baseline and candidate using the same bound settings. Evaluation
+has no tools or gateway credentials. Results are case ids and pass/fail flags,
+usage, hashes and a bounded rationale; they are not proof of general model quality.
+Requests and their descendant events stay private even when general event ACLs
+are in Off or Log mode.
+
+The workflow reuses held drafts and Review. A distinct human must approve, and
+promotion requires a passing result for the exact current candidate, baseline,
+suite and configuration. Changes or unavailable/failed results refuse promotion.
+A request has one immutable evaluation result: repeating the same source/base/suite
+returns the recorded experiment, rather than granting more attempts against the
+same holdout. A changed source, base or curated suite defines a new experiment.
+This is a supervised improvement loop, not unattended skill replacement.

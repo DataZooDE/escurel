@@ -119,6 +119,7 @@ pub async fn recover_pending(
                     let (skill, agent) = run_identity(client, &rec.tenant, &rec.event_id).await;
                     let policy = ledger.policy(run_id.as_str()).ok().flatten();
                     let ctx = crate::RunEventCtx {
+                        runner_ledger_id: ledger.identity().ok(),
                         skill_revision: policy
                             .as_ref()
                             .and_then(|p| p.skill.instructions.as_ref())

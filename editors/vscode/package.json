@@ -577,6 +577,11 @@
         "command": "escurel.focusMode.toggle",
         "title": "Toggle focus view",
         "category": "Escurel"
+      },
+      {
+        "command": "escurel.proposeSkillImprovement",
+        "title": "Propose skill improvement",
+        "category": "Escurel"
       }
     ],
     "authentication": [
@@ -1343,6 +1348,11 @@
           "command": "escurel.previewQuery",
           "when": "view == escurel.knowledge && viewItem == instance.query",
           "group": "inline@1"
+        },
+        {
+          "command": "escurel.proposeSkillImprovement",
+          "when": "view == escurel.runner && viewItem =~ /^run\\./ && escurel.canAdmin",
+          "group": "1_control@4"
         }
       ],
       "editor/title": [

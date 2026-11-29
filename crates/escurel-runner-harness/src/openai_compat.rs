@@ -557,10 +557,12 @@ impl OpenAiCompatHarness {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
             "stream": self.stream,
         });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
         body[self.preset.max_tokens_field()] = json!(max_output);
         if self.stream {
             body["stream_options"] = json!({ "include_usage": true });
@@ -656,14 +658,22 @@ impl OpenAiCompatHarness {
     }
 
     /// The whole run, minus the timeout wrapper.
-    async fn converse(&self, task: &TaskContext) -> Result<HarnessOutcome, HarnessError> {
+    async fn converse(
+        &self,
+        task: &TaskContext,
+        isolated: bool,
+    ) -> Result<HarnessOutcome, HarnessError> {
         let name = self.name_static();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| self.upstream(format!("HTTP client: {e}")))?;
-        let tools: Vec<Value> = crate::mcp::allowed_tools(&client, task, name)
-            .await?
+        let declared = if isolated {
+            Vec::new()
+        } else {
+            crate::mcp::allowed_tools(&client, task, name).await?
+        };
+        let tools: Vec<Value> = declared
             .iter()
             .map(|t| {
                 let mut parameters = t["inputSchema"].clone();
@@ -679,7 +689,9 @@ impl OpenAiCompatHarness {
                 } })
             })
             .collect();
-        self.ensure_tool_calling(&client, task).await?;
+        if !isolated {
+            self.ensure_tool_calling(&client, task).await?;
+        }
 
         let mut messages = vec![
             json!({ "role": "system", "content": task.instructions }),
@@ -706,7 +718,11 @@ impl OpenAiCompatHarness {
             if task.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err(HarnessError::Cancelled { harness: name });
             }
-            let max_output = MAX_OUTPUT_TOKENS_PER_TURN.min(self.max_total_tokens - billed_tokens);
+            let max_output = if isolated {
+                escurel_types::skill_improvement::MAX_OUTPUT_TOKENS
+            } else {
+                MAX_OUTPUT_TOKENS_PER_TURN.min(self.max_total_tokens - billed_tokens)
+            };
             let turn = self
                 .turn(&client, task, &messages, &tools, max_output)
                 .await?;
@@ -762,6 +778,9 @@ impl OpenAiCompatHarness {
                 });
             }
 
+            if isolated {
+                return Err(self.upstream("isolated evaluation refused a tool call"));
+            }
             let calls: Vec<ToolCall> = turn
                 .tool_calls
                 .iter()
@@ -1022,12 +1041,30 @@ fn split_think(content: &str) -> (String, String) {
 
 #[async_trait]
 impl Harness for OpenAiCompatHarness {
+    async fn run_isolated_text(
+        &self,
+        instructions: &str,
+        input: &str,
+        cancel: Option<escurel_runner_core::Cancel>,
+    ) -> Result<HarnessOutcome, HarnessError> {
+        let task = crate::harness::isolated_context(instructions, input, cancel)?;
+        let mut fixed = self.clone();
+        fixed.max_turns = 1;
+        fixed.max_total_tokens = (escurel_types::skill_improvement::MAX_INPUT_BYTES as u64)
+            + escurel_types::skill_improvement::MAX_OUTPUT_TOKENS;
+        fixed.max_retries = 0;
+        fixed.stream = false;
+        fixed.reasoning_effort = None;
+        fixed.request_timeout = Duration::from_millis(escurel_types::skill_improvement::TIMEOUT_MS);
+        crate::harness::isolated_run(&task, fixed.converse(&task, true)).await
+    }
+
     fn name(&self) -> &str {
         self.preset.name()
     }
 
     async fn run(&self, task: &TaskContext) -> Result<HarnessOutcome, HarnessError> {
-        match tokio::time::timeout(self.timeout, self.converse(task)).await {
+        match tokio::time::timeout(self.timeout, self.converse(task, false)).await {
             Ok(result) => result,
             Err(_) => Err(HarnessError::Timeout {
                 harness: self.name_static(),

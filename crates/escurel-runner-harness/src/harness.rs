@@ -192,6 +192,20 @@ pub trait Harness: Send + Sync {
         false
     }
 
+    /// Text-only invocation with no gateway credential, tool channel, or transcript.
+    /// Only in-process adapters may opt into this boundary.
+    async fn run_isolated_text(
+        &self,
+        _instructions: &str,
+        _input: &str,
+        _cancel: Option<escurel_runner_core::Cancel>,
+    ) -> Result<HarnessOutcome, HarnessError> {
+        Err(HarnessError::Preflight {
+            harness: "isolated-text",
+            message: "unsupported_harness".to_owned(),
+        })
+    }
+
     /// Run the packaged task: spawn the harness subprocess, wait (with a
     /// timeout + kill-on-drop), and return its captured outcome.
     async fn run(&self, task: &TaskContext) -> Result<HarnessOutcome, HarnessError>;
@@ -555,6 +569,50 @@ pub(crate) fn link_entries(
         std::os::unix::fs::symlink(entry.path(), target)?;
     }
     Ok(())
+}
+
+/// Shared fixed boundary for in-process text evaluations. Input bytes conservatively
+/// bound tokens, and dropping the in-process future cancels its HTTP request.
+pub(crate) fn isolated_context(
+    instructions: &str,
+    input: &str,
+    cancel: Option<escurel_runner_core::Cancel>,
+) -> Result<TaskContext, HarnessError> {
+    if instructions.len().saturating_add(input.len())
+        > escurel_types::skill_improvement::MAX_INPUT_BYTES - 4096
+    {
+        return Err(HarnessError::Preflight {
+            harness: "isolated-text",
+            message: "budget_exhausted".into(),
+        });
+    }
+    Ok(TaskContext::isolated_text(
+        instructions.to_owned(),
+        input.to_owned(),
+        cancel,
+    ))
+}
+
+pub(crate) async fn isolated_run<F>(
+    task: &TaskContext,
+    future: F,
+) -> Result<HarnessOutcome, HarnessError>
+where
+    F: std::future::Future<Output = Result<HarnessOutcome, HarnessError>>,
+{
+    let cancelled = async {
+        match &task.cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(HarnessError::Cancelled { harness: "isolated-text" }),
+        result = tokio::time::timeout(std::time::Duration::from_millis(escurel_types::skill_improvement::TIMEOUT_MS), future) => {
+            result.unwrap_or(Err(HarnessError::Timeout { harness: "isolated-text", timeout_ms: escurel_types::skill_improvement::TIMEOUT_MS }))
+        }
+    }
 }
 
 #[cfg(test)]

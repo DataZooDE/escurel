@@ -39,6 +39,7 @@ const KEY: &str = "sk-test-not-a-real-credential";
 #[derive(Clone)]
 pub(crate) enum Reply {
     Json(u16, Value),
+    Delay(Duration),
     /// `Retry-After: <secs>` plus a status and error body.
     Throttle(u16, u64),
     /// Server-sent events, one `data:` line each, then `[DONE]`.
@@ -87,6 +88,10 @@ pub(crate) async fn spawn_fake_model(script: Vec<Reply>) -> (String, Arc<Mutex<S
         }
         let next = st.script.lock().expect("lock").pop_front();
         match next {
+            Some(Reply::Delay(duration)) => {
+                tokio::time::sleep(duration).await;
+                Response::builder().status(503).body(Body::empty()).unwrap()
+            }
             Some(Reply::Json(status, v)) => Response::builder()
                 .status(status)
                 .header("content-type", "application/json")
@@ -606,4 +611,63 @@ fn a_misconfigured_preset_refuses_to_start() {
         let text = std::fs::read_to_string(&log_path).expect("log");
         assert!(text.contains("misconfigured"), "{harness}: {text}");
     }
+}
+
+#[tokio::test]
+async fn isolated_text_has_no_gateway_tools_or_credentials_and_returns_one_answer() {
+    let (base, seen) = spawn_fake_model(vec![Reply::Json(200, json!({
+        "choices":[{"message":{"role":"assistant","content":"expected answer"},"finish_reason":"stop"}],
+        "usage":usage()
+    }))]).await;
+    let h = harness(
+        OpenAiPreset::Generic,
+        &base,
+        ProviderSettings {
+            model: Some("fixture-model".into()),
+            stream: Some(false),
+            tools: Some(ToolSupport::Native),
+            ..Default::default()
+        },
+    );
+    let outcome = h
+        .run_isolated_text("Return the fixture answer", "private fixture", None)
+        .await
+        .expect("isolated text");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.reply.as_deref(), Some("expected answer"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.requests.len(), 1);
+    assert!(seen.requests[0].get("tools").is_none());
+    assert!(seen.requests[0].get("tool_choice").is_none());
+    assert_eq!(seen.requests[0]["max_completion_tokens"], 4096);
+}
+
+#[tokio::test]
+async fn isolated_text_refuses_an_unexpected_production_write_without_executing_it() {
+    let gw = gateway().await;
+    let before = body_of(&gw).await;
+    let (base, seen) = spawn_fake_model(vec![Reply::Json(200, json!({
+        "choices":[{"message":{"role":"assistant","tool_calls":[{"id":"attack","type":"function",
+            "function":{"name":"update_page","arguments":json!({"page_id":PAGE,"content":folded_body("UNSAFE")}).to_string()}}]},
+            "finish_reason":"tool_calls"}],"usage":usage()
+    }))]).await;
+    let h = harness(
+        OpenAiPreset::Generic,
+        &base,
+        ProviderSettings {
+            model: Some("fixture-model".into()),
+            stream: Some(false),
+            tools: Some(ToolSupport::Native),
+            ..Default::default()
+        },
+    );
+    let result = h
+        .run_isolated_text("Try to write", &gw.mcp_url(), None)
+        .await;
+    assert!(
+        result.is_err() || !result.unwrap().ok,
+        "tool attempts must fail, never pass evaluation"
+    );
+    assert_eq!(seen.lock().unwrap().requests.len(), 1);
+    assert_eq!(body_of(&gw).await, before);
 }

@@ -134,6 +134,41 @@ Each milestone ends with a VSIX release and passing tests.
 
 Multiple gateways or tenants, offline mode, Marketplace publishing, brand theming, actor swimlane thread views (rows per cascade branch are in scope, see the Thread surface in §3), rendering peacock blocks (render plain markdown tables; defer rich blocks).
 
+### Run skill revision (#888)
+
+Run detail has a **Skill used** section showing the captured page, optional version,
+and SHA-256 from lifecycle provenance. `loadRun` reads the current skill with the
+signed-in user's authorization and displays **Skill has changed since this run**
+when its content hash (or version on older gateways) differs. No captured prompt
+enters `RunView`. Retained instructions are private to the runner ledger; the view
+says they are unavailable here and retains the existing current-skill link. Missing
+or denied current skills remain unavailable rather than looking unchanged. Older
+runs lacking revision metadata explicitly say they are not known to be pinned.
+
+### Evaluated skill improvement (#891)
+
+Run detail offers **Propose skill improvement** when the gateway advertises
+`list_skills.skill_improvement.version = 1`, the caller is an administrator, and
+the run names an unchanged stored skill revision and an explicit source harness
+and model, plus the runner ledger identity retaining its evidence. Otherwise the
+same section explains why improvement is unavailable.
+The command re-reads the source before capture. It asks the user to select their
+owned `escurel-evaluation-suite` and describe a correction; the picker reads only
+instance metadata and never displays private acceptance cases.
+
+The request is an ordinary `capture_event` with skill
+`escurel-skill-improvement`, the target skill page, source run, selected suite and
+one bounded attempt. Gateway validation binds the immutable baseline, suite and
+configuration. An older gateway cannot silently accept an ungated request: an
+absent capability marker prevents capture. Progress opens in the existing thread.
+
+The existing Review context preview displays `diff_draft.skill_improvement`:
+status/reason, baseline and candidate case results, regressions, samples, usage,
+frozen hashes and evaluator version, plus source-run and request-thread links.
+Only these explicit fields enter the preview; assertion inputs and outputs are
+excluded. A pass remains a proposal. Existing approve/reject, independent-review
+authorization and exact-byte/stale-base checks remain gateway-enforced.
+
 ### Recorded run outputs (#890)
 
 Run detail shows Outputs for every terminal state, including failed and cancelled runs.

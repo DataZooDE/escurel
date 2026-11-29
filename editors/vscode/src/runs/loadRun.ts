@@ -5,6 +5,8 @@ import { triggerSkill } from './runFacts';
 import { heldBy, type HeldBy } from '../views/runtimesModel';
 
 export interface LoadedRun {
+  /** Explicit source configuration, never inferred from usage or display fallbacks. */
+  configuration?: { harness?: string; model?: string; runnerLedgerId?: string };
   view: RunView;
   /** The thread the run belongs to, for the link back; absent when no event names one. */
   rootEventId: string | undefined;
@@ -92,6 +94,8 @@ export async function loadRun(client: EscurelClient, runId: string): Promise<Loa
   }
   const started = events.find((e) => e.title === 'run-started');
   const runner = started?.provenance?.runner;
+  const source = runner && typeof runner === 'object' ? runner as Record<string, unknown> : undefined;
+  const configuration = { runnerLedgerId: typeof source?.runner_ledger_id === 'string' ? source.runner_ledger_id : undefined, harness: typeof source?.harness === 'string' ? source.harness : undefined, model: typeof source?.model === 'string' ? source.model : undefined };
   const eventId =
     runner && typeof runner === 'object' ? (runner as Record<string, unknown>).event_id : undefined;
   const trigger = typeof eventId === 'string' && eventId ? eventId : undefined;
@@ -103,7 +107,7 @@ export async function loadRun(client: EscurelClient, runId: string): Promise<Loa
     ...(held ? { heldBy: held } : {}),
   };
   // The id is known even when neither the node nor an event carried it.
-  return { view: enriched.runId ? enriched : { ...enriched, runId }, rootEventId };
+  return { view: enriched.runId ? enriched : { ...enriched, runId }, rootEventId, configuration };
 }
 
 /**

@@ -67,14 +67,18 @@ async fn readable(
     mode: crate::server::EventAclMode,
     e: &EventInfo,
 ) -> Result<bool, JsonRpcError> {
-    if mode == crate::server::EventAclMode::Off && !e.is_private_evolve_event() {
+    let private = indexer
+        .requires_private_event_acl(e)
+        .await
+        .map_err(|err| JsonRpcError::internal(format!("list_lineage private acl: {err}")))?;
+    if mode == crate::server::EventAclMode::Off && !private {
         return Ok(true);
     }
     let allowed = indexer
         .may_read_event(caller, e)
         .await
         .map_err(|err| JsonRpcError::internal(format!("list_lineage acl: {err}")))?;
-    if !allowed && mode == crate::server::EventAclMode::Log && !e.is_private_evolve_event() {
+    if !allowed && mode == crate::server::EventAclMode::Log && !private {
         tracing::warn!(
             subject = %caller.subject, event_id = %e.event_id,
             "event-ACL would prune this lineage node (log mode) — showing"

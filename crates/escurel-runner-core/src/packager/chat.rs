@@ -189,6 +189,7 @@ pub(super) async fn package_chat(
         mcp_endpoint: mcp_endpoint(&cfg.gateway_url),
         allowed_tools: chat_tools().iter().map(|s| s.to_string()).collect(),
         token: SecretString::from(token),
+        run_scoped: true,
         delegation: None,
     })
 }

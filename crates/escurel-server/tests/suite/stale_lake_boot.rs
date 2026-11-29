@@ -241,8 +241,9 @@ async fn publish_snapshot_refuses_a_shrunk_corpus_unless_allow_shrink_is_passed(
             .expect("publish");
     }
     let before = lake_count(&lake, "SELECT count(*) FROM lake.pages");
-    // The lane loses 10 of its 12 instances (an interrupted restore, say).
-    for i in 0..10 {
+    // Leave one instance: the rest plus all built-in skills remain below
+    // half of the published corpus (an interrupted restore, say).
+    for i in 0..(INSTANCES - 1) {
         let _ = std::fs::remove_file(data.path().join(format!(
             "tenants/default/markdown/instances/s{}/i{i}.md",
             i % SKILLS

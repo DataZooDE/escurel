@@ -1,3 +1,4 @@
+import { startImprovementModel } from './improvementModel';
 // The integration suites, each against a gateway shaped for it.
 //
 //   suite/    the corpus suites (M1, M2): the crm-demo seed, its pre-seeded
@@ -235,6 +236,7 @@ async function main(): Promise<void> {
         ESCUREL_TEST_BEARER: info?.bearer ?? '',
         ESCUREL_TEST_ADMIN_BEARER: info?.admin_bearer ?? '',
         ESCUREL_TEST_SUBJECT: 'alice',
+        ESCUREL_TEST_REVIEWER_BEARER: info?.reviewer_admin_bearer ?? '',
       },
     });
   } finally {
@@ -242,6 +244,7 @@ async function main(): Promise<void> {
     gateway?.kill('SIGTERM');
   }
 
+  const improvementModel = await startImprovementModel();
   // Controls need a separate runner: the echo harness sleeps so cancel can reach a live run.
   runner = undefined;
   gateway = undefined;
@@ -258,6 +261,8 @@ async function main(): Promise<void> {
       const log = join(dir, 'runner.log');
       // Every echo run prints this scripted stream, so each run stores a transcript the Transcript
       // tab can replay (`run-finished.transcript`, `fetch_blob {run_id}`).
+      const providerKey = join(dir, 'provider-key');
+      writeFileSync(providerKey, 'fixture-provider-key');
       const transcript = join(dir, 'transcript.jsonl');
       writeFileSync(
         transcript,
@@ -270,11 +275,18 @@ async function main(): Promise<void> {
           .join('\n'),
       );
       runner = spawn(runnerBin, [], {
-        env: runnerEnv(
+        env: { ...runnerEnv(
           process.env,
           info,
           { port: basePort + 6, dir },
           {
+            ESCUREL_RUNNER_OPENAI_API_KEY_FILE: providerKey,
+            ESCUREL_RUNNER_OPENAI_BASE_URL: improvementModel.url,
+            ESCUREL_RUNNER_OPENAI_STREAM: 'false',
+            ESCUREL_RUNNER_OPENAI_MODEL: 'fixture-model',
+            ESCUREL_RUNNER_OPENAI_TOOLS: 'native',
+            ESCUREL_RUNNER_HARNESS_ALLOW: 'echo,openai-compatible',
+            ESCUREL_RUNNER_MODEL_ALLOW: 'fixture-model',
             ESCUREL_ECHO_SLEEP_MS: '4000',
             ESCUREL_ECHO_TRANSCRIPT: transcript,
             // The Runtimes view and run detail's "taken by" line name this runner (controls/runtimes.test.ts).
@@ -282,6 +294,11 @@ async function main(): Promise<void> {
             ESCUREL_RUNNER_LABELS: 'repo:escurel,site:vsx',
           },
         ),
+          // A Runner service credential is required for trusted evaluation receipts.
+          // config.rs wraps static credentials in TokenSource::via_gateway: each run still
+          // receives its own gateway-minted scope. Do not pass external-mode null as a token.
+          ...(info.runner_bearer ? { ESCUREL_RUNNER_TOKEN: info.runner_bearer } : {}),
+        },
         stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')],
       });
       console.log(`controls runner log: ${log}`);
@@ -303,9 +320,11 @@ async function main(): Promise<void> {
         ESCUREL_TEST_BEARER: info?.bearer ?? '',
         ESCUREL_TEST_ADMIN_BEARER: info?.admin_bearer ?? '',
         ESCUREL_TEST_SUBJECT: 'alice',
+        ESCUREL_TEST_REVIEWER_BEARER: info?.reviewer_admin_bearer ?? '',
       },
     });
   } finally {
+    improvementModel.stop();
     runner?.kill('SIGTERM');
     gateway?.kill('SIGTERM');
   }

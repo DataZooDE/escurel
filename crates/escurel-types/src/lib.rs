@@ -75,3 +75,5 @@ pub use events::*;
 pub use pack::*;
 pub use session::*;
 pub use workflow::*;
+
+pub mod skill_improvement;
