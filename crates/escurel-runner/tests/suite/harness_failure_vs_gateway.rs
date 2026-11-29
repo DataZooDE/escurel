@@ -199,11 +199,8 @@ async fn run_until_terminal(draft: bool) -> (Value, EscurelProcess, String) {
     // A ledger of this test's own. The default path is a file in the working
     // directory that every runner test shares, so global counts there say
     // nothing about this run.
-    let ledger = std::env::temp_dir().join(format!(
-        "escurel-runner-hfvg-{}-{port}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&ledger);
+    let ledger_dir = escurel_test_support::private_tempdir().expect("private ledger directory");
+    let ledger = ledger_dir.path().join("ledger.duckdb");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -403,11 +400,8 @@ async fn a_run_that_stalls_is_abandoned_rather_than_held_for_ever() {
     // The runner credential must be an admin to claim events (a non-admin runner takes nothing).
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
-    let ledger = std::env::temp_dir().join(format!(
-        "escurel-runner-stall-{}-{port}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&ledger);
+    let ledger_dir = escurel_test_support::private_tempdir().expect("private ledger directory");
+    let ledger = ledger_dir.path().join("ledger.duckdb");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))

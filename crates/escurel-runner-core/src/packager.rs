@@ -90,7 +90,7 @@ pub const REVIEW_TOOLS: &[&str] = &[
 /// `confirm` and `review` differ in what a HUMAN is asked, not in what the
 /// runner may write: both mean "do not land it". `Confirm` is carried
 /// through to the run's record so the workbench knows to notify.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Autonomy {
     /// The agent commits directly.
     Auto,
@@ -705,6 +705,21 @@ pub async fn package(
     run: Option<&crate::RunClaims>,
     grant: RunGrant<'_>,
 ) -> Result<TaskContext, PackageError> {
+    package_captured(trigger, client, cfg, tokens, run, grant, None).await
+}
+
+/// Package an automatic attempt using the skill captured before dispatch. Authorization
+/// and tokens are still checked afresh; a snapshot is not an authorization grant.
+#[allow(clippy::too_many_arguments)]
+pub async fn package_captured(
+    trigger: &Trigger,
+    client: &Client,
+    cfg: &RunnerConfig,
+    tokens: Option<&crate::TokenSource>,
+    run: Option<&crate::RunClaims>,
+    grant: RunGrant<'_>,
+    captured: Option<&crate::SkillInstructions>,
+) -> Result<TaskContext, PackageError> {
     // Taken from the source at PACKAGE time, not held from boot: a minted
     // bearer is re-minted before it lapses, and a run packaged with an
     // expired one fails every `/mcp` call while the process looks healthy.
@@ -760,29 +775,36 @@ pub async fn package(
     };
 
     // ── Instructions: resolve the skill wikilink → expand its body. ──
-    let resolved = client
-        .resolve(ResolveRequest {
-            wikilink: format!("[[{}]]", trigger.label_skill),
-            ..Default::default()
-        })
-        .await
-        .map_err(|source| PackageError::Client {
-            call: "resolve",
-            source,
-        })?;
-    let skill_page = resolved.page.ok_or_else(|| PackageError::SkillNotFound {
-        skill: trigger.label_skill.clone(),
-    })?;
-    let skill = client
-        .expand(ExpandRequest {
-            page_id: skill_page.page_id,
-            ..Default::default()
-        })
-        .await
-        .map_err(|source| PackageError::Client {
-            call: "expand",
-            source,
-        })?;
+    let skill = match captured {
+        Some(skill) => skill.clone(),
+        None => {
+            let resolved = client
+                .resolve(ResolveRequest {
+                    wikilink: format!("[[{}]]", trigger.label_skill),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|source| PackageError::Client {
+                    call: "resolve",
+                    source,
+                })?;
+            let skill_page = resolved.page.ok_or_else(|| PackageError::SkillNotFound {
+                skill: trigger.label_skill.clone(),
+            })?;
+            let expanded = client
+                .expand(ExpandRequest {
+                    page_id: skill_page.page_id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|source| PackageError::Client {
+                    call: "expand",
+                    source,
+                })?;
+
+            crate::SkillInstructions::capture(&skill_page.page_id, &expanded)
+        }
+    };
 
     // ── Input + the triggering event payload. ──
     //
@@ -885,7 +907,7 @@ pub async fn package(
     let autonomy = if trigger.workflow.is_some() {
         Autonomy::Auto
     } else {
-        Autonomy::from_frontmatter(&skill.frontmatter)
+        skill.autonomy
     };
     // A manual start's mode (workbench backend P2-5b). A workflow step is
     // never a planning run: the plan is the workflow's.

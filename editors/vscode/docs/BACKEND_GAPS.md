@@ -27,6 +27,16 @@ Notes on the wire that differ from SPEC wording:
 - `permission_denied` does not exist as a code; the gateway answers `forbidden` (payload `issues[].code` or `error.data.code`) and `admin_required`.
 - `base_moved` is a boolean on `diff_draft`'s result, not an error code.
 
+### Captured skill instructions (#888)
+
+Run events now optionally carry `runner.skill_revision` metadata; dispatch retains
+the actual instructions in the durable runner ledger. The gateway has no authorized
+exact-revision instruction lookup: `list_snapshots`/`expand(as_of)` are time-based
+and cannot promise the precise revision from this record. Run detail therefore
+shows revision metadata, drift and an explicit unavailable message, with current
+skill navigation unchanged. A future retained-version link must enforce current
+read authorization and verify the exact revision before displaying its body.
+
 ## Inbox eligibility (#889)
 
 `list_inbox.include_diagnostics` closes the missing admission explanation gap.

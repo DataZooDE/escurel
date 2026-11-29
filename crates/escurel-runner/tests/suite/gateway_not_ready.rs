@@ -45,7 +45,7 @@ const EVENT_BODY: &str = r#"{
 
 #[test]
 fn a_trigger_waits_for_a_gateway_that_is_still_booting() {
-    let ledger = tempfile::tempdir().expect("tempdir");
+    let ledger = escurel_test_support::private_tempdir().expect("tempdir");
     let listen = format!("127.0.0.1:{}", free_port());
     // A port with nothing on it: connection refused, which is what a booting
     // gateway looks like from here.

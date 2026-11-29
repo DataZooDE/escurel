@@ -29,6 +29,24 @@ const qa = (el: Element, selector: string) => [...el.shadowRoot!.querySelectorAl
 const text = (element: Element | null) => (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 describe('<escurel-run-detail>', () => {
+  it('renders the captured revision, drift and unavailable retained history explicitly', async () => {
+    const el = await render({
+      ...recordedRunView,
+      skillRevision: {
+        pageId: 'markdown/skills/order.md',
+        version: 'v123',
+        sha256: 'a'.repeat(64),
+      },
+      skillChanged: true,
+      skillRevisionUnavailable: 'Retained instructions are unavailable here.',
+    });
+    const section = q(el, '[aria-label="Skill used"]');
+    expect(text(section)).to.contain('v123');
+    expect(text(section)).to.contain('Skill has changed since this run.');
+    expect(text(section)).to.contain('Retained instructions are unavailable here.');
+    expect(section?.querySelector('button')).to.equal(null);
+  });
+
   it('renders header controls, explains disabled Requeue and posts the exact action', async () => {
     const view: RunView = {
       ...recordedRunView,

@@ -156,7 +156,25 @@ export function buildRunView(runNode: LineageNode | undefined, runEvents: Event[
         ),
       ].join(' — ') || undefined
     : undefined;
+  const revision = runEvents
+    .filter((event) => event.label_skill === 'escurel:run')
+    .map((event) => (event.provenance?.runner as Body | undefined)?.skill_revision)
+    .find((value) => value && typeof value === 'object') as Body | undefined;
+  const pageId = stringValue(revision?.page_id);
+  const sha256 = stringValue(revision?.sha256);
+  const skillRevision =
+    pageId && sha256 && /^[a-f0-9]{64}$/.test(sha256)
+      ? {
+          pageId,
+          sha256,
+          ...(revision?.hash_kind === 'stored_markdown' || revision?.hash_kind === 'effective_skill'
+            ? { hashKind: revision.hash_kind as 'stored_markdown' | 'effective_skill' }
+            : {}),
+          ...(stringValue(revision?.version) ? { version: stringValue(revision?.version) } : {}),
+        }
+      : undefined;
   return {
+    ...(skillRevision ? { skillRevision } : {}),
     runId:
       runNode?.id ??
       runEvents.find((event) => event.label_skill === 'escurel:run' && event.run_id !== null)

@@ -116,7 +116,7 @@ async fn cascaded_beta_event(beta_cascade_target: &str) -> Option<Value> {
 
     // The runner credential must be an admin to claim events (a non-admin runner takes nothing).
     let token = gateway.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env(
         "ESCUREL_RUNNER_LISTEN",

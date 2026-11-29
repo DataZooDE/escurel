@@ -179,12 +179,14 @@ PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p
 
 # The runner, MINTED mode: it signs a token per run, which is what lets the gateway tell which run
 # wrote what, so the thread shows a changeset under its run.
+# Retained skill instructions need an owner-only ledger directory. Leave the dedicated
+# parent absent here: Ledger::open creates it with mode 0700, unlike the shared demo home.
 start_runner() {
   env -u ESCUREL_RUNNER_TOKEN \
     ESCUREL_RUNNER_GATEWAY_URL="$(field gateway_url)" ESCUREL_RUNNER_TENANT="$(field tenant)" \
     ESCUREL_RUNNER_AUTH_ISSUER="$(field issuer_url)" ESCUREL_RUNNER_AUTH_KID="$(field kid)" \
     ESCUREL_RUNNER_AUTH_SIGNING_KEY="$(field signing_key)" ESCUREL_RUNNER_HARNESS="$1" \
-    ESCUREL_RUNNER_LISTEN="127.0.0.1:$PORT" ESCUREL_RUNNER_LEDGER_PATH="$HOME_DIR/ledger.duckdb" \
+    ESCUREL_RUNNER_LISTEN="127.0.0.1:$PORT" ESCUREL_RUNNER_LEDGER_PATH="$HOME_DIR/runner-private/ledger.duckdb" \
     ESCUREL_RUNNER_POLL_INTERVAL=250ms \
     setsid nohup "$RUNNER_BIN" > "$HOME_DIR/runner.log" 2>&1 < /dev/null &
   echo $! > "$HOME_DIR/runner.pid"

@@ -256,7 +256,7 @@ tenant/token can process `/trigger` but deliberately report unready at
 | `ESCUREL_RUNNER_LINT_INTERVAL` | disabled | how often the runner fires the `lint` skill (the scheduled semantic-health pass); a synthetic entry in the schedule loop, kept for compatibility |
 | `ESCUREL_RUNNER_SCHEDULE_TICK` | 30s | how often the runner looks for skills whose `schedule:` window has opened (the worst-case lateness of a scheduled trigger; zero is refused) |
 | `ESCUREL_RUNNER_SCHEDULE_GRACE` | 15m | how long after it opens a `schedule:` window may still fire (catch-up after a restart); an older window is not run late. Zero is refused; below the tick it is raised to the tick |
-| `ESCUREL_RUNNER_LEDGER_PATH` | ./escurel-runner-ledger.duckdb | runner-local durable run ledger (its own DuckDB file; use a path under `/data` in a deployment) |
+| `ESCUREL_RUNNER_LEDGER_PATH` | ./escurel-runner-ledger.duckdb | runner-local durable run ledger with private captured skill instructions. Unix parent must be owner-only (0700), including for the default CWD path; new parent directories are created privately. Use `/data/runner-private/ledger.duckdb` in a deployment, preserving existing ledger/WAL history when migrating |
 | `ESCUREL_RUNNER_HARNESS` | echo | harness adapter: `echo`, `claude`, `codex`, `agy`, `muse`, `gemini`, `gemini-vertex`, `alibaba`, `hetzner`, `openai-compatible`, `delegate` |
 | `ESCUREL_RUNNER_CLAUDE_BIN` | claude | path to the `claude` binary |
 | `ESCUREL_RUNNER_CLAUDE_MODEL` | — | `--model` passed to `claude` |

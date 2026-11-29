@@ -509,7 +509,7 @@ async fn alibaba_runner_end_to_end_reads_the_key_file_and_keeps_it_out_of_logs()
     ])
     .await;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = escurel_test_support::private_tempdir().expect("tempdir");
     let key_file = dir.path().join("alibaba-key");
     std::fs::write(&key_file, format!("{KEY}\n")).expect("key file");
     let log = std::fs::File::create(dir.path().join("runner.log")).expect("log");
@@ -564,7 +564,7 @@ async fn alibaba_runner_end_to_end_reads_the_key_file_and_keeps_it_out_of_logs()
 /// rather than dispatching events it cannot serve.
 #[test]
 fn a_misconfigured_preset_refuses_to_start() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = escurel_test_support::private_tempdir().expect("tempdir");
     for (harness, extra) in [
         // No key file at all.
         ("alibaba", vec![]),

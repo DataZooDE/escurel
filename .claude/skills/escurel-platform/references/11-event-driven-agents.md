@@ -147,7 +147,7 @@ Key settings (full list in `crates/escurel-runner-core/src/config.rs`):
 | `ESCUREL_RUNNER_HARNESS` | `echo` | **`echo` is the default — set `claude`, `gemini`, `alibaba`, … or nothing runs an LLM** |
 | `ESCUREL_RUNNER_CLAUDE_BIN` | `claude` | binary path (or a test stub) |
 | `ESCUREL_RUNNER_POLL_INTERVAL` | `30s` | inbox-poll backstop |
-| `ESCUREL_RUNNER_LEDGER_PATH` | `./escurel-runner-ledger.duckdb` | the runner's durable run ledger (a DuckDB file; a SQLite-era file there is imported once) |
+| `ESCUREL_RUNNER_LEDGER_PATH` | `./escurel-runner-ledger.duckdb` | the runner's durable DuckDB ledger (SQLite-era files are imported once). Unix parent must be owner-only (0700), protecting captured instructions and WAL; new parents are created privately. Use a dedicated runner-private directory, preserving the existing ledger and WAL during migration |
 | `ESCUREL_RUNNER_TAIL_MAX_AGE` | `10m` | how old a review / run-control request may be and still be acted on after a restart; older ones are skipped, not replayed |
 | `ESCUREL_RUNNER_CANCEL_GRACE` | `5s` | on cancel, the wait between SIGTERM and SIGKILL for the harness subprocess |
 | `ESCUREL_RUNNER_HARNESS_ALLOW` | the configured harness | the harness names a manual start may ask for (comma-separated); anything else fails the run closed |
@@ -1091,3 +1091,16 @@ ack. The runner path is unchanged — **runner = event starts a new agent
 run**; **event_subscribe = an open session watching the bus live**.
 `search_subscribe` remains a stub (ACKs `hits: []`; live search push is
 still v1-deferred, issue #355).
+
+#### Captured skill revisions (#888)
+
+A skill run captures its instructions/autonomy together with its execution settings
+before starting. Its automatic attempts use that captured policy; edits apply to
+new runs. Lifecycle provenance optionally carries `runner.skill_revision`
+(`page_id`, `version?`, `sha256`, `hash_kind`) and `runner.predecessor_run_id`. These are metadata,
+not a public prompt: the protected runner ledger retains the body for its lifetime,
+including after explicit retry/requeue. No credentials are retained. Current gateway
+authorization still governs every call. Explicit retry and restart re-drive create
+new run IDs with current behavior; recovery never silently labels old runs pinned.
+VS Code shows the revision and current-skill drift, with retained-body unavailability
+explicit until an authorized exact-revision gateway API exists.

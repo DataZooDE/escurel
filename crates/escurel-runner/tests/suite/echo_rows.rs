@@ -53,7 +53,7 @@ async fn call(p: &EscurelProcess, token: &str, name: &str, args: Value) -> Value
 
 #[tokio::test]
 async fn a_run_over_row_instances_drafts_into_the_markdown_side_and_never_the_row() {
-    let src = tempfile::tempdir().unwrap();
+    let src = escurel_test_support::private_tempdir().unwrap();
     let orders = src.path().join("vbak");
     let suppliers = src.path().join("lfa1");
     std::fs::create_dir_all(&orders).unwrap();
@@ -103,7 +103,7 @@ async fn a_run_over_row_instances_drafts_into_the_markdown_side_and_never_the_ro
 
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())

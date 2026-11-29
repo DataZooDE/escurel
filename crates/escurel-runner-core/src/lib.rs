@@ -58,7 +58,7 @@ pub use live_runs::{
 pub use packager::{
     ALLOWED_TOOLS, Autonomy, CHAT_REQUIRES_RUN_TOKENS, Delegation, PLAN_PARAGRAPH, PackageError,
     REVIEW_TOOLS, RunGrant, TaskContext, WORKFLOW_STEP_TOOLS, bound_page_id, chat_run_token,
-    chat_tools, package, plan_tools,
+    chat_tools, package, package_captured, plan_tools,
 };
 pub use transcript::{
     MAX_RECORDS_PER_RUN, SUMMARY_MAX_CHARS, TranscriptEntry, TranscriptKind, TranscriptRecord,
@@ -85,3 +85,6 @@ pub use workflow::{
     WorkflowDriveOutcome, drive_workflow, operation_has_terminal_status, record_status_best_effort,
     recover_workflows,
 };
+
+mod skill_revision;
+pub use skill_revision::{RunPolicy, SkillInstructions, SkillRevision};

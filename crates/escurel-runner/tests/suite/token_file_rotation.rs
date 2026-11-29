@@ -50,7 +50,7 @@ async fn a_rotated_token_file_is_picked_up_without_a_restart() {
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = escurel_test_support::private_tempdir().unwrap();
     let file = dir.path().join("token");
     std::fs::write(&file, format!("{}\n", refused_bearer("runner:laptop"))).unwrap();
     let mut runner = RunnerProcess::echo(&gw, TENANT).token_file(&file).spawn();

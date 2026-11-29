@@ -479,7 +479,19 @@ export type TranscriptState =
       message: string;
     };
 
+export interface SkillRevisionView {
+  hashKind?: 'stored_markdown' | 'effective_skill';
+  pageId: string;
+  version?: string;
+  sha256: string;
+}
+
 export interface RunView {
+  /** Metadata only; the captured instructions remain in the runner's protected ledger. */
+  skillRevision?: SkillRevisionView;
+  skillChanged?: boolean;
+  skillRevisionUnavailable?: string;
+
   runId: string;
   /** `running | processed | failed | dead_letter | cancelled | planned`. */
   status: string;
@@ -576,7 +588,14 @@ export interface OverviewItem {
 }
 
 export interface OverviewTile {
-  id: 'decisions' | 'agents' | 'attention' | 'open' | 'recent' | `declared:${string}` | `ext:${string}`;
+  id:
+    | 'decisions'
+    | 'agents'
+    | 'attention'
+    | 'open'
+    | 'recent'
+    | `declared:${string}`
+    | `ext:${string}`;
   title: string;
   /** The answer in a sentence: "3 waiting for you", "All clear". */
   headline: string;

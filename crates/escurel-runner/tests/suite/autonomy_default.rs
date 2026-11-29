@@ -69,7 +69,7 @@ async fn run_with(autonomy_line: &str) -> (String, usize) {
         .unwrap()
         .to_owned();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger = tempfile::tempdir().expect("tempdir");
+    let ledger = escurel_test_support::private_tempdir().expect("tempdir");
     let _runner = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_escurel-runner"))
             .env("ESCUREL_RUNNER_LISTEN", &listen)

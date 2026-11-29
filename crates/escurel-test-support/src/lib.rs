@@ -82,3 +82,15 @@ pub use escurel_client::{
     SearchResponse, Skill, StoredQueryColumn, UpdatePageRequest, UpdatePageResponse,
     ValidationIssue, WikilinkParsed,
 };
+
+/// A fixture directory suitable for runner ledgers containing private policy snapshots.
+/// Explicit permissions keep tests independent of the invoking shell's umask.
+pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}

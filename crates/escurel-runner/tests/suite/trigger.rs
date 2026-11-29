@@ -59,7 +59,7 @@ fn sign(secret: &str, body: &[u8]) -> String {
 fn spawn_runner(listen: &str, secret: Option<&str>) -> ChildGuard {
     // One ledger file per runner: DuckDB allows a single writer per file, so
     // two tests sharing the default path would fail the second boot.
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", listen).env(
         "ESCUREL_RUNNER_LEDGER_PATH",

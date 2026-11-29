@@ -26,7 +26,7 @@ fn runner_binary_serves_healthz() {
 
     // One ledger file per runner: DuckDB allows a single writer per file, so
     // two tests sharing the default path would fail the second boot.
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let child = Command::new(env!("CARGO_BIN_EXE_escurel-runner"))
         .env("ESCUREL_RUNNER_LISTEN", &listen)
         .env(
