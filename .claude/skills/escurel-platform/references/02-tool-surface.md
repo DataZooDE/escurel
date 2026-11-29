@@ -285,7 +285,7 @@ instance's **history** once assigned. Workers build chains on this
 | tool | inputs (key ones) | output | what for |
 |---|---|---|---|
 | `capture_event` | `label_skill` (**required** — the label→skill routing key; an unlabelled capture is refused `-32602`), `source`, `mime`, `title`, `body`, `instance_page_id?`, `event_id?`, `provenance?` (may carry a routing requirement, requires {harness?, labels?} — only a runner that satisfies it takes the event, #818; a malformed one is refused -32602, data.code requires_invalid), `kind?` (user by default; system is admin-only run bookkeeping that skips the inbox — see *Event kinds and lineage* in references/11) | the stored `Event` (server mints `event_id`/`at` when empty; carries `kind`, `root_event_id`, `run_id`) | ingest an event; fires the webhook. The server OVERWRITES two provenance keys with its own claims: `captured_by` (your verified token `sub`) and `captured_via` (the principal you are acting for, from the token's `act.sub` — present only for a delegated token such as a runner's per-run agent bearer, and stripped when there is none). Sending either yourself has no effect Event ids starting `write-back:` or `runner-status:` are the gateway's own and are refused (also on `/ingest`). The reserved `escurel:` label namespace is admin-only, with three carve-outs a non-admin may write: `escurel:run-control`, `escurel:review-comment` and `escurel:thread-closed` (see references/11). A run-control body is JSON `{action, run_id?, event_id?, reason?, text?}` with `action` one of `cancel`, `retry`, `inject`, `pause`, `resume`, `requeue`; `inject` steers a LIVE run by sending `text` (non-blank, at most 8 KiB) into its harness session — authorised like `cancel`, answered `injected` / `unsupported` / `not_live`, and recorded as `run:<run_id>:inject:<n>` (references/11, *Controls as events*). |
-| `list_inbox` | `limit`, `cursor?`, `include_system?` | `{events[], next_cursor?, has_more?}` | the tenant's UNPROCESSED `user` events (a worker's poll fallback); `kind: system` rows are hidden unless `include_system`; `next_cursor` is where the page ENDED (pass it back as `cursor` to continue or to tail), `has_more: true` says rows follow, and ONLY a null `next_cursor` means done (ACL filtering legitimately shortens pages; paging until null costs one extra empty call) |
+| `list_inbox` | `limit`, `cursor?`, `include_system?`, `include_diagnostics?` | `{events[], next_cursor?, has_more?, diagnostics?}` | the tenant's UNPROCESSED `user` events (a worker's poll fallback); `kind: system` rows are hidden unless `include_system`; `next_cursor` is where the page ENDED (pass it back as `cursor` to continue or to tail), `has_more: true` says rows follow, and ONLY a null `next_cursor` means done (ACL filtering legitimately shortens pages; paging until null costs one extra empty call) |
 | `assign_event` | `event_id`, `instance_page_id` | ack | mark processed + attach to a page's history |
 | `list_lineage` | `root_event_id`, `include?` (events / runs / drafts / tool_calls), `limit?`, `cursor?` | `{root_event_id, nodes:[{id, type, parent, state, …}], next_cursor?}` | the whole thread under a root event as nodes with parents — events, the runs folded from their `escurel:run` rows, changesets and drafts; fold client-side (see *Reading a lineage* in references/11); a node you may not read is absent with its subtree; paged over the lineage's events, nodes keyed by id |
 | `get_run_tool_calls` | `run_id`, `limit?` (default 100), `after?` (the last call's seq number) | `{run_id, calls[{seq, tool, status, error_code, duration_ms, request_bytes, response_bytes, subject, at, args_summary?, result_summary?}], next_after}` | a run's recorded `/mcp` calls, oldest first — `status` is `ok` \| `rejected` \| `error`, and `error_code` names why for both refusals (a rejected write's first issue code, e.g. `agent_scope_denied`; an error's `data.code`); `args_summary` / `result_summary` (what was asked, what came back or why it failed) are a bounded (2 KB), redacted summary, absent when the gateway runs `ESCUREL_TOOLCALL_DETAIL=off` or the call predates them; a run you may not read, or none, answers empty (see *A run's tool calls* in references/11) |
@@ -622,3 +622,20 @@ of the normal app surface — see `references/08` and `references/10`.
   write `autonomy: auto` for itself). **Only a person promotes**: `promote_draft` / `promote_changeset`
   answer `promote_requires_human` to any run token (propose, then leave it in Awaiting You); a machine may
   `discard_draft` only what its own run proposed. `mint_agent_token` never carries `escurel:admin`.
+
+### Inbox admission evidence (#889)
+
+`list_inbox {include_diagnostics: true}` returns at most 100 events and a
+`diagnostics: {checked_at, complete, events: {<event_id>: {state, reason, skill_page_id?}}}` snapshot.
+The ordinary cursor still pages the whole inbox. Evidence is read-only and
+uses the existing skill + event `Requires` conjunction and runtime probes.
+States are `claimed`, `eligible` (capabilities match; pickup is not promised),
+`requirements_unmet`, `incomplete`, or `unavailable`. An absent snapshot means
+an older gateway. Claims reveal no holder identity in this surface.
+Runtime inspection is capped at 100 registrations. Only admin visibility with
+an untruncated fleet can establish completeness; other callers never learn
+whether hidden runners exist. Stale/unknown registrations cannot establish
+current eligibility or a definitive negative result. No events or durable
+status changes are written by this read.
+
+`skill_page_id` links only a caller-readable skill; hidden/missing skills have no link.

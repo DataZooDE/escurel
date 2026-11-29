@@ -102,6 +102,9 @@ pub struct ReportRunnerStatusResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ListInboxRequest {
+    /// Include a bounded, read-only admission snapshot (caps the page at 100).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_diagnostics: bool,
     pub limit: u32,
     /// Resume cursor from a previous page's `next_cursor`. Empty = first page.
     pub cursor: String,
@@ -109,9 +112,31 @@ pub struct ListInboxRequest {
     pub include_system: bool,
 }
 
+/// Derived admission evidence; never a durable workflow status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct InboxDiagnostics {
+    pub checked_at: String,
+    pub complete: bool,
+    pub events: std::collections::BTreeMap<String, InboxEligibility>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct InboxEligibility {
+    /// Present only when the caller can read the skill catalogue entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_page_id: Option<String>,
+    pub state: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ListInboxResponse {
+    /// Optional on older gateways and when not requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<InboxDiagnostics>,
     pub events: Vec<Event>,
     /// Where THIS page ended (present iff the page is non-empty, full or
     /// not): pass it back as `cursor` to continue, or poll from it to

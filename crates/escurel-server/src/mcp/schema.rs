@@ -1169,6 +1169,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
                     "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." },
+                    "include_diagnostics": { "type": "boolean", "description": "Read-only admission evidence for this page (caps the page at 100 events). Default false." },
                     "include_system": { "type": "boolean", "description": "Also list `kind: system` rows. Default false." }
                 }
             }),
@@ -2648,6 +2649,7 @@ fn output_schema_for(name: &str) -> Option<Value> {
             "block_changes": { "type": "array", "description": "[{anchor, kind, preview}] — preview is the PROPOSED text" }
         })),
         "list_inbox" | "list_events" => obj(json!({
+            "diagnostics": { "type": "object", "description": "Optional list_inbox admission snapshot: checked_at, complete, events keyed by event id with state and reason" },
             "events": { "type": "array" },
             "claim": { "type": "object", "description": "list_events{event_id} only: the live claim lease {holder, expires_at}; absent when nobody holds one" },
             "next_cursor": { "type": "string", "description": "where this page ENDED (present iff the page is non-empty): pass it back as `cursor` to continue or to tail; null = done" },
