@@ -407,6 +407,33 @@ pub(super) async fn tool_create_draft(
 ) -> Result<Value, JsonRpcError> {
     let content_given = args.get("content").is_some_and(|c| !c.is_null());
     let mut a: CreateDraftArgs = parse_args(args, "create_draft")?;
+    if caller.run_id.is_none() && state.role_tools.requires_run(caller.token_groups) {
+        return Ok(json!({"ok": false, "issues": [{
+            "severity": "error", "code": "run_required", "location": "run_id",
+            "message": "this role must use a signed run token to create a draft"
+        }]}));
+    }
+    // Only the stored event lineage and signed token can bind a proposal to a request.
+    // Use one refusal for absent, unrelated and missing-root events (no existence oracle).
+    if caller.run_id.is_some()
+        && let Some(event_id) = a.event_id.as_deref()
+    {
+        let belongs = if let Some(root) = caller.root_event_id.filter(|r| !r.is_empty()) {
+            indexer
+                .get_event(event_id)
+                .await
+                .map_err(|e| JsonRpcError::internal(format!("create_draft event lineage: {e}")))?
+                .is_some_and(|e| e.event_id == root || e.root_event_id.as_deref() == Some(root))
+        } else {
+            false
+        };
+        if !belongs {
+            return Ok(json!({"ok": false, "issues": [{
+                "severity": "error", "code": "event_outside_run", "location": "event_id",
+                "message": "the event is not in this run's lineage"
+            }]}));
+        }
+    }
     let _lease_gate = match lease_gate(state, indexer, a.lease.as_ref()).await {
         Ok(g) => g,
         Err(refusal) => return Ok(refusal),

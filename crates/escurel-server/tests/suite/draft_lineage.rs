@@ -23,9 +23,13 @@ fn sha(s: &str) -> String {
 }
 
 async fn start() -> EscurelProcess {
+    start_with(ConfigOverrides::default()).await
+}
+
+async fn start_with(config_overrides: ConfigOverrides) -> EscurelProcess {
     let p = EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
-        config_overrides: ConfigOverrides::default(),
+        config_overrides,
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
@@ -138,4 +142,144 @@ async fn list_changesets_and_diff_draft_expose_run_lineage() {
     assert_eq!(diff["ok"], true, "{diff}");
     assert_eq!(diff["run_id"], RUN, "{diff}");
     assert_eq!(diff["root_event_id"], ROOT, "{diff}");
+}
+
+#[tokio::test]
+async fn a_run_draft_refuses_an_event_from_another_root_or_an_unknown_event() {
+    let p = start().await;
+    p.capture_run_roots(TENANT, "test:other", &["other-root"])
+        .await;
+    let agent = p.mint_token_for_run(TENANT, Role::Agent, "agent:note", RUN, ROOT);
+    for event in ["other-root", "missing-event"] {
+        let mut args = draft_args("must not be stored");
+        args["event_id"] = json!(event);
+        let result = call(&p, &agent, "create_draft", args).await;
+        assert_eq!(result["ok"], false, "event {event}: {result}");
+        assert_eq!(result["issues"][0]["code"], "event_outside_run", "{result}");
+    }
+    let listed = call(&p, &agent, "list_drafts", json!({})).await;
+    assert_eq!(
+        listed["drafts"],
+        json!([]),
+        "no refused draft is persisted: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_draft_accepts_its_root_and_a_stored_descendant() {
+    let p = start().await;
+    let admin = p.mint_token(TENANT, Role::Admin);
+    let agent = p.mint_token_for_run(TENANT, Role::Agent, "agent:note", RUN, ROOT);
+    call(
+        &p,
+        &agent,
+        "capture_event",
+        json!({
+            "event_id": "child-event", "label_skill": "note", "title": "child",
+            "provenance": {"runner": {"root_event_id": ROOT}}
+        }),
+    )
+    .await;
+    let child = call(
+        &p,
+        &admin,
+        "list_events",
+        json!({"event_id": "child-event"}),
+    )
+    .await;
+    assert_eq!(child["events"][0]["root_event_id"], ROOT, "{child}");
+    for event in [ROOT, "child-event"] {
+        let mut args = draft_args(event);
+        args["event_id"] = json!(event);
+        let result = call(&p, &agent, "create_draft", args).await;
+        assert_eq!(result["ok"], true, "event {event}: {result}");
+        assert_eq!(result["draft"]["event_id"], event, "{result}");
+        let discarded = call(
+            &p,
+            &agent,
+            "discard_draft",
+            json!({
+                "draft_id": result["draft"]["draft_id"], "reason": "next case"
+            }),
+        )
+        .await;
+        assert_eq!(discarded["ok"], true, "{discarded}");
+    }
+}
+
+#[tokio::test]
+async fn a_configured_role_requires_a_signed_run_to_propose_a_draft() {
+    let p = start_with(ConfigOverrides {
+        role_requires_run: Some("app:worker".to_owned()),
+        ..Default::default()
+    })
+    .await;
+    let ordinary = p.mint_token_with_groups(TENANT, "worker", &["app:worker"], false);
+    let mut unbound = draft_args("unbound");
+    unbound["run_id"] = json!(RUN);
+    unbound["root_event_id"] = json!(ROOT);
+    unbound["event_id"] = json!(ROOT);
+    let spoofed = call(&p, &ordinary, "create_draft", unbound).await;
+    assert_eq!(
+        spoofed["issues"][0]["code"], "invalid_argument",
+        "{spoofed}"
+    );
+    let refused = call(&p, &ordinary, "create_draft", draft_args("unbound")).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["issues"][0]["code"], "run_required", "{refused}");
+
+    // An ordinary role remains unaffected; this is not a global ban on personal drafts.
+    let human = p.mint_token(TENANT, Role::Agent);
+    let personal = call(&p, &human, "create_draft", draft_args("personal")).await;
+    assert_eq!(personal["ok"], true, "{personal}");
+    assert_eq!(
+        call(
+            &p,
+            &human,
+            "discard_draft",
+            json!({
+                "draft_id": personal["draft"]["draft_id"]
+            })
+        )
+        .await["ok"],
+        true
+    );
+    // Same role, with verified run claims: a successful draft retains the root's requester.
+    let agent = p.mint_token_for_run(TENANT, Role::Agent, "agent:worker", RUN, ROOT);
+    let agent = p.resign_token_with_claim(&agent, "roles", json!(["app:worker"]));
+    let mut args = draft_args("bound");
+    args["event_id"] = json!(ROOT);
+    let created = call(&p, &agent, "create_draft", args).await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["draft"]["run_id"], RUN, "{created}");
+    assert_eq!(
+        created["draft"]["requested_by"], "test:requester",
+        "{created}"
+    );
+}
+
+#[tokio::test]
+async fn a_required_run_role_cannot_mint_its_own_workbench_run() {
+    let p = start_with(ConfigOverrides {
+        signing: true,
+        role_requires_run: Some("app:worker".to_owned()),
+        ..Default::default()
+    })
+    .await;
+    let token = p.mint_token_with_groups(TENANT, "worker", &["app:worker"], false);
+    let body: Value = reqwest::Client::new()
+        .post(p.mcp_url())
+        .bearer_auth(token)
+        .json(
+            &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                "name":"mint_agent_token", "arguments":{"skill":"note", "root_event_id":ROOT}
+            }}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["error"]["data"]["code"], "run_required", "{body}");
 }

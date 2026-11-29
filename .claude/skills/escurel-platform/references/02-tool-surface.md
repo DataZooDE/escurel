@@ -256,6 +256,11 @@ Three properties are worth relying on:
 A draft already decided answers `{code: already_decided}` naming which
 decision was taken — deciding twice is not expressible.
 
+Run-bound drafts accept `event_id` only for the signed root or a stored descendant
+(`event_outside_run` otherwise). Operators can require run tokens per service role
+with `ESCUREL_AUTH_ROLE_REQUIRES_RUN`. See [auth and tenancy](08-auth-and-tenancy.md)
+for `run_required`, mint restrictions, and the limits of this draft policy.
+
 **Every transition is on the bus.** `create_draft`, `promote_draft`,
 `discard_draft`, `promote_changeset` and `discard_changeset` each publish
 an `escurel:review` system event on the target page (`draft-created`,
