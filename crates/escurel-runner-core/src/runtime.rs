@@ -338,12 +338,15 @@ impl RuntimeGate {
         }
     }
 
-    /// Whether this runner is effectively alone: no labels and not exclusive,
+    /// Whether this runner is effectively alone: no operator routing labels and not exclusive,
     /// so no other runtime exists to route work to instead. Only such a
     /// runner may keep an undecidable webhook trigger on its ledger (#440).
     #[must_use]
     pub fn is_lone(&self) -> bool {
-        self.labels.is_empty() && !self.exclusive
+        !self.exclusive
+            && self.labels.iter().all(|label| {
+                label == "escurel:skill-improvement-v1" || label.starts_with("ledger:")
+            })
     }
 
     /// The claim lease this gate asks for.
@@ -1037,6 +1040,33 @@ mod tests {
     /// A gateway that does not answer (here: a closed port, a real
     /// connection refusal) is not a gateway that has no leases: two runners
     /// would both start the event. The claim is retried next poll.
+    #[test]
+    fn automatic_identity_labels_preserve_lone_runner_gateway_waiting() {
+        let gate = || {
+            RuntimeGate::new(
+                "runner",
+                Some("svc"),
+                vec!["echo".into()],
+                vec![
+                    "escurel:skill-improvement-v1".into(),
+                    "ledger:stable-id".into(),
+                ],
+                Duration::from_secs(60),
+            )
+        };
+        assert!(
+            gate().is_lone(),
+            "automatic capabilities do not opt into distributed routing"
+        );
+        assert!(!gate().exclusive(true).is_lone());
+        let mut located = gate();
+        located.labels.push("site:hq".into());
+        assert!(
+            !located.is_lone(),
+            "explicit routing labels still prevent undecidable admission"
+        );
+    }
+
     #[tokio::test]
     async fn a_claim_the_gateway_never_answered_is_retried_not_taken() {
         let closed = {

@@ -267,8 +267,30 @@ async fn work_goes_only_to_the_runtime_that_can_take_it_and_a_dead_one_goes_stal
             .filter(|r| r["status"] == "online")
     })
     .await;
-    assert_eq!(rt_a["labels"], json!(["site:hq"]), "{rt_a}");
-    assert_eq!(rt_b["labels"], json!(["site:muc", "has:sap-gui"]), "{rt_b}");
+    for (runtime, explicit) in [
+        (&rt_a, vec!["site:hq"]),
+        (&rt_b, vec!["site:muc", "has:sap-gui"]),
+    ] {
+        let labels = runtime["labels"].as_array().unwrap();
+        assert_eq!(labels.len(), explicit.len() + 2, "{runtime}");
+        for label in explicit {
+            assert!(labels.contains(&json!(label)), "{runtime}");
+        }
+        assert!(
+            labels.contains(&json!("escurel:skill-improvement-v1")),
+            "{runtime}"
+        );
+        let identity = runtime["claim_holder"]
+            .as_str()
+            .unwrap()
+            .split_once('#')
+            .unwrap()
+            .1;
+        assert!(
+            labels.contains(&json!(format!("ledger:{identity}"))),
+            "{runtime}"
+        );
+    }
     let names = |rt: &Value| -> Vec<String> {
         rt["harnesses"]
             .as_array()
