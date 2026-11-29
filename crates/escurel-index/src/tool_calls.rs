@@ -27,6 +27,8 @@ pub struct NewToolCall {
     pub args_summary: Option<String>,
     /// A bounded, redacted summary of the result or the failure's reason.
     pub result_summary: Option<String>,
+    /// Structured output reference; absent for legacy and non-mutating calls.
+    pub output_json: Option<String>,
 }
 
 /// One recorded call.
@@ -44,6 +46,8 @@ pub struct ToolCallRow {
     pub subject: String,
     pub args_summary: Option<String>,
     pub result_summary: Option<String>,
+    /// Structured output reference; absent for legacy and non-mutating calls.
+    pub output_json: Option<String>,
     /// RFC 3339, seconds.
     pub at: String,
 }
@@ -83,8 +87,8 @@ impl Indexer {
         conn.execute(
             "INSERT INTO run_tool_calls \
              (seq, run_id, root_event_id, tool, status, error_code, duration_ms, \
-              request_bytes, response_bytes, subject, args_summary, result_summary) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              request_bytes, response_bytes, subject, args_summary, result_summary, output_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 seq,
                 call.run_id,
@@ -98,6 +102,7 @@ impl Indexer {
                 call.subject,
                 call.args_summary,
                 call.result_summary,
+                call.output_json,
             ],
         )?;
         Ok(seq)
@@ -156,7 +161,7 @@ impl Indexer {
         let mut stmt = conn.prepare(
             "SELECT seq, run_id, root_event_id, tool, status, error_code, duration_ms, \
                     request_bytes, response_bytes, subject, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), \
-                    args_summary, result_summary \
+                    args_summary, result_summary, output_json \
              FROM run_tool_calls WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?",
         )?;
         let mut rows: Vec<ToolCallRow> = stmt
@@ -177,6 +182,7 @@ impl Indexer {
                         at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                         args_summary: r.get(11)?,
                         result_summary: r.get(12)?,
+                        output_json: r.get(13)?,
                     })
                 },
             )?

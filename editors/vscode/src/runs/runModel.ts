@@ -221,6 +221,7 @@ function callRow(call: GetRunToolCallsResponse['calls'][number]): ToolCallRow {
     },
     at: toIsoUtc(call.at) ?? call.at,
     ...summaryFields(call),
+    ...outputField(call),
   };
 }
 
@@ -235,7 +236,7 @@ export function mergeToolCallPage(view: RunView, page: GetRunToolCallsResponse):
   const furthest = view.calls.reduce((max, call) => Math.max(max, call.seq), 0);
   const calls = new Map(view.calls.map((call) => [call.seq, call]));
   for (const call of page.calls) {
-    if (!calls.has(call.seq)) calls.set(call.seq, callRow(call));
+    calls.set(call.seq, callRow(call));
   }
   const pageReach = page.calls.reduce((max, call) => Math.max(max, call.seq), 0);
   return {
@@ -247,5 +248,25 @@ export function mergeToolCallPage(view: RunView, page: GetRunToolCallsResponse):
         : pageReach >= furthest
           ? page.next_after
           : view.nextAfter,
+  };
+}
+
+/** Structured gateway evidence only; summaries and transcripts never establish an output. */
+function outputField(call: GetRunToolCallsResponse['calls'][number]): Pick<ToolCallRow, 'output'> {
+  const o = call.output;
+  if (!o || !['committed', 'proposed', 'discarded', 'unconfirmed'].includes(o.disposition))
+    return {};
+  return {
+    output: {
+      disposition: o.disposition,
+      ...(typeof o.branch === 'string' ? { branch: cleanText(o.branch, 400) } : {}),
+      ...(typeof o.base_page_id === 'string'
+        ? { basePageId: cleanText(o.base_page_id, 2048) }
+        : {}),
+      ...(o.current_unavailable === true ? { currentUnavailable: true } : {}),
+      ...(typeof o.page_id === 'string' ? { pageId: cleanText(o.page_id, 2048) } : {}),
+      ...(typeof o.version === 'string' ? { version: cleanText(o.version, 400) } : {}),
+      ...(typeof o.draft_id === 'string' ? { draftId: cleanText(o.draft_id, 400) } : {}),
+    },
   };
 }

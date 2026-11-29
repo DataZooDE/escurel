@@ -236,6 +236,9 @@ pub struct GetRunToolCallsRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RunToolCall {
+    /// Structured result evidence, filtered by current page/draft ACL. Absent on older gateways.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<RunOutput>,
     pub seq: i64,
     pub tool: String,
     /// `ok` | `rejected` (the gateway answered `ok: false`) | `error` (a
@@ -263,10 +266,34 @@ pub struct RunToolCall {
     pub result_summary: Option<String>,
 }
 
+/// A reference to a recorded write, never inferred from text summaries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunOutput {
+    /// Original evidence remains, but current state/permissions cannot be resolved; identifiers are omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_unavailable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_page_id: Option<String>,
+    /// `committed` | `proposed` | `discarded` | `unconfirmed`.
+    pub disposition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+}
+
 /// `get_run_tool_calls` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GetRunToolCallsResponse {
+    /// Recording is best-effort: `partial` never asserts that missing records mean no changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<String>,
     pub run_id: String,
     pub calls: Vec<RunToolCall>,
     #[serde(deserialize_with = "null_as_default")]

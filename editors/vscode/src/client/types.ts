@@ -455,7 +455,18 @@ export interface GetRunToolCallsRequest {
   after?: number;
 }
 
+export interface RunOutput {
+  branch?: string;
+  base_page_id?: string;
+  current_unavailable?: boolean;
+  disposition: 'committed' | 'proposed' | 'discarded' | 'unconfirmed';
+  page_id?: string;
+  version?: string;
+  draft_id?: string;
+}
+
 export interface RunToolCall {
+  output?: RunOutput;
   seq: number;
   tool: string;
   status: 'ok' | 'rejected' | 'error' | string;
@@ -472,6 +483,7 @@ export interface RunToolCall {
 }
 
 export interface GetRunToolCallsResponse {
+  coverage?: 'partial';
   run_id: string;
   calls: RunToolCall[];
   next_after: number | null;

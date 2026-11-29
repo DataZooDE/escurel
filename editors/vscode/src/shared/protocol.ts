@@ -423,7 +423,18 @@ export interface PlanStep {
   status: 'pending' | 'in_progress' | 'completed' | 'blocked';
 }
 
+export interface RunOutput {
+  branch?: string;
+  basePageId?: string;
+  currentUnavailable?: boolean;
+  disposition: 'committed' | 'proposed' | 'discarded' | 'unconfirmed';
+  pageId?: string;
+  version?: string;
+  draftId?: string;
+}
+
 export interface ToolCallRow {
+  output?: RunOutput;
   seq: number;
   tool: string;
   status: 'ok' | 'error' | 'rejected' | string;
@@ -542,6 +553,7 @@ export type RunHostToWebview =
   | { type: 'steer-result'; sent: boolean; message: string };
 
 export type RunWebviewToHost =
+  | { type: 'open-output'; seq: number }
   | { type: 'ready' }
   | { type: 'load-more-calls'; after: number }
   | { type: 'open-page'; pageId: string }
@@ -576,7 +588,14 @@ export interface OverviewItem {
 }
 
 export interface OverviewTile {
-  id: 'decisions' | 'agents' | 'attention' | 'open' | 'recent' | `declared:${string}` | `ext:${string}`;
+  id:
+    | 'decisions'
+    | 'agents'
+    | 'attention'
+    | 'open'
+    | 'recent'
+    | `declared:${string}`
+    | `ext:${string}`;
   title: string;
   /** The answer in a sentence: "3 waiting for you", "All clear". */
   headline: string;

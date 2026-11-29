@@ -255,6 +255,7 @@ export class RunController implements vscode.Disposable {
         }
         case 'run-control':
         case 'view-skill':
+        case 'open-output':
           return void this.handleWebviewMessage(runId, m);
         case 'load-transcript':
           post({ type: 'run-transcript', state: { status: 'loading' } });

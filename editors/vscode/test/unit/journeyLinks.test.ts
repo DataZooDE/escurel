@@ -120,3 +120,7 @@ describe('resolveNodeLink', () => {
     expect(resolveNodeLink(view, root, kind('run').id, 'delete' as never)).toBeUndefined();
   });
 });
+
+it('the thread offers the existing run route for output evidence', () => {
+  expect(nodeLinks(kind('run'), root)).toContainEqual({ id: 'run', label: 'Open run and outputs' });
+});

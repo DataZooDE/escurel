@@ -24,7 +24,10 @@ export function nodeLinks(node: ThreadNode, rootEventId: string): NodeLink[] {
   }
   // The run behind a node: a run's own detail, or the run that proposed or wrote a change.
   if (node.kind === 'run' || ((node.kind === 'changeset' || node.kind === 'draft') && node.runId)) {
-    links.push({ id: 'run', label: node.kind === 'run' ? 'Open run' : 'Open the run behind it' });
+    links.push({
+      id: 'run',
+      label: node.kind === 'run' ? 'Open run and outputs' : 'Open the run behind it',
+    });
   }
   if (node.kind === 'run' || (node.kind === 'event' && node.id !== rootEventId)) {
     links.push({ id: 'thread', label: 'Open thread' });
