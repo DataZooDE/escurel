@@ -36,3 +36,10 @@ and cannot promise the precise revision from this record. Run detail therefore
 shows revision metadata, drift and an explicit unavailable message, with current
 skill navigation unchanged. A future retained-version link must enforce current
 read authorization and verify the exact revision before displaying its body.
+
+## Inbox eligibility (#889)
+
+`list_inbox.include_diagnostics` closes the missing admission explanation gap.
+Older gateways omit `diagnostics`; Inbox explicitly labels that unavailable.
+The bounded snapshot uses gateway ACLs and the runner's existing `Requires`
+predicate. It reports incomplete evidence instead of exposing hidden runtimes.

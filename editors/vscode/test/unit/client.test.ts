@@ -196,3 +196,16 @@ describe('refusalFor validate', () => {
     expect(refusalFor('expand', { structuredContent: { page: null } })).toBeUndefined();
   });
 });
+
+
+describe('older inbox gateways', () => {
+  it('retries without the optional diagnostic flag and leaves evidence unavailable', async () => {
+    const before = gw.calls.length;
+    const page = await client.listInbox({ limit: 100, include_diagnostics: true });
+    expect(page.events.length).toBeGreaterThan(0);
+    expect(page.diagnostics).toBeUndefined();
+    const calls = gw.calls.slice(before).filter((c) => c.name === 'list_inbox');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.arguments).toEqual({ limit: 100 });
+  });
+});

@@ -21,7 +21,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use escurel_index::{AclCaller, Indexer};
-use escurel_types::runtime::{RUNTIME_SKILL, RuntimeHarness, RuntimeInfo};
+use escurel_types::runtime::{RUNTIME_SKILL, Requires, RuntimeHarness, RuntimeInfo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -197,13 +197,27 @@ pub(super) async fn tool_list_runtimes(
     indexer: &Indexer,
     caller: AclCaller<'_>,
 ) -> Result<Value, JsonRpcError> {
+    let mut result = runtime_snapshot(indexer, caller, None).await?;
+    result
+        .as_object_mut()
+        .expect("snapshot is an object")
+        .remove("complete");
+    Ok(result)
+}
+
+async fn runtime_snapshot(
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    limit: Option<usize>,
+) -> Result<Value, JsonRpcError> {
     let instances = indexer
-        .list_instances(RUNTIME_SKILL, None, None, None, None, None)
+        .list_instances(RUNTIME_SKILL, None, limit.map(|n| n + 1), None, None, None)
         .await
         .map_err(|e| JsonRpcError::internal(format!("list_runtimes: {e}")))?;
+    let complete = caller.is_admin && limit.is_none_or(|n| instances.len() <= n);
     let now = now_ms();
     let mut runtimes = Vec::with_capacity(instances.len());
-    for i in instances {
+    for i in instances.into_iter().take(limit.unwrap_or(usize::MAX)) {
         if !indexer
             .may_read_instance(&caller, &i.skill, &i.frontmatter)
             .await
@@ -268,5 +282,116 @@ pub(super) async fn tool_list_runtimes(
         runtimes.push(info);
     }
     runtimes.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
-    Ok(json!({ "runtimes": runtimes }))
+    Ok(json!({ "runtimes": runtimes, "complete": complete }))
+}
+
+/// Admission evidence for one already ACL-filtered inbox page. No identifiers,
+/// counts, or labels from hidden runtimes are exposed, including through completeness.
+pub(super) async fn inbox_diagnostics(
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    claims: &EventClaims,
+    events: &[escurel_index::EventInfo],
+) -> Value {
+    let checked_at = rfc3339_ms(now_ms());
+    let fleet = runtime_snapshot(indexer, caller, Some(100)).await;
+    let skills = match indexer.list_skills().await {
+        Ok(all) => indexer.filter_readable_skills(&caller, all).await.ok(),
+        Err(_) => None,
+    };
+    let runtimes: Option<Vec<RuntimeInfo>> = fleet
+        .as_ref()
+        .ok()
+        .and_then(|v| serde_json::from_value(v["runtimes"].clone()).ok());
+    let complete = fleet.as_ref().is_ok_and(|v| v["complete"] == true)
+        && skills.is_some()
+        && runtimes.as_ref().is_some_and(|rs| {
+            rs.iter()
+                .all(|r| matches!(r.status.as_str(), "online" | "stopped"))
+        });
+    let mut rows = serde_json::Map::new();
+    for event in events {
+        let skill = skills
+            .as_ref()
+            .and_then(|ss| ss.iter().find(|s| s.id == event.label_skill));
+        let claim = claims.live(&event.event_id, now_ms());
+        let (state, reason) = if claim.as_ref().is_ok_and(Option::is_some) {
+            (
+                "claimed",
+                "A runner holds a live claim; awaiting its result".to_owned(),
+            )
+        } else if claim.is_err() || runtimes.is_none() || skills.is_none() {
+            (
+                "unavailable",
+                "Admission diagnostics are unavailable".to_owned(),
+            )
+        } else if skill.is_some() || caller.is_admin {
+            let requires = skill
+                .and_then(|s| s.requires.clone())
+                .unwrap_or_default()
+                .and(Requires::declared(event.provenance.get("requires")));
+            let matches = runtimes.as_ref().is_some_and(|rs| {
+                rs.iter().any(|r| {
+                    let available: Vec<&str> = r
+                        .harnesses
+                        .iter()
+                        .filter(|h| h.available)
+                        .map(|h| h.name.as_str())
+                        .collect();
+                    r.status == "online" && requires.satisfied_by(&available, &r.labels)
+                })
+            });
+            if requires.invalid {
+                (
+                    "requirements_unmet",
+                    "Skill and event requirements are invalid or conflict".to_owned(),
+                )
+            } else if matches {
+                ("eligible", "A visible online runtime meets the requirements; pickup depends on capacity and dispatch policy".to_owned())
+            } else if complete {
+                // Only caller-visible requirements; cap text independently of the event body.
+                let harness: String = requires
+                    .harness
+                    .as_deref()
+                    .unwrap_or("any available harness")
+                    .chars()
+                    .take(80)
+                    .collect();
+                let mut labels = requires
+                    .labels
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if requires.labels.len() > 8 {
+                    labels.push_str(", …");
+                }
+                if labels.is_empty() {
+                    labels.push_str("none");
+                }
+                let reason = format!(
+                    "No online runtime meets required harness: {harness}; labels: {labels}"
+                );
+                ("requirements_unmet", reason)
+            } else {
+                (
+                    "incomplete",
+                    "No match in visible current evidence; other runtimes may be eligible"
+                        .to_owned(),
+                )
+            }
+        } else {
+            (
+                "unavailable",
+                "Skill requirements are unavailable".to_owned(),
+            )
+        };
+        let mut row = json!({"state": state, "reason": reason});
+        if let Some(skill) = skill {
+            row["skill_page_id"] = json!(format!("markdown/skills/{}.md", skill.id));
+        }
+        rows.insert(event.event_id.clone(), row);
+    }
+    json!({"checked_at": checked_at, "complete": complete, "events": rows})
 }

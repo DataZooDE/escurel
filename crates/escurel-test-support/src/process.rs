@@ -50,6 +50,8 @@ pub struct ConfigOverrides {
     /// Service roles and their allowed tools, in the `ESCUREL_AUTH_ROLE_TOOLS` syntax
     /// (`role=tool,tool;role=tool`). `None` → no restricted role.
     pub role_tools: Option<String>,
+    /// Roles whose draft calls require a signed run (`ESCUREL_AUTH_ROLE_REQUIRES_RUN`).
+    pub role_requires_run: Option<String>,
     /// `ESCUREL_SKILL_ADMIN_GROUPS` (`None` = the product default, `escurel:admin` only).
     pub skill_admin_groups: Option<String>,
     /// What a run's recorded tool calls keep beyond sizes. `None` → the
@@ -536,7 +538,9 @@ impl EscurelProcess {
                     escurel_server::role_gate::RoleTools::parse(raw)
                         .expect("ConfigOverrides.role_tools")
                 })
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .with_required_runs(overrides.role_requires_run.as_deref().unwrap_or_default())
+                .expect("ConfigOverrides.role_requires_run"),
             bridge_chat_skill: escurel_types::bridge::DEFAULT_CHAT_SKILL.to_owned(),
             toolcall_detail: overrides.toolcall_detail.unwrap_or_default(),
             autonomy_lint: overrides.autonomy_lint.unwrap_or_default(),

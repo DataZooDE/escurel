@@ -318,6 +318,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "role value (in the admin role claim) marking a chat BRIDGE service credential. Ignored on a machine token. The runner reads it too, and never mints it into a person's run token",
     },
     ConfigKey {
+        name: "ESCUREL_AUTH_ROLE_REQUIRES_RUN",
+        component: "Server",
+        default: "—",
+        doc: "comma-separated service roles whose `create_draft` calls require a signed run token (`run_required` otherwise); matches verified groups like ROLE_TOOLS, defaults to no requirement, and grants no tools or page access. Self-minting agent/workbench tokens is refused; use the runner. Direct writes are not governed by this draft policy. Reserved roles are refused at boot",
+    },
+    ConfigKey {
         name: "ESCUREL_AUTH_ROLE_TOOLS",
         component: "Server",
         default: "—",

@@ -6,6 +6,7 @@ import { uriForPage } from '../fs/provider';
 import { log } from '../log';
 import { decorateRows, emptyInboxMessage, type InboxDecoratorRegistry } from '../api/inbox';
 import { buildInboxRows, type InboxRow } from './inboxModel';
+import { VisibleTicker } from './visibleTicker';
 
 export interface ErrorRow {
   kind: 'error';
@@ -48,7 +49,10 @@ export class InboxTree implements vscode.TreeDataProvider<Node> {
       showCollapseAll: false,
     });
     tree.attach(view);
-    context.subscriptions.push(view);
+    const ticker = new VisibleTicker(15_000, () => tree.refresh());
+    ticker.setVisible(view.visible);
+    context.subscriptions.push(view, ticker,
+      view.onDidChangeVisibility((e) => ticker.setVisible(e.visible)));
     // A decorator that appears or goes while the view is open changes what it shows.
     if (decorators) context.subscriptions.push(decorators.onDidChange(() => tree.refresh()));
     return tree;
@@ -63,7 +67,18 @@ export class InboxTree implements vscode.TreeDataProvider<Node> {
       case 'event': {
         const item = new vscode.TreeItem(n.label, vscode.TreeItemCollapsibleState.None);
         item.description = n.description;
-        item.tooltip = n.tooltip;
+        const tooltip = new vscode.MarkdownString();
+        tooltip.appendText(n.tooltip);
+        tooltip.appendMarkdown('\n\n[Inspect runtimes](command:escurel.runtimes.focus)');
+        const enabledCommands = ['escurel.runtimes.focus'];
+        if (n.skillPageId) {
+          const args = encodeURIComponent(JSON.stringify([n.skillPageId]))
+            .replace(/\(/g, '%28').replace(/\)/g, '%29');
+          tooltip.appendMarkdown(` · [Open skill](command:escurel.openPage?${args})`);
+          enabledCommands.push('escurel.openPage');
+        }
+        tooltip.isTrusted = { enabledCommands };
+        item.tooltip = tooltip;
         item.iconPath =
           n.status === 'answered' || n.status === 'done'
             ? new vscode.ThemeIcon('check')
@@ -96,14 +111,15 @@ export class InboxTree implements vscode.TreeDataProvider<Node> {
   async getChildren(n?: Node): Promise<Node[]> {
     try {
       if (!n) {
-        const page = await this.client().listInbox();
+        const page = await this.client().listInbox({ limit: 100, include_diagnostics: true });
         await vscode.commands.executeCommand('setContext', 'escurel.connected', true);
         await vscode.commands.executeCommand('setContext', 'escurel.connectionState', 'ok');
-        const plain = buildInboxRows(page.events);
+        const more = page.has_more ? `Showing ${page.events.length} events; more events are available in the inbox.` : undefined;
+        const plain = buildInboxRows(page.events, Date.now(), page.diagnostics);
         if (!this.decorators?.size) {
           if (this.view) {
             this.view.badge = undefined;
-            this.view.message = undefined;
+            this.view.message = more;
           }
           return plain;
         }
@@ -112,7 +128,7 @@ export class InboxTree implements vscode.TreeDataProvider<Node> {
         if (this.view) {
           this.view.badge = open ? { value: open, tooltip: `${open} open` } : undefined;
           this.view.message = decorated.rows.length
-            ? undefined
+            ? more
             : emptyInboxMessage(this.decorators, this.language());
         }
         return decorated.rows;
