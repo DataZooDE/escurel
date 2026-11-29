@@ -191,6 +191,17 @@ Branch outputs retain the overlay page id, branch and recorded version. The fall
 not show historical overlay bytes or imply that the base changed. Missing or inaccessible current
 pages/drafts retain the recorded disposition without identifiers or a navigation link.
 
+### Run skill revision (#888)
+
+Run detail has a **Skill used** section showing the captured page, optional version,
+and SHA-256 from lifecycle provenance. `loadRun` reads the current skill with the
+signed-in user's authorization and displays **Skill has changed since this run**
+when its content hash (or version on older gateways) differs. No captured prompt
+enters `RunView`. Retained instructions are private to the runner ledger; the view
+says they are unavailable here and retains the existing current-skill link. Missing
+or denied current skills remain unavailable rather than looking unchanged. Older
+runs lacking revision metadata explicitly say they are not known to be pinned.
+
 ### Inbox admission explanations (#889)
 
 Inbox requests a single bounded `list_inbox` snapshot (100 rows) including optional

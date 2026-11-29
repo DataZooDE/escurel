@@ -918,14 +918,16 @@ export class EscurelRunDetail extends LitElement {
 
   private outputsSection(run: RunView): TemplateResult {
     const drafts = new Set<string>();
-    const outputs = run.calls.filter((call) => {
+    // A later decision supersedes the proposal for the same draft. Keep each
+    // unconfirmed call independently: it does not establish a final state.
+    const outputs = [...run.calls].reverse().filter((call) => {
       const o = call.output;
       if (!o) return false;
       if (!o.draftId || o.disposition === 'unconfirmed') return true;
       if (drafts.has(o.draftId)) return false;
       drafts.add(o.draftId);
       return true;
-    });
+    }).reverse();
     const committed = outputs.filter((call) => call.output?.disposition === 'committed').length;
     const proposed = outputs.filter(
       (call) => call.output?.disposition === 'proposed' && !call.output.currentUnavailable,

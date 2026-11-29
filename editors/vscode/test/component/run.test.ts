@@ -1160,3 +1160,19 @@ it('names the actual base navigation separately from recorded overlay evidence',
   expect(text(q(el, '.output-link'))).to.equal('Open current base page a');
   expect(text(q(el, '.outputs'))).to.contain('a@trial.md');
 });
+
+for (const disposition of ['committed', 'discarded'] as const) {
+  it(`summarizes the latest ${disposition} outcome for a previously proposed draft`, async () => {
+    const call = recordedRunView.calls[0]!;
+    const el = await render({ ...recordedRunView, calls: [
+      { ...call, seq: 1, output: { disposition: 'proposed', draftId: 'same-draft' } },
+      { ...call, seq: 2, output: { disposition, draftId: 'same-draft' } },
+    ] });
+    expect(text(q(el, '.outputs p'))).to.contain('0 drafts awaiting review');
+    expect(text(q(el, '.outputs p'))).to.contain(disposition === 'committed' ? '1 committed change' : '1 discarded');
+    const sent: RunWebviewToHost[] = [];
+    el.addEventListener('escurel-message', (event) => sent.push((event as CustomEvent<RunWebviewToHost>).detail));
+    (q(el, '.output-link') as HTMLButtonElement).click();
+    expect(sent).to.deep.equal([{ type: 'open-output', seq: 2 }]);
+  });
+}
