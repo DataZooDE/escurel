@@ -92,7 +92,7 @@ fn decoded(fetched: &Value) -> String {
 #[tokio::test]
 async fn a_finished_run_carries_a_redacted_transcript_its_readers_can_replay() {
     let gw = gateway().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = escurel_test_support::private_tempdir().unwrap();
     let script_path = dir.path().join("script.jsonl");
     std::fs::write(&script_path, script()).unwrap();
     let admin = gw.mint_token(TENANT, Role::Admin);
@@ -268,7 +268,7 @@ fn codex_stub(dir: &std::path::Path) -> std::path::PathBuf {
 #[tokio::test]
 async fn a_codex_shell_command_is_a_redacted_command_record() {
     let gw = gateway().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = escurel_test_support::private_tempdir().unwrap();
     let codex = codex_stub(dir.path());
     let admin = gw.mint_token(TENANT, Role::Admin);
     let runner = RunnerProcess::echo(&gw, TENANT)

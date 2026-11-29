@@ -118,7 +118,7 @@ async fn a_plan_mode_run_reports_its_plan_lands_nothing_and_an_approval_runs_it(
 
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -226,7 +226,7 @@ async fn a_failing_plan_run_is_never_recorded_as_planned() {
     let alice = gw.mint_token_with_sub(TENANT, Role::Agent, "alice");
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -293,7 +293,7 @@ async fn an_over_budget_gemini_plan_is_dead_lettered_not_planned() {
     let alice = gw.mint_token_with_sub(TENANT, Role::Agent, "alice");
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -364,7 +364,7 @@ async fn a_timed_out_gemini_call_with_unknown_usage_is_not_retried() {
     let alice = gw.mint_token_with_sub(TENANT, Role::Agent, "alice");
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -448,7 +448,7 @@ async fn gemini_retry_carries_reported_usage_before_a_second_tool_call() {
     let alice = gw.mint_token_with_sub(TENANT, Role::Agent, "alice");
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())

@@ -103,7 +103,7 @@ async fn an_echo_review_run_promoted_by_a_human_yields_a_full_lineage_tree() {
     // its agent and signs the run's identity into that token.
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())

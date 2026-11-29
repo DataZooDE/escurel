@@ -60,6 +60,9 @@ export class EscurelRunDetail extends LitElement {
       section {
         margin-top: 20px;
       }
+      .skill-revision {
+        overflow-wrap: anywhere;
+      }
       header,
       .meta,
       .trace,
@@ -824,6 +827,20 @@ export class EscurelRunDetail extends LitElement {
           Copy run id
         </button>
       </div>
+      <section class="skill-revision" aria-label="Skill used">
+        <strong>Skill used</strong>
+        ${
+          run.skillRevision
+            ? html`<p>
+                ${run.skillRevision.pageId} ·
+                ${run.skillRevision.version ?? 'Version unavailable'}<br />SHA-256:
+                ${run.skillRevision.sha256}
+              </p>`
+            : nothing
+        }
+        ${run.skillChanged ? html`<p>Skill has changed since this run.</p>` : nothing}
+        <p>${run.skillRevisionUnavailable}</p>
+      </section>
       ${
         run.traceId
           ? html`<div class="trace">
@@ -898,14 +915,16 @@ export class EscurelRunDetail extends LitElement {
 
   private outputsSection(run: RunView): TemplateResult {
     const drafts = new Set<string>();
-    const outputs = run.calls.filter((call) => {
+    // A later decision supersedes the proposal for the same draft. Keep each
+    // unconfirmed call independently: it does not establish a final state.
+    const outputs = [...run.calls].reverse().filter((call) => {
       const o = call.output;
       if (!o) return false;
       if (!o.draftId || o.disposition === 'unconfirmed') return true;
       if (drafts.has(o.draftId)) return false;
       drafts.add(o.draftId);
       return true;
-    });
+    }).reverse();
     const committed = outputs.filter((call) => call.output?.disposition === 'committed').length;
     const proposed = outputs.filter(
       (call) => call.output?.disposition === 'proposed' && !call.output.currentUnavailable,

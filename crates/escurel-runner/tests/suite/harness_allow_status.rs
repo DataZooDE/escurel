@@ -96,7 +96,7 @@ async fn runner_status_publishes_sorted_harness_allow_list() {
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let _runner = spawn_runner(
         &gw,
         &admin,
@@ -124,7 +124,7 @@ async fn runner_status_harness_allow_list_leaks_no_detail() {
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let _runner = spawn_runner(
         &gw,
         &admin,
@@ -193,7 +193,7 @@ async fn runner_status_harness_allow_defaults_to_the_harness_alone() {
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let _runner = spawn_runner(&gw, &admin, &[], &ledger_dir, "ledger.sqlite");
 
     let body = wait_for_status(&gw, &admin).await;

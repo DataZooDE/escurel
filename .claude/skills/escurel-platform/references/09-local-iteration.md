@@ -250,7 +250,7 @@ ESCUREL_RUNNER_ID=laptop-$USER \
 ESCUREL_RUNNER_LABELS=site:home,repo:escurel \
 ESCUREL_RUNNER_EXCLUSIVE=true \
 ESCUREL_RUNNER_HARNESS=claude ESCUREL_RUNNER_HARNESS_ALLOW=claude,codex \
-ESCUREL_RUNNER_LEDGER_PATH=$HOME/.escurel/runner-ledger.duckdb \
+ESCUREL_RUNNER_LEDGER_PATH=$HOME/.escurel/runner-private/ledger.duckdb \
 ESCUREL_RUNNER_LISTEN=127.0.0.1:8089 \
   ./target/debug/escurel-runner
 escurel runtime list     # your laptop shows up: harnesses + versions, labels, online
@@ -342,3 +342,10 @@ still runs for this release, 1:1 only and without groups. Setup and the full env
    `escurel search "…"`.
 5. Recovery when an index looks wrong: that's the operator-side `rebuild`
    tool (CLI-only ops surface), not an app concern — `references/10`.
+
+The runner ledger now retains private skill instructions. Its Unix parent directory
+must be owner-only (0700); the runner creates a missing parent privately and refuses
+to capture snapshots in an existing shared directory. If migrating the old
+`$HOME/.escurel/runner-ledger.duckdb` path, stop the runner and move the database and
+its `.wal` together into the private directory before restarting. Do not discard
+admission history or chmod a shared directory just to enable capture.

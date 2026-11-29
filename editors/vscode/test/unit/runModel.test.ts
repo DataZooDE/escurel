@@ -393,3 +393,29 @@ it('keeps committed and proposed outputs on a cancelled run without trusting sum
   expect(view.calls[1]).toHaveProperty('output.draftId', 'd1');
   expect(view.calls[2]).not.toHaveProperty('output');
 });
+
+describe('captured skill revision', () => {
+  it('reads only revision metadata, never the protected prompt', () => {
+    const event = {
+      ...runEvents.find((e) => e.label_skill === 'escurel:run')!,
+      provenance: {
+        runner: {
+          skill_revision: {
+            page_id: 'markdown/skills/order.md',
+            version: 'v123',
+            sha256: 'a'.repeat(64),
+            body: 'PRIVATE',
+          },
+        },
+      },
+    };
+    const view = buildRunView(undefined, [event]);
+    expect(view).toHaveProperty('skillRevision', {
+      pageId: 'markdown/skills/order.md',
+      version: 'v123',
+      sha256: 'a'.repeat(64),
+    });
+    expect(JSON.stringify(view)).not.toContain('PRIVATE');
+    expect(buildRunView(undefined, runEvents)).not.toHaveProperty('skillRevision');
+  });
+});

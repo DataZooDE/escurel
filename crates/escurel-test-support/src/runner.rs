@@ -128,7 +128,7 @@ impl<'a> RunnerProcess<'a> {
         let (ledger_dir, ledger_path) = match self.ledger {
             Some(path) => (None, path),
             None => {
-                let dir = tempfile::tempdir().expect("ledger tempdir");
+                let dir = crate::private_tempdir().expect("ledger tempdir");
                 let path = dir.path().join("ledger.duckdb");
                 (Some(dir), path)
             }

@@ -501,7 +501,7 @@ async fn a_revoke_ends_a_run_token_minted_before_it_and_a_later_one_stands() {
 #[tokio::test]
 async fn a_revoke_between_attempts_runs_the_next_attempt_on_a_fresh_token() {
     let gw = gateway().await;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = escurel_test_support::private_tempdir().expect("tempdir");
     let marker = dir.path().join("slept");
     let mut runner = RunnerProcess::echo(&gw, TENANT)
         .static_bearer(runner_token(&gw, "runner:ooc"))

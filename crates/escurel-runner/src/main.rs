@@ -44,7 +44,7 @@ use escurel_runner_core::{
     EnqueueOutcome, Governor, Ledger, LedgerDecision, LoopLimits, QuotaDecision, QuotaLimits,
     ReconcileError, RunFailure, RunStatus, RunnerConfig, TaskContext, Trigger, admit,
     classify_client_error, confirm_draft, confirm_effect, drive_workflow, emit_cascade,
-    operation_has_terminal_status, package, recover_pending, recover_workflows, run_with_retry,
+    operation_has_terminal_status, recover_pending, recover_workflows, run_with_retry,
 };
 use escurel_runner_core::{DeadLetterReason, RunId, StepTerminal};
 use escurel_runner_harness::{
@@ -2746,17 +2746,27 @@ async fn dispatch_loop(
         // (retriable: the poller re-drives it) BEFORE any token is minted. Never a run on the
         // runner's own token because the skill's default agent went unread, and never a
         // dead-letter claiming the agent does not exist.
-        let (skill_contract, agent, agent_unreadable) =
-            match resolve_run_agent_retrying(&client, &trigger, &config).await {
-                Ok((contract, agent)) => (contract, agent, None),
-                Err(e) => (None, escurel_runner_core::AgentChoice::None, Some(e)),
-            };
+        let retained_policy = ledger.policy(run_id.as_str());
+        let resolved = match &retained_policy {
+            Ok(Some(policy)) => {
+                escurel_runner_core::agent_for_trigger(&client, &trigger, Some(&policy.skill))
+                    .await
+                    .map(|agent| (Some(policy.skill.clone()), agent))
+                    .map_err(|e| e.to_string())
+            }
+            Ok(None) => resolve_run_agent_retrying(&client, &trigger, &config).await,
+            Err(error) => Err(format!("captured run policy could not be read: {error}")),
+        };
+        let (skill_contract, agent, mut preparation_error) = match resolved {
+            Ok((contract, agent)) => (contract, agent, None),
+            Err(e) => (None, escurel_runner_core::AgentChoice::None, Some(e)),
+        };
         // `ESCUREL_RUNNER_DISPATCH=agent`, for a trigger that did not pass the
         // gate (a requeue the gate could not decide, a lone runner's held
         // webhook): no agent profile is declared for the skill, so this is not
         // the runner's work. Nothing runs and the event stays in the inbox; the
         // row is left retriable, so the run happens if an agent is declared.
-        if agent_unreadable.is_none() && !config.dispatch.allows(&trigger, &agent) {
+        if preparation_error.is_none() && !config.dispatch.allows(&trigger, &agent) {
             tracing::info!(
                 target: "escurel_runner",
                 event_id = %trigger.event_id,
@@ -2772,6 +2782,10 @@ async fn dispatch_loop(
                 .remove(&trigger.event_id);
             runs.finish(run_id.as_str());
             continue;
+        }
+        if trigger.chat.is_none() && skill_contract.is_none() && preparation_error.is_none() {
+            preparation_error =
+                Some("skill missing; cannot capture instructions for this run".to_owned());
         }
         let profile = agent.profile();
         // An agent's harness and model stand in for the skill's own asks.
@@ -2814,7 +2828,34 @@ async fn dispatch_loop(
         let skill_model = profile
             .and_then(|p| p.model.as_deref())
             .or_else(|| skill_contract.as_ref().and_then(|c| c.model.as_deref()));
-        let (step_harness, step_model) = select_model(&config, step_harness, skill_model, &trigger);
+        let (step_harness, step_model) = match &retained_policy {
+            Ok(Some(policy)) if !matches!(agent, escurel_runner_core::AgentChoice::Refused(_)) => {
+                let selected = resolve_harness(&config, &harness, &trigger, Some(&policy.harness));
+                select_model(&config, selected, policy.model.as_deref(), &trigger)
+            }
+            _ => select_model(&config, step_harness, skill_model, &trigger),
+        };
+        // Capture durably BEFORE any attempt. All settings and instructions came from
+        // one skill expansion; automatic attempts receive that exact captured body.
+        // A failure to persist fails closed, never an unrecorded execution.
+        let captured = skill_contract
+            .as_ref()
+            .and_then(|c| c.instructions.as_ref());
+        if trigger.chat.is_none()
+            && matches!(retained_policy, Ok(None))
+            && let Some(skill) = &skill_contract
+        {
+            let policy = escurel_runner_core::RunPolicy {
+                skill: skill.clone(),
+                harness: step_harness.name().to_owned(),
+                model: step_model.clone(),
+                agent: profile.map(|p| p.id.clone()),
+            };
+            if let Err(error) = ledger.capture_policy(run_id.as_str(), &policy) {
+                preparation_error =
+                    Some(format!("could not retain the run's skill policy: {error}"));
+            }
+        }
         // The agent's own concurrency cap (`max_concurrent`), then a global
         // harness-subprocess permit (#158, bounds spawns across all tenants),
         // both held across the whole run. Agent first, so a run queued behind
@@ -2826,6 +2867,12 @@ async fn dispatch_loop(
         // P1): a projection of the ledger for the humans watching the run,
         // best-effort — a refusal is logged and counted, never acted on.
         let run_ctx = escurel_runner_core::RunEventCtx {
+            skill_revision: if trigger.chat.is_none() && preparation_error.is_none() {
+                captured.map(|i| i.revision.clone())
+            } else {
+                None
+            },
+            predecessor_run_id: ledger.predecessor(run_id.as_str()).ok().flatten(),
             run_id: run_id.0.clone(),
             root_event_id: trigger.lineage.root_event_id.clone(),
             trigger_event_id: trigger.event_id.clone(),
@@ -2862,12 +2909,12 @@ async fn dispatch_loop(
         let attempt_sink = std::sync::Mutex::new(AttemptSink::default());
         let (client_ref, ctx_ref, metrics_ref, sink_ref) =
             (&client, &run_ctx, &metrics, &attempt_sink);
-        if let Some(reason) = &agent_unreadable
+        if let Some(reason) = &preparation_error
             && let Ok(mut s) = attempt_sink.lock()
         {
             s.last_error = Some(reason.clone());
         }
-        let report = if agent_unreadable.is_some() {
+        let report = if preparation_error.is_some() {
             escurel_runner_core::RunReport {
                 confirmed: None,
                 converged_no_op: false,
@@ -2894,6 +2941,7 @@ async fn dispatch_loop(
                     &config,
                     &tokens,
                     step_harness.as_ref(),
+                    captured,
                     attempt,
                     Some(&run_claims),
                     grant,
@@ -3048,8 +3096,8 @@ async fn dispatch_loop(
                     }
                 }
                 (None, false, _) => escurel_runner_core::RunFinish::Failed {
-                    reason: if agent_unreadable.is_some() {
-                        "agent_unreadable".to_owned()
+                    reason: if preparation_error.is_some() {
+                        "preparation_error".to_owned()
                     } else {
                         "permanent".to_owned()
                     },
@@ -3416,6 +3464,7 @@ async fn attempt_run(
     config: &RunnerConfig,
     tokens: &escurel_runner_core::TokenSource,
     harness: &dyn Harness,
+    captured: Option<&escurel_runner_core::SkillInstructions>,
     attempt: u32,
     run: Option<&escurel_runner_core::RunClaims>,
     grant: escurel_runner_core::RunGrant<'_>,
@@ -3423,22 +3472,30 @@ async fn attempt_run(
     inject: Option<&escurel_runner_core::InjectInbox>,
     sink: &std::sync::Mutex<AttemptSink>,
 ) -> Result<ConfirmedEffect, ReconcileError> {
-    let mut task: TaskContext = package(trigger, client, config, Some(tokens), run, grant)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                target: "escurel_runner",
-                event_id = %trigger.event_id,
-                attempt,
-                error = %e,
-                "dispatch: packaging failed"
-            );
-            // `run-finished.error` names why the run never reached a harness.
-            if let Ok(mut s) = sink.lock() {
-                s.last_error = Some(e.to_string());
-            }
-            package_error_to_reconcile(e)
-        })?;
+    let mut task: TaskContext = escurel_runner_core::package_captured(
+        trigger,
+        client,
+        config,
+        Some(tokens),
+        run,
+        grant,
+        captured,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            target: "escurel_runner",
+            event_id = %trigger.event_id,
+            attempt,
+            error = %e,
+            "dispatch: packaging failed"
+        );
+        // `run-finished.error` names why the run never reached a harness.
+        if let Ok(mut s) = sink.lock() {
+            s.last_error = Some(e.to_string());
+        }
+        package_error_to_reconcile(e)
+    })?;
     task.cancel = Some(cancel.clone());
     task.inject = inject.cloned();
     let transcript = escurel_runner_core::TranscriptSink::new(attempt);
@@ -5143,7 +5200,7 @@ mod tests {
         InflightSlots,
         DispatchConsumer,
     ) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = escurel_test_support::private_tempdir().expect("tempdir");
         // Leak the tempdir so the sqlite file outlives the test body; the
         // process exits at test end and reclaims it.
         let path = dir.keep().join("ledger.sqlite");
@@ -5187,7 +5244,7 @@ mod tests {
     /// beats all of them within the allow-list.
     #[test]
     fn openai_presets_pick_the_model_by_run_kind() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = escurel_test_support::private_tempdir().expect("tempdir");
         let key = dir.path().join("key");
         std::fs::write(&key, "sk-test\n").expect("key");
         let key = key.to_str().expect("utf8").to_owned();
@@ -5252,7 +5309,7 @@ mod tests {
     /// review PR-1, F17): the two lists used to agree only by convention.
     #[test]
     fn every_known_harness_is_buildable_once_configured() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = escurel_test_support::private_tempdir().expect("tempdir");
         let key = dir.path().join("key");
         std::fs::write(&key, "sk-test\n").expect("key");
         let key = key.to_str().expect("utf8").to_owned();

@@ -86,7 +86,7 @@ const EVENT_BODY: &str = r#"{
 
 #[test]
 fn a_gateway_that_disappears_mid_life_does_not_dead_letter_the_work() {
-    let ledger = tempfile::tempdir().expect("tempdir");
+    let ledger = escurel_test_support::private_tempdir().expect("tempdir");
     let listen = format!("127.0.0.1:{}", free_port());
     let gateway_port = free_port();
     let gateway = TcpListener::bind(("127.0.0.1", gateway_port)).expect("bind the stub gateway");

@@ -117,20 +117,29 @@ pub async fn recover_pending(
                     // harness, attempts and summary are gone with it. The
                     // skill and agent are re-read from the event itself.
                     let (skill, agent) = run_identity(client, &rec.tenant, &rec.event_id).await;
+                    let policy = ledger.policy(run_id.as_str()).ok().flatten();
                     let ctx = crate::RunEventCtx {
+                        skill_revision: policy
+                            .as_ref()
+                            .and_then(|p| p.skill.instructions.as_ref())
+                            .map(|i| i.revision.clone()),
+                        predecessor_run_id: ledger.predecessor(run_id.as_str()).ok().flatten(),
                         manual: None,
                         run_id: run_id.0.clone(),
                         root_event_id: rec.root_event_id.clone(),
                         trigger_event_id: rec.event_id.clone(),
                         skill,
-                        agent,
+                        agent: policy.as_ref().map(|p| p.agent.clone()).unwrap_or(agent),
                         parent_run_id: None,
                         depth: rec.depth,
                         lineage_path: vec![rec.event_id.clone()],
                         instance_path: Vec::new(),
                         trace_id: None,
-                        harness: "recovery".to_owned(),
-                        model: None,
+                        harness: policy
+                            .as_ref()
+                            .map(|p| p.harness.clone())
+                            .unwrap_or_else(|| "recovery".to_owned()),
+                        model: policy.as_ref().and_then(|p| p.model.clone()),
                         max_attempts: 0,
                         target_page_id: Some(effect.instance_page_id.clone()),
                     };

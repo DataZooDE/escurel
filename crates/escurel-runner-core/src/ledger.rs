@@ -233,6 +233,16 @@ pub enum LedgerDecision {
 /// Errors raised by the run ledger.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
+    #[error(
+        "cannot retain private skill instructions: ledger directory {0} must be owner-only (mode 0700). Set ESCUREL_RUNNER_LEDGER_PATH inside a private runner directory; do not chmod a shared directory"
+    )]
+    UnprotectedDirectory(String),
+    #[error("run {0} already has a different captured policy")]
+    PolicyConflict(String),
+    #[error("invalid captured run policy: {0}")]
+    Policy(#[from] serde_json::Error),
+    #[error("cannot protect runner ledger: {0}")]
+    Permissions(#[from] std::io::Error),
     /// The underlying DuckDB store returned an error.
     #[error("run ledger duckdb error: {0}")]
     Store(#[from] duckdb::Error),
@@ -291,6 +301,8 @@ pub struct RunRecord {
 /// is the real concurrency guard.
 #[derive(Debug)]
 pub struct Ledger {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    parent: Option<std::path::PathBuf>,
     conn: Mutex<Connection>,
 }
 
@@ -302,6 +314,20 @@ impl Ledger {
     /// gives the ledger its survive-a-restart durability.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let path = path.as_ref();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !parent.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+        }
         // A ledger written by the SQLite-era runner (before 2026-09-22) at
         // this path — or at the old default next to a new default — is
         // imported ONCE: its rows are the idempotency history, and a runner
@@ -309,11 +335,17 @@ impl Ledger {
         // ran. The legacy file is kept aside as `<name>.sqlite.legacy`.
         let legacy = legacy_sqlite_at(path);
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Self::migrate(&conn)?;
         if let Some(legacy_path) = legacy {
             import_legacy_sqlite(&conn, &legacy_path)?;
         }
         Ok(Self {
+            parent: Some(parent.to_owned()),
             conn: Mutex::new(conn),
         })
     }
@@ -325,6 +357,7 @@ impl Ledger {
         let conn = Connection::open_in_memory()?;
         Self::migrate(&conn)?;
         Ok(Self {
+            parent: None,
             conn: Mutex::new(conn),
         })
     }
@@ -362,7 +395,15 @@ impl Ledger {
         // so a restart resumes where it left off instead of skipping to the
         // end of the label.
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tail_cursors (
+            "CREATE TABLE IF NOT EXISTS run_policies (
+                 run_id TEXT PRIMARY KEY,
+                 policy TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS run_predecessors (
+                 run_id TEXT PRIMARY KEY,
+                 predecessor_run_id TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tail_cursors (
                  label      TEXT PRIMARY KEY,
                  cursor     TEXT NOT NULL,
                  updated_at TEXT NOT NULL
@@ -378,6 +419,64 @@ impl Ledger {
              );",
         )?;
         Ok(())
+    }
+
+    /// Write-once captured policy, durable before any harness is allowed to run.
+    /// Retained with this ledger, including policies of replaced admission rows.
+    pub fn capture_policy(
+        &self,
+        run_id: &str,
+        policy: &crate::RunPolicy,
+    ) -> Result<(), LedgerError> {
+        #[cfg(unix)]
+        if let Some(parent) = &self.parent {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
+                return Err(LedgerError::UnprotectedDirectory(
+                    parent.display().to_string(),
+                ));
+            }
+        }
+        let conn = self.conn.lock().expect("run ledger mutex");
+        let serialized = serde_json::to_string(policy)?;
+        let mut stmt = conn.prepare("SELECT policy FROM run_policies WHERE run_id = $1")?;
+        let mut rows = stmt.query(duckdb::params![run_id])?;
+        if let Some(row) = rows.next()? {
+            let existing: String = row.get(0)?;
+            return if existing == serialized {
+                Ok(())
+            } else {
+                Err(LedgerError::PolicyConflict(run_id.to_owned()))
+            };
+        }
+        conn.execute(
+            "INSERT INTO run_policies VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            duckdb::params![run_id, serialized],
+        )?;
+        Ok(())
+    }
+
+    /// Legacy runs return None; callers must not claim they were pinned.
+    pub fn policy(&self, run_id: &str) -> Result<Option<crate::RunPolicy>, LedgerError> {
+        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut stmt = conn.prepare("SELECT policy FROM run_policies WHERE run_id = $1")?;
+        let mut rows = stmt.query(duckdb::params![run_id])?;
+        rows.next()?
+            .map(|row| {
+                let value: String = row.get(0)?;
+                Ok(serde_json::from_str(&value)?)
+            })
+            .transpose()
+    }
+
+    pub fn predecessor(&self, run_id: &str) -> Result<Option<String>, LedgerError> {
+        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut stmt =
+            conn.prepare("SELECT predecessor_run_id FROM run_predecessors WHERE run_id = $1")?;
+        let mut rows = stmt.query(duckdb::params![run_id])?;
+        rows.next()?
+            .map(|row| row.get(0).map_err(LedgerError::from))
+            .transpose()
     }
 
     /// This ledger's own identity: a ULID minted on first use and kept in
@@ -484,6 +583,8 @@ impl Ledger {
                 // forever (#157 reconciles the #149 failed-terminal edge).
                 RunStatus::Failed => {
                     let run_id = RunId::new();
+                    tx.execute("INSERT INTO run_predecessors SELECT $1, run_id FROM runs WHERE tenant = $2 AND event_id = $3",
+                        duckdb::params![run_id.as_str(), trigger.tenant, trigger.event_id])?;
                     tx.execute(
                         "UPDATE runs
                             SET run_id = $1, status = 'pending',
@@ -785,7 +886,8 @@ impl Ledger {
     /// requeue; the caller enqueues the trigger. A run that is `pending`
     /// or `processed` is not retriable and reads as not found.
     pub fn retry_run(&self, run_id: &str) -> Result<(String, String), LedgerError> {
-        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut guard = self.conn.lock().expect("run ledger mutex");
+        let conn = guard.transaction()?;
         let (tenant, event_id): (String, String) = conn
             .query_row(
                 "SELECT tenant, event_id FROM runs
@@ -801,6 +903,10 @@ impl Ledger {
             .map_err(|_| LedgerError::NotFound(format!("{run_id} (at a retriable terminal)")))?;
         let fresh = RunId::new();
         conn.execute(
+            "INSERT INTO run_predecessors VALUES ($1, $2)",
+            duckdb::params![fresh.as_str(), run_id],
+        )?;
+        conn.execute(
             "UPDATE runs
                 SET run_id = $1, status = 'pending',
                     produced_instance_page_id = NULL,
@@ -809,6 +915,7 @@ impl Ledger {
               WHERE run_id = $3",
             duckdb::params![fresh.as_str(), now_iso(), run_id],
         )?;
+        conn.commit()?;
         Ok((tenant, event_id))
     }
 
@@ -889,7 +996,8 @@ impl Ledger {
     /// row is left untouched and reported via [`LedgerError::NotFound`] (the
     /// operator requeues a dead-letter, nothing else).
     pub fn requeue_dead_letter(&self, run_id: &str) -> Result<(String, String), LedgerError> {
-        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut guard = self.conn.lock().expect("run ledger mutex");
+        let conn = guard.transaction()?;
         let (tenant, event_id): (String, String) = conn
             .query_row(
                 "SELECT tenant, event_id FROM runs WHERE run_id = $1 AND status = $2",
@@ -899,6 +1007,10 @@ impl Ledger {
             .map_err(|_| LedgerError::NotFound(run_id.to_owned()))?;
         let fresh = RunId::new();
         conn.execute(
+            "INSERT INTO run_predecessors VALUES ($1, $2)",
+            duckdb::params![fresh.as_str(), run_id],
+        )?;
+        conn.execute(
             "UPDATE runs
                 SET run_id = $1, status = 'pending',
                     produced_instance_page_id = NULL,
@@ -907,6 +1019,7 @@ impl Ledger {
               WHERE run_id = $3",
             duckdb::params![fresh.as_str(), now_iso(), run_id],
         )?;
+        conn.commit()?;
         Ok((tenant, event_id))
     }
 
@@ -918,7 +1031,8 @@ impl Ledger {
         tenant: &str,
         event_id: &str,
     ) -> Result<String, LedgerError> {
-        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut guard = self.conn.lock().expect("run ledger mutex");
+        let conn = guard.transaction()?;
         let _existing: String = conn
             .query_row(
                 "SELECT run_id FROM runs
@@ -929,6 +1043,10 @@ impl Ledger {
             .map_err(|_| LedgerError::NotFound(format!("{tenant}/{event_id}")))?;
         let fresh = RunId::new();
         conn.execute(
+            "INSERT INTO run_predecessors VALUES ($1, $2)",
+            duckdb::params![fresh.as_str(), _existing],
+        )?;
+        conn.execute(
             "UPDATE runs
                 SET run_id = $1, status = 'pending',
                     produced_instance_page_id = NULL,
@@ -937,6 +1055,7 @@ impl Ledger {
               WHERE tenant = $3 AND event_id = $4",
             duckdb::params![fresh.as_str(), now_iso(), tenant, event_id],
         )?;
+        conn.commit()?;
         Ok(fresh.0)
     }
 
@@ -1116,6 +1235,59 @@ fn now_iso() -> String {
 mod tests {
     use super::*;
     use crate::Lineage;
+
+    #[test]
+    fn captured_policy_is_immutable_and_never_silently_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("private/ledger.duckdb")).unwrap();
+        let mut policy = crate::RunPolicy {
+            skill: crate::SkillContract::default(),
+            harness: "echo".into(),
+            model: None,
+            agent: None,
+        };
+        ledger.capture_policy("run", &policy).unwrap();
+        ledger.capture_policy("run", &policy).unwrap();
+        policy.harness = "codex".into();
+        assert!(
+            ledger.capture_policy("run", &policy).is_err(),
+            "must refuse to run with a different policy from the durable record"
+        );
+        assert_eq!(ledger.policy("run").unwrap().unwrap().harness, "echo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_policies_require_an_owner_only_parent_without_chmodding_shared_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ledger = Ledger::open(parent.join("ledger.duckdb")).unwrap();
+        let policy = crate::RunPolicy {
+            skill: crate::SkillContract::default(),
+            harness: "echo".into(),
+            model: None,
+            agent: None,
+        };
+        assert!(matches!(
+            ledger.capture_policy("r", &policy),
+            Err(LedgerError::UnprotectedDirectory(_))
+        ));
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(ledger.policy("r").unwrap().is_none());
+        let private = root.path().join("new-private");
+        let private_ledger = Ledger::open(private.join("ledger.duckdb")).unwrap();
+        private_ledger.capture_policy("r", &policy).unwrap();
+        assert_eq!(
+            std::fs::metadata(private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     fn trigger(event_id: &str) -> Trigger {
         Trigger {

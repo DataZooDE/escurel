@@ -127,7 +127,7 @@ async fn codex_harness_folds_event_into_instance_end_to_end() {
     // row another test left behind is a row this one inherits: the content
     // dedup saw its fixture already folded in and correctly declined to run
     // it again, which is right behaviour reading wrong state.
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())

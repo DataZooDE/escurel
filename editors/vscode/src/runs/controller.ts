@@ -207,13 +207,16 @@ export class RunController implements vscode.Disposable {
         case 'load-more-calls': {
           // Only the cursor the host offered with the last page; anything else is a forgery.
           if (!view || !acceptLoadMore(view, m.after)) return;
+          const mine = loadSeq;
           try {
             const page = await this.services.client.getRunToolCalls({
               run_id: runId,
               limit: 50,
               after: m.after,
             });
+            if (disposed || mine !== loadSeq || !view) return;
             view = mergeToolCallPage(view, page);
+            this.views.set(runId, view);
             post({ type: 'run', view });
           } catch (err) {
             post({ type: 'run-error', message: describeError(err), canReconnect: true });

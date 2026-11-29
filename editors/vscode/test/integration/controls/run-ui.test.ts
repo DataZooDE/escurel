@@ -56,6 +56,53 @@ suite('run detail control host path', () => {
     api = await activate();
   });
 
+  test('captured skill revision remains visible after an edit and unavailable history is explicit', async function () {
+    this.timeout(180_000);
+    const restoreIdentity = signInAsAdmin(api);
+    const skillPage = 'markdown/skills/supplier-risk.md';
+    const original = await api.services.client.expand({ page_id: skillPage, raw: true });
+    assert.ok(original.content);
+    const trigger = await api.services.client.captureEvent({
+      label_skill: 'supplier-risk',
+      instance_page_id: page,
+      source: 'integration',
+      mime: 'text/plain',
+      title: 'Captured revision',
+      body: 'Run this task.',
+    });
+    const started = await runStarted(api, trigger.event_id);
+    assert.ok(started.run_id);
+    try {
+      const initial = await viewFor(api, started.run_id, (v) => !!v.skillRevision);
+      assert.equal(initial.skillRevision?.pageId, skillPage);
+      assert.equal(initial.skillRevision?.sha256, original.content_sha256);
+      assert.equal(initial.skillChanged, false);
+      assert.match(initial.skillRevisionUnavailable ?? '', /protected runner ledger/);
+      await api.services.client.updatePage({
+        page_id: skillPage,
+        content: original.content + '\nEdited during run.\n',
+      });
+      const changed = await viewFor(api, started.run_id, (v) => v.skillChanged === true);
+      assert.deepEqual(changed.skillRevision, initial.skillRevision);
+      // A historical run lacking provenance must never be presented as pinned.
+      const legacy = await viewFor(
+        api,
+        'legacy-without-revision',
+        (v) => !!v.skillRevisionUnavailable,
+      );
+      assert.equal(legacy.skillRevision, undefined);
+      assert.match(legacy.skillRevisionUnavailable ?? '', /not known to be pinned/);
+    } finally {
+      await api.services.client.updatePage({ page_id: skillPage, content: original.content });
+      await api.runs.handleWebviewMessage(started.run_id, {
+        type: 'run-control',
+        action: 'cancel',
+        runId: started.run_id,
+      });
+      restoreIdentity();
+    }
+  });
+
   test('a sleeping run offers Cancel; a forged run id has no effect; Cancel ends it', async function () {
     this.timeout(180_000);
     const trigger = await api.services.client.captureEvent({

@@ -29,6 +29,24 @@ const qa = (el: Element, selector: string) => [...el.shadowRoot!.querySelectorAl
 const text = (element: Element | null) => (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 describe('<escurel-run-detail>', () => {
+  it('renders the captured revision, drift and unavailable retained history explicitly', async () => {
+    const el = await render({
+      ...recordedRunView,
+      skillRevision: {
+        pageId: 'markdown/skills/order.md',
+        version: 'v123',
+        sha256: 'a'.repeat(64),
+      },
+      skillChanged: true,
+      skillRevisionUnavailable: 'Retained instructions are unavailable here.',
+    });
+    const section = q(el, '[aria-label="Skill used"]');
+    expect(text(section)).to.contain('v123');
+    expect(text(section)).to.contain('Skill has changed since this run.');
+    expect(text(section)).to.contain('Retained instructions are unavailable here.');
+    expect(section?.querySelector('button')).to.equal(null);
+  });
+
   it('renders header controls, explains disabled Requeue and posts the exact action', async () => {
     const view: RunView = {
       ...recordedRunView,
@@ -1125,3 +1143,19 @@ it('names the actual base navigation separately from recorded overlay evidence',
   expect(text(q(el, '.output-link'))).to.equal('Open current base page a');
   expect(text(q(el, '.outputs'))).to.contain('a@trial.md');
 });
+
+for (const disposition of ['committed', 'discarded'] as const) {
+  it(`summarizes the latest ${disposition} outcome for a previously proposed draft`, async () => {
+    const call = recordedRunView.calls[0]!;
+    const el = await render({ ...recordedRunView, calls: [
+      { ...call, seq: 1, output: { disposition: 'proposed', draftId: 'same-draft' } },
+      { ...call, seq: 2, output: { disposition, draftId: 'same-draft' } },
+    ] });
+    expect(text(q(el, '.outputs p'))).to.contain('0 drafts awaiting review');
+    expect(text(q(el, '.outputs p'))).to.contain(disposition === 'committed' ? '1 committed change' : '1 discarded');
+    const sent: RunWebviewToHost[] = [];
+    el.addEventListener('escurel-message', (event) => sent.push((event as CustomEvent<RunWebviewToHost>).detail));
+    (q(el, '.output-link') as HTMLButtonElement).click();
+    expect(sent).to.deep.equal([{ type: 'open-output', seq: 2 }]);
+  });
+}

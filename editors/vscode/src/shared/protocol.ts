@@ -490,7 +490,19 @@ export type TranscriptState =
       message: string;
     };
 
+export interface SkillRevisionView {
+  hashKind?: 'stored_markdown' | 'effective_skill';
+  pageId: string;
+  version?: string;
+  sha256: string;
+}
+
 export interface RunView {
+  /** Metadata only; the captured instructions remain in the runner's protected ledger. */
+  skillRevision?: SkillRevisionView;
+  skillChanged?: boolean;
+  skillRevisionUnavailable?: string;
+
   runId: string;
   /** `running | processed | failed | dead_letter | cancelled | planned`. */
   status: string;
