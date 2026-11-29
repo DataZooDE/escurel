@@ -175,7 +175,7 @@ async fn two_skills_driven_by_one_runner_leave_two_distinguishable_writers() {
     let listen = format!("127.0.0.1:{}", free_port());
     // Its own ledger: the shared default file carries rows from every other
     // test in the suite, and an inherited row makes this one silently no-op.
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())

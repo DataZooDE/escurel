@@ -72,8 +72,10 @@ pub enum CascadeOutcome {
 /// What a skill page declares for the runner (workbench backend P2-7):
 /// the adapter it asks for, the skills it may fan out to, where its
 /// cross-skill writes cascade, and how deep.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SkillContract {
+    /// Captured from the same expansion as the execution settings. Private to the runner ledger.
+    pub instructions: Option<crate::SkillInstructions>,
     pub harness: Option<String>,
     /// `model:` — the model this skill's runs use instead of the runner's
     /// own, within `ESCUREL_RUNNER_MODEL_ALLOW`.
@@ -142,7 +144,7 @@ pub async fn skill_contract(
     };
     let expanded = client
         .expand(ExpandRequest {
-            page_id: page.page_id,
+            page_id: page.page_id.clone(),
             ..Default::default()
         })
         .await?;
@@ -172,6 +174,7 @@ pub async fn skill_contract(
         }
     }
     Ok(Some(SkillContract {
+        instructions: Some(crate::SkillInstructions::capture(&page.page_id, &expanded)),
         harness: text(fm.get("harness")),
         model: text(fm.get("model")),
         actions: event_skills(fm),

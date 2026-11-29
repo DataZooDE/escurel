@@ -27,6 +27,8 @@ pub const RUN_EVENT_LABEL: &str = "escurel:run";
 /// What every run event says about its run (`provenance.runner`).
 #[derive(Debug, Clone)]
 pub struct RunEventCtx {
+    pub skill_revision: Option<crate::SkillRevision>,
+    pub predecessor_run_id: Option<String>,
     pub run_id: String,
     pub root_event_id: String,
     /// The event this run was triggered by.
@@ -109,6 +111,12 @@ pub fn now_ts() -> String {
 impl RunEventCtx {
     fn provenance(&self, extra: Value) -> Value {
         let mut rest = serde_json::Map::new();
+        if let Some(revision) = &self.skill_revision {
+            rest.insert("skill_revision".to_owned(), json!(revision));
+        }
+        if let Some(predecessor) = &self.predecessor_run_id {
+            rest.insert("predecessor_run_id".to_owned(), json!(predecessor));
+        }
         rest.insert("event_id".to_owned(), json!(self.trigger_event_id));
         rest.insert("depth".to_owned(), json!(self.depth));
         rest.insert("lineage_path".to_owned(), json!(self.lineage_path));

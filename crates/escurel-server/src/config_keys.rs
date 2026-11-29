@@ -1293,7 +1293,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_RUNNER_LEDGER_PATH",
         component: "Runner",
         default: "./escurel-runner-ledger.duckdb",
-        doc: "runner-local durable run ledger (its own DuckDB file; use a path under `/data` in a deployment)",
+        doc: "runner-local durable run ledger with private captured skill instructions. Unix parent must be owner-only (0700), including for the default CWD path; new parent directories are created privately. Use `/data/runner-private/ledger.duckdb` in a deployment, preserving existing ledger/WAL history when migrating",
     },
     ConfigKey {
         name: "ESCUREL_RUNNER_HARNESS",

@@ -129,7 +129,7 @@ async fn run_skill(model_allow: Option<&str>) -> (Value, Value, Value, Vec<Strin
     let paths = Arc::new(Mutex::new(Vec::new()));
     let model_base = spawn_stub_model(Arc::clone(&paths)).await;
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())

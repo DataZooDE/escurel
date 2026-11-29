@@ -86,7 +86,7 @@ async fn readiness_requires_a_successful_system_event_write() {
     })
     .await;
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -147,7 +147,7 @@ async fn the_runner_heartbeats_and_reports_a_change_at_once() {
     let admin = gw.mint_token(TENANT, Role::Admin);
 
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -368,7 +368,7 @@ async fn a_runner_falls_back_to_heartbeat_events_on_a_gateway_without_the_tool()
     let (old_gateway, status_captures) = gateway_without_the_tool(gw.base_url().to_owned()).await;
 
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", &old_gateway)

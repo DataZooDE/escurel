@@ -358,3 +358,29 @@ describe('what a run cost, what it kept and who steered it (#820–#822)', () =>
     ]);
   });
 });
+
+describe('captured skill revision', () => {
+  it('reads only revision metadata, never the protected prompt', () => {
+    const event = {
+      ...runEvents.find((e) => e.label_skill === 'escurel:run')!,
+      provenance: {
+        runner: {
+          skill_revision: {
+            page_id: 'markdown/skills/order.md',
+            version: 'v123',
+            sha256: 'a'.repeat(64),
+            body: 'PRIVATE',
+          },
+        },
+      },
+    };
+    const view = buildRunView(undefined, [event]);
+    expect(view).toHaveProperty('skillRevision', {
+      pageId: 'markdown/skills/order.md',
+      version: 'v123',
+      sha256: 'a'.repeat(64),
+    });
+    expect(JSON.stringify(view)).not.toContain('PRIVATE');
+    expect(buildRunView(undefined, runEvents)).not.toHaveProperty('skillRevision');
+  });
+});

@@ -397,7 +397,7 @@ async fn workflow_invocation_drives_scope_then_synthesize_to_completion() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -659,7 +659,7 @@ async fn a_harness_produced_result_ref_reaches_get_operation() {
     // write (the knob) — the producing side slice 2 threads through.
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -741,7 +741,7 @@ async fn a_step_with_an_unbuildable_declared_harness_dead_letters_not_runs_echo(
     // A runner whose ONLY harness is the default echo — it cannot build `delegate`.
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -856,7 +856,7 @@ async fn workflow_invocation_is_reducer_driven_not_folded_by_the_harness() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -951,7 +951,7 @@ async fn workflow_first_step_failure_drives_operation_to_terminal_failed() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1100,7 +1100,7 @@ async fn prose_authored_ask_a_human_fallback_reaches_awaiting_human() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1330,7 +1330,7 @@ async fn start_operation_begins_a_workflow_and_polls_to_succeeded() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1421,7 +1421,7 @@ async fn a_run_executes_under_the_requesters_identity_not_the_runners() {
     let issuer = gateway.issuer_url().to_owned();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1519,7 +1519,7 @@ async fn a_minting_runner_refuses_a_run_with_no_requester_instead_of_running_as_
     let issuer = gateway.issuer_url().to_owned();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1615,7 +1615,7 @@ async fn a_terminal_operation_is_delivered_to_the_channel_courier() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1712,7 +1712,7 @@ async fn a_multi_phase_operation_pushes_selective_progress() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1847,7 +1847,7 @@ async fn a_terminal_delivery_carries_the_configured_bearer() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -1980,7 +1980,7 @@ async fn verify_barrier_runs_to_completion_via_echo() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2098,7 +2098,7 @@ async fn deep_research_runs_against_gemini() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2261,7 +2261,7 @@ async fn verify_barrier_runs_against_gemini() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2454,7 +2454,7 @@ async fn recovery_re_drives_a_non_terminal_run_to_completion() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2537,7 +2537,7 @@ async fn over_budget_plan_fails_fast_at_invocation_emitting_no_steps() {
     let token = gateway.mint_token(TENANT, Role::Admin);
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2682,7 +2682,7 @@ async fn distill_weaves_one_source_into_two_existing_pages() {
     // admin. (The per-run HARNESS token is the separate caller-scoped one, 2c.)
     let token = gateway.mint_token(TENANT, Role::Admin);
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2832,7 +2832,7 @@ async fn lint_flags_orphan_stale_contradiction_without_rewriting() {
     // admin. (The per-run HARNESS token is the separate caller-scoped one, 2c.)
     let token = gateway.mint_token(TENANT, Role::Admin);
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -2937,7 +2937,7 @@ async fn lint_tick_schedules_a_scan_without_manual_invocation() {
     // admin. (The per-run HARNESS token is the separate caller-scoped one, 2c.)
     let token = gateway.mint_token(TENANT, Role::Admin);
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -3060,7 +3060,7 @@ async fn curate_generates_a_derivable_by_category_index() {
     })
     .await;
 
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
 
     // First curation.
@@ -3142,7 +3142,7 @@ async fn distill_stamps_last_verified_on_the_woven_page() {
     )
     .await;
 
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
 
     let lv = await_frontmatter_key(&gateway, target, "last_verified", 45).await;
@@ -3215,7 +3215,7 @@ async fn eval_improves_a_failing_skill_then_reverify_passes() {
     })
     .await;
 
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
 
     // Run 1: score (fail) → apply weaves the fix into the FAQ skill.
@@ -3296,7 +3296,7 @@ async fn eval_regression_is_flagged_when_a_fix_does_not_hold() {
     })
     .await;
 
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let _runner = spawn_echo_runner(&gateway, ledger_dir.path()).await;
 
     // Run 1: fail → apply weaves the (broken) fix, stamping source_event.
@@ -3423,7 +3423,7 @@ async fn the_operation_input_reaches_the_delegate_step() {
     let (signing_key, kid) = gateway.signing_material();
     let issuer = gateway.issuer_url().to_owned();
     let port = free_port();
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -3514,7 +3514,7 @@ async fn a_delegate_step_seals_and_get_operation_surfaces_the_result_ref_end_to_
     let (signing_key, kid) = gateway.signing_material();
     let issuer = gateway.issuer_url().to_owned();
     let port = free_port();
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())
@@ -3616,7 +3616,7 @@ async fn a_delegate_operation_delivers_its_result_ref_on_the_terminal_callback()
     let (signing_key, kid) = gateway.signing_material();
     let issuer = gateway.issuer_url().to_owned();
     let port = free_port();
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", format!("127.0.0.1:{port}"))
         .env("ESCUREL_RUNNER_GATEWAY_URL", gateway.base_url())

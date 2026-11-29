@@ -109,8 +109,16 @@ async fn lineage_labels(p: &EscurelProcess, token: &str, root: &str) -> Vec<Stri
 }
 
 fn spawn_runner(gw: &EscurelProcess, admin: &str) -> (ChildGuard, String) {
+    spawn_runner_with(gw, admin, &[])
+}
+
+fn spawn_runner_with(
+    gw: &EscurelProcess,
+    admin: &str,
+    extra: &[(&str, &str)],
+) -> (ChildGuard, String) {
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -120,9 +128,10 @@ fn spawn_runner(gw: &EscurelProcess, admin: &str) -> (ChildGuard, String) {
         .env("ESCUREL_RUNNER_HARNESS_ALLOW", "echo")
         .env(
             "ESCUREL_RUNNER_LEDGER_PATH",
-            ledger_dir.keep().join("ledger.sqlite"),
+            ledger_dir.keep().join("private/ledger.sqlite"),
         )
         .env("ESCUREL_RUNNER_POLL_INTERVAL", "250ms");
+    cmd.envs(extra.iter().copied());
     (ChildGuard(cmd.spawn().expect("spawn runner")), listen)
 }
 
@@ -156,6 +165,19 @@ async fn confirm_holds_the_write_and_a_declared_harness_is_honoured_within_the_a
         "held for a human: {sets}"
     );
     let finished = run_event(&gw, &admin, run["run_id"].as_str().unwrap(), "run-finished").await;
+    let revision = &finished["provenance"]["runner"]["skill_revision"];
+    assert_eq!(
+        revision["page_id"], "markdown/skills/renewal.md",
+        "{finished}"
+    );
+    assert!(
+        revision["sha256"].as_str().is_some_and(|s| s.len() == 64),
+        "{finished}"
+    );
+    assert!(
+        revision.get("body").is_none(),
+        "instructions must stay in the private ledger"
+    );
     let body: Value = serde_json::from_str(finished["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["held"], true, "{body}");
     assert_eq!(
@@ -273,5 +295,66 @@ async fn actions_limit_the_fan_out_and_cascade_max_depth_caps_the_chain() {
         labels,
         vec!["meeting-locked".to_owned()],
         "no cascade outside `actions`: {labels:?}"
+    );
+}
+
+#[tokio::test]
+async fn automatic_attempt_keeps_skill_revision_when_skill_changes_during_live_run() {
+    let gw = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(TENANT)
+                .skill("renewal", CONFIRM_SKILL)
+                .instance("renewal", "c1", instance("renewal", "c1"))
+                .done(),
+        ),
+        ..Default::default()
+    })
+    .await;
+    let admin = gw.mint_token(TENANT, Role::Admin);
+    let before = call(
+        &gw,
+        &admin,
+        "expand",
+        json!({"page_id":"markdown/skills/renewal.md"}),
+    )
+    .await;
+    let marker_dir = escurel_test_support::private_tempdir().unwrap();
+    let marker = marker_dir.path().join("first-attempt");
+    let (_runner, listen) = spawn_runner_with(
+        &gw,
+        &admin,
+        &[
+            ("ESCUREL_ECHO_SLEEP_MS", "10000"),
+            ("ESCUREL_ECHO_SLEEP_ONCE", marker.to_str().unwrap()),
+            ("ESCUREL_RUNNER_RUN_TIMEOUT", "1s"),
+            ("ESCUREL_RUNNER_RETRY_BACKOFF", "2s"),
+        ],
+    );
+    let event = capture(&gw, &admin, "renewal", "markdown/instances/renewal/c1.md").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "first attempt did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let updated = call(&gw, &admin, "update_page", json!({
+        "page_id":"markdown/skills/renewal.md",
+        "content":CONFIRM_SKILL.replace("autonomy: confirm", "autonomy: auto") + "\nCHANGED instructions.\n",
+    })).await;
+    assert_eq!(updated["ok"], true, "{updated}");
+    let run = wait_for_terminal(&listen, &event).await;
+    assert_eq!(run["status"], "processed", "{run}");
+    let finished = run_event(&gw, &admin, run["run_id"].as_str().unwrap(), "run-finished").await;
+    let body: Value = serde_json::from_str(finished["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["attempts"], 2, "{finished}");
+    assert_eq!(
+        body["held"], true,
+        "captured confirm must still draft: {finished}"
+    );
+    assert_eq!(finished["provenance"]["runner"]["autonomy"], "confirm");
+    assert_eq!(
+        finished["provenance"]["runner"]["skill_revision"]["sha256"],
+        before["content_sha256"]
     );
 }

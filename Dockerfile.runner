@@ -68,6 +68,9 @@ LABEL service="${SERVICE_LABEL}"
 # still in the inbox is dispatched again. Default it into /data so a
 # deployment that mounts a volume keeps it, and so one that does not is at
 # least obvious about where it went.
+# The ledger WAL holds private instructions too; fresh named volumes inherit
+# this owner-only directory. Existing bind mounts must be provisioned likewise.
+RUN install -d -m 0700 /data
 ENV ESCUREL_RUNNER_LISTEN=0.0.0.0:8088 \
     ESCUREL_RUNNER_LEDGER_PATH=/data/escurel-runner-ledger.duckdb
 EXPOSE 8088

@@ -24,7 +24,9 @@
 
 use escurel_client::{Client, SecretString};
 use escurel_runner_core::{Lineage, RunGrant, RunnerConfig, Trigger, package};
-use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role};
+use escurel_test_support::{
+    AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role, WriteAclMode,
+};
 use escurel_types::WorkflowProvenance;
 use serde_json::{Value, json};
 
@@ -62,14 +64,14 @@ async fn packages_skill_body_as_instructions_with_event_and_instance() {
     // 1. Real gateway with a recognizable skill + instance fixture.
     let gateway = EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
+        config_overrides: ConfigOverrides { write_acl: Some(WriteAclMode::Enforce), ..Default::default() },
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
-                .skill(SKILL, SKILL_BODY)
+                .skill(SKILL, SKILL_BODY.replace("autonomy: auto", "autonomy: auto\nacl:\n  create: [escurel:agent]\n  update: [escurel:agent]"))
                 .instance(SKILL, INSTANCE_ID, INSTANCE_BODY)
                 .done(),
         ),
-        ..Default::default()
     })
     .await;
 
@@ -136,6 +138,106 @@ async fn packages_skill_body_as_instructions_with_event_and_instance() {
     let ctx = package(&trigger, &client, &cfg, Some(&tokens), None, RunGrant::Wide)
         .await
         .expect("package the trigger");
+
+    // Capture in the real durable ledger, then edit the live skill between attempts.
+    let contract = escurel_runner_core::skill_contract(&client, SKILL)
+        .await
+        .unwrap()
+        .unwrap();
+    let policy = escurel_runner_core::RunPolicy {
+        skill: contract,
+        harness: "echo".into(),
+        model: Some("test-model".into()),
+        agent: None,
+    };
+    assert!(
+        !serde_json::to_string(&policy)
+            .unwrap()
+            .contains(ctx.token_str())
+    );
+    assert!(!format!("{policy:?}").contains("UNIQUE_SKILL_MARKER"));
+    let dir = escurel_test_support::private_tempdir().unwrap();
+    let path = dir.path().join("private/run.duckdb");
+    let ledger = escurel_runner_core::Ledger::open(&path).unwrap();
+    let escurel_runner_core::LedgerDecision::Created(run_id) = ledger.begin_run(&trigger).unwrap()
+    else {
+        panic!("new run")
+    };
+    ledger.capture_policy(run_id.as_str(), &policy).unwrap();
+    drop(ledger);
+    let ledger = escurel_runner_core::Ledger::open(&path).unwrap();
+    let restored = ledger.policy(run_id.as_str()).unwrap().unwrap();
+    assert_eq!(restored, policy, "restart must retain the captured policy");
+    assert!(ledger.policy("legacy-run").unwrap().is_none());
+    let edited = SKILL_BODY
+        .replace("UNIQUE_SKILL_MARKER", "CHANGED_SKILL_MARKER")
+        .replace("autonomy: auto", "autonomy: review");
+    call_mcp(
+        &gateway,
+        Role::Admin,
+        "update_page",
+        json!({
+            "page_id": "markdown/skills/customer.md", "content": edited
+        }),
+    )
+    .await;
+    let retried = escurel_runner_core::package_captured(
+        &trigger,
+        &client,
+        &cfg,
+        Some(&tokens),
+        None,
+        RunGrant::Wide,
+        restored.skill.instructions.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(retried.instructions.contains("UNIQUE_SKILL_MARKER"));
+    assert!(!retried.instructions.contains("CHANGED_SKILL_MARKER"));
+    assert_eq!(retried.autonomy, escurel_runner_core::Autonomy::Auto);
+    let fresh = package(&trigger, &client, &cfg, Some(&tokens), None, RunGrant::Wide)
+        .await
+        .unwrap();
+    assert!(fresh.instructions.contains("CHANGED_SKILL_MARKER"));
+    assert_eq!(fresh.autonomy, escurel_runner_core::Autonomy::Review);
+    ledger
+        .mark(&run_id, escurel_runner_core::RunStatus::Failed)
+        .unwrap();
+    ledger.retry_run(run_id.as_str()).unwrap();
+    let successor = ledger.get_run(TENANT, &trigger.event_id).unwrap().unwrap();
+    assert_eq!(
+        ledger.predecessor(&successor.run_id).unwrap().as_deref(),
+        Some(run_id.as_str())
+    );
+    assert!(
+        ledger.policy(&successor.run_id).unwrap().is_none(),
+        "explicit retry captures current policy"
+    );
+    assert_eq!(
+        ledger.policy(run_id.as_str()).unwrap(),
+        Some(policy),
+        "retry retains prior run's audit"
+    );
+
+    // The edit removed the skill's write grant. A captured prompt never preserves
+    // revoked authorization, even using a token minted before that edit.
+    let old_run_client = Client::connect(
+        gateway.base_url(),
+        SecretString::from(ctx.token_str().to_owned()),
+    )
+    .await
+    .unwrap();
+    let revoked = old_run_client
+        .update_page(escurel_client::UpdatePageRequest {
+            page_id: instance_page_id.clone(),
+            content: INSTANCE_BODY.to_owned(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        revoked.is_err() || revoked.as_ref().is_ok_and(|r| !r.ok),
+        "current gateway ACL must reject the old run token: {revoked:?}"
+    );
 
     // 5a. Instructions carry the real skill body + task framing + event.
     assert!(

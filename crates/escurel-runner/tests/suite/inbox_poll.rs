@@ -101,7 +101,7 @@ async fn poller_pulls_inbox_event_and_dedups_with_webhook() {
     let listen = format!("127.0.0.1:{port}");
     // One ledger file per runner: DuckDB allows a single writer per file, so
     // two tests sharing the default path would fail the second boot.
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env(

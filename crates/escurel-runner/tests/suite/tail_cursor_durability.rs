@@ -133,7 +133,7 @@ async fn a_request_filed_while_the_runner_was_down_is_acted_on_after_a_restart_w
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let ledger = ledger_dir.keep().join("ledger.duckdb");
 
     // Runner A boots and answers a first request (so a cursor exists), then
@@ -183,7 +183,7 @@ async fn a_refused_cursor_resumes_after_the_last_event_read_not_at_the_end_of_th
     })
     .await;
     let admin = gw.mint_token(TENANT, Role::Admin);
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let ledger = ledger_dir.keep().join("ledger.duckdb");
 
     // Runner A reads and answers a first request, so it has a cursor and a last event read; then it goes.
