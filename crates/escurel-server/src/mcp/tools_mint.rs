@@ -104,6 +104,20 @@ impl<'a> MintGuard<'a> {
             }
             .with_code("agent_scope_denied", false));
         }
+        // Required-run workers receive a token from the runner. Letting them mint a
+        // workbench/agent child would let them pick their own request root (or shed
+        // the requirement when a different groups claim is configured). The runner's
+        // existing privileged mint remains available and checks its authority below.
+        if matches!(tool, "mint_agent_token" | "issue_agent_token")
+            && state.role_tools.requires_run(caller.token_groups)
+        {
+            return Err(JsonRpcError {
+                code: -32001,
+                message: format!("{tool}: this role must receive its run token from the runner"),
+                data: None,
+            }
+            .with_code("run_required", false));
+        }
         let Some(signer) = state.signer.as_deref() else {
             return Err(JsonRpcError::invalid_params(format!(
                 "{tool}: this gateway has no signing identity (set ESCUREL_AUTH_SIGNING_KEY, and \

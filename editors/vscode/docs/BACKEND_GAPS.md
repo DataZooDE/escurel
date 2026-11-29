@@ -46,3 +46,10 @@ Branch outputs retain the overlay page id, branch and recorded version. The fall
 “Open current base page” opens only a separately ACL-checked current base page; it does
 not show historical overlay bytes or imply that the base changed. Missing or inaccessible current
 pages/drafts retain the recorded disposition without identifiers or a navigation link.
+
+## Inbox eligibility (#889)
+
+`list_inbox.include_diagnostics` closes the missing admission explanation gap.
+Older gateways omit `diagnostics`; Inbox explicitly labels that unavailable.
+The bounded snapshot uses gateway ACLs and the runner's existing `Requires`
+predicate. It reports incomplete evidence instead of exposing hidden runtimes.

@@ -183,3 +183,27 @@ describe('InboxTree with decorators', () => {
     void vscode;
   });
 });
+
+describe('bounded inbox snapshot', () => {
+  it('says more work exists when the gateway caps the page', async () => {
+    const client = { listInbox: async () => ({ events: [ev('1', 'x')], has_more: true, next_cursor: 'next' }) };
+    const tree = new InboxTree(() => client as never);
+    const view: { message?: string } = {};
+    tree.attach(view);
+    await tree.getChildren();
+    expect(view.message).toContain('more events');
+  });
+});
+
+
+it('links readable skill evidence using only the allowed open-page command', () => {
+  const event = ev('1', 'note');
+  const rows = buildInboxRows([event], Date.now(), {
+    checked_at: new Date().toISOString(), complete: true,
+    events: { '1': { state: 'requirements_unmet', reason: 'Missing label', skill_page_id: 'markdown/skills/note.md' } },
+  });
+  const tree = new InboxTree(() => ({} as never));
+  const tooltip = tree.getTreeItem(rows[0]!).tooltip as vscode.MarkdownString;
+  expect(tooltip.value).toContain('command:escurel.openPage?');
+  expect(tooltip.isTrusted).toEqual({ enabledCommands: ['escurel.runtimes.focus', 'escurel.openPage'] });
+});

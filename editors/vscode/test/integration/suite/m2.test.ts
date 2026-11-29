@@ -109,6 +109,23 @@ suite('M2', () => {
     return { changesetId: changesetId!, drafts, targets };
   }
 
+  test('Inbox explains waiting work from one gateway snapshot and links to Runtimes', async () => {
+    const rows = await until(async () => {
+      const rows = (await api.inbox.getChildren()).filter((n): n is InboxRow => n.kind === 'event');
+      return rows.length ? rows : undefined;
+    });
+    assert.ok(rows.length > 0);
+    assert.ok(rows.length <= 100);
+    for (const row of rows) {
+      assert.match(row.description, /Requirements unmet|Partial runtime visibility|Eligible|Claimed/);
+      assert.match(row.tooltip, /Checked:/);
+      const tooltip = api.inbox.getTreeItem(row).tooltip as vscode.MarkdownString;
+      assert.ok(tooltip.value.includes('command:escurel.runtimes.focus'));
+      assert.ok(tooltip.value.includes('command:escurel.openPage?'));
+      assert.deepEqual(tooltip.isTrusted, { enabledCommands: ['escurel.runtimes.focus', 'escurel.openPage'] });
+    }
+  });
+
   test('Inbox lists the seeded events, newest first, carrying target page when present', async () => {
     // Wait for the inbox tree to populate from seeded events.
     const nodes = await until(async () => {

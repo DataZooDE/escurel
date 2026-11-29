@@ -225,7 +225,16 @@ export enum CommentThreadCollapsibleState {
 }
 
 export class MarkdownString {
-  constructor(readonly value: string = '') {}
+  isTrusted?: boolean | { enabledCommands: string[] };
+  constructor(public value: string = '') {}
+  appendText(text: string): this {
+    this.value += text.replace(/[\\`*_{}[\]()#+.!-]/g, '\\$&');
+    return this;
+  }
+  appendMarkdown(markdown: string): this {
+    this.value += markdown;
+    return this;
+  }
 }
 
 export interface CommentAuthorInformation {

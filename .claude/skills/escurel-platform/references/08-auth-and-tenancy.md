@@ -61,6 +61,18 @@ reviewer's own write. `merge_branch` likewise: the branch's author does not merg
 a gateway without a verifier is exempt. Tests that draft and decide need two subjects (`escurel-test-gateway` prints a
 `reviewer_bearer`; with `EscurelProcess`, mint a second subject).
 
+A draft made with a signed run token may name `event_id` only when that event exists
+and is the token's root event or has that stored `root_event_id`. Missing and unrelated
+events receive `event_outside_run`. Draft arguments cannot override the signed run or root.
+This checks stored lineage; it does not newly attest the original event capture.
+Operators may set `ESCUREL_AUTH_ROLE_REQUIRES_RUN=app:worker,app:batch` to require a signed
+run for `create_draft` by any matching verified role (`run_required` otherwise). This
+policy grants no tools or data access and is disabled by default. It applies to drafts,
+including writes held by the autonomy gate, rather than all direct writes. These roles
+receive tokens from the runner: `mint_agent_token` and `issue_agent_token` refuse
+self-minting with `run_required`; the privileged runner mint remains available. Reserved roles and
+configured built-in role values are refused at startup because minted tokens strip them.
+
 **One person, several subjects** (`same_person` claim). An issuer that knows that one human reaches the tenant under
 several subjects (one per identity provider) names the other subjects in the person's token: `same_person:
 ["<subject>", ...]` (at most 32 strings of 1 to 256 bytes, no control characters; anything else is an invalid token,

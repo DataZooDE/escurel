@@ -888,6 +888,7 @@ fn roundtrip_events() {
         ..Default::default()
     });
     rt(ListInboxResponse {
+        diagnostics: None,
         next_cursor: None,
         has_more: false,
         events: vec![Event::default()],

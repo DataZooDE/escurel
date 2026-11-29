@@ -139,3 +139,26 @@ describe('inboxModel', () => {
     });
   });
 });
+
+describe('inbox eligibility snapshots', () => {
+  const now = Date.parse('2026-11-29T12:00:00Z');
+  const event = inboxFixture[0]!;
+  it('shows a bounded batch reason without changing event status', () => {
+    const rows = buildInboxRows([event], now, {
+      checked_at: new Date(now).toISOString(), complete: true,
+      events: { [event.event_id]: { state: 'requirements_unmet', reason: 'Required labels: has:sap-gui' } },
+    });
+    expect(rows[0]!.description).toContain('Requirements unmet');
+    expect(rows[0]!.tooltip).toContain('has:sap-gui');
+    expect(rows[0]!.event).toBe(event);
+  });
+  it('distinguishes older gateways and stale snapshots from a scheduling verdict', () => {
+    expect(buildInboxRows([event], now)[0]!.description).toContain('Diagnostics unavailable');
+    const rows = buildInboxRows([event], now, {
+      checked_at: '2026-11-28T12:00:00Z', complete: true,
+      events: { [event.event_id]: { state: 'eligible', reason: 'A visible runtime matches' } },
+    });
+    expect(rows[0]!.description).toContain('Diagnostics stale');
+    expect(rows[0]!.description).not.toContain('Eligible');
+  });
+});

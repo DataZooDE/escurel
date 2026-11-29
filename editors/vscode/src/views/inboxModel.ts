@@ -1,4 +1,4 @@
-import type { Event } from '../client';
+import type { Event, InboxDiagnostics } from '../client';
 import { pageSlug } from '../shared/pageId';
 import { cleanText } from '../shared/untrustedText';
 import type { InboxRowStatus } from '../api/types';
@@ -40,6 +40,7 @@ export interface InboxRow {
   description: string;
   tooltip: string;
   pageId?: string;
+  skillPageId?: string;
   body?: string | null;
   /** Set by a companion's decorator (api/inbox.ts); absent for a plain row. */
   status?: InboxRowStatus;
@@ -89,6 +90,25 @@ export function sortEventsNewestFirst(events: Event[]): Event[] {
 }
 
 /** The whole inbox page as rows, newest first. */
-export function buildInboxRows(events: Event[], now?: number): InboxRow[] {
-  return sortEventsNewestFirst(events).map((e) => inboxRow(e, now));
+export function buildInboxRows(events: Event[], now = Date.now(), diagnostics?: InboxDiagnostics): InboxRow[] {
+  return sortEventsNewestFirst(events).map((event) => {
+    const row = inboxRow(event, now);
+    const detail = diagnostics?.events[event.event_id];
+    if (detail?.skill_page_id === `markdown/skills/${event.label_skill}.md`)
+      row.skillPageId = detail.skill_page_id;
+    const checked = Date.parse(diagnostics?.checked_at ?? '');
+    const stale = !Number.isFinite(checked) || now - checked > 90_000 || checked > now + 5_000;
+    const states: Record<string, string> = {
+      claimed: 'Claimed by a runner', eligible: 'Eligible · awaiting pickup',
+      requirements_unmet: 'Requirements unmet', incomplete: 'Partial runtime visibility',
+      unavailable: 'Diagnostics unavailable',
+    };
+    const status = !detail ? 'Diagnostics unavailable' : stale ? 'Diagnostics stale'
+      : states[detail.state] ?? 'Diagnostics unavailable';
+    row.description = [row.description, status].filter(Boolean).join(' · ');
+    row.tooltip += `\n${status}`;
+    if (detail && !stale) row.tooltip += `\n${cleanText(detail.reason, 400)}`;
+    if (diagnostics) row.tooltip += `\nChecked: ${cleanText(diagnostics.checked_at, 40)} (${diagnostics.complete ? 'complete' : 'partial'} evidence)`;
+    return row;
+  });
 }

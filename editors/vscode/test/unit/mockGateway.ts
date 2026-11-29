@@ -40,6 +40,15 @@ export interface MockGateway {
 /** Pick the fixture that answers `tool` with `args`. */
 function answer(tool: string, args: Record<string, unknown>): Fixture | undefined {
   switch (tool) {
+    case 'list_inbox':
+      // Recorded pre-#889 refusal: old gateways reject unknown arguments.
+      return args.include_diagnostics ? {
+        ...fixture('list_inbox'),
+        response: { jsonrpc: '2.0', id: 1, result: { isError: true, structuredContent: {
+          ok: false, issues: [{ severity: 'error', code: 'invalid_argument', location: 'include_diagnostics',
+            message: '`list_inbox` has no argument `include_diagnostics`.' }],
+        } } },
+      } : fixture('list_inbox');
     case 'list_instances':
       return args.cursor ? fixture('list_instances_page2') : fixture('list_instances_page1');
     case 'expand': {
