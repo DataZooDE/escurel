@@ -393,7 +393,15 @@ export interface ListEventsRequest {
   cursor?: string;
 }
 
+/** Read-only, bounded admission evidence from list_inbox. */
+export interface InboxDiagnostics {
+  checked_at: string;
+  complete: boolean;
+  events: Record<string, { state: string; reason: string; skill_page_id?: string }>;
+}
+
 export interface EventsPage {
+  diagnostics?: InboxDiagnostics;
   events: Event[];
   /**
    * Where THIS page ended; present iff the page is non-empty. Pass it back as `cursor` to continue
@@ -408,6 +416,7 @@ export interface EventsPage {
 }
 
 export interface ListInboxRequest {
+  include_diagnostics?: boolean;
   limit?: number;
   cursor?: string;
   include_system?: boolean;

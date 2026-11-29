@@ -253,8 +253,21 @@ export class EscurelClient {
     return this.call('list_events', { ...req });
   }
 
-  listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
-    return this.call('list_inbox', { ...req });
+  async listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+    try {
+      return await this.call('list_inbox', { ...req });
+    } catch (error) {
+      // Pre-diagnostics gateways reject unknown keys. Retry only that exact
+      // optional-key refusal, never auth/transport errors or unrelated invalid input.
+      if (req.include_diagnostics && error instanceof EscurelError && error.issues?.some(
+        (issue) => issue.code === 'invalid_argument' && issue.location === 'include_diagnostics',
+      )) {
+        const legacy = { ...req };
+        delete legacy.include_diagnostics;
+        return this.call('list_inbox', legacy);
+      }
+      throw error;
+    }
   }
 
   captureEvent(req: CaptureEventRequest): Promise<Event> {

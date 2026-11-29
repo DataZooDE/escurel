@@ -46,3 +46,10 @@ read authorization and verify the exact revision before displaying its body.
   human-admin request with an owned suite and one attempt; promotion is a separate
   existing Review decision. Private cases are not fetched into the picker or
   displayed in Review.
+
+## Inbox eligibility (#889)
+
+`list_inbox.include_diagnostics` closes the missing admission explanation gap.
+Older gateways omit `diagnostics`; Inbox explicitly labels that unavailable.
+The bounded snapshot uses gateway ACLs and the runner's existing `Requires`
+predicate. It reports incomplete evidence instead of exposing hidden runtimes.

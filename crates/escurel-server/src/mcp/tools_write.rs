@@ -3672,6 +3672,8 @@ pub(super) fn emit_page_event(
 #[derive(Deserialize)]
 pub(super) struct ListInboxArgs {
     #[serde(default)]
+    include_diagnostics: bool,
+    #[serde(default)]
     limit: Option<usize>,
     /// Resume cursor from a previous page's `next_cursor`.
     #[serde(default)]
@@ -3730,6 +3732,7 @@ async fn acl_filter_events(
 
 pub(super) async fn tool_list_inbox(
     indexer: &Indexer,
+    claims: &crate::event_claims::EventClaims,
     caller: AclCaller<'_>,
     event_acl: crate::server::EventAclMode,
     args: Value,
@@ -3737,18 +3740,29 @@ pub(super) async fn tool_list_inbox(
     let a: ListInboxArgs = parse_args(args, "list_inbox")?;
     let page = indexer
         .list_inbox_page(
-            a.limit.unwrap_or(escurel_index::EVENTS_MAX_LIMIT),
+            a.limit
+                .unwrap_or(escurel_index::EVENTS_MAX_LIMIT)
+                .min(if a.include_diagnostics {
+                    100
+                } else {
+                    escurel_index::EVENTS_MAX_LIMIT
+                }),
             a.cursor.as_deref(),
             a.include_system,
         )
         .await
         .map_err(|e| cursor_aware_error("list_inbox", e))?;
     let events = acl_filter_events(indexer, &caller, event_acl, "list_inbox", page.events).await?;
-    Ok(events_page_json(
-        events,
-        page.next_cursor,
-        page.resume_cursor,
-    ))
+    let diagnostics = if a.include_diagnostics {
+        Some(super::tools_runtimes::inbox_diagnostics(indexer, caller, claims, &events).await)
+    } else {
+        None
+    };
+    let mut result = events_page_json(events, page.next_cursor, page.resume_cursor);
+    if let Some(diagnostics) = diagnostics {
+        result["diagnostics"] = diagnostics;
+    }
+    Ok(result)
 }
 
 /// A write bound to a page revision lost the race: the page changed or is gone.

@@ -746,3 +746,333 @@ async fn every_runner_granted_admin_tool_refuses_a_non_bookkeeper_in_its_handler
         );
     }
 }
+
+/// Eligibility is a derived, bounded snapshot; it never requeues or claims work.
+#[tokio::test]
+async fn inbox_diagnostics_explain_requirements_and_claims() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let captured = call(
+        &p,
+        &token,
+        "capture_event",
+        json!({
+            "source":"test", "mime":"text/plain", "label_skill":"note", "body":"b",
+            "provenance":{"requires":{"labels":["has:sap-gui"]}}
+        }),
+    )
+    .await;
+    let id = captured["event_id"].as_str().unwrap();
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"limit":1,"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], true, "{page}");
+    assert_eq!(
+        page["diagnostics"]["events"][id]["state"], "requirements_unmet",
+        "{page}"
+    );
+    assert_eq!(page["events"][0]["status"], "inbox");
+    assert_eq!(
+        page["diagnostics"]["events"][id]["skill_page_id"],
+        "markdown/skills/note.md"
+    );
+    call(
+        &p,
+        &token,
+        "claim_event",
+        json!({"event_id":id,"holder_id":"elsewhere"}),
+    )
+    .await;
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(
+        page["diagnostics"]["events"][id]["state"], "claimed",
+        "{page}"
+    );
+    assert!(page["diagnostics"]["checked_at"].is_string());
+    let plain = call(&p, &token, "list_inbox", json!({})).await;
+    assert!(plain.get("diagnostics").is_none());
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_refresh_when_runtime_appears_and_hide_private_evidence() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let skill = NOTE.replace(
+        "description: n",
+        "description: n\nrequires: {labels: [site:muc]}",
+    );
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/skills/note.md","content":skill}),
+    )
+    .await;
+    let id = call(
+        &p,
+        &token,
+        "capture_event",
+        json!({
+            "source":"test", "mime":"text/plain", "label_skill":"note", "body":"b",
+            "provenance":{"requires":{"labels":["has:sap-gui"],"harness":"echo"}}
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member = p.mint_token_with_sub(TENANT, Role::Agent, "member:alice");
+    let content = "---\nkind: instance\nskill: escurel-runtime\nid: private\nrunner_id: secret-runner\nharnesses: [{name: echo}]\nlabels: [has:sap-gui, secret-label]\nacl:\n  read: [secret-team]\n---\n# runtime\n";
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/instances/escurel-runtime/private.md","content":content}),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "report_runner_status",
+        json!({"runner_id":"secret-runner","state":"started","status_interval_s":30,"body":"{}"}),
+    )
+    .await;
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(
+        page["diagnostics"]["events"][&id]["state"], "requirements_unmet",
+        "{page}"
+    );
+    let content = content.replace("secret-label]", "secret-label, site:muc]");
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/instances/escurel-runtime/private.md","content":content}),
+    )
+    .await;
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(
+        page["diagnostics"]["events"][&id]["state"], "eligible",
+        "{page}"
+    );
+    let page = call(
+        &p,
+        &member,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], false, "{page}");
+    assert!(
+        !page["diagnostics"].to_string().contains("secret-"),
+        "{page}"
+    );
+    assert_ne!(
+        page["diagnostics"]["events"][&id]["state"], "requirements_unmet",
+        "partial visibility cannot deny eligibility"
+    );
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_are_bounded_and_conjoin_skill_requirements() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let content = NOTE.replace(
+        "description: n",
+        "description: n\nrequires: {labels: [site:muc]}",
+    );
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/skills/note.md","content":content}),
+    )
+    .await;
+    for _ in 0..101 {
+        capture(&p, "note").await;
+    }
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"limit":10000,"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["events"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        page["diagnostics"]["events"].as_object().unwrap().len(),
+        100
+    );
+    assert_eq!(page["has_more"], true);
+    assert!(page["diagnostics"].to_string().len() < 40_000);
+    let id = page["events"][0]["event_id"].as_str().unwrap();
+    assert!(
+        page["diagnostics"]["events"][id]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("site:muc")
+    );
+    let next = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"cursor":page["next_cursor"],"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(next["events"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_missing_skills_and_conflicts_match_admission() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let missing = capture(&p, "not-a-skill").await;
+    let skill = NOTE.replace(
+        "description: n",
+        "description: n\nrequires: {harness: echo}",
+    );
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/skills/note.md","content":skill}),
+    )
+    .await;
+    let conflict = call(&p, &token, "capture_event", json!({"source":"test","mime":"text/plain","label_skill":"note","body":"b","provenance":{"requires":{"harness":"codex"}}})).await["event_id"].as_str().unwrap().to_owned();
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(
+        page["diagnostics"]["events"][&missing]["state"],
+        "requirements_unmet"
+    );
+    let member = p.mint_token_with_sub(TENANT, Role::Agent, "member:alice");
+    let page = call(
+        &p,
+        &member,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], false);
+    assert!(
+        page["diagnostics"]["events"][&missing]
+            .get("skill_page_id")
+            .is_none()
+    );
+    assert_eq!(
+        page["diagnostics"]["events"][&conflict]["state"], "requirements_unmet",
+        "{page}"
+    );
+    assert!(
+        page["diagnostics"]["events"][&conflict]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("conflict")
+    );
+    let fleet = call(&p, &token, "list_runtimes", json!({})).await;
+    assert!(
+        fleet.get("complete").is_none(),
+        "internal snapshot metadata is not a new runtime contract"
+    );
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_do_not_trust_unknown_or_unavailable_harnesses() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let id = call(&p, &token, "capture_event", json!({"source":"test","mime":"text/plain","label_skill":"note","body":"b","provenance":{"requires":{"harness":"echo"}}})).await["event_id"].as_str().unwrap().to_owned();
+    let content = "---\nkind: instance\nskill: escurel-runtime\nid: unknown\nrunner_id: unknown\nharnesses: [{name: echo, available: false}]\n---\n# runtime\n";
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id":"markdown/instances/escurel-runtime/unknown.md","content":content}),
+    )
+    .await;
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], false);
+    assert_eq!(page["diagnostics"]["events"][&id]["state"], "incomplete");
+    call(
+        &p,
+        &token,
+        "report_runner_status",
+        json!({"runner_id":"unknown","state":"started","status_interval_s":30,"body":"{}"}),
+    )
+    .await;
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], true);
+    assert_eq!(
+        page["diagnostics"]["events"][&id]["state"],
+        "requirements_unmet"
+    );
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_do_not_claim_complete_evidence_for_a_truncated_fleet() {
+    let mut fixtures = FixtureBuilder::new().tenant(TENANT).skill("note", NOTE);
+    for n in 0..101 {
+        let id = format!("r{n}");
+        fixtures = fixtures.instance("escurel-runtime", &id, format!("---\nkind: instance\nskill: escurel-runtime\nid: {id}\nrunner_id: {id}\nharnesses: [{{name: echo}}]\n---\n# runtime\n"));
+    }
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(fixtures.done()),
+        ..Default::default()
+    })
+    .await;
+    let id = capture(&p, "note").await;
+    let token = admin(&p);
+    // Stopped entries have complete liveness; only truncation makes evidence partial.
+    for n in 0..101 {
+        call(&p, &token, "report_runner_status", json!({"runner_id":format!("r{n}"),"state":"stopping","status_interval_s":30,"body":"{}"})).await;
+    }
+    let page = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({"include_diagnostics":true}),
+    )
+    .await;
+    assert_eq!(page["diagnostics"]["complete"], false);
+    assert_eq!(page["diagnostics"]["events"][&id]["state"], "incomplete");
+    assert!(page["diagnostics"].to_string().len() < 1000);
+}

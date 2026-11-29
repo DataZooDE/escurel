@@ -1613,7 +1613,16 @@ async fn dispatch_tools_call(
             )
             .await
         }
-        "list_inbox" => tool_list_inbox(indexer, caller, state.event_acl, params.arguments).await,
+        "list_inbox" => {
+            tool_list_inbox(
+                indexer,
+                &state.event_claims,
+                caller,
+                state.event_acl,
+                params.arguments,
+            )
+            .await
+        }
         "report_progress" => {
             tool_report_progress(
                 indexer,
