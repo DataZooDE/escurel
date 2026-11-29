@@ -61,7 +61,14 @@ export async function loadRun(client: EscurelClient, runId: string): Promise<Loa
   }
 
   const calls = await client.getRunToolCalls({ run_id: runId, limit: CALLS_PAGE });
-  const view = mergeToolCallPage(buildRunView(node, events), calls);
+  let view = mergeToolCallPage(buildRunView(node, events), calls);
+  // Outputs can be on any call page. Bound automatic work; the existing Load more remains usable.
+  for (let i = 1; i < 20 && view.nextAfter !== null; i += 1) {
+    const after = view.nextAfter;
+    const page = await client.getRunToolCalls({ run_id: runId, limit: CALLS_PAGE, after });
+    view = mergeToolCallPage(view, page);
+    if (view.nextAfter !== null && view.nextAfter <= after) break;
+  }
   if (view.skillRevision) {
     view.skillRevisionUnavailable =
       'Retained instructions are held in the protected runner ledger and are unavailable here.';

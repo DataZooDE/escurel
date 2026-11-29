@@ -27,6 +27,14 @@ export function resolveRunAction(
 ): ResolvedRunAction | undefined {
   if (!message || typeof message !== 'object') return undefined;
   const m = message as Record<string, unknown>;
+  if (m.type === 'open-output') {
+    if (Object.keys(m).some((key) => !['type', 'seq'].includes(key))) return undefined;
+    const output = view.calls.find((call) => call.seq === m.seq)?.output;
+    if (!output) return undefined;
+    if (output.draftId) return { command: 'escurel.openReview', args: { draftId: output.draftId } };
+    const pageId = output.branch ? output.basePageId : output.pageId;
+    return pageId ? { command: 'escurel.openPage', args: pageId } : undefined;
+  }
   if (m.type === 'view-skill') {
     return view.skill &&
       m.skill === view.skill &&

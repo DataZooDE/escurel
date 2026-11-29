@@ -134,6 +134,28 @@ Each milestone ends with a VSIX release and passing tests.
 
 Multiple gateways or tenants, offline mode, Marketplace publishing, brand theming, actor swimlane thread views (rows per cascade branch are in scope, see the Thread surface in §3), rendering peacock blocks (render plain markdown tables; defer rich blocks).
 
+### Recorded run outputs (#890)
+
+Run detail shows Outputs for every terminal state, including failed and cancelled runs.
+The existing thread's **Open run and outputs** link opens the same detail. Structured
+`get_run_tool_calls.calls[].output` evidence identifies committed page versions, proposed
+drafts, discarded drafts and unconfirmed outcomes. Text summaries and transcripts never
+establish an output. Draft status is refreshed from existing Review state under its ACL.
+
+The host automatically walks up to 20 pages of 50 calls; the existing Load more action
+continues beyond that bound. Coverage stays explicitly partial even after the last page:
+recording is best-effort, old gateways omit references, and an index rebuild can lose records.
+Missing references mean unknown. Each link is validated against the host's loaded call row.
+Draft links use existing Review, preserving self-review and stale-base checks. Committed
+pages open normally; the recorded version is shown. Automatic correction is unavailable
+without a retained pre-write base and exact proposed content; this view offers page/Review
+navigation instead. Cancellation does not undo commits or change promotion policy.
+
+Branch outputs retain the overlay page id, branch and recorded version. The fallback
+“Open current base page” opens only a separately ACL-checked current base page; it does
+not show historical overlay bytes or imply that the base changed. Missing or inaccessible current
+pages/drafts retain the recorded disposition without identifiers or a navigation link.
+
 ### Run skill revision (#888)
 
 Run detail has a **Skill used** section showing the captured page, optional version,

@@ -74,6 +74,7 @@ mod tools_mint;
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
 mod tool_detail;
+mod tool_output;
 mod tools_progress;
 mod tools_runtimes;
 mod tools_status;
@@ -435,6 +436,7 @@ async fn mcp_inner(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let output_args = tool_output::arguments(&tool, req.params.get("arguments"));
             let started = std::time::Instant::now();
             // For the run's tool-call record (P3-1): the argument size, in
             // bytes — never the arguments.
@@ -610,6 +612,11 @@ async fn mcp_inner(
                                 None => e.message.clone(),
                             }),
                         }),
+                        output_json: tool_output::record(
+                            &tool,
+                            &output_args,
+                            r.as_ref().ok().and_then(|v| v.get("structuredContent")),
+                        ),
                         args_summary,
                     })
                     .await

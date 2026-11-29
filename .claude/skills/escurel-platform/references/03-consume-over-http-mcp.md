@@ -89,3 +89,26 @@ tools by name (stock SDKs' `listTools()` work since skill 0.19.0; against an old
 
 For a Rust backend, prefer `escurel-client`. For everything else, HTTP/MCP
 or the CLI (`references/04`) is the least-friction path.
+
+`get_run_tool_calls` can include optional structured `output` on each row:
+`{disposition: committed|proposed|discarded|unconfirmed, page_id?, version?, draft_id?, branch?, base_page_id?, current_unavailable?}`.
+References are recorded even with `ESCUREL_TOOLCALL_DETAIL=off`, separately from optional summaries for `update_page`, `create_draft`,
+`promote_draft`, and `discard_draft`; held writes carry their draft reference. The gateway
+filters references by current page/draft ACL and refreshes successful draft outcomes from
+Review state. An unsuccessful call remains unconfirmed even if its draft changed later.
+Walk `next_after` with bounded pagination to see multi-page work. `coverage: "partial"`
+means missing records never prove no changes (historical calls, unsupported tools, best-effort
+recording, index rebuilds). Do not infer external commits from transcripts. Failed or cancelled
+runs may have committed outputs. Open existing page/Review paths for corrections; no rollback
+or exactly-once guarantee is implied.
+`delete_page` also records a committed reference; branch writes name the actual overlay.
+A changeset's member `create_draft` calls reflect their current review status. Direct changeset
+promotion/discard without those creation records, session edits, moves, branch merges, and
+external write-back have no structured references yet: inspect their call rows and existing
+Review/page views, and keep outcome coverage unknown. No evidence means an unknown headline,
+not a zero-change claim. The recorded version and the link to the current page are distinct.
+
+Branch outputs retain the overlay page id, branch and recorded version. The fallback
+“Open current base page” opens only a separately ACL-checked current base page; it does
+not show historical overlay bytes or imply that the base changed. Missing or inaccessible current
+pages/drafts retain the recorded disposition without identifiers or a navigation link.

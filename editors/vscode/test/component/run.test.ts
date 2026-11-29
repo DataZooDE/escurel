@@ -1062,3 +1062,100 @@ describe('<escurel-run-detail> cost, transcript and steering', () => {
     }
   });
 });
+
+it('shows partial outputs after cancellation and links a proposed draft to review', async () => {
+  const el = await render({
+    ...recordedRunView,
+    status: 'cancelled',
+    calls: [
+      {
+        ...recordedRunView.calls[0]!,
+        seq: 1,
+        output: { disposition: 'committed', pageId: 'markdown/instances/note/a.md', version: 'v1' },
+      },
+      {
+        ...recordedRunView.calls[0]!,
+        seq: 2,
+        output: { disposition: 'proposed', pageId: 'markdown/instances/note/b.md', draftId: 'd1' },
+      },
+    ],
+  });
+  expect(text(q(el, '.outputs'))).to.contain('1 committed change; 1 draft awaiting review');
+  expect(text(q(el, '.outputs'))).to.contain('Coverage is partial');
+  const sent: RunWebviewToHost[] = [];
+  el.addEventListener('escurel-message', (event) =>
+    sent.push((event as CustomEvent<RunWebviewToHost>).detail),
+  );
+  (qa(el, '.output-link')[1] as HTMLButtonElement).click();
+  expect(sent).to.deep.equal([{ type: 'open-output', seq: 2 }]);
+});
+
+it('shows unknown rather than zero changes for legacy runs without evidence', async () => {
+  const el = await render({ ...recordedRunView, calls: [] });
+  expect(text(q(el, '.outputs'))).to.contain('No recorded outputs — outcome unknown');
+  expect(text(q(el, '.outputs'))).not.to.contain('0 committed changes');
+});
+
+it('counts a draft once and keeps uncertain outcomes visible in the headline', async () => {
+  const call = recordedRunView.calls[0]!;
+  const el = await render({
+    ...recordedRunView,
+    calls: [
+      { ...call, seq: 1, output: { disposition: 'discarded', draftId: 'd' } },
+      { ...call, seq: 2, output: { disposition: 'discarded', draftId: 'd' } },
+      { ...call, seq: 3, output: { disposition: 'unconfirmed' } },
+    ],
+  });
+  expect(text(q(el, '.outputs p'))).to.contain('1 discarded; 1 unconfirmed');
+  expect(qa(el, '.output-link')).to.have.length(1);
+});
+
+it('does not claim an unavailable historical proposal still awaits review', async () => {
+  const el = await render({
+    ...recordedRunView,
+    calls: [
+      {
+        ...recordedRunView.calls[0]!,
+        output: { disposition: 'proposed', currentUnavailable: true },
+      },
+    ],
+  });
+  expect(text(q(el, '.outputs p'))).not.to.contain('1 draft awaiting review');
+  expect(text(q(el, '.outputs'))).to.contain('current page or draft unavailable');
+});
+
+it('names the actual base navigation separately from recorded overlay evidence', async () => {
+  const el = await render({
+    ...recordedRunView,
+    calls: [
+      {
+        ...recordedRunView.calls[0]!,
+        output: {
+          disposition: 'committed',
+          pageId: 'markdown/instances/note/a@trial.md',
+          branch: 'trial',
+          basePageId: 'markdown/instances/note/a.md',
+          version: 'v1',
+        },
+      },
+    ],
+  });
+  expect(text(q(el, '.output-link'))).to.equal('Open current base page a');
+  expect(text(q(el, '.outputs'))).to.contain('a@trial.md');
+});
+
+for (const disposition of ['committed', 'discarded'] as const) {
+  it(`summarizes the latest ${disposition} outcome for a previously proposed draft`, async () => {
+    const call = recordedRunView.calls[0]!;
+    const el = await render({ ...recordedRunView, calls: [
+      { ...call, seq: 1, output: { disposition: 'proposed', draftId: 'same-draft' } },
+      { ...call, seq: 2, output: { disposition, draftId: 'same-draft' } },
+    ] });
+    expect(text(q(el, '.outputs p'))).to.contain('0 drafts awaiting review');
+    expect(text(q(el, '.outputs p'))).to.contain(disposition === 'committed' ? '1 committed change' : '1 discarded');
+    const sent: RunWebviewToHost[] = [];
+    el.addEventListener('escurel-message', (event) => sent.push((event as CustomEvent<RunWebviewToHost>).detail));
+    (q(el, '.output-link') as HTMLButtonElement).click();
+    expect(sent).to.deep.equal([{ type: 'open-output', seq: 2 }]);
+  });
+}
