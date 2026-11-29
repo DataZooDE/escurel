@@ -154,7 +154,8 @@ async fn list_skills_returns_seeded_skills_plus_meta_skill() {
     let ids: Vec<&str> = skills.iter().filter_map(|s| s["id"].as_str()).collect();
     // Three seeded skills plus the system skills every tenant ships: the
     // `escurel` meta-skill (locked decision 3), `escurel-agent` (#823),
-    // `escurel-runtime` (#818) and `escurel-chat-channel` (#830).
+    // `escurel-runtime` (#818), `escurel-chat-channel` (#830), and the
+    // instruction-improvement request and evaluation-suite skills (#891).
     assert!(ids.contains(&"customer"));
     assert!(ids.contains(&"meeting"));
     assert!(ids.contains(&"query"));
@@ -171,7 +172,9 @@ async fn list_skills_returns_seeded_skills_plus_meta_skill() {
         ids.contains(&"escurel-chat-channel"),
         "chat-channel present; got {ids:?}"
     );
-    assert_eq!(ids.len(), 7);
+    assert!(ids.contains(&"escurel-skill-improvement"));
+    assert!(ids.contains(&"escurel-evaluation-suite"));
+    assert_eq!(ids.len(), 9);
     p.shutdown().await;
 }
 

@@ -596,7 +596,7 @@ async fn an_unrelated_run_cannot_attach_a_candidate_to_an_improvement_request() 
     )
     .await;
     assert_eq!(
-        result["error"]["data"]["code"], "event_outside_run",
+        result["result"]["structuredContent"]["issues"][0]["code"], "event_outside_run",
         "{result}"
     );
 }

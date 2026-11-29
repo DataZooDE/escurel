@@ -227,6 +227,7 @@ async fn a_skill_the_caller_may_not_read_is_absent_from_the_catalogue() {
             "engagement".to_owned(),
             "escurel".to_owned(),
             "escurel-agent".to_owned(),
+            "escurel-evaluation-suite".to_owned(),
             "escurel-runtime".to_owned(),
             "private_journal".to_owned(),
         ],
