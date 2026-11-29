@@ -591,3 +591,43 @@ projection processor. The invariant this worried about still holds and is
 worth restating: the **gateway** remains automation-free. Every decision to
 act lives in the runner, which is a separate process with its own
 credential; the gateway only ever answers calls.
+
+### Captured skill policy (#888)
+
+Before executing a skill run, dispatch resolves its instructions, autonomy and
+skill execution settings in one expansion and persists the captured policy in
+`run_policies` in the existing runner ledger. Harness/model selection is recorded
+with that policy. Automatic attempts use the captured body and autonomy while
+minting fresh credentials and enforcing current gateway authorization on each call.
+A skill edit governs subsequent runs, never an in-flight run's automatic attempts.
+
+Run lifecycle events optionally project `provenance.runner.skill_revision`
+(`page_id`, `version?`, `sha256`) and `predecessor_run_id`. They never carry the
+captured prompt. Failed event delivery does not lose the durable policy. Legacy
+runs have no snapshot and must not be labelled pinned.
+
+The existing explicit retry and DLQ requeue controls still create a new run ID
+using current behavior, with a durable predecessor link. Restart recovery still
+reconciles the orphan and either closes it or leaves it failed for a **new** poller
+run; it does not resume the old harness. Recovered completion events use retained
+revision metadata where available. This preserves the existing retry policy.
+
+Retention is the lifetime of the runner ledger: captured policies survive terminal
+states and admission-row replacement on retry. The ledger is runner-private,
+contains no token or provider credentials, and is owner-readable/writable on Unix.
+Deploy its directory on a protected owner-only volume (including DuckDB WAL and
+backups); removing the ledger also removes retained instruction history. Do not
+serve or copy its snapshots into run events. Page history currently exposes time
+snapshots rather than an exact revision lookup, so the VS Code view reports retained
+instructions as unavailable and keeps current-skill navigation separate.
+
+On Unix, snapshot capture refuses a ledger whose **parent directory** permits group
+or other access, protecting both the database and its WAL. New runner-created
+parent directories use mode 0700; shared existing directories are never chmodded.
+For development in a shared/readable repository, set
+`ESCUREL_RUNNER_LEDGER_PATH=./.runner-private/ledger.duckdb`. For containers, use
+`/data/runner-private/ledger.duckdb` or provision the existing ledger directory as
+owner-only. Move an existing ledger and its WAL together while the runner is stopped;
+never discard admission history to change paths. The error identifies the directory.
+Hashes include `hash_kind` (`stored_markdown` or legacy-gateway `effective_skill`),
+so clients never compare a canonical expanded-content hash with stored Markdown bytes.

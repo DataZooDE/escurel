@@ -139,7 +139,7 @@ async fn sigterm_drains_and_restart_is_consistent() {
 
     // The SAME ledger file across both runner lifetimes — the durability under
     // test. Held in a tempdir that outlives both processes.
-    let ledger_dir = tempfile::tempdir().expect("tempdir for ledger");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir for ledger");
     let ledger_path = ledger_dir.path().join("ledger.sqlite");
     let ledger_path = ledger_path.to_str().unwrap().to_owned();
 

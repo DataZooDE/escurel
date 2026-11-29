@@ -252,7 +252,7 @@ async fn work_goes_only_to_the_runtime_that_can_take_it_and_a_dead_one_goes_stal
             .spawn(),
     )
     .await;
-    let stub_dir = tempfile::tempdir().unwrap();
+    let stub_dir = escurel_test_support::private_tempdir().unwrap();
     let (codex, codex_ran) = codex_stub(stub_dir.path());
     let mut b = healthy(muc(&gw, &codex.display().to_string()).spawn()).await;
 
@@ -776,7 +776,7 @@ async fn a_refused_boot_whoami_is_an_error_naming_the_fix() {
 #[tokio::test]
 async fn the_runtime_page_says_which_harness_takes_an_inject() {
     let gw = gateway().await;
-    let stub_dir = tempfile::tempdir().unwrap();
+    let stub_dir = escurel_test_support::private_tempdir().unwrap();
     let (codex, _) = codex_stub(stub_dir.path());
     let _b = healthy(muc(&gw, &codex.display().to_string()).spawn()).await;
     let rt = eventually(Duration::from_secs(20), "muc's runtime", || async {

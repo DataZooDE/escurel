@@ -291,6 +291,15 @@ async fn run_events_are_not_written_when_emit_events_is_off() {
 /// already written its own is a no-op.
 #[tokio::test]
 async fn recovery_writes_the_missing_run_finished_for_an_orphaned_pending_row() {
+    check_recovered_policy(false).await;
+}
+
+#[tokio::test]
+async fn recovery_reports_retained_revision_after_the_skill_was_edited() {
+    check_recovered_policy(true).await;
+}
+
+async fn check_recovered_policy(captured: bool) {
     use escurel_runner_core::{Ledger, LedgerDecision, Lineage, Trigger};
 
     let gw = gateway().await;
@@ -305,8 +314,8 @@ async fn recovery_writes_the_missing_run_finished_for_an_orphaned_pending_row() 
     .await;
     // …but the runner died before recording the terminal: an orphaned
     // `pending` row in its ledger, seeded through the real ledger API.
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
-    let ledger_path = ledger_dir.path().join("ledger.sqlite");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
+    let ledger_path = ledger_dir.path().join("private/ledger.sqlite");
     let run_id = {
         let ledger = Ledger::open(&ledger_path).expect("open ledger");
         match ledger
@@ -330,6 +339,35 @@ async fn recovery_writes_the_missing_run_finished_for_an_orphaned_pending_row() 
         }
     };
 
+    let revision = if captured {
+        let client = escurel_client::Client::connect(
+            gw.base_url(),
+            escurel_client::SecretString::from(gw.mint_token(TENANT, Role::Admin)),
+        )
+        .await
+        .unwrap();
+        let skill = escurel_runner_core::skill_contract(&client, SKILL)
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = skill.instructions.as_ref().unwrap().revision.clone();
+        Ledger::open(&ledger_path)
+            .unwrap()
+            .capture_policy(
+                &run_id,
+                &escurel_runner_core::RunPolicy {
+                    skill,
+                    harness: "echo".into(),
+                    model: Some("captured-model".into()),
+                    agent: None,
+                },
+            )
+            .unwrap();
+        call(&gw, Role::Admin, "update_page", json!({"page_id":"markdown/skills/renewal.md", "content":SKILL_BODY.to_owned() + "\nChanged after crash.\n"})).await;
+        Some(revision)
+    } else {
+        None
+    };
     let runner = RunnerProcess::echo(&gw, TENANT)
         .ledger(&ledger_path)
         .spawn();
@@ -353,7 +391,20 @@ async fn recovery_writes_the_missing_run_finished_for_an_orphaned_pending_row() 
     let e = &events[0];
     assert_eq!(e["event_id"], format!("run:{run_id}:finished"));
     assert_eq!(e["instance_page_id"], PAGE);
-    assert_eq!(e["provenance"]["runner"]["harness"], "recovery", "{e}");
+    assert_eq!(
+        e["provenance"]["runner"]["harness"],
+        if captured { "echo" } else { "recovery" },
+        "{e}"
+    );
+    if let Some(revision) = revision {
+        assert_eq!(
+            e["provenance"]["runner"]["skill_revision"],
+            serde_json::to_value(revision).unwrap()
+        );
+        assert_eq!(e["provenance"]["runner"]["model"], "captured-model");
+    } else {
+        assert!(e["provenance"]["runner"].get("skill_revision").is_none());
+    }
     assert_eq!(e["provenance"]["runner"]["run_id"], run_id);
     let finished = body(e);
     assert_eq!(finished["status"], "processed", "{finished}");

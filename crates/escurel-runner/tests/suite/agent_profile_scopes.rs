@@ -123,7 +123,7 @@ fn spawn_runner(gw: &EscurelProcess) -> (ChildGuard, String) {
 fn spawn_runner_with(gw: &EscurelProcess, extra: &[(&str, &str)]) -> (ChildGuard, String) {
     let (signing_key, kid) = gw.signing_material();
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
@@ -433,7 +433,7 @@ async fn recovery_resolves_the_agent_a_fresh_run_would() {
     let events = call(&gw, "list_events", json!({ "event_id": event_id })).await;
     let event: escurel_types::Event =
         serde_json::from_value(events["events"][0].clone()).expect("event");
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let ledger_path = ledger_dir.path().join("ledger.duckdb");
     let run_id = {
         let ledger = Ledger::open(&ledger_path).expect("open ledger");

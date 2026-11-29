@@ -60,6 +60,9 @@ export class EscurelRunDetail extends LitElement {
       section {
         margin-top: 20px;
       }
+      .skill-revision {
+        overflow-wrap: anywhere;
+      }
       header,
       .meta,
       .trace,
@@ -824,6 +827,20 @@ export class EscurelRunDetail extends LitElement {
           Copy run id
         </button>
       </div>
+      <section class="skill-revision" aria-label="Skill used">
+        <strong>Skill used</strong>
+        ${
+          run.skillRevision
+            ? html`<p>
+                ${run.skillRevision.pageId} ·
+                ${run.skillRevision.version ?? 'Version unavailable'}<br />SHA-256:
+                ${run.skillRevision.sha256}
+              </p>`
+            : nothing
+        }
+        ${run.skillChanged ? html`<p>Skill has changed since this run.</p>` : nothing}
+        <p>${run.skillRevisionUnavailable}</p>
+      </section>
       ${
         run.traceId
           ? html`<div class="trace">

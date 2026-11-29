@@ -62,6 +62,27 @@ export async function loadRun(client: EscurelClient, runId: string): Promise<Loa
 
   const calls = await client.getRunToolCalls({ run_id: runId, limit: CALLS_PAGE });
   const view = mergeToolCallPage(buildRunView(node, events), calls);
+  if (view.skillRevision) {
+    view.skillRevisionUnavailable =
+      'Retained instructions are held in the protected runner ledger and are unavailable here.';
+    try {
+      const current = await client.expand({ page_id: view.skillRevision.pageId });
+      if (!current.page) {
+        view.skillRevisionUnavailable =
+          'Current skill unavailable or access denied. Retained instructions are unavailable here.';
+      } else if (current.content_sha256 && view.skillRevision.hashKind === 'stored_markdown') {
+        view.skillChanged = current.content_sha256 !== view.skillRevision.sha256;
+      } else if (current.version && view.skillRevision.version) {
+        view.skillChanged = current.version !== view.skillRevision.version;
+      }
+    } catch {
+      view.skillRevisionUnavailable =
+        'Current skill unavailable or access denied. Retained instructions are unavailable here.';
+    }
+  } else {
+    view.skillRevisionUnavailable =
+      'No captured skill revision is available for this run; its instructions are not known to be pinned.';
+  }
   const started = events.find((e) => e.title === 'run-started');
   const runner = started?.provenance?.runner;
   const eventId =

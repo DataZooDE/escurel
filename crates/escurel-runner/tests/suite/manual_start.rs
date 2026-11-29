@@ -109,7 +109,7 @@ async fn a_manual_start_names_its_harness_within_the_allow_list_and_who_asked() 
     let alice = gw.mint_token_with_sub(TENANT, Role::Agent, "alice");
 
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())

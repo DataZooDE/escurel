@@ -94,6 +94,18 @@ el.view =
                   : {}),
               }
             : recorded;
+el.view = {
+  ...el.view!,
+  skillRevision: {
+    pageId: 'markdown/skills/supplier-risk.md',
+    version: '2026-11-29T10:00:00Z',
+    sha256: 'a'.repeat(64),
+    hashKind: 'stored_markdown',
+  },
+  skillChanged: true,
+  skillRevisionUnavailable:
+    'Retained instructions are held in the protected runner ledger and are unavailable here.',
+};
 if (state === 'trace-detail') {
   void el.updateComplete.then(() => {
     const rows = el.shadowRoot!.querySelectorAll<HTMLDetailsElement>('.tool-call');

@@ -68,7 +68,7 @@ fn event(event_id: &str, kind: &str, label_skill: &str) -> Value {
 fn system_and_reserved_label_events_create_no_ledger_row() {
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let _guard = spawn_runner(&listen, ledger_dir.path());
     let client = reqwest::blocking::Client::new();
     let post = |body: Value| {

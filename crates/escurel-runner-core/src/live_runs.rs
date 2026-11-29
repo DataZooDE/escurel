@@ -336,6 +336,8 @@ mod tests {
 
     fn ctx(run_id: &str, harness: &str) -> RunEventCtx {
         RunEventCtx {
+            skill_revision: None,
+            predecessor_run_id: None,
             run_id: run_id.to_owned(),
             root_event_id: "root".to_owned(),
             trigger_event_id: "ev".to_owned(),

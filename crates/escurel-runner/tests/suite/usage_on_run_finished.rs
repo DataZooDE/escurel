@@ -64,7 +64,7 @@ async fn gateway() -> EscurelProcess {
 
 fn spawn_runner(gw: &EscurelProcess, extra: &[(&str, &str)]) -> (ChildGuard, String) {
     let listen = format!("127.0.0.1:{}", free_port());
-    let ledger_dir = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = escurel_test_support::private_tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escurel-runner"));
     cmd.env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
