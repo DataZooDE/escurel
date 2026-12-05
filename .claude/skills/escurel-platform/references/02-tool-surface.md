@@ -187,8 +187,11 @@ base would answer `store_changed`. `store_unsequenced`
 before it writes anything: `delete_page`, `move_page` when either end is
 mirrored, `purge_page`, a `merge_branch` whose branch deletes a mirrored
 page, and on such a gateway always `tenant_import` and `migrate_kind` with
-`apply`. `promote_draft`, `promote_changeset` and a branch's edits write
-through the mirror like `update_page`.
+`apply`. Any write of a page in a sub-folder of a mirrored kind
+(`markdown/instances/<kind>/sub/x.md`) answers it too: keep instances of a
+mirrored kind directly in `markdown/instances/<kind>/`. `promote_draft`,
+`promote_changeset` and a branch's edits write through the mirror like
+`update_page`.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the

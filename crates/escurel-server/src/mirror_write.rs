@@ -70,8 +70,12 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
 
     /// Close the accepted draft, exactly the one the reviewer accepted: still
     /// open and with the content hash the entry journalled. Idempotent, so
-    /// recovery can run it again; `promote_draft` closes the same draft after
-    /// the write and finds it closed.
+    /// recovery can run it again (a draft already closed as promoted is
+    /// fine); `promote_draft` closes the same draft after the write and finds
+    /// it closed. A draft closed any other way (discarded) while its
+    /// promotion landed is an error: the online write is not answered as a
+    /// clean promotion; recovery then finalises the landed bytes and logs the
+    /// conflict.
     async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
         let Some(draft_id) = entry.draft_id.as_deref() else {
             return Ok(());
@@ -86,6 +90,11 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the accepted draft is gone; nothing to close");
             return Ok(());
         };
+        match draft.status.as_str() {
+            "open" => {}
+            PROMOTED => return Ok(()),
+            other => return Err(draft_conflict(draft_id, &entry.page_id, other)),
+        }
         if entry
             .draft_sha256
             .as_deref()
@@ -94,7 +103,8 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the draft changed after it was accepted; left as it is");
             return Ok(());
         }
-        self.indexer
+        let closed = self
+            .indexer
             .close_draft(
                 draft_id,
                 PROMOTED,
@@ -102,8 +112,37 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 entry.reason.as_deref().unwrap_or_default(),
             )
             .await?;
+        if !closed {
+            let now = self
+                .indexer
+                .get_draft(draft_id)
+                .await?
+                .map_or_else(|| "gone".to_owned(), |d| d.status);
+            if now != PROMOTED {
+                return Err(draft_conflict(draft_id, &entry.page_id, &now));
+            }
+        }
         Ok(())
     }
+
+    async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
+        Ok(self
+            .indexer
+            .get_draft(draft_id)
+            .await?
+            .is_some_and(|d| d.status == "open"))
+    }
+}
+
+/// A promotion landed for a draft that was closed another way meanwhile.
+fn draft_conflict(draft_id: &str, page_id: &str, status: &str) -> WorkingCopyError {
+    tracing::error!(
+        draft_id,
+        page_id,
+        status,
+        "mirror: a promotion landed for a draft that is no longer open"
+    );
+    format!("the promoted draft `{draft_id}` is {status}, not open; its promotion landed and needs a decision").into()
 }
 
 /// The mirror, when `page_id` is one of its pages.
@@ -150,23 +189,11 @@ pub(crate) async fn write_page<'g>(
         let written = indexer.update_page_as(page_id, content, principal).await;
         return (guard, written);
     };
-    // A promotion decides a draft that must still be open: a discard that
-    // ran before this write took the gate wins, and the write is refused.
-    // (While the write holds the page, a discard is refused instead:
-    // `Mirror::draft_in_flight`.)
-    if let Some(d) = &draft {
-        match indexer.get_draft(&d.draft.draft_id).await {
-            Ok(Some(now)) if now.status == "open" => {}
-            Ok(_) => {
-                let refused = mirror.remote_key_of(page_id).map_or_else(
-                    || IndexerError::Store(StoreError::Io(std::io::Error::other("not mirrored"))),
-                    |key| IndexerError::Store(StoreError::Changed(key)),
-                );
-                return (guard, Err(refused));
-            }
-            Err(e) => return (guard, Err(e)),
-        }
-    }
+    // A promotion decides a draft that must still be open: the write
+    // sequence checks it under the gate before every reservation
+    // (`WorkingCopy::draft_open`), so a discard that ran first wins and the
+    // write is refused. While the write holds the page, a discard is refused
+    // instead (`Mirror::draft_in_flight`).
     // Everything that can refuse the bytes, before the reservation.
     let prepared = match indexer.prepare_page(page_id, content).await {
         Ok(p) => p,

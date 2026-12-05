@@ -30,6 +30,8 @@ struct Lane {
     store: SequencedLaneStore,
     /// Draft decisions recorded: `(draft_id, reviewer)`.
     decided: std::sync::Mutex<Vec<(String, String)>>,
+    /// Drafts closed another way: their decision cannot be recorded.
+    conflicting: std::sync::Mutex<Vec<String>>,
 }
 
 impl Lane {
@@ -37,9 +39,10 @@ impl Lane {
         Self {
             store: SequencedLaneStore::new(
                 Arc::new(FsStore::new(dir.to_path_buf())),
-                Arc::new(move |p: &str| scope.is_mirrored(p)),
+                scope.lane_guard(),
             ),
             decided: std::sync::Mutex::new(Vec::new()),
+            conflicting: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -78,6 +81,10 @@ impl WorkingCopy for Lane {
     }
 
     async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let draft_id = entry.draft_id.clone().unwrap_or_default();
+        if self.conflicting.lock().unwrap().contains(&draft_id) {
+            return Err(format!("draft {draft_id} is discarded").into());
+        }
         let decision = (
             entry.draft_id.clone().unwrap_or_default(),
             entry.reviewer.clone().unwrap_or_default(),
@@ -88,6 +95,10 @@ impl WorkingCopy for Lane {
             decided.push(decision);
         }
         Ok(())
+    }
+
+    async fn draft_open(&self, _draft_id: &str) -> Result<bool, WorkingCopyError> {
+        Ok(true)
     }
 }
 
@@ -551,6 +562,23 @@ async fn a_promotion_journals_its_draft_and_records_the_decision_in_finalise() {
         .unwrap();
     assert_eq!(f.lane.decided(), [("d1".to_owned(), "reviewer".to_owned())]);
     assert_settled_at(&f, &m, &page("two")).await;
+}
+
+/// A promotion whose draft decision cannot be recorded (the draft was closed
+/// another way) is not answered as a success; recovery then finalises the
+/// landed bytes, so the page is not held for ever.
+#[tokio::test]
+async fn a_conflicting_draft_decision_fails_the_write_and_recovery_finalises() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.lane.conflicting.lock().unwrap().push("d9".to_owned());
+    let out = f.write_draft(&m, PAGE, &page("two"), Some("d9")).await;
+    assert!(out.is_err(), "{out:?}");
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_settled_at(&f, &m, &page("two")).await;
+    f.write(&m, PAGE, &page("three")).await.unwrap();
 }
 
 #[tokio::test]
@@ -1122,9 +1150,10 @@ async fn a_write_while_the_sweep_holds_the_claim_is_answered_still_unknown() {
         matches!(&out, Err(StoreError::Unavailable(msg)) if msg.contains("still unknown")),
         "{out:?}"
     );
-    f.remote.hang_reads(false);
+    // The sweep's read times out while the store still hangs.
     let summary = sweep.await.unwrap().unwrap();
     assert_eq!(summary.pending, [PAGE], "{summary:?}");
+    f.remote.hang_reads(false);
     let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
     assert_eq!(summary.finalised, [PAGE], "{summary:?}");
     assert_settled_at(&f, &m, &page("two")).await;
@@ -1167,4 +1196,67 @@ async fn a_remote_version_above_the_size_limit_is_not_read() {
     assert_eq!(row.state, FileState::Problem);
     assert_eq!(row.observed_version, "2");
     assert_eq!(m.observations().count(PAGE, &row.remote_id), 0);
+}
+
+/// A remote version whose size the store does not report is treated as
+/// above the limit (fail closed): not read, the page is recorded as a
+/// problem, and nothing is saved as an observation.
+#[tokio::test]
+async fn a_remote_version_without_a_size_is_not_read() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote
+        .edit_without_size(&remote_key(REMOTE), page("theirs"), Some("someone"));
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Problem);
+    assert_eq!(row.observed_version, "2");
+    assert_eq!(m.observations().count(PAGE, &row.remote_id), 0);
+}
+
+/// A late landing whose finalise fails before it moved the entry (here: the
+/// later version's bytes cannot be saved as an observation) keeps its page
+/// reserved. The entry must not expire with the page still reserved: once
+/// the fault is gone, recovery settles it and the page answers like any
+/// other, not "still unknown" until a restart.
+#[tokio::test]
+async fn a_late_landing_that_holds_its_page_never_outlives_its_journal_row() {
+    let f = Fixture::new();
+    let keep = Duration::from_millis(1500);
+    let m = f.mirror_with(MirrorOptions {
+        abandoned_keep: keep,
+        ..no_retry()
+    });
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
+    assert_eq!(f.remote.land_late(), 1);
+    // Someone edits on top of the late landing: recovery saves that version
+    // as an observation before it finalises, and the save fails.
+    f.remote
+        .edit(&remote_key(REMOTE), page("theirs"), Some("someone"));
+    let observations = m.observations().root().to_path_buf();
+    std::fs::create_dir_all(observations.parent().unwrap()).unwrap();
+    std::fs::write(&observations, b"not a directory").unwrap();
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.pending, [PAGE], "{summary:?}");
+    // Past the abandoned entries' keep time, with the fault gone.
+    tokio::time::sleep(keep + Duration::from_millis(200)).await;
+    std::fs::remove_file(&observations).unwrap();
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert!(m.journal().unwrap().is_empty());
+    assert_eq!(
+        f.lane.read(PAGE).await.as_deref(),
+        Some(page("two").as_str())
+    );
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Edited);
+    assert_eq!(row.observed_version, "3");
+    // The direct edit locks the page (changed); it is not "still unknown".
+    let out = f.write(&m, PAGE, &page("three")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
 }

@@ -301,7 +301,11 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   resolves to a mirrored key (a trailing `/`) counts as mirrored and is
   refused even inside the sequence, and `Key::new` refuses empty path
   segments (`customer//acme.md`) everywhere, so no second name of a mirrored
-  file reaches the lane.
+  file reaches the lane. A page in a sub-folder of a mirrored kind
+  (`markdown/instances/customer/sub/x.md`) is guarded too and never let
+  through: the indexer would treat it as an instance of that kind, but it has
+  no remote path, so it would be a local-only page of a mirrored kind
+  (`MirrorScope::guards`, installed with `MirrorScope::lane_guard`).
 - **Ledger and journal**: `<tenant>/mirror/mirror.duckdb`, a database of their
   own, because the index can be dropped and these cannot be rebuilt.
 - **Observations**: `<tenant>/mirror/observations/`, saved remote versions
@@ -311,7 +315,9 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   `markdown/**`: never listed, indexed, searched or read by a rebuild. A
   remote version larger than `ESCUREL_MIRROR_MAX_FILE_BYTES` (default 8 MiB,
   from `RemoteMeta::size`) is not read: its page becomes `problem` and
-  nothing is saved.
+  nothing is saved. A version whose size the store does not report
+  (`RemoteMeta::size` is `None`; a store client never maps an absent size to
+  0) counts as above the limit: fail closed.
 
 Errors of the mirror crate are `MirrorError`: `Store` carries the answers a
 caller acts on (`Changed`, `NotFound`, `Unavailable`, and `Reserved` while
@@ -366,8 +372,12 @@ recovery then finishes it. The client reads the page again before retrying.
 **Drafts in flight.** While a promotion's entry holds its page (the remote
 step, or waiting for recovery), the draft it decides is reserved:
 `discard_draft` and `discard_changeset` take `update_page_gate` and answer
-`store_changed`. A promotion re-reads its draft under the gate before it
-reserves, so a draft discarded before that is not written.
+`store_changed`. A promotion re-reads its draft under the gate before every
+reservation (`WorkingCopy::draft_open`), also after it settled an earlier
+write of the page with the gate released, so a draft discarded before that is
+not written. `discard_changeset` with a lease fence uses the fence's guard of
+`update_page_gate` for this check (the gate is not reentrant), and both
+discards publish their review events after they released the gate.
 
 Lock order: `update_page_gate`, then `Indexer::write_lock`; no lock is held
 across a remote call. Another write of a reserved page is answered
@@ -404,7 +414,11 @@ draft's content, the deciding subject and the operation (`accept`, or
 finalise step closes that draft as `promoted` before the journal entry is
 deleted, and only if it is still open and still has that content hash; it is
 idempotent, so recovery closes the draft of a promotion a crash interrupted
-after the remote write, and `promote_draft` itself finds it closed. The review
+after the remote write, and `promote_draft` itself finds it closed. A draft
+that was closed another way (discarded) when the promotion lands is a
+conflict: the online write answers an error instead of success, and recovery
+finalises the landed bytes and logs the conflict rather than holding the page.
+The review
 event and the inbox assignment that follow a promotion stay in
 `promote_draft` and do not run for a promotion that recovery finished.
 
@@ -475,7 +489,10 @@ row; a replace: the same file at the same write base). It finalises one only
 while no other write holds the page and the ledger still stands at that base,
 so a newer accepted state is never moved backwards. A late landing takes the
 page before it is finalised and keeps it if finalising fails part-way, so no
-other write can land in between. Rejecting or discarding the draft an
+other write can land in between. Right after it takes the page, recovery
+moves the entry out of `abandoned` (to `remote_done`), so an entry that holds
+its page never expires; every other exit releases the page, and expiring an
+abandoned entry releases a page it should still hold. Rejecting or discarding the draft an
 abandoned entry carries does not cancel the entry yet: a late landing of
 that entry is still finalised (to be decided with the reject operation). Once the page moved on,
 the version after the expected one is someone else's, and the entry is no

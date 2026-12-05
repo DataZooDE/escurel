@@ -2099,7 +2099,7 @@ pub(super) async fn tool_discard_changeset(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: DecideChangesetArgs = parse_args(args, "discard_changeset")?;
-    let _lease_gate = match lease_gate(state, indexer, a.lease.as_ref()).await {
+    let lease_guard = match lease_gate(state, indexer, a.lease.as_ref()).await {
         Ok(g) => g,
         Err(refusal) => return Ok(refusal),
     };
@@ -2121,47 +2121,54 @@ pub(super) async fn tool_discard_changeset(
     }
     let subject = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
     // A member whose promotion is in its remote step is reserved (see
-    // `tool_discard_draft`): refused before any member is discarded.
-    let _mirror_gate = match state.mirror.as_ref() {
-        Some(mirror) => {
-            let gate = state.update_page_gate.lock().await;
-            if let Some(reserved) = members
-                .iter()
-                .filter(|m| m.status == "open")
-                .find_map(|m| mirror.draft_in_flight(&m.draft_id))
-            {
-                return Err(crate::mcp::tools_write::write_error(
-                    "discard_changeset",
-                    &IndexerError::Store(reserved),
-                ));
-            }
-            Some(gate)
+    // `tool_discard_draft`): refused before any member is discarded. The
+    // lease fence's guard already is `update_page_gate` (not reentrant):
+    // reused, never taken a second time.
+    let mut gate_guard = lease_guard;
+    if let Some(mirror) = state.mirror.as_ref() {
+        if gate_guard.is_none() {
+            gate_guard = Some(state.update_page_gate.lock().await);
         }
-        None => None,
-    };
-    let mut discarded = 0usize;
+        if let Some(reserved) = members
+            .iter()
+            .filter(|m| m.status == "open")
+            .find_map(|m| mirror.draft_in_flight(&m.draft_id))
+        {
+            return Err(crate::mcp::tools_write::write_error(
+                "discard_changeset",
+                &IndexerError::Store(reserved),
+            ));
+        }
+    }
+    let mut closed = Vec::new();
     for m in members.iter().filter(|m| m.status == "open") {
         if indexer
             .close_draft(&m.draft_id, "discarded", &subject, &a.reason)
             .await
             .map_err(|e| JsonRpcError::internal(format!("discard_changeset: {e}")))?
         {
-            discarded += 1;
-            publish_review_event(
-                state,
-                indexer,
-                ReviewTransition {
-                    title: "draft-discarded",
-                    draft: Some(m),
-                    lineage: m,
-                    changeset_id: Some(&a.changeset_id),
-                    decided_by: &subject,
-                    already_decided: false,
-                    reason: &a.reason,
-                },
-            )
-            .await;
+            closed.push(m);
         }
+    }
+    // The decisions are made; the events are published without the write
+    // gate, so page writes do not wait for event publication.
+    drop(gate_guard);
+    let discarded = closed.len();
+    for m in closed {
+        publish_review_event(
+            state,
+            indexer,
+            ReviewTransition {
+                title: "draft-discarded",
+                draft: Some(m),
+                lineage: m,
+                changeset_id: Some(&a.changeset_id),
+                decided_by: &subject,
+                already_decided: false,
+                reason: &a.reason,
+            },
+        )
+        .await;
     }
     publish_review_event(
         state,

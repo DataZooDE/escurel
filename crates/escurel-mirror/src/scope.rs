@@ -63,6 +63,32 @@ impl MirrorScope {
         self.remote_path(lane_path).is_some()
     }
 
+    /// `true` when the working copy's sequencing guard must refuse a write of
+    /// `lane_path` outside the write sequence of exactly that path: a
+    /// mirrored page, and a page in a sub-folder of a mirrored kind
+    /// (`markdown/instances/<kind>/sub/x.md`). The indexer treats the latter
+    /// as an instance of `<kind>` too, but it has no remote path, so it would
+    /// be a local-only page of a mirrored kind: no sequence ever lets it
+    /// through (fail closed).
+    #[must_use]
+    pub fn guards(&self, lane_path: &str) -> bool {
+        if self.is_mirrored(lane_path) {
+            return true;
+        }
+        lane_path
+            .strip_prefix(INSTANCES)
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(kind, file)| self.kinds.contains(kind) && file.contains('/'))
+    }
+
+    /// [`Self::guards`] as the predicate of
+    /// [`escurel_storage::SequencedLaneStore`].
+    #[must_use]
+    pub fn lane_guard(&self) -> escurel_storage::sequenced::MirroredPredicate {
+        let scope = self.clone();
+        std::sync::Arc::new(move |p: &str| scope.guards(p))
+    }
+
     /// The remote path of an original file named `name`: `originals/<name>`,
     /// with characters that remote stores forbid in names replaced by `_`.
     #[must_use]
@@ -109,6 +135,26 @@ mod tests {
             !MirrorScope::new(Vec::<String>::new())
                 .is_mirrored("markdown/instances/customer/acme.md")
         );
+    }
+
+    #[test]
+    fn the_guard_covers_mirrored_pages_and_sub_folders_of_mirrored_kinds() {
+        let s = MirrorScope::new(["customer"]);
+        for guarded in [
+            "markdown/instances/customer/acme.md",
+            "markdown/instances/customer/sub/acme.md",
+            "markdown/instances/customer/a/b/acme.md",
+        ] {
+            assert!(s.guards(guarded), "{guarded} must be guarded");
+        }
+        for free in [
+            "markdown/instances/customer/acme@wip.md",
+            "markdown/instances/note/sub/n1.md",
+            "markdown/skills/customer.md",
+            "markdown/instances/customer",
+        ] {
+            assert!(!s.guards(free), "{free} must not be guarded");
+        }
     }
 
     #[test]

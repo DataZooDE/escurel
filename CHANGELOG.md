@@ -61,6 +61,18 @@ Added:
   discarded before it reserved is refused. `tenant_import` and `migrate_kind --apply` check the tenant before
   the mirror refusal.
 
+- **Remote store mirror: third review findings.** A promotion checks under the write gate that its draft is
+  still open before every reservation, also after it settled an earlier write of the page with the gate
+  released, so a discard in that window wins (`WorkingCopy::draft_open`). A promotion whose draft was closed
+  another way when it lands answers an error instead of success; recovery finalises the landed bytes and logs
+  the conflict. A late landing that takes its page is moved out of `abandoned` before anything else can fail,
+  every other exit releases the page, and expiring an abandoned entry releases a page it still holds, so a
+  page is never reserved past its journal row. `RemoteMeta::size` is `Option<u64>`: a version of unknown size
+  is not read and its page becomes `problem`. A page in a sub-folder of a mirrored kind
+  (`markdown/instances/<kind>/sub/x.md`) is refused with `store_unsequenced`. `discard_changeset` with a lease
+  fence no longer waits for its own write gate when a mirror is configured, and publishes its review events
+  after releasing the gate. The fake remote store's hanging reads go on when the hang is cleared.
+
 Changed:
 - **A remote store mirror needs a token verifier and an enforced write ACL.** `ESCUREL_MIRROR_REMOTE` is
   refused at start without `ESCUREL_AUTH_OIDC_ISSUER` or with `ESCUREL_WRITE_ACL` other than `enforce`.
