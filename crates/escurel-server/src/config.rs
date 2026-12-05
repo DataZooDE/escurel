@@ -706,6 +706,9 @@ pub struct MirrorConfig {
     /// The instance kinds (skill ids) whose pages are mirrored
     /// (`ESCUREL_MIRROR_KINDS`, comma-separated). Everything else stays local.
     pub kinds: Vec<String>,
+    /// A remote version larger than this is not read; its page is recorded
+    /// as a problem (`ESCUREL_MIRROR_MAX_FILE_BYTES`, default 8 MiB).
+    pub max_file_bytes: u64,
 }
 
 /// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
@@ -1809,7 +1812,16 @@ impl EscurelConfig {
             IndexBackend::DuckLake => Some(build_lake_config(env)?),
             IndexBackend::SingleFile => None,
         };
-        let mirror = mirror_config(env, storage_backend, index_backend, rebuild_index_on_boot)?;
+        let mirror = mirror_config(
+            env,
+            MirrorPreconditions {
+                storage_backend,
+                index_backend,
+                rebuild_index_on_boot,
+                verifier: auth.is_some(),
+                write_acl,
+            },
+        )?;
         // Where the CRDT op-log lives. Defaults to the catalog DSN — the
         // shape DuckLake PR 10 shipped — but is overridable so the payload
         // can be relocated without a code change. Only meaningful for a
@@ -1986,7 +1998,10 @@ fn build_mirror(
                 tenant,
                 scope,
                 Arc::new(remote),
-                MirrorOptions::default(),
+                MirrorOptions {
+                    max_remote_bytes: cfg.max_file_bytes,
+                    ..MirrorOptions::default()
+                },
             )
             .map_err(|_| open_err("the mirror's ledger cannot be opened"))?;
             if let Some(at) = hold.as_deref().and_then(MirrorStep::parse) {
@@ -2011,16 +2026,33 @@ fn build_mirror(
     }
 }
 
-/// `ESCUREL_MIRROR_*`, with the combinations the mirror cannot work with
-/// refused: a lane that is not the local filesystem (the older remote lanes
-/// write unconditionally), the DuckLake index, and dropping the index on every
-/// boot.
-fn mirror_config(
-    env: &dyn EnvSource,
+/// The rest of the configuration a remote store mirror depends on.
+struct MirrorPreconditions {
     storage_backend: StorageBackend,
     index_backend: IndexBackend,
     rebuild_index_on_boot: RebuildIndexOnBoot,
+    /// A token verifier is configured (`ESCUREL_AUTH_OIDC_ISSUER`).
+    verifier: bool,
+    write_acl: crate::WriteAclMode,
+}
+
+/// `ESCUREL_MIRROR_*`, with the combinations the mirror cannot work with
+/// refused: a lane that is not the local filesystem (the older remote lanes
+/// write unconditionally), the DuckLake index, dropping the index on every
+/// boot, and a gateway that does not verify tokens or does not enforce the
+/// write ACL (pages written by anyone would land in a store other people
+/// read and edit).
+fn mirror_config(
+    env: &dyn EnvSource,
+    pre: MirrorPreconditions,
 ) -> Result<Option<MirrorConfig>, ConfigError> {
+    let MirrorPreconditions {
+        storage_backend,
+        index_backend,
+        rebuild_index_on_boot,
+        verifier,
+        write_acl,
+    } = pre;
     let Some(remote) = env
         .get("ESCUREL_MIRROR_REMOTE")
         .map(|v| v.trim().to_ascii_lowercase())
@@ -2046,6 +2078,16 @@ fn mirror_config(
     if rebuild_index_on_boot == RebuildIndexOnBoot::Always {
         return Err(refuse(
             "a remote store mirror cannot run with ESCUREL_REBUILD_INDEX_ON_BOOT=always",
+        ));
+    }
+    if !verifier {
+        return Err(refuse(
+            "a remote store mirror needs a token verifier (ESCUREL_AUTH_OIDC_ISSUER)",
+        ));
+    }
+    if write_acl != crate::WriteAclMode::Enforce {
+        return Err(refuse(
+            "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
         ));
     }
     let kinds: Vec<String> = env
@@ -2096,7 +2138,25 @@ fn mirror_config(
             ));
         }
     };
-    Ok(Some(MirrorConfig { remote, kinds }))
+    let max_file_bytes =
+        match env
+            .get("ESCUREL_MIRROR_MAX_FILE_BYTES")
+            .filter(|v| !v.trim().is_empty())
+        {
+            None => escurel_mirror::DEFAULT_MAX_REMOTE_BYTES,
+            Some(raw) => raw.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or(
+                ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_MAX_FILE_BYTES",
+                    value: raw,
+                    reason: "expected a positive number of bytes",
+                },
+            )?,
+        };
+    Ok(Some(MirrorConfig {
+        remote,
+        kinds,
+        max_file_bytes,
+    }))
 }
 
 fn require_s3(
@@ -4720,10 +4780,11 @@ mod mirror_config_tests {
         EscurelConfig::from_source(&move |k: &str| map.get(k).cloned())
     }
 
-    const FAKE: [(&str, &str); 3] = [
+    const FAKE: [(&str, &str); 4] = [
         ("ESCUREL_MIRROR_REMOTE", "fake"),
         ("ESCUREL_MIRROR_KINDS", "customer, meeting"),
         ("ESCUREL_MIRROR_FAKE_DIR", "/srv/fake-remote"),
+        ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
     ];
 
     fn with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
@@ -4778,13 +4839,17 @@ mod mirror_config_tests {
             "ESCUREL_MIRROR_REMOTE"
         );
         assert_eq!(
-            refused_var(&[("ESCUREL_MIRROR_REMOTE", "fake")]),
+            refused_var(&[
+                ("ESCUREL_MIRROR_REMOTE", "fake"),
+                ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
+            ]),
             "ESCUREL_MIRROR_KINDS"
         );
         assert_eq!(
             refused_var(&[
                 ("ESCUREL_MIRROR_REMOTE", "fake"),
-                ("ESCUREL_MIRROR_KINDS", "customer")
+                ("ESCUREL_MIRROR_KINDS", "customer"),
+                ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
             ]),
             "ESCUREL_MIRROR_FAKE_DIR"
         );
@@ -4795,9 +4860,77 @@ mod mirror_config_tests {
         assert_eq!(
             refused_var(&[
                 ("ESCUREL_MIRROR_REMOTE", "elsewhere"),
-                ("ESCUREL_MIRROR_KINDS", "customer")
+                ("ESCUREL_MIRROR_KINDS", "customer"),
+                ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
             ]),
             "ESCUREL_MIRROR_REMOTE"
+        );
+    }
+
+    /// The reason a configuration is refused for, when it is.
+    fn refusal(pairs: &[(&str, &str)]) -> String {
+        match cfg_from(pairs) {
+            Err(ConfigError::InvalidValue { var, reason, .. }) => format!("{var}: {reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_size_limit_of_remote_files_defaults_and_is_read() {
+        let m = cfg_from(&FAKE).unwrap().mirror.unwrap();
+        assert_eq!(m.max_file_bytes, escurel_mirror::DEFAULT_MAX_REMOTE_BYTES);
+        let m = cfg_from(&with(&[("ESCUREL_MIRROR_MAX_FILE_BYTES", "1048576")]))
+            .unwrap()
+            .mirror
+            .unwrap();
+        assert_eq!(m.max_file_bytes, 1_048_576);
+        for bad in ["0", "big", "-1"] {
+            assert_eq!(
+                refused_var(&with(&[("ESCUREL_MIRROR_MAX_FILE_BYTES", bad)])),
+                "ESCUREL_MIRROR_MAX_FILE_BYTES"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirror_without_a_token_verifier_is_refused_at_start() {
+        let pairs: Vec<_> = FAKE
+            .iter()
+            .filter(|(k, _)| *k != "ESCUREL_AUTH_OIDC_ISSUER")
+            .copied()
+            .collect();
+        let why = refusal(&pairs);
+        assert!(
+            why.starts_with("ESCUREL_MIRROR_REMOTE") && why.contains("token verifier"),
+            "{why}"
+        );
+        // An empty issuer is no issuer.
+        let why = refusal(
+            &pairs
+                .iter()
+                .copied()
+                .chain([("ESCUREL_AUTH_OIDC_ISSUER", "")])
+                .collect::<Vec<_>>(),
+        );
+        assert!(why.contains("token verifier"), "{why}");
+    }
+
+    #[test]
+    fn a_mirror_without_an_enforced_write_acl_is_refused_at_start() {
+        for mode in ["off", "log"] {
+            let why = refusal(&with(&[("ESCUREL_WRITE_ACL", mode)]));
+            assert!(
+                why.starts_with("ESCUREL_MIRROR_REMOTE") && why.contains("ESCUREL_WRITE_ACL"),
+                "{mode}: {why}"
+            );
+        }
+        // Unset or `enforce` (or a typo, which enforces) is accepted.
+        assert!(cfg_from(&FAKE).unwrap().mirror.is_some());
+        assert!(
+            cfg_from(&with(&[("ESCUREL_WRITE_ACL", "enforce")]))
+                .unwrap()
+                .mirror
+                .is_some()
         );
     }
 }

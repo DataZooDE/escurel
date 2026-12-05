@@ -133,6 +133,8 @@ enum WriteMode {
 struct FakeVersion {
     version: String,
     sha256: String,
+    #[serde(default)]
+    size: u64,
     editor: Option<String>,
 }
 
@@ -512,6 +514,7 @@ fn meta_of(f: &FakeFile, id: &str, v: &FakeVersion) -> RemoteMeta {
         },
         version: v.version.clone(),
         sha256: v.sha256.clone(),
+        size: v.size,
         editor: v.editor.clone(),
     }
 }
@@ -528,6 +531,7 @@ fn append_version(
     let v = FakeVersion {
         version: (f.versions.len() + 1).to_string(),
         sha256,
+        size: body.len() as u64,
         editor,
     };
     f.versions.push(v.clone());

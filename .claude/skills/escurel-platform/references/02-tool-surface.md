@@ -176,7 +176,13 @@ that cannot be reached answers `-32000` with `data.code`
 means the stored page moved under a conditional write. On a gateway that
 mirrors pages to a remote store (`ESCUREL_MIRROR_REMOTE`), `store_changed`
 also answers a page whose remote copy was edited directly or that another
-write is putting to the remote store right now, and `store_unsequenced`
+write is putting to the remote store right now (and `discard_draft` /
+`discard_changeset` of a draft whose promotion is in that step), and
+`store_unavailable` on a mirrored page does **not** mean nothing was
+written: the remote store may have applied the write without answering, or
+apply it late, and the gateway then finishes it. Read the page again before
+retrying; if it holds your bytes the write landed, and a retry on the old
+base would answer `store_changed`. `store_unsequenced`
 (not retryable) answers an operation that cannot write a mirrored page yet,
 before it writes anything: `delete_page`, `move_page` when either end is
 mirrored, `purge_page`, a `merge_branch` whose branch deletes a mirrored

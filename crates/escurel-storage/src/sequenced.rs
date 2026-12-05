@@ -12,6 +12,11 @@
 //! [`sequenced`] for exactly that key. Reads and keys that are not mirrored
 //! pass through unchanged. Without a mirror the gateway does not install the
 //! wrapper at all.
+//!
+//! It fails closed for aliases: a key the filesystem would resolve to a
+//! mirrored key (a trailing `/`; an empty segment, which [`Key::new`] already
+//! refuses) counts as mirrored, and is refused even inside the sequence of the
+//! key it names, because only the exact key is let through.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -49,7 +54,8 @@ impl SequencedLaneStore {
     }
 
     fn check(&self, key: &Key) -> Result<()> {
-        if !(self.mirrored)(key.path()) {
+        let path = key.path();
+        if !(self.mirrored)(path) && !(self.mirrored)(&resolved(path)) {
             return Ok(());
         }
         let inside = SEQUENCED
@@ -62,6 +68,15 @@ impl SequencedLaneStore {
             Err(StoreError::Unsequenced(key.clone()))
         }
     }
+}
+
+/// `path` as a filesystem resolves it: empty segments and a trailing `/`
+/// dropped.
+fn resolved(path: &str) -> String {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[async_trait]

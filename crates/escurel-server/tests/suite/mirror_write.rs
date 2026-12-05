@@ -186,6 +186,31 @@ async fn a_page_of_an_unlisted_kind_and_a_skill_page_stay_local() {
     assert_eq!(h.remote.write_calls(), 0);
 }
 
+/// A page id with an empty path segment names the mirrored file on disk but
+/// not in the mirror's scope. It is refused, and neither the working copy nor
+/// the remote store changes.
+#[tokio::test]
+async fn an_alias_of_a_mirrored_page_with_an_empty_segment_is_refused() {
+    let h = start().await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let before = remote_state(&h);
+    for alias in [
+        "markdown/instances/customer//acme.md",
+        "markdown/instances//customer/acme.md",
+    ] {
+        let out = update(&h, alias, &customer("acme", "past the mirror"), None).await;
+        assert!(!ok(&out), "{alias}: {out}");
+        assert_eq!(
+            working_copy(&h, ACME).await.as_deref(),
+            Some(one.as_str()),
+            "{alias}"
+        );
+        assert_eq!(remote_state(&h), before, "{alias}: the remote store");
+    }
+    assert!(h.mirror.journal().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_direct_edit_answers_store_changed_and_keeps_the_working_copy() {
     let h = start().await;
@@ -562,5 +587,251 @@ async fn an_out_of_date_draft_of_a_mirrored_page_is_refused_not_merged() {
             .head_body(&remote_key("customer/acme.md"))
             .as_deref(),
         Some(moved.as_bytes())
+    );
+}
+
+/// A draft whose promotion is in its remote step cannot be discarded: the
+/// discard is answered `store_changed`, the promotion lands and closes the
+/// draft as promoted. No "discarded but landed" record.
+#[tokio::test]
+async fn a_draft_cannot_be_discarded_while_its_promotion_is_in_flight() {
+    let h = Arc::new(start().await);
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let author = h.process.mint_token(TENANT, Role::Agent);
+    let proposed = customer("acme", "drafted");
+    let created = rpc(
+        &h,
+        &author,
+        "create_draft",
+        json!({ "target_page_id": ACME, "content": proposed, "base_sha256": sha(&one) }),
+    )
+    .await;
+    let draft_id = created["result"]["structuredContent"]["draft"]["draft_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("create_draft: {created}"))
+        .to_owned();
+    let reviewer = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Agent, "test-reviewer");
+    let hold = h.remote.hold_next(HoldPoint::BeforeApply);
+    let promotion = {
+        let (h, reviewer, draft_id) = (Arc::clone(&h), reviewer.clone(), draft_id.clone());
+        tokio::spawn(async move {
+            rpc(
+                &h,
+                &reviewer,
+                "promote_draft",
+                json!({ "draft_id": draft_id }),
+            )
+            .await
+        })
+    };
+    hold.arrived().await;
+    let discarded = rpc(
+        &h,
+        &author,
+        "discard_draft",
+        json!({ "draft_id": draft_id, "reason": "changed my mind" }),
+    )
+    .await;
+    assert_eq!(
+        discarded["error"]["data"]["code"], "store_changed",
+        "{discarded}"
+    );
+    hold.release();
+    let promoted = promotion.await.unwrap();
+    assert!(ok(&promoted), "{promoted}");
+    let got = rpc(&h, &author, "get_draft", json!({ "draft_id": draft_id })).await;
+    assert_eq!(
+        got["result"]["structuredContent"]["draft"]["status"], "promoted",
+        "{got}"
+    );
+    assert_eq!(
+        working_copy(&h, ACME).await.as_deref(),
+        Some(proposed.as_str())
+    );
+}
+
+/// A draft discarded before its promotion reserved the page is not written:
+/// the promotion re-reads the draft under the write gate.
+#[tokio::test]
+async fn a_discarded_draft_is_not_promoted_to_a_mirrored_page() {
+    let h = start().await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let author = h.process.mint_token(TENANT, Role::Agent);
+    let created = rpc(
+        &h,
+        &author,
+        "create_draft",
+        json!({ "target_page_id": ACME, "content": customer("acme", "drafted"), "base_sha256": sha(&one) }),
+    )
+    .await;
+    let draft_id = created["result"]["structuredContent"]["draft"]["draft_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("create_draft: {created}"))
+        .to_owned();
+    let discarded = rpc(
+        &h,
+        &author,
+        "discard_draft",
+        json!({ "draft_id": draft_id }),
+    )
+    .await;
+    assert!(ok(&discarded), "{discarded}");
+    let reviewer = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Agent, "test-reviewer");
+    let promoted = rpc(
+        &h,
+        &reviewer,
+        "promote_draft",
+        json!({ "draft_id": draft_id }),
+    )
+    .await;
+    assert!(!ok(&promoted), "{promoted}");
+    assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
+    assert_eq!(h.remote.version_count(&remote_key("customer/acme.md")), 1);
+}
+
+/// `tenant_import` naming a tenant the caller may not reach is refused by
+/// the tenant check, before the mirror's refusal could tell it anything.
+#[tokio::test]
+async fn tenant_import_of_another_tenant_is_refused_by_the_tenant_check_first() {
+    let h = start().await;
+    let admin = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Admin, "test-admin");
+    let out = rpc(
+        &h,
+        &admin,
+        "tenant_import",
+        json!({ "tenant_id": "elsewhere", "tarball_b64": tarball(&[]) }),
+    )
+    .await;
+    assert!(out.get("error").is_some(), "{out}");
+    assert_ne!(out["error"]["data"]["code"], "store_unsequenced", "{out}");
+}
+
+/// `close_session` of a mirrored page: open a session, edit the document as
+/// a peer of its snapshot, commit.
+async fn session_commit(h: &Harness, page: &str, text: &str) -> Value {
+    let token = h.process.mint_token(TENANT, Role::Agent);
+    let opened = rpc(h, &token, "open_session", json!({ "page_id": page })).await;
+    let session = opened["result"]["structuredContent"]["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open_session: {opened}"))
+        .to_owned();
+    commit_session(h, &session, &opened, text).await
+}
+
+/// Replace the session's text with `text` and close it with a commit.
+async fn commit_session(h: &Harness, session: &str, opened: &Value, text: &str) -> Value {
+    use base64::Engine as _;
+    let token = h.process.mint_token(TENANT, Role::Agent);
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let snapshot = opened["result"]["structuredContent"]["snapshot"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open_session snapshot: {opened}"));
+    let doc = loro::LoroDoc::new();
+    doc.import(&b64.decode(snapshot).unwrap()).unwrap();
+    let vv = doc.oplog_vv();
+    let body = doc.get_text("body");
+    let len = body.len_unicode();
+    if len > 0 {
+        body.delete(0, len).unwrap();
+    }
+    body.insert(0, text).unwrap();
+    doc.commit();
+    let op = doc.export(loro::ExportMode::updates(&vv)).unwrap();
+    let applied = rpc(
+        h,
+        &token,
+        "apply_op",
+        json!({ "session": session, "op": b64.encode(op) }),
+    )
+    .await;
+    assert!(applied.get("error").is_none(), "apply_op: {applied}");
+    rpc(
+        h,
+        &token,
+        "close_session",
+        json!({ "session": session, "commit": true }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn close_session_of_a_mirrored_page_lands_through_the_sequence() {
+    let h = start_with(true).await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let edited = customer("acme", "edited in a session");
+    let out = session_commit(&h, ACME, &edited).await;
+    assert!(ok(&out), "{out}");
+    assert_eq!(
+        working_copy(&h, ACME).await.as_deref(),
+        Some(edited.as_str())
+    );
+    assert_eq!(
+        h.remote
+            .head_body(&remote_key("customer/acme.md"))
+            .as_deref(),
+        Some(edited.as_bytes())
+    );
+    let row = h.mirror.ledger_entry(ACME).unwrap().unwrap();
+    assert_eq!(row.accepted_sha256, sha(&edited));
+    assert_eq!(row.state, FileState::InStep);
+    assert!(h.mirror.journal().unwrap().is_empty());
+}
+
+/// The page moved after the session was opened: the commit is refused as a
+/// conflict and nothing reaches the remote store.
+#[tokio::test]
+async fn close_session_after_the_page_moved_is_refused_and_writes_nothing() {
+    let h = start_with(true).await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let token = h.process.mint_token(TENANT, Role::Agent);
+    let opened = rpc(&h, &token, "open_session", json!({ "page_id": ACME })).await;
+    let session = opened["result"]["structuredContent"]["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open_session: {opened}"))
+        .to_owned();
+    let moved = customer("acme", "moved meanwhile");
+    assert!(ok(&update(&h, ACME, &moved, Some(&sha(&one))).await));
+    let before = remote_state(&h);
+    let out = commit_session(&h, &session, &opened, &customer("acme", "session")).await;
+    assert!(!ok(&out), "{out}");
+    assert_eq!(
+        out["result"]["structuredContent"]["issues"][0]["code"], "conflict",
+        "{out}"
+    );
+    assert_eq!(
+        working_copy(&h, ACME).await.as_deref(),
+        Some(moved.as_str())
+    );
+    assert_eq!(remote_state(&h), before);
+}
+
+/// The remote file was edited directly after the session was opened: the
+/// commit is answered `store_changed` and the working copy keeps its page.
+#[tokio::test]
+async fn close_session_over_a_direct_edit_answers_store_changed() {
+    let h = start_with(true).await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    h.remote.edit(
+        &remote_key("customer/acme.md"),
+        customer("acme", "edited in the remote store"),
+        Some("someone"),
+    );
+    let out = session_commit(&h, ACME, &customer("acme", "session")).await;
+    assert_eq!(out["error"]["data"]["code"], "store_changed", "{out}");
+    assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
+    assert_eq!(
+        h.mirror.ledger_entry(ACME).unwrap().unwrap().state,
+        FileState::Edited
     );
 }

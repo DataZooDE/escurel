@@ -4,6 +4,14 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.44.0 — `store_unavailable` on a mirrored page may still land
+
+- On a gateway that mirrors pages to a remote store, `store_unavailable` for a mirrored page means the outcome
+  is not known yet, not that nothing was written: the write may still land and the gateway then finishes it.
+  Read the page again before retrying (references/02).
+- `discard_draft` and `discard_changeset` answer `store_changed` while a promotion of that draft is in its
+  remote step; a promotion of a draft discarded before it started is refused (references/02).
+
 ## 0.43.1 — which operations answer `store_unsequenced`
 
 - On a gateway that mirrors pages to a remote store, `store_unsequenced` comes before anything is written, and

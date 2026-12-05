@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS journal (
     created_ms        BIGINT NOT NULL,
     updated_ms        BIGINT NOT NULL
 );
+-- The highest journal entry id ever handed out. Ids are never reused: a
+-- finished entry is deleted, and a recovery that listed it must not find a
+-- different entry under the same id.
+CREATE TABLE IF NOT EXISTS journal_ids (
+    high_water        BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ledger (
     page_id           VARCHAR PRIMARY KEY,
     remote_id         VARCHAR NOT NULL,
@@ -96,9 +102,12 @@ impl Operation {
         }
     }
 
-    fn parse(s: &str) -> Self {
-        match s {
+    /// `None` for a value this release does not know (a newer binary's, or
+    /// a damaged row): the caller fails instead of guessing.
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
             "create" => Self::Create,
+            "update" => Self::Update,
             "accept" => Self::Accept,
             "accept_with_changes" => Self::AcceptWithChanges,
             "reject" => Self::Reject,
@@ -106,8 +115,8 @@ impl Operation {
             "archive" => Self::Archive,
             "move" => Self::Move,
             "original" => Self::Original,
-            _ => Self::Update,
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -135,12 +144,14 @@ impl Stage {
         }
     }
 
-    fn parse(s: &str) -> Self {
-        match s {
+    /// `None` for a value this release does not know.
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "reserved" => Self::Reserved,
             "remote_done" => Self::RemoteDone,
             "abandoned" => Self::Abandoned,
-            _ => Self::Reserved,
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -199,12 +210,22 @@ impl FileState {
         }
     }
 
+    /// A value this release does not know reads as [`Self::Problem`], which
+    /// keeps the page locked: only `in_step` lets a write through, so an
+    /// unknown state must never become it.
     fn parse(s: &str) -> Self {
         match s {
+            "in_step" => Self::InStep,
             "edited" => Self::Edited,
             "problem" => Self::Problem,
             "missing" => Self::Missing,
-            _ => Self::InStep,
+            other => {
+                tracing::warn!(
+                    state = other,
+                    "mirror ledger: unknown file state; the page stays locked as a problem"
+                );
+                Self::Problem
+            }
         }
     }
 }
@@ -251,8 +272,17 @@ fn editors_json(editors: &[String]) -> String {
     serde_json::to_string(editors).unwrap_or_else(|_| "[]".to_owned())
 }
 
-fn editors_parse(raw: &str) -> Vec<String> {
-    serde_json::from_str(raw).unwrap_or_default()
+/// A column value this release cannot read, as the row mapping's error.
+fn unreadable(column: usize, what: &str, raw: &str) -> duckdb::Error {
+    duckdb::Error::FromSqlConversionFailure(
+        column,
+        duckdb::types::Type::Text,
+        format!("unknown {what} {raw:?}").into(),
+    )
+}
+
+fn editors_parse(column: usize, raw: &str) -> duckdb::Result<Vec<String>> {
+    serde_json::from_str(raw).map_err(|_| unreadable(column, "editors list", raw))
 }
 
 const JOURNAL_COLUMNS: &str = "entry_id, page_id, operation, canonical, encoded, encoded_sha256, \
@@ -263,7 +293,10 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
     Ok(JournalEntry {
         entry_id: row.get(0)?,
         page_id: row.get(1)?,
-        operation: Operation::parse(&row.get::<_, String>(2)?),
+        operation: {
+            let raw = row.get::<_, String>(2)?;
+            Operation::parse(&raw).ok_or_else(|| unreadable(2, "operation", &raw))?
+        },
         canonical: row.get(3)?,
         encoded: row.get(4)?,
         encoded_sha256: row.get(5)?,
@@ -274,9 +307,12 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
         draft_sha256: row.get(10)?,
         reviewer: row.get(11)?,
         reason: row.get(12)?,
-        editors: editors_parse(&row.get::<_, String>(13)?),
+        editors: editors_parse(13, &row.get::<_, String>(13)?)?,
         principal: row.get(14)?,
-        stage: Stage::parse(&row.get::<_, String>(15)?),
+        stage: {
+            let raw = row.get::<_, String>(15)?;
+            Stage::parse(&raw).ok_or_else(|| unreadable(15, "stage", &raw))?
+        },
         result_id: row.get(16)?,
         result_version: row.get(17)?,
         created_ms: row.get(18)?,
@@ -313,7 +349,7 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
         write_base: row.get(5)?,
         observed_version: row.get(6)?,
         observed_sha256: row.get(7)?,
-        editors: editors_parse(&row.get::<_, String>(8)?),
+        editors: editors_parse(8, &row.get::<_, String>(8)?)?,
         editors_complete: row.get(9)?,
         state: FileState::parse(&row.get::<_, String>(10)?),
         open_proposal: row.get(11)?,
@@ -340,16 +376,25 @@ impl MirrorDb {
     }
 
     /// Insert a new entry; its `entry_id` is assigned here and returned.
+    /// Ids only grow: the next one is above every id ever handed out (the
+    /// high-water row) and above every row still there (a database written
+    /// before the high-water row existed).
     pub(crate) fn journal_insert(&self, e: &JournalEntry) -> Result<i64, MirrorError> {
-        let conn = self.conn();
-        let next: i64 = conn
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        let next: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(entry_id), 0) + 1 FROM journal",
+                "SELECT GREATEST(\
+                     (SELECT COALESCE(MAX(high_water), 0) FROM journal_ids), \
+                     (SELECT COALESCE(MAX(entry_id), 0) FROM journal)) + 1",
                 [],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
-        conn.execute(
+        tx.execute("DELETE FROM journal_ids", []).map_err(db_err)?;
+        tx.execute("INSERT INTO journal_ids VALUES (?)", params![next])
+            .map_err(db_err)?;
+        tx.execute(
             &format!(
                 "INSERT INTO journal ({JOURNAL_COLUMNS}) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -378,6 +423,7 @@ impl MirrorDb {
             ],
         )
         .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(next)
     }
 
@@ -533,5 +579,100 @@ impl MirrorDb {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, MirrorDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MirrorDb::open(&dir.path().join("mirror.duckdb")).unwrap();
+        (dir, db)
+    }
+
+    fn raw_ledger(db: &MirrorDb, page: &str, state: &str, editors: &str) {
+        db.conn()
+            .execute(
+                &format!(
+                    "INSERT INTO ledger ({LEDGER_COLUMNS}) \
+                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0)"
+                ),
+                params![page, editors, state],
+            )
+            .unwrap();
+    }
+
+    fn raw_journal(db: &MirrorDb, id: i64, operation: &str, stage: &str, editors: &str) {
+        db.conn()
+            .execute(
+                &format!(
+                    "INSERT INTO journal ({JOURNAL_COLUMNS}) VALUES (?, 'p.md', ?, ''::BLOB, \
+                     ''::BLOB, 'h', 'k/p.md', NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, \
+                     NULL, NULL, 0, 0)"
+                ),
+                params![id, operation, editors, stage],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unknown_file_state_reads_as_a_problem_and_keeps_the_page_locked() {
+        let (_d, db) = db();
+        raw_ledger(&db, "a.md", "in_sync_v2", "[]");
+        raw_ledger(&db, "b.md", "in_step", "[]");
+        assert_eq!(
+            db.ledger_get("a.md").unwrap().unwrap().state,
+            FileState::Problem
+        );
+        assert_eq!(
+            db.ledger_get("b.md").unwrap().unwrap().state,
+            FileState::InStep
+        );
+    }
+
+    #[test]
+    fn unreadable_ledger_editors_are_an_error() {
+        let (_d, db) = db();
+        raw_ledger(&db, "a.md", "edited", "not json");
+        assert!(matches!(db.ledger_get("a.md"), Err(MirrorError::Ledger(_))));
+        assert!(matches!(db.ledger_all(), Err(MirrorError::Ledger(_))));
+    }
+
+    #[test]
+    fn an_unknown_stage_operation_or_editors_list_is_an_error() {
+        for (operation, stage, editors) in [
+            ("update", "resolving", "[]"),
+            ("rename", "reserved", "[]"),
+            ("update", "reserved", "{"),
+        ] {
+            let (_d, db) = db();
+            raw_journal(&db, 1, operation, stage, editors);
+            assert!(
+                matches!(db.journal_get(1), Err(MirrorError::Ledger(_))),
+                "{operation} / {stage} / {editors}"
+            );
+            assert!(matches!(db.journal_all(), Err(MirrorError::Ledger(_))));
+            assert!(matches!(
+                db.journal_recoverable(0),
+                Err(MirrorError::Ledger(_))
+            ));
+        }
+        let (_d, db) = db();
+        raw_journal(&db, 1, "update", "reserved", "[]");
+        assert_eq!(db.journal_get(1).unwrap().unwrap().stage, Stage::Reserved);
+    }
+
+    #[test]
+    fn ids_continue_above_rows_written_before_the_high_water_row() {
+        let (_d, db) = db();
+        raw_journal(&db, 41, "update", "abandoned", "[]");
+        let mut e = db.journal_get(41).unwrap().unwrap();
+        e.stage = Stage::Reserved;
+        assert_eq!(db.journal_insert(&e).unwrap(), 42);
+        db.journal_delete(42).unwrap();
+        db.journal_delete(41).unwrap();
+        assert_eq!(db.journal_insert(&e).unwrap(), 43);
     }
 }

@@ -26,8 +26,9 @@ escurel-server.
 | `ESCUREL_TENANT` | default | single-tenant indexer's tenant id |
 | `ESCUREL_REBUILD_INDEX_ON_BOOT` | if-missing | derived-index boot policy: `if-missing` (reuse an existing DuckDB; rebuild only when absent, and the default everywhere including the container) or `always` (drop + rebuild from the markdown LaneStore each start — re-embeds the whole corpus, so expect minutes) |
 | `ESCUREL_STORAGE_BACKEND` | fs | `fs`, `s3`, `gcs` or `duckvfs` |
-| `ESCUREL_MIRROR_REMOTE` | — | remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index and `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing` |
+| `ESCUREL_MIRROR_REMOTE` | — | remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise |
 | `ESCUREL_MIRROR_KINDS` | — | comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE` |
+| `ESCUREL_MIRROR_MAX_FILE_BYTES` | 8388608 | a remote file version larger than this many bytes is not read; its page is recorded as a problem (`ESCUREL_MIRROR_REMOTE`) |
 | `ESCUREL_MIRROR_FAKE_DIR` | — | directory holding the fake remote store's files and versions (`ESCUREL_MIRROR_REMOTE=fake`) |
 | `ESCUREL_MIRROR_FAKE_HOLD` | — | test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`) after writing `held-<step>` into the fake's directory |
 | `ESCUREL_STORAGE_DUCKVFS_ROOT` | — | root URL, e.g. `gdrive://escurel/lanes` or `sharepoint://escurel/lanes` (backend=duckvfs); its scheme picks the filesystem and the extension that is loaded |

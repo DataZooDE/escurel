@@ -327,7 +327,7 @@ async fn an_unknown_outcome_keeps_the_entry_and_the_reservation_until_recovery()
     let out = f.write(&m, PAGE, &page("two")).await;
     assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
     assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
-    assert_eq!(m.pending_count(), 1);
+    assert_eq!(m.pending_count().unwrap(), 1);
     // The page stays reserved: the next write first tries to settle the
     // earlier one, cannot read the store either, and is answered unavailable.
     let out = f.write(&m, PAGE, &page("three")).await;
@@ -335,7 +335,7 @@ async fn an_unknown_outcome_keeps_the_entry_and_the_reservation_until_recovery()
         matches!(&out, Err(StoreError::Unavailable(msg)) if msg.contains("still unknown")),
         "the page stays reserved: {out:?}"
     );
-    assert_eq!(m.pending_count(), 1);
+    assert_eq!(m.pending_count().unwrap(), 1);
 
     f.remote.set_reachable(true);
     let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
@@ -461,9 +461,9 @@ async fn recovery_abandons_a_write_that_never_reached_the_remote_store() {
     assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 1);
     assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
     // Watched for a late landing until the page moves on or a day passes.
-    assert_eq!(m.pending_count(), 1);
+    assert_eq!(m.pending_count().unwrap(), 1);
     f.write(&m, PAGE, &page("three")).await.unwrap();
-    assert_eq!(m.pending_count(), 0, "the page moved on");
+    assert_eq!(m.pending_count().unwrap(), 0, "the page moved on");
 }
 
 #[tokio::test]
@@ -512,7 +512,7 @@ async fn recovery_finalises_ours_and_observes_later_versions_on_top() {
     assert_eq!(row.editors, ["someone"]);
     assert!(row.editors_complete);
     assert_eq!(
-        m.observations().load(PAGE, "3").unwrap(),
+        m.observations().load(PAGE, &row.remote_id, "3").unwrap(),
         Some(page("edited after ours").into_bytes())
     );
     // An undecided direct edit locks the page.
@@ -538,7 +538,7 @@ async fn recovery_abandons_when_someone_else_wrote_first_and_observes_the_head()
             .root()
             .starts_with(f.tenant_dir().join("mirror"))
     );
-    assert_eq!(m.observations().count(PAGE), 1);
+    assert_eq!(m.observations().count(PAGE, &row.remote_id), 1);
 }
 
 #[tokio::test]
@@ -739,7 +739,7 @@ async fn recovery_finalises_an_abandoned_replace_that_landed_late() {
     assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
     assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
     assert_eq!(
-        m.pending_count(),
+        m.pending_count().unwrap(),
         1,
         "an abandoned write that can still land is watched"
     );
@@ -748,7 +748,7 @@ async fn recovery_finalises_an_abandoned_replace_that_landed_late() {
     assert_eq!(summary.finalised, [PAGE]);
     assert_settled_at(&f, &m, &page("two")).await;
     assert!(m.journal().unwrap().is_empty());
-    assert_eq!(m.pending_count(), 0);
+    assert_eq!(m.pending_count().unwrap(), 0);
     f.write(&m, PAGE, &page("three")).await.unwrap();
     assert_settled_at(&f, &m, &page("three")).await;
 }
@@ -760,7 +760,7 @@ async fn recovery_finalises_an_abandoned_create_that_landed_late() {
     f.remote.push_fault(FakeFault::CommitLate);
     let out = f.write(&m, PAGE, &page("one")).await;
     assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
-    assert_eq!(m.pending_count(), 1);
+    assert_eq!(m.pending_count().unwrap(), 1);
     assert_eq!(f.remote.land_late(), 1);
     let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
     assert_eq!(summary.finalised, [PAGE]);
@@ -783,7 +783,7 @@ async fn a_late_commit_a_later_write_runs_into_is_finalised_by_recovery() {
     let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
     assert_eq!(summary.finalised, [PAGE]);
     assert_settled_at(&f, &m, &page("two")).await;
-    assert_eq!(m.pending_count(), 0);
+    assert_eq!(m.pending_count().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -805,7 +805,11 @@ async fn an_abandoned_write_overtaken_by_someone_else_is_not_watched() {
         (row.state, row.observed_version.as_str()),
         (FileState::Edited, "2")
     );
-    assert_eq!(m.pending_count(), 0, "settled: nothing left to watch");
+    assert_eq!(
+        m.pending_count().unwrap(),
+        0,
+        "settled: nothing left to watch"
+    );
 }
 
 #[tokio::test]
@@ -826,7 +830,7 @@ async fn a_direct_edit_found_online_is_recorded_and_locks_the_page() {
     assert_eq!(row.observed_version, "2");
     assert_eq!(row.editors, ["someone"]);
     assert_eq!(
-        m.observations().load(PAGE, "2").unwrap(),
+        m.observations().load(PAGE, &row.remote_id, "2").unwrap(),
         Some(page("edited remotely").into_bytes())
     );
     // The next write is refused before it reaches the remote store.
@@ -888,4 +892,279 @@ async fn relation_targets_are_not_reserved_yet() {
     f.write(&m, OTHER, &page("other, changed")).await.unwrap();
     hold.release();
     a.await.unwrap().unwrap();
+}
+
+const BETA: &str = "markdown/instances/customer/beta.md";
+
+/// [`leave_an_unknown_outcome`] for a write of `content` to `page`.
+async fn leave_an_unknown_outcome_of(f: &Fixture, m: &Mirror, page_id: &str, content: &str) {
+    f.remote.push_fault(FakeFault::LoseReply);
+    let hold = f.remote.hold_next(HoldPoint::AfterApply);
+    let remote = Arc::clone(&f.remote);
+    tokio::spawn(async move {
+        hold.arrived().await;
+        remote.set_reachable(false);
+        hold.release();
+    });
+    let out = f.write(m, page_id, content).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    f.remote.set_reachable(true);
+}
+
+/// A recovery takes its list of entries once. Entry X (another page, outcome
+/// unknown) is first and its versions read hangs; meanwhile the live write P
+/// in the same list finishes and deletes its row. Recovery must not reserve
+/// P's page for the finished entry (the page would answer "still unknown"
+/// until a restart).
+#[tokio::test]
+async fn a_recovery_with_a_stale_list_leaves_a_finished_write_s_page_writable() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror_with(MirrorOptions {
+        remote_timeout: Duration::from_millis(800),
+        ..options()
+    }));
+    f.write(&m, OTHER, &page("other")).await.unwrap();
+    leave_an_unknown_outcome_of(&f, &m, OTHER, &page("other, two")).await;
+    let hold = f.remote.hold_next(HoldPoint::BeforeApply);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let p = tokio::spawn(async move { f2.write(&m2, PAGE, &page("P")).await });
+    hold.arrived().await;
+    f.remote.hang_reads(true);
+    let (f3, m3) = (Arc::clone(&f), Arc::clone(&m));
+    let recovery = tokio::spawn(async move { m3.recover(f3.lane.as_ref(), &f3.gate).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    hold.release();
+    p.await.unwrap().unwrap();
+    f.remote.hang_reads(false);
+    recovery.await.unwrap().unwrap();
+    f.write(&m, PAGE, &page("after"))
+        .await
+        .expect("the page of a finished write stays writable");
+    assert_eq!(
+        f.lane.read(PAGE).await.as_deref(),
+        Some(page("after").as_str())
+    );
+    assert_eq!(
+        f.remote.head_body(&remote_key(REMOTE)),
+        Some(Bytes::from(page("after")))
+    );
+}
+
+/// The same stale list, and a new write of a third page takes the next entry
+/// id. Recovery must not take that write's journal row for the finished
+/// entry it listed: the row stays until its own write settles it.
+#[tokio::test]
+async fn a_recovery_with_a_stale_list_never_settles_another_write_s_entry() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror_with(MirrorOptions {
+        remote_timeout: Duration::from_millis(800),
+        ..options()
+    }));
+    f.write(&m, OTHER, &page("other")).await.unwrap();
+    leave_an_unknown_outcome_of(&f, &m, OTHER, &page("other, two")).await;
+    let hold = f.remote.hold_next(HoldPoint::BeforeApply);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let p = tokio::spawn(async move { f2.write(&m2, PAGE, &page("P")).await });
+    hold.arrived().await;
+    f.remote.hang_reads(true);
+    let (f3, m3) = (Arc::clone(&f), Arc::clone(&m));
+    let recovery = tokio::spawn(async move { m3.recover(f3.lane.as_ref(), &f3.gate).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    hold.release();
+    p.await.unwrap().unwrap();
+    // Q, a write of a third page, is in flight when recovery reaches P.
+    let hold_q = f.remote.hold_next(HoldPoint::BeforeApply);
+    let (f4, m4) = (Arc::clone(&f), Arc::clone(&m));
+    let q = tokio::spawn(async move { f4.write(&m4, BETA, &page("Q")).await });
+    hold_q.arrived().await;
+    let q_entry = m
+        .journal()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.page_id == BETA)
+        .expect("Q's journal entry");
+    f.remote.hang_reads(false);
+    recovery.await.unwrap().unwrap();
+    assert_eq!(
+        m.journal().unwrap().into_iter().find(|e| e.page_id == BETA),
+        Some(q_entry),
+        "recovery settled or changed the entry of a write in flight"
+    );
+    hold_q.release();
+    q.await.unwrap().unwrap();
+    assert_eq!(f.lane.read(BETA).await.as_deref(), Some(page("Q").as_str()));
+    assert_eq!(f.lane.read(PAGE).await.as_deref(), Some(page("P").as_str()));
+}
+
+/// Entry ids are never reused, even after the newest entry was deleted.
+#[tokio::test]
+async fn journal_entry_ids_are_never_reused() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    leave_an_unknown_outcome(&f, &m).await;
+    let first = m.journal().unwrap()[0].entry_id;
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(m.journal().unwrap().is_empty());
+    leave_an_unknown_outcome_of(&f, &m, PAGE, &page("three")).await;
+    let second = m.journal().unwrap()[0].entry_id;
+    assert!(second > first, "{second} reuses an id at or below {first}");
+    // And across a reopen.
+    drop(m);
+    let m = f.mirror();
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    leave_an_unknown_outcome_of(&f, &m, PAGE, &page("four")).await;
+    let third = m.journal().unwrap()[0].entry_id;
+    assert!(third > second, "{third} reuses an id at or below {second}");
+}
+
+/// A late landing whose finalise fails part-way (after the ledger, before
+/// the journal entry is closed) keeps its page reserved; a newer write then
+/// settles it first, and the accepted state never moves backwards.
+#[tokio::test]
+async fn a_failed_finalise_of_a_late_landing_never_rolls_a_newer_write_back() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    assert_eq!(f.remote.land_late(), 1);
+    m.fail_next_journal_close();
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.pending, [PAGE], "{summary:?}");
+    // The newer write lands on top of "two".
+    f.write(&m, PAGE, &page("three"))
+        .await
+        .expect("the newer write lands once the late landing is settled");
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+    assert!(m.journal().unwrap().is_empty());
+}
+
+/// A recovered entry is finalised only while the ledger still stands at its
+/// base (or already at its result). Here the ledger moved on behind the
+/// entry's back (reservations live in memory: a reopened mirror has none
+/// until it recovers): it is abandoned as overtaken, not applied.
+#[tokio::test]
+async fn recovery_does_not_finalise_an_entry_whose_base_the_ledger_left() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    assert_eq!(f.remote.land_late(), 1);
+    m.fail_next_journal_close();
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    drop(m);
+    // Reopened, and "three" lands before the reopened mirror recovers.
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+}
+
+/// A write whose future is dropped (a client that disconnects) after the
+/// remote store applied it hands its entry to recovery: no restart needed.
+#[tokio::test]
+async fn a_cancelled_write_is_settled_by_recovery_without_a_restart() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    let hold = f.remote.hold_next(HoldPoint::AfterApply);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let write = tokio::spawn(async move { f2.write(&m2, PAGE, &page("two")).await });
+    hold.arrived().await;
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_settled_at(&f, &m, &page("two")).await;
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+}
+
+/// A recovery whose future is dropped mid-way releases its claim.
+#[tokio::test]
+async fn a_cancelled_recovery_releases_its_claim() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    leave_an_unknown_outcome(&f, &m).await;
+    f.remote.hang_reads(true);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let recovery = tokio::spawn(async move { m2.recover(f2.lane.as_ref(), &f2.gate).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    recovery.abort();
+    let _ = recovery.await;
+    f.remote.hang_reads(false);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+/// A write of a page whose earlier entry the sweep holds claimed (its read
+/// hangs) does not settle it twice: it is answered "still unknown".
+#[tokio::test]
+async fn a_write_while_the_sweep_holds_the_claim_is_answered_still_unknown() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror_with(MirrorOptions {
+        remote_timeout: Duration::from_secs(2),
+        ..options()
+    }));
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    leave_an_unknown_outcome(&f, &m).await;
+    f.remote.hang_reads(true);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let sweep = tokio::spawn(async move { m2.recover(f2.lane.as_ref(), &f2.gate).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let out = f.write(&m, PAGE, &page("three")).await;
+    assert!(
+        matches!(&out, Err(StoreError::Unavailable(msg)) if msg.contains("still unknown")),
+        "{out:?}"
+    );
+    f.remote.hang_reads(false);
+    let summary = sweep.await.unwrap().unwrap();
+    assert_eq!(summary.pending, [PAGE], "{summary:?}");
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+/// A create that finds a file someone else made at the path records the
+/// page as a problem in the ledger instead of leaving no trace.
+#[tokio::test]
+async fn a_create_colliding_with_someone_else_s_file_is_recorded_as_a_problem() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.remote
+        .edit(&remote_key(REMOTE), page("theirs"), Some("someone"));
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let row = m.ledger_entry(PAGE).unwrap().expect("a ledger row");
+    assert_eq!(row.state, FileState::Problem);
+    assert_eq!(row.observed_version, "1");
+    assert_eq!(row.observed_sha256, sha256_hex(page("theirs").as_bytes()));
+    assert_eq!(f.lane.read(PAGE).await, None);
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+}
+
+/// A remote version larger than the configured limit is not read: the page
+/// is recorded as a problem and nothing is saved as an observation.
+#[tokio::test]
+async fn a_remote_version_above_the_size_limit_is_not_read() {
+    let f = Fixture::new();
+    let m = f.mirror_with(MirrorOptions {
+        max_remote_bytes: 256,
+        ..options()
+    });
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote
+        .edit(&remote_key(REMOTE), "x".repeat(4096), Some("someone"));
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Problem);
+    assert_eq!(row.observed_version, "2");
+    assert_eq!(m.observations().count(PAGE, &row.remote_id), 0);
 }

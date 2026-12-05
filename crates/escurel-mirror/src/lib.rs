@@ -20,10 +20,15 @@
 //!
 //! **Who may act on an entry.** A reservation belongs to one journal entry.
 //! While the call that reserved it runs (reserve to finalise or abandon), the
-//! entry is *live* and only that call settles it. Recovery takes an entry only
-//! when no live call owns it, claims it so that two recoveries never settle it
-//! twice, and reads the journal row again under the gate before it finalises
-//! or abandons. Releasing drops a reservation only if the entry owns it.
+//! entry is *live* and only that call settles it; if the call is dropped
+//! (a client that disconnects), the entry is handed to recovery. Recovery takes
+//! an entry only when no live call owns it and its journal row is still the
+//! one it listed (entry ids are never reused), claims it so that two
+//! recoveries never settle it twice, and reads the journal row again under the
+//! gate before it finalises or abandons. It finalises an entry only while the
+//! ledger still stands at the entry's base (or already at its result), so a
+//! newer accepted state is never moved backwards. Releasing drops a
+//! reservation only if the entry owns it.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -57,7 +62,10 @@ const RECOVERY: &str = "recovery";
 /// database and the observations. Outside `markdown/**`.
 pub const MIRROR_DIR: &str = "mirror";
 
-/// Timing of the remote step.
+/// The default of [`MirrorOptions::max_remote_bytes`]: 8 MiB.
+pub const DEFAULT_MAX_REMOTE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Timing and limits of the remote step.
 #[derive(Debug, Clone)]
 pub struct MirrorOptions {
     /// One remote call may take this long; then it counts as unavailable
@@ -72,6 +80,9 @@ pub struct MirrorOptions {
     /// How long an abandoned journal entry is kept, and watched for a late
     /// landing.
     pub abandoned_keep: Duration,
+    /// A remote version larger than this is not read: its page is recorded
+    /// as a problem and nothing is saved as an observation.
+    pub max_remote_bytes: u64,
 }
 
 impl Default for MirrorOptions {
@@ -81,6 +92,7 @@ impl Default for MirrorOptions {
             retry_budget: Duration::from_secs(10),
             retry_backoff: Duration::from_millis(250),
             abandoned_keep: Duration::from_secs(24 * 3600),
+            max_remote_bytes: DEFAULT_MAX_REMOTE_BYTES,
         }
     }
 }
@@ -206,6 +218,9 @@ pub(crate) enum RemoteOutcome {
     Refused {
         error: StoreError,
         overtaken: Option<Overtaken>,
+        /// The first attempt was refused: nothing of ours can land later,
+        /// so the entry is not watched for a late landing.
+        certain: bool,
     },
     /// The store could not tell whether the write landed. The entry and the
     /// reservation stay until [`Mirror::recover`] can tell.
@@ -245,6 +260,62 @@ struct Owner {
     /// The call that reserved the page still runs and settles the entry
     /// itself; recovery leaves it alone.
     live: bool,
+    /// The draft the entry decides, if any: it cannot be discarded while the
+    /// entry holds the page.
+    draft_id: Option<String>,
+}
+
+impl Owner {
+    /// The page held for `entry` until recovery settles it.
+    fn recovery(entry: &JournalEntry) -> Self {
+        Self {
+            entry_id: entry.entry_id,
+            operation: RECOVERY.to_owned(),
+            live: false,
+            draft_id: entry.draft_id.clone(),
+        }
+    }
+}
+
+/// The same journal row: ids are never reused, and the stage tells whether
+/// someone settled or moved the entry since it was listed.
+fn same_entry(a: &JournalEntry, b: &JournalEntry) -> bool {
+    a.entry_id == b.entry_id
+        && a.page_id == b.page_id
+        && a.created_ms == b.created_ms
+        && a.encoded_sha256 == b.encoded_sha256
+        && a.stage == b.stage
+}
+
+/// A recovery's claim on one entry; dropping it (the recovery finished, or
+/// its future was dropped) unclaims the entry. A reservation the claim took
+/// for an unfinished entry stays: the entry is still unfinished.
+struct Claim<'m> {
+    mirror: &'m Mirror,
+    entry_id: i64,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.mirror.owners().claimed.remove(&self.entry_id);
+    }
+}
+
+/// A live write's ownership of its entry. Dropped before it was settled (the
+/// write's future was dropped), it hands the entry to recovery.
+struct Live<'m> {
+    mirror: &'m Mirror,
+    entry: JournalEntry,
+    settled: bool,
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            tracing::warn!(page_id = %self.entry.page_id, "mirror: a write was dropped before it settled; its entry is handed to recovery");
+            self.mirror.orphan(&self.entry);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +336,9 @@ pub struct Mirror {
     owners: Mutex<Owners>,
     options: MirrorOptions,
     hook: Option<StepHook>,
+    /// Test fault: the next close of a journal entry in the finalise step
+    /// fails after the ledger was written.
+    fail_journal_close: std::sync::atomic::AtomicBool,
 }
 
 fn changed(key: &Key) -> StoreError {
@@ -295,6 +369,7 @@ impl Mirror {
             owners: Mutex::new(Owners::default()),
             options,
             hook: None,
+            fail_journal_close: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -356,11 +431,21 @@ impl Mirror {
     /// How many journal entries [`Self::recover`] has to look at: the
     /// unfinished ones (a live write's included) and the abandoned ones that
     /// may still land late. A count query; no bytes are read.
-    #[must_use]
-    pub fn pending_count(&self) -> usize {
-        self.db
-            .journal_recoverable_count(self.keep_cutoff())
-            .unwrap_or(0)
+    ///
+    /// # Errors
+    ///
+    /// The journal cannot be read.
+    pub fn pending_count(&self) -> Result<usize, MirrorError> {
+        self.db.journal_recoverable_count(self.keep_cutoff())
+    }
+
+    /// Test fault: make the next finalise step fail after it wrote the
+    /// ledger, before it closes the journal entry, as a database error
+    /// there would.
+    #[doc(hidden)]
+    pub fn fail_next_journal_close(&self) {
+        self.fail_journal_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn keep_cutoff(&self) -> i64 {
@@ -404,46 +489,147 @@ impl Mirror {
         let owner = owners
             .pages
             .entry(entry.page_id.clone())
-            .or_insert_with(|| Owner {
-                entry_id: entry.entry_id,
-                operation: RECOVERY.to_owned(),
-                live: false,
-            });
+            .or_insert_with(|| Owner::recovery(entry));
         if owner.entry_id == entry.entry_id {
             owner.operation = RECOVERY.to_owned();
             owner.live = false;
         }
     }
 
-    /// Claim `entry` for one recovery. Refused while a live call owns it,
-    /// while another entry holds its page, or while another recovery works
-    /// on it. An unfinished entry keeps its page reserved for recovery.
-    fn claim(&self, entry: &JournalEntry) -> bool {
+    /// A live write of `entry` was dropped: if it still holds its page, the
+    /// page is held for recovery instead. Takes no page it does not hold.
+    fn orphan(&self, entry: &JournalEntry) {
+        let mut owners = self.owners();
+        if let Some(owner) = owners.pages.get_mut(&entry.page_id)
+            && owner.entry_id == entry.entry_id
+        {
+            owner.operation = RECOVERY.to_owned();
+            owner.live = false;
+        }
+    }
+
+    /// Claim `entry` (as listed) for one recovery. Refused while a live call
+    /// owns it, while another entry holds its page, while another recovery
+    /// works on it, and when its journal row is gone or no longer the row
+    /// that was listed (settled meanwhile). An unfinished entry keeps its
+    /// page reserved for recovery.
+    fn claim(&self, entry: &JournalEntry) -> Result<Option<Claim<'_>>, MirrorError> {
         let mut owners = self.owners();
         if owners.claimed.contains(&entry.entry_id) {
-            return false;
+            return Ok(None);
         }
         if let Some(owner) = owners.pages.get(&entry.page_id)
             && (owner.entry_id != entry.entry_id || owner.live)
         {
-            return false;
+            return Ok(None);
+        }
+        // Under the owners lock: a live write settles its row before it drops
+        // its reservation, so a row that is still the listed one here is not
+        // being settled by anyone else.
+        if !self
+            .db
+            .journal_get(entry.entry_id)?
+            .is_some_and(|now| same_entry(&now, entry))
+        {
+            return Ok(None);
         }
         owners.claimed.insert(entry.entry_id);
         if entry.stage != Stage::Abandoned {
             owners
                 .pages
                 .entry(entry.page_id.clone())
-                .or_insert_with(|| Owner {
-                    entry_id: entry.entry_id,
-                    operation: RECOVERY.to_owned(),
-                    live: false,
-                });
+                .or_insert_with(|| Owner::recovery(entry));
         }
-        true
+        Ok(Some(Claim {
+            mirror: self,
+            entry_id: entry.entry_id,
+        }))
     }
 
-    fn unclaim(&self, entry: &JournalEntry) {
-        self.owners().claimed.remove(&entry.entry_id);
+    /// Take the page for an abandoned entry's late landing: refused while
+    /// another entry holds it. Kept until the landing is finalised, also when
+    /// finalising fails part-way.
+    fn take_for_late_landing(&self, entry: &JournalEntry) -> bool {
+        let mut owners = self.owners();
+        match owners.pages.get(&entry.page_id) {
+            Some(owner) => owner.entry_id == entry.entry_id,
+            None => {
+                owners
+                    .pages
+                    .insert(entry.page_id.clone(), Owner::recovery(entry));
+                true
+            }
+        }
+    }
+
+    /// The draft `draft_id` is decided by a write that holds its page (in
+    /// flight, or waiting for recovery): answered as `Reserved`, naming that
+    /// write's operation. `None` when no write carries it.
+    #[must_use]
+    pub fn draft_in_flight(&self, draft_id: &str) -> Option<StoreError> {
+        let owners = self.owners();
+        let (page_id, owner) = owners
+            .pages
+            .iter()
+            .find(|(_, o)| o.draft_id.as_deref() == Some(draft_id))?;
+        let key = self
+            .scope
+            .remote_path(page_id)
+            .and_then(|p| self.remote_key(&p).ok())?;
+        Some(StoreError::Reserved {
+            key,
+            operation: owner.operation.clone(),
+        })
+    }
+
+    /// The remote store's key of a mirrored page, for the errors a caller
+    /// answers about it.
+    #[must_use]
+    pub fn remote_key_of(&self, page_id: &str) -> Option<Key> {
+        self.scope
+            .remote_path(page_id)
+            .and_then(|p| self.remote_key(&p).ok())
+    }
+
+    fn too_large(&self, meta: &RemoteMeta) -> bool {
+        meta.size > self.options.max_remote_bytes
+    }
+
+    /// Save the head of the remote file as an observation, before the gate
+    /// is taken: idempotent, and harmless when the entry is then not
+    /// finalised. A head above the size limit has no body and is not saved.
+    fn observe(
+        &self,
+        page_id: &str,
+        head: Option<&RemoteMeta>,
+        body: Option<&Bytes>,
+    ) -> Result<(), MirrorError> {
+        if let (Some(head), Some(body)) = (head, body) {
+            self.observations
+                .save(page_id, &head.file.id, &head.version, body)?;
+        }
+        Ok(())
+    }
+
+    /// Whether recovery may finalise `entry` as landed at `ours`: the ledger
+    /// still stands where the write expected it (a create: no row; a
+    /// replace: the same file at the expected write base), or already at
+    /// `ours` (a finalise that failed part-way). Anything else means a newer
+    /// state was accepted since, which finalising would move backwards.
+    fn ledger_admits(&self, entry: &JournalEntry, ours: &RemoteMeta) -> Result<bool, MirrorError> {
+        let row = self.db.ledger_get(&entry.page_id)?;
+        Ok(match (&entry.remote_id, &entry.expected_version, row) {
+            (_, _, Some(row))
+                if row.remote_id == ours.file.id && row.write_base == ours.version =>
+            {
+                true
+            }
+            (None, None, None) => true,
+            (Some(id), Some(expected), Some(row)) => {
+                &row.remote_id == id && &row.write_base == expected
+            }
+            _ => false,
+        })
     }
 
     /// Step 1. The caller holds its write gate and has checked `req.content`.
@@ -528,6 +714,7 @@ impl Mirror {
                 entry_id: entry.entry_id,
                 operation: operation.as_str().to_owned(),
                 live: true,
+                draft_id: entry.draft_id.clone(),
             },
         );
         Ok(Ticket { entry, key })
@@ -605,9 +792,13 @@ impl Mirror {
             },
         };
         let head = versions.last().cloned();
+        // A head above the size limit is not read: its page becomes a
+        // problem, and nothing is saved as an observation.
         let head_body = match &head {
-            Some(h) => Some(self.remote.read_version(&file, &h.version).await?),
-            None => None,
+            Some(h) if !self.too_large(h) => {
+                Some(self.remote.read_version(&file, &h.version).await?)
+            }
+            _ => None,
         };
         match ours_at {
             Some(i)
@@ -679,6 +870,7 @@ impl Mirror {
                 return RemoteOutcome::Refused {
                     error: changed(&ticket.key),
                     overtaken,
+                    certain: true,
                 };
             }
             // Anything else may have landed: look before deciding.
@@ -698,6 +890,7 @@ impl Mirror {
                     return RemoteOutcome::Refused {
                         error: changed(&ticket.key),
                         overtaken: Some(o),
+                        certain: false,
                     };
                 }
                 Ok(Resolution::NotWritten) => {
@@ -708,6 +901,7 @@ impl Mirror {
                                 other => StoreError::Unavailable(other.to_string()),
                             },
                             overtaken: None,
+                            certain: false,
                         };
                     }
                     tracing::info!(page_id = %ticket.entry.page_id, error = %err, "remote write refused for now; retrying");
@@ -730,13 +924,13 @@ impl Mirror {
     }
 
     /// Step 3, under the gate: the working copy, the draft decision, the
-    /// ledger, the journal.
+    /// ledger, the journal. The head of `later`, if any, was saved as an
+    /// observation before the gate was taken ([`Self::observe`]).
     async fn finalise_entry(
         &self,
         entry: &JournalEntry,
         ours: &RemoteMeta,
         later: &[RemoteMeta],
-        head_body: Option<&Bytes>,
         wc: &dyn WorkingCopy,
     ) -> Result<(), MirrorError> {
         self.db.journal_set_stage(
@@ -758,12 +952,6 @@ impl Mirror {
             })?;
         }
         let head = later.last().unwrap_or(ours);
-        if !later.is_empty()
-            && let Some(body) = head_body
-        {
-            self.observations
-                .save(&entry.page_id, &head.version, body)?;
-        }
         self.db.ledger_upsert(&LedgerEntry {
             page_id: entry.page_id.clone(),
             remote_id: ours.file.id.clone(),
@@ -777,12 +965,22 @@ impl Mirror {
             editors_complete: later.iter().all(|v| v.editor.is_some()),
             state: if later.is_empty() {
                 FileState::InStep
+            } else if self.too_large(head) {
+                FileState::Problem
             } else {
                 FileState::Edited
             },
             open_proposal: None,
             updated_ms: now_ms(),
         })?;
+        if self
+            .fail_journal_close
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MirrorError::Ledger(
+                "injected: the journal entry could not be closed".to_owned(),
+            ));
+        }
         self.db.journal_delete(entry.entry_id)?;
         self.release(entry);
         Ok(())
@@ -803,27 +1001,61 @@ impl Mirror {
     }
 
     /// The remote file holds someone else's version: record it as observed (a
-    /// direct edit, which locks the page until it is decided). Only while the
-    /// ledger still stands at the version `entry` expected.
+    /// direct edit, which locks the page until it is decided; a version above
+    /// the size limit, or a file someone else created where our create
+    /// expected none, is a problem). Only while the ledger still stands at the
+    /// version `entry` expected. The head's bytes were saved as an
+    /// observation before the gate was taken ([`Self::observe`]).
     fn note_overtaken(&self, entry: &JournalEntry, o: &Overtaken) -> Result<(), MirrorError> {
-        let (Some(head), Some(body)) = (&o.head, &o.head_body) else {
+        let Some(head) = &o.head else {
             return Ok(());
         };
-        self.observations
-            .save(&entry.page_id, &head.version, body)?;
-        if let Some(mut row) = self.db.ledger_get(&entry.page_id)?
-            && row.remote_id == head.file.id
-            && entry.expected_version.as_deref() == Some(row.write_base.as_str())
-            && row.observed_version != head.version
-        {
-            row.observed_version = head.version.clone();
-            row.observed_sha256 = head.sha256.clone();
-            row.editors = o.later.iter().filter_map(|v| v.editor.clone()).collect();
-            row.editors_complete =
-                !o.later.is_empty() && o.later.iter().all(|v| v.editor.is_some());
-            row.state = FileState::Edited;
-            row.updated_ms = now_ms();
-            self.db.ledger_upsert(&row)?;
+        let too_large = self.too_large(head);
+        if o.head_body.is_none() && !too_large {
+            return Ok(());
+        }
+        let editors: Vec<String> = o.later.iter().filter_map(|v| v.editor.clone()).collect();
+        let editors_complete = !o.later.is_empty() && o.later.iter().all(|v| v.editor.is_some());
+        match self.db.ledger_get(&entry.page_id)? {
+            Some(mut row)
+                if row.remote_id == head.file.id
+                    && entry.expected_version.as_deref() == Some(row.write_base.as_str())
+                    && row.observed_version != head.version =>
+            {
+                row.observed_version = head.version.clone();
+                row.observed_sha256 = head.sha256.clone();
+                row.editors = editors;
+                row.editors_complete = editors_complete;
+                row.state = if too_large {
+                    FileState::Problem
+                } else {
+                    FileState::Edited
+                };
+                row.updated_ms = now_ms();
+                self.db.ledger_upsert(&row)?;
+            }
+            // Our create found a file someone else made at the path. Until
+            // the problem list exists, the ledger row says so; the page stays
+            // locked (`store_changed`) either way.
+            None if entry.expected_version.is_none() => {
+                tracing::warn!(page_id = %entry.page_id, remote_path = %head.file.key.path(), "mirror: a create found a file someone else made at the path; the page is recorded as a problem");
+                self.db.ledger_upsert(&LedgerEntry {
+                    page_id: entry.page_id.clone(),
+                    remote_id: head.file.id.clone(),
+                    remote_path: head.file.key.path().to_owned(),
+                    accepted_sha256: String::new(),
+                    accepted_version: String::new(),
+                    write_base: String::new(),
+                    observed_version: head.version.clone(),
+                    observed_sha256: head.sha256.clone(),
+                    editors: o.later.iter().filter_map(|v| v.editor.clone()).collect(),
+                    editors_complete: o.later.iter().all(|v| v.editor.is_some()),
+                    state: FileState::Problem,
+                    open_proposal: None,
+                    updated_ms: now_ms(),
+                })?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -880,6 +1112,11 @@ impl Mirror {
             }
             Err(e) => return (guard, Err(e)),
         };
+        let mut live = Live {
+            mirror: self,
+            entry: ticket.entry.clone(),
+            settled: false,
+        };
         self.step(MirrorStep::Reserved).await;
         drop(guard);
         let outcome = self.remote_write(&ticket).await;
@@ -894,25 +1131,46 @@ impl Mirror {
             }
             self.step(MirrorStep::RemoteDone).await;
         }
-        let guard = gate.lock().await;
         let entry = &ticket.entry;
-        let result = match outcome {
+        // Observations are files of their own: saved before the gate.
+        let observed = match &outcome {
             RemoteOutcome::Written {
-                ours,
-                later,
-                head_body,
-            } => match self
-                .finalise_entry(entry, &ours, &later, head_body.as_ref(), wc)
-                .await
-            {
-                Ok(()) => Ok(ours),
-                Err(e) => {
-                    // The remote store holds the write; recovery applies it.
-                    self.hold_for_recovery(entry);
-                    Err(e)
+                later, head_body, ..
+            } if !later.is_empty() => {
+                self.observe(&entry.page_id, later.last(), head_body.as_ref())
+            }
+            RemoteOutcome::Refused {
+                overtaken: Some(o), ..
+            } => {
+                if let Err(e) = self.observe(&entry.page_id, o.head.as_ref(), o.head_body.as_ref())
+                {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror: could not save the direct edit's bytes");
                 }
-            },
-            RemoteOutcome::Refused { error, overtaken } => {
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let guard = gate.lock().await;
+        let result = match outcome {
+            RemoteOutcome::Written { ours, later, .. } => {
+                let finalised = match observed {
+                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc).await,
+                    Err(e) => Err(e),
+                };
+                match finalised {
+                    Ok(()) => Ok(ours),
+                    Err(e) => {
+                        // The remote store holds the write; recovery applies it.
+                        self.hold_for_recovery(entry);
+                        Err(e)
+                    }
+                }
+            }
+            RemoteOutcome::Refused {
+                error,
+                overtaken,
+                certain,
+            } => {
                 if let Some(o) = &overtaken
                     && let Err(e) = self.note_overtaken(entry, o)
                 {
@@ -920,6 +1178,8 @@ impl Mirror {
                 }
                 let abandoned = match &overtaken {
                     Some(o) => self.abandon_overtaken(entry, o),
+                    // Refused at the first attempt: nothing can land late.
+                    None if certain => self.abandon_entry(entry, Some(("", ""))),
                     None => self.abandon_entry(entry, None),
                 };
                 match abandoned {
@@ -937,6 +1197,8 @@ impl Mirror {
                 Err(e.into())
             }
         };
+        // Every branch above settled the entry or handed it to recovery.
+        live.settled = true;
         (guard, result)
     }
 
@@ -976,11 +1238,14 @@ impl Mirror {
         let cutoff = self.keep_cutoff();
         summary.expired = self.db.journal_expire(cutoff)?;
         for entry in self.db.journal_recoverable(cutoff)? {
-            if only.is_some_and(|p| p != entry.page_id) || !self.claim(&entry) {
+            if only.is_some_and(|p| p != entry.page_id) {
                 continue;
             }
+            let Some(claim) = self.claim(&entry)? else {
+                continue;
+            };
             let settled = self.recover_entry(&entry, wc, gate, &mut summary).await;
-            self.unclaim(&entry);
+            drop(claim);
             settled?;
         }
         if !summary.finalised.is_empty()
@@ -1002,35 +1267,60 @@ impl Mirror {
     ) -> Result<(), MirrorError> {
         let key = self.remote_key(&entry.remote_path)?;
         let resolution = self.resolve_bounded(entry, &key).await;
+        // Observations are files of their own: saved before the gate.
+        let observed = match &resolution {
+            Ok(Resolution::Ours {
+                later, head_body, ..
+            }) if !later.is_empty() => {
+                self.observe(&entry.page_id, later.last(), head_body.as_ref())
+            }
+            Ok(Resolution::Overtaken(o)) => {
+                if let Err(e) = self.observe(&entry.page_id, o.head.as_ref(), o.head_body.as_ref())
+                {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: could not save the direct edit's bytes");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
         let _guard = gate.lock().await;
-        // The row as it is now: settled meanwhile, nothing to do.
-        if self
+        // The row as it is now: settled or changed meanwhile, nothing to do.
+        if !self
             .db
             .journal_get(entry.entry_id)?
-            .is_none_or(|now| now.stage != entry.stage)
+            .is_some_and(|now| same_entry(&now, entry))
         {
+            self.release(entry);
             return Ok(());
         }
         let abandoned = entry.stage == Stage::Abandoned;
         match resolution {
-            Ok(Resolution::Ours {
-                ours,
-                later,
-                head_body,
-            }) => {
-                if abandoned && !self.late_landing_fits(entry)? {
+            Ok(Resolution::Ours { ours, later, .. }) => {
+                // A late landing takes the page first, unless another write
+                // holds it; it keeps the page until it is finalised.
+                if abandoned && !self.take_for_late_landing(entry) {
                     return Ok(());
                 }
-                match self
-                    .finalise_entry(entry, &ours, &later, head_body.as_ref(), wc)
-                    .await
-                {
+                if !self.ledger_admits(entry, &ours)? {
+                    // A newer state was accepted since: finalising would move
+                    // it backwards.
+                    tracing::warn!(page_id = %entry.page_id, "mirror recovery: the ledger moved past this entry's base; abandoned as overtaken");
+                    let head = later.last().unwrap_or(&ours);
+                    self.abandon_entry(entry, Some((&head.file.id, &head.version)))?;
+                    if !abandoned {
+                        summary.abandoned.push(entry.page_id.clone());
+                    }
+                    return Ok(());
+                }
+                let finalised = match observed {
+                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc).await,
+                    Err(e) => Err(e),
+                };
+                match finalised {
                     Ok(()) => summary.finalised.push(entry.page_id.clone()),
                     Err(e) => {
                         tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery could not finalise");
-                        if !abandoned {
-                            self.hold_for_recovery(entry);
-                        }
+                        self.hold_for_recovery(entry);
                         summary.pending.push(entry.page_id.clone());
                     }
                 }
@@ -1057,23 +1347,5 @@ impl Mirror {
             }
         }
         Ok(())
-    }
-
-    /// Under the gate: an abandoned entry's late landing may be finalised
-    /// only while no other write holds the page and the ledger still stands
-    /// where the write expected it, so a newer accepted state is never moved
-    /// backwards.
-    fn late_landing_fits(&self, entry: &JournalEntry) -> Result<bool, MirrorError> {
-        if self.owners().pages.contains_key(&entry.page_id) {
-            return Ok(false);
-        }
-        let row = self.db.ledger_get(&entry.page_id)?;
-        Ok(match (&entry.remote_id, &entry.expected_version, row) {
-            (None, None, None) => true,
-            (Some(id), Some(expected), Some(row)) => {
-                &row.remote_id == id && &row.write_base == expected
-            }
-            _ => false,
-        })
     }
 }

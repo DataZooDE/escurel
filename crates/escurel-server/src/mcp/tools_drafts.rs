@@ -1406,10 +1406,29 @@ pub(super) async fn tool_discard_draft(
         return Ok(discard_refusal(&d.draft_id));
     }
     let decided_by = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    // With a remote store mirror, a promotion's remote step runs without the
+    // write gate and can take seconds: while a write carrying this draft
+    // holds its page, the draft is reserved and the discard is answered
+    // `store_changed`. Decided under the gate, so a promotion cannot reserve
+    // between this check and the close (it re-reads the draft under the gate).
+    let mirror_gate = match state.mirror.as_ref() {
+        Some(m) => {
+            let gate = state.update_page_gate.lock().await;
+            if let Some(reserved) = m.draft_in_flight(&a.draft_id) {
+                return Err(crate::mcp::tools_write::write_error(
+                    "discard_draft",
+                    &IndexerError::Store(reserved),
+                ));
+            }
+            Some(gate)
+        }
+        None => None,
+    };
     let closed = indexer
         .close_draft(&a.draft_id, "discarded", &decided_by, &a.reason)
         .await
         .map_err(|e| JsonRpcError::internal(format!("discard_draft: {e}")))?;
+    drop(mirror_gate);
     if !closed {
         return Ok(not_found());
     }
@@ -2101,6 +2120,25 @@ pub(super) async fn tool_discard_changeset(
         }
     }
     let subject = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    // A member whose promotion is in its remote step is reserved (see
+    // `tool_discard_draft`): refused before any member is discarded.
+    let _mirror_gate = match state.mirror.as_ref() {
+        Some(mirror) => {
+            let gate = state.update_page_gate.lock().await;
+            if let Some(reserved) = members
+                .iter()
+                .filter(|m| m.status == "open")
+                .find_map(|m| mirror.draft_in_flight(&m.draft_id))
+            {
+                return Err(crate::mcp::tools_write::write_error(
+                    "discard_changeset",
+                    &IndexerError::Store(reserved),
+                ));
+            }
+            Some(gate)
+        }
+        None => None,
+    };
     let mut discarded = 0usize;
     for m in members.iter().filter(|m| m.status == "open") {
         if indexer

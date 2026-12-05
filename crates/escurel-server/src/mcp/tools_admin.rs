@@ -2335,9 +2335,17 @@ pub(super) async fn tool_tenant_import(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: TenantImportArgs = parse_args(args, "tenant_import")?;
+    ensure_tenant_access(
+        credential_tenant,
+        operator,
+        &a.tenant_id,
+        TenantReach::Store,
+    )?;
+    validate_tenant_id(&a.tenant_id).map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
     // Untarring writes the lane directly, past every page operation and so
     // past the remote store mirror's write sequence: refused while a mirror
-    // is configured, before anything is extracted.
+    // is configured, before anything is extracted. After the tenant checks,
+    // so a caller who may not reach the tenant learns nothing about it.
     if state.mirror.is_some() {
         return Err(super::tools_write::unsequenced(
             state,
@@ -2345,14 +2353,7 @@ pub(super) async fn tool_tenant_import(
             "markdown",
         ));
     }
-    ensure_tenant_access(
-        credential_tenant,
-        operator,
-        &a.tenant_id,
-        TenantReach::Store,
-    )?;
     let store = tenant_store(state)?.clone();
-    validate_tenant_id(&a.tenant_id).map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
     // The target tenant must exist before import (mirrors gRPC).
     if store
         .get(&a.tenant_id)
@@ -2599,16 +2600,6 @@ pub(super) async fn tool_migrate_kind(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: MigrateKindRequest = parse_args(args, "migrate_kind")?;
-    // An apply rewrites pages across the tenant straight through the lane,
-    // not through the remote store mirror's write sequence: refused while a
-    // mirror is configured, before anything is written. A dry run only reads.
-    if a.apply && state.mirror.is_some() {
-        return Err(super::tools_write::unsequenced(
-            state,
-            "migrate_kind",
-            "markdown/instances",
-        ));
-    }
     if !a.tenant_id.is_empty() {
         validate_tenant_id(&a.tenant_id)
             .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
@@ -2621,6 +2612,17 @@ pub(super) async fn tool_migrate_kind(
         .map_err(|e| JsonRpcError::invalid_params(format!("migrate_kind: rename_fields: {e}")))?;
     let indexer = admin_indexer(state)?;
     ensure_tenant_matches(&indexer, &a.tenant_id)?;
+    // An apply rewrites pages across the tenant straight through the lane,
+    // not through the remote store mirror's write sequence: refused while a
+    // mirror is configured, before anything is written (after the tenant
+    // checks). A dry run only reads.
+    if a.apply && state.mirror.is_some() {
+        return Err(super::tools_write::unsequenced(
+            state,
+            "migrate_kind",
+            "markdown/instances",
+        ));
+    }
     // The apply runs in a SPAWNED task: a client that disconnects (a CLI timeout, a killed shell,
     // a proxy cutting a long request) drops this handler future, and without the spawn that
     // cancelled the migration half-way. The task finishes on its own; a retried `--apply` waits

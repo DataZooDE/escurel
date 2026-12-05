@@ -297,12 +297,21 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   `StoreError::Unsequenced` unless the call runs inside the finalise step of
   that key's sequence. An operation that is not on the sequence therefore
   fails (`store_unsequenced`) instead of changing the working copy behind the
-  remote store's back.
+  remote store's back. It fails closed for aliases: a key the filesystem
+  resolves to a mirrored key (a trailing `/`) counts as mirrored and is
+  refused even inside the sequence, and `Key::new` refuses empty path
+  segments (`customer//acme.md`) everywhere, so no second name of a mirrored
+  file reaches the lane.
 - **Ledger and journal**: `<tenant>/mirror/mirror.duckdb`, a database of their
   own, because the index can be dropped and these cannot be rebuilt.
 - **Observations**: `<tenant>/mirror/observations/`, saved remote versions
-  nobody accepted yet. Outside `markdown/**`: never listed, indexed, searched
-  or read by a rebuild.
+  nobody accepted yet, one directory per page and remote file id (version ids
+  restart for a file that was deleted and created again), written through a
+  uniquely named temporary. Saved before the write gate is taken. Outside
+  `markdown/**`: never listed, indexed, searched or read by a rebuild. A
+  remote version larger than `ESCUREL_MIRROR_MAX_FILE_BYTES` (default 8 MiB,
+  from `RemoteMeta::size`) is not read: its page becomes `problem` and
+  nothing is saved.
 
 Errors of the mirror crate are `MirrorError`: `Store` carries the answers a
 caller acts on (`Changed`, `NotFound`, `Unavailable`, and `Reserved` while
@@ -345,7 +354,20 @@ promotes its members one by one, and the edits of `merge_branch`) and
 When the remote write is refused as *changed*, the mirror reads what the file
 holds instead: the head is saved as an observation and the ledger row becomes
 `edited`, so the next write of the page is refused at the reserve step without
-a round trip to the remote store.
+a round trip to the remote store. A create that finds a file someone else made
+at the path records a `problem` row for the page (until the problem list
+exists), and the page answers `store_changed`.
+
+**What `store_unavailable` means here.** For a mirrored page it does not mean
+that nothing was written: the outcome may be unknown (the store applied the
+write and the reply was lost) or the write may land late within the day, and
+recovery then finishes it. The client reads the page again before retrying.
+
+**Drafts in flight.** While a promotion's entry holds its page (the remote
+step, or waiting for recovery), the draft it decides is reserved:
+`discard_draft` and `discard_changeset` take `update_page_gate` and answer
+`store_changed`. A promotion re-reads its draft under the gate before it
+reserves, so a draft discarded before that is not written.
 
 Lock order: `update_page_gate`, then `Indexer::write_lock`; no lock is held
 across a remote call. Another write of a reserved page is answered
@@ -426,11 +448,22 @@ step (under the gate):
 reserve to finalise or abandon, the call that reserved it owns the entry
 (*live*): recovery never settles it, whether the write waits for its reply or
 for its next retry. An entry whose outcome stayed unknown is handed to
-recovery, and its page stays reserved as `recovery`. Each recovery claims the
-entries it works on, so two recoveries (the sweep and the settling before a
-write of the page) never settle one entry twice, and it reads the journal row
-again under the gate before it finalises or abandons. Finalising, abandoning
-and releasing drop a reservation only if the entry holds it.
+recovery, and its page stays reserved as `recovery`; so is the entry of a write
+whose future was dropped (a client that disconnected) before it settled.
+Entry ids are never reused (a high-water row). Recovery works from a list it
+reads once, so each claim re-reads the journal row under the reservation lock
+and skips an entry whose row is gone or is no longer the listed one (id, page,
+creation time, hash, stage); a claim is released when the recovery ends or is
+dropped. Two recoveries (the sweep and the settling before a write of the
+page) never settle one entry twice, and the row is read again under the gate
+before anything is finalised or abandoned. Finalising, abandoning and
+releasing drop a reservation only if the entry holds it.
+
+**Never backwards.** Recovery finalises an entry only while the ledger still
+stands at the entry's base (a create: no row; a replace: the same file at the
+expected write base) or already at the entry's own result (a finalise that
+failed part-way). Otherwise a newer state was accepted since, and the entry is
+abandoned as overtaken.
 
 **Late landings.** A write the remote store committed after we gave up on it
 (the request timed out on our side and committed on the store's side) is
@@ -440,7 +473,11 @@ looks at abandoned entries that are younger than a day, were not overtaken,
 and whose page still stands where the write expected it (a create: no ledger
 row; a replace: the same file at the same write base). It finalises one only
 while no other write holds the page and the ledger still stands at that base,
-so a newer accepted state is never moved backwards. Once the page moved on,
+so a newer accepted state is never moved backwards. A late landing takes the
+page before it is finalised and keeps it if finalising fails part-way, so no
+other write can land in between. Rejecting or discarding the draft an
+abandoned entry carries does not cancel the entry yet: a late landing of
+that entry is still finalised (to be decided with the reject operation). Once the page moved on,
 the version after the expected one is someone else's, and the entry is no
 longer looked at. Such an entry costs one versions read per sweep while it is
 watched.
@@ -452,7 +489,7 @@ remote store does not hold up the other work of the 30 s tick.
 The `kill -9` tests (`crates/escurel-server/tests/suite/mirror_sigkill.rs`)
 stop the real server at each step — after the reserve, before and after the
 remote store applies the write, after the remote step, after the working
-copy — for `update_page` and for `promote_draft`, and check the restarted
+copy — for `update_page`, for `promote_draft` and for a `close_session` commit, and check the restarted
 gateway against this table and the draft's decision.
 
 **Not on the sequence yet, refused with `store_unsequenced` before anything is
@@ -465,9 +502,21 @@ of their own: when they would write a mirrored page, the sequencing guard
 refuses their lane write. Pack import writes layer pages only, which are
 never mirrored. The offline loader
 (`escurel-loader` `transfer`) refuses a tenant that has a `mirror/`
-directory. Also not built yet: the store clients and their codecs, the sync
-job that turns direct edits into proposals, deletion checks, the ownership
-marker and the start check.
+directory; a tenant configured for a mirror that never booted has none yet,
+so the check passes until its first boot. The admin `rebuild` truncates only
+the index's `pages`, `blocks` and `links` and reads the lane; it keeps drafts
+and writes no page, so it is not refused (unlike
+`ESCUREL_REBUILD_INDEX_ON_BOOT=always`, which drops the whole index file with
+its drafts).
+
+**Start-up refusals.** `ESCUREL_MIRROR_REMOTE` is refused at start with a
+lane other than `fs`, the DuckLake index, `ESCUREL_REBUILD_INDEX_ON_BOOT=always`,
+without a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`), or with
+`ESCUREL_WRITE_ACL` other than `enforce`.
+
+Also not built yet: the store clients and their codecs, the sync job that
+turns direct edits into proposals (it will save observations without the
+gate), deletion checks, the ownership marker and the start check.
 
 ## Instance backends — storage & indexing
 
