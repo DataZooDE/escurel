@@ -150,6 +150,23 @@ pub(crate) async fn write_page<'g>(
         let written = indexer.update_page_as(page_id, content, principal).await;
         return (guard, written);
     };
+    // A promotion decides a draft that must still be open: a discard that
+    // ran before this write took the gate wins, and the write is refused.
+    // (While the write holds the page, a discard is refused instead:
+    // `Mirror::draft_in_flight`.)
+    if let Some(d) = &draft {
+        match indexer.get_draft(&d.draft.draft_id).await {
+            Ok(Some(now)) if now.status == "open" => {}
+            Ok(_) => {
+                let refused = mirror.remote_key_of(page_id).map_or_else(
+                    || IndexerError::Store(StoreError::Io(std::io::Error::other("not mirrored"))),
+                    |key| IndexerError::Store(StoreError::Changed(key)),
+                );
+                return (guard, Err(refused));
+            }
+            Err(e) => return (guard, Err(e)),
+        }
+    }
     // Everything that can refuse the bytes, before the reservation.
     let prepared = match indexer.prepare_page(page_id, content).await {
         Ok(p) => p,
@@ -206,8 +223,17 @@ pub(crate) fn recover_pending(state: &crate::server::AppState) {
     let Some(mirror) = state.mirror.as_ref() else {
         return;
     };
-    if state.indexer.is_none() || mirror.pending_count() == 0 {
+    if state.indexer.is_none() {
         return;
+    }
+    match mirror.pending_count() {
+        Ok(0) => return,
+        Ok(_) => {}
+        // Run recovery anyway: it reads the same journal and reports the
+        // error itself; a sweep that silently stopped would hide it.
+        Err(e) => {
+            tracing::warn!(error = %e, "mirror: the journal cannot be counted; running recovery");
+        }
     }
     if state.mirror_sweep.swap(true, Ordering::SeqCst) {
         return; // the previous tick's recovery still runs

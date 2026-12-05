@@ -27,8 +27,8 @@ pub enum KeyError {
     InvalidTenant(String),
 
     #[error(
-        "path must be relative (no leading `/`) and contain no `.` / `..` segments \
-         or backslashes: {0:?}"
+        "path must be relative (no leading `/`) and contain no `.` / `..` or empty \
+         segments (only a trailing `/` on a prefix) or backslashes: {0:?}"
     )]
     InvalidPath(String),
 }
@@ -42,9 +42,11 @@ impl Key {
     /// Returns [`KeyError::InvalidTenant`] when `tenant` is empty,
     /// contains a path separator, or equals `.` / `..`. Returns
     /// [`KeyError::InvalidPath`] when `path` is absolute (leading
-    /// `/`), contains a backslash, or contains a `.` / `..` segment.
-    /// Empty `path` is allowed — it represents the full-tenant
-    /// prefix used by `list`.
+    /// `/`), contains a backslash, a `.` / `..` segment, or an empty
+    /// segment (`a//b`): the filesystem resolves `a//b` to `a/b`, so
+    /// an empty segment would be a second name for another key. One
+    /// trailing `/` is allowed, for a `list` prefix. Empty `path` is
+    /// allowed — it represents the full-tenant prefix used by `list`.
     pub fn new(tenant: impl Into<String>, path: impl Into<String>) -> Result<Self, KeyError> {
         let tenant = tenant.into();
         let path = path.into();
@@ -99,8 +101,10 @@ fn validate_path(path: &str) -> Result<(), KeyError> {
     if path.is_empty() {
         return Ok(());
     }
-    for segment in path.split('/') {
-        if segment == "." || segment == ".." {
+    // One trailing `/` marks a prefix; every other segment must be a name.
+    let body = path.strip_suffix('/').unwrap_or(path);
+    for segment in body.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
             return Err(KeyError::InvalidPath(path.to_owned()));
         }
     }

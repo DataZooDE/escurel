@@ -19,7 +19,12 @@
 //!   reservation is left behind;
 //! * a killed `promote_draft` leaves its draft open when the write never
 //!   reached the remote store, and closed as promoted when recovery finishes
-//!   the write: the draft decision is part of the finalise step.
+//!   the write: the draft decision is part of the finalise step;
+//! * a killed `close_session` commit is finished by recovery like any other
+//!   write of the page.
+//!
+//! A mirror refuses to start without a token verifier and an enforced write
+//! ACL, so every server here verifies bearers from an in-process issuer.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -27,9 +32,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use escurel_mirror::{FileState, Mirror, MirrorOptions, MirrorScope, Stage};
 use escurel_storage::Key;
 use escurel_storage::remote::fake::FakeRemoteStore;
+use escurel_test_support::ExtraIssuer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -50,13 +57,33 @@ fn sha(s: &str) -> String {
 struct Dirs {
     data: TempDir,
     remote: TempDir,
+    issuer: ExtraIssuer,
+}
+
+/// A running gateway: its base URL and a bearer it accepts.
+#[derive(Clone)]
+struct Gw {
+    url: String,
+    token: String,
+    /// A second person's bearer: a promotion is never one's own review.
+    reviewer: String,
+}
+
+impl Gw {
+    fn as_reviewer(&self) -> Self {
+        Self {
+            token: self.reviewer.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 impl Dirs {
-    fn new() -> Self {
+    async fn new() -> Self {
         let d = Self {
             data: TempDir::new().unwrap(),
             remote: TempDir::new().unwrap(),
+            issuer: ExtraIssuer::start().await,
         };
         let skills = d.tenant().join("markdown/skills");
         std::fs::create_dir_all(&skills).unwrap();
@@ -96,7 +123,7 @@ impl Dirs {
 
 // The child is handed back to the caller, which reaps it in `sigkill` / `sigterm`.
 #[allow(clippy::zombie_processes)]
-fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, String) {
+fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, Gw) {
     use assert_cmd::cargo::CommandCargoExt as _;
     let mut cmd = Command::cargo_bin("escurel-server").expect("locate escurel-server");
     cmd.env("ESCUREL_SERVER_DATA_DIR", dirs.data.path())
@@ -106,6 +133,9 @@ fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, String) {
         .env("ESCUREL_MIRROR_REMOTE", "fake")
         .env("ESCUREL_MIRROR_KINDS", "customer")
         .env("ESCUREL_MIRROR_FAKE_DIR", dirs.remote.path())
+        .env("ESCUREL_AUTH_OIDC_ISSUER", dirs.issuer.issuer_url())
+        .env("ESCUREL_AUTH_JWKS_URI", dirs.issuer.jwks_url())
+        .env("ESCUREL_WRITE_ACL", "enforce")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(step) = hold {
@@ -129,7 +159,20 @@ fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, String) {
                     sink.clear();
                 }
             });
-            return (child, format!("http://{rest}"));
+            // An administrator: the write ACL is enforced, and these tests
+            // are about recovery, not about who may write the page.
+            let mint = |subject: &str| {
+                dirs.issuer
+                    .mint(TENANT, subject, &["escurel"], "roles", &["escurel:admin"])
+            };
+            return (
+                child,
+                Gw {
+                    url: format!("http://{rest}"),
+                    token: mint("test-writer"),
+                    reviewer: mint("test-reviewer"),
+                },
+            );
         }
     }
 }
@@ -146,7 +189,7 @@ fn sigterm(mut child: Child) {
     let _ = child.wait();
 }
 
-async fn update(base: &str, content: &str, base_sha: Option<&str>) -> Result<Value, String> {
+async fn update(base: &Gw, content: &str, base_sha: Option<&str>) -> Result<Value, String> {
     let mut args = json!({ "page_id": PAGE, "content": content });
     if let Some(b) = base_sha {
         args["base_sha256"] = json!(b);
@@ -155,9 +198,10 @@ async fn update(base: &str, content: &str, base_sha: Option<&str>) -> Result<Val
 }
 
 /// `tools/call` of `name`; `Ok` when the result says `ok: true`.
-async fn tool(base: &str, name: &str, args: Value) -> Result<Value, String> {
+async fn tool(base: &Gw, name: &str, args: Value) -> Result<Value, String> {
     let resp = reqwest::Client::new()
-        .post(format!("{base}/mcp"))
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": name, "arguments": args },
@@ -175,9 +219,10 @@ async fn tool(base: &str, name: &str, args: Value) -> Result<Value, String> {
 }
 
 /// The status of draft `id` (`open`, `promoted`, ...).
-async fn draft_status(base: &str, id: &str) -> String {
+async fn draft_status(base: &Gw, id: &str) -> String {
     let body: Value = reqwest::Client::new()
-        .post(format!("{base}/mcp"))
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "get_draft", "arguments": { "draft_id": id } },
@@ -194,9 +239,10 @@ async fn draft_status(base: &str, id: &str) -> String {
         .to_owned()
 }
 
-async fn expand_sha(base: &str) -> Option<String> {
+async fn expand_sha(base: &Gw) -> Option<String> {
     let body: Value = reqwest::Client::new()
-        .post(format!("{base}/mcp"))
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "expand", "arguments": { "page_id": PAGE } },
@@ -226,6 +272,52 @@ enum Via {
     UpdatePage,
     /// `promote_draft` of a draft made in the same process just before.
     PromoteDraft,
+    /// `close_session` with a commit of a session opened and edited in the
+    /// same process just before.
+    CloseSession,
+}
+
+/// Open a session on the page and replace its text with `text`, as a peer of
+/// the session's snapshot. Returns the session id.
+async fn edit_in_session(base: &Gw, text: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let opened = tool(base, "open_session", json!({ "page_id": PAGE }))
+        .await
+        .or_else(|e| {
+            // `open_session` answers without an `ok` field.
+            serde_json::from_str::<Value>(&e).map_err(|_| e)
+        })
+        .unwrap();
+    let out = &opened["result"]["structuredContent"];
+    let session = out["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open_session: {opened}"))
+        .to_owned();
+    let doc = loro::LoroDoc::new();
+    doc.import(
+        &b64.decode(out["snapshot"].as_str().expect("snapshot"))
+            .unwrap(),
+    )
+    .unwrap();
+    let vv = doc.oplog_vv();
+    let body = doc.get_text("body");
+    let len = body.len_unicode();
+    if len > 0 {
+        body.delete(0, len).unwrap();
+    }
+    body.insert(0, text).unwrap();
+    doc.commit();
+    let op = doc.export(loro::ExportMode::updates(&vv)).unwrap();
+    let applied = tool(
+        base,
+        "apply_op",
+        json!({ "session": session, "op": b64.encode(op) }),
+    )
+    .await
+    .or_else(|e| serde_json::from_str::<Value>(&e).map_err(|_| e))
+    .unwrap();
+    assert!(applied.get("error").is_none(), "apply_op: {applied}");
+    session
 }
 
 /// One round. `existing`: the killed write replaces a page written cleanly
@@ -236,7 +328,7 @@ async fn round(step: &str, existing: bool, expect: Expect) {
 
 async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
     let started = Instant::now();
-    let dirs = Dirs::new();
+    let dirs = Dirs::new().await;
     let one = customer("one");
     let two = customer("two");
     if existing {
@@ -249,8 +341,12 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
     // The write that dies.
     let (server, base) = spawn_server(&dirs, Some(step));
     let base_sha = previous.map(sha);
+    let session = match via {
+        Via::CloseSession => Some(edit_in_session(&base, &two).await),
+        _ => None,
+    };
     let draft = match via {
-        Via::UpdatePage => None,
+        Via::UpdatePage | Via::CloseSession => None,
         Via::PromoteDraft => {
             let mut args = json!({ "target_page_id": PAGE, "content": two });
             if let Some(b) = &base_sha {
@@ -272,9 +368,24 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
         let two = two.clone();
         let draft = draft.clone();
         tokio::spawn(async move {
-            match draft {
-                Some(id) => tool(&base, "promote_draft", json!({ "draft_id": id })).await,
-                None => update(&base, &two, base_sha.as_deref()).await,
+            match (draft, session) {
+                (Some(id), _) => {
+                    tool(
+                        &base.as_reviewer(),
+                        "promote_draft",
+                        json!({ "draft_id": id }),
+                    )
+                    .await
+                }
+                (None, Some(session)) => {
+                    tool(
+                        &base,
+                        "close_session",
+                        json!({ "session": session, "commit": true }),
+                    )
+                    .await
+                }
+                (None, None) => update(&base, &two, base_sha.as_deref()).await,
             }
         })
     };
@@ -284,6 +395,10 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
             started.elapsed() < Duration::from_secs(120),
             "[{step}] never reached the hold"
         );
+        if write.is_finished() {
+            let answered = write.await.unwrap();
+            panic!("[{step}] the write answered before it reached the hold: {answered:?}");
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     sigkill(server);
@@ -378,6 +493,7 @@ async fn a_sigkill_at_each_step_of_a_mirrored_write_is_recovered_on_restart() {
 async fn a_sigkill_during_a_mirrored_promotion_is_recovered_with_its_draft_decision() {
     for (step, expect) in [
         ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
         ("remote-after-apply", Expect::New),
         ("after-remote", Expect::New),
         ("after-working-copy", Expect::New),
@@ -385,6 +501,18 @@ async fn a_sigkill_during_a_mirrored_promotion_is_recovered_with_its_draft_decis
         round_via(step, true, expect, Via::PromoteDraft).await;
     }
     round_via("remote-after-apply", false, Expect::New, Via::PromoteDraft).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_during_a_mirrored_session_commit_is_recovered_on_restart() {
+    round_via(
+        "remote-before-apply",
+        true,
+        Expect::Previous,
+        Via::CloseSession,
+    )
+    .await;
+    round_via("remote-after-apply", true, Expect::New, Via::CloseSession).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

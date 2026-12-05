@@ -51,6 +51,9 @@ pub struct RemoteMeta {
     pub version: RemoteVersion,
     /// Lower-case hex SHA-256 of the version's bytes.
     pub sha256: String,
+    /// The version's size in bytes, as the store reports it, so that a
+    /// caller can refuse to read a version above its limit.
+    pub size: u64,
     /// Who saved this version, as the store names them; `None` when the store
     /// recorded no author.
     pub editor: Option<String>,

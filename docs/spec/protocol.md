@@ -1730,7 +1730,7 @@ succeed. Codes in use:
 | `already_assigned` | `-32602` | no | another worker won the `assign_event` CAS |
 | `store_changed` | `-32000` | no | a page write's lane store refused a conditional write because the stored value moved, the remote store mirror holds a newer or undecided version of the page, or another write of the page is in flight to it (the message names the pending operation); read again and decide again |
 | `store_unsequenced` | `-32000` | no | the page is mirrored to a remote store and this operation does not yet write through the mirror's write sequence; nothing was written |
-| `store_unavailable` | `-32000` | **yes** | a page write's lane store (or the remote store a mirrored page is written to) could not be reached (a transient failure outlasted the retry budget); nothing was written to the index; retry the same call later |
+| `store_unavailable` | `-32000` | **yes** | a page write's lane store (or the remote store a mirrored page is written to) could not be reached (a transient failure outlasted the retry budget); the working copy and the index were not written. For a page mirrored to a remote store the write **may still land**: the remote store may have applied it without answering, or apply it late, and the gateway then finishes it (the page shows the new bytes). Read the page again before retrying: if it already holds your bytes, the write landed; a retry on the old base then answers `store_changed` |
 
 Errors without `data` are unclassified internal faults; treat as
 non-retryable server errors. New codes are additive.

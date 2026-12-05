@@ -45,7 +45,30 @@ Added:
   decision. `escurel-mirror` answers a typed `MirrorError`; `Mirror::put_original` is removed until the upload
   step needs it. The fake remote store gains late commits and hanging reads.
 
+- **Remote store mirror: recovery never moves a page backwards, and other review findings.** Journal entry
+  ids are never reused; a recovery claims an entry only while its journal row is still the one it listed, and
+  releases the claim when it ends or is dropped, so a page is no longer left reserved for a finished write and
+  no other write's entry is settled by mistake. Recovery finalises an entry only while the ledger stands at
+  the entry's base or already at its result, otherwise it abandons the entry as overtaken; a late landing
+  holds its page from before its finalise until it succeeds. A write whose future is dropped (a client that
+  disconnects) hands its entry to recovery instead of keeping the page reserved until a restart. Values the
+  release does not know in the ledger or journal fail closed (an unknown file state reads as `problem`; an
+  unknown stage, operation or editors list is an error). Observations are keyed by page and remote file id and
+  written through unique temporaries, and saved before the write gate is taken. `RemoteMeta` gains `size`;
+  a version above `ESCUREL_MIRROR_MAX_FILE_BYTES` (default 8 MiB) is not read and its page becomes `problem`.
+  A create that finds someone else's file records a `problem` ledger row. While a promotion is in its remote
+  step, `discard_draft` / `discard_changeset` of that draft answer `store_changed`, and a promotion of a draft
+  discarded before it reserved is refused. `tenant_import` and `migrate_kind --apply` check the tenant before
+  the mirror refusal.
+
 Changed:
+- **A remote store mirror needs a token verifier and an enforced write ACL.** `ESCUREL_MIRROR_REMOTE` is
+  refused at start without `ESCUREL_AUTH_OIDC_ISSUER` or with `ESCUREL_WRITE_ACL` other than `enforce`.
+- **`store_unavailable` on a mirrored page may still land.** The write's outcome may be unknown, or it may
+  land late and be finished by recovery; read the page again before retrying (`docs/spec/protocol.md`).
+- **Storage keys refuse empty path segments.** `Key::new` refuses `a//b` (only a trailing `/` on a list
+  prefix is allowed): the filesystem resolves it to `a/b`, a second name for another key. The sequencing guard
+  also refuses a key that resolves to a mirrored key (a trailing `/`).
 - **`purge_page` answers typed store errors.** In hosted mode too, a lane store failure during `purge_page` now
   answers `-32000` with `data.code` `store_changed` / `store_unavailable` (and `store_unsequenced` for a
   mirrored page) instead of an unclassified `-32603`.

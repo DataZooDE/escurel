@@ -111,13 +111,19 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_REMOTE",
         component: "Server",
         default: "—",
-        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index and `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`",
+        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_KINDS",
         component: "Server",
         default: "—",
         doc: "comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE`",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_MAX_FILE_BYTES",
+        component: "Server",
+        default: "8388608",
+        doc: "a remote file version larger than this many bytes is not read; its page is recorded as a problem (`ESCUREL_MIRROR_REMOTE`)",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_FAKE_DIR",
