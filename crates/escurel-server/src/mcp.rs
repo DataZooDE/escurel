@@ -2685,6 +2685,7 @@ async fn tool_close_session(
                 &page_id,
                 &body,
                 tools_write::stamped_principal(subject),
+                None,
             )
             .await;
             written.map_err(|e| tools_write::write_error("close_session write-through", &e))?;

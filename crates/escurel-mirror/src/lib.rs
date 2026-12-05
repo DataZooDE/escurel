@@ -7,17 +7,25 @@
 //! 1. **Reserve**, under the caller's write gate: the caller has done all its
 //!    checks (and the embedding) on the final bytes. The mirror checks the
 //!    ledger, writes the journal entry with the full bytes and reserves the
-//!    page. The gate is released.
+//!    page for that entry. The gate is released.
 //! 2. **Remote**, with no lock held: the conditional write, expecting the
 //!    version that belongs to the page the caller's write was checked against.
-//! 3. **Finalise**, under the gate again: the working copy, the ledger, the
-//!    journal entry closed, the reservation released.
+//! 3. **Finalise**, under the gate again: the working copy, the draft
+//!    decision, the ledger, the journal entry closed, the entry's reservation
+//!    released.
 //!
 //! A crash anywhere leaves a journal entry that [`Mirror::recover`] finishes or
 //! abandons by looking at the remote file's versions. See
 //! `docs/spec/storage.md` §"Remote store mirror".
+//!
+//! **Who may act on an entry.** A reservation belongs to one journal entry.
+//! While the call that reserved it runs (reserve to finalise or abandon), the
+//! entry is *live* and only that call settles it. Recovery takes an entry only
+//! when no live call owns it, claims it so that two recoveries never settle it
+//! twice, and reads the journal row again under the gate before it finalises
+//! or abandons. Releasing drops a reservation only if the entry owns it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -31,10 +39,12 @@ use escurel_storage::{Key, RemoteMeta, RemoteRef, RemoteStore, StoreError};
 use tokio::sync::MutexGuard;
 
 mod db;
+mod error;
 mod observations;
 mod scope;
 
 pub use db::{FileState, JournalEntry, LedgerEntry, Operation, Stage};
+pub use error::MirrorError;
 pub use observations::{Observation, Observations};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
 
@@ -51,14 +61,16 @@ pub const MIRROR_DIR: &str = "mirror";
 #[derive(Debug, Clone)]
 pub struct MirrorOptions {
     /// One remote call may take this long; then it counts as unavailable
-    /// (and possibly applied).
+    /// (and possibly applied). Reading a write's outcome (the versions) is
+    /// bounded by the same time as a whole.
     pub remote_timeout: Duration,
     /// How long a write keeps retrying a store that refused for now
     /// (unavailable, throttled) when the write provably did not land.
     pub retry_budget: Duration,
     /// First wait between such retries; doubles each time.
     pub retry_backoff: Duration,
-    /// How long an abandoned journal entry is kept.
+    /// How long an abandoned journal entry is kept, and watched for a late
+    /// landing.
     pub abandoned_keep: Duration,
 }
 
@@ -80,7 +92,8 @@ pub enum MirrorStep {
     Reserved,
     /// The remote store confirmed the write; the working copy is unchanged.
     RemoteDone,
-    /// The working copy holds the new bytes; the ledger does not yet.
+    /// The working copy holds the new bytes; the draft decision and the
+    /// ledger do not yet.
     WorkingCopyApplied,
 }
 
@@ -124,6 +137,16 @@ pub trait WorkingCopy: Send + Sync {
         content: &str,
         principal: Option<&str>,
     ) -> Result<(), WorkingCopyError>;
+
+    /// Record the draft decision `entry` carries (`draft_id`, `draft_sha256`,
+    /// `reviewer`, `reason`, `operation`), after [`Self::apply`] and before
+    /// the journal entry is closed. Called only for an entry with a draft.
+    /// Idempotent: recovery may call it for a decision already recorded. The
+    /// default records nothing.
+    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let _ = entry;
+        Ok(())
+    }
 }
 
 /// One write of a mirrored page.
@@ -137,10 +160,14 @@ pub struct WriteRequest<'a> {
     /// ledger's version of exactly this page; a ledger that holds something
     /// else answers *changed*.
     pub base_sha256: Option<&'a str>,
-    /// `Update` for a plain write; `Create` is chosen when the page has no
-    /// ledger row.
+    /// `Update` for a plain write, `Accept` / `AcceptWithChanges` for a
+    /// promoted draft. Whether the remote store creates or replaces the file
+    /// follows from the ledger; a plain write of a page without a ledger row
+    /// is journalled as `Create`.
     pub operation: Option<Operation>,
     pub principal: Option<&'a str>,
+    /// The draft this write decides, with the hash of the draft's content the
+    /// reviewer accepted.
     pub draft_id: Option<&'a str>,
     pub draft_sha256: Option<&'a str>,
     pub reviewer: Option<&'a str>,
@@ -150,26 +177,22 @@ pub struct WriteRequest<'a> {
 
 /// A reserved write: the journal entry and the remote file it targets.
 #[derive(Debug, Clone)]
-pub struct Ticket {
+pub(crate) struct Ticket {
     entry: JournalEntry,
     key: Key,
 }
 
-impl Ticket {
-    #[must_use]
-    pub fn page_id(&self) -> &str {
-        &self.entry.page_id
-    }
-
-    #[must_use]
-    pub fn entry(&self) -> &JournalEntry {
-        &self.entry
-    }
+/// What the remote file holds instead of our write.
+#[derive(Debug)]
+pub(crate) struct Overtaken {
+    head: Option<RemoteMeta>,
+    head_body: Option<Bytes>,
+    later: Vec<RemoteMeta>,
 }
 
 /// How the remote step ended.
 #[derive(Debug)]
-pub enum RemoteOutcome {
+pub(crate) enum RemoteOutcome {
     /// Our bytes are in the remote store as `ours`; `later` are versions
     /// someone saved on top since (empty on the normal path).
     Written {
@@ -178,8 +201,12 @@ pub enum RemoteOutcome {
         head_body: Option<Bytes>,
     },
     /// Nothing was written (precondition failed, or the store refused and the
-    /// write provably did not land). The entry is abandoned.
-    Refused(StoreError),
+    /// write provably did not land). The entry is abandoned; `overtaken` is
+    /// what the remote file holds instead, when it could be read.
+    Refused {
+        error: StoreError,
+        overtaken: Option<Overtaken>,
+    },
     /// The store could not tell whether the write landed. The entry and the
     /// reservation stay until [`Mirror::recover`] can tell.
     Unknown(StoreError),
@@ -206,11 +233,26 @@ enum Resolution {
     /// create): our write did not land.
     NotWritten,
     /// Something else is there: someone else's version, a gap, a gone file.
-    Overtaken {
-        head: Option<RemoteMeta>,
-        head_body: Option<Bytes>,
-        later: Vec<RemoteMeta>,
-    },
+    Overtaken(Overtaken),
+}
+
+/// The entry that holds a page's reservation.
+#[derive(Debug, Clone)]
+struct Owner {
+    entry_id: i64,
+    /// What a competing writer is told (`update`, `accept`, `recovery`, ...).
+    operation: String,
+    /// The call that reserved the page still runs and settles the entry
+    /// itself; recovery leaves it alone.
+    live: bool,
+}
+
+#[derive(Debug, Default)]
+struct Owners {
+    /// By page id.
+    pages: HashMap<String, Owner>,
+    /// Entries a recovery is working on.
+    claimed: HashSet<i64>,
 }
 
 /// See the crate documentation.
@@ -220,7 +262,7 @@ pub struct Mirror {
     remote: Arc<dyn RemoteStore>,
     db: MirrorDb,
     observations: Observations,
-    reservations: Mutex<HashMap<String, String>>,
+    owners: Mutex<Owners>,
     options: MirrorOptions,
     hook: Option<StepHook>,
 }
@@ -241,7 +283,7 @@ impl Mirror {
         scope: MirrorScope,
         remote: Arc<dyn RemoteStore>,
         options: MirrorOptions,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<Self, MirrorError> {
         let dir = tenant_dir.join(MIRROR_DIR);
         let db = MirrorDb::open(&dir.join("mirror.duckdb"))?;
         Ok(Self {
@@ -250,7 +292,7 @@ impl Mirror {
             remote,
             db,
             observations: Observations::new(dir.join("observations")),
-            reservations: Mutex::new(HashMap::new()),
+            owners: Mutex::new(Owners::default()),
             options,
             hook: None,
         })
@@ -289,7 +331,7 @@ impl Mirror {
     /// # Errors
     ///
     /// The ledger cannot be read.
-    pub fn ledger_entry(&self, page_id: &str) -> Result<Option<LedgerEntry>, StoreError> {
+    pub fn ledger_entry(&self, page_id: &str) -> Result<Option<LedgerEntry>, MirrorError> {
         self.db.ledger_get(page_id)
     }
 
@@ -298,7 +340,7 @@ impl Mirror {
     /// # Errors
     ///
     /// The ledger cannot be read.
-    pub fn ledger(&self) -> Result<Vec<LedgerEntry>, StoreError> {
+    pub fn ledger(&self) -> Result<Vec<LedgerEntry>, MirrorError> {
         self.db.ledger_all()
     }
 
@@ -307,16 +349,23 @@ impl Mirror {
     /// # Errors
     ///
     /// The journal cannot be read.
-    pub fn journal(&self) -> Result<Vec<JournalEntry>, StoreError> {
+    pub fn journal(&self) -> Result<Vec<JournalEntry>, MirrorError> {
         self.db.journal_all()
     }
 
-    /// Journal entries that are neither finished nor abandoned.
+    /// How many journal entries [`Self::recover`] has to look at: the
+    /// unfinished ones (a live write's included) and the abandoned ones that
+    /// may still land late. A count query; no bytes are read.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.db.journal_all().map_or(0, |j| {
-            j.iter().filter(|e| e.stage != Stage::Abandoned).count()
-        })
+        self.db
+            .journal_recoverable_count(self.keep_cutoff())
+            .unwrap_or(0)
+    }
+
+    fn keep_cutoff(&self) -> i64 {
+        let keep_ms = i64::try_from(self.options.abandoned_keep.as_millis()).unwrap_or(i64::MAX);
+        now_ms().saturating_sub(keep_ms)
     }
 
     async fn step(&self, step: MirrorStep) {
@@ -325,16 +374,76 @@ impl Mirror {
         }
     }
 
-    fn remote_key(&self, remote_path: &str) -> Result<Key, StoreError> {
+    fn remote_key(&self, remote_path: &str) -> Result<Key, MirrorError> {
         Key::new(self.tenant.clone(), remote_path.to_owned())
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+            .map_err(|e| MirrorError::NotMirrored(format!("{remote_path}: {e}")))
     }
 
-    fn release(&self, page_id: &str) {
-        self.reservations
+    fn owners(&self) -> std::sync::MutexGuard<'_, Owners> {
+        self.owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(page_id);
+    }
+
+    /// Drop the page's reservation if `entry` holds it.
+    fn release(&self, entry: &JournalEntry) {
+        let mut owners = self.owners();
+        if owners
+            .pages
+            .get(&entry.page_id)
+            .is_some_and(|o| o.entry_id == entry.entry_id)
+        {
+            owners.pages.remove(&entry.page_id);
+        }
+    }
+
+    /// Keep the page reserved for `entry` until recovery can tell its
+    /// outcome. Never takes a page another entry holds.
+    fn hold_for_recovery(&self, entry: &JournalEntry) {
+        let mut owners = self.owners();
+        let owner = owners
+            .pages
+            .entry(entry.page_id.clone())
+            .or_insert_with(|| Owner {
+                entry_id: entry.entry_id,
+                operation: RECOVERY.to_owned(),
+                live: false,
+            });
+        if owner.entry_id == entry.entry_id {
+            owner.operation = RECOVERY.to_owned();
+            owner.live = false;
+        }
+    }
+
+    /// Claim `entry` for one recovery. Refused while a live call owns it,
+    /// while another entry holds its page, or while another recovery works
+    /// on it. An unfinished entry keeps its page reserved for recovery.
+    fn claim(&self, entry: &JournalEntry) -> bool {
+        let mut owners = self.owners();
+        if owners.claimed.contains(&entry.entry_id) {
+            return false;
+        }
+        if let Some(owner) = owners.pages.get(&entry.page_id)
+            && (owner.entry_id != entry.entry_id || owner.live)
+        {
+            return false;
+        }
+        owners.claimed.insert(entry.entry_id);
+        if entry.stage != Stage::Abandoned {
+            owners
+                .pages
+                .entry(entry.page_id.clone())
+                .or_insert_with(|| Owner {
+                    entry_id: entry.entry_id,
+                    operation: RECOVERY.to_owned(),
+                    live: false,
+                });
+        }
+        true
+    }
+
+    fn unclaim(&self, entry: &JournalEntry) {
+        self.owners().claimed.remove(&entry.entry_id);
     }
 
     /// Step 1. The caller holds its write gate and has checked `req.content`.
@@ -345,42 +454,46 @@ impl Mirror {
     /// * [`StoreError::Changed`]: the ledger does not hold the page the
     ///   caller's write was checked against, or the remote file was edited
     ///   and that edit is undecided.
-    /// * [`StoreError::Io`]: `page_id` is not mirrored, or the journal cannot
-    ///   be written.
-    pub fn reserve(&self, req: &WriteRequest<'_>) -> Result<Ticket, StoreError> {
-        let remote_path = self.scope.remote_path(req.page_id).ok_or_else(|| {
-            StoreError::Io(std::io::Error::other(format!(
-                "{} is not a mirrored page",
-                req.page_id
-            )))
-        })?;
+    /// * [`MirrorError::NotMirrored`], [`MirrorError::Ledger`].
+    pub(crate) fn reserve(&self, req: &WriteRequest<'_>) -> Result<Ticket, MirrorError> {
+        let remote_path = self
+            .scope
+            .remote_path(req.page_id)
+            .ok_or_else(|| MirrorError::NotMirrored(req.page_id.to_owned()))?;
         let key = self.remote_key(&remote_path)?;
-        let mut reservations = self
-            .reservations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(operation) = reservations.get(req.page_id) {
+        let mut owners = self.owners();
+        if let Some(owner) = owners.pages.get(req.page_id) {
             return Err(StoreError::Reserved {
                 key,
-                operation: operation.clone(),
-            });
+                operation: owner.operation.clone(),
+            }
+            .into());
         }
         let row = self.db.ledger_get(req.page_id)?;
+        let plain = req.operation.unwrap_or(Operation::Update);
         let (operation, remote_id, expected_version) = match &row {
             Some(row) => {
                 if row.state != FileState::InStep
                     || req.base_sha256 != Some(row.accepted_sha256.as_str())
                 {
-                    return Err(changed(&key));
+                    return Err(changed(&key).into());
                 }
                 (
-                    req.operation.unwrap_or(Operation::Update),
+                    plain,
                     Some(row.remote_id.clone()),
                     Some(row.write_base.clone()),
                 )
             }
             // No ledger row: the remote store has never held this page.
-            None => (Operation::Create, None, None),
+            None => (
+                if plain == Operation::Update {
+                    Operation::Create
+                } else {
+                    plain
+                },
+                None,
+                None,
+            ),
         };
         // The codec arrives with the store clients; until then the remote
         // form is the canonical form.
@@ -409,7 +522,14 @@ impl Mirror {
             updated_ms: now,
         };
         entry.entry_id = self.db.journal_insert(&entry)?;
-        reservations.insert(req.page_id.to_owned(), operation.as_str().to_owned());
+        owners.pages.insert(
+            req.page_id.to_owned(),
+            Owner {
+                entry_id: entry.entry_id,
+                operation: operation.as_str().to_owned(),
+                live: true,
+            },
+        );
         Ok(Ticket { entry, key })
     }
 
@@ -436,8 +556,31 @@ impl Mirror {
         }
     }
 
+    /// [`Self::resolve`] within [`MirrorOptions::remote_timeout`]: a store
+    /// that does not answer leaves the outcome unknown.
+    async fn resolve_bounded(
+        &self,
+        entry: &JournalEntry,
+        key: &Key,
+    ) -> Result<Resolution, StoreError> {
+        match tokio::time::timeout(self.options.remote_timeout, self.resolve(entry, key)).await {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Unavailable(format!(
+                "remote store did not answer a version read within {:?}",
+                self.options.remote_timeout
+            ))),
+        }
+    }
+
     /// Read the remote file's versions to tell whether `entry` landed.
     async fn resolve(&self, entry: &JournalEntry, key: &Key) -> Result<Resolution, StoreError> {
+        let gone = || {
+            Resolution::Overtaken(Overtaken {
+                head: None,
+                head_body: None,
+                later: Vec::new(),
+            })
+        };
         let file = match &entry.remote_id {
             Some(id) => RemoteRef {
                 key: key.clone(),
@@ -450,13 +593,7 @@ impl Mirror {
         };
         let versions = match self.remote.versions(&file).await {
             Ok(v) => v,
-            Err(StoreError::NotFound(_)) => {
-                return Ok(Resolution::Overtaken {
-                    head: None,
-                    head_body: None,
-                    later: Vec::new(),
-                });
-            }
+            Err(StoreError::NotFound(_)) => return Ok(gone()),
             Err(e) => return Err(e),
         };
         let ours_at = match &entry.expected_version {
@@ -473,23 +610,35 @@ impl Mirror {
             None => None,
         };
         match ours_at {
-            Some(i) if versions[i].sha256 == entry.encoded_sha256 => Ok(Resolution::Ours {
-                ours: versions[i].clone(),
-                later: versions[i + 1..].to_vec(),
-                head_body,
-            }),
-            other => Ok(Resolution::Overtaken {
+            Some(i)
+                if versions
+                    .get(i)
+                    .is_some_and(|v| v.sha256 == entry.encoded_sha256) =>
+            {
+                Ok(Resolution::Ours {
+                    ours: versions[i].clone(),
+                    later: versions[i + 1..].to_vec(),
+                    head_body,
+                })
+            }
+            other => Ok(Resolution::Overtaken(Overtaken {
                 head,
                 head_body,
-                later: other.map_or_else(Vec::new, |i| versions[i..].to_vec()),
-            }),
+                later: other.map_or_else(Vec::new, |i| versions[i.min(versions.len())..].to_vec()),
+            })),
         }
     }
 
     /// Step 2, with no lock held.
-    pub async fn remote_write(&self, ticket: &Ticket) -> RemoteOutcome {
+    ///
+    /// A first attempt refused as changed or gone wrote nothing. Once an
+    /// attempt was unclear (unavailable, timed out), a later *changed* or
+    /// *gone* may be that attempt landing late, so it is resolved by reading
+    /// the versions like any other unclear answer.
+    pub(crate) async fn remote_write(&self, ticket: &Ticket) -> RemoteOutcome {
         let deadline = tokio::time::Instant::now() + self.options.retry_budget;
         let mut backoff = self.options.retry_backoff;
+        let mut unclear_before = false;
         loop {
             let err = match self.write_once(&ticket.entry, &ticket.key).await {
                 Ok(meta) => {
@@ -499,14 +648,41 @@ impl Mirror {
                         head_body: None,
                     };
                 }
-                // 404, 409 and 412 all mean changed or gone: nothing written.
-                Err(StoreError::Changed(_) | StoreError::NotFound(_)) => {
-                    return RemoteOutcome::Refused(changed(&ticket.key));
-                }
                 Err(e) => e,
             };
+            // 404, 409 and 412 all mean changed or gone: nothing written.
+            let refused =
+                matches!(err, StoreError::Changed(_) | StoreError::NotFound(_)) && !unclear_before;
+            unclear_before = true;
+            let resolution = self.resolve_bounded(&ticket.entry, &ticket.key).await;
+            if refused {
+                // Nothing of ours is there; read what is, so the direct edit
+                // is recorded. Our bytes "directly after" the base without
+                // our write are someone else's identical save.
+                let overtaken = match resolution {
+                    Ok(Resolution::Overtaken(o)) => Some(o),
+                    Ok(Resolution::Ours {
+                        ours,
+                        mut later,
+                        head_body,
+                    }) => {
+                        let head = later.last().cloned().unwrap_or_else(|| ours.clone());
+                        later.insert(0, ours);
+                        Some(Overtaken {
+                            head: Some(head),
+                            head_body,
+                            later,
+                        })
+                    }
+                    Ok(Resolution::NotWritten) | Err(_) => None,
+                };
+                return RemoteOutcome::Refused {
+                    error: changed(&ticket.key),
+                    overtaken,
+                };
+            }
             // Anything else may have landed: look before deciding.
-            match self.resolve(&ticket.entry, &ticket.key).await {
+            match resolution {
                 Ok(Resolution::Ours {
                     ours,
                     later,
@@ -518,15 +694,21 @@ impl Mirror {
                         head_body,
                     };
                 }
-                Ok(Resolution::Overtaken { .. }) => {
-                    return RemoteOutcome::Refused(changed(&ticket.key));
+                Ok(Resolution::Overtaken(o)) => {
+                    return RemoteOutcome::Refused {
+                        error: changed(&ticket.key),
+                        overtaken: Some(o),
+                    };
                 }
                 Ok(Resolution::NotWritten) => {
                     if tokio::time::Instant::now() + backoff >= deadline {
-                        return RemoteOutcome::Refused(match err {
-                            StoreError::Unavailable(_) => err,
-                            other => StoreError::Unavailable(other.to_string()),
-                        });
+                        return RemoteOutcome::Refused {
+                            error: match err {
+                                StoreError::Unavailable(_) => err,
+                                other => StoreError::Unavailable(other.to_string()),
+                            },
+                            overtaken: None,
+                        };
                     }
                     tracing::info!(page_id = %ticket.entry.page_id, error = %err, "remote write refused for now; retrying");
                     tokio::time::sleep(backoff).await;
@@ -547,7 +729,8 @@ impl Mirror {
         }
     }
 
-    /// Step 3, under the gate: the working copy, the ledger, the journal.
+    /// Step 3, under the gate: the working copy, the draft decision, the
+    /// ledger, the journal.
     async fn finalise_entry(
         &self,
         entry: &JournalEntry,
@@ -555,29 +738,25 @@ impl Mirror {
         later: &[RemoteMeta],
         head_body: Option<&Bytes>,
         wc: &dyn WorkingCopy,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), MirrorError> {
         self.db.journal_set_stage(
             entry.entry_id,
             Stage::RemoteDone,
             Some((&ours.file.id, &ours.version)),
         )?;
-        let ledger_id = if entry.operation == Operation::Original {
-            format!("{}#{}", entry.page_id, ours.file.id)
-        } else {
-            let content = String::from_utf8_lossy(&entry.canonical).into_owned();
-            escurel_storage::sequenced::sequenced(
-                &entry.page_id,
-                wc.apply(&entry.page_id, &content, entry.principal.as_deref()),
-            )
-            .await
-            .map_err(|e| {
-                StoreError::Io(std::io::Error::other(format!(
-                    "the remote store holds the write, the working copy failed: {e}"
-                )))
+        let content = String::from_utf8_lossy(&entry.canonical).into_owned();
+        escurel_storage::sequenced::sequenced(
+            &entry.page_id,
+            wc.apply(&entry.page_id, &content, entry.principal.as_deref()),
+        )
+        .await
+        .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
+        self.step(MirrorStep::WorkingCopyApplied).await;
+        if entry.draft_id.is_some() {
+            wc.decide(entry).await.map_err(|e| {
+                MirrorError::WorkingCopy(format!("the draft decision could not be recorded: {e}"))
             })?;
-            self.step(MirrorStep::WorkingCopyApplied).await;
-            entry.page_id.clone()
-        };
+        }
         let head = later.last().unwrap_or(ours);
         if !later.is_empty()
             && let Some(body) = head_body
@@ -586,7 +765,7 @@ impl Mirror {
                 .save(&entry.page_id, &head.version, body)?;
         }
         self.db.ledger_upsert(&LedgerEntry {
-            page_id: ledger_id,
+            page_id: entry.page_id.clone(),
             remote_id: ours.file.id.clone(),
             remote_path: ours.file.key.path().to_owned(),
             accepted_sha256: sha256_hex(&entry.canonical),
@@ -605,45 +784,57 @@ impl Mirror {
             updated_ms: now_ms(),
         })?;
         self.db.journal_delete(entry.entry_id)?;
-        self.release(&entry.page_id);
+        self.release(entry);
         Ok(())
     }
 
-    /// Give up on `entry`: nothing of it is in the remote store.
-    fn abandon_entry(&self, entry: &JournalEntry) -> Result<(), StoreError> {
+    /// Give up on `entry`: nothing of it is in the remote store now.
+    /// `overtaken_by` is the version that took its place (empty strings when
+    /// the file is gone); `None` keeps the entry watched for a late landing.
+    fn abandon_entry(
+        &self,
+        entry: &JournalEntry,
+        overtaken_by: Option<(&str, &str)>,
+    ) -> Result<(), MirrorError> {
         self.db
-            .journal_set_stage(entry.entry_id, Stage::Abandoned, None)?;
-        self.release(&entry.page_id);
+            .journal_set_stage(entry.entry_id, Stage::Abandoned, overtaken_by)?;
+        self.release(entry);
         Ok(())
     }
 
     /// The remote file holds someone else's version: record it as observed (a
-    /// direct edit, which locks the page until it is decided).
-    fn note_overtaken(
-        &self,
-        entry: &JournalEntry,
-        head: Option<&RemoteMeta>,
-        head_body: Option<&Bytes>,
-        later: &[RemoteMeta],
-    ) -> Result<(), StoreError> {
-        let (Some(head), Some(body)) = (head, head_body) else {
+    /// direct edit, which locks the page until it is decided). Only while the
+    /// ledger still stands at the version `entry` expected.
+    fn note_overtaken(&self, entry: &JournalEntry, o: &Overtaken) -> Result<(), MirrorError> {
+        let (Some(head), Some(body)) = (&o.head, &o.head_body) else {
             return Ok(());
         };
         self.observations
             .save(&entry.page_id, &head.version, body)?;
         if let Some(mut row) = self.db.ledger_get(&entry.page_id)?
             && row.remote_id == head.file.id
+            && entry.expected_version.as_deref() == Some(row.write_base.as_str())
             && row.observed_version != head.version
         {
             row.observed_version = head.version.clone();
             row.observed_sha256 = head.sha256.clone();
-            row.editors = later.iter().filter_map(|v| v.editor.clone()).collect();
-            row.editors_complete = !later.is_empty() && later.iter().all(|v| v.editor.is_some());
+            row.editors = o.later.iter().filter_map(|v| v.editor.clone()).collect();
+            row.editors_complete =
+                !o.later.is_empty() && o.later.iter().all(|v| v.editor.is_some());
             row.state = FileState::Edited;
             row.updated_ms = now_ms();
             self.db.ledger_upsert(&row)?;
         }
         Ok(())
+    }
+
+    /// [`Self::abandon_entry`] for a write the remote file moved past.
+    fn abandon_overtaken(&self, entry: &JournalEntry, o: &Overtaken) -> Result<(), MirrorError> {
+        let by = o
+            .head
+            .as_ref()
+            .map_or(("", ""), |h| (h.file.id.as_str(), h.version.as_str()));
+        self.abandon_entry(entry, Some(by))
     }
 
     /// The whole sequence for one page write. `guard` is the caller's held
@@ -655,32 +846,36 @@ impl Mirror {
         guard: MutexGuard<'g, ()>,
         req: &WriteRequest<'_>,
         wc: &dyn WorkingCopy,
-    ) -> (MutexGuard<'g, ()>, Result<RemoteMeta, StoreError>) {
-        let (guard, reserved) = match self.reserve(req) {
+    ) -> (MutexGuard<'g, ()>, Result<RemoteMeta, MirrorError>) {
+        let is_recovery = |r: &Result<Ticket, MirrorError>| matches!(r, Err(MirrorError::Store(StoreError::Reserved { operation, .. })) if operation == RECOVERY);
+        let reserved = self.reserve(req);
+        let (guard, reserved) = if is_recovery(&reserved) {
             // An earlier write of this page ended unknown: settle it first
             // (remote reads without the gate), then reserve again. The
             // caller's base check still holds: `reserve` compares the base
             // with the ledger, which recovery may have moved.
-            Err(StoreError::Reserved { operation, .. }) if operation == RECOVERY => {
-                drop(guard);
-                if let Err(e) = self.recover_filtered(wc, gate, Some(req.page_id)).await {
-                    tracing::warn!(page_id = %req.page_id, error = %e, "mirror: recovery before a write failed");
-                }
-                let guard = gate.lock().await;
-                let reserved = self.reserve(req);
-                (guard, reserved)
+            drop(guard);
+            if let Err(e) = self.recover_filtered(wc, gate, Some(req.page_id)).await {
+                tracing::warn!(page_id = %req.page_id, error = %e, "mirror: recovery before a write failed");
             }
-            other => (guard, other),
+            let guard = gate.lock().await;
+            let reserved = self.reserve(req);
+            (guard, reserved)
+        } else {
+            (guard, reserved)
         };
         let ticket = match reserved {
             Ok(t) => t,
-            Err(StoreError::Reserved { operation, key }) if operation == RECOVERY => {
+            Err(MirrorError::Store(StoreError::Reserved { operation, key }))
+                if operation == RECOVERY =>
+            {
                 return (
                     guard,
                     Err(StoreError::Unavailable(format!(
                         "{key:?}: an earlier write's outcome is still unknown; the remote store \
                          cannot be read yet"
-                    ))),
+                    ))
+                    .into()),
                 );
             }
             Err(e) => return (guard, Err(e)),
@@ -700,112 +895,61 @@ impl Mirror {
             self.step(MirrorStep::RemoteDone).await;
         }
         let guard = gate.lock().await;
+        let entry = &ticket.entry;
         let result = match outcome {
             RemoteOutcome::Written {
                 ours,
                 later,
                 head_body,
-            } => self
-                .finalise_entry(&ticket.entry, &ours, &later, head_body.as_ref(), wc)
+            } => match self
+                .finalise_entry(entry, &ours, &later, head_body.as_ref(), wc)
                 .await
-                .map(|()| ours),
-            RemoteOutcome::Refused(e) => self.abandon_entry(&ticket.entry).and(Err(e)),
+            {
+                Ok(()) => Ok(ours),
+                Err(e) => {
+                    // The remote store holds the write; recovery applies it.
+                    self.hold_for_recovery(entry);
+                    Err(e)
+                }
+            },
+            RemoteOutcome::Refused { error, overtaken } => {
+                if let Some(o) = &overtaken
+                    && let Err(e) = self.note_overtaken(entry, o)
+                {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror: could not record the direct edit; the next write of the page meets it again");
+                }
+                let abandoned = match &overtaken {
+                    Some(o) => self.abandon_overtaken(entry, o),
+                    None => self.abandon_entry(entry, None),
+                };
+                match abandoned {
+                    Ok(()) => Err(error.into()),
+                    Err(e) => {
+                        // The journal row could not be closed: recovery does it.
+                        self.hold_for_recovery(entry);
+                        Err(e)
+                    }
+                }
+            }
             RemoteOutcome::Unknown(e) => {
                 // The page stays reserved until recovery can tell.
-                self.hold_reservation(&ticket.entry);
-                Err(e)
+                self.hold_for_recovery(entry);
+                Err(e.into())
             }
         };
         (guard, result)
     }
 
-    /// Mirror an original file (the bytes behind a document page) to
-    /// `originals/<name>`. Create-only: two uploads are two files. Journalled
-    /// like a page write; the working copy already holds the blob.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::remote_write`]; [`StoreError::Changed`] when the name is
-    /// taken in the remote store.
-    pub async fn put_original(
-        &self,
-        page_id: &str,
-        name: &str,
-        body: Bytes,
-        principal: Option<&str>,
-    ) -> Result<RemoteMeta, StoreError> {
-        let remote_path = MirrorScope::original_path(name);
-        let key = self.remote_key(&remote_path)?;
-        let now = now_ms();
-        let mut entry = JournalEntry {
-            entry_id: 0,
-            page_id: page_id.to_owned(),
-            operation: Operation::Original,
-            canonical: Vec::new(),
-            encoded_sha256: sha256_hex(&body),
-            encoded: body.to_vec(),
-            remote_path,
-            remote_id: None,
-            expected_version: None,
-            draft_id: None,
-            draft_sha256: None,
-            reviewer: None,
-            reason: None,
-            editors: Vec::new(),
-            principal: principal.map(str::to_owned),
-            stage: Stage::Reserved,
-            result_id: None,
-            result_version: None,
-            created_ms: now,
-            updated_ms: now,
-        };
-        entry.entry_id = self.db.journal_insert(&entry)?;
-        let ticket = Ticket { entry, key };
-        match self.remote_write(&ticket).await {
-            RemoteOutcome::Written {
-                ours,
-                later,
-                head_body,
-            } => {
-                struct NoWorkingCopy;
-                #[async_trait]
-                impl WorkingCopy for NoWorkingCopy {
-                    async fn apply(
-                        &self,
-                        _: &str,
-                        _: &str,
-                        _: Option<&str>,
-                    ) -> Result<(), WorkingCopyError> {
-                        Ok(())
-                    }
-                }
-                self.finalise_entry(
-                    &ticket.entry,
-                    &ours,
-                    &later,
-                    head_body.as_ref(),
-                    &NoWorkingCopy,
-                )
-                .await?;
-                Ok(ours)
-            }
-            RemoteOutcome::Refused(e) => {
-                self.db
-                    .journal_set_stage(ticket.entry.entry_id, Stage::Abandoned, None)?;
-                Err(e)
-            }
-            RemoteOutcome::Unknown(e) => Err(e),
-        }
-    }
-
     /// Finish or abandon every journal entry left by a crash (or by a write
-    /// whose outcome was unknown), and drop abandoned entries older than
-    /// [`MirrorOptions::abandoned_keep`]. Remote reads happen without `gate`;
-    /// each finalise or abandon takes it.
+    /// whose outcome was unknown), finalise an abandoned write that landed
+    /// late, and drop abandoned entries older than
+    /// [`MirrorOptions::abandoned_keep`]. Remote reads happen without `gate`
+    /// and within [`MirrorOptions::remote_timeout`]; each finalise or abandon
+    /// takes it. An entry whose write is still running is left to that write.
     ///
     /// | Remote state found                         | Recovery                          |
     /// |--------------------------------------------|-----------------------------------|
-    /// | still the expected version (or no file)    | abandon                           |
+    /// | still the expected version (or no file)    | abandon (watched for a late landing) |
     /// | our bytes directly after the expected one  | finalise                          |
     /// | our bytes with later versions on top       | finalise, later ones observed     |
     /// | something else                             | abandon, the head is observed     |
@@ -818,7 +962,7 @@ impl Mirror {
         &self,
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
-    ) -> Result<RecoverySummary, StoreError> {
+    ) -> Result<RecoverySummary, MirrorError> {
         self.recover_filtered(wc, gate, None).await
     }
 
@@ -827,52 +971,17 @@ impl Mirror {
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
         only: Option<&str>,
-    ) -> Result<RecoverySummary, StoreError> {
+    ) -> Result<RecoverySummary, MirrorError> {
         let mut summary = RecoverySummary::default();
-        let keep_ms = i64::try_from(self.options.abandoned_keep.as_millis()).unwrap_or(i64::MAX);
-        summary.expired = self.db.journal_expire(now_ms().saturating_sub(keep_ms))?;
-        for entry in self.db.journal_all()? {
-            if entry.stage == Stage::Abandoned || only.is_some_and(|p| p != entry.page_id) {
+        let cutoff = self.keep_cutoff();
+        summary.expired = self.db.journal_expire(cutoff)?;
+        for entry in self.db.journal_recoverable(cutoff)? {
+            if only.is_some_and(|p| p != entry.page_id) || !self.claim(&entry) {
                 continue;
             }
-            let key = self.remote_key(&entry.remote_path)?;
-            let resolution = self.resolve(&entry, &key).await;
-            let _guard = gate.lock().await;
-            match resolution {
-                Ok(Resolution::Ours {
-                    ours,
-                    later,
-                    head_body,
-                }) => match self
-                    .finalise_entry(&entry, &ours, &later, head_body.as_ref(), wc)
-                    .await
-                {
-                    Ok(()) => summary.finalised.push(entry.page_id.clone()),
-                    Err(e) => {
-                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery could not finalise");
-                        self.hold_reservation(&entry);
-                        summary.pending.push(entry.page_id.clone());
-                    }
-                },
-                Ok(Resolution::NotWritten) => {
-                    self.abandon_entry(&entry)?;
-                    summary.abandoned.push(entry.page_id.clone());
-                }
-                Ok(Resolution::Overtaken {
-                    head,
-                    head_body,
-                    later,
-                }) => {
-                    self.note_overtaken(&entry, head.as_ref(), head_body.as_ref(), &later)?;
-                    self.abandon_entry(&entry)?;
-                    summary.abandoned.push(entry.page_id.clone());
-                }
-                Err(e) => {
-                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: remote store unreadable; entry kept");
-                    self.hold_reservation(&entry);
-                    summary.pending.push(entry.page_id.clone());
-                }
-            }
+            let settled = self.recover_entry(&entry, wc, gate, &mut summary).await;
+            self.unclaim(&entry);
+            settled?;
         }
         if !summary.finalised.is_empty()
             || !summary.abandoned.is_empty()
@@ -883,12 +992,88 @@ impl Mirror {
         Ok(summary)
     }
 
-    fn hold_reservation(&self, entry: &JournalEntry) {
-        if entry.operation != Operation::Original {
-            self.reservations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(entry.page_id.clone(), RECOVERY.to_owned());
+    /// One claimed entry.
+    async fn recover_entry(
+        &self,
+        entry: &JournalEntry,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), MirrorError> {
+        let key = self.remote_key(&entry.remote_path)?;
+        let resolution = self.resolve_bounded(entry, &key).await;
+        let _guard = gate.lock().await;
+        // The row as it is now: settled meanwhile, nothing to do.
+        if self
+            .db
+            .journal_get(entry.entry_id)?
+            .is_none_or(|now| now.stage != entry.stage)
+        {
+            return Ok(());
         }
+        let abandoned = entry.stage == Stage::Abandoned;
+        match resolution {
+            Ok(Resolution::Ours {
+                ours,
+                later,
+                head_body,
+            }) => {
+                if abandoned && !self.late_landing_fits(entry)? {
+                    return Ok(());
+                }
+                match self
+                    .finalise_entry(entry, &ours, &later, head_body.as_ref(), wc)
+                    .await
+                {
+                    Ok(()) => summary.finalised.push(entry.page_id.clone()),
+                    Err(e) => {
+                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery could not finalise");
+                        if !abandoned {
+                            self.hold_for_recovery(entry);
+                        }
+                        summary.pending.push(entry.page_id.clone());
+                    }
+                }
+            }
+            // An abandoned entry that did not land (yet) stays watched.
+            Ok(Resolution::NotWritten) if abandoned => {}
+            Ok(Resolution::NotWritten) => {
+                self.abandon_entry(entry, None)?;
+                summary.abandoned.push(entry.page_id.clone());
+            }
+            Ok(Resolution::Overtaken(o)) => {
+                self.note_overtaken(entry, &o)?;
+                self.abandon_overtaken(entry, &o)?;
+                if !abandoned {
+                    summary.abandoned.push(entry.page_id.clone());
+                }
+            }
+            Err(e) => {
+                if !abandoned {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: remote store unreadable; entry kept");
+                    self.hold_for_recovery(entry);
+                    summary.pending.push(entry.page_id.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Under the gate: an abandoned entry's late landing may be finalised
+    /// only while no other write holds the page and the ledger still stands
+    /// where the write expected it, so a newer accepted state is never moved
+    /// backwards.
+    fn late_landing_fits(&self, entry: &JournalEntry) -> Result<bool, MirrorError> {
+        if self.owners().pages.contains_key(&entry.page_id) {
+            return Ok(false);
+        }
+        let row = self.db.ledger_get(&entry.page_id)?;
+        Ok(match (&entry.remote_id, &entry.expected_version, row) {
+            (None, None, None) => true,
+            (Some(id), Some(expected), Some(row)) => {
+                &row.remote_id == id && &row.write_base == expected
+            }
+            _ => false,
+        })
     }
 }

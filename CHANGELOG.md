@@ -24,10 +24,31 @@ Added:
   the sync job and the other page operations follow. A mirror refuses to start with a non-`fs` lane, the
   DuckLake index or `ESCUREL_REBUILD_INDEX_ON_BOOT=always`.
 - **`store_unsequenced`.** With a mirror configured, an operation that is not on the write sequence yet
-  (`delete_page`, `move_page`, `purge_page`, changesets, branch merges, materialisation, pack import, admin
-  instance tools) refuses a mirrored page with `data.code` `store_unsequenced` instead of changing the working
-  copy alone. Another write of a page whose remote write is in flight answers `store_changed`. Without a mirror
-  nothing changes.
+  refuses a mirrored page with `data.code` `store_unsequenced` before it writes anything, instead of changing
+  the working copy alone: `delete_page`, `move_page` when either end is mirrored, `purge_page`, a
+  `merge_branch` whose branch deletes a mirrored page (before any of the branch lands), and, whenever a mirror
+  is configured, `tenant_import` and `migrate_kind --apply`. Document materialisation and the admin instance
+  tools meet the same refusal at their lane write. `promote_changeset` and the edits of `merge_branch` write
+  through `update_page` and so through the sequence. The offline loader's `transfer` refuses a tenant with a
+  `mirror/` directory. Another write of a page whose remote write is in flight answers `store_changed`. Without
+  a mirror nothing changes.
+- **Remote store mirror: ownership, late landings, draft decisions.** A reservation belongs to one journal
+  entry: recovery (boot, the 30 s sweep, the settling before a write) never acts on the entry of a write that
+  is still running, claims the entries it settles so two recoveries never settle one twice, and re-reads the
+  journal row under the gate; releasing drops only the entry's own reservation. A *changed* answer after an
+  unclear attempt is resolved by reading the versions, and recovery finalises an abandoned write that landed
+  late within a day, directly after its base, without moving a newer accepted state backwards. A direct edit
+  found on the online path is saved as an observation and marks the row `edited`. Version reads are bounded by
+  the remote timeout (expiry: outcome unknown), and the sweep's recovery runs in a task of its own.
+  `promote_draft` journals the draft id, its content hash, the deciding subject and the operation, and the
+  finalise step closes the draft idempotently, so a promotion a crash interrupted is recovered with its
+  decision. `escurel-mirror` answers a typed `MirrorError`; `Mirror::put_original` is removed until the upload
+  step needs it. The fake remote store gains late commits and hanging reads.
+
+Changed:
+- **`purge_page` answers typed store errors.** In hosted mode too, a lane store failure during `purge_page` now
+  answers `-32000` with `data.code` `store_changed` / `store_unavailable` (and `store_unsequenced` for a
+  mirrored page) instead of an unclassified `-32603`.
 
 Fixed:
 - **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the

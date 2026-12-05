@@ -172,6 +172,36 @@ async fn transfer_error_policy_aborts_on_collision_without_mutating() {
     );
 }
 
+/// A tenant whose pages are mirrored to a remote store (it has a `mirror/`
+/// directory) only changes through the gateway's write sequence: the files
+/// copy would write `markdown/instances/**` past it, so the transfer refuses
+/// before it touches anything.
+#[tokio::test]
+async fn transfer_refuses_a_tenant_mirrored_to_a_remote_store() {
+    let loader_dir = TempDir::new().unwrap();
+    build_loader(loader_dir.path()).await;
+    let live = TempDir::new().unwrap();
+    let tenant_dir = live.path().join("tenants").join("acme");
+    std::fs::create_dir_all(tenant_dir.join("mirror")).unwrap();
+
+    let err = transfer(
+        loader_dir.path(),
+        live.path(),
+        "acme",
+        "hash",
+        OnCollision::Skip,
+    )
+    .await
+    .expect_err("a mirrored tenant must refuse the transfer");
+    assert!(matches!(err, LoaderError::Incompatible(_)), "got {err:?}");
+    assert!(format!("{err}").contains("remote store"), "{err}");
+    assert!(
+        !tenant_dir.join("markdown").exists(),
+        "nothing was copied into the tenant"
+    );
+    assert!(!tenant_dir.join("escurel.duckdb").exists());
+}
+
 #[tokio::test]
 async fn transfer_aborts_on_embedder_model_mismatch() {
     let loader_dir = TempDir::new().unwrap();

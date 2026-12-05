@@ -1,0 +1,40 @@
+//! The mirror's error type.
+
+use escurel_storage::StoreError;
+
+/// What a mirror call can answer.
+///
+/// [`MirrorError::Store`] carries the answers a caller acts on: the remote
+/// store's `Changed`, `NotFound` and `Unavailable`, and `Reserved` when
+/// another write of the page is in flight. The other variants are the
+/// mirror's own failures; a gateway answers them as internal errors.
+#[derive(Debug, thiserror::Error)]
+pub enum MirrorError {
+    /// Changed, gone, unavailable or reserved (see [`StoreError`]).
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The page is not in the mirror's scope.
+    #[error("{0} is not a mirrored page")]
+    NotMirrored(String),
+    /// The ledger and journal database failed.
+    #[error("mirror ledger: {0}")]
+    Ledger(String),
+    /// A file of the mirror's own directory (observations) failed.
+    #[error("mirror files: {0}")]
+    Io(#[from] std::io::Error),
+    /// The remote store holds the write and the working copy could not take
+    /// it. The journal entry stays; recovery applies it again.
+    #[error("the remote store holds the write, the working copy failed: {0}")]
+    WorkingCopy(String),
+}
+
+impl MirrorError {
+    /// The [`StoreError`] inside, if this is one.
+    #[must_use]
+    pub fn as_store(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}

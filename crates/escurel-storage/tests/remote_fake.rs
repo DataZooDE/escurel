@@ -170,3 +170,59 @@ async fn a_store_over_a_directory_is_seen_by_a_second_instance() {
         Bytes::from_static(b"one")
     );
 }
+
+#[tokio::test]
+async fn a_late_commit_answers_unavailable_and_lands_afterwards_on_its_condition() {
+    let store = FakeRemoteStore::new();
+    let p = path("customer/acme.md");
+    store.push_fault(FakeFault::CommitLate);
+    let out = store.create(&p, Bytes::from_static(b"one")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    assert_eq!(store.version_count(&p), 0, "nothing applied yet");
+    assert_eq!(store.land_late(), 1);
+    assert_eq!(store.head_body(&p), Some(Bytes::from_static(b"one")));
+
+    // A late replace lands at the start of the next write call.
+    let head = store.stat(&p).await.unwrap().unwrap();
+    store.push_fault(FakeFault::CommitLate);
+    let late = store
+        .replace(&head.file, Bytes::from_static(b"two"), &head.version)
+        .await;
+    assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
+    let next = store
+        .replace(&head.file, Bytes::from_static(b"three"), &head.version)
+        .await;
+    assert!(matches!(next, Err(StoreError::Changed(_))), "{next:?}");
+    assert_eq!(store.head_body(&p), Some(Bytes::from_static(b"two")));
+
+    // One whose condition is gone by then is dropped.
+    let head = store.stat(&p).await.unwrap().unwrap();
+    store.push_fault(FakeFault::CommitLate);
+    let _ = store
+        .replace(&head.file, Bytes::from_static(b"lost"), &head.version)
+        .await;
+    store.edit(&p, Bytes::from_static(b"theirs"), Some("someone"));
+    assert_eq!(store.land_late(), 0);
+    assert_eq!(store.head_body(&p), Some(Bytes::from_static(b"theirs")));
+}
+
+#[tokio::test]
+async fn hanging_reads_never_answer_and_writes_are_unaffected() {
+    let store = FakeRemoteStore::new();
+    let p = path("customer/acme.md");
+    let meta = store.create(&p, Bytes::from_static(b"one")).await.unwrap();
+    store.hang_reads(true);
+    let wait = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(wait, store.stat(&p)).await.is_err());
+    assert!(
+        tokio::time::timeout(wait, store.versions(&meta.file))
+            .await
+            .is_err()
+    );
+    store
+        .replace(&meta.file, Bytes::from_static(b"two"), &meta.version)
+        .await
+        .unwrap();
+    store.hang_reads(false);
+    assert_eq!(store.stat(&p).await.unwrap().unwrap().version, "2");
+}

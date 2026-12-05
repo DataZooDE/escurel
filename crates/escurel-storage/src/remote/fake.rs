@@ -8,8 +8,12 @@
 //! * [`FakeRemoteStore::edit`] saves a version the way a person in the store's
 //!   own editor would (a *direct edit*);
 //! * faults are queued per write: a refused precondition, an unreachable store,
-//!   throttling, and a **lost reply** (the write is applied, the caller is told
-//!   the store is unavailable);
+//!   throttling, a **lost reply** (the write is applied, the caller is told
+//!   the store is unavailable) and a **late commit** (the caller is told the
+//!   store is unavailable, and the write is applied afterwards, as a request
+//!   that timed out on our side can still commit on the store's side);
+//! * reads can **hang** ([`FakeRemoteStore::hang_reads`]), as a store that
+//!   accepts the connection and never answers;
 //! * a write can be **held** before or after it is applied, so a test can act
 //!   while it is in flight, or kill the process at that point.
 //!
@@ -43,6 +47,12 @@ pub enum FakeFault {
     /// The write is applied, but the reply never arrives: the caller sees
     /// [`StoreError::Unavailable`].
     LoseReply,
+    /// The caller sees [`StoreError::Unavailable`] and nothing is applied
+    /// yet; the write commits later, at the start of the next write call or
+    /// at [`FakeRemoteStore::land_late`], whichever comes first. It commits
+    /// on the same condition the call had (the expected version, or no file
+    /// at the path), so a late commit that lost a race is dropped.
+    CommitLate,
 }
 
 /// Where a held write waits.
@@ -98,6 +108,27 @@ enum Hold {
     Park(HoldPoint, PathBuf),
 }
 
+/// A write that answered [`FakeFault::CommitLate`] and has not landed yet.
+enum LateWrite {
+    Create {
+        path: Key,
+        body: Bytes,
+    },
+    Replace {
+        file: RemoteRef,
+        body: Bytes,
+        expected: RemoteVersion,
+    },
+}
+
+/// What a write does after [`FakeRemoteStore::begin_write`].
+enum WriteMode {
+    Apply,
+    RefusePrecondition,
+    LoseReply,
+    Late,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FakeVersion {
     version: String,
@@ -129,7 +160,9 @@ pub struct FakeRemoteStore {
     dir: Option<PathBuf>,
     faults: Mutex<VecDeque<FakeFault>>,
     hold: Mutex<Option<Hold>>,
+    late: Mutex<Vec<LateWrite>>,
     reachable: AtomicBool,
+    hang_reads: AtomicBool,
     writes: AtomicUsize,
     /// The editor the gateway's own writes are attributed to.
     service_editor: String,
@@ -150,7 +183,9 @@ impl FakeRemoteStore {
             dir: None,
             faults: Mutex::new(VecDeque::new()),
             hold: Mutex::new(None),
+            late: Mutex::new(Vec::new()),
             reachable: AtomicBool::new(true),
+            hang_reads: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
             service_editor: "service".to_owned(),
         }
@@ -192,6 +227,66 @@ impl FakeRemoteStore {
     /// While `false`, every call answers [`StoreError::Unavailable`].
     pub fn set_reachable(&self, reachable: bool) {
         self.reachable.store(reachable, Ordering::SeqCst);
+    }
+
+    /// While `true`, every read (`stat`, `read`, `versions`, `read_version`)
+    /// waits forever: a store that accepts the call and never answers.
+    pub fn hang_reads(&self, hang: bool) {
+        self.hang_reads.store(hang, Ordering::SeqCst);
+    }
+
+    /// Commit every write that answered [`FakeFault::CommitLate`] and has not
+    /// landed yet. Returns how many of them were applied (a late commit whose
+    /// condition no longer holds is dropped).
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn land_late(&self) -> usize {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        let mut landed = 0;
+        for write in late {
+            let mut st = self.state.lock().unwrap();
+            let applied = match write {
+                LateWrite::Create { path, body } => {
+                    if find_by_path(&st, &path).is_some() {
+                        None
+                    } else {
+                        let id = new_file(&mut st, &path);
+                        Some((
+                            append_version(&mut st, &id, &body, Some(self.service_editor.clone())),
+                            body,
+                        ))
+                    }
+                }
+                LateWrite::Replace {
+                    file,
+                    body,
+                    expected,
+                } => {
+                    let head = self
+                        .file(&st, &file)
+                        .ok()
+                        .and_then(|f| f.versions.last().map(|v| v.version.clone()));
+                    (head.as_ref() == Some(&expected)).then(|| {
+                        (
+                            append_version(
+                                &mut st,
+                                &file.id,
+                                &body,
+                                Some(self.service_editor.clone()),
+                            ),
+                            body,
+                        )
+                    })
+                }
+            };
+            if let Some((meta, body)) = applied {
+                self.persist(&st, Some((&meta.sha256, &body))).unwrap();
+                landed += 1;
+            }
+        }
+        landed
     }
 
     /// Hold the next write at `point` until the returned handle releases it.
@@ -283,6 +378,15 @@ impl FakeRemoteStore {
         }
     }
 
+    /// A read: reachable, and not hanging.
+    async fn begin_read(&self) -> Result<()> {
+        self.check_reachable()?;
+        if self.hang_reads.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
     async fn wait_at(&self, point: HoldPoint) {
         let hold = {
             let mut slot = self.hold.lock().unwrap();
@@ -309,12 +413,13 @@ impl FakeRemoteStore {
         }
     }
 
-    /// Start a write: count it, check reachability, wait at a hold, and take
-    /// the queued fault. `Err` means the write is refused before anything is
-    /// applied; otherwise `(refuse_precondition, lose_reply)`.
-    async fn begin_write(&self) -> Result<(bool, bool)> {
+    /// Start a write: count it, check reachability, land earlier late
+    /// commits, wait at a hold, and take the queued fault. `Err` means the
+    /// write is refused before anything is applied.
+    async fn begin_write(&self) -> Result<WriteMode> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.check_reachable()?;
+        self.land_late();
         self.wait_at(HoldPoint::BeforeApply).await;
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
@@ -324,10 +429,18 @@ impl FakeRemoteStore {
             Some(FakeFault::Throttled) => Err(StoreError::Unavailable(
                 "fake remote store: throttled (429), retry later".to_owned(),
             )),
-            Some(FakeFault::Changed) => Ok((true, false)),
-            Some(FakeFault::LoseReply) => Ok((false, true)),
-            None => Ok((false, false)),
+            Some(FakeFault::Changed) => Ok(WriteMode::RefusePrecondition),
+            Some(FakeFault::LoseReply) => Ok(WriteMode::LoseReply),
+            Some(FakeFault::CommitLate) => Ok(WriteMode::Late),
+            None => Ok(WriteMode::Apply),
         }
+    }
+
+    fn defer(&self, write: LateWrite) -> Result<RemoteMeta> {
+        self.late.lock().unwrap().push(write);
+        Err(StoreError::Unavailable(
+            "fake remote store: no answer in time (the write commits later)".to_owned(),
+        ))
     }
 
     /// Finish an applied write: hold if asked, then lose the reply if asked.
@@ -428,7 +541,7 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn stat(&self, path: &Key) -> Result<Option<RemoteMeta>> {
-        self.check_reachable()?;
+        self.begin_read().await?;
         let st = self.state.lock().unwrap();
         Ok(find_by_path(&st, path).and_then(|id| {
             let f = &st.files[&id];
@@ -437,7 +550,15 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta> {
-        let (refused, lose_reply) = self.begin_write().await?;
+        let mode = self.begin_write().await?;
+        if matches!(mode, WriteMode::Late) {
+            return self.defer(LateWrite::Create {
+                path: path.clone(),
+                body,
+            });
+        }
+        let refused = matches!(mode, WriteMode::RefusePrecondition);
+        let lose_reply = matches!(mode, WriteMode::LoseReply);
         let meta = {
             let mut st = self.state.lock().unwrap();
             if refused || find_by_path(&st, path).is_some() {
@@ -457,7 +578,16 @@ impl RemoteStore for FakeRemoteStore {
         body: Bytes,
         expected: &RemoteVersion,
     ) -> Result<RemoteMeta> {
-        let (refused, lose_reply) = self.begin_write().await?;
+        let mode = self.begin_write().await?;
+        if matches!(mode, WriteMode::Late) {
+            return self.defer(LateWrite::Replace {
+                file: file.clone(),
+                body,
+                expected: expected.clone(),
+            });
+        }
+        let refused = matches!(mode, WriteMode::RefusePrecondition);
+        let lose_reply = matches!(mode, WriteMode::LoseReply);
         let meta = {
             let mut st = self.state.lock().unwrap();
             let f = self.file(&st, file)?;
@@ -473,7 +603,7 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn read(&self, file: &RemoteRef) -> Result<RemoteFile> {
-        self.check_reachable()?;
+        self.begin_read().await?;
         let st = self.state.lock().unwrap();
         let f = self.file(&st, file)?;
         let v = f
@@ -487,7 +617,7 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn versions(&self, file: &RemoteRef) -> Result<Vec<RemoteMeta>> {
-        self.check_reachable()?;
+        self.begin_read().await?;
         let st = self.state.lock().unwrap();
         let f = self.file(&st, file)?;
         Ok(f.versions
@@ -497,7 +627,7 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn read_version(&self, file: &RemoteRef, version: &RemoteVersion) -> Result<Bytes> {
-        self.check_reachable()?;
+        self.begin_read().await?;
         let st = self.state.lock().unwrap();
         let f = self.file(&st, file)?;
         let v = f
@@ -509,7 +639,10 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn delete(&self, file: &RemoteRef, expected: &RemoteVersion) -> Result<()> {
-        let (refused, lose_reply) = self.begin_write().await?;
+        let mode = self.begin_write().await?;
+        // A late delete is not modelled: nothing writes deletes yet.
+        let refused = matches!(mode, WriteMode::RefusePrecondition);
+        let lose_reply = matches!(mode, WriteMode::LoseReply | WriteMode::Late);
         let meta = {
             let mut st = self.state.lock().unwrap();
             let f = self.file(&st, file)?;

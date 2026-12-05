@@ -13,11 +13,18 @@
 //! across the remote call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use escurel_index::{Indexer, IndexerError, PreparedPage};
-use escurel_mirror::{Mirror, Operation, WorkingCopy, WorkingCopyError, WriteRequest};
+use escurel_mirror::{
+    JournalEntry, Mirror, MirrorError, Operation, WorkingCopy, WorkingCopyError, WriteRequest,
+};
+use escurel_storage::StoreError;
 use tokio::sync::MutexGuard;
+
+/// The draft status a promotion closes the draft with (as `promote_draft`).
+const PROMOTED: &str = "promoted";
 
 /// The indexer as the mirror's working copy. `prepared` is the page the
 /// online write already parsed and embedded under the gate; recovery (or a
@@ -60,6 +67,43 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
         }
         Ok(())
     }
+
+    /// Close the accepted draft, exactly the one the reviewer accepted: still
+    /// open and with the content hash the entry journalled. Idempotent, so
+    /// recovery can run it again; `promote_draft` closes the same draft after
+    /// the write and finds it closed.
+    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let Some(draft_id) = entry.draft_id.as_deref() else {
+            return Ok(());
+        };
+        if !matches!(
+            entry.operation,
+            Operation::Accept | Operation::AcceptWithChanges
+        ) {
+            return Ok(());
+        }
+        let Some(draft) = self.indexer.get_draft(draft_id).await? else {
+            tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the accepted draft is gone; nothing to close");
+            return Ok(());
+        };
+        if entry
+            .draft_sha256
+            .as_deref()
+            .is_some_and(|sha| sha != draft.content_sha256)
+        {
+            tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the draft changed after it was accepted; left as it is");
+            return Ok(());
+        }
+        self.indexer
+            .close_draft(
+                draft_id,
+                PROMOTED,
+                entry.reviewer.as_deref().unwrap_or_default(),
+                entry.reason.as_deref().unwrap_or_default(),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// The mirror, when `page_id` is one of its pages.
@@ -70,9 +114,29 @@ pub(crate) fn mirror_for<'a>(
     state.mirror.as_ref().filter(|m| m.is_mirrored(page_id))
 }
 
+/// The draft a write accepts, for the journal and the finalise step.
+pub(crate) struct DraftDecision<'a> {
+    pub(crate) draft: &'a escurel_index::drafts::DraftInfo,
+    /// Who accepted it (`promote_draft`'s deciding subject).
+    pub(crate) reviewer: &'a str,
+}
+
+fn mirror_error(e: MirrorError) -> IndexerError {
+    match e {
+        MirrorError::Store(e) => IndexerError::Store(e),
+        other => IndexerError::Store(StoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
+
 /// Write `content` to `page_id` as `principal`. `guard` is the caller's held
-/// `update_page_gate`; the returned guard is held again. See the module
-/// documentation.
+/// `update_page_gate`; the returned guard is held again. `draft` is the draft
+/// the write accepts, if any: the journal carries it, and the finalise step
+/// closes it. See the module documentation.
+///
+/// The base the remote write expects is the page the working copy holds now,
+/// read under the gate the caller has held since its own base check
+/// (`update_page`'s `base_sha256` / `base_version`, `close_session`'s
+/// open-time hash). So it is the page the caller's checks judged.
 pub(crate) async fn write_page<'g>(
     state: &'g crate::server::AppState,
     indexer: &Indexer,
@@ -80,6 +144,7 @@ pub(crate) async fn write_page<'g>(
     page_id: &str,
     content: &str,
     principal: Option<&str>,
+    draft: Option<DraftDecision<'_>>,
 ) -> (MutexGuard<'g, ()>, Result<(), IndexerError>) {
     let Some(mirror) = mirror_for(state, page_id) else {
         let written = indexer.update_page_as(page_id, content, principal).await;
@@ -96,18 +161,28 @@ pub(crate) async fn write_page<'g>(
         Err(e) => return (guard, Err(e)),
     };
     let wc = IndexerWorkingCopy::new(indexer, Some(prepared));
+    let operation = match &draft {
+        None => Operation::Update,
+        Some(d) if escurel_index::drafts::content_hash(content) == d.draft.content_sha256 => {
+            Operation::Accept
+        }
+        Some(_) => Operation::AcceptWithChanges,
+    };
     let req = WriteRequest {
         page_id,
         content,
         base_sha256: base.as_deref(),
-        operation: Some(Operation::Update),
+        operation: Some(operation),
         principal,
+        draft_id: draft.as_ref().map(|d| d.draft.draft_id.as_str()),
+        draft_sha256: draft.as_ref().map(|d| d.draft.content_sha256.as_str()),
+        reviewer: draft.as_ref().map(|d| d.reviewer),
         ..WriteRequest::default()
     };
     let (guard, written) = mirror
         .write_sequence(&state.update_page_gate, guard, &req, &wc)
         .await;
-    (guard, written.map(|_| ()).map_err(IndexerError::Store))
+    (guard, written.map(|_| ()).map_err(mirror_error))
 }
 
 /// Finish or abandon journal entries a crash (or an unknown remote outcome)
@@ -117,23 +192,44 @@ pub(crate) async fn recover(
     mirror: &Mirror,
     indexer: &Indexer,
     gate: &tokio::sync::Mutex<()>,
-) -> Result<escurel_mirror::RecoverySummary, escurel_storage::StoreError> {
+) -> Result<escurel_mirror::RecoverySummary, MirrorError> {
     let wc = IndexerWorkingCopy::new(indexer, None);
     mirror.recover(&wc, gate).await
 }
 
 /// The sweep's share: settle journal entries whose remote outcome was
-/// unknown, once the remote store answers again. A no-op without a mirror or
-/// without pending entries.
-pub(crate) async fn recover_pending(state: &crate::server::AppState) {
-    let (Some(mirror), Some(handle)) = (state.mirror.as_ref(), state.indexer.as_ref()) else {
+/// unknown, once the remote store answers again, and finalise abandoned
+/// writes that landed late. A no-op without a mirror or without pending
+/// entries. Runs in a task of its own, one at a time, so a slow remote store
+/// never holds up the other work of the shared tick.
+pub(crate) fn recover_pending(state: &crate::server::AppState) {
+    let Some(mirror) = state.mirror.as_ref() else {
         return;
     };
-    if mirror.pending_count() == 0 {
+    if state.indexer.is_none() || mirror.pending_count() == 0 {
         return;
     }
-    let indexer = handle.current();
-    if let Err(e) = recover(mirror, &indexer, &state.update_page_gate).await {
-        tracing::warn!(error = %e, "mirror recovery sweep failed; the next tick retries");
+    if state.mirror_sweep.swap(true, Ordering::SeqCst) {
+        return; // the previous tick's recovery still runs
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let running = SweepRunning(Arc::clone(&state.mirror_sweep));
+        if let (Some(mirror), Some(handle)) = (state.mirror.as_ref(), state.indexer.as_ref()) {
+            let indexer = handle.current();
+            if let Err(e) = recover(mirror, &indexer, &state.update_page_gate).await {
+                tracing::warn!(error = %e, "mirror recovery sweep failed; the next tick retries");
+            }
+        }
+        drop(running);
+    });
+}
+
+/// Clears the sweep's running flag when its task ends, panics included.
+struct SweepRunning(Arc<AtomicBool>);
+
+impl Drop for SweepRunning {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }

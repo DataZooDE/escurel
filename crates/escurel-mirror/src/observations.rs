@@ -8,8 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-use escurel_storage::StoreError;
-
 /// See the module documentation.
 pub struct Observations {
     root: PathBuf,
@@ -62,12 +60,7 @@ impl Observations {
     /// # Errors
     ///
     /// The file cannot be written.
-    pub fn save(
-        &self,
-        page_id: &str,
-        version: &str,
-        body: &[u8],
-    ) -> Result<Observation, StoreError> {
+    pub fn save(&self, page_id: &str, version: &str, body: &[u8]) -> std::io::Result<Observation> {
         let dir = self.root.join(page_dir_name(page_id));
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("page_id"), page_id)?;
@@ -89,7 +82,7 @@ impl Observations {
     /// # Errors
     ///
     /// The file exists but cannot be read.
-    pub fn load(&self, page_id: &str, version: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    pub fn load(&self, page_id: &str, version: &str) -> std::io::Result<Option<Vec<u8>>> {
         let path = self
             .root
             .join(page_dir_name(page_id))
@@ -97,7 +90,7 @@ impl Observations {
         match std::fs::read(path) {
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 

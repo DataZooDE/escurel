@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use escurel_mirror::{
-    FileState, Mirror, MirrorOptions, MirrorScope, MirrorStep, Operation, Stage, StepHook,
-    WorkingCopy, WorkingCopyError, WriteRequest,
+    FileState, JournalEntry, Mirror, MirrorError, MirrorOptions, MirrorScope, MirrorStep,
+    Operation, Stage, StepHook, WorkingCopy, WorkingCopyError, WriteRequest,
 };
 use escurel_storage::remote::fake::{FakeFault, FakeRemoteStore, HoldPoint};
 use escurel_storage::remote::sha256_hex;
@@ -28,6 +28,8 @@ fn remote_key(p: &str) -> Key {
 /// The working copy: a real `FsStore` lane behind the sequencing guard.
 struct Lane {
     store: SequencedLaneStore,
+    /// Draft decisions recorded: `(draft_id, reviewer)`.
+    decided: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl Lane {
@@ -37,7 +39,12 @@ impl Lane {
                 Arc::new(FsStore::new(dir.to_path_buf())),
                 Arc::new(move |p: &str| scope.is_mirrored(p)),
             ),
+            decided: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn decided(&self) -> Vec<(String, String)> {
+        self.decided.lock().unwrap().clone()
     }
 
     async fn read(&self, page: &str) -> Option<String> {
@@ -67,6 +74,19 @@ impl WorkingCopy for Lane {
                 Bytes::from(content.to_owned()),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let decision = (
+            entry.draft_id.clone().unwrap_or_default(),
+            entry.reviewer.clone().unwrap_or_default(),
+        );
+        let mut decided = self.decided.lock().unwrap();
+        // Idempotent, like closing a draft that is already closed.
+        if !decided.contains(&decision) {
+            decided.push(decision);
+        }
         Ok(())
     }
 }
@@ -108,12 +128,16 @@ impl Fixture {
     }
 
     fn mirror(&self) -> Mirror {
+        self.mirror_with(options())
+    }
+
+    fn mirror_with(&self, options: MirrorOptions) -> Mirror {
         Mirror::open(
             &self.tenant_dir(),
             TENANT,
             scope(),
             Arc::clone(&self.remote) as _,
-            options(),
+            options,
         )
         .unwrap()
     }
@@ -123,20 +147,40 @@ impl Fixture {
     }
 
     /// One write of `content` to `page`, based on what the lane holds now.
+    /// The mirror's own failures come back as `StoreError::Io`.
     async fn write(&self, mirror: &Mirror, page: &str, content: &str) -> Result<(), StoreError> {
+        self.write_draft(mirror, page, content, None).await
+    }
+
+    /// [`Self::write`] as the promotion of draft `draft` by "reviewer".
+    async fn write_draft(
+        &self,
+        mirror: &Mirror,
+        page: &str,
+        content: &str,
+        draft: Option<&str>,
+    ) -> Result<(), StoreError> {
         let base = self.lane.sha(page).await;
+        let draft_sha = sha256_hex(content.as_bytes());
         let guard = self.gate.lock().await;
         let req = WriteRequest {
             page_id: page,
             content,
             base_sha256: base.as_deref(),
             principal: Some("writer"),
+            operation: draft.map(|_| Operation::Accept),
+            draft_id: draft,
+            draft_sha256: draft.map(|_| draft_sha.as_str()),
+            reviewer: draft.map(|_| "reviewer"),
             ..WriteRequest::default()
         };
         let (_guard, out) = mirror
             .write_sequence(&self.gate, guard, &req, self.lane.as_ref())
             .await;
-        out.map(|_| ())
+        out.map(|_| ()).map_err(|e| match e {
+            MirrorError::Store(e) => e,
+            other => StoreError::Io(std::io::Error::other(other.to_string())),
+        })
     }
 }
 
@@ -189,7 +233,10 @@ async fn the_expected_version_belongs_to_the_page_the_caller_checked_against() {
     let (_g, out) = m
         .write_sequence(&f.gate, guard, &req, f.lane.as_ref())
         .await;
-    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    assert!(
+        matches!(out, Err(MirrorError::Store(StoreError::Changed(_)))),
+        "{out:?}"
+    );
     assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 1);
     assert!(
         m.journal().unwrap().is_empty(),
@@ -214,8 +261,9 @@ async fn a_direct_edit_in_the_remote_store_refuses_the_write_and_keeps_the_worki
     assert_eq!(journal.len(), 1);
     assert_eq!(journal[0].stage, Stage::Abandoned, "kept, marked abandoned");
     assert_eq!(journal[0].canonical, page("ours").into_bytes());
-    // The reservation was released: the next write is refused by the store
-    // again, not by a reservation.
+    // The reservation was released; the edit is recorded, so the next write
+    // is refused by the ledger (an undecided direct edit), not by a
+    // reservation.
     let out = f.write(&m, PAGE, &page("ours")).await;
     assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
 }
@@ -325,10 +373,16 @@ async fn the_gate_is_released_during_the_remote_call_and_the_page_is_reserved() 
 async fn pages_outside_the_scope_are_refused_by_the_mirror() {
     let f = Fixture::new();
     let m = f.mirror();
-    let out = f
-        .write(&m, "markdown/skills/customer.md", "---\nkind: skill\n---\n")
+    let guard = f.gate.lock().await;
+    let req = WriteRequest {
+        page_id: "markdown/skills/customer.md",
+        content: "---\nkind: skill\n---\n",
+        ..WriteRequest::default()
+    };
+    let (_g, out) = m
+        .write_sequence(&f.gate, guard, &req, f.lane.as_ref())
         .await;
-    assert!(matches!(out, Err(StoreError::Io(_))), "{out:?}");
+    assert!(matches!(out, Err(MirrorError::NotMirrored(_))), "{out:?}");
 }
 
 /// A hook that parks forever at `at`, so the write's task can be dropped
@@ -354,6 +408,16 @@ async fn crash_and_recover(
     crash: Crash,
     between: impl FnOnce(&FakeRemoteStore),
 ) -> (Fixture, Mirror, escurel_mirror::RecoverySummary) {
+    crash_and_recover_with(crash, None, between).await
+}
+
+/// [`crash_and_recover`], the killed write being the promotion of `draft`
+/// when given.
+async fn crash_and_recover_with(
+    crash: Crash,
+    draft: Option<&str>,
+    between: impl FnOnce(&FakeRemoteStore),
+) -> (Fixture, Mirror, escurel_mirror::RecoverySummary) {
     let f = Fixture::new();
     {
         let m = f.mirror();
@@ -369,7 +433,7 @@ async fn crash_and_recover(
             }
         };
         let two = page("two");
-        let write = f.write(&m, PAGE, &two);
+        let write = f.write_draft(&m, PAGE, &two, draft);
         let out = tokio::time::timeout(Duration::from_millis(500), write).await;
         assert!(out.is_err(), "the write must be stopped mid-sequence");
     }
@@ -396,7 +460,10 @@ async fn recovery_abandons_a_write_that_never_reached_the_remote_store() {
     assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
     assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 1);
     assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
-    assert_eq!(m.pending_count(), 0);
+    // Watched for a late landing until the page moves on or a day passes.
+    assert_eq!(m.pending_count(), 1);
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    assert_eq!(m.pending_count(), 0, "the page moved on");
 }
 
 #[tokio::test]
@@ -475,21 +542,350 @@ async fn recovery_abandons_when_someone_else_wrote_first_and_observes_the_head()
 }
 
 #[tokio::test]
-async fn an_original_file_is_created_once_under_originals() {
+async fn a_promotion_journals_its_draft_and_records_the_decision_in_finalise() {
     let f = Fixture::new();
     let m = f.mirror();
-    let meta = m
-        .put_original(PAGE, "offer:v1.pdf", Bytes::from_static(b"%PDF"), None)
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.write_draft(&m, PAGE, &page("two"), Some("d1"))
         .await
         .unwrap();
-    assert_eq!(meta.file.key.path(), "originals/offer_v1.pdf");
-    let rows = m.ledger().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].page_id.starts_with(PAGE));
-    assert_eq!(m.journal().unwrap().len(), 0);
-    let again = m
-        .put_original(PAGE, "offer:v1.pdf", Bytes::from_static(b"%PDF2"), None)
-        .await;
-    assert!(matches!(again, Err(StoreError::Changed(_))), "{again:?}");
-    assert_eq!(m.journal().unwrap()[0].operation, Operation::Original);
+    assert_eq!(f.lane.decided(), [("d1".to_owned(), "reviewer".to_owned())]);
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+#[tokio::test]
+async fn recovery_records_the_draft_decision_of_a_killed_promotion() {
+    for crash in [
+        Crash::RemoteAfterApply,
+        Crash::Step(MirrorStep::RemoteDone),
+        Crash::Step(MirrorStep::WorkingCopyApplied),
+    ] {
+        let (f, m, s) = crash_and_recover_with(crash, Some("d2"), |_| {}).await;
+        assert_eq!(s.finalised, [PAGE]);
+        assert_eq!(f.lane.decided(), [("d2".to_owned(), "reviewer".to_owned())]);
+        assert_settled_at(&f, &m, &page("two")).await;
+    }
+    // Killed before the remote store applied it: the draft stays undecided.
+    let (f, m, s) =
+        crash_and_recover_with(Crash::Step(MirrorStep::Reserved), Some("d3"), |_| {}).await;
+    assert_eq!(s.abandoned, [PAGE]);
+    assert!(f.lane.decided().is_empty());
+    let entry = &m.journal().unwrap()[0];
+    assert_eq!(entry.operation, Operation::Accept);
+    assert_eq!(entry.draft_id.as_deref(), Some("d3"));
+    assert_eq!(entry.reviewer.as_deref(), Some("reviewer"));
+    assert_eq!(
+        entry.draft_sha256.as_deref(),
+        Some(sha256_hex(page("two").as_bytes()).as_str())
+    );
+}
+
+/// A write of "two" whose outcome stays unknown: the reply is lost and the
+/// store is unreachable right after, so the entry and the reservation stay.
+async fn leave_an_unknown_outcome(f: &Fixture, m: &Mirror) {
+    f.remote.push_fault(FakeFault::LoseReply);
+    let hold = f.remote.hold_next(HoldPoint::AfterApply);
+    let remote = Arc::clone(&f.remote);
+    tokio::spawn(async move {
+        hold.arrived().await;
+        remote.set_reachable(false);
+        hold.release();
+    });
+    let out = f.write(m, PAGE, &page("two")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    f.remote.set_reachable(true);
+}
+
+/// The working copy, the remote head and the ledger agree on `content`, and
+/// no journal entry is left unfinished.
+async fn assert_settled_at(f: &Fixture, m: &Mirror, content: &str) {
+    assert_eq!(f.lane.read(PAGE).await.as_deref(), Some(content));
+    assert_eq!(
+        f.remote.head_body(&remote_key(REMOTE)),
+        Some(Bytes::from(content.to_owned()))
+    );
+    let row = m.ledger_entry(PAGE).unwrap().expect("ledger row");
+    assert_eq!(row.accepted_sha256, sha256_hex(content.as_bytes()));
+    assert_eq!(row.state, FileState::InStep);
+    let journal = m.journal().unwrap();
+    assert!(
+        journal.iter().all(|e| e.stage == Stage::Abandoned),
+        "{journal:?}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_leaves_a_write_in_flight_alone_and_a_newer_write_survives() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    // Write A is applied in the remote store; its reply is on its way.
+    let hold = f.remote.hold_next(HoldPoint::AfterApply);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let a = tokio::spawn(async move { f2.write(&m2, PAGE, &page("A")).await });
+    hold.arrived().await;
+    // The sweep runs now. A's entry belongs to A's write, not to recovery.
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(
+        summary.finalised.is_empty() && summary.abandoned.is_empty(),
+        "recovery acted on a write in flight: {summary:?}"
+    );
+    // B is refused while A holds the page.
+    match f.write(&m, PAGE, &page("B")).await {
+        Err(StoreError::Reserved { operation, .. }) => assert_eq!(operation, "update"),
+        other => panic!("expected reserved, got {other:?}"),
+    }
+    hold.release();
+    a.await.unwrap().unwrap();
+    // B, based on A, lands; A's reply cannot roll it back any more.
+    f.write(&m, PAGE, &page("B")).await.unwrap();
+    assert_settled_at(&f, &m, &page("B")).await;
+    assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 3);
+}
+
+#[tokio::test]
+async fn recovery_does_not_abandon_a_write_waiting_to_retry() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror_with(MirrorOptions {
+        retry_budget: Duration::from_secs(5),
+        retry_backoff: Duration::from_millis(300),
+        ..options()
+    }));
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    // A's first attempt is refused for now; A waits to retry.
+    f.remote.push_fault(FakeFault::Unavailable);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let a = tokio::spawn(async move { f2.write(&m2, PAGE, &page("A")).await });
+    while f.remote.write_calls() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(
+        summary.abandoned.is_empty(),
+        "recovery abandoned a write in flight: {summary:?}"
+    );
+    a.await.unwrap().unwrap();
+    assert_settled_at(&f, &m, &page("A")).await;
+}
+
+#[tokio::test]
+async fn two_concurrent_recoveries_settle_an_entry_once() {
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    leave_an_unknown_outcome(&f, &m).await;
+    // Both recoveries read the remote store before either gets the gate.
+    let gate = f.gate.lock().await;
+    let spawn = || {
+        let (f, m) = (Arc::clone(&f), Arc::clone(&m));
+        tokio::spawn(async move { m.recover(f.lane.as_ref(), &f.gate).await.unwrap() })
+    };
+    let (r1, r2) = (spawn(), spawn());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(gate);
+    let (s1, s2) = (r1.await.unwrap(), r2.await.unwrap());
+    assert_eq!(
+        s1.finalised.len() + s2.finalised.len(),
+        1,
+        "{s1:?} / {s2:?}"
+    );
+    assert_settled_at(&f, &m, &page("two")).await;
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+}
+
+#[tokio::test]
+async fn a_late_create_after_an_unclear_attempt_is_resolved_not_refused() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    // Attempt 1 times out on our side and commits on the store's side just
+    // before attempt 2, which then finds the file there.
+    f.remote.push_fault(FakeFault::CommitLate);
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 1);
+    assert_settled_at(&f, &m, &page("one")).await;
+    f.write(&m, PAGE, &page("two")).await.unwrap();
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+#[tokio::test]
+async fn a_late_replace_after_an_unclear_attempt_is_resolved_not_refused() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    f.write(&m, PAGE, &page("two")).await.unwrap();
+    assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 2);
+    assert_settled_at(&f, &m, &page("two")).await;
+    assert_eq!(m.ledger_entry(PAGE).unwrap().unwrap().accepted_version, "2");
+}
+
+/// No retry: the first unclear attempt is resolved "not written" and the
+/// write is abandoned at once.
+fn no_retry() -> MirrorOptions {
+    MirrorOptions {
+        retry_budget: Duration::ZERO,
+        ..options()
+    }
+}
+
+#[tokio::test]
+async fn recovery_finalises_an_abandoned_replace_that_landed_late() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    let out = f.write(&m, PAGE, &page("two")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
+    assert_eq!(
+        m.pending_count(),
+        1,
+        "an abandoned write that can still land is watched"
+    );
+    assert_eq!(f.remote.land_late(), 1);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE]);
+    assert_settled_at(&f, &m, &page("two")).await;
+    assert!(m.journal().unwrap().is_empty());
+    assert_eq!(m.pending_count(), 0);
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+}
+
+#[tokio::test]
+async fn recovery_finalises_an_abandoned_create_that_landed_late() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.remote.push_fault(FakeFault::CommitLate);
+    let out = f.write(&m, PAGE, &page("one")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    assert_eq!(m.pending_count(), 1);
+    assert_eq!(f.remote.land_late(), 1);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE]);
+    assert_settled_at(&f, &m, &page("one")).await;
+    // The page is not answered "changed" for ever: it has a ledger row now.
+    f.write(&m, PAGE, &page("two")).await.unwrap();
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+#[tokio::test]
+async fn a_late_commit_a_later_write_runs_into_is_finalised_by_recovery() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    // "two" commits just before the next write, which expects version 1.
+    let out = f.write(&m, PAGE, &page("three")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE]);
+    assert_settled_at(&f, &m, &page("two")).await;
+    assert_eq!(m.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_write_overtaken_by_someone_else_is_not_watched() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    // Someone saves first; the late commit then finds its condition gone.
+    f.remote
+        .edit(&remote_key(REMOTE), page("theirs"), Some("someone"));
+    assert_eq!(f.remote.land_late(), 0);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(summary.finalised.is_empty(), "{summary:?}");
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.observed_version.as_str()),
+        (FileState::Edited, "2")
+    );
+    assert_eq!(m.pending_count(), 0, "settled: nothing left to watch");
+}
+
+#[tokio::test]
+async fn a_direct_edit_found_online_is_recorded_and_locks_the_page() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.edit(
+        &remote_key(REMOTE),
+        page("edited remotely"),
+        Some("someone"),
+    );
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Edited);
+    assert_eq!(row.accepted_version, "1");
+    assert_eq!(row.observed_version, "2");
+    assert_eq!(row.editors, ["someone"]);
+    assert_eq!(
+        m.observations().load(PAGE, "2").unwrap(),
+        Some(page("edited remotely").into_bytes())
+    );
+    // The next write is refused before it reaches the remote store.
+    let calls = f.remote.write_calls();
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    assert_eq!(f.remote.write_calls(), calls);
+}
+
+#[tokio::test]
+async fn a_hanging_store_answers_unknown_in_bounded_time_and_keeps_the_entry() {
+    let f = Fixture::new();
+    let m = f.mirror_with(MirrorOptions {
+        remote_timeout: Duration::from_millis(200),
+        ..options()
+    });
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    // The write lands, its reply is lost, and every read hangs.
+    f.remote.push_fault(FakeFault::LoseReply);
+    f.remote.hang_reads(true);
+    let bounded = Duration::from_secs(5);
+    let out = tokio::time::timeout(bounded, f.write(&m, PAGE, &page("two")))
+        .await
+        .expect("the write must not hang on the reads");
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    assert_eq!(m.journal().unwrap()[0].stage, Stage::Reserved);
+    // The page stays reserved; the next write's settling is bounded too.
+    let out = tokio::time::timeout(bounded, f.write(&m, PAGE, &page("three")))
+        .await
+        .expect("the write must not hang on the reads");
+    assert!(
+        matches!(&out, Err(StoreError::Unavailable(msg)) if msg.contains("still unknown")),
+        "{out:?}"
+    );
+    let summary = tokio::time::timeout(bounded, m.recover(f.lane.as_ref(), &f.gate))
+        .await
+        .expect("recovery must not hang on the reads")
+        .unwrap();
+    assert_eq!(summary.pending, [PAGE]);
+    f.remote.hang_reads(false);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE]);
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+#[tokio::test]
+async fn relation_targets_are_not_reserved_yet() {
+    // Pins the current behaviour (docs/spec/storage.md, "Not built yet"):
+    // only the written page is reserved, not the pages its relations name.
+    let f = Arc::new(Fixture::new());
+    let m = Arc::new(f.mirror());
+    f.write(&m, OTHER, &page("other")).await.unwrap();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    let hold = f.remote.hold_next(HoldPoint::BeforeApply);
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let linking = page("links to [[customer::other]]");
+    let a = tokio::spawn(async move { f2.write(&m2, PAGE, &linking).await });
+    hold.arrived().await;
+    f.write(&m, OTHER, &page("other, changed")).await.unwrap();
+    hold.release();
+    a.await.unwrap().unwrap();
 }
