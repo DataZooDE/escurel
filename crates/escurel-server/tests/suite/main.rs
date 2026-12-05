@@ -190,6 +190,7 @@ mod sql_validate;
 mod sql_view_tools;
 mod sql_write_back;
 mod stale_lake_boot;
+mod store_errors;
 mod surface_consolidation;
 mod synchronous_lake_durability;
 mod system_skills;

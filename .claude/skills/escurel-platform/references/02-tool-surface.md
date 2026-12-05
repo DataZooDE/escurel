@@ -170,7 +170,20 @@ subsequent write should pass as `base_version`. `commit: false` discards the
 session and writes nothing.
 
 If the write fails, the session is left **open** and the call errors —
-retry `close_session` rather than assuming the edit landed.
+retry `close_session` rather than assuming the edit landed. A lane store
+that cannot be reached answers `-32000` with `data.code`
+`store_unavailable` (`retryable: true`); `store_changed` (not retryable)
+means the stored page moved under a conditional write.
+
+**A commit is conditioned on the page it started from.** `open_session`
+records the hash of the page's stored bytes; if anything outside the
+session wrote the page meanwhile (`update_page`, a promoted draft, a
+merge), `close_session(commit: true)` refuses with `update_page`'s stale
+`base_sha256` shape — `{ok: false, issues: [{code: "conflict", location:
+"session"}], head_sha256, head_content}` — instead of overwriting it. The
+session stays open: discard it (`commit: false`) and reopen on the current
+page. Ops from several peers inside one session are not a conflict. Draft
+sessions are not affected (they commit to the draft).
 
 Earlier servers persisted only CRDT history on commit, so `final_version`
 advanced while the readable body did not — a client that then wrote back

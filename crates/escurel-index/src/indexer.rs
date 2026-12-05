@@ -1043,6 +1043,50 @@ impl Indexer {
         Ok(())
     }
 
+    /// Re-index `page_id` from the bytes the lane holds, when the index does
+    /// not reflect them. Returns `true` when it re-indexed, `false` when the
+    /// index already matches the lane or the lane has no such page.
+    ///
+    /// For a writer that finds its write already in the lane (a retry after
+    /// the process died, or the index step failed, between the lane write and
+    /// the index transaction): the lane is canonical, so the index is brought
+    /// up to it without writing the lane again. The comparison and the
+    /// re-index run under the write lock, so a concurrent write cannot slip
+    /// between reading the lane and indexing what was read.
+    pub async fn reindex_if_stale(
+        &self,
+        page_id: &str,
+        principal: Option<&str>,
+    ) -> Result<bool, IndexerError> {
+        let content = {
+            let _write = self.write_lock.lock().await;
+            let Some(content) = self.read_page_markdown(page_id).await? else {
+                return Ok(false);
+            };
+            let indexed: Option<String> = {
+                let conn = self.conn.lock().await;
+                conn.query_row(
+                    "SELECT body_hash FROM pages WHERE page_id = ?",
+                    params![page_id],
+                    |row| row.get(0),
+                )
+                .ok()
+            };
+            if indexed.as_deref() == Some(hash_body(&content).as_str()) {
+                return Ok(false);
+            }
+            self.update_page_locked(page_id, &content, principal, false)
+                .await?;
+            content
+        };
+        // As in `update_page_as`: a sql_view skill page keys its instances'
+        // search projections, refreshed outside the write lock.
+        if let Some(skill) = sql_view_skill_id(&content) {
+            self.refresh_search_projections_for_skill(&skill).await?;
+        }
+        Ok(true)
+    }
+
     /// [`Self::update_page_as`] with the lane write switchable.
     ///
     /// `write_lane = false` is for a caller that has just READ `content` from the lane (a rebuild): the
@@ -1063,7 +1107,26 @@ impl Indexer {
         // duration of this call; the embed below runs while readers
         // keep free access to `conn`.
         let _write = self.write_lock.lock().await;
+        self.update_page_locked(page_id, content, principal, write_lane)
+            .await
+    }
 
+    /// The body of [`Self::update_page_inner`]. The caller holds `write_lock`.
+    ///
+    /// Order: meta-skill guard, parse, derive the row values, embed, THEN the
+    /// lane write, then the index transaction. Everything that can refuse the
+    /// content or fail on a remote service runs before the lane changes, so a
+    /// failure there leaves the lane and the index at the previous version. A
+    /// failure after the lane write (the index transaction, or the process
+    /// dying) leaves the lane ahead of the index; a retry repairs it through
+    /// [`Self::reindex_if_stale`] or a rebuild, both of which read the lane.
+    async fn update_page_locked(
+        &self,
+        page_id: &str,
+        content: &str,
+        principal: Option<&str>,
+        write_lane: bool,
+    ) -> Result<(), IndexerError> {
         // The mandatory `escurel` meta-skill is protected: a write that
         // drops its skill identity or one of its established sections is
         // rejected (operators may append, never remove). See
@@ -1092,22 +1155,6 @@ impl Indexer {
             }
         }
         let parsed = parse(content)?;
-
-        // Persist the canonical markdown to the LaneStore BEFORE indexing.
-        // `update_page` previously wrote only the DuckDB index, leaving the
-        // LaneStore (the source of truth `rebuild`/`audit` read) out of sync —
-        // so a lost or dropped DuckDB rebuilt to an EMPTY corpus, breaking the
-        // crash-recovery contract (docs/spec/storage.md) and leaving `audit`
-        // permanently dirty. Writing the lane first (canonical) then the index
-        // (derived) keeps them in sync and makes the index safely rebuildable.
-        // `page_id` is the lane key (`markdown/<relpath>`), as `seed_from_dir`
-        // and `ensure_system_skills` already rely on.
-        if write_lane {
-            let key = Key::new(self.tenant.as_str(), page_id.to_owned())?;
-            self.store
-                .write(&key, Bytes::from(content.to_owned()))
-                .await?;
-        }
 
         let frontmatter_json = mapping_to_json(&parsed.frontmatter.fields)?;
         let body_hash = hash_body(content);
@@ -1164,7 +1211,7 @@ impl Indexer {
         // Embed WITHOUT holding the connection mutex. Out-of-order
         // commits — the original hazard a codex review of M2.1 caught,
         // where a slow embed finishes second and overwrites newer
-        // content — are prevented by `write_lock` (taken at the top of
+        // content — are prevented by `write_lock` (held by the caller of
         // this fn), which serialises writers through the whole
         // embed → write sequence. Keeping `conn` free during the
         // (potentially network-bound) embed means concurrent reads
@@ -1183,6 +1230,22 @@ impl Indexer {
                 expected: BLOCKS_DENSE_VEC_DIM,
                 got: dense_vec.len(),
             });
+        }
+
+        // Persist the canonical markdown to the LaneStore BEFORE indexing,
+        // and only after everything that can refuse the content (parse, the
+        // frontmatter conversion, the embed) has succeeded. The lane is the
+        // source of truth `rebuild`/`audit` read: writing it first (canonical)
+        // and the index second (derived) keeps the index rebuildable. Writing
+        // it before the embed let an embedding failure leave the lane at the
+        // new text and the index at the old one, which no retry repaired.
+        // `page_id` is the lane key (`markdown/<relpath>`), as `seed_from_dir`
+        // and `ensure_system_skills` already rely on.
+        if write_lane {
+            let key = Key::new(self.tenant.as_str(), page_id.to_owned())?;
+            self.store
+                .write(&key, Bytes::from(content.to_owned()))
+                .await?;
         }
 
         // Take the connection mutex only for the transaction.

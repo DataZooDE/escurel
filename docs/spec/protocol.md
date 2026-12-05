@@ -1061,6 +1061,19 @@ still discard with `commit: false`. `apply_op` itself stays keyed by
 session possession (session ids are unguessable); the open and close
 gates are what hold.
 
+**Base check.** A page session's commit writes the whole merged body,
+so it is conditioned on the page it started from: `open_session`
+records the SHA-256 of the page's stored bytes (`""` when no page
+exists), and `close_session {commit: true}` refuses when the page no
+longer hashes to that, decided under the same gate as the write. Ops
+from any number of peers inside the session are not a conflict; only a
+write to the page from outside the session (`update_page`, a promoted
+draft, a merge) is. The refusal has `update_page`'s stale-`base_sha256`
+shape: `{ok: false, issues: [{code: "conflict", location: "session",
+…}], head_sha256, head_content}`. The session stays open; discard it
+with `commit: false` and reopen on the current page. A draft session
+commits to its draft, not the page, and carries no base.
+
 #### `update_page` (whole-page fallback)
 
 ```jsonc
@@ -1715,6 +1728,8 @@ succeed. Codes in use:
 | `unknown_session` | `-32603` | no | session never opened / already closed — reopen |
 | `event_not_found` | `-32602` | no | absent OR hidden by the event ACL (no existence oracle) |
 | `already_assigned` | `-32602` | no | another worker won the `assign_event` CAS |
+| `store_changed` | `-32000` | no | a page write's lane store refused a conditional write because the stored value moved; read again and decide again |
+| `store_unavailable` | `-32000` | **yes** | a page write's lane store could not be reached (a transient failure outlasted the retry budget); nothing was written to the index; retry the same call later |
 
 Errors without `data` are unclassified internal faults; treat as
 non-retryable server errors. New codes are additive.

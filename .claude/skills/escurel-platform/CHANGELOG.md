@@ -4,6 +4,13 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.42.0 — session commits check their base; typed store errors
+
+- `close_session(commit: true)` refuses with a `conflict` (`location: "session"`) when the page was written
+  from outside the session after it opened, instead of overwriting it; the session stays open (references/02).
+- Page writes answer an unreachable lane store with `data.code` `store_unavailable` (retryable) and a moved
+  value under a conditional write with `store_changed` (references/02, 03).
+
 ## 0.41.0 — governed instruction improvement
 
 - Existing capture events, private acceptance-suite instances, held drafts and Review support bounded instruction experiments (references/11).
