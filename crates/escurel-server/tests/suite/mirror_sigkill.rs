@@ -723,6 +723,17 @@ async fn proposal_round(step: &str, decision: OnProposal, expect: Expect) {
     );
     assert_eq!(expand_sha(&base).await, Some(sha(&served)), "{tag}");
     assert_eq!(draft_status(&base, &proposal).await, status, "{tag}");
+    if let Expect::New = expect {
+        // The decision is announced once, also when the kill came after the
+        // draft was closed and before its review event was stored.
+        let transition = if status == "promoted" {
+            "draft-promoted"
+        } else {
+            "draft-discarded"
+        };
+        let review = event(&base, &format!("review:{proposal}:{transition}")).await;
+        assert!(!review.is_null(), "{tag} the review event is stored");
+    }
     sigterm(server);
     assert_eq!(
         dirs.remote_store().head_body(&remote_key).as_deref(),
@@ -759,7 +770,7 @@ async fn proposal_round(step: &str, decision: OnProposal, expect: Expect) {
 async fn a_sigkill_while_accepting_a_store_proposal_is_recovered_on_restart() {
     // Accepting unchanged writes nothing remote: journalled, it is finished
     // by recovery from the reservation on.
-    for step in ["after-reserve", "after-working-copy"] {
+    for step in ["after-reserve", "after-working-copy", "after-decide"] {
         proposal_round(step, OnProposal::Accept, Expect::New).await;
     }
     for (step, expect) in [
@@ -779,6 +790,7 @@ async fn a_sigkill_while_rejecting_a_store_proposal_is_recovered_on_restart() {
         ("remote-after-apply", Expect::New),
         ("after-remote", Expect::New),
         ("after-working-copy", Expect::New),
+        ("after-decide", Expect::New),
     ] {
         proposal_round(step, OnProposal::Reject, expect).await;
     }

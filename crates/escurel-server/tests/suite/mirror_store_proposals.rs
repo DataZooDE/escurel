@@ -63,6 +63,20 @@ struct Harness {
 }
 
 async fn start() -> Harness {
+    start_with(Setup::default()).await
+}
+
+/// How [`start_with`] sets the gateway up.
+#[derive(Default, Clone, Copy)]
+struct Setup {
+    /// No retry of an unclear remote write: it is abandoned at once (and may
+    /// land late).
+    no_retry: bool,
+    /// Run the recovery sweep every 100 ms (it settles late landings).
+    sweep: bool,
+}
+
+async fn start_with(setup: Setup) -> Harness {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     let scope = MirrorScope::new(["customer"]);
@@ -86,7 +100,11 @@ async fn start() -> Harness {
             scope,
             Arc::clone(&remote) as _,
             MirrorOptions {
-                retry_budget: Duration::from_millis(200),
+                retry_budget: if setup.no_retry {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(200)
+                },
                 retry_backoff: Duration::from_millis(20),
                 ..MirrorOptions::default()
             },
@@ -102,6 +120,7 @@ async fn start() -> Harness {
             write_acl: Some(WriteAclMode::Enforce),
             // Sessions exist (a draft session on a store proposal is refused).
             live_crdt: true,
+            minted_run_sweep: setup.sweep.then_some(Duration::from_millis(100)),
             ..Default::default()
         },
     })
@@ -504,4 +523,359 @@ async fn a_write_of_a_mirrored_page_without_a_base_is_refused() {
         )
         .await;
     assert_eq!(out["ok"], json!(true), "{out}");
+}
+
+// ── Review findings on the one four-eyes rule (store proposals, round 2). ──
+
+/// Every open store proposal of the page, newest first.
+async fn open_store_proposals(h: &Harness) -> Vec<Value> {
+    let token = h.member("user:viewer", None);
+    let listed = h.call(&token, "list_drafts", json!({})).await;
+    listed["drafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["origin"] == json!("store") && d["target_page_id"] == json!(ACME))
+        .cloned()
+        .collect()
+}
+
+/// Reject the open proposal `id` as `user:carol`; the write back runs into a
+/// newer remote version, which the gateway then files.
+async fn discover_newer(h: &Harness, id: &str) {
+    let carol = h.member("user:carol", Some(&[CAROL]));
+    let out = h
+        .rpc(
+            &carol,
+            "discard_draft",
+            json!({ "draft_id": id, "reason": "no" }),
+        )
+        .await;
+    assert_eq!(
+        out["error"]["data"]["code"],
+        json!("store_changed"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn filing_a_store_proposal_needs_verified_identities() {
+    let h = start().await;
+    h.edited(None).await;
+    let id = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    let dave = h.member("user:dave", None);
+    let out = h
+        .call(&dave, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(issue_code(&out), Some("identities_required"), "{out}");
+    let p = h.proposal().await;
+    assert_eq!(p["filed_by"], json!([]), "nobody filed it: {p}");
+}
+
+#[tokio::test]
+async fn every_member_who_filed_stays_one_of_the_people_involved() {
+    let h = start().await;
+    h.edited(None).await;
+    let id = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    let alice = h.member("user:alice", Some(&["store:t1:alice-work"]));
+    let out = h
+        .call(&alice, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    let bob = h.member("user:bob", Some(&[BOB]));
+    let out = h
+        .call(&bob, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        out["draft"]["filed_by"],
+        json!(["user:alice", "user:bob"]),
+        "{out}"
+    );
+    // Alice, with another of her accounts in the remote store, filed it: she
+    // may not accept it.
+    let alice_again = h.member("user:alice", Some(&["store:t1:alice-home"]));
+    let out = h
+        .call(&alice_again, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(issue_code(&out), Some("self_review"), "{out}");
+    assert_eq!(h.working_copy().await, Some(customer("one")));
+}
+
+#[tokio::test]
+async fn the_same_bytes_saved_again_by_another_editor_join_the_proposal() {
+    let h = start().await;
+    h.edited(Some(ALICE)).await;
+    let first = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    // Bob changes the file and restores the bytes of the proposal.
+    h.remote.edit(&remote_key(), customer("bob's"), Some(BOB));
+    h.remote.edit(&remote_key(), customer("theirs"), Some(BOB));
+    discover_newer(&h, &first).await;
+    let p = h.proposal().await;
+    assert_eq!(p["content"], json!(customer("theirs")));
+    let editors: Vec<String> = serde_json::from_value(p["editors"].clone()).unwrap();
+    assert!(editors.contains(&BOB.to_owned()), "{p}");
+    let bob = h.member("user:bob", Some(&[BOB]));
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": p["draft_id"] }))
+        .await;
+    assert_eq!(issue_code(&out), Some("store_editor"), "{out}");
+    // Nor through the proposal he saw before.
+    let out = h
+        .rpc(&bob, "promote_draft", json!({ "draft_id": first }))
+        .await;
+    assert!(
+        out["result"]["structuredContent"]["ok"] != json!(true),
+        "{out}"
+    );
+    assert_eq!(h.working_copy().await, Some(customer("one")));
+}
+
+#[tokio::test]
+async fn the_same_bytes_saved_again_without_an_author_make_the_editors_incomplete() {
+    let h = start().await;
+    h.edited(Some(ALICE)).await;
+    let first = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    h.remote.edit(&remote_key(), customer("someone's"), None);
+    h.remote.edit(&remote_key(), customer("theirs"), None);
+    discover_newer(&h, &first).await;
+    let p = h.proposal().await;
+    assert_eq!(p["editors_complete"], json!(false), "{p}");
+    let bob = h.member("user:bob", Some(&[BOB]));
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": p["draft_id"] }))
+        .await;
+    assert_eq!(issue_code(&out), Some("store_editors_incomplete"), "{out}");
+}
+
+/// A crash between creating a replacement proposal and closing the one it
+/// replaces leaves two open: the next filing keeps one, with everyone.
+#[tokio::test]
+async fn a_replacement_left_beside_the_proposal_it_replaced_is_settled_with_every_person() {
+    let h = start().await;
+    h.edited(Some(ALICE)).await;
+    let first = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    // What a crash after the create and before the close leaves: a second
+    // open store proposal of the page.
+    let left = h
+        .indexer
+        .create_draft(escurel_index::drafts::NewDraft {
+            target_page_id: ACME.to_owned(),
+            content: customer("theirs"),
+            base_sha256: Some(sha(&customer("one"))),
+            author: "escurel:remote-store".to_owned(),
+            origin: Some(escurel_index::drafts::ORIGIN_STORE.to_owned()),
+            editors: vec![CAROL.to_owned()],
+            editors_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.remote
+        .edit(&remote_key(), customer("theirs again"), Some(BOB));
+    discover_newer(&h, &left.draft_id).await;
+    let open = open_store_proposals(&h).await;
+    assert_eq!(open.len(), 1, "one open store proposal: {open:?}");
+    let editors: Vec<String> = serde_json::from_value(open[0]["editors"].clone()).unwrap();
+    for e in [ALICE, BOB, CAROL] {
+        assert!(editors.contains(&e.to_owned()), "{e} in {editors:?}");
+    }
+    let old = h
+        .call(
+            &h.member("user:viewer", None),
+            "get_draft",
+            json!({ "draft_id": first }),
+        )
+        .await;
+    assert_eq!(old["draft"]["status"], json!("discarded"), "{old}");
+}
+
+#[tokio::test]
+async fn identities_that_differ_only_in_case_are_the_same_editor() {
+    let h = start().await;
+    h.edited(Some("store:t1:Alice")).await;
+    let id = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    let alice = h.member("user:alice-2", Some(&["STORE:t1:alice"]));
+    let out = h
+        .call(&alice, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(issue_code(&out), Some("store_editor"), "{out}");
+    assert_eq!(h.working_copy().await, Some(customer("one")));
+}
+
+#[tokio::test]
+async fn accepting_or_filing_needs_an_identity_in_the_store_s_namespace() {
+    let h = start().await;
+    h.edited(Some(ALICE)).await;
+    let id = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    let bob = h.member("user:bob", Some(&["elsewhere:bob"]));
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(issue_code(&out), Some("identities_required"), "{out}");
+    let out = h
+        .call(&bob, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(issue_code(&out), Some("identities_required"), "{out}");
+}
+
+#[tokio::test]
+async fn nobody_but_a_service_credential_decides_a_store_proposal_for_someone_else() {
+    let h = start().await;
+    h.edited(Some(ALICE)).await;
+    let id = h.proposal().await["draft_id"].as_str().unwrap().to_owned();
+    // An admin with identities of their own may not record the editor as
+    // the person who decided.
+    let admin = h
+        .process
+        .mint_token_with_groups(TENANT, "user:admin", &["editors"], true);
+    let admin = h
+        .process
+        .resign_token_with_claim(&admin, "verified_identities", json!([BOB]));
+    for (tool, args) in [
+        (
+            "promote_draft",
+            json!({ "draft_id": id, "decided_by": "user:alice" }),
+        ),
+        (
+            "file_store_proposal",
+            json!({ "draft_id": id, "decided_by": "user:alice" }),
+        ),
+        (
+            "discard_draft",
+            json!({ "draft_id": id, "decided_by": "user:alice", "reason": "no" }),
+        ),
+    ] {
+        let out = h.call(&admin, tool, args).await;
+        assert_eq!(
+            issue_code(&out),
+            Some("decided_by_not_caller"),
+            "{tool}: {out}"
+        );
+    }
+    assert_eq!(h.working_copy().await, Some(customer("one")));
+}
+
+#[tokio::test]
+async fn who_may_see_a_store_proposal_follows_the_accepted_page() {
+    let h = start().await;
+    let writer = h.member("user:writer", None);
+    let restricted = |text: &str, read: &str| {
+        format!(
+            "---\nkind: instance\nskill: customer\nid: acme\nacl:\n  read: [{read}]\n---\n# acme\n{text}\n"
+        )
+    };
+    let one = restricted("one", "editors");
+    let out = h
+        .call(
+            &writer,
+            "update_page",
+            json!({ "page_id": ACME, "content": one, "base_sha256": "" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    // The direct edit opens the page to everyone.
+    h.remote
+        .edit(&remote_key(), restricted("theirs", "public"), Some(ALICE));
+    let out = h
+        .rpc(
+            &writer,
+            "update_page",
+            json!({ "page_id": ACME, "content": restricted("ours", "editors"),
+                    "base_sha256": sha(&one) }),
+        )
+        .await;
+    assert_eq!(
+        out["error"]["data"]["code"],
+        json!("store_changed"),
+        "{out}"
+    );
+    let reader = h
+        .process
+        .mint_token_with_groups(TENANT, "user:reader", &["readers"], false);
+    let listed = h.call(&reader, "list_drafts", json!({})).await;
+    let seen = listed["drafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["origin"] == json!("store"));
+    assert!(!seen, "the reader may not read the accepted page: {listed}");
+    // Someone who may read the accepted page sees it.
+    assert_eq!(open_store_proposals(&h).await.len(), 1);
+}
+
+/// A member's draft whose promotion went unclear, withdrawn by its author,
+/// that then lands late, is a store proposal its author may not accept.
+#[tokio::test]
+async fn the_author_of_a_withdrawn_draft_may_not_accept_its_late_landing() {
+    let h = start_with(Setup {
+        no_retry: true,
+        sweep: true,
+    })
+    .await;
+    let writer = h.member("user:writer", None);
+    let one = customer("one");
+    let out = h
+        .call(
+            &writer,
+            "update_page",
+            json!({ "page_id": ACME, "content": one, "base_sha256": "" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    let alice = h.member("user:alice", Some(&[ALICE]));
+    let made = h
+        .call(
+            &alice,
+            "create_draft",
+            json!({ "target_page_id": ACME, "content": customer("alice's"),
+                    "base_sha256": sha(&one) }),
+        )
+        .await;
+    assert_eq!(made["ok"], json!(true), "{made}");
+    let draft = made["draft"]["draft_id"].as_str().unwrap().to_owned();
+    h.remote
+        .push_fault(escurel_storage::remote::fake::FakeFault::CommitLate);
+    let bob = h.member("user:bob", Some(&[BOB]));
+    let out = h
+        .rpc(&bob, "promote_draft", json!({ "draft_id": draft }))
+        .await;
+    assert!(
+        out["result"]["structuredContent"]["ok"] != json!(true),
+        "the write is unclear: {out}"
+    );
+    // The author withdraws it, then the write lands.
+    let out = h
+        .call(&alice, "discard_draft", json!({ "draft_id": draft }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(h.remote.land_late(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let p = loop {
+        if let Some(p) = open_store_proposals(&h).await.into_iter().next() {
+            break p;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late landing is never filed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(p["content"], json!(customer("alice's")));
+    assert_eq!(p["editors_complete"], json!(false), "{p}");
+    // A member files it; Alice still may not accept it.
+    let carol = h.member("user:carol", Some(&[CAROL]));
+    let out = h
+        .call(
+            &carol,
+            "file_store_proposal",
+            json!({ "draft_id": p["draft_id"] }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    let out = h
+        .call(&alice, "promote_draft", json!({ "draft_id": p["draft_id"] }))
+        .await;
+    assert_eq!(issue_code(&out), Some("self_review"), "{out}");
+    assert_eq!(h.working_copy().await, Some(one));
 }

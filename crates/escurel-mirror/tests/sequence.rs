@@ -43,6 +43,8 @@ struct Lane {
     /// Store proposals filed, in order: `(draft id, page, content, editors,
     /// editors complete, the proposal it replaced)`.
     proposals: std::sync::Mutex<Vec<Proposal>>,
+    /// How many of the next filings fail operationally.
+    file_failures: AtomicUsize,
 }
 
 /// One store proposal [`Lane`] filed.
@@ -68,6 +70,7 @@ impl Lane {
             decide_failures: AtomicUsize::new(0),
             closed: std::sync::Mutex::new(Vec::new()),
             proposals: std::sync::Mutex::new(Vec::new()),
+            file_failures: AtomicUsize::new(0),
         }
     }
 
@@ -141,6 +144,13 @@ impl WorkingCopy for Lane {
     }
 
     async fn file_proposal(&self, p: &StoreProposal<'_>) -> Result<Filed, WorkingCopyError> {
+        if self
+            .file_failures
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err("the draft table is not reachable".into());
+        }
         let mut proposals = self.proposals.lock().unwrap();
         // Idempotent: the open proposal already holds these bytes.
         if let Some(open) = p.open
@@ -1862,4 +1872,75 @@ async fn a_late_landing_of_a_discarded_draft_becomes_a_store_proposal() {
     assert_eq!(proposals[0].content, page("two"));
     assert_eq!(row.open_proposal.as_deref(), Some("p1"));
     assert_eq!(m.pending_count().unwrap(), 0, "nothing left to watch");
+}
+
+/// The gateway's own write is attributed to its own account in the remote
+/// store: that is nobody's edit. A late landing of a discarded draft is a
+/// proposal whose editors are not complete.
+#[tokio::test]
+async fn the_gateway_s_own_account_is_never_counted_as_an_editor() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    let out = f.write_draft(&m, PAGE, &page("two"), Some("d7")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    f.lane.closed.lock().unwrap().push("d7".to_owned());
+    assert_eq!(f.remote.land_late(), 1);
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    let proposals = f.lane.proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert!(proposals[0].editors.is_empty(), "{proposals:?}");
+    assert!(!proposals[0].complete, "{proposals:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert!(!row.editors_complete, "{row:?}");
+}
+
+/// Recovery asks whether the late landing's draft is still open under the
+/// gate: a discard that held the gate meanwhile wins.
+#[tokio::test]
+async fn a_discard_while_recovery_waits_for_the_gate_wins_over_the_late_landing() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    let out = f.write_draft(&m, PAGE, &page("two"), Some("d7")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    assert_eq!(f.remote.land_late(), 1);
+    // The discard holds the gate while recovery reads the remote store.
+    let guard = f.gate.lock().await;
+    let discard = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.lane.closed.lock().unwrap().push("d7".to_owned());
+        drop(guard);
+    };
+    let (summary, ()) = tokio::join!(m.recover(f.lane.as_ref(), &f.gate), discard);
+    let summary = summary.unwrap();
+    assert!(summary.finalised.is_empty(), "{summary:?}");
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
+    assert!(f.lane.decided().is_empty(), "the discard stands");
+    let proposals = f.lane.proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].content, page("two"));
+}
+
+/// A direct edit whose filing failed leaves its page locked with no
+/// proposal: the recovery sweep files it.
+#[tokio::test]
+async fn recovery_files_an_edited_page_that_has_no_proposal() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote
+        .edit(&remote_key(REMOTE), page("theirs"), Some("store:someone"));
+    f.lane.file_failures.store(1, SeqCst);
+    let out = f.write(&m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Edited);
+    assert!(row.open_proposal.is_none(), "{row:?}");
+    m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.open_proposal.as_deref(), Some("p1"), "{row:?}");
+    assert_eq!(f.lane.proposals().len(), 1);
 }
