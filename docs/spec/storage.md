@@ -442,10 +442,11 @@ the draft's inbox event to the page (`WorkingCopy::announce`, called after
 finished is announced like one `promote_draft` answered, and the online path
 announcing again changes nothing. A decision recorded before a crash and not
 yet announced is announced by recovery (the draft already holds it). A failure
-to store the review event or the assignment is an error like a failed
-decision: the journal entry stays and recovery announces again (an inbox event
-that is gone, or assigned to another page, is logged: trying again cannot
-change it).
+to store the review event or the assignment does not fail the write: the page
+and the decision stand, the write answers `announced: false`, and the journal
+entry stays as `decided` (holding no page) until recovery has announced it
+(an inbox event that is gone, or assigned to another page, is only logged:
+trying again cannot change it).
 
 **Journal entry** (one row per write in flight): `entry_id`, `page_id`,
 `operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
@@ -460,7 +461,9 @@ written before the column existed reads as `write`), `canonical` (the full bytes
 form until the store codecs exist), `remote_path`, `remote_id` and
 `expected_version` (both null for a create), `draft_id`, `draft_sha256`,
 `reviewer`, `reason`, `editors`, `principal`, `stage` (`reserved`,
-`remote_done`, `abandoned`), `result_id` and `result_version` (for an
+`remote_done`, `abandoned`, `decided`: finished except that announcing its
+draft decision failed, holds no page, recovery announces and deletes it),
+`result_id` and `result_version` (for an
 abandoned entry: the version that overtook it, both empty when the file is
 gone, null while the write may still land late), timestamps. A finished
 entry is deleted; an abandoned one is kept for a day.

@@ -177,6 +177,10 @@ pub enum Stage {
     /// a day, so that a late write of these bytes can still be recognised;
     /// see [`JournalEntry::result_version`].
     Abandoned,
+    /// Finished (the working copy, the draft decision and the ledger hold
+    /// the write; the page is free), except that announcing the decision
+    /// failed: recovery announces it again and then deletes the entry.
+    Decided,
 }
 
 impl Stage {
@@ -186,6 +190,7 @@ impl Stage {
             Self::Reserved => "reserved",
             Self::RemoteDone => "remote_done",
             Self::Abandoned => "abandoned",
+            Self::Decided => "decided",
         }
     }
 
@@ -195,6 +200,7 @@ impl Stage {
             "reserved" => Self::Reserved,
             "remote_done" => Self::RemoteDone,
             "abandoned" => Self::Abandoned,
+            "decided" => Self::Decided,
             _ => return None,
         })
     }

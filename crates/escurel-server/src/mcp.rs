@@ -2739,7 +2739,9 @@ async fn tool_close_session(
                 None,
             )
             .await;
-            written.map_err(|e| tools_write::write_error("close_session write-through", &e))?;
+            written
+                .map(|_| ())
+                .map_err(|e| tools_write::write_error("close_session write-through", &e))?;
         }
     }
 

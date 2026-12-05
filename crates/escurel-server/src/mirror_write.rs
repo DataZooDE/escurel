@@ -53,6 +53,9 @@ pub(crate) struct IndexerWorkingCopy<'a> {
     indexer: &'a Indexer,
     prepared: std::sync::Mutex<Option<PreparedPage>>,
     state: Option<&'a crate::server::AppState>,
+    /// Announcing a decision failed (the mirror keeps the entry for
+    /// recovery); the online write answers `announced: false`.
+    announce_failed: AtomicBool,
 }
 
 impl<'a> IndexerWorkingCopy<'a> {
@@ -61,6 +64,7 @@ impl<'a> IndexerWorkingCopy<'a> {
             indexer,
             prepared: std::sync::Mutex::new(prepared),
             state: None,
+            announce_failed: AtomicBool::new(false),
         }
     }
 
@@ -290,8 +294,13 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             return Ok(());
         }
         let reason = entry.reason.as_deref().unwrap_or_default();
-        self.announce_decision(&draft, status, reviewer, reason)
-            .await?;
+        if let Err(e) = self
+            .announce_decision(&draft, status, reviewer, reason)
+            .await
+        {
+            self.announce_failed.store(true, Ordering::SeqCst);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -449,6 +458,15 @@ pub(crate) fn mirror_for<'a>(
     state.mirror.as_ref().filter(|m| m.is_mirrored(page_id))
 }
 
+/// A page write that landed.
+pub(crate) struct Written {
+    /// The decision the write carried is announced (review event, inbox
+    /// assignment). `false` when announcing failed after the page and the
+    /// decision landed: the mirror keeps its journal entry and recovery
+    /// announces it. Always `true` for a write that decides nothing.
+    pub(crate) announced: bool,
+}
+
 /// The draft a write accepts, for the journal and the finalise step.
 pub(crate) struct DraftDecision<'a> {
     pub(crate) draft: &'a DraftInfo,
@@ -484,10 +502,10 @@ pub(crate) async fn write_page<'g>(
     content: &str,
     principal: Option<&str>,
     draft: Option<DraftDecision<'_>>,
-) -> (MutexGuard<'g, ()>, Result<(), IndexerError>) {
+) -> (MutexGuard<'g, ()>, Result<Written, IndexerError>) {
     let Some(mirror) = mirror_for(state, page_id) else {
         let written = indexer.update_page_as(page_id, content, principal).await;
-        return (guard, written);
+        return (guard, written.map(|()| Written { announced: true }));
     };
     // A promotion decides a draft that must still be open: the write
     // sequence checks it under the gate before every reservation
@@ -537,7 +555,11 @@ pub(crate) async fn write_page<'g>(
     let (guard, written) = mirror
         .write_sequence(&state.update_page_gate, guard, &req, &wc)
         .await;
-    (guard, written.map(|_| ()).map_err(mirror_error))
+    let announced = !wc.announce_failed.load(Ordering::SeqCst);
+    (
+        guard,
+        written.map(|_| Written { announced }).map_err(mirror_error),
+    )
 }
 
 /// Reject the store proposal `draft` of a mirrored page: write the accepted

@@ -45,6 +45,10 @@ struct Lane {
     proposals: std::sync::Mutex<Vec<Proposal>>,
     /// How many of the next filings fail operationally.
     file_failures: AtomicUsize,
+    /// How many of the next announcements fail.
+    announce_failures: AtomicUsize,
+    /// Draft decisions announced, in order (repeats included).
+    announced: std::sync::Mutex<Vec<String>>,
 }
 
 /// One store proposal [`Lane`] filed.
@@ -72,6 +76,8 @@ impl Lane {
             closed: std::sync::Mutex::new(Vec::new()),
             proposals: std::sync::Mutex::new(Vec::new()),
             file_failures: AtomicUsize::new(0),
+            announce_failures: AtomicUsize::new(0),
+            announced: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -142,6 +148,21 @@ impl WorkingCopy for Lane {
 
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
         Ok(!self.closed.lock().unwrap().iter().any(|d| d == draft_id))
+    }
+
+    async fn announce(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        if self
+            .announce_failures
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err("the event table is not reachable".into());
+        }
+        self.announced
+            .lock()
+            .unwrap()
+            .push(entry.draft_id.clone().unwrap_or_default());
+        Ok(())
     }
 
     async fn draft_people(&self, draft_id: &str) -> Result<Vec<String>, WorkingCopyError> {
@@ -1952,4 +1973,35 @@ async fn recovery_files_an_edited_page_that_has_no_proposal() {
     let row = m.ledger_entry(PAGE).unwrap().unwrap();
     assert_eq!(row.open_proposal.as_deref(), Some("p1"), "{row:?}");
     assert_eq!(f.lane.proposals().len(), 1);
+}
+
+/// Announcing a decision fails after the page and the decision landed: the
+/// write still answers success, the journal entry stays `decided` (holding no
+/// page), and recovery announces it and deletes the entry.
+#[tokio::test]
+async fn a_decision_that_could_not_be_announced_lands_and_is_announced_by_recovery() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.lane.announce_failures.store(1, SeqCst);
+    f.write_draft(&m, PAGE, &page("two"), Some("d1"))
+        .await
+        .expect("the write and the decision stand");
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("two"));
+    assert_eq!(f.lane.decided(), [decision("d1")]);
+    assert!(f.lane.announced.lock().unwrap().is_empty());
+    let journal = m.journal().unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].stage, Stage::Decided);
+    assert_eq!(
+        m.ledger_entry(PAGE).unwrap().unwrap().state,
+        FileState::InStep
+    );
+    // The page is free: the next write lands.
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_eq!(*f.lane.announced.lock().unwrap(), ["d1"]);
+    assert!(m.journal().unwrap().is_empty());
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("three"));
 }

@@ -210,8 +210,9 @@ pub trait WorkingCopy: Send + Sync {
     /// [`Decided::Recorded`]: also when the decision had been recorded
     /// before (a crash between recording and announcing), so it must be
     /// idempotent and announce only a decision the draft actually holds. An
-    /// `Err` keeps the journal entry, and recovery announces again. The
-    /// default announces nothing.
+    /// `Err` does not fail the write (the page and the decision stand): the
+    /// journal entry stays as [`Stage::Decided`] and recovery announces
+    /// again. The default announces nothing.
     async fn announce(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
         let _ = entry;
         Ok(())
@@ -744,7 +745,9 @@ impl Mirror {
             return Ok(None);
         }
         owners.claimed.insert(entry.entry_id);
-        if entry.stage != Stage::Abandoned {
+        // An abandoned entry holds no page until a late landing takes it; a
+        // decided one holds none at all (only its announcement is left).
+        if !matches!(entry.stage, Stage::Abandoned | Stage::Decided) {
             owners
                 .pages
                 .entry(entry.page_id.clone())
@@ -1218,15 +1221,18 @@ impl Mirror {
         .await
         .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         self.step(MirrorStep::WorkingCopyApplied).await;
+        // Whether announcing the decision failed: the write and the decision
+        // stand (the caller is answered as such), and the journal entry stays
+        // as `decided` so recovery announces again.
+        let mut announce_pending = false;
         if entry.draft_id.is_some() {
             match wc.decide(entry).await {
                 Ok(Decided::Recorded) => {
                     self.step(MirrorStep::DraftDecided).await;
-                    wc.announce(entry).await.map_err(|e| {
-                        MirrorError::WorkingCopy(format!(
-                            "the draft decision could not be announced yet, recovery tries again: {e}"
-                        ))
-                    })?;
+                    if let Err(e) = wc.announce(entry).await {
+                        tracing::warn!(page_id = %entry.page_id, draft_id = ?entry.draft_id, error = %e, "mirror: the draft decision is recorded but not announced yet; recovery announces it");
+                        announce_pending = true;
+                    }
                 }
                 Ok(Decided::Conflict { status }) => {
                     let e = MirrorError::WorkingCopy(format!(
@@ -1276,8 +1282,38 @@ impl Mirror {
                 "injected: the journal entry could not be closed".to_owned(),
             ));
         }
-        self.db.journal_delete(entry.entry_id)?;
+        if announce_pending {
+            self.db.journal_set_stage(
+                entry.entry_id,
+                Stage::Decided,
+                Some((&ours.file.id, &ours.version)),
+            )?;
+        } else {
+            self.db.journal_delete(entry.entry_id)?;
+        }
         self.release(entry);
+        Ok(())
+    }
+
+    /// Recovery of a `decided` entry: everything stands except the
+    /// decision's announcement, which is made again (idempotent); then the
+    /// entry is deleted. Holds no page.
+    async fn recover_announce(
+        &self,
+        entry: &JournalEntry,
+        wc: &dyn WorkingCopy,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), MirrorError> {
+        match wc.announce(entry).await {
+            Ok(()) => {
+                self.db.journal_delete(entry.entry_id)?;
+                summary.finalised.push(entry.page_id.clone());
+            }
+            Err(e) => {
+                tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the draft decision is still not announced; tried again later");
+                summary.pending.push(entry.page_id.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1826,6 +1862,9 @@ impl Mirror {
         gate: &tokio::sync::Mutex<()>,
         summary: &mut RecoverySummary,
     ) -> Result<(), MirrorError> {
+        if entry.stage == Stage::Decided {
+            return self.recover_announce(entry, wc, summary).await;
+        }
         if entry.kind == JournalKind::Adopt {
             return self.recover_adopt(entry, wc, gate, summary).await;
         }

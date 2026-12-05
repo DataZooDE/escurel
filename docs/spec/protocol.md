@@ -1201,7 +1201,10 @@ write of its page answers `store_changed`.
   filed it, nobody may accept it (`store_editors_incomplete`). `decided_by`
   may name only the caller (`decided_by_not_caller`), except for a service
   credential, whose verified identities must then be those of the person it
-  names. The rule is checked again under the write gate. Accepted unchanged, the working copy
+  names. The rule is checked again under the write gate. On a mirrored
+  page, a promotion whose page and decision landed but whose review event or
+  inbox assignment could not be stored yet answers `ok: true` with
+  `announced: false`; the gateway announces it later. Accepted unchanged, the working copy
   takes the edit over and nothing is written to the remote store; with
   `content` (accept with changes), the correction is written back,
   conditional on the version the reviewer saw. A newer version found instead

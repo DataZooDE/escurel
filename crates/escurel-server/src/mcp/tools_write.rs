@@ -1290,7 +1290,7 @@ async fn update_page_checked(
     )
     .await;
     match written {
-        Ok(()) => {
+        Ok(written) => {
             // #558: the write above is only durable in the local DuckDB,
             // which `SingleFileStore::Always` wipes on every writer
             // boot. Publish this page's rows into the lake NOW, still
@@ -1367,12 +1367,20 @@ async fn update_page_checked(
             // Announce the confirmed write as an inbox event, so a consumer
             // can be woken by a write instead of polling for it.
             emit_page_event(indexer, state.webhook.as_ref(), &a, &new_version);
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "issues": [],
                 "new_version": new_version,
                 "auto_merged": auto_merged,
-            }))
+            });
+            // The page and the decision landed, but the decision's review
+            // event or inbox assignment could not be stored yet: not an
+            // error (nothing to retry for the caller), and recovery
+            // announces it from the mirror's journal.
+            if !written.announced {
+                out["announced"] = json!(false);
+            }
+            Ok(out)
         }
         // The protected meta-skill rejects the write as an
         // error-severity issue rather than an opaque server error.

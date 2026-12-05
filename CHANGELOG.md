@@ -149,7 +149,9 @@ Fixed:
   replace the proposal with every editor and the right completeness. A replacement proposal is created before the
   replaced one is closed, and a filing settles every open store proposal of the page into one. Recovery asks
   whether a late landing's draft is still open under the gate, announces a decision recorded before a crash (new
-  hold step `after-decide`) and keeps the journal entry when the review event cannot be stored, and files every
+  hold step `after-decide`), and when the review event or inbox assignment cannot be stored after the page and
+  decision landed, answers success with `announced: false` and keeps the journal entry (stage `decided`) for
+  recovery to announce; it also files every
   `edited` row that has no open store proposal. A malformed `editors` list on a draft is a read error, not an
   empty list. `merge_branch` writes a page the branch creates as a create (`""`), not against the head.
 - **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the
