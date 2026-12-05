@@ -1071,6 +1071,80 @@ impl Indexer {
         Ok(intersects(&policy, &effective))
     }
 
+    /// Whether `caller` may REVIEW pages of the kind `skill`: the kind's own
+    /// write grant (`acl.update` on the skill page), judged without any page.
+    ///
+    /// Used for a proposal for a new object from a remote store (author
+    /// decision 2026-12-05): there is no accepted page to judge from, and the
+    /// proposed bytes are an edit made outside escurel, so neither their
+    /// `acl:` block nor their owner field may grant anything. The per-page
+    /// `owner` group therefore never applies here. Admin passes; a system
+    /// skill's instances stay admin-only; an agent never reviews.
+    pub async fn may_review_kind(
+        &self,
+        caller: &AclCaller<'_>,
+        skill: &str,
+    ) -> Result<bool, IndexerError> {
+        if caller.is_admin {
+            return Ok(true);
+        }
+        if skill.is_empty()
+            || caller.agent.is_some()
+            || caller.agent_skill.is_some()
+            || crate::system_skills::is_admin_only_skill(skill)
+        {
+            return Ok(false);
+        }
+        let Some((acl, _, _)) = self.skill_acl(skill).await? else {
+            return Ok(false);
+        };
+        let mut effective = self.caller_groups(caller).await?;
+        effective.remove("owner");
+        let policy = self.resolve_policy(&[None, acl], Verb::Update).await?;
+        Ok(intersects(&policy, &effective))
+    }
+
+    /// Whether `caller` may review `content` proposed as a NEW page at
+    /// `page_id` by a remote store: an instance page whose kind (by its path
+    /// and by what it declares) `caller` may review ([`Self::may_review_kind`]).
+    /// Anything else (a skill page, an admin-only path, an unparseable page)
+    /// is an admin's.
+    pub async fn may_review_new_page(
+        &self,
+        caller: &AclCaller<'_>,
+        page_id: &str,
+        content: &str,
+    ) -> Result<bool, IndexerError> {
+        if caller.agent_write_denied(page_id) {
+            return Ok(false);
+        }
+        if caller.is_admin {
+            return Ok(true);
+        }
+        let Ok(parsed) = parse(content) else {
+            return Ok(false);
+        };
+        if parsed.frontmatter.page_kind != PageKind::Instance
+            || crate::system_skills::is_admin_only_path(page_id)
+            || crate::system_skills::declares_admin_only(&parsed.frontmatter)
+        {
+            return Ok(false);
+        }
+        let Some((path_skill, _)) = crate::backend::rows::split_instance_page_id(page_id) else {
+            return Ok(false);
+        };
+        let declared = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(YamlValue::as_str)
+            .unwrap_or("");
+        if declared != path_skill {
+            return Ok(false);
+        }
+        self.may_review_kind(caller, path_skill).await
+    }
+
     /// Whether `caller` may read/append a chat group's history. The chat is
     /// owned by the [`CHAT_OWNER_SKILL`] instance whose id == `chat_group_id`
     /// (its `owner_field` value, e.g. `community_member.credential`). Admin

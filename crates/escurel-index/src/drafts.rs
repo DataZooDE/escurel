@@ -142,6 +142,14 @@ impl DraftInfo {
     pub fn is_store_proposal(&self) -> bool {
         self.origin == ORIGIN_STORE
     }
+
+    /// A store proposal for a NEW object: a file found in the remote store
+    /// that no page here corresponds to (`base_sha256` is the create
+    /// sentinel `""`). Who may see and decide it is judged from its kind.
+    #[must_use]
+    pub fn is_new_object_proposal(&self) -> bool {
+        self.is_store_proposal() && self.base_sha256.as_deref() == Some("")
+    }
 }
 
 /// A changeset as a queue row (#509 §1): the held writes of one run, counted

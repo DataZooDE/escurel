@@ -1247,7 +1247,11 @@ write of its page answers `store_changed`.
   remote folder at a page path (`<kind>/<name>.md` of a mirrored kind) is a
   store proposal whose `base_sha256` is `""` (the create sentinel) and whose
   `editors` are the editors of every version of the file. The same four-eyes
-  rule decides it; without an accepted page only an admin sees it. Accepting
+  rule decides it. There is no accepted page, so it is seen and decided by
+  whoever may review pages of its kind: the kind's write grant (`acl.update`
+  on the skill page), judged without the proposed bytes' owner field or
+  `acl:` block, and an admin (author decision 2026-12-05). The kind is the
+  one the path names; a file that declares another is never filed. Accepting
   it creates the page, and the gateway adopts the existing remote file (no
   second file). Rejecting it (`discard_draft`) moves the file to `archive/`
   in the remote store (trashes it where the store cannot move files),

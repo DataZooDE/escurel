@@ -593,8 +593,12 @@ grows), and the ledger's `open_proposal` names it.
 
 **Who may see it.** A store proposal is shown to whoever may read the
 ACCEPTED page, judged from the accepted page's frontmatter, never from the
-edit: an edit that widens its own `acl.read` exposes nothing. Without an
-accepted page only an admin sees it.
+edit: an edit that widens its own `acl.read` exposes nothing. A proposal for
+a new object has no accepted page: it is shown to whoever may review pages of
+its kind (author decision, 2026-12-05): the kind's write grant (`acl.update`
+on the skill page of the kind its path names), judged without any page, so
+the proposed bytes' owner field and `acl:` block grant nothing; an admin
+always. Any other store proposal without an accepted page only an admin sees.
 
 **Authority-bearing fields** (author decision, 2026-12-05). A direct edit that
 changes `acl` or `owner` is an ordinary store proposal: it is decided like any
@@ -901,8 +905,11 @@ row knows is proposed as a new object:
   keeps the open proposal (it can be rejected, not accepted) and shows the
   reason in the status.
 - **Who decides.** The one four-eyes rule (§"Who may decide") holds
-  unchanged: none of the editors may accept. Without an accepted page only
-  an admin sees the proposal (§"Who may see it") and may decide it.
+  unchanged: none of the editors may accept. Whoever may review pages of
+  its kind (the kind's write grant, §"Who may see it"; author decision
+  2026-12-05) sees the proposal and may decide it, not only an admin:
+  accepting and rejecting are judged by that grant, not by the create rule
+  of a page (whose owner field would come from the edit).
 - **Accept** (`promote_draft`) creates the page in the working copy and the
   ledger row **adopts the existing remote file** (same file id, its observed
   version becomes the accepted one): no second file, and no remote write

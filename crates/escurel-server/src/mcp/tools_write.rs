@@ -668,6 +668,59 @@ pub(super) async fn write_acl_refusal(
     })))
 }
 
+/// The write ACL of a promotion: [`write_acl_refusal`] on the page, except for
+/// a store proposal for a NEW object, which is judged by the review right on
+/// its kind ([`Indexer::may_review_new_page`], author decision 2026-12-05):
+/// there is no accepted page, and the proposed bytes (an edit made outside
+/// escurel) must not grant their own write through an owner field or an `acl:`
+/// block. Follows `ESCUREL_WRITE_ACL` like the page check.
+pub(super) async fn promotion_acl_refusal(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    page_id: &str,
+    content: &str,
+    draft: &escurel_index::drafts::DraftInfo,
+) -> Result<Option<Value>, JsonRpcError> {
+    if !draft.is_new_object_proposal() {
+        return write_acl_refusal(indexer, caller, write_acl, page_id, content).await;
+    }
+    if caller.agent_write_denied(page_id) {
+        return write_acl_refusal(indexer, caller, write_acl, page_id, content).await;
+    }
+    let mode = write_acl.for_page(page_id, content);
+    if mode == crate::server::WriteAclMode::Off {
+        return Ok(None);
+    }
+    let allowed = indexer
+        .may_review_new_page(caller, page_id, content)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("new object review acl: {e}")))?;
+    if allowed {
+        return Ok(None);
+    }
+    if mode == crate::server::WriteAclMode::Log {
+        tracing::warn!(
+            subject = %caller.subject,
+            page_id = %page_id,
+            "write-ACL would deny accepting this new object (log mode) — allowing"
+        );
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "ok": false,
+        "issues": [{
+            "severity": "error",
+            "code": "forbidden",
+            "location": "page_id",
+            "message": format!(
+                "write denied: caller `{}` may not review pages of the kind of `{}`",
+                caller.subject, page_id
+            ),
+        }],
+    })))
+}
+
 /// `update_page` as a caller reaches it: the autonomy gate first, then the write.
 pub(super) async fn tool_update_page(
     state: &crate::server::AppState,
@@ -984,9 +1037,14 @@ async fn update_page_checked(
     // only the resolved owner (or admin) may mutate an owner-private
     // instance; public/no-owner instances are admin-write-only. `Off`
     // skips; `Log` records a would-be denial but allows; `Enforce` rejects.
-    if let Some(refused) =
-        write_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content).await?
-    {
+    let refused = match promoting_draft {
+        Some((draft, _)) if draft.is_new_object_proposal() => {
+            promotion_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content, draft)
+                .await?
+        }
+        _ => write_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content).await?,
+    };
+    if let Some(refused) = refused {
         return Ok(refused);
     }
 

@@ -49,7 +49,9 @@ Added:
   that is proposed again once someone edits it. A header whose id already exists here, whose kind is not
   mirrored or not its folder's, or no readable header, is a problem with its reason. A new file removed before
   a decision withdraws its proposal (`WorkingCopy::withdraw_proposal`). `store_status` marks waiting new
-  objects (`new_object`); a rejection answers `file_archived`.
+  objects (`new_object`); a rejection answers `file_archived`. Such a proposal is seen and decided by whoever
+  may review pages of its kind (the kind's `acl.update` grant, never the proposed bytes' owner field or `acl:`
+  block) and by an admin; the four-eyes rule is unchanged (author decision 2026-12-05).
 - **Recovery of a slipped write**: a write killed after the store applied it with another version slipped in
   before it is finalised by recovery (our bytes found above the slipped version), the slipped version is filed
   as a direct edit and remote writes stay halted until `store_resume`. Before, recovery took the slipped

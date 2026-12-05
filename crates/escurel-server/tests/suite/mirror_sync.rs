@@ -396,9 +396,10 @@ async fn a_new_file_in_the_store_is_a_proposal_for_a_new_object_under_the_four_e
             .is_some_and(|s| s.contains("archive/")),
         "{p}"
     );
-    // Without an accepted page only an admin sees it.
-    let member = h.member("user:viewer", None);
-    let listed = h.call(&member, "list_drafts", json!({})).await;
+    // Without an accepted page it is seen by whoever may review pages of its
+    // kind (`customer`: the `editors` group), and by nobody else.
+    let outsider = h.member_of("user:outsider", &["staff"], &[]);
+    let listed = h.call(&outsider, "list_drafts", json!({})).await;
     assert!(
         !listed["drafts"]
             .as_array()
@@ -482,4 +483,106 @@ async fn rejecting_a_new_object_moves_its_file_to_the_archive() {
     // The archive is not proposed again until someone edits the file.
     let report = h.call(&admin, "store_sync", json!({})).await;
     assert_eq!(report["filed"], json!([]), "{report}");
+}
+
+impl Harness {
+    /// A member of `groups` (not an admin) with verified identities `ids`.
+    fn member_of(&self, subject: &str, groups: &[&str], ids: &[&str]) -> String {
+        let token = self
+            .process
+            .mint_token_with_groups(TENANT, subject, groups, false);
+        self.process
+            .resign_token_with_claim(&token, "verified_identities", json!(ids))
+    }
+}
+
+/// Author decision 2026-12-05: a proposal for a new object is visible to and
+/// decided by whoever may review pages of its kind (the kind's write ACL),
+/// not only an admin. The four-eyes rule is unchanged.
+#[tokio::test]
+async fn a_new_object_is_seen_and_decided_by_the_reviewers_of_its_kind() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(
+        &Key::new(TENANT, NEW_REMOTE).unwrap(),
+        newco("made in the store"),
+        Some(ALICE),
+    );
+    h.call(&admin, "store_sync", json!({})).await;
+    let id = h.new_proposal(&admin).await["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Someone who may not write customers neither sees nor decides it.
+    let outsider = h.member_of("user:outsider", &["staff"], &["store:t1:carol"]);
+    let got = h
+        .call(&outsider, "get_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(got["issues"][0]["code"], json!("not_found"), "{got}");
+    let out = h
+        .call(&outsider, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["issues"][0]["code"], json!("not_found"), "{out}");
+    let out = h
+        .call(
+            &outsider,
+            "discard_draft",
+            json!({ "draft_id": id, "reason": "no" }),
+        )
+        .await;
+    assert_ne!(out["ok"], json!(true), "{out}");
+    assert!(h.mirror.ledger_entry(NEW).unwrap().is_some());
+
+    // A reviewer of the kind who is not an admin sees it ...
+    let alice = h.member_of("user:alice", &["editors"], &[ALICE]);
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    assert_eq!(h.new_proposal(&bob).await["draft_id"], json!(id));
+    // ... the editor of the file still may not accept it ...
+    assert_eq!(h.new_proposal(&alice).await["draft_id"], json!(id));
+    let out = h
+        .call(&alice, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["issues"][0]["code"], json!("store_editor"), "{out}");
+    // ... and another reviewer of the kind accepts it.
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        h.indexer.read_page_markdown(NEW).await.unwrap(),
+        Some(newco("made in the store"))
+    );
+}
+
+/// A kind reviewer who is not an admin may also reject a new object.
+#[tokio::test]
+async fn a_reviewer_of_the_kind_rejects_a_new_object() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(
+        &Key::new(TENANT, NEW_REMOTE).unwrap(),
+        newco("unwanted"),
+        Some(ALICE),
+    );
+    h.call(&admin, "store_sync", json!({})).await;
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    let id = h.new_proposal(&bob).await["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out = h
+        .call(
+            &bob,
+            "discard_draft",
+            json!({ "draft_id": id, "reason": "not a customer" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["file_archived"], json!(true), "{out}");
+    assert!(h.mirror.ledger_entry(NEW).unwrap().is_none());
 }

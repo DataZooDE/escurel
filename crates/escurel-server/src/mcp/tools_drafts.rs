@@ -284,7 +284,9 @@ pub(super) async fn may_see(
     }
     // A store proposal is an edit made outside escurel: who may see it is
     // decided from the ACCEPTED page, never from the edit, which could widen
-    // its own read ACL. Without an accepted page, only an admin sees it.
+    // its own read ACL. A proposal for a new object has no accepted page: it
+    // is seen by whoever may review pages of its kind (author decision
+    // 2026-12-05); any other store proposal without one by an admin only.
     let accepted;
     let judged = if draft.is_store_proposal() {
         accepted = indexer
@@ -293,6 +295,12 @@ pub(super) async fn may_see(
             .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))?;
         match accepted.as_deref() {
             Some(page) => page,
+            None if draft.is_new_object_proposal() => {
+                return indexer
+                    .may_review_new_page(caller, &draft.target_page_id, &draft.content)
+                    .await
+                    .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")));
+            }
             None => return Ok(false),
         }
     } else {
@@ -1227,12 +1235,13 @@ pub(super) async fn tool_promote_draft(
     // that the caller may SEE the draft, and the ACL was asked later by the page write: after
     // `write_back::run` had already changed the upstream. A person who may read a row but not write it
     // must not be able to cause a change in the system behind it.
-    if let Some(refused) = crate::mcp::tools_write::write_acl_refusal(
+    if let Some(refused) = crate::mcp::tools_write::promotion_acl_refusal(
         indexer,
         &caller,
         write_acl,
         &draft.target_page_id,
         corrected.unwrap_or(draft.content.as_str()),
+        &draft,
     )
     .await?
     {
@@ -1608,7 +1617,7 @@ async fn reject_store_proposal(
     if crate::mcp::tools_write::is_machine_caller(&caller) {
         return Ok(promote_requires_human(&draft.draft_id));
     }
-    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+    if !may_review_store_proposal(indexer, &caller, write_acl, &draft).await? {
         return Ok(not_reviewer_refusal(&draft.draft_id));
     }
     let decided_by = match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {
@@ -1638,6 +1647,36 @@ async fn reject_store_proposal(
         "file_archived": draft.base_sha256.as_deref() == Some(""),
         "decided_by": decided_by,
     }))
+}
+
+/// Whether `caller` may decide (reject, file) the store proposal `draft`: the
+/// review right on its page ([`may_review_page`]); for a proposal for a new
+/// object, which has no page, the review right on its kind.
+async fn may_review_store_proposal(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    draft: &DraftInfo,
+) -> Result<bool, JsonRpcError> {
+    if draft.is_new_object_proposal()
+        && indexer
+            .read_page_markdown(&draft.target_page_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("review acl: {e}")))?
+            .is_none()
+    {
+        return Ok(crate::mcp::tools_write::promotion_acl_refusal(
+            indexer,
+            caller,
+            write_acl,
+            &draft.target_page_id,
+            &draft.content,
+            draft,
+        )
+        .await?
+        .is_none());
+    }
+    may_review_page(indexer, caller, write_acl, &draft.target_page_id).await
 }
 
 /// Whether `caller` may review `page_id`: the write ACL on the page as it
@@ -1899,7 +1938,7 @@ pub(super) async fn tool_file_store_proposal(
     if crate::mcp::tools_write::is_machine_caller(&caller) {
         return Ok(promote_requires_human(&draft.draft_id));
     }
-    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+    if !may_review_store_proposal(indexer, &caller, write_acl, &draft).await? {
         return Ok(not_reviewer_refusal(&draft.draft_id));
     }
     let filed_by = match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {
