@@ -4,6 +4,15 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.49.0 — proposals for a new object
+
+- A new file in the remote folder at a page path is a store proposal for a new object (`base_sha256: ""`, the
+  editors of every version, the same four-eyes rule; only an admin sees it). Accepting creates the page and adopts
+  the remote file; rejecting (`discard_draft`) moves the file to `archive/` and answers `file_archived: true`
+  (`written_back: false`); a later edit of the rejected file is proposed again. An id that already exists, a kind
+  that is not mirrored or no readable header is on the `store_status` problem list instead. `store_status`
+  `waiting` entries carry `new_object` (references/02).
+
 ## 0.48.0 — remote store sync, status and ownership
 
 - Store proposals carry `notices` (what decoding the remote file did that a reviewer should know); every draft

@@ -802,7 +802,7 @@ pub struct GraphRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 8] = [
+pub const MIRROR_HOLD_STEPS: [&str; 10] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
@@ -811,6 +811,8 @@ pub const MIRROR_HOLD_STEPS: [&str; 8] = [
     "after-decide",
     "sync-observed",
     "sync-noted",
+    "marker-claimed",
+    "probe-created",
 ];
 
 /// Resolved, validated configuration for the server binary.

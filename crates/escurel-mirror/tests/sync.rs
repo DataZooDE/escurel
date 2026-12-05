@@ -27,6 +27,8 @@ const PAGE: &str = "markdown/instances/customer/acme.md";
 const REMOTE: &str = "customer/acme.md";
 const OTHER: &str = "markdown/instances/customer/beta.md";
 const OTHER_REMOTE: &str = "customer/beta.md";
+const NEW_PAGE: &str = "markdown/instances/customer/new.md";
+const NEW_REMOTE: &str = "customer/new.md";
 
 fn key(p: &str) -> Key {
     Key::new(TENANT, p).unwrap()
@@ -46,6 +48,7 @@ struct Proposal {
     editors: Vec<String>,
     complete: bool,
     replaced: Option<String>,
+    new_object: bool,
 }
 
 /// The working copy: a real `FsStore` lane behind the sequencing guard.
@@ -142,8 +145,18 @@ impl WorkingCopy for Lane {
             editors: p.editors.to_vec(),
             complete: p.editors_complete,
             replaced: p.open.map(str::to_owned),
+            new_object: p.new_object,
         });
         Ok(Filed::Draft(id))
+    }
+
+    async fn withdraw_proposal(
+        &self,
+        draft_id: &str,
+        _reason: &str,
+    ) -> Result<(), WorkingCopyError> {
+        self.closed.lock().unwrap().push(draft_id.to_owned());
+        Ok(())
     }
 }
 
@@ -273,6 +286,25 @@ impl Fx {
             draft_sha256: Some(&sha),
             reviewer: Some("reviewer"),
             kind: JournalKind::Proposal,
+            ..WriteRequest::default()
+        };
+        self.run(m, &req).await
+    }
+
+    /// Reject proposal `p` for a new object: its file leaves the folder.
+    async fn dismiss(&self, m: &Mirror, p: &Proposal) -> Result<(), StoreError> {
+        let sha = sha256_hex(p.content.as_bytes());
+        let req = WriteRequest {
+            page_id: &p.page,
+            content: "",
+            base_sha256: None,
+            operation: Some(Operation::Reject),
+            principal: Some("reviewer"),
+            draft_id: Some(&p.id),
+            draft_sha256: Some(&sha),
+            reviewer: Some("reviewer"),
+            reason: Some("not wanted"),
+            kind: JournalKind::Dismiss,
             ..WriteRequest::default()
         };
         self.run(m, &req).await
@@ -625,11 +657,13 @@ async fn other_files_are_ignored_and_counted_and_foreign_pages_are_problems() {
             .iter()
             .any(|n| n.contains("original file changed"))
     );
-    assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
-    assert!(f.lane.proposals().is_empty());
+    assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+    // The new file at a page path is a proposal for a new object.
+    assert_eq!(r.new_objects, [NEW_PAGE], "{r:?}");
+    assert_eq!(f.lane.proposals().len(), 1);
     let status = m.status().unwrap();
     assert_eq!(status.ignored.native, 1);
-    assert_eq!(status.folder_problems.len(), 2);
+    assert_eq!(status.folder_problems.len(), 1);
 }
 
 #[tokio::test]
@@ -1106,6 +1140,280 @@ async fn a_start_killed_mid_probe_leaves_nothing_the_next_start_cannot_handle() 
     }
 }
 
+// ---- new files: proposals for new objects --------------------------------
+
+#[tokio::test]
+async fn a_new_file_with_a_valid_header_is_proposed_as_a_new_object_and_accepting_adopts_it() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake.edit(
+        &key(NEW_REMOTE),
+        page("new", "by alice"),
+        Some("store:alice"),
+    );
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "and bob"), Some("store:bob"));
+    let r = f.sync(&m).await;
+    assert_eq!(r.new_objects, [NEW_PAGE], "{r:?}");
+    assert_eq!(r.filed, ["p1"], "{r:?}");
+    let p = f.lane.proposals()[0].clone();
+    assert!(p.new_object);
+    assert_eq!(p.page, NEW_PAGE);
+    assert_eq!(p.content, page("new", "and bob"));
+    assert_eq!(
+        p.editors,
+        ["store:alice", "store:bob"],
+        "every version's editor"
+    );
+    assert!(p.complete);
+    let row = f.row(&m, NEW_PAGE);
+    assert_eq!(row.state, FileState::New);
+    assert_eq!(row.open_proposal.as_deref(), Some("p1"));
+    let file_id = row.remote_id.clone();
+    let status = m.status().unwrap();
+    assert!(
+        status
+            .waiting
+            .iter()
+            .any(|w| w.page_id == NEW_PAGE && w.new_object)
+    );
+    // The page is locked: nobody writes it while the proposal is open.
+    assert!(matches!(
+        f.write(&m, NEW_PAGE, &page("new", "mine")).await,
+        Err(StoreError::Changed(_))
+    ));
+    // Nothing new: nothing filed again.
+    assert!(f.sync(&m).await.filed.is_empty());
+
+    // Accepting creates the page; the ledger adopts the existing file.
+    let writes = f.fake.write_calls();
+    f.accept(&m, &p).await.unwrap();
+    assert_eq!(f.fake.write_calls(), writes, "no remote write");
+    assert_eq!(f.lane.read(NEW_PAGE).await.unwrap(), page("new", "and bob"));
+    let row = f.row(&m, NEW_PAGE);
+    assert_eq!(row.state, FileState::InStep);
+    assert_eq!(row.remote_id, file_id, "the same remote file");
+    assert_eq!(
+        f.fake.paths(),
+        [
+            NEW_REMOTE.to_owned(),
+            REMOTE.to_owned(),
+            MARKER_PATH.to_owned()
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        "no second file"
+    );
+    // And it is an ordinary mirrored page from now on.
+    f.write(&m, NEW_PAGE, &page("new", "edited here"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.fake.head_body(&key(NEW_REMOTE)).unwrap(),
+        Bytes::from(page("new", "edited here"))
+    );
+}
+
+#[tokio::test]
+async fn a_new_file_settles_before_it_is_proposed_and_a_newer_version_supersedes() {
+    let f = Fx::new();
+    let m = f.open(MirrorOptions {
+        settle: Duration::from_millis(300),
+        ..options("inst-a")
+    });
+    m.start().await.unwrap();
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "typing"), Some("store:alice"));
+    let r = f.sync(&m).await;
+    assert!(r.filed.is_empty(), "still being typed: {r:?}");
+    assert_eq!(f.row(&m, NEW_PAGE).state, FileState::New, "locked at once");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(f.sync(&m).await.filed, ["p1"]);
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "more"), Some("store:bob"));
+    f.sync(&m).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+    let p = f.lane.proposals()[1].clone();
+    assert_eq!(p.replaced.as_deref(), Some("p1"));
+    assert!(p.new_object);
+    assert_eq!(p.editors, ["store:alice", "store:bob"]);
+    // The older proposal no longer matches.
+    let old = f.lane.proposals()[0].clone();
+    assert!(f.accept(&m, &old).await.is_err());
+    f.accept(&m, &p).await.unwrap();
+    assert_eq!(f.lane.read(NEW_PAGE).await.unwrap(), page("new", "more"));
+}
+
+#[tokio::test]
+async fn rejecting_a_new_object_moves_its_file_to_the_archive_and_a_later_edit_files_again() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    f.dismiss(&m, &p).await.unwrap();
+    assert!(m.ledger_entry(NEW_PAGE).unwrap().is_none(), "no ledger row");
+    assert!(f.lane.read(NEW_PAGE).await.is_none(), "no page");
+    assert!(f.fake.head_body(&key(NEW_REMOTE)).is_none());
+    assert_eq!(
+        f.fake.head_body(&key("archive/customer/new.md")).unwrap(),
+        Bytes::from(page("new", "x"))
+    );
+    assert!(m.journal().unwrap().is_empty());
+    // The archive is not proposed again while nobody edits it.
+    let r = f.sync(&m).await;
+    assert!(r.filed.is_empty() && r.problems.is_empty(), "{r:?}");
+    assert!(f.sync(&m).await.filed.is_empty());
+    // Someone edits the rejected file: it is proposed again.
+    f.fake.edit(
+        &key("archive/customer/new.md"),
+        page("new", "better"),
+        Some("store:carol"),
+    );
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+    let p2 = f.lane.proposals()[1].clone();
+    assert_eq!(p2.page, NEW_PAGE);
+    assert!(p2.new_object);
+    assert_eq!(p2.content, page("new", "better"));
+    // It is moved back to its page path, and accepting adopts it.
+    assert_eq!(r.renamed, [NEW_PAGE], "{r:?}");
+    f.accept(&m, &p2).await.unwrap();
+    assert_eq!(f.row(&m, NEW_PAGE).state, FileState::InStep);
+    assert!(f.fake.head_body(&key(NEW_REMOTE)).is_some());
+}
+
+#[tokio::test]
+async fn rejecting_a_new_object_trashes_its_file_where_the_store_cannot_move_it() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    f.fake.refuse_moves(true);
+    f.dismiss(&m, &p).await.unwrap();
+    assert!(m.ledger_entry(NEW_PAGE).unwrap().is_none());
+    assert!(
+        !f.fake.paths().iter().any(|p| p.contains("new")),
+        "{:?}",
+        f.fake.paths()
+    );
+    assert!(f.sync(&m).await.filed.is_empty());
+}
+
+#[tokio::test]
+async fn rejecting_a_new_object_that_changed_meanwhile_answers_changed() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "y"), Some("store:bob"));
+    assert!(matches!(
+        f.dismiss(&m, &p).await,
+        Err(StoreError::Changed(_))
+    ));
+    assert!(f.fake.head_body(&key(NEW_REMOTE)).is_some(), "not moved");
+    assert_eq!(f.row(&m, NEW_PAGE).state, FileState::New);
+    // The next run proposes the newer version instead.
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+}
+
+#[tokio::test]
+async fn a_new_file_whose_id_exists_or_whose_kind_is_not_mirrored_is_a_problem() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    // Another file claims the id of a page we hold.
+    f.fake.edit(
+        &key("customer/acme-copy.md"),
+        page("acme", "copy"),
+        Some("store:alice"),
+    );
+    // A header naming a kind that is not mirrored.
+    f.fake.edit(
+        &key("customer/odd.md"),
+        "---
+kind: instance
+skill: supplier
+id: odd
+---
+# odd
+",
+        Some("store:alice"),
+    );
+    // No header at all.
+    f.fake.edit(
+        &key("customer/plain.md"),
+        "# just text
+",
+        Some("store:alice"),
+    );
+    let r = f.sync(&m).await;
+    assert!(f.lane.proposals().is_empty(), "{:?}", f.lane.proposals());
+    let joined = r.problems.join("\n");
+    assert!(
+        joined.contains("customer/acme-copy.md: the id `acme` already exists"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("customer/odd.md: the header's kind `supplier` is not mirrored"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("customer/plain.md: the file has no header"),
+        "{joined}"
+    );
+    for p in ["acme-copy", "odd", "plain"] {
+        assert!(
+            m.ledger_entry(&format!("markdown/instances/customer/{p}.md"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(m.status().unwrap().folder_problems.len(), 3);
+}
+
+#[tokio::test]
+async fn a_new_file_that_goes_away_before_a_decision_withdraws_its_proposal() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    assert!(f.fake.remove(&key(NEW_REMOTE)));
+    let r = f.sync(&m).await;
+    assert!(r.paused.is_none() && r.missing.is_empty(), "{r:?}");
+    assert!(m.ledger_entry(NEW_PAGE).unwrap().is_none());
+    assert!(f.lane.closed.lock().unwrap().contains(&"p1".to_owned()));
+}
+
+#[tokio::test]
+async fn a_new_file_with_editors_unknown_is_not_complete() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake.edit(&key(NEW_REMOTE), page("new", "x"), None);
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    assert!(!p.complete, "a version without an author");
+}
+
 fn copy_dir_all(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -1269,5 +1577,196 @@ mod clients {
         let r = m.sync(&lane, &gate).await.unwrap();
         assert_eq!(r.renamed, [PAGE], "{r:?}");
         assert_eq!(mock.find(REMOTE).as_deref(), Some(id.as_str()));
+    }
+
+    /// Accept a proposal (a new object: no page yet) unchanged.
+    async fn accept_new(m: &Mirror, lane: &Lane, gate: &Mutex<()>, p: &Proposal) {
+        let sha = sha256_hex(p.content.as_bytes());
+        let req = WriteRequest {
+            page_id: &p.page,
+            content: &p.content,
+            operation: Some(Operation::Accept),
+            draft_id: Some(&p.id),
+            draft_sha256: Some(&sha),
+            reviewer: Some("reviewer"),
+            kind: JournalKind::Adopt,
+            ..WriteRequest::default()
+        };
+        let guard = gate.lock().await;
+        let (_g, out) = m.write_sequence(gate, guard, &req, lane).await;
+        out.unwrap();
+    }
+
+    async fn dismiss_new(m: &Mirror, lane: &Lane, gate: &Mutex<()>, p: &Proposal) {
+        let sha = sha256_hex(p.content.as_bytes());
+        let req = WriteRequest {
+            page_id: &p.page,
+            content: "",
+            operation: Some(Operation::Reject),
+            draft_id: Some(&p.id),
+            draft_sha256: Some(&sha),
+            reviewer: Some("reviewer"),
+            reason: Some("not wanted"),
+            kind: JournalKind::Dismiss,
+            ..WriteRequest::default()
+        };
+        let guard = gate.lock().await;
+        let (_g, out) = m.write_sequence(gate, guard, &req, lane).await;
+        out.unwrap();
+    }
+
+    /// Graph: a new file a person made is proposed as a new object with
+    /// the person's identity; accepting adopts the file; rejecting another
+    /// moves it to `archive/`.
+    #[tokio::test]
+    async fn graph_new_files_are_proposed_adopted_and_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = MockGraph::start().await;
+        let remote: Arc<dyn RemoteStore> =
+            Arc::new(GraphStore::new(graph.config(dir.path())).unwrap());
+        let lane = Lane::new(&dir.path().join("lane"));
+        let gate = Mutex::new(());
+        let m = Mirror::open(
+            &dir.path().join("tenant"),
+            TENANT,
+            scope(),
+            remote,
+            MirrorOptions {
+                identity_namespace: Some("store".to_owned()),
+                service_editor: None,
+                ..options("inst-g")
+            },
+        )
+        .unwrap();
+        assert_eq!(m.start().await.unwrap().access, Access::Writable);
+        m.sync(&lane, &gate).await.unwrap();
+        graph.edit(
+            &MockGraph::in_folder(NEW_REMOTE),
+            page("new", "by a person"),
+            Some(PERSON),
+        );
+        let r = m.sync(&lane, &gate).await.unwrap();
+        assert_eq!(r.new_objects, [NEW_PAGE], "{r:?}");
+        let p = lane.proposals()[0].clone();
+        assert!(p.new_object);
+        assert_eq!(
+            p.editors,
+            [format!("store:{}:{}", graph_tenant(), PERSON).to_lowercase()]
+        );
+        let commits = graph.commits();
+        accept_new(&m, &lane, &gate, &p).await;
+        assert_eq!(graph.commits(), commits, "no remote write");
+        assert_eq!(
+            lane.read(NEW_PAGE).await.unwrap(),
+            page("new", "by a person")
+        );
+        assert_eq!(
+            m.ledger_entry(NEW_PAGE).unwrap().unwrap().state,
+            FileState::InStep
+        );
+        assert_eq!(graph.version_count(&MockGraph::in_folder(NEW_REMOTE)), 1);
+
+        graph.edit(
+            &MockGraph::in_folder("customer/other.md"),
+            page("other", "x"),
+            Some(PERSON),
+        );
+        m.sync(&lane, &gate).await.unwrap();
+        let p = lane.proposals().last().unwrap().clone();
+        assert_eq!(p.page, "markdown/instances/customer/other.md");
+        dismiss_new(&m, &lane, &gate, &p).await;
+        assert!(
+            graph
+                .head_body(&MockGraph::in_folder("customer/other.md"))
+                .is_none()
+        );
+        assert!(
+            graph
+                .head_body(&MockGraph::in_folder("archive/customer/other.md"))
+                .is_some()
+        );
+        assert!(m.sync(&lane, &gate).await.unwrap().filed.is_empty());
+    }
+
+    /// Drive with the fenced-fields codec: a new file with a readable field
+    /// block is proposed and adopted; one without is a problem; rejecting
+    /// moves the file to `archive/`.
+    #[tokio::test]
+    async fn drive_new_files_are_proposed_adopted_and_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockDrive::start(dir.path()).await;
+        mock.add_member("perm-alice", "alice@example.org");
+        let store = DriveStore::open(mock.config()).unwrap();
+        let service = store.service_editor().to_owned();
+        let remote: Arc<dyn RemoteStore> = Arc::new(store);
+        let lane = Lane::new(&dir.path().join("lane"));
+        let gate = Mutex::new(());
+        let codec = FencedFieldsCodec;
+        let m = Mirror::open(
+            &dir.path().join("tenant"),
+            TENANT,
+            scope(),
+            Arc::clone(&remote),
+            MirrorOptions {
+                identity_namespace: Some("drive".to_owned()),
+                service_editor: Some(service),
+                codec: Arc::new(FencedFieldsCodec),
+                ..options("inst-d")
+            },
+        )
+        .unwrap();
+        assert_eq!(m.start().await.unwrap().access, Access::Writable);
+        // The kind's folder exists once a page was written.
+        run_write(&m, &lane, &gate, &page("acme", "one"))
+            .await
+            .unwrap();
+        m.sync(&lane, &gate).await.unwrap();
+        let folder = mock.find("customer").unwrap();
+        let body = escurel_mirror::Codec::encode(&codec, &page("new", "by alice")).unwrap();
+        let id = mock.make_file(
+            &folder,
+            "new.md",
+            "text/markdown",
+            body,
+            Author::Person("perm-alice".to_owned()),
+        );
+        mock.make_file(
+            &folder,
+            "plain.md",
+            "text/markdown",
+            "just text, no field block\n",
+            Author::Person("perm-alice".to_owned()),
+        );
+        let r = m.sync(&lane, &gate).await.unwrap();
+        assert_eq!(r.new_objects, [NEW_PAGE], "{r:?}");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.starts_with("customer/plain.md:")),
+            "{r:?}"
+        );
+        let p = lane.proposals()[0].clone();
+        assert_eq!(p.content, page("new", "by alice"));
+        assert_eq!(p.editors, ["drive:alice@example.org"]);
+        accept_new(&m, &lane, &gate, &p).await;
+        assert_eq!(m.ledger_entry(NEW_PAGE).unwrap().unwrap().remote_id, id);
+        assert_eq!(
+            mock.revisions(&id).len(),
+            1,
+            "no second revision, no second file"
+        );
+
+        let other = mock.make_file(
+            &folder,
+            "other.md",
+            "text/markdown",
+            escurel_mirror::Codec::encode(&codec, &page("other", "x")).unwrap(),
+            Author::Person("perm-alice".to_owned()),
+        );
+        m.sync(&lane, &gate).await.unwrap();
+        let p = lane.proposals().last().unwrap().clone();
+        dismiss_new(&m, &lane, &gate, &p).await;
+        let archive = mock.find("archive/customer").unwrap();
+        assert_eq!(mock.place(&other), Some((archive, "other.md".to_owned())));
     }
 }

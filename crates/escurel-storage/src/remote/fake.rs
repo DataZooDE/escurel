@@ -168,6 +168,12 @@ struct FakeState {
     changes_floor: usize,
     /// By file id.
     files: BTreeMap<String, FakeFile>,
+    /// A slip set through another instance on the same directory
+    /// ([`FakeRemoteStore::slip_next`]): taken over by the next
+    /// [`FakeRemoteStore::open_dir`], so a test can make a server process's
+    /// next replace slip.
+    #[serde(default)]
+    slip_next: Option<(String, Option<String>)>,
     /// Bodies by SHA-256 (in memory; on disk under `bodies/`).
     #[serde(skip)]
     bodies: BTreeMap<String, Bytes>,
@@ -203,6 +209,9 @@ pub struct FakeRemoteStore {
     /// revoked): lookups find nothing, listings are empty, reads answer
     /// `NotFound`, writes `PermissionDenied`.
     revoked: AtomicBool,
+    /// While `true`, renames and moves answer *unsupported*: a store that
+    /// cannot move files.
+    no_moves: AtomicBool,
 }
 
 impl Default for FakeRemoteStore {
@@ -235,7 +244,14 @@ impl FakeRemoteStore {
             ignore_preconditions: AtomicBool::new(false),
             slip: Mutex::new(None),
             revoked: AtomicBool::new(false),
+            no_moves: AtomicBool::new(false),
         }
+    }
+
+    /// While `refuse`, renames and moves answer *unsupported*, as a store
+    /// that cannot move files.
+    pub fn refuse_moves(&self, refuse: bool) {
+        self.no_moves.store(refuse, Ordering::SeqCst);
     }
 
     /// While `revoked`, the account sees nothing of the folder.
@@ -252,8 +268,24 @@ impl FakeRemoteStore {
     /// the call answers [`StoreError::Slipped`] and every later write is
     /// refused until [`RemoteStore::clear_halt`], as a client that checks
     /// the version history after its write does.
+    ///
+    /// In directory mode the slip is also kept in the directory, for the
+    /// next process that opens it ([`Self::open_dir`]); text bodies only.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
     pub fn slip_next(&self, body: impl Into<Bytes>, editor: Option<&str>) {
-        *self.slip.lock().unwrap() = Some((body.into(), editor.map(str::to_owned)));
+        let body = body.into();
+        if self.dir.is_some() {
+            let mut st = self.state.lock().unwrap();
+            st.slip_next = Some((
+                String::from_utf8_lossy(&body).into_owned(),
+                editor.map(str::to_owned),
+            ));
+            self.persist(&st, None).unwrap();
+        }
+        *self.slip.lock().unwrap() = Some((body, editor.map(str::to_owned)));
     }
 
     /// Set what [`RemoteStore::target`] answers (another folder, for a
@@ -365,6 +397,9 @@ impl FakeRemoteStore {
                 .insert(name, Bytes::from(std::fs::read(entry.path())?));
         }
         let mut store = Self::new();
+        if let Some((body, editor)) = state.slip_next.take() {
+            store.slip = Mutex::new(Some((Bytes::from(body), editor)));
+        }
         store.state = Mutex::new(state);
         store.dir = Some(dir);
         Ok(store)
@@ -826,7 +861,7 @@ impl RemoteStore for FakeRemoteStore {
         }
         let refused = matches!(mode, WriteMode::RefusePrecondition);
         let lose_reply = matches!(mode, WriteMode::LoseReply);
-        let meta = {
+        let (meta, slip_answer) = {
             let mut st = self.state.lock().unwrap();
             let f = self.file(&st, file)?;
             let head = f.versions.last().map(|v| v.version.as_str());
@@ -834,7 +869,14 @@ impl RemoteStore for FakeRemoteStore {
             if refused || (honoured && head != Some(expected.as_str())) {
                 return Err(StoreError::Changed(file.key.clone()));
             }
-            let slipped = self.slip.lock().unwrap().take().map(|(b, editor)| {
+            // Only a page write slips (the mirror's own files pass).
+            let own = file.key.path().starts_with("escurel-");
+            let slip = if own {
+                None
+            } else {
+                self.slip.lock().unwrap().take()
+            };
+            let slipped = slip.map(|(b, editor)| {
                 let m = append_version(&mut st, &file.id, &b, editor);
                 (m, b)
             });
@@ -849,14 +891,23 @@ impl RemoteStore for FakeRemoteStore {
                     m.version, file.id, meta.version
                 );
                 *self.halted.lock().unwrap() = Some(why);
-                return Err(StoreError::Slipped {
+                let answer = StoreError::Slipped {
                     key: file.key.clone(),
-                    ours: Box::new(meta),
+                    ours: Box::new(meta.clone()),
                     slipped: vec![m],
-                });
+                };
+                (meta, Some(answer))
+            } else {
+                (meta, None)
             }
-            meta
         };
+        if let Some(answer) = slip_answer {
+            // Applied: a test can stop the process here too.
+            if !meta.file.key.path().starts_with("escurel-") {
+                self.wait_at(HoldPoint::AfterApply).await;
+            }
+            return Err(answer);
+        }
         self.end_write(meta, lose_reply).await
     }
 
@@ -974,17 +1025,29 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn rename(&self, file: &RemoteRef, to: &Key) -> Result<()> {
+        if self.no_moves.load(Ordering::SeqCst) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "remote store fake: moving files is not supported",
+            )));
+        }
         let mode = self.begin_write(&file.key).await?;
-        let mut st = self.state.lock().unwrap();
-        self.file(&st, file)?;
-        if matches!(mode, WriteMode::RefusePrecondition) || find_by_path(&st, to).is_some() {
-            return Err(StoreError::Changed(to.clone()));
+        {
+            let mut st = self.state.lock().unwrap();
+            self.file(&st, file)?;
+            if matches!(mode, WriteMode::RefusePrecondition) || find_by_path(&st, to).is_some() {
+                return Err(StoreError::Changed(to.clone()));
+            }
+            if let Some(f) = st.files.get_mut(&file.id) {
+                to.path().clone_into(&mut f.path);
+            }
+            st.changes.push(file.id.clone());
+            self.persist(&st, None)?;
         }
-        if let Some(f) = st.files.get_mut(&file.id) {
-            to.path().clone_into(&mut f.path);
+        // A test can stop the process after a page file was moved.
+        if !file.key.path().starts_with("escurel-") {
+            self.wait_at(HoldPoint::AfterApply).await;
         }
-        st.changes.push(file.id.clone());
-        self.persist(&st, None)?;
         Ok(())
     }
 

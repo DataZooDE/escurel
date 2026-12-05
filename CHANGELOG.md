@@ -40,7 +40,24 @@ Added:
 - Remote store clients: URLs that carry tokens or document bytes must be https (http only to loopback), and
   private key files must be mode 600 (both clients refuse otherwise); Graph paths of changed files are read by
   id (delta replies carry none) and the folder is listed by `children`.
-- Not yet: a new file in the remote folder is on the problem list, not a proposal for a new object.
+- **Proposals for a new object** (`docs/spec/storage.md` §"Proposals for a new object"). A new file in the
+  remote folder at a page path is no longer a problem: the sync job saves it, records a ledger row of state
+  `new` (the page locked) and files a store proposal with `base_sha256: ""`, the editors of every version and
+  the usual completeness and four-eyes rules. Accepting creates the page and adopts the existing remote file;
+  rejecting (`discard_draft`, a new `dismiss` journal entry) moves the file to `archive/` (trashed where the
+  store cannot move files), conditional on the version the reviewer saw, and records it as a rejected new file
+  that is proposed again once someone edits it. A header whose id already exists here, whose kind is not
+  mirrored or not its folder's, or no readable header, is a problem with its reason. A new file removed before
+  a decision withdraws its proposal (`WorkingCopy::withdraw_proposal`). `store_status` marks waiting new
+  objects (`new_object`); a rejection answers `file_archived`.
+- **Recovery of a slipped write**: a write killed after the store applied it with another version slipped in
+  before it is finalised by recovery (our bytes found above the slipped version), the slipped version is filed
+  as a direct edit and remote writes stay halted until `store_resume`. Before, recovery took the slipped
+  version for someone else's edit and abandoned our landed write.
+- **Graph client**: `GraphStore::delta_path_counts` counts change-feed items with and without a parent path.
+- **Tests**: real `kill -9` rounds for `store_restore_page`, accepting and rejecting an archive proposal,
+  accepting and rejecting a proposal for a new object, a slipped write and the start probe
+  (`ESCUREL_MIRROR_FAKE_HOLD` also accepts `marker-claimed` and `probe-created`).
 - **Graph remote store client** (feature `graph-store`, `ESCUREL_MIRROR_REMOTE=graph`, `ESCUREL_MIRROR_GRAPH_*`):
   the mirror's `RemoteStore` for a document library reached through Microsoft Graph. Certificate sign-in (key read
   from a file at each sign-in, never logged), conditional writes by upload session with `If-Match: <cTag>`, creates

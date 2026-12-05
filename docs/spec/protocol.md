@@ -1221,7 +1221,8 @@ write of its page answers `store_changed`.
 - **Reject** (`discard_draft`). Not a local discard: the accepted version is
   written back to the remote store over the edit, conditional on the version
   the reviewer saw, then the proposal is closed `discarded` and the page
-  unlocked (`{ok, draft_id, rejected: true, written_back: true}`). The draft
+  unlocked (`{ok, draft_id, rejected: true, written_back: true,
+  file_archived: false}`). The draft
   says so before (`on_discard`); tell the reviewer. Rejecting needs review
   authority on the page, the write ACL on the page as it stands
   (`not_reviewer`): anyone who may review the page may restore its accepted
@@ -1242,6 +1243,21 @@ write of its page answers `store_changed`.
   the accepted page with `archived: true` and a notice. Accepting it archives
   the page and writes nothing to the store; rejecting it writes the accepted
   page back as a new file. Its editors are never complete.
+- **New files** (a proposal for a new object): a file that appears in the
+  remote folder at a page path (`<kind>/<name>.md` of a mirrored kind) is a
+  store proposal whose `base_sha256` is `""` (the create sentinel) and whose
+  `editors` are the editors of every version of the file. The same four-eyes
+  rule decides it; without an accepted page only an admin sees it. Accepting
+  it creates the page, and the gateway adopts the existing remote file (no
+  second file). Rejecting it (`discard_draft`) moves the file to `archive/`
+  in the remote store (trashes it where the store cannot move files),
+  conditional on the version the reviewer saw, and answers
+  `{ok, draft_id, rejected: true, written_back: false, file_archived: true}`;
+  `on_discard` says so before. A later edit of the rejected file is proposed
+  again. A file whose id already exists here, whose header names a kind that
+  is not mirrored (or not its folder's), or that has no readable header, is
+  on the status's problem list instead. A file removed before a decision
+  withdraws its proposal (closed `discarded`).
 - **Found by the sync job**: a version is filed once it has stood still for a
   while (default five minutes); its page is locked (`store_changed`) from the
   moment it was seen. A version with the accepted page's content (a
@@ -1698,7 +1714,7 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `compact_lanes` | `{tenant_id}` | `{ops_compacted, bytes_reclaimed}` | compact CRDT op lanes (`CHECKPOINT` + `VACUUM` + `PRAGMA hnsw_compact_index`, blocking) |
 | `admin_quota` | `{tenant_id}` | `{queries_remaining, writes_remaining, embeds_remaining, concurrent_sessions}` | inspect the per-tenant quota snapshot |
 | `admin_delete_chat_history` | `{chat_group_id?, before_ts?, author?}` | `{deleted}` | destructive purge of the conversation log |
-| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms}], problems: [{page_id, state, reason?, proposal?}], ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
+| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
 | `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred}` | run the mirror's sync job once now |
 | `store_resume` | `{accept_deletions?}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again (with `accept_deletions: true` it files the archive proposals it paused on, once) and a halted store client write again |
 | `store_restore_page` | `{page_id}` | `{page_id, restored}` | write the accepted version of a page on the problem list back to the remote store; its open store proposal is closed |

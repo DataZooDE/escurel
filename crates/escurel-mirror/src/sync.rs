@@ -78,6 +78,9 @@ pub struct SyncReport {
     pub missing: Vec<String>,
     /// Pages whose file was renamed or moved inside the folder.
     pub renamed: Vec<String>,
+    /// New files proposed as new objects (their page ids).
+    #[serde(default)]
+    pub new_objects: Vec<String>,
     /// `<page or path>: why`.
     pub problems: Vec<String>,
     pub ignored: Ignored,
@@ -98,6 +101,9 @@ pub struct WaitingEdit {
     pub editors_complete: bool,
     /// When its newest version was first seen (ms); 0 when met by a write.
     pub since_ms: i64,
+    /// A proposal for a new object (a file that appeared in the store).
+    #[serde(default)]
+    pub new_object: bool,
 }
 
 /// A page on the problem list.
@@ -333,6 +339,7 @@ impl Mirror {
                 editors_complete: false,
                 authors: &row.authors,
                 open: row.open_proposal.as_deref(),
+                new_object: false,
             })
             .await
             .map_err(wc_err)?;
@@ -469,7 +476,27 @@ impl Mirror {
         let mut present: BTreeMap<String, RemoteEntry> = BTreeMap::new();
         let mut gone: Vec<String> = Vec::new();
         let listed: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        let rejected: HashMap<String, crate::RejectedFile> = self
+            .db
+            .rejected_all()?
+            .into_iter()
+            .map(|r| (r.remote_id.clone(), r))
+            .collect();
+        // New files at page paths, and rejected new files seen again.
+        let mut new_files: Vec<(String, RemoteEntry)> = Vec::new();
+        let mut rejected_seen: Vec<(crate::RejectedFile, RemoteEntry)> = Vec::new();
         for e in &entries {
+            if !by_id.contains_key(e.id.as_str())
+                && let Some(r) = rejected.get(&e.id)
+            {
+                if e.path.is_some() {
+                    rejected_seen.push((r.clone(), e.clone()));
+                } else {
+                    // Deleted, trashed or moved out: nothing to watch.
+                    self.db.rejected_delete(&e.id)?;
+                }
+                continue;
+            }
             if let Some(row) = by_id.get(e.id.as_str()) {
                 if e.path.is_some() {
                     present.insert(row.page_id.clone(), e.clone());
@@ -487,13 +514,13 @@ impl Mirror {
                 ));
             }
             if let Some(page) = self.page_of(path, &e.kind, &mut report) {
-                report.problems.push(if by_page.contains(page.as_str()) {
-                    format!("{path}: another file is at the path of a mirrored page")
+                if by_page.contains(page.as_str()) {
+                    report.problems.push(format!(
+                        "{path}: another file is at the path of a mirrored page"
+                    ));
                 } else {
-                    format!(
-                        "{path}: a new file in the remote store; new pages are not taken from the store"
-                    )
-                });
+                    new_files.push((page, e.clone()));
+                }
             }
         }
         if report.full_listing {
@@ -532,9 +559,14 @@ impl Mirror {
                 }
             }
         }
+        // A new file that went away withdraws its proposal; it never counts
+        // towards a mass deletion (nothing accepted is lost).
+        let (gone_new, confirmed): (Vec<&LedgerEntry>, Vec<&LedgerEntry>) = confirmed
+            .into_iter()
+            .partition(|r| r.state == FileState::New);
         let live = ledger
             .iter()
-            .filter(|r| r.state != FileState::Missing)
+            .filter(|r| !matches!(r.state, FileState::Missing | FileState::New))
             .count();
         #[allow(clippy::cast_precision_loss)]
         let unusual = (confirmed.len() >= self.options.mass_deletion_min
@@ -591,12 +623,52 @@ impl Mirror {
                 report.deferred += 1;
             }
         }
-        // 7. Edits that stood still long enough, and archive proposals not
-        // filed yet.
+        for row in gone_new {
+            if !self.sync_gone_new(row, wc, gate, &mut report).await? {
+                report.deferred += 1;
+            }
+        }
+        // 6b. New files: proposals for new objects; rejected new files that
+        // changed since are proposed again.
+        for (r, e) in rejected_seen {
+            match self.sync_rejected(&r, &e, wc, gate, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => report.deferred += 1,
+                Err(MirrorError::Store(err @ StoreError::Unavailable(_))) => {
+                    report.deferred += 1;
+                    return Ok(self.unreachable_run(report, &err));
+                }
+                Err(err) => {
+                    tracing::warn!(remote_id = %r.remote_id, error = %err, "mirror sync: a rejected new file could not be looked at; tried again next run");
+                    report.deferred += 1;
+                }
+            }
+        }
+        for (page, e) in new_files {
+            match self.sync_new(&page, &e, wc, gate, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => report.deferred += 1,
+                Err(MirrorError::Store(err @ StoreError::Unavailable(_))) => {
+                    report.deferred += 1;
+                    return Ok(self.unreachable_run(report, &err));
+                }
+                Err(err) => {
+                    tracing::warn!(page_id = %page, error = %err, "mirror sync: a new file could not be looked at; tried again next run");
+                    report.deferred += 1;
+                }
+            }
+        }
+        // 7. Edits that stood still long enough, new files and archive
+        // proposals not filed yet.
         for row in self.db.ledger_all()? {
             let due = match row.state {
                 FileState::Edited => {
                     self.settled(&row)
+                        && (row.open_proposal.is_none() || row.observed_decoded_sha256.is_none())
+                }
+                FileState::New => {
+                    self.settled(&row)
+                        && row.problem.is_none()
                         && (row.open_proposal.is_none() || row.observed_decoded_sha256.is_none())
                 }
                 FileState::Missing => row.open_proposal.is_none(),
@@ -606,6 +678,19 @@ impl Mirror {
                 continue;
             }
             let _guard = gate.lock().await;
+            if row.state == FileState::New {
+                match self.file_new_locked(&row.page_id, wc).await {
+                    Ok(NewFiled::Draft(id)) => report.filed.push(id),
+                    Ok(NewFiled::Problem(why)) => {
+                        report.problems.push(format!("{}: {why}", row.remote_path))
+                    }
+                    Ok(NewFiled::Pending) => {}
+                    Err(e) => {
+                        tracing::warn!(page_id = %row.page_id, error = %e, "mirror sync: the proposal for a new object is not filed yet");
+                    }
+                }
+                continue;
+            }
             let filed = if row.state == FileState::Missing {
                 self.file_archive_locked(&row.page_id, wc).await
             } else {
@@ -825,9 +910,10 @@ impl Mirror {
             return Ok(true);
         }
         // Edits since the accepted version accumulate while undecided.
+        let new_object = r.state == FileState::New;
         if matches!(
             r.state,
-            FileState::Edited | FileState::Problem | FileState::Missing
+            FileState::Edited | FileState::Problem | FileState::Missing | FileState::New
         ) {
             for e in editors {
                 if !r.editors.contains(&e) {
@@ -848,10 +934,20 @@ impl Mirror {
             .as_ref()
             .is_some_and(|b| std::str::from_utf8(b).is_ok());
         if readable {
-            r.state = FileState::Edited;
+            r.state = if new_object {
+                FileState::New
+            } else {
+                FileState::Edited
+            };
             r.problem = None;
         } else {
-            r.state = FileState::Problem;
+            // A new object stays one (it has no accepted page to restore);
+            // its proposal cannot be accepted until a readable version comes.
+            r.state = if new_object {
+                FileState::New
+            } else {
+                FileState::Problem
+            };
             r.problem = Some(if body.is_none() {
                 "the newest version is larger than the read limit".to_owned()
             } else {
@@ -950,18 +1046,22 @@ impl Mirror {
                 .or_else(|| store.as_ref().and_then(|s| s.halted.clone())),
             waiting: ledger
                 .iter()
-                .filter(|r| r.state == FileState::Edited)
+                .filter(|r| matches!(r.state, FileState::Edited | FileState::New))
                 .map(|r| WaitingEdit {
                     page_id: r.page_id.clone(),
                     proposal: r.open_proposal.clone(),
                     editors: r.editors.clone(),
                     editors_complete: r.editors_complete,
                     since_ms: r.observed_ms,
+                    new_object: r.state == FileState::New,
                 })
                 .collect(),
             problems: ledger
                 .iter()
-                .filter(|r| matches!(r.state, FileState::Problem | FileState::Missing))
+                .filter(|r| {
+                    matches!(r.state, FileState::Problem | FileState::Missing)
+                        || (r.state == FileState::New && r.problem.is_some())
+                })
                 .map(|r| ProblemPage {
                     page_id: r.page_id.clone(),
                     state: r.state.as_str().to_owned(),
@@ -1034,5 +1134,382 @@ impl Mirror {
             ..crate::WriteRequest::default()
         };
         self.write_sequence(gate, guard, &req, wc).await
+    }
+}
+
+/// What filing a proposal for a new object did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NewFiled {
+    /// The open proposal is this draft.
+    Draft(String),
+    /// The file cannot be a new object (why). Without an open proposal its
+    /// ledger row is dropped: the file is on the run's problem list only.
+    Problem(String),
+    /// Not filed now (still settling, a write holds the page, the
+    /// observation is not saved, or the working copy files nothing).
+    Pending,
+}
+
+/// The value of top-level field `key` in a page's front matter, unquoted.
+/// `None` without front matter or without the field.
+fn front_matter_field(content: &str, key: &str) -> Option<String> {
+    let rest = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?;
+    for line in rest.lines() {
+        let line = line.trim_end_matches('\r');
+        if line == "---" || line == "..." {
+            return None;
+        }
+        if line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim() == key
+        {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                .unwrap_or(v);
+            return (!v.is_empty()).then(|| v.to_owned());
+        }
+    }
+    None
+}
+
+impl Mirror {
+    /// Why the decoded `content` of a new file at page `page_id` cannot be
+    /// proposed as a new object, or `None`: the header must name a mirrored
+    /// kind that is the kind of its folder, and an id; neither the page
+    /// path nor `<kind>/<id>` may exist in the working copy already.
+    async fn new_object_problem(
+        &self,
+        page_id: &str,
+        content: &str,
+        wc: &dyn WorkingCopy,
+    ) -> Result<Option<String>, MirrorError> {
+        let wc_err = |e: crate::WorkingCopyError| MirrorError::WorkingCopy(e.to_string());
+        if wc.accepted(page_id).await.map_err(wc_err)?.is_some() {
+            return Ok(Some(format!(
+                "a page {page_id} already exists here; the new file is not taken"
+            )));
+        }
+        let folder_kind = page_id
+            .strip_prefix("markdown/instances/")
+            .and_then(|r| r.split_once('/'))
+            .map(|(k, _)| k.to_owned())
+            .unwrap_or_default();
+        let Some(kind) = front_matter_field(content, "skill") else {
+            return Ok(Some(
+                "the file has no header naming its kind (`skill`)".to_owned(),
+            ));
+        };
+        if !self.scope.kinds().any(|k| k == kind) {
+            return Ok(Some(format!("the header's kind `{kind}` is not mirrored")));
+        }
+        if kind != folder_kind {
+            return Ok(Some(format!(
+                "the header's kind `{kind}` is not the kind of its folder `{folder_kind}`"
+            )));
+        }
+        let Some(id) = front_matter_field(content, "id") else {
+            return Ok(Some("the header names no `id`".to_owned()));
+        };
+        let by_id = format!("markdown/instances/{kind}/{id}.md");
+        if by_id != page_id && wc.accepted(&by_id).await.map_err(wc_err)?.is_some() {
+            return Ok(Some(format!("the id `{id}` already exists here")));
+        }
+        if by_id != page_id
+            && self
+                .db
+                .ledger_get(&by_id)?
+                .is_some_and(|r| r.state == FileState::New)
+        {
+            return Ok(Some(format!(
+                "the id `{id}` is already proposed by another new file"
+            )));
+        }
+        Ok(None)
+    }
+
+    /// File the `new` ledger row of `page_id` as a proposal for a new
+    /// object (or supersede its open one). Under the gate; nothing while a
+    /// write holds the page or the version still settles.
+    pub(crate) async fn file_new_locked(
+        &self,
+        page_id: &str,
+        wc: &dyn WorkingCopy,
+    ) -> Result<NewFiled, MirrorError> {
+        let Some(mut row) = self.db.ledger_get(page_id)? else {
+            return Ok(NewFiled::Pending);
+        };
+        if row.state != FileState::New || self.owners().pages.contains_key(page_id) {
+            return Ok(NewFiled::Pending);
+        }
+        if !self.settled(&row) {
+            return Ok(row.open_proposal.map_or(NewFiled::Pending, NewFiled::Draft));
+        }
+        let Some(body) = self
+            .observations
+            .load(page_id, &row.remote_id, &row.observed_version)?
+        else {
+            tracing::warn!(page_id, version = %row.observed_version, "mirror: the new file's version is not saved; no proposal filed yet");
+            return Ok(NewFiled::Pending);
+        };
+        let decoded = match self.options.codec.decode(&body, None) {
+            Ok(d) => Ok(d),
+            Err(e) => Err(format!("the file cannot be read as a page: {e}")),
+        };
+        let problem = match &decoded {
+            Ok(d) => self.new_object_problem(page_id, &d.content, wc).await?,
+            Err(why) => Some(why.clone()),
+        };
+        let filed = match (&decoded, problem) {
+            (_, Some(why)) => Filed::Problem(why),
+            (Ok(d), None) => wc
+                .file_proposal(&StoreProposal {
+                    page_id,
+                    content: &d.content,
+                    notices: &d.notices,
+                    base_sha256: "",
+                    editors: &row.editors,
+                    editors_complete: row.editors_complete,
+                    authors: &row.authors,
+                    open: row.open_proposal.as_deref(),
+                    new_object: true,
+                })
+                .await
+                .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?,
+            (Err(_), None) => unreachable!("an undecodable file is a problem"),
+        };
+        let decoded_sha = decoded.as_ref().map_or_else(
+            |_| row.observed_sha256.clone(),
+            |d| sha256_hex(d.content.as_bytes()),
+        );
+        match filed {
+            Filed::Draft(id) => {
+                if row.open_proposal.as_deref() != Some(id.as_str())
+                    || row.observed_decoded_sha256.as_deref() != Some(decoded_sha.as_str())
+                    || row.problem.is_some()
+                {
+                    row.open_proposal = Some(id.clone());
+                    row.observed_decoded_sha256 = Some(decoded_sha);
+                    row.problem = None;
+                    row.updated_ms = now_ms();
+                    self.db.ledger_upsert(&row)?;
+                }
+                tracing::info!(page_id, draft_id = %id, "mirror: a new file in the remote store is proposed as a new object");
+                Ok(NewFiled::Draft(id))
+            }
+            Filed::Problem(why) => {
+                if row.open_proposal.is_none() {
+                    // Nothing proposed yet: the file is no object of ours.
+                    self.db.ledger_delete(page_id)?;
+                } else {
+                    // The open proposal stays (it can still be rejected);
+                    // it cannot be accepted until a version is fine again.
+                    row.problem = Some(why.clone());
+                    row.observed_decoded_sha256 = Some(decoded_sha);
+                    row.updated_ms = now_ms();
+                    self.db.ledger_upsert(&row)?;
+                }
+                tracing::warn!(page_id, reason = %why, "mirror: a new file in the remote store cannot be proposed");
+                Ok(NewFiled::Problem(why))
+            }
+            Filed::NotFiled => Ok(NewFiled::Pending),
+        }
+    }
+
+    /// A new file at page path `page_id` (no ledger row): its newest version
+    /// is saved, a `new` ledger row recorded and, once settled, filed.
+    /// `Ok(false)`: left for the next run.
+    async fn sync_new(
+        &self,
+        page_id: &str,
+        entry: &RemoteEntry,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        report: &mut SyncReport,
+    ) -> Result<bool, MirrorError> {
+        let Some(path) = entry.path.as_deref() else {
+            return Ok(true);
+        };
+        let Some(remote_path) = self.scope.remote_path(page_id) else {
+            return Ok(true);
+        };
+        let mut file = RemoteRef {
+            key: self.remote_key(path)?,
+            id: entry.id.clone(),
+        };
+        // A rejected file edited in the archive: back to its page path, so
+        // that accepting it adopts it where the page lives.
+        if path != remote_path {
+            let to = self.remote_key(&remote_path)?;
+            match self.bounded(self.remote.rename(&file, &to)).await {
+                Ok(()) => {
+                    report.renamed.push(page_id.to_owned());
+                    file.key = to;
+                }
+                Err(StoreError::Changed(_)) => {
+                    report.problems.push(format!(
+                        "{path}: proposed again as {page_id}, but its path is taken"
+                    ));
+                    return Ok(true);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let versions = self.bounded(self.remote.versions(&file)).await?;
+        let Some(head) = versions.last().cloned() else {
+            return Ok(true);
+        };
+        if self.too_large(&head) {
+            report.problems.push(format!(
+                "{path}: a new file larger than the read limit; not proposed"
+            ));
+            return Ok(true);
+        }
+        let body = self
+            .bounded(self.remote.read_version(&file, &head.version))
+            .await?;
+        self.observations
+            .save(page_id, &file.id, &head.version, &body)?;
+        let (editors, complete) = self.editors_of(&versions);
+        let _guard = gate.lock().await;
+        if self.owners().pages.contains_key(page_id) {
+            return Ok(false);
+        }
+        if self.db.ledger_get(page_id)?.is_some() {
+            report.problems.push(format!(
+                "{path}: another file is at the path of a mirrored page"
+            ));
+            return Ok(true);
+        }
+        self.db.ledger_upsert(&LedgerEntry {
+            page_id: page_id.to_owned(),
+            remote_id: file.id.clone(),
+            remote_path,
+            accepted_sha256: String::new(),
+            accepted_version: String::new(),
+            write_base: String::new(),
+            observed_version: head.version.clone(),
+            observed_sha256: head.sha256.clone(),
+            observed_decoded_sha256: None,
+            editors,
+            editors_complete: complete,
+            authors: Vec::new(),
+            state: FileState::New,
+            open_proposal: None,
+            updated_ms: now_ms(),
+            observed_ms: now_ms(),
+            accepted_base: None,
+            problem: None,
+        })?;
+        match self.file_new_locked(page_id, wc).await? {
+            NewFiled::Draft(id) => {
+                report.new_objects.push(page_id.to_owned());
+                report.filed.push(id);
+            }
+            NewFiled::Problem(why) => report.problems.push(format!("{path}: {why}")),
+            NewFiled::Pending => report.new_objects.push(page_id.to_owned()),
+        }
+        Ok(true)
+    }
+
+    /// A rejected new file seen again: proposed again when it holds other
+    /// bytes than the version rejected, otherwise left alone.
+    async fn sync_rejected(
+        &self,
+        rejected: &crate::RejectedFile,
+        entry: &RemoteEntry,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        report: &mut SyncReport,
+    ) -> Result<bool, MirrorError> {
+        let Some(path) = entry.path.as_deref() else {
+            return Ok(true);
+        };
+        let file = RemoteRef {
+            key: self.remote_key(path)?,
+            id: entry.id.clone(),
+        };
+        let versions = self.bounded(self.remote.versions(&file)).await?;
+        let Some(head) = versions.last() else {
+            return Ok(true);
+        };
+        if head.version == rejected.version
+            || (!head.sha256.is_empty() && head.sha256 == rejected.sha256)
+        {
+            return Ok(true);
+        }
+        // Where it is now, when that is a page path; else where it was.
+        let page = if path.starts_with(&format!("{}/", crate::dismiss::ARCHIVE_FOLDER)) {
+            rejected.page_id.clone()
+        } else {
+            let mut scratch = SyncReport::default();
+            self.page_of(path, &entry.kind, &mut scratch)
+                .unwrap_or_else(|| rejected.page_id.clone())
+        };
+        if self.db.ledger_get(&page)?.is_some() {
+            report.problems.push(format!(
+                "{path}: a rejected new file changed, and its page path is taken"
+            ));
+            self.db.rejected_delete(&rejected.remote_id)?;
+            return Ok(true);
+        }
+        self.db.rejected_delete(&rejected.remote_id)?;
+        report.notices.push(format!(
+            "{path}: a rejected new file was edited again; it is proposed again"
+        ));
+        self.sync_new(&page, entry, wc, gate, report).await
+    }
+
+    /// A new file confirmed gone before anyone decided it: its proposal is
+    /// withdrawn and its ledger row dropped. `Ok(false)`: left for the next
+    /// run.
+    async fn sync_gone_new(
+        &self,
+        row: &LedgerEntry,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        report: &mut SyncReport,
+    ) -> Result<bool, MirrorError> {
+        let _guard = gate.lock().await;
+        if !self.unchanged(row)? {
+            return Ok(false);
+        }
+        if let Some(id) = row.open_proposal.as_deref() {
+            wc.withdraw_proposal(
+                id,
+                "withdrawn: the new file was deleted or moved out of the remote folder",
+            )
+            .await
+            .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
+        }
+        self.db.ledger_delete(&row.page_id)?;
+        report.notices.push(format!(
+            "{}: a new file left the remote folder before a decision; its proposal is withdrawn",
+            row.page_id
+        ));
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod new_object_tests {
+    use super::front_matter_field;
+
+    #[test]
+    fn front_matter_fields_are_read_at_the_top_level_only() {
+        let page = "---\nkind: instance\nskill: \"customer\"\nnested:\n  id: no\nid: acme\n---\nid: body\n";
+        assert_eq!(
+            front_matter_field(page, "skill").as_deref(),
+            Some("customer")
+        );
+        assert_eq!(front_matter_field(page, "id").as_deref(), Some("acme"));
+        assert_eq!(front_matter_field(page, "owner"), None);
+        assert_eq!(front_matter_field("# no header\nid: x\n", "id"), None);
     }
 }

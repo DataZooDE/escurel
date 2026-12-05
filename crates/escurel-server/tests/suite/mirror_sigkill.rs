@@ -75,6 +75,9 @@ struct Gw {
     /// carries verified identities in the remote store (`store:bob`), so it
     /// may accept a store proposal of someone else's edit.
     reviewer: String,
+    /// A third person (`store:carol`), who files an edit whose editors are
+    /// not all known, so that the reviewer may accept it.
+    filer: String,
 }
 
 /// The remote store's account of the person who edits the file directly.
@@ -158,7 +161,18 @@ fn spawn_server_with(dirs: &Dirs, hold: Option<&str>, env: &[(&str, &str)]) -> (
         .env("ESCUREL_AUTH_JWKS_URI", dirs.issuer.jwks_url())
         .env("ESCUREL_WRITE_ACL", "enforce")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        // `SIGKILL_DEBUG_STDERR=<file>` keeps the servers' logs when a round
+        // fails.
+        .stderr(match std::env::var_os("SIGKILL_DEBUG_STDERR") {
+            Some(p) => Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .unwrap(),
+            ),
+            None => Stdio::null(),
+        });
     if let Some(step) = hold {
         cmd.env("ESCUREL_MIRROR_FAKE_HOLD", step);
     }
@@ -195,12 +209,18 @@ fn spawn_server_with(dirs: &Dirs, hold: Option<&str>, env: &[(&str, &str)]) -> (
                 "tenant": TENANT, "roles": ["escurel:admin"], "iat": now, "exp": now + 600,
                 "verified_identities": ["store:bob"],
             }));
+            let filer = dirs.issuer.sign(&json!({
+                "iss": dirs.issuer.issuer_url(), "aud": ["escurel"], "sub": "test-filer",
+                "tenant": TENANT, "roles": ["escurel:admin"], "iat": now, "exp": now + 600,
+                "verified_identities": ["store:carol"],
+            }));
             return (
                 child,
                 Gw {
                     url: format!("http://{rest}"),
                     token: mint("test-writer"),
                     reviewer,
+                    filer,
                 },
             );
         }
@@ -890,4 +910,580 @@ async fn store_drafts(base: &Gw) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// ── The operations the sync job and the operator start ───────────────────
+//
+// Restore (`store_restore_page`), the decisions on an archive proposal, the
+// decisions on a proposal for a new object, a write whose version slipped,
+// and the start probe: each killed at its steps with a real SIGKILL, then a
+// new process over the same directories.
+
+/// Fast sync settings for the rounds that need the sync job to file.
+const FAST_SYNC: [(&str, &str); 2] = [
+    ("ESCUREL_MIRROR_SYNC_SECS", "1"),
+    ("ESCUREL_MIRROR_SETTLE_SECS", "0"),
+];
+
+/// Wait until `ready` answers `Some`, polling a running gateway.
+async fn poll<T, F, Fut>(what: &str, mut ready: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let started = Instant::now();
+    loop {
+        if let Some(v) = ready().await {
+            return v;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{what}: never happened"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The structured result of `store_status`.
+async fn store_status(base: &Gw) -> Value {
+    let body: Value = reqwest::Client::new()
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "store_status", "arguments": {} },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["result"]["structuredContent"].clone()
+}
+
+/// Run `call` against a server held at `step`, wait for the hold, SIGKILL
+/// it, and check the killed call did not answer ok.
+async fn kill_during<F>(dirs: &Dirs, step: &str, tag: &str, call: F)
+where
+    F: FnOnce(Gw) -> tokio::task::JoinHandle<Result<Value, String>>,
+{
+    let started = Instant::now();
+    let (server, base) = spawn_server(dirs, Some(step));
+    let call = call(base);
+    let marker = dirs.marker(step);
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{tag} never reached the hold"
+        );
+        if call.is_finished() {
+            let answered = call.await.unwrap();
+            panic!("{tag} answered before the hold: {answered:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sigkill(server);
+    assert!(
+        call.await.unwrap().is_err(),
+        "{tag} the killed call must not have answered ok"
+    );
+    std::fs::remove_file(&marker).unwrap();
+}
+
+fn no_unfinished_entry(mirror: &Mirror, tag: &str) {
+    let journal = mirror.journal().unwrap();
+    assert!(
+        journal.iter().all(|e| e.stage == Stage::Abandoned),
+        "{tag} no unfinished journal entry: {journal:?}"
+    );
+}
+
+// ---- restore ------------------------------------------------------------
+
+async fn restore_round(step: &str, expect: Expect) {
+    let tag = format!("[restore {step}]");
+    let dirs = Dirs::new().await;
+    let one = customer("one");
+    let key = Key::new(TENANT, REMOTE).unwrap();
+    {
+        let (server, base) = spawn_server(&dirs, None);
+        update(&base, &one, Some(""))
+            .await
+            .expect("clean first write");
+        sigterm(server);
+    }
+    // A version that is not text: the page becomes a problem.
+    dirs.remote_store()
+        .edit(&key, vec![0xff_u8, 0xfe, 0x00], Some(EDITOR));
+    {
+        let (server, base) = spawn_server_with(&dirs, None, &FAST_SYNC);
+        poll(&format!("{tag} the problem is found"), || {
+            let base = base.clone();
+            async move {
+                let s = store_status(&base).await;
+                s["problems"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|p| p["page_id"] == json!(PAGE)))
+                    .then_some(())
+            }
+        })
+        .await;
+        sigterm(server);
+    }
+    kill_during(&dirs, step, &tag, |base| {
+        tokio::spawn(async move {
+            tool(&base, "store_restore_page", json!({ "page_id": PAGE }))
+                .await
+                .and_then(|v| {
+                    if v["result"]["structuredContent"]["ok"] == json!(false) {
+                        Err(v.to_string())
+                    } else {
+                        Ok(v)
+                    }
+                })
+        })
+    })
+    .await;
+    let (server, base) = spawn_server(&dirs, None);
+    assert_eq!(dirs.working_copy().as_deref(), Some(one.as_str()), "{tag}");
+    assert_eq!(expand_sha(&base).await, Some(sha(&one)), "{tag}");
+    sigterm(server);
+    let head = dirs.remote_store().head_body(&key).unwrap();
+    let mirror = dirs.mirror();
+    let row = mirror.ledger_entry(PAGE).unwrap().expect("ledger row");
+    no_unfinished_entry(&mirror, &tag);
+    match expect {
+        Expect::Previous => {
+            assert_eq!(head.as_ref(), &[0xff_u8, 0xfe, 0x00], "{tag} remote head");
+            assert_eq!(row.state, FileState::Problem, "{tag}");
+        }
+        Expect::New => {
+            assert_eq!(head.as_ref(), one.as_bytes(), "{tag} restored");
+            assert_eq!(row.state, FileState::InStep, "{tag}");
+            assert_eq!(row.accepted_sha256, sha(&one), "{tag}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_restoring_a_problem_page_is_recovered_on_restart() {
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("after-working-copy", Expect::New),
+    ] {
+        restore_round(step, expect).await;
+    }
+}
+
+// ---- archive proposals ----------------------------------------------------
+
+/// "one" accepted, its file deleted in the store, the archive proposal
+/// filed by the sync job. Returns the proposal's draft id.
+async fn archive_proposal(dirs: &Dirs) -> String {
+    let one = customer("one");
+    {
+        let (server, base) = spawn_server_with(dirs, None, &FAST_SYNC);
+        update(&base, &one, Some(""))
+            .await
+            .expect("clean first write");
+        // A sync run after the write, so its token is ahead of it.
+        poll("a sync run", || {
+            let base = base.clone();
+            async move {
+                let s = store_status(&base).await;
+                (s["in_step"] == json!(1) && !s["last_sync_ms"].is_null()).then_some(())
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        sigterm(server);
+    }
+    assert!(
+        dirs.remote_store()
+            .remove(&Key::new(TENANT, REMOTE).unwrap())
+    );
+    let (server, base) = spawn_server_with(dirs, None, &FAST_SYNC);
+    let id = poll("the archive proposal", || {
+        let base = base.clone();
+        async move {
+            store_drafts(&base)
+                .await
+                .first()
+                .and_then(|d| d["draft_id"].as_str().map(str::to_owned))
+        }
+    })
+    .await;
+    sigterm(server);
+    id
+}
+
+async fn archive_round(step: &str, decision: OnProposal, expect: Expect) {
+    let tag = format!("[archive {step} {decision:?}]");
+    let dirs = Dirs::new().await;
+    let one = customer("one");
+    let proposal = archive_proposal(&dirs).await;
+    if !matches!(decision, OnProposal::Reject) {
+        // Nobody is known to have deleted the file: a member files it
+        // under their own name before another may accept it.
+        let (server, base) = spawn_server(&dirs, None);
+        let filer = Gw {
+            token: base.filer.clone(),
+            ..base.clone()
+        };
+        tool(
+            &filer,
+            "file_store_proposal",
+            json!({ "draft_id": proposal }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{tag} file_store_proposal: {e}"));
+        sigterm(server);
+    }
+    kill_during(&dirs, step, &tag, |base| {
+        let base = base.as_reviewer();
+        let proposal = proposal.clone();
+        tokio::spawn(async move {
+            match decision {
+                OnProposal::Reject => {
+                    tool(
+                        &base,
+                        "discard_draft",
+                        json!({ "draft_id": proposal, "reason": "keep it" }),
+                    )
+                    .await
+                }
+                _ => tool(&base, "promote_draft", json!({ "draft_id": proposal })).await,
+            }
+        })
+    })
+    .await;
+    let (server, base) = spawn_server(&dirs, None);
+    let status = draft_status(&base, &proposal).await;
+    sigterm(server);
+    let key = Key::new(TENANT, REMOTE).unwrap();
+    let mirror = dirs.mirror();
+    no_unfinished_entry(&mirror, &tag);
+    let row = mirror.ledger_entry(PAGE).unwrap();
+    match (expect, decision) {
+        (Expect::Previous, _) => {
+            assert_eq!(status, "open", "{tag}");
+            let row = row.expect("ledger row");
+            assert_eq!(row.state, FileState::Missing, "{tag}");
+            assert_eq!(
+                row.open_proposal.as_deref(),
+                Some(proposal.as_str()),
+                "{tag}"
+            );
+            assert!(dirs.remote_store().head_body(&key).is_none(), "{tag}");
+            assert_eq!(dirs.working_copy().as_deref(), Some(one.as_str()), "{tag}");
+        }
+        (Expect::New, OnProposal::Reject) => {
+            assert_eq!(status, "discarded", "{tag}");
+            let row = row.expect("ledger row");
+            assert_eq!(row.state, FileState::InStep, "{tag}");
+            assert_eq!(
+                dirs.remote_store().head_body(&key).as_deref(),
+                Some(one.as_bytes()),
+                "{tag} written back as a new file"
+            );
+            assert_eq!(dirs.working_copy().as_deref(), Some(one.as_str()), "{tag}");
+        }
+        (Expect::New, _) => {
+            assert_eq!(status, "promoted", "{tag}");
+            assert!(row.is_none(), "{tag} the store holds nothing of it");
+            assert!(
+                dirs.working_copy().unwrap().contains("archived: true"),
+                "{tag} archived"
+            );
+            assert!(dirs.remote_store().head_body(&key).is_none(), "{tag}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_deciding_an_archive_proposal_is_recovered_on_restart() {
+    // Accepting writes nothing remote: finished from the reservation on.
+    for step in ["after-reserve", "after-working-copy", "after-decide"] {
+        archive_round(step, OnProposal::Accept, Expect::New).await;
+    }
+    // Rejecting writes the accepted page back as a new file.
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("after-decide", Expect::New),
+    ] {
+        archive_round(step, OnProposal::Reject, expect).await;
+    }
+}
+
+// ---- proposals for new objects ------------------------------------------
+
+const NEW_PAGE: &str = "markdown/instances/customer/newco.md";
+const NEW_REMOTE: &str = "customer/newco.md";
+
+fn newco(text: &str) -> String {
+    format!("---\nkind: instance\nskill: customer\nid: newco\n---\n# Newco\n{text}\n")
+}
+
+/// A new file made in the store by [`EDITOR`], proposed by the sync job.
+/// Returns the proposal's draft id and the file's id.
+async fn new_object_proposal(dirs: &Dirs) -> (String, String) {
+    {
+        let (server, _base) = spawn_server(dirs, None);
+        sigterm(server);
+    }
+    let meta = dirs.remote_store().edit(
+        &Key::new(TENANT, NEW_REMOTE).unwrap(),
+        newco("made in the store"),
+        Some(EDITOR),
+    );
+    let (server, base) = spawn_server_with(dirs, None, &FAST_SYNC);
+    let id = poll("the proposal for a new object", || {
+        let base = base.clone();
+        async move {
+            store_drafts(&base)
+                .await
+                .iter()
+                .find(|d| d["target_page_id"] == json!(NEW_PAGE))
+                .and_then(|d| d["draft_id"].as_str().map(str::to_owned))
+        }
+    })
+    .await;
+    sigterm(server);
+    (id, meta.file.id)
+}
+
+async fn new_object_round(step: &str, decision: OnProposal, expect: Expect) {
+    let tag = format!("[new object {step} {decision:?}]");
+    let dirs = Dirs::new().await;
+    let (proposal, file_id) = new_object_proposal(&dirs).await;
+    kill_during(&dirs, step, &tag, |base| {
+        let base = base.as_reviewer();
+        let proposal = proposal.clone();
+        tokio::spawn(async move {
+            match decision {
+                OnProposal::Reject => {
+                    tool(
+                        &base,
+                        "discard_draft",
+                        json!({ "draft_id": proposal, "reason": "not a customer" }),
+                    )
+                    .await
+                }
+                _ => tool(&base, "promote_draft", json!({ "draft_id": proposal })).await,
+            }
+        })
+    })
+    .await;
+    let (server, base) = spawn_server(&dirs, None);
+    let status = draft_status(&base, &proposal).await;
+    sigterm(server);
+    let at_page = Key::new(TENANT, NEW_REMOTE).unwrap();
+    let in_archive = Key::new(TENANT, "archive/customer/newco.md").unwrap();
+    let remote = dirs.remote_store();
+    let mirror = dirs.mirror();
+    no_unfinished_entry(&mirror, &tag);
+    let row = mirror.ledger_entry(NEW_PAGE).unwrap();
+    let working = std::fs::read_to_string(dirs.tenant().join(NEW_PAGE)).ok();
+    match (expect, decision) {
+        (Expect::Previous, _) => {
+            assert_eq!(status, "open", "{tag}");
+            let row = row.expect("ledger row");
+            assert_eq!(row.state, FileState::New, "{tag}");
+            assert_eq!(
+                row.open_proposal.as_deref(),
+                Some(proposal.as_str()),
+                "{tag}"
+            );
+            assert!(remote.head_body(&at_page).is_some(), "{tag} not moved");
+            assert!(working.is_none(), "{tag}");
+        }
+        (Expect::New, OnProposal::Reject) => {
+            assert_eq!(status, "discarded", "{tag}");
+            assert!(row.is_none(), "{tag} no ledger row");
+            assert!(remote.head_body(&at_page).is_none(), "{tag}");
+            assert_eq!(
+                remote.head_body(&in_archive).as_deref(),
+                Some(newco("made in the store").as_bytes()),
+                "{tag} moved to the archive"
+            );
+            assert!(working.is_none(), "{tag}");
+        }
+        (Expect::New, _) => {
+            assert_eq!(status, "promoted", "{tag}");
+            let row = row.expect("ledger row");
+            assert_eq!(row.state, FileState::InStep, "{tag}");
+            assert_eq!(row.remote_id, file_id, "{tag} the same remote file");
+            assert_eq!(
+                working.as_deref(),
+                Some(newco("made in the store").as_str()),
+                "{tag}"
+            );
+            assert_eq!(
+                remote
+                    .paths()
+                    .iter()
+                    .filter(|p| p.contains("newco"))
+                    .count(),
+                1,
+                "{tag} no second file"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_accepting_a_new_object_is_recovered_on_restart() {
+    for step in ["after-reserve", "after-working-copy", "after-decide"] {
+        new_object_round(step, OnProposal::Accept, Expect::New).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_rejecting_a_new_object_is_recovered_on_restart() {
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("after-decide", Expect::New),
+    ] {
+        new_object_round(step, OnProposal::Reject, expect).await;
+    }
+}
+
+// ---- a version that slipped in ----------------------------------------
+
+/// A replace the store applies with another version slipped in before it,
+/// killed before the gateway could record the slip: recovery finds our
+/// bytes above the slipped version, finalises ours, files the slipped
+/// version as a direct edit and stops remote writes until an operator
+/// resumes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_after_a_slipped_write_is_recovered_with_the_halt() {
+    for step in ["remote-after-apply", "after-remote", "after-working-copy"] {
+        let tag = format!("[slipped {step}]");
+        let dirs = Dirs::new().await;
+        let one = customer("one");
+        let two = customer("two");
+        let slipped = customer("slipped in");
+        let key = Key::new(TENANT, REMOTE).unwrap();
+        {
+            let (server, base) = spawn_server(&dirs, None);
+            update(&base, &one, Some(""))
+                .await
+                .expect("clean first write");
+            sigterm(server);
+        }
+        dirs.remote_store().slip_next(slipped.clone(), Some(EDITOR));
+        kill_during(&dirs, step, &tag, |base| {
+            let two = two.clone();
+            let one = one.clone();
+            tokio::spawn(async move { update(&base, &two, Some(&sha(&one))).await })
+        })
+        .await;
+        let (server, base) = spawn_server(&dirs, None);
+        assert_eq!(dirs.working_copy().as_deref(), Some(two.as_str()), "{tag}");
+        let status = store_status(&base).await;
+        assert!(
+            status["halted"]
+                .as_str()
+                .is_some_and(|h| h.contains("slipped")),
+            "{tag} {status}"
+        );
+        let proposals = store_drafts(&base).await;
+        assert_eq!(proposals.len(), 1, "{tag} {proposals:?}");
+        assert_eq!(proposals[0]["content"], json!(slipped), "{tag}");
+        assert_eq!(proposals[0]["editors"], json!([EDITOR]), "{tag}");
+        // Writes stay stopped until an operator resumes them.
+        let refused = update(&base, &customer("three"), Some(&sha(&two))).await;
+        assert!(
+            refused.is_err_and(|e| e.contains("unavailable")),
+            "{tag} writes are stopped"
+        );
+        sigterm(server);
+        // The halt survives another restart.
+        let (server, base) = spawn_server(&dirs, None);
+        assert!(!store_status(&base).await["halted"].is_null(), "{tag}");
+        sigterm(server);
+        assert_eq!(
+            dirs.remote_store().head_body(&key).as_deref(),
+            Some(two.as_bytes()),
+            "{tag} ours is the head"
+        );
+        let mirror = dirs.mirror();
+        no_unfinished_entry(&mirror, &tag);
+        let row = mirror.ledger_entry(PAGE).unwrap().expect("ledger row");
+        assert_eq!(row.state, FileState::Edited, "{tag}");
+        assert_eq!(row.accepted_sha256, sha(&two), "{tag}");
+    }
+}
+
+// ---- the start probe ------------------------------------------------------
+
+/// Spawn a server that is expected to stop before it listens.
+// The child is handed back to the caller, which reaps it in `sigkill`.
+#[allow(clippy::zombie_processes)]
+fn spawn_held_start(dirs: &Dirs, step: &str) -> Child {
+    use assert_cmd::cargo::CommandCargoExt as _;
+    let mut cmd = Command::cargo_bin("escurel-server").expect("locate escurel-server");
+    cmd.env("ESCUREL_SERVER_DATA_DIR", dirs.data.path())
+        .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("ESCUREL_OBSERVABILITY_METRICS_LISTEN", "127.0.0.1:0")
+        .env("ESCUREL_EMBEDDING_PROVIDER", "zero")
+        .env("ESCUREL_MIRROR_REMOTE", "fake")
+        .env("ESCUREL_MIRROR_KINDS", "customer")
+        .env("ESCUREL_MIRROR_FAKE_DIR", dirs.remote.path())
+        .env("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "store")
+        .env("ESCUREL_AUTH_OIDC_ISSUER", dirs.issuer.issuer_url())
+        .env("ESCUREL_AUTH_JWKS_URI", dirs.issuer.jwks_url())
+        .env("ESCUREL_WRITE_ACL", "enforce")
+        .env("ESCUREL_MIRROR_FAKE_HOLD", step)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().expect("spawn escurel-server")
+}
+
+/// The start check killed after it claimed the ownership marker and after
+/// its probe created its test file: the next start claims again, cleans
+/// the probe up and serves writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_during_the_start_probe_leaves_nothing_the_next_start_cannot_handle() {
+    for step in ["marker-claimed", "probe-created"] {
+        let tag = format!("[start {step}]");
+        let dirs = Dirs::new().await;
+        let child = spawn_held_start(&dirs, step);
+        let started = Instant::now();
+        while !dirs.marker(step).exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{tag} never reached the hold"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sigkill(child);
+        std::fs::remove_file(dirs.marker(step)).unwrap();
+        let (server, base) = spawn_server(&dirs, None);
+        let status = store_status(&base).await;
+        assert_eq!(status["access"], json!("writable"), "{tag} {status}");
+        update(&base, &customer("one"), Some(""))
+            .await
+            .unwrap_or_else(|e| panic!("{tag} a write after the restart: {e}"));
+        sigterm(server);
+        let paths = dirs.remote_store().paths();
+        assert_eq!(
+            paths,
+            [
+                "customer/acme.md".to_owned(),
+                "escurel-owner.json".to_owned()
+            ],
+            "{tag} no probe file left"
+        );
+    }
 }

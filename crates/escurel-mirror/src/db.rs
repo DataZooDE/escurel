@@ -106,6 +106,17 @@ CREATE TABLE IF NOT EXISTS store (
 ALTER TABLE store ADD COLUMN IF NOT EXISTS halted VARCHAR;
 ALTER TABLE store ADD COLUMN IF NOT EXISTS adopting BOOLEAN DEFAULT false;
 ALTER TABLE store ADD COLUMN IF NOT EXISTS accept_deletions BOOLEAN DEFAULT false;
+-- New files of the store whose proposal for a new object was rejected (the
+-- file moved to `archive/`, or trashed): filed again only once it holds
+-- other bytes than the version rejected.
+CREATE TABLE IF NOT EXISTS rejected (
+    remote_id         VARCHAR PRIMARY KEY,
+    page_id           VARCHAR NOT NULL,
+    remote_path       VARCHAR NOT NULL,
+    version           VARCHAR NOT NULL,
+    sha256            VARCHAR NOT NULL,
+    rejected_ms       BIGINT NOT NULL
+);
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -180,6 +191,11 @@ pub enum JournalKind {
     /// (unreadable, a changed header), conditional on its observed version,
     /// or a new file when the file is gone. No draft.
     Restore,
+    /// Rejecting a proposal for a new object (a file that appeared in the
+    /// remote store): the file is moved to `archive/` by id (trashed where
+    /// the store cannot move it), conditional on the observed version the
+    /// reviewer saw. Nothing is written to the working copy.
+    Dismiss,
 }
 
 impl JournalKind {
@@ -190,6 +206,7 @@ impl JournalKind {
             Self::Proposal => "proposal",
             Self::Adopt => "adopt",
             Self::Restore => "restore",
+            Self::Dismiss => "dismiss",
         }
     }
 
@@ -197,6 +214,7 @@ impl JournalKind {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "write" => Self::Write,
+            "dismiss" => Self::Dismiss,
             "proposal" => Self::Proposal,
             "adopt" => Self::Adopt,
             "restore" => Self::Restore,
@@ -290,6 +308,9 @@ pub enum FileState {
     Problem,
     /// The remote file is gone.
     Missing,
+    /// A new file found in the remote store, proposed as a new object: the
+    /// working copy holds no page for it yet (no accepted version).
+    New,
 }
 
 impl FileState {
@@ -300,6 +321,7 @@ impl FileState {
             Self::Edited => "edited",
             Self::Problem => "problem",
             Self::Missing => "missing",
+            Self::New => "new",
         }
     }
 
@@ -312,6 +334,7 @@ impl FileState {
             "edited" => Self::Edited,
             "problem" => Self::Problem,
             "missing" => Self::Missing,
+            "new" => Self::New,
             other => {
                 tracing::warn!(
                     state = other,
@@ -374,6 +397,20 @@ impl LedgerEntry {
             .as_deref()
             .unwrap_or(&self.observed_sha256)
     }
+}
+
+/// A new file whose proposal for a new object was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedFile {
+    pub remote_id: String,
+    /// The page it was proposed as.
+    pub page_id: String,
+    /// Where it was when it was proposed.
+    pub remote_path: String,
+    /// The version rejected, and its hash.
+    pub version: String,
+    pub sha256: String,
+    pub rejected_ms: i64,
 }
 
 pub(crate) struct MirrorDb {
@@ -773,12 +810,70 @@ impl MirrorDb {
         Ok(())
     }
 
-    /// Drop every ledger row, every journal entry and the store row: the
-    /// mirror is detached from its folder.
+    /// Drop every ledger row, every journal entry, the rejected new files
+    /// and the store row: the mirror is detached from its folder.
     pub(crate) fn clear_all(&self) -> Result<(), MirrorError> {
         self.conn()
-            .execute_batch("DELETE FROM ledger; DELETE FROM journal; DELETE FROM store;")
+            .execute_batch(
+                "DELETE FROM ledger; DELETE FROM journal; DELETE FROM rejected; DELETE FROM store;",
+            )
             .map_err(db_err)
+    }
+
+    /// Drop the page's ledger row and record its file as a rejected new
+    /// file, in one transaction.
+    pub(crate) fn reject_new(&self, r: &RejectedFile) -> Result<(), MirrorError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute("DELETE FROM ledger WHERE page_id = ?", params![r.page_id])
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO rejected (remote_id, page_id, remote_path, version, sha256, \
+             rejected_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                r.remote_id,
+                r.page_id,
+                r.remote_path,
+                r.version,
+                r.sha256,
+                r.rejected_ms
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    pub(crate) fn rejected_all(&self) -> Result<Vec<RejectedFile>, MirrorError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT remote_id, page_id, remote_path, version, sha256, rejected_ms \
+                 FROM rejected ORDER BY remote_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RejectedFile {
+                    remote_id: r.get(0)?,
+                    page_id: r.get(1)?,
+                    remote_path: r.get(2)?,
+                    version: r.get(3)?,
+                    sha256: r.get(4)?,
+                    rejected_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    pub(crate) fn rejected_delete(&self, remote_id: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                "DELETE FROM rejected WHERE remote_id = ?",
+                params![remote_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
     }
 
     pub(crate) fn store_get(&self) -> Result<Option<StoreRow>, MirrorError> {

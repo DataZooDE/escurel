@@ -183,6 +183,9 @@ pub struct GraphStore {
     /// SHA-256 by (file id, version id); `None` for a version not read
     /// because it is too large.
     hashes: Mutex<HashMap<(String, String), String>>,
+    /// Files the change feed reported with and without
+    /// `parentReference.path` (those without are read by id).
+    delta_paths: [std::sync::atomic::AtomicUsize; 2],
 }
 
 /// Bounded cache; cleared when full (a version is cheap to hash again).
@@ -430,7 +433,20 @@ impl GraphStore {
             auth: auth::TokenSource::new(http.clone(), token_url, scope, cfg.credentials),
             http,
             hashes: Mutex::new(HashMap::new()),
+            delta_paths: Default::default(),
         })
+    }
+
+    /// How many files the change feed reported with a parent path, and how
+    /// many without one (read by id instead), since the client was made.
+    /// For the live tests and diagnostics.
+    #[must_use]
+    pub fn delta_path_counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.delta_paths[0].load(Ordering::Relaxed),
+            self.delta_paths[1].load(Ordering::Relaxed),
+        )
     }
 
     // ---- addressing -------------------------------------------------------
@@ -907,6 +923,14 @@ impl GraphStore {
             }
             let page: DeltaPage = reply.json("delta")?;
             for item in &page.value {
+                if item.folder.is_none() && item.deleted.is_none() {
+                    let has_path = item
+                        .parent_reference
+                        .as_ref()
+                        .is_some_and(|p| p.path.is_some());
+                    self.delta_paths[usize::from(!has_path)]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if item.deleted.is_some() || self.relative_path(item).is_some() {
                     entries.push(self.entry_of(item));
                 } else if item.folder.is_none() {

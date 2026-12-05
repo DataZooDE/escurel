@@ -408,7 +408,13 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             .create_draft(NewDraft {
                 target_page_id: p.page_id.to_owned(),
                 content: p.content.to_owned(),
-                base_sha256: Some(p.base_sha256.to_owned()),
+                // A new object has no accepted page: `""` is the create
+                // sentinel (promoting it creates the page).
+                base_sha256: Some(if p.new_object {
+                    String::new()
+                } else {
+                    p.base_sha256.to_owned()
+                }),
                 author: STORE_AUTHOR.to_owned(),
                 origin: Some(ORIGIN_STORE.to_owned()),
                 editors,
@@ -445,8 +451,37 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 .await;
             }
         }
-        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, replaced = ?open.iter().map(|o| o.draft_id.as_str()).collect::<Vec<_>>(), notices = ?p.notices, "mirror: a direct edit is filed as a store proposal");
+        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, new_object = p.new_object, replaced = ?open.iter().map(|o| o.draft_id.as_str()).collect::<Vec<_>>(), notices = ?p.notices, "mirror: a direct edit is filed as a store proposal");
         Ok(Filed::Draft(stored.draft_id))
+    }
+
+    /// Close a proposal for a new object whose file left the remote folder
+    /// before a decision, as discarded by [`STORE_AUTHOR`]. Idempotent.
+    async fn withdraw_proposal(
+        &self,
+        draft_id: &str,
+        reason: &str,
+    ) -> Result<(), WorkingCopyError> {
+        let Some(draft) = self.indexer.get_draft(draft_id).await? else {
+            return Ok(());
+        };
+        if draft.status == "open"
+            && self
+                .indexer
+                .close_draft(draft_id, DISCARDED, STORE_AUTHOR, reason)
+                .await?
+        {
+            crate::mcp::draft_review_event(
+                self.state.map(|s| &s.events_tx),
+                self.indexer,
+                "draft-discarded",
+                &draft,
+                STORE_AUTHOR,
+                reason,
+            )
+            .await;
+        }
+        Ok(())
     }
 }
 
@@ -607,14 +642,30 @@ pub(crate) async fn reject_proposal(
         ))))
     })?;
     let guard = state.update_page_gate.lock().await;
+    let wc = IndexerWorkingCopy::new(indexer, None).with_state(state);
     let Some(accepted) = indexer.read_page_markdown(page_id).await? else {
-        let key = mirror
-            .remote_key_of(page_id)
-            .ok_or_else(|| mirror_error(MirrorError::NotMirrored(page_id.to_owned())))?;
-        return Err(IndexerError::Store(StoreError::Changed(key)));
+        // A proposal for a new object: its file leaves the remote folder
+        // (moved to `archive/`, or trashed where the store cannot move it).
+        let req = WriteRequest {
+            page_id,
+            content: "",
+            base_sha256: None,
+            operation: Some(Operation::Reject),
+            principal,
+            draft_id: Some(&draft.draft_id),
+            draft_sha256: Some(&draft.content_sha256),
+            reviewer: Some(reviewer),
+            reason: Some(reason),
+            editors: draft.editors.clone(),
+            kind: JournalKind::Dismiss,
+        };
+        let (guard, written) = mirror
+            .write_sequence(&state.update_page_gate, guard, &req, &wc)
+            .await;
+        drop(guard);
+        return written.map(|_| ()).map_err(mirror_error);
     };
     let base = content_hash(&accepted);
-    let wc = IndexerWorkingCopy::new(indexer, None).with_state(state);
     let req = WriteRequest {
         page_id,
         content: &accepted,

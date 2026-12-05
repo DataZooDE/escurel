@@ -320,13 +320,23 @@ fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
     if d.is_store_proposal() {
         // The reviewer is told before deciding: rejecting is not a local
         // discard, it writes to the remote store.
-        out["on_discard"] = json!(STORE_REJECT_NOTICE);
+        out["on_discard"] = json!(if d.base_sha256.as_deref() == Some("") {
+            STORE_REJECT_NEW_NOTICE
+        } else {
+            STORE_REJECT_NOTICE
+        });
     }
     out
 }
 
 /// What `discard_draft` does to a store proposal, as `list_drafts` and
 /// `get_draft` show it before the reviewer decides.
+/// What `discard_draft` does to a proposal for a new object (a store
+/// proposal based on no page: `base_sha256` is the create sentinel `""`).
+pub(super) const STORE_REJECT_NEW_NOTICE: &str = "rejects the new object: its file is moved to \
+     `archive/` in the remote store (or trashed where the store cannot move it), and the \
+     proposal is closed";
+
 pub(super) const STORE_REJECT_NOTICE: &str = "rejects the edit: the accepted version is written \
      back to the remote store over it, and the proposal is closed";
 
@@ -1622,7 +1632,10 @@ async fn reject_store_proposal(
         "ok": true,
         "draft_id": draft.draft_id,
         "rejected": true,
-        "written_back": true,
+        // A proposal for a new object has nothing to write back: its file
+        // left the remote folder instead.
+        "written_back": draft.base_sha256.as_deref() != Some(""),
+        "file_archived": draft.base_sha256.as_deref() == Some(""),
         "decided_by": decided_by,
     }))
 }

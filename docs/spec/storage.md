@@ -862,13 +862,75 @@ takes it, and a page a write holds is left for the next run.
    never complete, a notice). Accepting it archives the page and writes
    nothing to the store (the ledger row is dropped); rejecting it writes the
    accepted page back as a new file (a deleted file gets a new id).
-5. **Other files** are ignored and counted: documents in the store's own
+5. **New files** at a page path (`<kind>/<name>.md` of a mirrored kind)
+   that no ledger row knows become **proposals for a new object** (author
+   decision, 2026-12-05), described below.
+6. **Other files** are ignored and counted: documents in the store's own
    formats, files that are not markdown, `archive/`, `originals/` (a change
    there is a notice only; the copy here stays). A page of a kind that is
-   not mirrored, a second file at a mirrored page's path, and a new file at
-   a page path are on the problem list of the run (new pages are not taken
-   from the store yet: a deliberate deferral of the design's "proposal for a
-   new object", for the author to decide).
+   not mirrored and a second file at a mirrored page's path are on the
+   problem list of the run.
+
+### Proposals for a new object
+
+A file that appears in the remote folder at a page path and that no ledger
+row knows is proposed as a new object:
+
+- **Found.** Its newest version is saved as an observation and a ledger row
+  of state `new` is recorded (no accepted version; the page is locked from
+  the first sight, so nobody creates the page here meanwhile). Its editors
+  are those of every version of the file (`editors_complete` only when each
+  names its author). It is filed once it stood still for the settle time,
+  like a direct edit; a newer version before or after that supersedes the
+  proposal with every editor kept.
+- **Filed.** The version is decoded without an accepted page and filed
+  through `WorkingCopy::file_proposal` with `new_object: true`: a store
+  proposal (`origin` `store`, author `escurel:remote-store`) whose
+  `base_sha256` is the create sentinel `""`. The gateway's validation of a
+  page applies as for any store proposal.
+- **Collisions** are on the problem list of the run with their reason, and
+  nothing is filed (no ledger row is kept): a page already at that path
+  here, a header whose `id` names a page that exists here (or that another
+  new file already proposes), a header whose kind (`skill`) is not mirrored
+  or is not the kind of its folder, no header or no `id`, a file that cannot
+  be decoded, or a file above the read limit. A later version is looked at
+  again. A newer version of a file already proposed that has such a problem
+  keeps the open proposal (it can be rejected, not accepted) and shows the
+  reason in the status.
+- **Who decides.** The one four-eyes rule (§"Who may decide") holds
+  unchanged: none of the editors may accept. Without an accepted page only
+  an admin sees the proposal (§"Who may see it") and may decide it.
+- **Accept** (`promote_draft`) creates the page in the working copy and the
+  ledger row **adopts the existing remote file** (same file id, its observed
+  version becomes the accepted one): no second file, and no remote write
+  unless the codec's canonical form differs from the observed bytes (then
+  the canonical form is written over it, conditional on the observed
+  version).
+- **Reject** (`discard_draft`, a `dismiss` journal entry, operation
+  `reject`) moves the file by id to `archive/<its path>` (to
+  `archive/<stem> (<id>).md` when that name is taken), conditional on the
+  observed version the reviewer saw (a newer version answers
+  `store_changed`; the sync job files it). Where the store cannot move files,
+  the file is deleted (into the store's trash), conditional on that version.
+  The decision is recorded on the draft (`discarded` with the reason), the
+  ledger row dropped and the file recorded as a **rejected new file**. Its
+  `on_discard` says so before the reviewer decides.
+- **A later edit** of a rejected new file (in `archive/` or moved back) with
+  other bytes than the version rejected is proposed again: it is moved back
+  to its page path (a problem if that path is taken) and filed like a new
+  file. Moving it back unchanged proposes nothing. A rejected file that is
+  deleted or moved out is forgotten.
+- **Gone before a decision.** A new file confirmed gone (a full listing and a
+  lookup agree) withdraws its proposal (`WorkingCopy::withdraw_proposal`,
+  closed `discarded`) and drops its ledger row. It never counts towards a
+  mass deletion.
+- **Recovery** of a dismissal looks the file up by id: in `archive/`,
+  outside the folder or gone means the move (or the delete) landed, and the
+  decision is finished; still in the folder's live part means it did not,
+  and the entry is abandoned (the proposal stays open). A move that lands
+  after that is put back by the next sync run like any rename inside the
+  folder; it is not watched for a late landing. Accepting is an `adopt`
+  entry, finished by recovery from the reservation on.
 
 After an index rebuild, recovery and every sync run re-file each `edited`
 row without an open store proposal from its saved observation.
@@ -876,7 +938,8 @@ row without an open store proposal from its saved observation.
 **Status** (`Mirror::status`, the admin tool `store_status`): access
 (`writable`, `unavailable`, `not_owner`, `unclaimed`, `detached`) and why,
 whether the store answered, the generation of the claim, the last sync, a
-pause, a halted client, the direct edits waiting (page, proposal, editors),
+pause, a halted client, the direct edits and new objects waiting (page,
+proposal, editors, `new_object`),
 the problem list (problem and missing pages with their reason), and the
 last run's ignored counts, notices and folder problems. In English; the
 product translates.
@@ -954,12 +1017,20 @@ The fenced-fields codec compares an indented code block byte for byte.
 
 **Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against
 the fake (with dropped futures at `sync-observed`, `sync-noted`,
-`marker-claimed` and `probe-created` standing in for `kill -9`: the next
-process files the edit exactly once and starts cleanly), and the edit,
-metadata, deletion, reformatting and rename cases against both store
-clients and their local test servers; `mirror_sigkill.rs` kills the real
-server inside the sync job (`sync-observed`, `sync-noted`). The live tests of both clients stay
-ignored without credentials.
+`marker-claimed` and `probe-created`), and the edit, metadata, deletion,
+reformatting, rename and new-object cases against both store clients and
+their local test servers. `mirror_sigkill.rs` kills the real server with
+`kill -9` inside the sync job (`sync-observed`, `sync-noted`), during
+`store_restore_page`, accepting and rejecting an archive proposal,
+accepting and rejecting a proposal for a new object, after a write whose
+version slipped (recovery finds our bytes above the slipped version,
+finalises ours, files the slipped one and keeps the halt), and in the start
+probe (`marker-claimed`, `probe-created`; the next start serves writes and
+leaves no probe file). The live tests of both clients
+(`crates/escurel-storage/tests/remote_{graph,drive}_live.rs`, run together by
+`scripts/remote-store-live.sh`) stay ignored without credentials; they cover
+conditional writes, versions, the change feed, a rename by id and the start
+probe.
 
 ## Instance backends — storage & indexing
 

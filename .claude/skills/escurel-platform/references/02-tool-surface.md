@@ -217,7 +217,11 @@ reviewer: a changed field block replaced by the accepted fields, a file
 deleted in the store); show them. A file deleted or moved out of the remote
 folder becomes a store proposal holding the page with `archived: true`:
 accepting archives the page (nothing is written to the store), rejecting
-writes the accepted page back as a new file. Edits found by the gateway's
+writes the accepted page back as a new file. A new file made in the remote
+folder at a page path is a proposal for a new object: `base_sha256` is `""`,
+only an admin sees it, accepting creates the page (the remote file is
+adopted), rejecting moves the file to `archive/` (`file_archived: true`); a
+later edit of it is proposed again. Edits found by the gateway's
 sync job are filed once they stood still (about five minutes); the page is
 locked from the first sight. A write of a mirrored page whose bytes the
 remote store's form cannot hold (no front matter, on a store that keeps the

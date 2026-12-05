@@ -45,6 +45,7 @@ use tokio::sync::MutexGuard;
 
 mod codec;
 mod db;
+mod dismiss;
 mod error;
 mod identity;
 mod observations;
@@ -56,7 +57,9 @@ pub use codec::{
     Codec, CodecError, Decoded, FencedFieldsCodec, NOTICE_FIELDS_CHANGED, NOTICE_FIELDS_DAMAGED,
     NOTICE_FIELDS_MISSING, PlainCodec,
 };
-pub use db::{FileState, JournalEntry, JournalKind, LedgerEntry, Operation, Stage, StoreRow};
+pub use db::{
+    FileState, JournalEntry, JournalKind, LedgerEntry, Operation, RejectedFile, Stage, StoreRow,
+};
 pub use error::MirrorError;
 pub use identity::{
     IDENTITY_MAX_BYTES, Identity, IdentityError, IdentityRules, canonical_identities, namespace_ok,
@@ -378,6 +381,19 @@ pub trait WorkingCopy: Send + Sync {
         let _ = proposal;
         Ok(Filed::NotFiled)
     }
+
+    /// Close the store proposal `draft_id` as discarded with `reason`,
+    /// because what it proposed is gone: a proposal for a new object whose
+    /// file was deleted or moved out of the remote folder before anyone
+    /// decided it. Idempotent. The default closes nothing.
+    async fn withdraw_proposal(
+        &self,
+        draft_id: &str,
+        reason: &str,
+    ) -> Result<(), WorkingCopyError> {
+        let _ = (draft_id, reason);
+        Ok(())
+    }
 }
 
 /// An observed version of a mirrored page, to be filed as a store proposal
@@ -403,6 +419,10 @@ pub struct StoreProposal<'a> {
     pub authors: &'a [String],
     /// The page's open store proposal, if any: replaced.
     pub open: Option<&'a str>,
+    /// A proposal for a new object: a file that appeared in the remote
+    /// store, for a page the working copy does not hold (`base_sha256` is
+    /// empty). Accepting it creates the page.
+    pub new_object: bool,
 }
 
 /// What [`WorkingCopy::file_proposal`] did.
@@ -1080,7 +1100,10 @@ impl Mirror {
             {
                 &row.remote_id == id
                     && &row.observed_version == expected
-                    && matches!(row.state, FileState::Edited | FileState::Missing)
+                    && matches!(
+                        row.state,
+                        FileState::Edited | FileState::Missing | FileState::New
+                    )
                     && row.open_proposal.is_some()
                     && row.open_proposal == entry.draft_id
             }
@@ -1145,10 +1168,16 @@ impl Mirror {
                 let proposed = row.proposal_sha256();
                 let adopt_matches = req.kind != JournalKind::Adopt
                     || sha256_hex(req.content.as_bytes()) == proposed;
-                if !matches!(row.state, FileState::Edited | FileState::Missing)
-                    || req.draft_id.is_none()
+                // A new object has no accepted page: the working copy holds
+                // none (`base_sha256` none) and the ledger's accepted hash is
+                // empty.
+                if !matches!(
+                    row.state,
+                    FileState::Edited | FileState::Missing | FileState::New
+                ) || req.draft_id.is_none()
                     || row.open_proposal.as_deref() != req.draft_id
-                    || req.base_sha256 != Some(row.accepted_sha256.as_str())
+                    || req.base_sha256.unwrap_or_default() != row.accepted_sha256
+                    || (row.state == FileState::New && row.problem.is_some())
                     || req.draft_sha256 != Some(proposed)
                     || !adopt_matches
                 {
@@ -1166,7 +1195,30 @@ impl Mirror {
                     )
                 }
             }
-            (None, JournalKind::Proposal | JournalKind::Adopt | JournalKind::Restore) => {
+            // Rejecting a proposal for a new object: its file moves to
+            // `archive/`, conditional on the observed version. Only the open
+            // proposal of a new file; the working copy holds no page.
+            (Some(row), JournalKind::Dismiss) => {
+                if row.state != FileState::New
+                    || req.draft_id.is_none()
+                    || row.open_proposal.as_deref() != req.draft_id
+                    || req.base_sha256.is_some()
+                {
+                    return Err(changed(&key).into());
+                }
+                (
+                    Operation::Reject,
+                    Some(row.remote_id.clone()),
+                    Some(row.observed_version.clone()),
+                )
+            }
+            (
+                None,
+                JournalKind::Proposal
+                | JournalKind::Adopt
+                | JournalKind::Restore
+                | JournalKind::Dismiss,
+            ) => {
                 return Err(changed(&key).into());
             }
             // Restoring the accepted version over a problem file, or as a new
@@ -1211,7 +1263,12 @@ impl Mirror {
                 None,
             ),
         };
-        let encoded = self.options.codec.encode(req.content)?;
+        // A dismissal writes no bytes: the file is moved as it stands.
+        let encoded = if req.kind == JournalKind::Dismiss {
+            Vec::new()
+        } else {
+            self.options.codec.encode(req.content)?
+        };
         // Accepting a store proposal unchanged adopts the observed version
         // and writes nothing, unless its remote form differs from the
         // observed bytes (the codec undid an editor's reformatting): then
@@ -1688,7 +1745,10 @@ impl Mirror {
             JournalKind::Write => {
                 entry.expected_version.as_deref() == Some(row.write_base.as_str())
             }
-            JournalKind::Proposal | JournalKind::Adopt | JournalKind::Restore => {
+            JournalKind::Proposal
+            | JournalKind::Adopt
+            | JournalKind::Restore
+            | JournalKind::Dismiss => {
                 entry.expected_version.as_deref() == Some(row.observed_version.as_str())
             }
         };
@@ -1714,7 +1774,8 @@ impl Mirror {
                 }
                 // Edits since the accepted version accumulate: nobody who
                 // edited is forgotten while the edit is undecided.
-                if row.state == FileState::Edited {
+                let new_object = row.state == FileState::New;
+                if matches!(row.state, FileState::Edited | FileState::New) {
                     for e in editors {
                         if !row.editors.contains(&e) {
                             row.editors.push(e);
@@ -1734,7 +1795,10 @@ impl Mirror {
                 row.observed_version = head.version.clone();
                 row.observed_sha256 = head.sha256.clone();
                 row.observed_decoded_sha256 = None;
-                row.state = if too_large || unreadable {
+                // A new object stays one: it has no accepted page to restore.
+                row.state = if new_object {
+                    FileState::New
+                } else if too_large || unreadable {
                     FileState::Problem
                 } else {
                     FileState::Edited
@@ -1809,6 +1873,12 @@ impl Mirror {
         let Some(mut row) = self.db.ledger_get(page_id)? else {
             return Ok(None);
         };
+        if row.state == FileState::New {
+            return Ok(match self.file_new_locked(page_id, wc).await? {
+                crate::sync::NewFiled::Draft(id) => Some(id),
+                _ => None,
+            });
+        }
         if row.state != FileState::Edited || self.owners().pages.contains_key(page_id) {
             return Ok(None);
         }
@@ -1876,6 +1946,7 @@ impl Mirror {
                 editors_complete: row.editors_complete,
                 authors: &row.authors,
                 open: row.open_proposal.as_deref(),
+                new_object: false,
             })
             .await
             .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
@@ -2072,6 +2143,11 @@ impl Mirror {
             };
             live.settled = true;
             return (guard, result);
+        }
+        if ticket.entry.kind == JournalKind::Dismiss {
+            let result = self.dismiss_sequence(gate, guard, &ticket, wc).await;
+            live.settled = true;
+            return result;
         }
         drop(guard);
         // A claimed folder's marker is read again after a pause: a restored
@@ -2295,7 +2371,9 @@ impl Mirror {
             }
         };
         for row in rows {
-            if row.state != FileState::Edited || only.is_some_and(|p| p != row.page_id) {
+            if !matches!(row.state, FileState::Edited | FileState::New)
+                || only.is_some_and(|p| p != row.page_id)
+            {
                 continue;
             }
             let filed = match row.open_proposal.as_deref() {
@@ -2340,8 +2418,45 @@ impl Mirror {
         if entry.kind == JournalKind::Adopt {
             return self.recover_adopt(entry, wc, gate, summary).await;
         }
+        if entry.kind == JournalKind::Dismiss {
+            return self.recover_dismiss(entry, wc, gate, summary).await;
+        }
         let key = self.remote_key(&entry.remote_path)?;
         let resolution = self.resolve_bounded(entry, &key).await;
+        // Our bytes further up than directly after the expected version:
+        // versions slipped in before our write (a store that did not honour
+        // the precondition, and the process was gone before it could tell).
+        // Ours is finalised, the slipped versions are a direct edit, and the
+        // client is halted, as the online write does.
+        let mut slipped_in: Option<(Vec<RemoteMeta>, bool)> = None;
+        let resolution = match resolution {
+            Ok(Resolution::Overtaken(o))
+                if entry.kind != JournalKind::Adopt
+                    && entry.expected_version.is_some()
+                    && !entry.encoded_sha256.is_empty() =>
+            {
+                match o
+                    .later
+                    .iter()
+                    .position(|v| v.sha256 == entry.encoded_sha256)
+                {
+                    Some(k) if k > 0 => {
+                        let slipped = o.later[..k].to_vec();
+                        let ours = o.later[k].clone();
+                        let rest = o.later[k + 1..].to_vec();
+                        let saved = self.observe_slipped(&entry.page_id, &ours, &slipped).await;
+                        slipped_in = Some((slipped, saved));
+                        Ok(Resolution::Ours {
+                            ours,
+                            later: rest,
+                            head_body: o.head_body,
+                        })
+                    }
+                    _ => Ok(Resolution::Overtaken(o)),
+                }
+            }
+            other => other,
+        };
         let abandoned = entry.stage == Stage::Abandoned;
         // A late landing of a draft that was rejected or discarded meanwhile
         // is not accepted: it becomes a store proposal like a direct edit.
@@ -2508,7 +2623,10 @@ impl Mirror {
                 match finalised {
                     Ok(()) => {
                         summary.finalised.push(entry.page_id.clone());
-                        if !later.is_empty() {
+                        if let Some((slipped, saved)) = &slipped_in {
+                            self.recover_slipped(entry, &ours, slipped, *saved, &later)?;
+                            self.file_after_edit(&entry.page_id, wc).await;
+                        } else if !later.is_empty() {
                             self.file_after_edit(&entry.page_id, wc).await;
                         }
                     }
@@ -2543,6 +2661,47 @@ impl Mirror {
                     summary.pending.push(entry.page_id.clone());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Recovery found versions that slipped in before our write `ours` (now
+    /// finalised): the client is halted (kept in the store row), and the
+    /// slipped versions are a direct edit, filed at once. With versions on
+    /// top of ours those are the edit, and the slipped versions' editors
+    /// join it (never complete). Under the gate.
+    fn recover_slipped(
+        &self,
+        entry: &JournalEntry,
+        ours: &RemoteMeta,
+        slipped: &[RemoteMeta],
+        saved: bool,
+        later: &[RemoteMeta],
+    ) -> Result<(), MirrorError> {
+        let why = format!(
+            "versions {:?} of {} slipped in before our write {} (found by recovery)",
+            slipped
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            entry.remote_path,
+            ours.version
+        );
+        self.remote.halt(why.clone());
+        self.persist_halt(Some(why))?;
+        if later.is_empty() {
+            return self.note_slipped(&entry.page_id, ours, slipped, saved);
+        }
+        if let Some(mut row) = self.db.ledger_get(&entry.page_id)? {
+            let (editors, _) = self.editors_of(slipped);
+            for e in editors {
+                if !row.editors.contains(&e) {
+                    row.editors.push(e);
+                }
+            }
+            row.editors_complete = false;
+            row.updated_ms = now_ms();
+            self.db.ledger_upsert(&row)?;
         }
         Ok(())
     }
