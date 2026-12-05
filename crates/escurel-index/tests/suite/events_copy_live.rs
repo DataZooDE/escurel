@@ -112,6 +112,7 @@ async fn seed_source() -> Source {
             root_event_id: None,
             minted_by: None,
             requested_by: None,
+            ..Default::default()
         })
         .await
         .expect("draft");

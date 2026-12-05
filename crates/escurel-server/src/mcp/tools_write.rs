@@ -177,6 +177,15 @@ pub(super) fn blocking_issues<'a>(
     state: &crate::server::AppState,
     issues: &'a [Issue],
 ) -> Vec<&'a Issue> {
+    blocking_issues_in(state.autonomy_lint, issues)
+}
+
+/// [`blocking_issues`] for a caller that has the autonomy lint mode but no
+/// `AppState` (the mirror's working copy, also at boot).
+pub(crate) fn blocking_issues_in(
+    autonomy_lint: crate::server::AutonomyLintMode,
+    issues: &[Issue],
+) -> Vec<&Issue> {
     issues
         .iter()
         .filter(|i| i.severity == Severity::Error)
@@ -229,7 +238,7 @@ pub(super) fn blocking_issues<'a>(
             // lets an operator find those pages first, the same rollout the
             // write ACL gets. `validate` reports it in every mode.
             "frontmatter_autonomy_unknown" => {
-                state.autonomy_lint == crate::server::AutonomyLintMode::Enforce
+                autonomy_lint == crate::server::AutonomyLintMode::Enforce
             }
             // Typed instance fields (#508). UNGATED, unlike `autonomy:` above,
             // and the difference is what makes that safe: `autonomy:` was
@@ -779,6 +788,30 @@ async fn update_page_checked(
         }
     }
 
+    // A page mirrored to a remote store is written conditionally on the
+    // version the writer read: a write without a base is refused, never
+    // guessed (`base_sha256`, `""` for a page that does not exist yet, or
+    // `base_version`).
+    if a.base_sha256.is_none()
+        && a.base_version.is_none()
+        && crate::mirror_write::mirror_for(state, &a.page_id).is_some()
+    {
+        return Ok(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "base_required",
+                "location": "base_sha256",
+                "message": format!(
+                    "`{}` is mirrored to a remote store: a write must name the page it is based on",
+                    a.page_id
+                ),
+                "suggestion": "pass the `content_sha256` `expand` returned as `base_sha256` \
+                               (`\"\"` to create the page)",
+            }],
+        }));
+    }
+
     // `require_exact_base` without a base is a caller bug, and the harmless
     // reading of it — ignore the flag — is the one that loses data: the caller
     // asked for a strict CAS and would get an unguarded write. Rejected as
@@ -976,6 +1009,35 @@ async fn update_page_checked(
     // return releases it on drop. A page mirrored to a remote store releases it
     // for the remote call only (`crate::mirror_write`).
     let cas_gate = state.update_page_gate.lock().await;
+
+    // A store proposal's one four-eyes rule, again under the gate, on the
+    // draft as it is now (filing adds editors; a newer version replaces it).
+    if let Some((draft, _)) = promoting_draft
+        && draft.is_store_proposal()
+    {
+        let current = indexer
+            .get_draft(&draft.draft_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("promote_draft current proposal: {e}")))?
+            .filter(|d| d.status == "open" && d.content_sha256 == draft.content_sha256);
+        let Some(current) = current else {
+            return Err(write_error(
+                "promote_draft",
+                &IndexerError::Store(escurel_storage::StoreError::Changed(
+                    crate::mirror_write::mirror_for(state, &draft.target_page_id)
+                        .and_then(|m| m.remote_key_of(&draft.target_page_id))
+                        .ok_or_else(|| {
+                            JsonRpcError::internal(
+                                "a store proposal of an unmirrored page".to_owned(),
+                            )
+                        })?,
+                )),
+            ));
+        };
+        if let Some(refused) = super::tools_drafts::store_review_refusal(&caller, &current) {
+            return Ok(refused);
+        }
+    }
 
     if let Some((draft, _)) = promoting_draft {
         if let Some(refused) =

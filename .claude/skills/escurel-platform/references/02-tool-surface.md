@@ -191,7 +191,25 @@ page, and on such a gateway always `tenant_import` and `migrate_kind` with
 (`markdown/instances/<kind>/sub/x.md`) answers it too: keep instances of a
 mirrored kind directly in `markdown/instances/<kind>/`. `promote_draft`,
 `promote_changeset` and a branch's edits write through the mirror like
-`update_page`.
+`update_page`. A write of a mirrored page needs a base (`base_sha256`, `""`
+to create, or `base_version`): without one it answers `ok: false` with
+`base_required`.
+
+**Store proposals** (mirroring gateways only). An edit made directly in the
+remote store shows up in `list_drafts` as a draft with `origin: "store"`,
+`author: "escurel:remote-store"`, `editors` (the remote store's account ids)
+and `editors_complete`. It locks its page (`store_changed`) until decided:
+`promote_draft` accepts it (unchanged: no remote write; with `content`: the
+correction is written back); `discard_draft` **rejects** it, which writes the
+accepted version back to the remote store (`rejected: true, written_back:
+true`; the draft's `on_discard` says so — tell the reviewer first). Accepting
+needs the reviewer's verified identities in the token
+(`verified_identities` claim; `identities_required`), none of which may be an
+editor (`store_editor`); an edit with unknown editors is first taken on by a
+member with `file_store_proposal {draft_id}` and then accepted by another
+(`store_editors_incomplete` until then). Rejecting and filing need the right
+to write the page (`not_reviewer`). A store proposal cannot be opened in a
+draft session.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the
@@ -266,8 +284,9 @@ privately, which put consumer-shaped objects in the knowledge base and made
 | `promote_changeset` | `changeset_id`, `decided_by?` (admin) | `{ok, changeset_id, results:[{draft_id, page_id, ok, already_applied}], already_decided?, partial?, issues}` | land a run's held writes as ONE decision. **All-or-nothing**: every member is pre-checked and if any would refuse, nothing lands and all stay open. Safe to retry — a member whose page already holds its bytes counts as applied, so an interrupted promotion completes instead of conflicting with itself |
 | `discard_changeset` | `changeset_id`, `reason?`, `decided_by?` (admin) | `{ok, discarded}` | refuse the whole proposal; nothing is written to any target |
 
-| `promote_draft` | Land it, under the approver's identity. Never by the draft's author: the caller (or any subject its `same_person` claim lists) or the human it names in `decided_by` (`self_review`, references/08). |
-| `discard_draft` | Refuse it, with a `reason`. Nothing is written. With a `same_person` claim, another person's draft only for an admin or a caller that may make its write (`not_author`). |
+| `promote_draft` | Land it, under the approver's identity. Never by the draft's author: the caller (or any subject its `same_person` claim lists) or the human it names in `decided_by` (`self_review`, references/08). A store proposal (`origin: "store"`) also needs the reviewer's verified identities, none of them an editor (see "Store proposals" above). |
+| `discard_draft` | Refuse it, with a `reason`. Nothing is written — except for a store proposal, where it rejects the edit and writes the accepted version back to the remote store (needs the right to write the page, `not_reviewer`). With a `same_person` claim, another person's draft only for an admin or a caller that may make its write (`not_author`). |
+| `file_store_proposal` | `draft_id`, `decided_by?`: take an open store proposal on under your own name (your verified identities join its `editors`, you become `filed_by`), so another member may accept an edit whose editors are not all known. Needs the right to write the page. |
 
 Three properties are worth relying on:
 
@@ -301,7 +320,7 @@ an `escurel:review` system event on the target page (`draft-created`,
 decided_by, already_decided}` — see *Review events* in `references/11`. A
 review queue subscribes instead of polling.
 
-Note this list is **curated, not exhaustive** — the server exposes 100 tools
+Note this list is **curated, not exhaustive** — the server exposes 101 tools
 (the count is pinned by `skill_doc_parity.rs`; update it here when the
 surface changes), most of them operator/admin surface (tenant CRUD,
 credential and endpoint registries, pack import/export, lane inspection,

@@ -10,8 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use escurel_mirror::{
-    Decided, FileState, JournalEntry, Mirror, MirrorError, MirrorOptions, MirrorScope, MirrorStep,
-    Operation, Stage, StepHook, WorkingCopy, WorkingCopyError, WriteRequest,
+    Decided, FileState, Filed, JournalEntry, JournalKind, Mirror, MirrorError, MirrorOptions,
+    MirrorScope, MirrorStep, Operation, Stage, StepHook, StoreProposal, WorkingCopy,
+    WorkingCopyError, WriteRequest,
 };
 use escurel_storage::remote::fake::{FakeFault, FakeRemoteStore, HoldPoint};
 use escurel_storage::remote::sha256_hex;
@@ -37,6 +38,22 @@ struct Lane {
     /// How many of the next decisions fail operationally (the working
     /// copy's database, not a conflict).
     decide_failures: AtomicUsize,
+    /// Drafts no longer open (discarded or rejected): `draft_open` says no.
+    closed: std::sync::Mutex<Vec<String>>,
+    /// Store proposals filed, in order: `(draft id, page, content, editors,
+    /// editors complete, the proposal it replaced)`.
+    proposals: std::sync::Mutex<Vec<Proposal>>,
+}
+
+/// One store proposal [`Lane`] filed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Proposal {
+    id: String,
+    page: String,
+    content: String,
+    editors: Vec<String>,
+    complete: bool,
+    replaced: Option<String>,
 }
 
 impl Lane {
@@ -49,7 +66,13 @@ impl Lane {
             decided: std::sync::Mutex::new(Vec::new()),
             conflicting: std::sync::Mutex::new(Vec::new()),
             decide_failures: AtomicUsize::new(0),
+            closed: std::sync::Mutex::new(Vec::new()),
+            proposals: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn proposals(&self) -> Vec<Proposal> {
+        self.proposals.lock().unwrap().clone()
     }
 
     fn decided(&self) -> Vec<(String, String, String)> {
@@ -113,8 +136,47 @@ impl WorkingCopy for Lane {
         Ok(Decided::Recorded)
     }
 
-    async fn draft_open(&self, _draft_id: &str) -> Result<bool, WorkingCopyError> {
-        Ok(true)
+    async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
+        Ok(!self.closed.lock().unwrap().iter().any(|d| d == draft_id))
+    }
+
+    async fn file_proposal(&self, p: &StoreProposal<'_>) -> Result<Filed, WorkingCopyError> {
+        let mut proposals = self.proposals.lock().unwrap();
+        // Idempotent: the open proposal already holds these bytes.
+        if let Some(open) = p.open
+            && let Some(same) = proposals
+                .iter()
+                .find(|x| x.id == open && x.content == p.content)
+        {
+            return Ok(Filed::Draft(same.id.clone()));
+        }
+        if p.content.contains("not a page") {
+            return Ok(Filed::Problem("unparsable".to_owned()));
+        }
+        // Replacing carries the old proposal's editors forward.
+        let mut editors: Vec<String> = p
+            .open
+            .and_then(|o| proposals.iter().find(|x| x.id == o))
+            .map(|x| x.editors.clone())
+            .unwrap_or_default();
+        for e in p.editors {
+            if !editors.contains(e) {
+                editors.push(e.clone());
+            }
+        }
+        let id = format!("p{}", proposals.len() + 1);
+        if let Some(open) = p.open {
+            self.closed.lock().unwrap().push(open.to_owned());
+        }
+        proposals.push(Proposal {
+            id: id.clone(),
+            page: p.page_id.to_owned(),
+            content: p.content.to_owned(),
+            editors,
+            complete: p.editors_complete,
+            replaced: p.open.map(str::to_owned),
+        });
+        Ok(Filed::Draft(id))
     }
 }
 
@@ -434,6 +496,7 @@ fn park_at(at: MirrorStep) -> StepHook {
     })
 }
 
+#[derive(Debug, Clone, Copy)]
 enum Crash {
     Step(MirrorStep),
     RemoteAfterApply,
@@ -1373,4 +1436,430 @@ async fn a_late_landing_whose_row_expires_after_the_take_lets_go_of_its_page() {
     // The page is not held for the vanished row.
     let out = f.write(&m, PAGE, &page("three")).await;
     assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+}
+
+// ── Store proposals ──────────────────────────────────────────────────────
+
+impl Fixture {
+    /// A decision on the open store proposal `draft` of `PAGE`: accept
+    /// unchanged (`Adopt`), accept with `changed` bytes, or reject (the lane's
+    /// accepted bytes written back).
+    async fn decide_proposal(
+        &self,
+        mirror: &Mirror,
+        draft: &str,
+        decision: Decision<'_>,
+    ) -> Result<(), StoreError> {
+        let proposal = self
+            .lane
+            .proposals()
+            .into_iter()
+            .find(|p| p.id == draft)
+            .expect("a filed proposal");
+        let base = self.lane.sha(PAGE).await;
+        let accepted = self.lane.read(PAGE).await.unwrap_or_default();
+        let draft_sha = sha256_hex(proposal.content.as_bytes());
+        let (content, operation, kind) = match decision {
+            Decision::Accept => (
+                proposal.content.clone(),
+                Operation::Accept,
+                JournalKind::Adopt,
+            ),
+            Decision::AcceptWith(c) => (
+                c.to_owned(),
+                Operation::AcceptWithChanges,
+                JournalKind::Proposal,
+            ),
+            Decision::Reject => (accepted, Operation::Reject, JournalKind::Proposal),
+        };
+        let guard = self.gate.lock().await;
+        let req = WriteRequest {
+            page_id: PAGE,
+            content: &content,
+            base_sha256: base.as_deref(),
+            principal: Some("reviewer"),
+            operation: Some(operation),
+            draft_id: Some(draft),
+            draft_sha256: Some(&draft_sha),
+            reviewer: Some("reviewer"),
+            reason: Some("approved"),
+            kind,
+            ..WriteRequest::default()
+        };
+        let (_guard, out) = mirror
+            .write_sequence(&self.gate, guard, &req, self.lane.as_ref())
+            .await;
+        out.map(|_| ()).map_err(|e| match e {
+            MirrorError::Store(e) => e,
+            other => StoreError::Io(std::io::Error::other(other.to_string())),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Decision<'a> {
+    Accept,
+    AcceptWith(&'a str),
+    Reject,
+}
+
+/// "one" accepted, then a direct edit by `editor` found online by a write.
+async fn edited(f: &Fixture, m: &Mirror, editor: Option<&str>) {
+    f.write(m, PAGE, &page("one")).await.unwrap();
+    f.remote.edit(&remote_key(REMOTE), page("theirs"), editor);
+    let out = f.write(m, PAGE, &page("ours")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_direct_edit_found_online_is_filed_as_a_store_proposal_with_its_editors() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    edited(&f, &m, Some("someone")).await;
+    let proposals = f.lane.proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    let p = &proposals[0];
+    assert_eq!(
+        (p.page.as_str(), p.content.as_str()),
+        (PAGE, page("theirs").as_str())
+    );
+    assert_eq!(p.editors, ["someone"]);
+    assert!(p.complete);
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.open_proposal.as_deref(), Some("p1"));
+    assert_eq!(row.state, FileState::Edited);
+    // Filing again is idempotent: the open proposal holds these bytes.
+    assert_eq!(
+        m.file_proposal(&f.gate, PAGE, f.lane.as_ref())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("p1")
+    );
+    assert_eq!(f.lane.proposals().len(), 1);
+}
+
+#[tokio::test]
+async fn accepting_a_store_proposal_unchanged_takes_it_over_without_a_remote_write() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    edited(&f, &m, Some("someone")).await;
+    let calls = f.remote.write_calls();
+    f.decide_proposal(&m, "p1", Decision::Accept).await.unwrap();
+    assert_eq!(f.remote.write_calls(), calls, "no remote write");
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("theirs"));
+    assert_eq!(f.lane.decided(), [decision("p1")]);
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::InStep);
+    assert_eq!(row.accepted_version, "2");
+    assert_eq!(row.write_base, "2");
+    assert_eq!(row.accepted_sha256, sha256_hex(page("theirs").as_bytes()));
+    assert!(row.open_proposal.is_none() && row.editors.is_empty());
+    assert!(
+        m.journal()
+            .unwrap()
+            .iter()
+            .all(|e| e.stage == Stage::Abandoned),
+        "only the refused write's entry is kept"
+    );
+    // The page is writable again, based on the accepted version.
+    f.write(&m, PAGE, &page("three")).await.unwrap();
+    assert_settled_at(&f, &m, &page("three")).await;
+}
+
+#[tokio::test]
+async fn accepting_with_changes_writes_back_conditional_on_the_version_the_reviewer_saw() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    edited(&f, &m, Some("someone")).await;
+    f.decide_proposal(&m, "p1", Decision::AcceptWith(&page("corrected")))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.remote.head_body(&remote_key(REMOTE)),
+        Some(Bytes::from(page("corrected")))
+    );
+    assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 3);
+    assert_settled_at(&f, &m, &page("corrected")).await;
+    assert_eq!(f.lane.decided(), [decision("p1")]);
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert!(row.open_proposal.is_none());
+}
+
+#[tokio::test]
+async fn rejecting_a_store_proposal_writes_the_accepted_version_back() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    edited(&f, &m, Some("someone")).await;
+    f.decide_proposal(&m, "p1", Decision::Reject).await.unwrap();
+    assert_eq!(
+        f.remote.head_body(&remote_key(REMOTE)),
+        Some(Bytes::from(page("one"))),
+        "the accepted version is the remote head again"
+    );
+    assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 3);
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
+    let journal_decisions = f.lane.decided();
+    assert_eq!(journal_decisions, [decision("p1")]);
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::InStep);
+    assert_eq!(row.accepted_version, "3");
+    assert_eq!(row.accepted_sha256, sha256_hex(page("one").as_bytes()));
+    assert!(row.open_proposal.is_none());
+    f.write(&m, PAGE, &page("two")).await.unwrap();
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
+/// The file changed again before the reviewer decided: the decision is
+/// refused (nothing written), the newer version replaces the proposal and the
+/// editors of both versions are kept.
+#[tokio::test]
+async fn a_proposal_changed_again_before_review_is_replaced_and_keeps_every_editor() {
+    for decision in [Decision::Reject, Decision::AcceptWith("x")] {
+        let f = Fixture::new();
+        let m = f.mirror();
+        edited(&f, &m, Some("alice")).await;
+        f.remote
+            .edit(&remote_key(REMOTE), page("theirs again"), None);
+        let out = f.decide_proposal(&m, "p1", decision).await;
+        assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+        assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
+        assert_eq!(f.remote.version_count(&remote_key(REMOTE)), 3);
+        let proposals = f.lane.proposals();
+        assert_eq!(proposals.len(), 2, "{proposals:?}");
+        assert_eq!(proposals[1].content, page("theirs again"));
+        assert_eq!(proposals[1].replaced.as_deref(), Some("p1"));
+        assert_eq!(proposals[1].editors, ["alice"]);
+        assert!(!proposals[1].complete, "the second version has no author");
+        let row = m.ledger_entry(PAGE).unwrap().unwrap();
+        assert_eq!(row.observed_version, "3");
+        assert_eq!(row.editors, ["alice"]);
+        assert!(!row.editors_complete);
+        assert_eq!(row.open_proposal.as_deref(), Some("p2"));
+        // The replaced proposal can no longer be decided.
+        let out = f.decide_proposal(&m, "p1", Decision::Accept).await;
+        assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+        f.decide_proposal(&m, "p2", Decision::Accept).await.unwrap();
+        assert_settled_at(&f, &m, &page("theirs again")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_decision_on_a_proposal_the_page_is_not_locked_by_is_refused() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    let guard = f.gate.lock().await;
+    let content = page("one");
+    let req = WriteRequest {
+        page_id: PAGE,
+        content: &content,
+        base_sha256: Some(&sha256_hex(content.as_bytes())),
+        operation: Some(Operation::Accept),
+        draft_id: Some("p1"),
+        draft_sha256: Some(&sha256_hex(content.as_bytes())),
+        kind: JournalKind::Adopt,
+        ..WriteRequest::default()
+    };
+    let (_g, out) = m
+        .write_sequence(&f.gate, guard, &req, f.lane.as_ref())
+        .await;
+    assert!(
+        matches!(out, Err(MirrorError::Store(StoreError::Changed(_)))),
+        "{out:?}"
+    );
+    assert!(m.journal().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bytes_that_are_not_a_page_make_the_row_a_problem() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote
+        .edit(&remote_key(REMOTE), "not a page", Some("someone"));
+    assert!(f.write(&m, PAGE, &page("ours")).await.is_err());
+    assert!(f.lane.proposals().is_empty());
+    assert_eq!(
+        m.ledger_entry(PAGE).unwrap().unwrap().state,
+        FileState::Problem
+    );
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.edit(
+        &remote_key(REMOTE),
+        vec![0xff_u8, 0xfe, 0x00],
+        Some("someone"),
+    );
+    assert!(f.write(&m, PAGE, &page("ours")).await.is_err());
+    assert_eq!(
+        m.ledger_entry(PAGE).unwrap().unwrap().state,
+        FileState::Problem,
+        "not text"
+    );
+}
+
+/// A kill at each step of accepting (unchanged, with changes) and of
+/// rejecting a store proposal is finished or abandoned by recovery, never
+/// half-done.
+#[tokio::test]
+async fn recovery_finishes_or_abandons_a_killed_decision_on_a_store_proposal() {
+    #[derive(Clone, Copy, Debug)]
+    enum Want {
+        Undecided,
+        Decided,
+    }
+    let cases: Vec<(&str, Decision<'static>, Crash, Want)> = vec![
+        (
+            "accept",
+            Decision::Accept,
+            Crash::Step(MirrorStep::Reserved),
+            Want::Decided,
+        ),
+        (
+            "accept",
+            Decision::Accept,
+            Crash::Step(MirrorStep::WorkingCopyApplied),
+            Want::Decided,
+        ),
+        (
+            "reject",
+            Decision::Reject,
+            Crash::Step(MirrorStep::Reserved),
+            Want::Undecided,
+        ),
+        (
+            "reject",
+            Decision::Reject,
+            Crash::RemoteAfterApply,
+            Want::Decided,
+        ),
+        (
+            "reject",
+            Decision::Reject,
+            Crash::Step(MirrorStep::RemoteDone),
+            Want::Decided,
+        ),
+        (
+            "reject",
+            Decision::Reject,
+            Crash::Step(MirrorStep::WorkingCopyApplied),
+            Want::Decided,
+        ),
+        (
+            "with",
+            Decision::AcceptWith("fixed"),
+            Crash::Step(MirrorStep::Reserved),
+            Want::Undecided,
+        ),
+        (
+            "with",
+            Decision::AcceptWith("fixed"),
+            Crash::RemoteAfterApply,
+            Want::Decided,
+        ),
+        (
+            "with",
+            Decision::AcceptWith("fixed"),
+            Crash::Step(MirrorStep::WorkingCopyApplied),
+            Want::Decided,
+        ),
+    ];
+    for (name, decision, crash, want) in cases {
+        let f = Fixture::new();
+        {
+            let m = f.mirror();
+            edited(&f, &m, Some("someone")).await;
+        }
+        {
+            let m = match crash {
+                Crash::Step(step) => f.mirror_with_hook(park_at(step)),
+                Crash::RemoteAfterApply => {
+                    f.remote
+                        .park_at(HoldPoint::AfterApply, f.dir.path().join("parked"));
+                    f.mirror()
+                }
+            };
+            let out = tokio::time::timeout(
+                Duration::from_millis(500),
+                f.decide_proposal(&m, "p1", decision),
+            )
+            .await;
+            assert!(out.is_err(), "[{name} {crash:?}] stopped mid-sequence");
+        }
+        f.remote.clear_hold();
+        let m = f.mirror();
+        m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+        let row = m.ledger_entry(PAGE).unwrap().unwrap();
+        let lane = f.lane.read(PAGE).await.unwrap();
+        match want {
+            Want::Undecided => {
+                assert_eq!(lane, page("one"), "[{name} {crash:?}]");
+                assert_eq!(row.state, FileState::Edited, "[{name} {crash:?}]");
+                assert_eq!(
+                    row.open_proposal.as_deref(),
+                    Some("p1"),
+                    "[{name} {crash:?}]"
+                );
+                assert!(f.lane.decided().is_empty(), "[{name} {crash:?}]");
+            }
+            Want::Decided => {
+                let expect = match decision {
+                    Decision::Accept => page("theirs"),
+                    Decision::AcceptWith(c) => c.to_owned(),
+                    Decision::Reject => page("one"),
+                };
+                assert_eq!(lane, expect, "[{name} {crash:?}]");
+                assert_eq!(row.state, FileState::InStep, "[{name} {crash:?}]");
+                assert!(row.open_proposal.is_none(), "[{name} {crash:?}]");
+                assert_eq!(f.lane.decided(), [decision_of("p1")], "[{name} {crash:?}]");
+                assert_eq!(
+                    f.remote.head_body(&remote_key(REMOTE)),
+                    Some(Bytes::from(expect.clone())),
+                    "[{name} {crash:?}]"
+                );
+                assert!(
+                    m.journal()
+                        .unwrap()
+                        .iter()
+                        .all(|e| e.stage == Stage::Abandoned),
+                    "[{name} {crash:?}]"
+                );
+            }
+        }
+    }
+}
+
+fn decision_of(draft: &str) -> (String, String, String) {
+    decision(draft)
+}
+
+/// Decision 2: a write whose draft was discarded (or rejected) after it was
+/// abandoned, and that then lands late, is not finalised as accepted: it is a
+/// direct edit and becomes a store proposal.
+#[tokio::test]
+async fn a_late_landing_of_a_discarded_draft_becomes_a_store_proposal() {
+    let f = Fixture::new();
+    let m = f.mirror_with(no_retry());
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    let out = f.write_draft(&m, PAGE, &page("two"), Some("d7")).await;
+    assert!(matches!(out, Err(StoreError::Unavailable(_))), "{out:?}");
+    // The reviewer discards the draft; then the write lands.
+    f.lane.closed.lock().unwrap().push("d7".to_owned());
+    assert_eq!(f.remote.land_late(), 1);
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(summary.finalised.is_empty(), "{summary:?}");
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("one"));
+    assert!(f.lane.decided().is_empty(), "the discard stands");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Edited);
+    assert_eq!(row.accepted_version, "1");
+    assert_eq!(row.observed_version, "2");
+    let proposals = f.lane.proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].content, page("two"));
+    assert_eq!(row.open_proposal.as_deref(), Some("p1"));
+    assert_eq!(m.pending_count().unwrap(), 0, "nothing left to watch");
 }

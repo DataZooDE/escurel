@@ -1153,9 +1153,14 @@ draft by id, open or decided.
 ```
 get_draft({draft_id}) -> {draft: {draft_id, target_page_id, content,
   content_sha256, base_sha256, author, event_id, status, reason, decided_by,
-  created_at, run_id, root_event_id, ...}}
+  created_at, run_id, root_event_id, origin, editors, editors_complete,
+  filed_by, on_discard?, ...}}
                       | {ok: false, issues: [{code: "not_found", ...}]}
 ```
+
+`origin` is `member` (a draft a person or an agent filed) or `store` (a
+**store proposal**, below); `editors`, `editors_complete` and `filed_by` are
+set on a store proposal only, by the gateway.
 
 `status` is `open`, `promoted` or `discarded`. A promoted draft returns the
 bytes that were approved, so a client can check them against the page's
@@ -1165,6 +1170,52 @@ draft is decided, a non-admin may read it only while they can still read the
 target page as it is now, so a change of owner closes the former owner's view
 of the history. A hidden draft is indistinguishable from an absent one
 (`not_found`).
+
+### Store proposals (remote store mirror)
+
+On a gateway that mirrors pages to a remote store (`ESCUREL_MIRROR_REMOTE`,
+`docs/spec/storage.md` §"Store proposals"), an edit someone made directly in
+the remote store is a draft of `origin: store`: its `content` is the edited
+file, its `author` is `escurel:remote-store` (nobody's subject), its
+`base_sha256` the accepted page, and its `editors` are the remote store's
+account ids of every version since the accepted one; `editors_complete` is
+true only when every one of those versions names who saved it. There is at
+most one open draft per origin and page, so a member's draft and a store
+proposal stay open side by side. While the store proposal is undecided, every
+write of its page answers `store_changed`.
+
+- **Accept** (`promote_draft`). One four-eyes rule: the token must carry the
+  reviewer's verified identities in the remote store (the signed claim named
+  by `ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`, an array
+  of account ids; a service credential carries those of the person it acts
+  for) — otherwise `identities_required`; none of them may be one of the
+  `editors` (`store_editor`); and while `editors_complete` is false and nobody
+  filed it, nobody may accept it (`store_editors_incomplete`). The rule is
+  checked again under the write gate. Accepted unchanged, the working copy
+  takes the edit over and nothing is written to the remote store; with
+  `content` (accept with changes), the correction is written back,
+  conditional on the version the reviewer saw. A newer version found instead
+  answers `store_changed` and replaces the proposal.
+- **File** (`file_store_proposal {draft_id, decided_by?}` →
+  `{ok, draft}`). A member who may review the page takes the edit on under
+  their own name: their verified identities join `editors` (nobody is
+  removed) and they are `filed_by`. Then another member may accept it; the
+  one who filed it may not (`self_review` / `store_editor`).
+- **Reject** (`discard_draft`). Not a local discard: the accepted version is
+  written back to the remote store over the edit, conditional on the version
+  the reviewer saw, then the proposal is closed `discarded` and the page
+  unlocked (`{ok, draft_id, rejected: true, written_back: true}`). The draft
+  says so before (`on_discard`); tell the reviewer. Rejecting needs review
+  authority on the page, the write ACL on the page as it stands
+  (`not_reviewer`): anyone who may review the page may restore its accepted
+  version, an editor too. If the write back fails the proposal stays open.
+- **Changed again before review**: the newer version replaces the proposal
+  (the old one is closed `discarded`, "superseded"); the editors of every
+  version are kept.
+- A draft session on a store proposal is refused (`open_session` answers
+  `store_proposal`); a correction is an acceptance with changes.
+
+`whoami` answers the token's `verified_identities` when it carries them.
 
 ### Events / inbox (M7 — Event-sourcing surface)
 
@@ -1728,7 +1779,7 @@ succeed. Codes in use:
 | `unknown_session` | `-32603` | no | session never opened / already closed — reopen |
 | `event_not_found` | `-32602` | no | absent OR hidden by the event ACL (no existence oracle) |
 | `already_assigned` | `-32602` | no | another worker won the `assign_event` CAS |
-| `store_changed` | `-32000` | no | a page write's lane store refused a conditional write because the stored value moved, the remote store mirror holds a newer or undecided version of the page, or another write of the page is in flight to it (the message names the pending operation); read again and decide again |
+| `store_changed` | `-32000` | no | a page write's lane store refused a conditional write because the stored value moved, the remote store mirror holds a newer or undecided version of the page (an open store proposal locks it), or another write of the page is in flight to it (the message names the pending operation); read again and decide again |
 | `store_unsequenced` | `-32000` | no | the page is mirrored to a remote store and this operation does not yet write through the mirror's write sequence; nothing was written |
 | `store_unavailable` | `-32000` | **yes** | a page write's lane store (or the remote store a mirrored page is written to) could not be reached (a transient failure outlasted the retry budget); the working copy and the index were not written. For a page mirrored to a remote store the write **may still land**: the remote store may have applied it without answering, or apply it late, and the gateway then finishes it (the page shows the new bytes). Read the page again before retrying: if it already holds your bytes, the write landed; a retry on the old base then answers `store_changed` |
 

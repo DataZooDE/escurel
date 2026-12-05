@@ -1164,6 +1164,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "JWT claim listing the caller's groups",
     },
     ConfigKey {
+        name: "ESCUREL_AUTH_IDENTITIES_CLAIM",
+        component: "Server",
+        default: "`verified_identities`",
+        doc: "JWT claim carrying the caller's verified identities in the remote store (an array of at most 32 account ids, in the form the remote store names its editors by; malformed is an invalid token, a machine token never carries it). Accepting a store proposal needs them, and none may be an editor of the edit (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
         name: "ESCUREL_INDEX_HNSW",
         component: "Server",
         default: "false",

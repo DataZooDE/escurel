@@ -599,6 +599,19 @@ pub(super) async fn tool_merge_branch(
                 let mut args = json!({ "page_id": target, "content": content });
                 if base_twin.is_some() && page_fork.starts_with('v') {
                     args["base_version"] = json!(page_fork);
+                } else if crate::mirror_write::mirror_for(state, &target).is_some() {
+                    // A mirrored page is written against a base: without a
+                    // version to merge on, the page as it stands now (`""`
+                    // when the merge creates it), as the merge always wrote.
+                    let head = indexer
+                        .read_page_markdown(&target)
+                        .await
+                        .map_err(|e| JsonRpcError::internal(format!("merge_branch head: {e}")))?;
+                    args["base_sha256"] = json!(
+                        head.as_deref()
+                            .map(escurel_index::drafts::content_hash)
+                            .unwrap_or_default()
+                    );
                 }
                 crate::mcp::tools_write::tool_update_page_batch_judged(
                     state, indexer, caller, write_acl, args,

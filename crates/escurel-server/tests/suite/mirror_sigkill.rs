@@ -21,7 +21,13 @@
 //!   reached the remote store, and closed as promoted when recovery finishes
 //!   the write: the draft decision is part of the finalise step;
 //! * a killed `close_session` commit is finished by recovery like any other
-//!   write of the page.
+//!   write of the page;
+//! * a killed decision on a store proposal (accepting it unchanged, with
+//!   changes, rejecting it) is finished or abandoned the same way: the
+//!   proposal stays open while nothing reached the remote store, and is
+//!   closed with the page in step once recovery finishes it;
+//! * a promotion recovery finished still announces its review event and
+//!   files its inbox event.
 //!
 //! A mirror refuses to start without a token verifier and an enforced write
 //! ACL, so every server here verifies bearers from an in-process issuer.
@@ -65,9 +71,14 @@ struct Dirs {
 struct Gw {
     url: String,
     token: String,
-    /// A second person's bearer: a promotion is never one's own review.
+    /// A second person's bearer: a promotion is never one's own review. It
+    /// carries verified identities in the remote store (`store:bob`), so it
+    /// may accept a store proposal of someone else's edit.
     reviewer: String,
 }
+
+/// The remote store's account of the person who edits the file directly.
+const EDITOR: &str = "store:alice";
 
 impl Gw {
     fn as_reviewer(&self) -> Self {
@@ -165,12 +176,21 @@ fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, Gw) {
                 dirs.issuer
                     .mint(TENANT, subject, &["escurel"], "roles", &["escurel:admin"])
             };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let reviewer = dirs.issuer.sign(&json!({
+                "iss": dirs.issuer.issuer_url(), "aud": ["escurel"], "sub": "test-reviewer",
+                "tenant": TENANT, "roles": ["escurel:admin"], "iat": now, "exp": now + 600,
+                "verified_identities": ["store:bob"],
+            }));
             return (
                 child,
                 Gw {
                     url: format!("http://{rest}"),
                     token: mint("test-writer"),
-                    reviewer: mint("test-reviewer"),
+                    reviewer,
                 },
             );
         }
@@ -237,6 +257,28 @@ async fn draft_status(base: &Gw, id: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("get_draft: {body}"))
         .to_owned()
+}
+
+/// The inbox event a promoted draft answers.
+const INBOX_EVENT: &str = "evt-acme-update";
+
+/// One event by id (`list_events { event_id }`), `Null` when absent.
+async fn event(base: &Gw, id: &str) -> Value {
+    let body: Value = reqwest::Client::new()
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_events",
+                        "arguments": { "event_id": id, "include_system": true } },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["result"]["structuredContent"]["events"][0].clone()
 }
 
 async fn expand_sha(base: &Gw) -> Option<String> {
@@ -333,7 +375,9 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
     let two = customer("two");
     if existing {
         let (server, base) = spawn_server(&dirs, None);
-        update(&base, &one, None).await.expect("clean first write");
+        update(&base, &one, Some(""))
+            .await
+            .expect("clean first write");
         sigterm(server);
     }
     let previous = existing.then_some(one.as_str());
@@ -348,10 +392,21 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
     let draft = match via {
         Via::UpdatePage | Via::CloseSession => None,
         Via::PromoteDraft => {
-            let mut args = json!({ "target_page_id": PAGE, "content": two });
-            if let Some(b) = &base_sha {
-                args["base_sha256"] = json!(b);
-            }
+            // The draft answers an inbox event, which its promotion files.
+            let captured = tool(
+                &base,
+                "capture_event",
+                json!({ "event_id": INBOX_EVENT, "source": "test", "mime": "text/plain",
+                        "label_skill": "customer", "body": "please update acme" }),
+            )
+            .await
+            .or_else(|e| serde_json::from_str::<Value>(&e).map_err(|_| e))
+            .unwrap();
+            assert!(captured.get("error").is_none(), "capture_event: {captured}");
+            // A mirrored page is written against a base: "" creates it.
+            let args = json!({ "target_page_id": PAGE, "content": two,
+                               "base_sha256": base_sha.as_deref().unwrap_or(""),
+                               "event_id": INBOX_EVENT });
             let created = tool(&base, "create_draft", args)
                 .await
                 .unwrap_or_else(|e| panic!("[{step}] create_draft: {e}"));
@@ -385,7 +440,7 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
                     )
                     .await
                 }
-                (None, None) => update(&base, &two, base_sha.as_deref()).await,
+                (None, None) => update(&base, &two, Some(base_sha.as_deref().unwrap_or(""))).await,
             }
         })
     };
@@ -434,15 +489,31 @@ async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
         let status = draft_status(&base, id).await;
         match expect {
             Expect::Previous => assert_eq!(status, "open", "[{step}] the draft stays undecided"),
-            Expect::New => assert_eq!(status, "promoted", "[{step}] recovery closes the draft"),
+            Expect::New => {
+                assert_eq!(status, "promoted", "[{step}] recovery closes the draft");
+                // A promotion recovery finished is announced and files its
+                // inbox event, like one that answered.
+                let review = event(&base, &format!("review:{id}:draft-promoted")).await;
+                assert_eq!(
+                    review["title"],
+                    json!("draft-promoted"),
+                    "[{step}] {review}"
+                );
+                let inbox = event(&base, INBOX_EVENT).await;
+                assert_eq!(inbox["instance_page_id"], json!(PAGE), "[{step}] {inbox}");
+            }
         }
     }
 
     // The next write, based on what the gateway serves, lands.
     let three = customer("three");
-    update(&base, &three, served.as_deref().map(sha).as_deref())
-        .await
-        .unwrap_or_else(|e| panic!("[{step}] the write after recovery failed: {e}"));
+    update(
+        &base,
+        &three,
+        Some(served.as_deref().map(sha).as_deref().unwrap_or("")),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{step}] the write after recovery failed: {e}"));
     sigterm(server);
 
     assert_eq!(dirs.working_copy().as_deref(), Some(three.as_str()));
@@ -519,4 +590,196 @@ async fn a_sigkill_during_a_mirrored_session_commit_is_recovered_on_restart() {
 async fn a_sigkill_during_a_mirrored_create_is_recovered_on_restart() {
     round("after-reserve", false, Expect::Previous).await;
     round("remote-after-apply", false, Expect::New).await;
+}
+
+// ── Decisions on a store proposal ────────────────────────────────────────
+
+/// The decision killed on a store proposal.
+#[derive(Clone, Copy, Debug)]
+enum OnProposal {
+    /// `promote_draft`: the working copy takes the edit over, no remote write.
+    Accept,
+    /// `promote_draft` with `content`: the correction is written back.
+    AcceptWithChanges,
+    /// `discard_draft`: the accepted version is written back.
+    Reject,
+}
+
+/// The open store proposal of the page (`list_drafts`).
+async fn store_proposal(base: &Gw) -> String {
+    let body: Value = reqwest::Client::new()
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_drafts", "arguments": {} },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["result"]["structuredContent"]["drafts"]
+        .as_array()
+        .and_then(|d| d.iter().find(|d| d["origin"] == json!("store")))
+        .and_then(|d| d["draft_id"].as_str())
+        .unwrap_or_else(|| panic!("no store proposal: {body}"))
+        .to_owned()
+}
+
+/// "one" accepted; a direct edit "theirs" by [`EDITOR`] found by a write and
+/// filed as a store proposal; then `decision` on it killed at `step`.
+async fn proposal_round(step: &str, decision: OnProposal, expect: Expect) {
+    let started = Instant::now();
+    let dirs = Dirs::new().await;
+    let one = customer("one");
+    let theirs = customer("theirs");
+    let corrected = customer("theirs, corrected");
+    let remote_key = Key::new(TENANT, REMOTE).unwrap();
+    {
+        let (server, base) = spawn_server(&dirs, None);
+        update(&base, &one, Some(""))
+            .await
+            .expect("clean first write");
+        sigterm(server);
+    }
+    dirs.remote_store()
+        .edit(&remote_key, theirs.clone(), Some(EDITOR));
+    let proposal = {
+        let (server, base) = spawn_server(&dirs, None);
+        let refused = update(&base, &customer("ours"), Some(&sha(&one))).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("store_changed")),
+            "[{step}] the write runs into the edit: {refused:?}"
+        );
+        let id = store_proposal(&base).await;
+        sigterm(server);
+        id
+    };
+
+    let (server, base) = spawn_server(&dirs, Some(step));
+    let write = {
+        let base = base.as_reviewer();
+        let proposal = proposal.clone();
+        let corrected = corrected.clone();
+        tokio::spawn(async move {
+            match decision {
+                OnProposal::Accept => {
+                    tool(&base, "promote_draft", json!({ "draft_id": proposal })).await
+                }
+                OnProposal::AcceptWithChanges => {
+                    tool(
+                        &base,
+                        "promote_draft",
+                        json!({ "draft_id": proposal, "content": corrected }),
+                    )
+                    .await
+                }
+                OnProposal::Reject => {
+                    tool(
+                        &base,
+                        "discard_draft",
+                        json!({ "draft_id": proposal, "reason": "not ours" }),
+                    )
+                    .await
+                }
+            }
+        })
+    };
+    let marker = dirs.marker(step);
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "[{step} {decision:?}] never reached the hold"
+        );
+        if write.is_finished() {
+            let answered = write.await.unwrap();
+            panic!("[{step} {decision:?}] answered before the hold: {answered:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sigkill(server);
+    assert!(
+        write.await.unwrap().is_err(),
+        "[{step} {decision:?}] the killed decision must not have answered ok"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let (server, base) = spawn_server(&dirs, None);
+    let (served, remote_head, status) = match (expect, decision) {
+        (Expect::Previous, _) => (one.clone(), theirs.clone(), "open"),
+        (Expect::New, OnProposal::Accept) => (theirs.clone(), theirs.clone(), "promoted"),
+        (Expect::New, OnProposal::AcceptWithChanges) => {
+            (corrected.clone(), corrected.clone(), "promoted")
+        }
+        (Expect::New, OnProposal::Reject) => (one.clone(), one.clone(), "discarded"),
+    };
+    let tag = format!("[{step} {decision:?}]");
+    assert_eq!(
+        dirs.working_copy().as_deref(),
+        Some(served.as_str()),
+        "{tag}"
+    );
+    assert_eq!(expand_sha(&base).await, Some(sha(&served)), "{tag}");
+    assert_eq!(draft_status(&base, &proposal).await, status, "{tag}");
+    sigterm(server);
+    assert_eq!(
+        dirs.remote_store().head_body(&remote_key).as_deref(),
+        Some(remote_head.as_bytes()),
+        "{tag} remote head"
+    );
+    let mirror = dirs.mirror();
+    let row = mirror.ledger_entry(PAGE).unwrap().expect("ledger row");
+    let journal = mirror.journal().unwrap();
+    assert!(
+        journal.iter().all(|e| e.stage == Stage::Abandoned),
+        "{tag} no unfinished journal entry: {journal:?}"
+    );
+    match expect {
+        Expect::Previous => {
+            assert_eq!(row.state, FileState::Edited, "{tag} still locked");
+            assert_eq!(
+                row.open_proposal.as_deref(),
+                Some(proposal.as_str()),
+                "{tag}"
+            );
+            assert_eq!(row.accepted_sha256, sha(&one), "{tag}");
+        }
+        Expect::New => {
+            assert_eq!(row.state, FileState::InStep, "{tag}");
+            assert!(row.open_proposal.is_none(), "{tag}");
+            assert_eq!(row.accepted_sha256, sha(&served), "{tag}");
+        }
+    }
+    eprintln!("{tag} {:.1}s", started.elapsed().as_secs_f32());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_accepting_a_store_proposal_is_recovered_on_restart() {
+    // Accepting unchanged writes nothing remote: journalled, it is finished
+    // by recovery from the reservation on.
+    for step in ["after-reserve", "after-working-copy"] {
+        proposal_round(step, OnProposal::Accept, Expect::New).await;
+    }
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-working-copy", Expect::New),
+    ] {
+        proposal_round(step, OnProposal::AcceptWithChanges, expect).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_while_rejecting_a_store_proposal_is_recovered_on_restart() {
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("after-working-copy", Expect::New),
+    ] {
+        proposal_round(step, OnProposal::Reject, expect).await;
+    }
 }
