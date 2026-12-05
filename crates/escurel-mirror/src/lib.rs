@@ -159,6 +159,12 @@ pub trait WorkingCopy: Send + Sync {
         let _ = entry;
         Ok(())
     }
+
+    /// Whether the draft `draft_id` is still open, so that a write may still
+    /// decide it. [`Mirror::write_sequence`] asks under the caller's gate
+    /// before every reservation of a write that carries a draft, also after
+    /// it settled an earlier write of the page with the gate released.
+    async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError>;
 }
 
 /// One write of a mirrored page.
@@ -472,13 +478,18 @@ impl Mirror {
 
     /// Drop the page's reservation if `entry` holds it.
     fn release(&self, entry: &JournalEntry) {
+        self.release_held(entry.entry_id, &entry.page_id);
+    }
+
+    /// Drop `page_id`'s reservation if entry `entry_id` holds it.
+    fn release_held(&self, entry_id: i64, page_id: &str) {
         let mut owners = self.owners();
         if owners
             .pages
-            .get(&entry.page_id)
-            .is_some_and(|o| o.entry_id == entry.entry_id)
+            .get(page_id)
+            .is_some_and(|o| o.entry_id == entry_id)
         {
-            owners.pages.remove(&entry.page_id);
+            owners.pages.remove(page_id);
         }
     }
 
@@ -547,8 +558,10 @@ impl Mirror {
     }
 
     /// Take the page for an abandoned entry's late landing: refused while
-    /// another entry holds it. Kept until the landing is finalised, also when
-    /// finalising fails part-way.
+    /// another entry holds it. The caller moves the entry out of
+    /// `Abandoned` next (or releases the page), so that a held page never
+    /// belongs to an entry that can expire. Kept until the landing is
+    /// finalised, also when finalising fails part-way.
     fn take_for_late_landing(&self, entry: &JournalEntry) -> bool {
         let mut owners = self.owners();
         match owners.pages.get(&entry.page_id) {
@@ -591,8 +604,11 @@ impl Mirror {
             .and_then(|p| self.remote_key(&p).ok())
     }
 
+    /// Above the size limit, or of unknown size (fail closed: a version
+    /// whose size the store does not report is not read).
     fn too_large(&self, meta: &RemoteMeta) -> bool {
-        meta.size > self.options.max_remote_bytes
+        meta.size
+            .is_none_or(|size| size > self.options.max_remote_bytes)
     }
 
     /// Save the head of the remote file as an observation, before the gate
@@ -926,12 +942,19 @@ impl Mirror {
     /// Step 3, under the gate: the working copy, the draft decision, the
     /// ledger, the journal. The head of `later`, if any, was saved as an
     /// observation before the gate was taken ([`Self::observe`]).
+    ///
+    /// A draft decision that cannot be recorded (the draft was closed another
+    /// way meanwhile) fails the online write (`online`), which then answers
+    /// an error and hands the entry to recovery. Recovery records the
+    /// conflict in the log and finalises: the bytes are in the remote store
+    /// already, and holding the page would not undo them.
     async fn finalise_entry(
         &self,
         entry: &JournalEntry,
         ours: &RemoteMeta,
         later: &[RemoteMeta],
         wc: &dyn WorkingCopy,
+        online: bool,
     ) -> Result<(), MirrorError> {
         self.db.journal_set_stage(
             entry.entry_id,
@@ -946,10 +969,15 @@ impl Mirror {
         .await
         .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         self.step(MirrorStep::WorkingCopyApplied).await;
-        if entry.draft_id.is_some() {
-            wc.decide(entry).await.map_err(|e| {
-                MirrorError::WorkingCopy(format!("the draft decision could not be recorded: {e}"))
-            })?;
+        if entry.draft_id.is_some()
+            && let Err(e) = wc.decide(entry).await
+        {
+            let e =
+                MirrorError::WorkingCopy(format!("the draft decision could not be recorded: {e}"));
+            if online {
+                return Err(e);
+            }
+            tracing::error!(page_id = %entry.page_id, draft_id = ?entry.draft_id, error = %e, "mirror recovery: finalised a landed write whose draft decision conflicts");
         }
         let head = later.last().unwrap_or(ours);
         self.db.ledger_upsert(&LedgerEntry {
@@ -1069,9 +1097,36 @@ impl Mirror {
         self.abandon_entry(entry, Some(by))
     }
 
+    /// [`Self::reserve`], under the caller's gate, for a write whose draft
+    /// (if it carries one) is still open: a draft discarded meanwhile refuses
+    /// the write as *changed* before anything is reserved.
+    async fn reserve_open(
+        &self,
+        req: &WriteRequest<'_>,
+        wc: &dyn WorkingCopy,
+    ) -> Result<Ticket, MirrorError> {
+        if let Some(draft_id) = req.draft_id {
+            let open = wc
+                .draft_open(draft_id)
+                .await
+                .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
+            if !open {
+                let key = self
+                    .remote_key_of(req.page_id)
+                    .ok_or_else(|| MirrorError::NotMirrored(req.page_id.to_owned()))?;
+                return Err(changed(&key).into());
+            }
+        }
+        self.reserve(req)
+    }
+
     /// The whole sequence for one page write. `guard` is the caller's held
     /// write gate (`gate`'s guard): it is released for the remote step and
     /// taken again for the finalise step, and handed back either way.
+    ///
+    /// A write that carries a draft is refused as *changed* when the draft is
+    /// no longer open ([`WorkingCopy::draft_open`]), checked under the gate
+    /// before every reservation.
     pub async fn write_sequence<'g>(
         &self,
         gate: &'g tokio::sync::Mutex<()>,
@@ -1080,18 +1135,20 @@ impl Mirror {
         wc: &dyn WorkingCopy,
     ) -> (MutexGuard<'g, ()>, Result<RemoteMeta, MirrorError>) {
         let is_recovery = |r: &Result<Ticket, MirrorError>| matches!(r, Err(MirrorError::Store(StoreError::Reserved { operation, .. })) if operation == RECOVERY);
-        let reserved = self.reserve(req);
+        let reserved = self.reserve_open(req, wc).await;
         let (guard, reserved) = if is_recovery(&reserved) {
             // An earlier write of this page ended unknown: settle it first
             // (remote reads without the gate), then reserve again. The
             // caller's base check still holds: `reserve` compares the base
-            // with the ledger, which recovery may have moved.
+            // with the ledger, which recovery may have moved. The draft is
+            // checked again too: a discard may have run while the gate was
+            // released.
             drop(guard);
             if let Err(e) = self.recover_filtered(wc, gate, Some(req.page_id)).await {
                 tracing::warn!(page_id = %req.page_id, error = %e, "mirror: recovery before a write failed");
             }
             let guard = gate.lock().await;
-            let reserved = self.reserve(req);
+            let reserved = self.reserve_open(req, wc).await;
             (guard, reserved)
         } else {
             (guard, reserved)
@@ -1154,7 +1211,7 @@ impl Mirror {
         let result = match outcome {
             RemoteOutcome::Written { ours, later, .. } => {
                 let finalised = match observed {
-                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc).await,
+                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc, true).await,
                     Err(e) => Err(e),
                 };
                 match finalised {
@@ -1236,7 +1293,12 @@ impl Mirror {
     ) -> Result<RecoverySummary, MirrorError> {
         let mut summary = RecoverySummary::default();
         let cutoff = self.keep_cutoff();
-        summary.expired = self.db.journal_expire(cutoff)?;
+        // An expired entry lets go of its page, should it still hold one.
+        let expired = self.db.journal_expire(cutoff)?;
+        for (entry_id, page_id) in &expired {
+            self.release_held(*entry_id, page_id);
+        }
+        summary.expired = expired.len();
         for entry in self.db.journal_recoverable(cutoff)? {
             if only.is_some_and(|p| p != entry.page_id) {
                 continue;
@@ -1294,6 +1356,15 @@ impl Mirror {
             return Ok(());
         }
         let abandoned = entry.stage == Stage::Abandoned;
+        // An abandoned entry holds its page only once it is moved out of
+        // `Abandoned` (a late landing): every other exit lets go of a page it
+        // took, so that no page stays held by an entry that can expire.
+        let let_go = |e: MirrorError| {
+            if abandoned {
+                self.release(entry);
+            }
+            e
+        };
         match resolution {
             Ok(Resolution::Ours { ours, later, .. }) => {
                 // A late landing takes the page first, unless another write
@@ -1301,19 +1372,31 @@ impl Mirror {
                 if abandoned && !self.take_for_late_landing(entry) {
                     return Ok(());
                 }
-                if !self.ledger_admits(entry, &ours)? {
+                if !self.ledger_admits(entry, &ours).map_err(let_go)? {
                     // A newer state was accepted since: finalising would move
                     // it backwards.
                     tracing::warn!(page_id = %entry.page_id, "mirror recovery: the ledger moved past this entry's base; abandoned as overtaken");
                     let head = later.last().unwrap_or(&ours);
-                    self.abandon_entry(entry, Some((&head.file.id, &head.version)))?;
+                    self.abandon_entry(entry, Some((&head.file.id, &head.version)))
+                        .map_err(let_go)?;
                     if !abandoned {
                         summary.abandoned.push(entry.page_id.clone());
                     }
                     return Ok(());
                 }
+                if abandoned {
+                    // Durably out of `Abandoned` before anything else can
+                    // fail: an entry that holds its page never expires.
+                    self.db
+                        .journal_set_stage(
+                            entry.entry_id,
+                            Stage::RemoteDone,
+                            Some((&ours.file.id, &ours.version)),
+                        )
+                        .map_err(let_go)?;
+                }
                 let finalised = match observed {
-                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc).await,
+                    Ok(()) => self.finalise_entry(entry, &ours, &later, wc, false).await,
                     Err(e) => Err(e),
                 };
                 match finalised {
@@ -1325,21 +1408,24 @@ impl Mirror {
                     }
                 }
             }
-            // An abandoned entry that did not land (yet) stays watched.
-            Ok(Resolution::NotWritten) if abandoned => {}
+            // An abandoned entry that did not land (yet) stays watched, and
+            // holds no page.
+            Ok(Resolution::NotWritten) if abandoned => self.release(entry),
             Ok(Resolution::NotWritten) => {
                 self.abandon_entry(entry, None)?;
                 summary.abandoned.push(entry.page_id.clone());
             }
             Ok(Resolution::Overtaken(o)) => {
-                self.note_overtaken(entry, &o)?;
-                self.abandon_overtaken(entry, &o)?;
+                self.note_overtaken(entry, &o).map_err(let_go)?;
+                self.abandon_overtaken(entry, &o).map_err(let_go)?;
                 if !abandoned {
                     summary.abandoned.push(entry.page_id.clone());
                 }
             }
             Err(e) => {
-                if !abandoned {
+                if abandoned {
+                    self.release(entry);
+                } else {
                     tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: remote store unreadable; entry kept");
                     self.hold_for_recovery(entry);
                     summary.pending.push(entry.page_id.clone());

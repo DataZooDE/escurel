@@ -522,14 +522,20 @@ impl MirrorDb {
         rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
     }
 
-    /// Drop abandoned entries older than `cutoff_ms`.
-    pub(crate) fn journal_expire(&self, cutoff_ms: i64) -> Result<usize, MirrorError> {
-        self.conn()
-            .execute(
-                "DELETE FROM journal WHERE stage = 'abandoned' AND updated_ms < ?",
-                params![cutoff_ms],
+    /// Drop abandoned entries older than `cutoff_ms`. Returns the dropped
+    /// entries as `(entry_id, page_id)`.
+    pub(crate) fn journal_expire(&self, cutoff_ms: i64) -> Result<Vec<(i64, String)>, MirrorError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "DELETE FROM journal WHERE stage = 'abandoned' AND updated_ms < ? \
+                 RETURNING entry_id, page_id",
             )
-            .map_err(db_err)
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
     }
 
     pub(crate) fn ledger_get(&self, page_id: &str) -> Result<Option<LedgerEntry>, MirrorError> {

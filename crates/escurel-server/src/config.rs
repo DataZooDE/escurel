@@ -2425,13 +2425,10 @@ impl EscurelConfig {
             None => None,
         };
         let store: Arc<dyn LaneStore> = match mirror.as_ref() {
-            Some(m) => {
-                let scope = m.scope().clone();
-                Arc::new(escurel_storage::SequencedLaneStore::new(
-                    store,
-                    Arc::new(move |p: &str| scope.is_mirrored(p)),
-                ))
-            }
+            Some(m) => Arc::new(escurel_storage::SequencedLaneStore::new(
+                store,
+                m.scope().lane_guard(),
+            )),
             None => store,
         };
 

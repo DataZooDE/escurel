@@ -133,8 +133,9 @@ enum WriteMode {
 struct FakeVersion {
     version: String,
     sha256: String,
+    /// `None` also for versions persisted before sizes were recorded.
     #[serde(default)]
-    size: u64,
+    size: Option<u64>,
     editor: Option<String>,
 }
 
@@ -165,6 +166,8 @@ pub struct FakeRemoteStore {
     late: Mutex<Vec<LateWrite>>,
     reachable: AtomicBool,
     hang_reads: AtomicBool,
+    /// Wakes the reads that hang when [`Self::hang_reads`] is cleared.
+    reads_resumed: Notify,
     writes: AtomicUsize,
     /// The editor the gateway's own writes are attributed to.
     service_editor: String,
@@ -188,6 +191,7 @@ impl FakeRemoteStore {
             late: Mutex::new(Vec::new()),
             reachable: AtomicBool::new(true),
             hang_reads: AtomicBool::new(false),
+            reads_resumed: Notify::new(),
             writes: AtomicUsize::new(0),
             service_editor: "service".to_owned(),
         }
@@ -232,9 +236,14 @@ impl FakeRemoteStore {
     }
 
     /// While `true`, every read (`stat`, `read`, `versions`, `read_version`)
-    /// waits forever: a store that accepts the call and never answers.
+    /// waits: a store that accepts the call and does not answer. Clearing it
+    /// lets the waiting reads go on (a caller's own timeout may have given up
+    /// on them already).
     pub fn hang_reads(&self, hang: bool) {
         self.hang_reads.store(hang, Ordering::SeqCst);
+        if !hang {
+            self.reads_resumed.notify_waiters();
+        }
     }
 
     /// Commit every write that answered [`FakeFault::CommitLate`] and has not
@@ -329,13 +338,45 @@ impl FakeRemoteStore {
     ///
     /// When the state cannot be persisted (dir mode).
     pub fn edit(&self, path: &Key, body: impl Into<Bytes>, editor: Option<&str>) -> RemoteMeta {
+        self.edit_sized(path, body, editor, true)
+    }
+
+    /// [`Self::edit`], but the store reports no size for the new version, as
+    /// some stores do for some files.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn edit_without_size(
+        &self,
+        path: &Key,
+        body: impl Into<Bytes>,
+        editor: Option<&str>,
+    ) -> RemoteMeta {
+        self.edit_sized(path, body, editor, false)
+    }
+
+    fn edit_sized(
+        &self,
+        path: &Key,
+        body: impl Into<Bytes>,
+        editor: Option<&str>,
+        sized: bool,
+    ) -> RemoteMeta {
         let body = body.into();
         let mut st = self.state.lock().unwrap();
         let id = match find_by_path(&st, path) {
             Some(id) => id,
             None => new_file(&mut st, path),
         };
-        let meta = append_version(&mut st, &id, &body, editor.map(str::to_owned));
+        let mut meta = append_version(&mut st, &id, &body, editor.map(str::to_owned));
+        if !sized {
+            let f = st.files.get_mut(&id).expect("file exists");
+            if let Some(v) = f.versions.last_mut() {
+                v.size = None;
+            }
+            meta.size = None;
+        }
         self.persist(&st, Some((&meta.sha256, &body))).unwrap();
         meta
     }
@@ -383,8 +424,12 @@ impl FakeRemoteStore {
     /// A read: reachable, and not hanging.
     async fn begin_read(&self) -> Result<()> {
         self.check_reachable()?;
-        if self.hang_reads.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+        loop {
+            let resumed = self.reads_resumed.notified();
+            if !self.hang_reads.load(Ordering::SeqCst) {
+                break;
+            }
+            resumed.await;
         }
         Ok(())
     }
@@ -531,7 +576,7 @@ fn append_version(
     let v = FakeVersion {
         version: (f.versions.len() + 1).to_string(),
         sha256,
-        size: body.len() as u64,
+        size: Some(body.len() as u64),
         editor,
     };
     f.versions.push(v.clone());

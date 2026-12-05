@@ -56,10 +56,9 @@ async fn start_with(live_crdt: bool) -> Harness {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     let scope = MirrorScope::new(["customer"]);
-    let guard_scope = scope.clone();
     let store: Arc<dyn LaneStore> = Arc::new(SequencedLaneStore::new(
         Arc::new(FsStore::new(store_dir.path().to_path_buf())),
-        Arc::new(move |p: &str| guard_scope.is_mirrored(p)),
+        scope.lane_guard(),
     ));
     let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
     Migrator::up(&conn).unwrap();
@@ -693,6 +692,153 @@ async fn a_discarded_draft_is_not_promoted_to_a_mirrored_page() {
     assert!(!ok(&promoted), "{promoted}");
     assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
     assert_eq!(h.remote.version_count(&remote_key("customer/acme.md")), 1);
+}
+
+/// A promotion meets an earlier write of the page whose outcome is unknown,
+/// so it settles that write first (remote reads, with the write gate
+/// released) and then reserves. A discard of the promoted draft in that
+/// window wins: the promotion re-checks the draft before it reserves and is
+/// refused. No "discarded but landed" record.
+#[tokio::test]
+async fn a_discard_while_a_promotion_settles_an_earlier_write_wins() {
+    let h = Arc::new(start().await);
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    // An earlier write whose outcome is unknown (it did not land).
+    h.remote.set_reachable(false);
+    let out = update(&h, ACME, &customer("acme", "two"), Some(&sha(&one))).await;
+    assert_eq!(out["error"]["data"]["code"], "store_unavailable", "{out}");
+    h.remote.set_reachable(true);
+    let author = h.process.mint_token(TENANT, Role::Agent);
+    let created = rpc(
+        &h,
+        &author,
+        "create_draft",
+        json!({ "target_page_id": ACME, "content": customer("acme", "drafted"), "base_sha256": sha(&one) }),
+    )
+    .await;
+    let draft_id = created["result"]["structuredContent"]["draft"]["draft_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("create_draft: {created}"))
+        .to_owned();
+    let reviewer = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Agent, "test-reviewer");
+    h.remote.hang_reads(true);
+    let promotion = {
+        let (h, reviewer, draft_id) = (Arc::clone(&h), reviewer.clone(), draft_id.clone());
+        tokio::spawn(async move {
+            rpc(
+                &h,
+                &reviewer,
+                "promote_draft",
+                json!({ "draft_id": draft_id }),
+            )
+            .await
+        })
+    };
+    // The promotion's recovery of the earlier write is reading.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let discarded = rpc(
+        &h,
+        &author,
+        "discard_draft",
+        json!({ "draft_id": draft_id, "reason": "changed my mind" }),
+    )
+    .await;
+    assert!(ok(&discarded), "{discarded}");
+    h.remote.hang_reads(false);
+    let promoted = promotion.await.unwrap();
+    assert!(!ok(&promoted), "a discarded draft was promoted: {promoted}");
+    assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
+    assert_eq!(h.remote.version_count(&remote_key("customer/acme.md")), 1);
+    let got = rpc(&h, &author, "get_draft", json!({ "draft_id": draft_id })).await;
+    assert_eq!(
+        got["result"]["structuredContent"]["draft"]["status"], "discarded",
+        "{got}"
+    );
+}
+
+/// `discard_changeset` with a lease fence takes the write gate for the fence
+/// and, with a mirror, needs the same gate for its in-flight check: it must
+/// use the one guard, not wait for itself.
+#[tokio::test]
+async fn discard_changeset_with_a_lease_fence_completes_with_a_mirror() {
+    let h = start().await;
+    let job_skill = "---\nkind: skill\nid: job\ndescription: A unit of work with a lease.\n\
+        visibility: public\n\
+        lease:\n  holder: attempt\n  expires: lease_until\n---\n# job\n";
+    h.indexer
+        .update_page("markdown/skills/job.md", job_skill)
+        .await
+        .unwrap();
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let job_page = "markdown/instances/job/j1.md";
+    h.indexer
+        .update_page(
+            job_page,
+            &format!(
+                "---\nkind: instance\nskill: job\nid: j1\nattempt: h1\nlease_until: {until}\n---\n# Job\n"
+            ),
+        )
+        .await
+        .unwrap();
+    let token = h.process.mint_token(TENANT, Role::Agent);
+    let created = rpc(
+        &h,
+        &token,
+        "create_draft",
+        json!({
+            "target_page_id": NOTE,
+            "content": "---\nkind: instance\nskill: note\nid: n1\n---\n# n1\n",
+            "base_sha256": "",
+            "new_changeset": true,
+            "lease": {"page_id": job_page, "holder": "h1"},
+        }),
+    )
+    .await;
+    let changeset = created["result"]["structuredContent"]["draft"]["changeset_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("create_draft: {created}"))
+        .to_owned();
+    let discarded = tokio::time::timeout(
+        Duration::from_secs(15),
+        rpc(
+            &h,
+            &token,
+            "discard_changeset",
+            json!({
+                "changeset_id": changeset, "reason": "done",
+                "lease": {"page_id": job_page, "holder": "h1"},
+            }),
+        ),
+    )
+    .await
+    .expect("discard_changeset waited for its own write gate");
+    assert!(ok(&discarded), "{discarded}");
+}
+
+/// A page in a sub-folder of a mirrored kind is indexed as an instance of
+/// that kind but has no remote path: it would be a local-only page of a
+/// mirrored kind. It is refused (fail closed), and nothing changes.
+#[tokio::test]
+async fn a_page_in_a_sub_folder_of_a_mirrored_kind_is_refused() {
+    let h = start().await;
+    let nested = "markdown/instances/customer/sub/x.md";
+    let before = remote_state(&h);
+    let out = update(&h, nested, &customer("x", "nested"), None).await;
+    assert_eq!(out["error"]["data"]["code"], "store_unsequenced", "{out}");
+    assert_eq!(working_copy(&h, nested).await, None);
+    assert_eq!(remote_state(&h), before);
+    assert!(h.mirror.journal().unwrap().is_empty());
+    // CONTROL: a sub-folder of a kind that is not mirrored stays writable.
+    let note = "---\nkind: instance\nskill: note\nid: n2\n---\n# n2\n";
+    let out = update(&h, "markdown/instances/note/sub/n2.md", note, None).await;
+    assert!(ok(&out), "{out}");
 }
 
 /// `tenant_import` naming a tenant the caller may not reach is refused by

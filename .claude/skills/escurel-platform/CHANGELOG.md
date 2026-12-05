@@ -4,6 +4,12 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.45.0 — no sub-folders under a mirrored kind
+
+- On a gateway that mirrors pages to a remote store, a write of a page in a sub-folder of a mirrored kind
+  (`markdown/instances/<kind>/sub/x.md`) answers `store_unsequenced`: such a page would be an instance of that
+  kind that never reaches the remote store (references/02).
+
 ## 0.44.0 — `store_unavailable` on a mirrored page may still land
 
 - On a gateway that mirrors pages to a remote store, `store_unavailable` for a mirrored page means the outcome
