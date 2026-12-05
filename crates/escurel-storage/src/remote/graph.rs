@@ -62,6 +62,14 @@
 //!   [`StoreError::Unavailable`]. A request that commits a write (the last
 //!   chunk, a delete) is never repeated after an unclear answer.
 //!
+//! * **Change feed**: `delta` on the mirrored folder (by path); the token
+//!   is the delta link's `token` parameter, `token=latest` the position now,
+//!   a delta without a token the full listing. `410` (resync required) is an
+//!   expired token. A path comes from the item's `parentReference.path`;
+//!   a deleted item, or one no longer below the folder, has none.
+//!   [`RemoteStore::rename`] is a `PATCH` of name and parent by id with
+//!   conflict behaviour `fail`.
+//!
 //! [`mock`] (feature `graph-store-mock`) is an in-process server with the
 //! same behaviour, for tests.
 
@@ -74,7 +82,10 @@ use bytes::Bytes;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
-use super::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion, sha256_hex};
+use super::{
+    Changes, ChangesSince, EntryKind, RemoteEntry, RemoteFile, RemoteMeta, RemoteRef, RemoteStore,
+    RemoteVersion, sha256_hex,
+};
 use crate::{Key, Result, RetryPolicy, StoreError};
 
 mod auth;
@@ -162,6 +173,8 @@ pub struct GraphStore {
     http: reqwest::Client,
     auth: auth::TokenSource,
     drive: String,
+    /// The drive id alone, for [`RemoteStore::target`].
+    drive_id: String,
     graph_origin: String,
     folder: Vec<String>,
     identity_namespace: Option<String>,
@@ -203,6 +216,30 @@ struct Item {
     size: Option<u64>,
     file: Option<FileFacet>,
     folder: Option<serde_json::Value>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    parent_reference: Option<ParentReference>,
+    #[serde(default)]
+    deleted: Option<serde_json::Value>,
+    #[serde(default)]
+    package: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParentReference {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeltaPage {
+    #[serde(default)]
+    value: Vec<Item>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta_link: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,6 +354,22 @@ fn enc(segment: &str) -> String {
     out
 }
 
+/// Undo percent-encoding in one path segment.
+fn percent_decode(segment: &str) -> String {
+    url::form_urlencoded::parse(format!("x={}", segment.replace('+', "%2B")).as_bytes())
+        .next()
+        .map_or_else(|| segment.to_owned(), |(_, v)| v.into_owned())
+}
+
+/// The `token` parameter of a delta link.
+fn delta_token(link: &str) -> Option<String> {
+    let parsed = url::Url::parse(link).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+}
+
 fn other(msg: String) -> StoreError {
     StoreError::Io(std::io::Error::other(msg))
 }
@@ -354,6 +407,7 @@ impl GraphStore {
         let scope = format!("{graph_origin}/.default");
         Ok(Self {
             drive: format!("{graph_url}/drives/{}", enc(cfg.drive_id.trim())),
+            drive_id: cfg.drive_id.trim().to_owned(),
             graph_origin,
             folder: cfg
                 .folder
@@ -779,6 +833,101 @@ impl GraphStore {
         ))
     }
 
+    // ---- change feed ------------------------------------------------------
+
+    /// The `delta` URL of the mirrored folder.
+    fn delta_url(&self) -> String {
+        format!("{}/delta", self.by_path(&self.folder))
+    }
+
+    /// The path of an item below the mirrored folder, from its parent's
+    /// drive path (`/drive(s/<id>)/root:/<folders>`) and its name; `None`
+    /// when it is not below the folder.
+    fn relative_path(&self, item: &Item) -> Option<String> {
+        let name = item.name.as_deref().filter(|n| !n.is_empty())?;
+        let parent = item.parent_reference.as_ref()?.path.as_deref()?;
+        let (_, under_root) = parent.split_once("root:")?;
+        let parts: Vec<String> = under_root
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(percent_decode)
+            .collect();
+        let n = self.folder.len();
+        if parts.len() < n
+            || !parts[..n]
+                .iter()
+                .zip(&self.folder)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return None;
+        }
+        let mut rel: Vec<String> = parts[n..].to_vec();
+        rel.push(name.to_owned());
+        Some(rel.join("/"))
+    }
+
+    fn entry_of(&self, item: &Item) -> RemoteEntry {
+        let kind = if item.folder.is_some() {
+            EntryKind::Folder
+        } else if item.package.is_some() || item.file.is_none() {
+            EntryKind::Native("package".to_owned())
+        } else {
+            EntryKind::File
+        };
+        RemoteEntry {
+            id: item.id.clone(),
+            path: if item.deleted.is_some() {
+                None
+            } else {
+                self.relative_path(item)
+            },
+            kind,
+        }
+    }
+
+    /// Follow a delta query from `url` to its delta link. `Ok(None)`: the
+    /// token has expired (410, or 400/404 for a token Graph no longer knows).
+    async fn delta(&self, mut url: String) -> Result<Option<(Vec<RemoteEntry>, String)>> {
+        let mut entries = Vec::new();
+        loop {
+            let reply = self.get(&url).await?;
+            match reply.status.as_u16() {
+                200 => {}
+                410 | 400 | 404 if url.contains("token=") => {
+                    tracing::info!(status = %reply.status, "graph: the delta token has expired; a full listing follows");
+                    return Ok(None);
+                }
+                _ => return Err(self.unexpected("read the change feed", &reply)),
+            }
+            let page: DeltaPage = reply.json("delta")?;
+            entries.extend(
+                page.value
+                    .iter()
+                    .filter(|i| {
+                        // The folder itself is reported too.
+                        i.deleted.is_some() || self.relative_path(i).is_some()
+                    })
+                    .map(|i| self.entry_of(i)),
+            );
+            let origin = format!("{}/", self.graph_origin);
+            match (page.next_link, page.delta_link) {
+                // Never send the token anywhere but to the Graph origin.
+                (Some(next), _) if next.starts_with(&origin) => url = next,
+                (None, Some(delta)) if delta.starts_with(&origin) => {
+                    let token = delta_token(&delta).ok_or_else(|| {
+                        other("graph: the delta link carries no token".to_owned())
+                    })?;
+                    return Ok(Some((entries, token)));
+                }
+                _ => {
+                    return Err(other(
+                        "graph: the change feed continues on another host or has no end".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
     // ---- writes -----------------------------------------------------------
 
     /// Create the folders of `segments` (all but the last) that are missing.
@@ -1157,6 +1306,86 @@ impl RemoteStore for GraphStore {
             412 | 409 => Err(StoreError::Changed(file.key.clone())),
             404 => Err(StoreError::NotFound(file.key.clone())),
             _ => Err(self.unexpected("delete the file", &reply)),
+        }
+    }
+
+    fn target(&self) -> String {
+        format!("graph:{}/{}", self.drive_id, self.folder.join("/"))
+    }
+
+    /// `delta?token=latest` on the folder: the position now.
+    async fn change_token(&self) -> Result<String> {
+        let url = format!("{}?token=latest", self.delta_url());
+        match self.delta(url).await? {
+            Some((_, token)) => Ok(token),
+            None => Err(other("graph: no delta token for the folder".to_owned())),
+        }
+    }
+
+    /// `delta?token=<token>` on the folder, all pages.
+    async fn changes(&self, token: &str) -> Result<ChangesSince> {
+        let url = format!("{}?token={}", self.delta_url(), enc(token));
+        Ok(match self.delta(url).await? {
+            Some((entries, token)) => ChangesSince::Changes(Changes { entries, token }),
+            None => ChangesSince::Expired,
+        })
+    }
+
+    /// A delta query without a token enumerates the folder's tree.
+    async fn list_folder(&self) -> Result<Vec<RemoteEntry>> {
+        let Some((entries, _)) = self.delta(self.delta_url()).await? else {
+            return Err(other("graph: the folder cannot be listed".to_owned()));
+        };
+        let mut seen = HashMap::new();
+        for e in entries {
+            seen.insert(e.id.clone(), e);
+        }
+        Ok(seen
+            .into_values()
+            .filter(|e| e.path.is_some() && e.kind != EntryKind::Folder)
+            .collect())
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Option<RemoteEntry>> {
+        let reply = self.get(&self.item_url(id)).await?;
+        match reply.status.as_u16() {
+            200 => {
+                let item: Item = reply.json("item")?;
+                Ok(Some(self.entry_of(&item)))
+            }
+            404 => Ok(None),
+            _ => Err(self.unexpected("read the item", &reply)),
+        }
+    }
+
+    /// `PATCH` of the item's name and parent, by id, with conflict
+    /// behaviour `fail`.
+    async fn rename(&self, file: &RemoteRef, to: &Key) -> Result<()> {
+        let segments = self.segments(to);
+        self.ensure_parents(&segments).await?;
+        let (name, parents) = segments.split_last().expect("a key has a name");
+        // The new parent by id (a move by path is not accepted everywhere).
+        let reply = self.get(&self.by_path(parents)).await?;
+        let parent: Item = match reply.status.as_u16() {
+            200 => reply.json("folder")?,
+            _ => return Err(self.unexpected("read the target folder", &reply)),
+        };
+        let body = serde_json::json!({
+            "name": name,
+            "parentReference": { "id": parent.id },
+        });
+        let url = format!(
+            "{}?@microsoft.graph.conflictBehavior=fail",
+            self.item_url(&file.id)
+        );
+        let reply = self
+            .send(Method::PATCH, &url, true, Retry::Commit, &|r| r.json(&body))
+            .await?;
+        match reply.status.as_u16() {
+            200 | 201 => Ok(()),
+            409 | 412 => Err(StoreError::Changed(to.clone())),
+            404 => Err(StoreError::NotFound(file.key.clone())),
+            _ => Err(self.unexpected("move the file", &reply)),
         }
     }
 }

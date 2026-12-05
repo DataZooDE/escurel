@@ -9,7 +9,7 @@ use bytes::Bytes;
 use escurel_storage::remote::graph::mock::{MockFault, MockGraph};
 use escurel_storage::remote::graph::{GraphStore, UNREAD_SHA256};
 use escurel_storage::remote::sha256_hex;
-use escurel_storage::{Key, RemoteStore, StoreError};
+use escurel_storage::{ChangesSince, EntryKind, Key, RemoteStore, StoreError};
 
 const PERSON: &str = "6F1D2A00-AAAA-4BBB-8CCC-0000000000E1";
 
@@ -500,5 +500,99 @@ async fn a_wrong_certificate_is_refused_by_sign_in() {
     assert!(
         matches!(&out, Err(StoreError::Io(e)) if e.to_string().contains("sign-in refused")),
         "{out:?}"
+    );
+}
+
+/// The change feed (`delta` on the folder), the folder listing, a lookup by
+/// id and a rename by id: what the sync job reads and does.
+#[tokio::test]
+async fn the_delta_feed_listing_lookup_and_rename_follow_the_folder() {
+    let (graph, store, _dir) = setup().await;
+    assert!(store.target().starts_with("graph:"), "{}", store.target());
+    let a = store
+        .create(&path("customer/a.md"), Bytes::from_static(b"a"))
+        .await
+        .unwrap();
+    let b = store
+        .create(&path("customer/b.md"), Bytes::from_static(b"b"))
+        .await
+        .unwrap();
+    graph.edit("elsewhere/x.md", "x", Some(PERSON));
+    let mut listed = store.list_folder().await.unwrap();
+    listed.sort_by(|x, y| x.path.cmp(&y.path));
+    let paths: Vec<(Option<&str>, &EntryKind)> = listed
+        .iter()
+        .map(|e| (e.path.as_deref(), &e.kind))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (Some("customer/a.md"), &EntryKind::File),
+            (Some("customer/b.md"), &EntryKind::File),
+        ],
+        "only below the folder"
+    );
+
+    let token = store.change_token().await.unwrap();
+    graph.edit(&MockGraph::in_folder("customer/a.md"), "a2", Some(PERSON));
+    graph.delete(&MockGraph::in_folder("customer/b.md"));
+    graph.edit("elsewhere/x.md", "x2", Some(PERSON));
+    let ChangesSince::Changes(changes) = store.changes(&token).await.unwrap() else {
+        panic!("the token is fresh");
+    };
+    let seen: Vec<(&str, Option<&str>)> = changes
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.path.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (a.file.id.as_str(), Some("customer/a.md")),
+            (b.file.id.as_str(), None)
+        ]
+    );
+    // Moved out of the folder: reported without a path.
+    graph.move_item(&MockGraph::in_folder("customer/a.md"), "elsewhere/a.md");
+    let ChangesSince::Changes(next) = store.changes(&changes.token).await.unwrap() else {
+        panic!("fresh");
+    };
+    assert_eq!(next.entries.last().map(|e| e.path.clone()), Some(None));
+    assert_eq!(
+        store.lookup(&a.file.id).await.unwrap().map(|e| e.path),
+        Some(None),
+        "outside the folder"
+    );
+    assert_eq!(store.lookup(&b.file.id).await.unwrap(), None, "deleted");
+
+    graph.move_item(
+        "elsewhere/a.md",
+        &MockGraph::in_folder("customer/renamed.md"),
+    );
+    assert_eq!(
+        store
+            .lookup(&a.file.id)
+            .await
+            .unwrap()
+            .and_then(|e| e.path)
+            .as_deref(),
+        Some("customer/renamed.md")
+    );
+    store.rename(&a.file, &path("customer/a.md")).await.unwrap();
+    assert_eq!(
+        graph.head_body(&MockGraph::in_folder("customer/a.md")),
+        Some(Bytes::from_static(b"a2"))
+    );
+    let c = store
+        .create(&path("customer/c.md"), Bytes::from_static(b"c"))
+        .await
+        .unwrap();
+    let taken = store.rename(&c.file, &path("customer/a.md")).await;
+    assert!(matches!(taken, Err(StoreError::Changed(_))), "{taken:?}");
+
+    graph.expire_delta();
+    assert_eq!(
+        store.changes(&next.token).await.unwrap(),
+        ChangesSince::Expired
     );
 }

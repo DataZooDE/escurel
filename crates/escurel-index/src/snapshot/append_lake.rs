@@ -146,7 +146,8 @@ pub fn create_drafts_lake_table_sql() -> String {
             editors         VARCHAR,\
             editors_complete BOOLEAN,\
             filed_by        VARCHAR,\
-            authors         VARCHAR\
+            authors         VARCHAR,\
+            notices         VARCHAR\
         );"
     )
 }
@@ -184,6 +185,7 @@ pub fn attach_drafts_lake(conn: &Connection, cfg: &LakeConfig) -> Result<(), Sna
         "editors_complete BOOLEAN",
         "filed_by VARCHAR",
         "authors VARCHAR",
+        "notices VARCHAR",
     ] {
         conn.execute_batch(&format!(
             "ALTER TABLE {APPEND_LAKE_ALIAS}.{DRAFTS_PG_TABLE_NAME} \

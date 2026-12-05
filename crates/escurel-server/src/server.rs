@@ -286,6 +286,10 @@ pub struct ServerConfig {
     /// must be wrapped in [`escurel_storage::SequencedLaneStore`] with the
     /// mirror's scope, so that a mirrored page cannot be written past it.
     pub mirror: Option<Arc<escurel_mirror::Mirror>>,
+    /// How often the mirror's sync job reads the remote store's change feed
+    /// (`ESCUREL_MIRROR_SYNC_SECS`); `None`: no sync job (`store_sync` still
+    /// runs one on request).
+    pub mirror_sync: Option<std::time::Duration>,
     /// OIDC verifier. When `Some`, `/mcp` requires a valid
     /// `Authorization: Bearer <jwt>` header; `None` runs the
     /// gateway unauthenticated (dev / on-host use).
@@ -912,6 +916,19 @@ pub async fn serve(
     // Gateway-minted runs (workbench backend P2-6) share the sweep: a token
     // that lapsed unused closes its run as `expired`. Run transcripts past
     // their retention (#822) go on the same tick.
+    // The mirror's sync job: one run at a time, on its own task, so a slow
+    // remote store never holds up the other ticks.
+    if let (Some(every), Some(_)) = (config.mirror_sync, state.mirror.as_ref()) {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                crate::mirror_write::sync_tick(&sync_state).await;
+            }
+        });
+    }
     let mint_state = state.clone();
     let mint_every = config
         .minted_run_sweep

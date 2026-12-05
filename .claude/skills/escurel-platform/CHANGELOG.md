@@ -4,6 +4,19 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.48.0 — remote store sync, status and ownership
+
+- Store proposals carry `notices` (what decoding the remote file did that a reviewer should know); every draft
+  answers `notices` (empty on a member draft) (references/02).
+- A file deleted or moved out of the remote folder becomes a store proposal to archive the page (`archived: true`):
+  accept archives it without a remote write, reject writes the accepted page back as a new file. Edits the sync job
+  finds are filed once they stood still; the page is locked from the first sight.
+- New error codes `store_codec` (the page cannot be held in the remote store's form, e.g. no front matter),
+  `store_refused` and `store_not_configured` (operator tools). While the remote store is down or the folder is owned
+  by another deployment, changes of mirrored pages answer `store_unavailable` at once.
+- New admin tools: `store_status`, `store_sync`, `store_resume`, `store_restore_page`, `store_adopt`,
+  `store_take_over`, `store_detach`.
+
 ## 0.47.0 — store proposals: canonical identities, filers, authors
 
 - Verified identities are `<namespace>:<value>` and compared in canonical form (namespace lowercased, value

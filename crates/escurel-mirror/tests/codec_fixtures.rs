@@ -15,7 +15,7 @@ const REMOTE: &str = include_str!("fixtures/fenced/page.remote.md");
 const AFTER_EDITOR: &str = include_str!("fixtures/fenced/page.after-editor.md");
 const FIELDS_EDITED: &str = include_str!("fixtures/fenced/page.fields-edited.md");
 
-const EDITED_LAST_LINE: &str = "Last line without a trailing blank. Edited in Google Docs.";
+const EDITED_LAST_LINE: &str = "Last line without a trailing blank. Edited in the web editor.";
 
 /// The page with the person's change, as the proposal should hold it: every
 /// block the editor only reformatted keeps the accepted bytes.

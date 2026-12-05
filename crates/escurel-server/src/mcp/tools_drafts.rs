@@ -354,6 +354,7 @@ fn draft_json_fields(d: &escurel_index::drafts::DraftInfo) -> Value {
         "editors_complete": d.editors_complete,
         "filed_by": d.filed_by,
         "authors": d.authors,
+        "notices": d.notices,
     })
 }
 

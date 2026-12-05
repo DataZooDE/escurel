@@ -13,7 +13,7 @@ use escurel_storage::remote::drive::mock::{
 };
 use escurel_storage::remote::drive::{DriveStore, EntryKind};
 use escurel_storage::remote::sha256_hex;
-use escurel_storage::{Key, RemoteStore, StoreError};
+use escurel_storage::{ChangesSince, Key, RemoteStore, StoreError};
 
 fn path(p: &str) -> Key {
     Key::new("t", p).unwrap()
@@ -173,11 +173,20 @@ async fn a_version_that_slipped_in_is_reported_and_stops_all_writes() {
     let r = store
         .replace(&v1.file, Bytes::from_static(b"ours"), &v1.version)
         .await;
-    let Err(StoreError::Unavailable(why)) = r else {
-        panic!("expected unavailable, got {r:?}");
+    // A dedicated outcome: our write landed, and the slipped version is
+    // named with its bytes' hash and its editor, so the mirror can file it.
+    let Err(StoreError::Slipped { ours, slipped, .. }) = r else {
+        panic!("expected a slipped version, got {r:?}");
     };
+    assert_eq!(ours.sha256, sha256_hex(b"ours"));
+    assert_eq!(slipped.len(), 1);
+    assert_eq!(slipped[0].sha256, sha256_hex(b"alice"));
+    assert_eq!(
+        slipped[0].editor.as_deref(),
+        Some("drive:alice@example.org")
+    );
+    let why = store.halted().expect("writes are stopped");
     assert!(why.contains("unexplained version"), "{why}");
-    assert!(store.halted().is_some());
     // The slipped version is in the history, with its editor and bytes.
     let versions = store.versions(&v1.file).await.unwrap();
     assert_eq!(versions.len(), 3);
@@ -193,7 +202,8 @@ async fn a_version_that_slipped_in_is_reported_and_stops_all_writes() {
         matches!(blocked, Err(StoreError::Unavailable(_))),
         "{blocked:?}"
     );
-    store.clear_halt();
+    assert!(store.clear_halt(), "it was halted");
+    assert!(!store.clear_halt(), "cleared once");
     store
         .create(&path("b.md"), Bytes::from_static(b"b"))
         .await
@@ -476,3 +486,116 @@ async fn a_broken_key_file_is_refused_without_quoting_it() {
     assert!(e.contains("not an RSA private key"), "{e}");
     assert!(!e.contains("SECRETSTUFF"), "{e}");
 }
+
+/// The change feed (`changes` with `driveId`), the folder listing, a lookup
+/// by id and a rename by id: what the sync job reads and does.
+#[tokio::test]
+async fn the_change_feed_listing_lookup_and_rename_follow_the_folder() {
+    let (_dir, mock, store) = setup().await;
+    assert_eq!(store.target(), format!("drive:drive-1/{FOLDER_ID}"));
+    let a = store
+        .create(&path("agent/a.md"), Bytes::from_static(b"a"))
+        .await
+        .unwrap();
+    let b = store
+        .create(&path("agent/b.md"), Bytes::from_static(b"b"))
+        .await
+        .unwrap();
+    let doc = mock.make_file(
+        &mock.find("agent").unwrap(),
+        "Notes",
+        "application/vnd.google-apps.document",
+        Bytes::new(),
+        Author::Nobody,
+    );
+    let mut listed = store.list_folder().await.unwrap();
+    listed.sort_by(|x, y| x.path.cmp(&y.path));
+    let paths: Vec<(Option<&str>, &EntryKind)> = listed
+        .iter()
+        .map(|e| (e.path.as_deref(), &e.kind))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (
+                Some("agent/Notes"),
+                &EntryKind::Native("application/vnd.google-apps.document".to_owned())
+            ),
+            (Some("agent/a.md"), &EntryKind::File),
+            (Some("agent/b.md"), &EntryKind::File),
+        ]
+    );
+    assert_eq!(listed[0].id, doc);
+
+    let token = store.change_token().await.unwrap();
+    mock.edit(&a.file.id, "a2", Author::Nobody);
+    mock.trash(&b.file.id);
+    let outside = mock.make_file(
+        "drive-1",
+        "elsewhere",
+        FOLDER_MIME_TEST,
+        Bytes::new(),
+        Author::Nobody,
+    );
+    let ChangesSince::Changes(changes) = store.changes(&token).await.unwrap() else {
+        panic!("the token is fresh");
+    };
+    let seen: Vec<(&str, Option<&str>)> = changes
+        .entries
+        .iter()
+        .filter(|e| e.id != outside)
+        .map(|e| (e.id.as_str(), e.path.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (a.file.id.as_str(), Some("agent/a.md")),
+            (b.file.id.as_str(), None)
+        ]
+    );
+    // A move out of the mirrored folder: the file exists, without a path.
+    mock.move_file(&a.file.id, &outside, "a.md");
+    let ChangesSince::Changes(next) = store.changes(&changes.token).await.unwrap() else {
+        panic!("fresh");
+    };
+    assert_eq!(next.entries.last().map(|e| e.path.clone()), Some(None));
+    assert_eq!(
+        store.lookup(&a.file.id).await.unwrap().map(|e| e.path),
+        Some(None),
+        "outside the folder"
+    );
+    assert_eq!(
+        store.lookup(&b.file.id).await.unwrap(),
+        None,
+        "in the trash"
+    );
+
+    // Moved back in under another name, then renamed back by id.
+    mock.move_file(&a.file.id, &mock.find("agent").unwrap(), "renamed.md");
+    assert_eq!(
+        store
+            .lookup(&a.file.id)
+            .await
+            .unwrap()
+            .and_then(|e| e.path)
+            .as_deref(),
+        Some("agent/renamed.md")
+    );
+    store.rename(&a.file, &path("agent/a.md")).await.unwrap();
+    assert_eq!(mock.find("agent/a.md").as_deref(), Some(a.file.id.as_str()));
+    // A rename onto a taken name is refused as changed.
+    let c = store
+        .create(&path("agent/c.md"), Bytes::from_static(b"c"))
+        .await
+        .unwrap();
+    let taken = store.rename(&c.file, &path("agent/a.md")).await;
+    assert!(matches!(taken, Err(StoreError::Changed(_))), "{taken:?}");
+
+    mock.expire_changes();
+    assert_eq!(
+        store.changes(&next.token).await.unwrap(),
+        ChangesSince::Expired
+    );
+}
+
+const FOLDER_MIME_TEST: &str = "application/vnd.google-apps.folder";

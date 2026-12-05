@@ -78,6 +78,28 @@ ALTER TABLE ledger ADD COLUMN IF NOT EXISTS authors VARCHAR DEFAULT '[]';
 -- store proposal holds. NULL until it was decoded; a ledger written before
 -- the column existed had the plain codec, whose decoding is the bytes.
 ALTER TABLE ledger ADD COLUMN IF NOT EXISTS observed_decoded_sha256 VARCHAR;
+-- When the observed version was first seen (ms): a direct edit is filed once
+-- it has been unchanged for the settle time. 0: file at once.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS observed_ms BIGINT DEFAULT 0;
+-- The version the write that made the accepted version expected: the sync
+-- job checks that no other version lies between it and the accepted one.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS accepted_base VARCHAR;
+-- Why the row is a problem or missing, for the status.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS problem VARCHAR;
+-- The remote store this ledger belongs to, and who owns its folder. One row.
+CREATE TABLE IF NOT EXISTS store (
+    one               INTEGER PRIMARY KEY,
+    target            VARCHAR NOT NULL,
+    instance_id       VARCHAR NOT NULL,
+    generation        BIGINT NOT NULL,
+    marker_id         VARCHAR,
+    marker_version    VARCHAR,
+    change_token      VARCHAR,
+    last_sync_ms      BIGINT,
+    last_report       VARCHAR,
+    paused            VARCHAR,
+    updated_ms        BIGINT NOT NULL
+);
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -145,7 +167,13 @@ pub enum JournalKind {
     /// No remote write: accepting a store proposal unchanged, the working copy
     /// takes over the observed version the remote store already holds. The
     /// entry is born at [`Stage::RemoteDone`] with that version as its result.
+    /// For a page whose file is gone (an archive proposal) the result is the
+    /// empty version, and finalising drops the ledger row.
     Adopt,
+    /// A write of the accepted version back over a file that is a problem
+    /// (unreadable, a changed header), conditional on its observed version,
+    /// or a new file when the file is gone. No draft.
+    Restore,
 }
 
 impl JournalKind {
@@ -155,6 +183,7 @@ impl JournalKind {
             Self::Write => "write",
             Self::Proposal => "proposal",
             Self::Adopt => "adopt",
+            Self::Restore => "restore",
         }
     }
 
@@ -164,6 +193,7 @@ impl JournalKind {
             "write" => Self::Write,
             "proposal" => Self::Proposal,
             "adopt" => Self::Adopt,
+            "restore" => Self::Restore,
             _ => return None,
         })
     }
@@ -316,6 +346,16 @@ pub struct LedgerEntry {
     pub state: FileState,
     pub open_proposal: Option<String>,
     pub updated_ms: i64,
+    /// When the observed version was first seen (ms since the epoch). The
+    /// sync job files a direct edit once it has been unchanged for the
+    /// settle time; `0` files it at once (an edit a write ran into).
+    pub observed_ms: i64,
+    /// The version the write that made the accepted version expected, when
+    /// one did: no other version may lie between the two (a store that did
+    /// not honour the precondition). The sync job checks it again.
+    pub accepted_base: Option<String>,
+    /// Why the row is `problem` or `missing`, for the status.
+    pub problem: Option<String>,
 }
 
 impl LedgerEntry {
@@ -416,11 +456,13 @@ const RECOVERABLE: &str = "j.stage <> 'abandoned' \
          AND ((j.expected_version IS NULL AND l.page_id IS NULL) \
               OR (l.remote_id = j.remote_id \
                   AND ((COALESCE(j.kind, 'write') = 'write' AND l.write_base = j.expected_version) \
-                       OR (j.kind = 'proposal' AND l.observed_version = j.expected_version)))))";
+                       OR (j.kind IN ('proposal', 'restore') \
+                           AND l.observed_version = j.expected_version)))))";
 
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
-     open_proposal, updated_ms, authors, observed_decoded_sha256";
+     open_proposal, updated_ms, authors, observed_decoded_sha256, observed_ms, accepted_base, \
+     problem";
 
 fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
     Ok(LedgerEntry {
@@ -442,7 +484,30 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
             Some(raw) => editors_parse(13, &raw)?,
         },
         observed_decoded_sha256: row.get(14)?,
+        observed_ms: row.get::<_, Option<i64>>(15)?.unwrap_or(0),
+        accepted_base: row.get(16)?,
+        problem: row.get(17)?,
     })
+}
+
+/// The store row: what the ledger belongs to and who owns the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoreRow {
+    /// [`escurel_storage::RemoteStore::target`] the ledger was written for.
+    pub target: String,
+    /// The deployment that owns the folder, and the generation of its claim.
+    pub instance_id: String,
+    pub generation: i64,
+    /// The ownership marker's file id and version as last claimed or read.
+    pub marker_id: Option<String>,
+    pub marker_version: Option<String>,
+    /// Where the change feed continues; `None`: list the folder in full.
+    pub change_token: Option<String>,
+    pub last_sync_ms: Option<i64>,
+    /// The last sync run's report (JSON).
+    pub last_report: Option<String>,
+    /// Why the sync job is paused until an operator resumes it.
+    pub paused: Option<String>,
 }
 
 impl MirrorDb {
@@ -657,7 +722,7 @@ impl MirrorDb {
             .execute(
                 &format!(
                     "INSERT OR REPLACE INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 params![
                     e.page_id,
@@ -675,6 +740,71 @@ impl MirrorDb {
                     e.updated_ms,
                     editors_json(&e.authors),
                     e.observed_decoded_sha256,
+                    e.observed_ms,
+                    e.accepted_base,
+                    e.problem,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn ledger_delete(&self, page_id: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute("DELETE FROM ledger WHERE page_id = ?", params![page_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Drop every ledger row, every journal entry and the store row: the
+    /// mirror is detached from its folder.
+    pub(crate) fn clear_all(&self) -> Result<(), MirrorError> {
+        self.conn()
+            .execute_batch("DELETE FROM ledger; DELETE FROM journal; DELETE FROM store;")
+            .map_err(db_err)
+    }
+
+    pub(crate) fn store_get(&self) -> Result<Option<StoreRow>, MirrorError> {
+        self.conn()
+            .query_row(
+                "SELECT target, instance_id, generation, marker_id, marker_version, \
+                 change_token, last_sync_ms, last_report, paused FROM store WHERE one = 1",
+                [],
+                |r| {
+                    Ok(StoreRow {
+                        target: r.get(0)?,
+                        instance_id: r.get(1)?,
+                        generation: r.get(2)?,
+                        marker_id: r.get(3)?,
+                        marker_version: r.get(4)?,
+                        change_token: r.get(5)?,
+                        last_sync_ms: r.get(6)?,
+                        last_report: r.get(7)?,
+                        paused: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub(crate) fn store_put(&self, row: &StoreRow) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                "INSERT OR REPLACE INTO store (one, target, instance_id, generation, marker_id, \
+                 marker_version, change_token, last_sync_ms, last_report, paused, updated_ms) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    row.target,
+                    row.instance_id,
+                    row.generation,
+                    row.marker_id,
+                    row.marker_version,
+                    row.change_token,
+                    row.last_sync_ms,
+                    row.last_report,
+                    row.paused,
+                    now_ms(),
                 ],
             )
             .map_err(db_err)?;
@@ -697,7 +827,8 @@ mod tests {
             .execute(
                 &format!(
                     "INSERT INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]', NULL)"
+                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]', NULL, \
+                     0, NULL, NULL)"
                 ),
                 params![page, editors, state],
             )

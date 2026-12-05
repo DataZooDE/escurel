@@ -41,9 +41,16 @@
 //!   `etag`. **After** a replace the revisions are read: when another version
 //!   sits between the expected one and ours, `If-Match` was not honoured.
 //!   That version is not lost (it is in the history), but the call answers
-//!   [`StoreError::Unavailable`] (so the caller reads the versions and
-//!   records it as a direct edit) and every later write is refused until an
-//!   operator calls [`DriveStore::clear_halt`].
+//!   [`StoreError::Slipped`] with our version and the slipped ones (so the
+//!   caller records them as a direct edit) and every later write is refused
+//!   until an operator calls [`RemoteStore::clear_halt`].
+//! * **Change feed**: `changes` with `driveId` (and `includeRemoved`), from
+//!   `changes/startPageToken`; a token the API no longer accepts (`400`,
+//!   `404`, `410`) is expired. A file's path is found by walking its parents
+//!   up to the mirrored folder (folder names cached); a file whose parents
+//!   never reach it is outside. [`RemoteStore::list_folder`] walks the
+//!   folder tree; [`RemoteStore::rename`] is one update with `addParents`,
+//!   `removeParents` and the name.
 //! * **Create** uses an id generated beforehand, so a repeated attempt finds
 //!   its own file (`409`) instead of making a second one. A file found at the
 //!   path refuses the create; two files of the same name after it (a race
@@ -76,7 +83,10 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion, sha256_hex};
+use super::{
+    Changes, ChangesSince, RemoteEntry, RemoteFile, RemoteMeta, RemoteRef, RemoteStore,
+    RemoteVersion, sha256_hex,
+};
 use crate::{Key, Result, StoreError};
 
 mod auth;
@@ -152,16 +162,7 @@ impl DriveConfig {
     }
 }
 
-/// What a child of a folder is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntryKind {
-    Folder,
-    /// A file with bytes: what the mirror holds.
-    File,
-    /// A document in one of the store's own formats (its MIME type): not a
-    /// mirrored file; a caller ignores it and counts it.
-    Native(String),
-}
+pub use super::EntryKind;
 
 /// One child of a folder ([`DriveStore::list_children`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +187,10 @@ pub struct DriveStore {
     service_editor: String,
     /// Folder path (`a/b`) → folder id.
     folders: Mutex<HashMap<String, String>>,
+    /// Folder id → (name, parent id): to tell where a file of the change
+    /// feed is. Folders below the mirrored one only; renamed folders are
+    /// read again when a lookup fails.
+    folder_names: Mutex<HashMap<String, (String, Option<String>)>>,
     members: tokio::sync::Mutex<Members>,
     /// (file id, revision id) → SHA-256.
     hashes: Mutex<HashMap<(String, String), String>>,
@@ -264,6 +269,30 @@ struct FileMeta {
     size: Option<String>,
     #[serde(default)]
     created_time: Option<String>,
+    #[serde(default)]
+    parents: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeList {
+    #[serde(default)]
+    changes: Vec<Change>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    new_start_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    removed: bool,
+    #[serde(default)]
+    file: Option<FileMeta>,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +369,16 @@ struct V2Written {
     head_revision_id: Option<String>,
     #[serde(default)]
     file_size: Option<String>,
+}
+
+fn entry_kind(mime: &str) -> EntryKind {
+    if mime == FOLDER_MIME {
+        EntryKind::Folder
+    } else if is_native(mime) {
+        EntryKind::Native(mime.to_owned())
+    } else {
+        EntryKind::File
+    }
 }
 
 fn is_native(mime: &str) -> bool {
@@ -420,6 +459,7 @@ impl DriveStore {
             members: tokio::sync::Mutex::new(Members::default()),
             hashes: Mutex::new(HashMap::new()),
             halted: Mutex::new(None),
+            folder_names: Mutex::new(HashMap::new()),
         })
     }
 
@@ -440,20 +480,6 @@ impl DriveStore {
     #[must_use]
     pub fn folder_id(&self) -> &str {
         &self.cfg.folder_id
-    }
-
-    /// Why writes are stopped, if they are: an unexplained version was found
-    /// next to one of our writes.
-    #[must_use]
-    pub fn halted(&self) -> Option<String> {
-        self.halted.lock().unwrap().clone()
-    }
-
-    /// Let writes go on after an operator looked at the unexplained version.
-    pub fn clear_halt(&self) {
-        if let Some(why) = self.halted.lock().unwrap().take() {
-            tracing::warn!(reason = %why, "remote store: writes resumed by an operator");
-        }
     }
 
     /// Check that the drive and the folder can be read.
@@ -496,13 +522,7 @@ impl DriveStore {
             .await?
             .into_iter()
             .map(|f| DriveEntry {
-                kind: if f.mime_type == FOLDER_MIME {
-                    EntryKind::Folder
-                } else if is_native(&f.mime_type) {
-                    EntryKind::Native(f.mime_type.clone())
-                } else {
-                    EntryKind::File
-                },
+                kind: entry_kind(&f.mime_type),
                 id: f.id,
                 name: f.name,
             })
@@ -972,45 +992,120 @@ impl DriveStore {
     }
 
     /// After our replace landed as `ours`: is the version right before it the
-    /// expected one? Another one there means the precondition was not
-    /// honoured; writes stop and the caller is told to look.
+    /// expected one? Other versions there mean the precondition was not
+    /// honoured: writes stop, and the call answers [`StoreError::Slipped`]
+    /// with those versions, so that the caller records them as a direct
+    /// edit (their bytes are in the history).
     async fn check_after_replace(
         &self,
         file: &RemoteRef,
         expected: &RemoteVersion,
-        ours: &str,
-    ) -> Result<()> {
-        let ids: Vec<String> = match self.revision_list(file).await {
-            Ok(revs) => revs.into_iter().map(|r| r.id).collect(),
+        ours: RemoteMeta,
+    ) -> Result<RemoteMeta> {
+        let revs = match self.revision_list(file).await {
+            Ok(revs) => revs,
             Err(e) => {
-                tracing::warn!(file_id = %file.id, error = %e, "remote store: the versions after a write cannot be read; not checked");
-                return Ok(());
+                tracing::warn!(file_id = %file.id, error = %e, "remote store: the versions after a write cannot be read; not checked (the sync job checks the version set again)");
+                return Ok(ours);
             }
         };
-        let Some(pos) = ids.iter().position(|id| id == ours) else {
+        let Some(pos) = revs.iter().position(|r| r.id == ours.version) else {
             // The list trails the head: nothing to compare yet. A version
-            // that slipped in shows up for the sync step.
-            return Ok(());
+            // that slipped in shows up for the sync job's check.
+            return Ok(ours);
         };
-        let Some(before) = pos.checked_sub(1).map(|i| &ids[i]) else {
-            return Ok(());
+        let Some(before) = pos.checked_sub(1).map(|i| &revs[i]) else {
+            return Ok(ours);
         };
-        if before == expected {
-            return Ok(());
+        if &before.id == expected {
+            return Ok(ours);
         }
-        let start = ids.iter().position(|id| id == expected);
-        let slipped: Vec<&str> = match start {
-            Some(s) if s < pos => ids[s + 1..pos].iter().map(String::as_str).collect(),
-            _ => vec![before.as_str()],
+        let start = revs.iter().position(|r| &r.id == expected);
+        let slipped_revs: Vec<&Revision> = match start {
+            Some(s) if s < pos => revs[s + 1..pos].iter().collect(),
+            _ => vec![before],
         };
+        let ids: Vec<&str> = slipped_revs.iter().map(|r| r.id.as_str()).collect();
         let why = format!(
-            "an unexplained version ({slipped:?}) of file {} lies between the expected version \
-             {expected} and our write {ours}: the store did not honour the precondition",
-            file.id
+            "an unexplained version ({ids:?}) of file {} lies between the expected version \
+             {expected} and our write {}: the store did not honour the precondition",
+            file.id, ours.version
         );
-        tracing::error!(file_id = %file.id, expected = %expected, ours, ?slipped, "remote store: a version slipped in before our write; remote writes are stopped");
-        *self.halted.lock().unwrap() = Some(why.clone());
-        Err(StoreError::Unavailable(why))
+        tracing::error!(file_id = %file.id, expected = %expected, ours = %ours.version, slipped = ?ids, "remote store: a version slipped in before our write; remote writes are stopped");
+        *self.halted.lock().unwrap() = Some(why);
+        let mut slipped = Vec::with_capacity(slipped_revs.len());
+        for r in slipped_revs {
+            match self.meta_of(file, r).await {
+                Ok(m) => slipped.push(m),
+                Err(e) => {
+                    tracing::warn!(file_id = %file.id, version = %r.id, error = %e, "remote store: a slipped version cannot be read; reported without its hash");
+                    slipped.push(RemoteMeta {
+                        file: file.clone(),
+                        version: r.id.clone(),
+                        sha256: String::new(),
+                        size: parse_size(r.size.as_deref()),
+                        editor: None,
+                    });
+                }
+            }
+        }
+        Err(StoreError::Slipped {
+            key: file.key.clone(),
+            ours: Box::new(ours),
+            slipped,
+        })
+    }
+
+    /// The path of `meta` relative to the mirrored folder, `None` when it is
+    /// not below it (or in the trash).
+    async fn path_of(&self, meta: &FileMeta) -> Result<Option<String>> {
+        if meta.trashed {
+            return Ok(None);
+        }
+        let mut parts = vec![meta.name.clone()];
+        let mut parent = meta.parents.first().cloned();
+        for _ in 0..64 {
+            let Some(p) = parent else {
+                return Ok(None);
+            };
+            if p == self.cfg.folder_id {
+                parts.reverse();
+                return Ok(Some(parts.join("/")));
+            }
+            if p == self.cfg.drive_id {
+                return Ok(None);
+            }
+            let known = self.folder_names.lock().unwrap().get(&p).cloned();
+            let (name, up) = match known {
+                Some(k) => k,
+                None => {
+                    let Some(f) = self.file_meta(&p).await? else {
+                        return Ok(None);
+                    };
+                    if f.trashed {
+                        return Ok(None);
+                    }
+                    let k = (f.name.clone(), f.parents.first().cloned());
+                    self.folder_names
+                        .lock()
+                        .unwrap()
+                        .insert(p.clone(), k.clone());
+                    k
+                }
+            };
+            parts.push(name);
+            parent = up;
+        }
+        Ok(None)
+    }
+
+    /// A [`RemoteEntry`] for `meta`.
+    async fn entry_of(&self, meta: &FileMeta) -> Result<RemoteEntry> {
+        Ok(RemoteEntry {
+            id: meta.id.clone(),
+            path: self.path_of(meta).await?,
+            kind: entry_kind(&meta.mime_type),
+        })
     }
 
     async fn revision_list(&self, file: &RemoteRef) -> Result<Vec<Revision>> {
@@ -1214,14 +1309,14 @@ impl RemoteStore for DriveStore {
                 StoreError::Unavailable("remote store: no version in the reply".to_owned())
             })?;
             self.remember_hash(&file.id, &ours, &sha256);
-            self.check_after_replace(file, expected, &ours).await?;
-            return Ok(RemoteMeta {
+            let ours = RemoteMeta {
                 file: file.clone(),
                 version: ours,
                 sha256,
                 size: parse_size(written.file_size.as_deref()),
                 editor: Some(self.service_editor.clone()),
-            });
+            };
+            return self.check_after_replace(file, expected, ours).await;
         }
         // The etag kept moving although the head did not: answer changed,
         // nothing was written.
@@ -1286,6 +1381,189 @@ impl RemoteStore for DriveStore {
             return Ok(());
         }
         Err(StoreError::Changed(file.key.clone()))
+    }
+
+    fn target(&self) -> String {
+        format!("drive:{}/{}", self.cfg.drive_id, self.cfg.folder_id)
+    }
+
+    async fn change_token(&self) -> Result<String> {
+        let url = self.v3("changes/startPageToken");
+        let reply = self
+            .call(Repeat::Read, |c| {
+                c.get(&url).query(&[
+                    ("driveId", self.cfg.drive_id.as_str()),
+                    ("supportsAllDrives", "true"),
+                ])
+            })
+            .await?;
+        let v: Value = self.ok_or_map(reply, None)?.json()?;
+        v.get("startPageToken")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| StoreError::Unavailable("remote store: no change token".to_owned()))
+    }
+
+    /// The drive's change feed (`changes` with `driveId`), all pages; a
+    /// token the API no longer knows (400, 404 or 410) has expired.
+    async fn changes(&self, token: &str) -> Result<ChangesSince> {
+        let url = self.v3("changes");
+        let fields =
+            format!("nextPageToken,newStartPageToken,changes(fileId,removed,file({FILE_FIELDS}))");
+        let mut entries = Vec::new();
+        let mut page = token.to_owned();
+        loop {
+            let reply = self
+                .call(Repeat::Read, |c| {
+                    c.get(&url).query(&[
+                        ("pageToken", page.as_str()),
+                        ("driveId", self.cfg.drive_id.as_str()),
+                        ("includeItemsFromAllDrives", "true"),
+                        ("supportsAllDrives", "true"),
+                        ("includeRemoved", "true"),
+                        ("pageSize", "1000"),
+                        ("fields", fields.as_str()),
+                    ])
+                })
+                .await?;
+            if matches!(reply.status.as_u16(), 400 | 404 | 410) {
+                tracing::info!(status = %reply.status, "remote store: the change token has expired; a full listing follows");
+                return Ok(ChangesSince::Expired);
+            }
+            let list: ChangeList = self.ok_or_map(reply, None)?.json()?;
+            for c in list.changes {
+                let entry = match (c.file, c.file_id) {
+                    (Some(f), _) if !c.removed => {
+                        if f.mime_type == FOLDER_MIME {
+                            // A renamed or moved folder: forget what is known
+                            // of it, the files below it are looked up again.
+                            self.folder_names.lock().unwrap().remove(&f.id);
+                            self.folders.lock().unwrap().clear();
+                        }
+                        self.entry_of(&f).await?
+                    }
+                    (Some(f), _) => RemoteEntry {
+                        id: f.id,
+                        path: None,
+                        kind: entry_kind(&f.mime_type),
+                    },
+                    (None, Some(id)) => RemoteEntry {
+                        id,
+                        path: None,
+                        kind: EntryKind::File,
+                    },
+                    (None, None) => continue,
+                };
+                entries.push(entry);
+            }
+            match (list.next_page_token, list.new_start_page_token) {
+                (Some(next), _) if !next.is_empty() => page = next,
+                (_, Some(start)) if !start.is_empty() => {
+                    return Ok(ChangesSince::Changes(Changes {
+                        entries,
+                        token: start,
+                    }));
+                }
+                _ => {
+                    return Err(StoreError::Unavailable(
+                        "remote store: the change feed ended without a token".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_folder(&self) -> Result<Vec<RemoteEntry>> {
+        let mut out = Vec::new();
+        let mut queue = vec![(self.cfg.folder_id.clone(), String::new())];
+        while let Some((folder, prefix)) = queue.pop() {
+            for child in self.list_children(&folder).await? {
+                let path = if prefix.is_empty() {
+                    child.name.clone()
+                } else {
+                    format!("{prefix}/{}", child.name)
+                };
+                match child.kind {
+                    EntryKind::Folder => {
+                        self.folder_names
+                            .lock()
+                            .unwrap()
+                            .insert(child.id.clone(), (child.name.clone(), Some(folder.clone())));
+                        queue.push((child.id, path));
+                    }
+                    kind => out.push(RemoteEntry {
+                        id: child.id,
+                        path: Some(path),
+                        kind,
+                    }),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Option<RemoteEntry>> {
+        match self.file_meta(id).await? {
+            Some(meta) if !meta.trashed => Ok(Some(self.entry_of(&meta).await?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// A move and rename by id (`addParents` / `removeParents` and the name
+    /// in one update): the file keeps its id and its revisions.
+    async fn rename(&self, file: &RemoteRef, to: &Key) -> Result<()> {
+        self.check_halt()?;
+        let (dirs, name) = split_path(to.path());
+        let parent = self
+            .folder(&dirs, true)
+            .await?
+            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))?;
+        if self
+            .files_named(&parent, name)
+            .await?
+            .iter()
+            .any(|f| f.id != file.id)
+        {
+            return Err(StoreError::Changed(to.clone()));
+        }
+        let meta = self.live_file(file).await?;
+        let old: Vec<String> = meta.parents.clone();
+        let url = self.v3(&format!("files/{}", file.id));
+        let remove = old.join(",");
+        let reply = self
+            .call(Repeat::Write, |c| {
+                let mut r = c.patch(&url).query(&[
+                    ("supportsAllDrives", "true"),
+                    ("fields", "id"),
+                    ("addParents", parent.as_str()),
+                ]);
+                if !remove.is_empty() && old.iter().all(|p| p != &parent) {
+                    r = r.query(&[("removeParents", remove.as_str())]);
+                }
+                r.json(&json!({"name": name}))
+            })
+            .await?;
+        self.ok_or_map(reply, Some(&file.key))?;
+        Ok(())
+    }
+
+    fn halted(&self) -> Option<String> {
+        self.halted.lock().unwrap().clone()
+    }
+
+    fn halt(&self, why: String) {
+        tracing::error!(reason = %why, "remote store: writes stopped");
+        *self.halted.lock().unwrap() = Some(why);
+    }
+
+    fn clear_halt(&self) -> bool {
+        match self.halted.lock().unwrap().take() {
+            Some(why) => {
+                tracing::warn!(reason = %why, "remote store: writes resumed by an operator");
+                true
+            }
+            None => false,
+        }
     }
 }
 

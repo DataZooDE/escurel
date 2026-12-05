@@ -3919,7 +3919,9 @@ pub(super) fn unsequenced(state: &crate::server::AppState, tool: &str, path: &st
 /// `data`): `store_changed` (`-32000`, not retryable: the stored value moved
 /// under a conditional write, so read again and decide again) and
 /// `store_unavailable` (`-32000`, retryable: the store could not be reached;
-/// the same call may succeed later). Everything else stays `-32603`.
+/// the same call may succeed later) and `store_codec` (`-32000`, not
+/// retryable: the page cannot be held in the remote store's form, e.g. it
+/// has no front matter). Everything else stays `-32603`.
 pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
     let (code, retryable) = match e {
         IndexerError::Store(
@@ -3931,6 +3933,7 @@ pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
         IndexerError::Store(escurel_storage::StoreError::Unavailable(_)) => {
             ("store_unavailable", true)
         }
+        IndexerError::Store(escurel_storage::StoreError::Codec(_)) => ("store_codec", false),
         _ => return JsonRpcError::internal(format!("{tool}: {e}")),
     };
     JsonRpcError {

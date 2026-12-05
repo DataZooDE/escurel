@@ -134,6 +134,10 @@ struct State {
     /// While set, revision lists leave out the newest revision (the list
     /// trails the head, as it can for a moment).
     trail_revisions: bool,
+    /// The change feed: file ids in the order they changed.
+    changes: Vec<String>,
+    /// Tokens below this have expired.
+    changes_floor: usize,
 }
 
 impl State {
@@ -152,6 +156,7 @@ impl State {
             author,
         });
         f.etag += 1;
+        self.changes.push(id.to_owned());
         rev
     }
 }
@@ -234,6 +239,8 @@ impl MockDrive {
             public_pem,
             token_url,
             trail_revisions: false,
+            changes: Vec::new(),
+            changes_floor: 0,
         }));
         let app_state = state.clone();
         let app = Router::new().fallback(
@@ -396,6 +403,44 @@ impl MockDrive {
                     .map(|r| (r.id.clone(), r.body.clone(), r.author.clone()))
                     .collect()
             })
+    }
+
+    /// Forget the change feed so far: every token handed out has expired.
+    pub fn expire_changes(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.changes_floor = st.changes.len();
+    }
+
+    /// A person moves file `id` to folder `parent` under `name` (no new
+    /// revision). `parent` may be outside the mirrored folder.
+    pub fn move_file(&self, id: &str, parent: &str, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(f) = st.files.get_mut(id) {
+            parent.clone_into(&mut f.parent);
+            name.clone_into(&mut f.name);
+            f.etag += 1;
+        }
+        st.changes.push(id.to_owned());
+    }
+
+    /// A person moves file `id` to the trash.
+    pub fn trash(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(f) = st.files.get_mut(id) {
+            f.trashed = true;
+            f.etag += 1;
+        }
+        st.changes.push(id.to_owned());
+    }
+
+    /// The live file's current name and parent.
+    #[must_use]
+    pub fn place(&self, id: &str) -> Option<(String, String)> {
+        let st = self.state.lock().unwrap();
+        st.files
+            .get(id)
+            .filter(|f| !f.trashed)
+            .map(|f| (f.parent.clone(), f.name.clone()))
     }
 
     /// Whether file `id` is in the trash.
@@ -578,6 +623,36 @@ async fn handle(
                 error(StatusCode::NOT_FOUND, "notFound")
             }
         }
+        ("GET", ["drive", "v3", "changes", "startPageToken"]) => {
+            if !all_drives || q.get("driveId").map(String::as_str) != Some(DRIVE_ID) {
+                return error(StatusCode::BAD_REQUEST, "notScopedToTheDrive");
+            }
+            ok(json!({"startPageToken": st.changes.len().to_string()}))
+        }
+        ("GET", ["drive", "v3", "changes"]) => {
+            if !all_drives
+                || q.get("driveId").map(String::as_str) != Some(DRIVE_ID)
+                || q.get("includeItemsFromAllDrives").map(String::as_str) != Some("true")
+            {
+                return error(StatusCode::BAD_REQUEST, "notScopedToTheDrive");
+            }
+            let Some(from) = q
+                .get("pageToken")
+                .and_then(|t| t.parse::<usize>().ok())
+                .filter(|t| *t >= st.changes_floor && *t <= st.changes.len())
+            else {
+                return error(StatusCode::BAD_REQUEST, "invalid");
+            };
+            let changes: Vec<Value> = st.changes[from..]
+                .iter()
+                .filter_map(|id| {
+                    st.files
+                        .get(id)
+                        .map(|f| json!({"fileId": id, "removed": false, "file": file_json(id, f)}))
+                })
+                .collect();
+            ok(json!({"changes": changes, "newStartPageToken": st.changes.len().to_string()}))
+        }
         ("GET", ["drive", "v3", "files"]) => {
             if !all_drives
                 || q.get("corpora").map(String::as_str) != Some("drive")
@@ -622,6 +697,7 @@ async fn handle(
                     omit_size: false,
                 },
             );
+            st.changes.push(id.clone());
             ok(json!({"id": id}))
         }
         ("GET", ["drive", "v3", "files", "generateIds"]) => {
@@ -647,15 +723,37 @@ async fn handle(
             if !all_drives {
                 return error(StatusCode::BAD_REQUEST, "supportsAllDrives");
             }
-            let trash = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| v["trashed"].as_bool());
-            match st.files.get_mut(*id) {
+            let patch = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            let trash = patch["trashed"].as_bool();
+            let name = patch["name"].as_str().map(str::to_owned);
+            let add = q.get("addParents").cloned();
+            let remove = q.get("removeParents").cloned();
+            if st.write_faults.front() == Some(&MockFault::FailWrite) {
+                st.write_faults.pop_front();
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "backendError");
+            }
+            let id = (*id).to_owned();
+            match st.files.get_mut(&id) {
                 Some(f) => {
                     if let Some(t) = trash {
                         f.trashed = t;
-                        f.etag += 1;
                     }
+                    if let Some(n) = name {
+                        f.name = n;
+                    }
+                    if let Some(a) = add {
+                        if remove
+                            .as_deref()
+                            .is_some_and(|r| r.split(',').any(|p| p == f.parent))
+                            || f.parent == a
+                        {
+                            f.parent = a;
+                        } else {
+                            return error(StatusCode::BAD_REQUEST, "multipleParents");
+                        }
+                    }
+                    f.etag += 1;
+                    st.changes.push(id.clone());
                     ok(json!({"id": id}))
                 }
                 None => error(StatusCode::NOT_FOUND, "notFound"),
@@ -834,6 +932,7 @@ async fn handle(
             }
             f.trashed = true;
             f.etag += 1;
+            st.changes.push(id.clone());
             ok(json!({"id": id}))
         }
         _ => error(StatusCode::NOT_FOUND, "noSuchEndpoint"),

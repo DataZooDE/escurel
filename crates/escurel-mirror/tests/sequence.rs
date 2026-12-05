@@ -2005,3 +2005,22 @@ async fn a_decision_that_could_not_be_announced_lands_and_is_announced_by_recove
     assert!(m.journal().unwrap().is_empty());
     assert_eq!(f.lane.read(PAGE).await.unwrap(), page("three"));
 }
+
+/// A version with the very bytes the file was in step with (a metadata edit
+/// in the store) is no edit: a write that meets it is refused once (the head
+/// moved), nothing is locked or filed, and the retry on the same base lands.
+#[tokio::test]
+async fn a_metadata_only_version_met_by_a_write_is_no_edit() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote
+        .edit(&remote_key(REMOTE), page("one"), Some("store:alice"));
+    let first = f.write(&m, PAGE, &page("two")).await;
+    assert!(matches!(first, Err(StoreError::Changed(_))), "{first:?}");
+    let row = m.ledger_entry(PAGE).unwrap().unwrap();
+    assert_eq!(row.state, FileState::InStep, "{row:?}");
+    assert!(f.lane.proposals().is_empty());
+    f.write(&m, PAGE, &page("two")).await.unwrap();
+    assert_eq!(f.lane.read(PAGE).await.unwrap(), page("two"));
+}

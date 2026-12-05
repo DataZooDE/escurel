@@ -212,7 +212,23 @@ another (`store_editors_incomplete` until then). `decided_by` may name only the
 caller, except for a service credential (`decided_by_not_caller`). Who may see
 a store proposal follows the accepted page. Rejecting and filing need the right
 to write the page (`not_reviewer`). A store proposal cannot be opened in a
-draft session.
+draft session. A store proposal carries `notices` (sentences for the
+reviewer: a changed field block replaced by the accepted fields, a file
+deleted in the store); show them. A file deleted or moved out of the remote
+folder becomes a store proposal holding the page with `archived: true`:
+accepting archives the page (nothing is written to the store), rejecting
+writes the accepted page back as a new file. Edits found by the gateway's
+sync job are filed once they stood still (about five minutes); the page is
+locked from the first sight. A write of a mirrored page whose bytes the
+remote store's form cannot hold (no front matter, on a store that keeps the
+fields in a block) answers `store_codec` (not retryable). While the remote
+store is down, or the deployment does not own the remote folder (a restored
+copy), every change of a mirrored page answers `store_unavailable` at once;
+reading goes on. The operator tools are admin-only: `store_status` (access,
+last sync, direct edits waiting, problem list, ignored files), `store_sync`,
+`store_resume`, `store_restore_page` (`{page_id}`), `store_adopt`,
+`store_take_over` (`{confirm_stopped: true}`), `store_detach`
+(`{confirm: "detach"}`); refusals `store_refused`, `store_not_configured`.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the
@@ -323,7 +339,7 @@ an `escurel:review` system event on the target page (`draft-created`,
 decided_by, already_decided}` — see *Review events* in `references/11`. A
 review queue subscribes instead of polling.
 
-Note this list is **curated, not exhaustive** — the server exposes 101 tools
+Note this list is **curated, not exhaustive** — the server exposes 108 tools
 (the count is pinned by `skill_doc_parity.rs`; update it here when the
 surface changes), most of them operator/admin surface (tenant CRUD,
 credential and endpoint registries, pack import/export, lane inspection,

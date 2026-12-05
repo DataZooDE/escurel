@@ -126,6 +126,24 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "a remote file version larger than this many bytes is not read; its page is recorded as a problem (`ESCUREL_MIRROR_REMOTE`)",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_SYNC_SECS",
+        component: "Server",
+        default: "60",
+        doc: "how often the sync job reads the remote store's change feed, in seconds; `0` turns the timer off (`store_sync` still runs it on request) (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_SETTLE_SECS",
+        component: "Server",
+        default: "300",
+        doc: "a direct edit found by the sync job is filed as a store proposal once its version has been unchanged this many seconds (editors save while people type); the page is locked from the first sight (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_INSTANCE_FILE",
+        component: "Server",
+        default: "<data dir>/mirror-instance-id",
+        doc: "file holding this deployment's instance id (made with a random id, mode 600, when missing). The remote folder's ownership marker names it; keep it OUT of the backup bundle, so that a restored copy finds a foreign owner and stays read only until `store_take_over` (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
         name: "ESCUREL_MIRROR_FAKE_DIR",
         component: "Server",
         default: "—",

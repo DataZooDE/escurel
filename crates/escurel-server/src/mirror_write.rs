@@ -308,6 +308,13 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
         Ok(self.indexer.read_page_markdown(page_id).await?)
     }
 
+    /// The accepted page stamped `archived: true`, as `delete_page` stamps it.
+    async fn archived(&self, content: &str) -> Result<Option<String>, WorkingCopyError> {
+        Ok(Some(escurel_md::set_frontmatter_bool(
+            content, "archived", true,
+        )?))
+    }
+
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
         Ok(self
             .indexer
@@ -389,6 +396,7 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             && editors.iter().all(|e| current.editors.contains(e))
             && authors.iter().all(|a| current.authors.contains(a))
             && current.editors_complete == complete
+            && current.notices == p.notices
         {
             return Ok(Filed::Draft(current.draft_id.clone()));
         }
@@ -407,6 +415,7 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 editors_complete: complete,
                 filed_by,
                 authors,
+                notices: p.notices.to_vec(),
                 ..NewDraft::default()
             })
             .await?;
@@ -481,6 +490,16 @@ pub(crate) struct DraftDecision<'a> {
 fn mirror_error(e: MirrorError) -> IndexerError {
     match e {
         MirrorError::Store(e) => IndexerError::Store(e),
+        // The caller's mistake, not the gateway's: a typed answer
+        // (`store_codec`), not an internal error.
+        MirrorError::Codec(c) => IndexerError::Store(StoreError::Codec(match c {
+            escurel_mirror::CodecError::NoFields => {
+                "the page has no front matter, and the remote store holds a page's fields in a \
+                 field block made from it"
+                    .to_owned()
+            }
+            other => other.to_string(),
+        })),
         other => IndexerError::Store(StoreError::Io(std::io::Error::other(other.to_string()))),
     }
 }
@@ -616,6 +635,97 @@ pub(crate) async fn reject_proposal(
     written.map(|_| ()).map_err(mirror_error)
 }
 
+/// Why a store proposal is closed when the accepted version was restored
+/// over its file.
+const RESTORED: &str = "superseded: the accepted version was restored in the remote store";
+
+/// Write the accepted version of a mirrored page that is a problem (an
+/// unreadable file, a changed header) back over its file, conditional on its
+/// observed version, or as a new file when it is gone; then close any store
+/// proposal of the page that is still open (it held the problem's bytes).
+/// The caller has checked that `principal` may do this.
+pub(crate) async fn restore_page(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    page_id: &str,
+    principal: Option<&str>,
+) -> Result<(), IndexerError> {
+    let mirror = mirror_for(state, page_id).ok_or_else(|| {
+        IndexerError::Store(StoreError::Io(std::io::Error::other(format!(
+            "{page_id} is not a mirrored page"
+        ))))
+    })?;
+    let guard = state.update_page_gate.lock().await;
+    let Some(accepted) = indexer.read_page_markdown(page_id).await? else {
+        let key = mirror
+            .remote_key_of(page_id)
+            .ok_or_else(|| mirror_error(MirrorError::NotMirrored(page_id.to_owned())))?;
+        return Err(IndexerError::Store(StoreError::Changed(key)));
+    };
+    let wc = IndexerWorkingCopy::new(indexer, None).with_state(state);
+    let (guard, restored) = mirror
+        .restore(
+            &state.update_page_gate,
+            guard,
+            page_id,
+            &accepted,
+            principal,
+            &wc,
+        )
+        .await;
+    restored.map_err(mirror_error)?;
+    for open in indexer
+        .open_drafts_for_page_of(page_id, ORIGIN_STORE)
+        .await?
+    {
+        if indexer
+            .close_draft(&open.draft_id, DISCARDED, STORE_AUTHOR, RESTORED)
+            .await?
+        {
+            crate::mcp::draft_review_event(
+                Some(&state.events_tx),
+                indexer,
+                "draft-discarded",
+                &open,
+                STORE_AUTHOR,
+                RESTORED,
+            )
+            .await;
+        }
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// One run of the sync job, now (the `store_sync` tool, and the timer).
+pub(crate) async fn sync_now(
+    state: &crate::server::AppState,
+) -> Result<escurel_mirror::SyncReport, MirrorError> {
+    let (Some(mirror), Some(handle)) = (state.mirror.as_ref(), state.indexer.as_ref()) else {
+        return Err(MirrorError::StartRefused(
+            "this gateway mirrors nothing".to_owned(),
+        ));
+    };
+    let indexer = handle.current();
+    let wc = IndexerWorkingCopy::new(&indexer, None).with_state(state);
+    mirror.sync(&wc, &state.update_page_gate).await
+}
+
+/// The timer's run of the sync job: failures are logged, the next tick
+/// tries again.
+pub(crate) async fn sync_tick(state: &crate::server::AppState) {
+    match sync_now(state).await {
+        Ok(report) => {
+            if let Some(why) = &report.paused {
+                tracing::error!(reason = %why, "mirror: the sync job is paused until an operator resumes it (store_resume)");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "mirror: the sync run failed; the next tick tries again")
+        }
+    }
+}
+
 /// Finish or abandon journal entries a crash (or an unknown remote outcome)
 /// left behind. Run at boot before serving (no `state`) and periodically
 /// while entries are pending.
@@ -643,6 +753,16 @@ pub(crate) fn recover_pending(state: &crate::server::AppState) {
         return;
     };
     if state.indexer.is_none() {
+        return;
+    }
+    // Recovery runs only once the folder is ours: not for a folder another
+    // deployment owns, one not attached yet, or a start that found the store
+    // down before it could claim the marker.
+    if !matches!(
+        mirror.access(),
+        escurel_mirror::Access::Writable
+            | escurel_mirror::Access::Unavailable { claimed: true, .. }
+    ) {
         return;
     }
     // Pending journal entries, or a direct edit whose store proposal was
@@ -681,5 +801,28 @@ struct SweepRunning(Arc<AtomicBool>);
 impl Drop for SweepRunning {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page the remote store's codec cannot hold is the caller's mistake:
+    /// `store_codec`, not an internal error.
+    #[test]
+    fn a_codec_refusal_is_a_typed_caller_error() {
+        let e = mirror_error(MirrorError::Codec(escurel_mirror::CodecError::NoFields));
+        assert!(
+            matches!(&e, IndexerError::Store(StoreError::Codec(why)) if why.contains("front matter")),
+            "{e:?}"
+        );
+        let rpc = crate::mcp::write_error_for_tests("update_page", &e);
+        assert_eq!(
+            rpc["data"]["code"],
+            serde_json::json!("store_codec"),
+            "{rpc}"
+        );
+        assert_eq!(rpc["data"]["retryable"], serde_json::json!(false), "{rpc}");
     }
 }

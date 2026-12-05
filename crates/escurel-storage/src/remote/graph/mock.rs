@@ -122,6 +122,11 @@ struct Inner {
     tokens: HashSet<String>,
     next_token: u64,
     faults: VecDeque<MockFault>,
+    /// The change feed: item ids with the path they had before the change,
+    /// in the order they changed.
+    changes: Vec<(String, String)>,
+    /// Delta tokens below this have expired.
+    changes_floor: usize,
 }
 
 struct Shared {
@@ -350,7 +355,26 @@ impl MockGraph {
         let mut inner = self.shared.inner.lock().unwrap();
         if let Some(id) = find(&inner, path) {
             inner.items.get_mut(&id).unwrap().deleted = true;
+            inner.changes.push((id, path.to_owned()));
         }
+    }
+
+    /// Someone moves or renames the file at the drive path `path` to `to`
+    /// (anywhere in the drive). Adds no version.
+    pub fn move_item(&self, path: &str, to: &str) {
+        let mut inner = self.shared.inner.lock().unwrap();
+        if let Some(id) = find(&inner, path) {
+            let item = inner.items.get_mut(&id).unwrap();
+            to.clone_into(&mut item.path);
+            item.etag += 1;
+            inner.changes.push((id, path.to_owned()));
+        }
+    }
+
+    /// Every delta token handed out so far has expired (`410`).
+    pub fn expire_delta(&self) {
+        let mut inner = self.shared.inner.lock().unwrap();
+        inner.changes_floor = inner.changes.len();
     }
 
     /// The newest bytes at the drive path `path`.
@@ -422,6 +446,8 @@ fn push_version(
     app: Option<&str>,
     content: bool,
 ) -> String {
+    let before = inner.items[id].path.clone();
+    inner.changes.push((id.to_owned(), before));
     let item = inner.items.get_mut(id).expect("item");
     let vid = format!("{}.0", item.next_version);
     item.next_version += 1;
@@ -521,7 +547,10 @@ impl Shared {
             "eTag": format!("\"{{{id}}},{}\"", item.etag),
             "file": { "mimeType": "text/markdown", "hashes": { "quickXorHash": quick_xor_hash(&head.body) } },
             "lastModifiedBy": self.identity_set(head, head.app.as_deref()),
-            "parentReference": { "driveId": DRIVE_ID },
+            "parentReference": {
+                "driveId": DRIVE_ID,
+                "path": format!("/drives/{DRIVE_ID}/root:/{}", item.path.rsplit_once('/').map_or("", |(p, _)| p)),
+            },
         });
         if !self.omit_sizes.load(Ordering::SeqCst) {
             v["size"] = json!(head.body.len());
@@ -697,7 +726,7 @@ async fn handle(
         let mut parts = p.splitn(2, '/');
         let id = decode(parts.next().unwrap_or_default());
         let tail = parts.next().unwrap_or_default().to_owned();
-        return by_id(&s, &method, &id, &tail, &query, &headers).await;
+        return by_id(&s, &method, &id, &tail, &query, &headers, &body).await;
     }
     error(404, "invalidRequest")
 }
@@ -755,6 +784,7 @@ async fn by_path(
             }
         }
         ("POST", "/children") => children(s, full, &body),
+        ("GET", "/delta") => delta(s, full, query),
         ("POST", "/createUploadSession") => {
             let fail = serde_json::from_slice::<Value>(&body)
                 .ok()
@@ -828,6 +858,68 @@ async fn by_path(
     }
 }
 
+/// `delta` on the folder `folder`: without a token every live item below
+/// it (and the folder), with `token=latest` nothing, with `token=<n>` the
+/// items changed since position `n` (deleted, or moved out of the folder:
+/// with a `deleted` facet). `410` for an expired token.
+fn delta(s: &Shared, folder: &str, query: &str) -> Response {
+    let inner = s.inner.lock().unwrap();
+    let token = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("token="))
+        .map(decode);
+    let under = |p: &str| {
+        p.to_lowercase()
+            .starts_with(&format!("{}/", folder.to_lowercase()))
+    };
+    let mut value: Vec<Value> = Vec::new();
+    let emit = |value: &mut Vec<Value>, id: &str, item: &MItem| {
+        if !item.deleted && under(&item.path) {
+            value.push(s.item_json(id, item));
+        } else {
+            value.push(json!({ "id": id, "deleted": { "state": "deleted" } }));
+        }
+    };
+    match token.as_deref() {
+        None => {
+            value.push(json!({ "id": format!("folder:{folder}"), "name": folder.rsplit('/').next().unwrap_or_default(), "folder": {}, "parentReference": { "path": format!("/drives/{DRIVE_ID}/root:/{}", folder.rsplit_once('/').map_or("", |(p, _)| p)) } }));
+            for (id, item) in &inner.items {
+                if !item.deleted && under(&item.path) {
+                    emit(&mut value, id, item);
+                }
+            }
+        }
+        Some("latest") => {}
+        Some(t) => {
+            let Some(from) = t
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= inner.changes_floor && *n <= inner.changes.len())
+            else {
+                return error(410, "resyncRequired");
+            };
+            for (id, before) in &inner.changes[from..] {
+                let item = &inner.items[id];
+                if under(before) || under(&item.path) {
+                    emit(&mut value, id, item);
+                }
+            }
+        }
+    }
+    reply(
+        200,
+        json!({
+            "value": value,
+            "@odata.deltaLink": format!(
+                "{}/v1.0/drives/{}/root:/{folder}:/delta?token={}",
+                s.origin,
+                DRIVE_ID.replace('!', "%21"),
+                inner.changes.len()
+            ),
+        }),
+    )
+}
+
 fn open(s: &Shared, inner: &mut Inner, target: Target) -> Response {
     inner.next_session += 1;
     let sid = format!("s{}", inner.next_session);
@@ -858,6 +950,7 @@ async fn by_id(
     tail: &str,
     query: &str,
     headers: &HeaderMap,
+    body: &Bytes,
 ) -> Response {
     let if_match = headers
         .get("if-match")
@@ -932,11 +1025,71 @@ async fn by_id(
                     return error(412, "resourceModified");
                 }
                 inner.items.get_mut(id).unwrap().deleted = true;
+                let before = inner.items[id].path.clone();
+                inner.changes.push((id.to_owned(), before));
             }
             if s.loses(fault.as_ref()) {
                 std::future::pending::<()>().await;
             }
             Response::builder().status(204).body(Body::empty()).unwrap()
+        }
+        ("PATCH", "") => {
+            s.commits.fetch_add(1, Ordering::SeqCst);
+            if !query.contains("conflictBehavior=fail") {
+                return error(400, "invalidRequest");
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return error(400, "invalidRequest");
+            };
+            let mut inner = s.inner.lock().unwrap();
+            let Some(item) = live(&inner) else {
+                return error(404, "itemNotFound");
+            };
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| item.path.rsplit('/').next().unwrap_or_default())
+                .to_owned();
+            let by_id = v
+                .pointer("/parentReference/id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("folder:"))
+                .map(str::to_owned);
+            let parent = match (
+                by_id,
+                v.pointer("/parentReference/path").and_then(Value::as_str),
+            ) {
+                (Some(folder), _) => folder,
+                (None, Some(p)) => p
+                    .split_once("root:")
+                    .map(|(_, rest)| {
+                        rest.split('/')
+                            .filter(|x| !x.is_empty())
+                            .map(decode)
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_default(),
+                (None, None) => item
+                    .path
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(p, _)| p.to_owned()),
+            };
+            let to = if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            };
+            if find(&inner, &to).is_some_and(|other| other != id) {
+                return error(409, "nameAlreadyExists");
+            }
+            let before = item.path.clone();
+            let it = inner.items.get_mut(id).unwrap();
+            it.path = to;
+            it.etag += 1;
+            inner.changes.push((id.to_owned(), before));
+            let item = inner.items[id].clone();
+            reply(200, s.item_json(id, &item))
         }
         ("POST", "createUploadSession") => {
             let mut inner = s.inner.lock().unwrap();

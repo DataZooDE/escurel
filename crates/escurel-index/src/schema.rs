@@ -228,6 +228,7 @@ impl Migrator {
         Self::ensure_draft_requested_by(conn)?;
         Self::ensure_draft_store_proposals(conn)?;
         Self::ensure_draft_store_authors(conn)?;
+        Self::ensure_draft_store_notices(conn)?;
         Ok(())
     }
 
@@ -320,6 +321,23 @@ impl Migrator {
             return Ok(());
         }
         conn.execute_batch(STAGE_30_DRAFT_STORE_AUTHORS)?;
+        conn.execute_batch("CHECKPOINT;")?;
+        Ok(())
+    }
+
+    /// Ensure the `notices` column of `drafts` (what decoding a store proposal did that a reviewer should know)
+    /// exists. Presence-checked and CHECKPOINTed like [`Migrator::ensure_draft_store_authors`].
+    pub fn ensure_draft_store_notices(conn: &Connection) -> Result<(), MigrationError> {
+        let present: i64 = conn.query_row(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'main' AND table_name = 'drafts' AND column_name = 'notices'",
+            [],
+            |row| row.get(0),
+        )?;
+        if present == 1 {
+            return Ok(());
+        }
+        conn.execute_batch(STAGE_31_DRAFT_STORE_NOTICES)?;
         conn.execute_batch("CHECKPOINT;")?;
         Ok(())
     }
@@ -674,6 +692,7 @@ impl Migrator {
         Self::ensure_draft_requested_by(conn)?;
         Self::ensure_draft_store_proposals(conn)?;
         Self::ensure_draft_store_authors(conn)?;
+        Self::ensure_draft_store_notices(conn)?;
         // Group ACL v1. Idempotent (`IF NOT EXISTS`) and ALSO run on every
         // reopen via `ensure_group_members`, so a DB provisioned before
         // this table existed still gains it. Running it here too means a
@@ -810,6 +829,7 @@ const STAGE_27_BRANCH_REQUESTED_BY: &str = include_str!("../sql/0026_branches_re
 const STAGE_28_DRAFT_REQUESTED_BY: &str = include_str!("../sql/0027_drafts_requested_by.sql");
 const STAGE_29_DRAFT_STORE_PROPOSALS: &str = include_str!("../sql/0028_drafts_store_proposals.sql");
 const STAGE_30_DRAFT_STORE_AUTHORS: &str = include_str!("../sql/0029_drafts_store_authors.sql");
+const STAGE_31_DRAFT_STORE_NOTICES: &str = include_str!("../sql/0030_drafts_store_notices.sql");
 
 #[cfg(test)]
 mod tests {

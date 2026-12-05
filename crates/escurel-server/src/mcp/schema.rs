@@ -1878,6 +1878,95 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             }),
         ),
         tool_entry(
+            "store_status",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::READ,
+            "Admin: the remote store mirror's status: `access` (`writable`, `unavailable`, \
+                 `not_owner`, `unclaimed`, `detached`) and `reason`, `reachable`, `last_sync_ms`, \
+                 `paused` (the sync job stopped on an unusual share of deleted files), `halted` \
+                 (the store client stopped writing after a version slipped in), `waiting` (direct \
+                 edits with their store proposal and editors), `problems` (pages whose file is \
+                 unreadable or gone), `ignored` counts, `notices` and `folder_problems` of the last \
+                 sync run, `pending_writes`. `{mirrored: false}` without a mirror.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_entry(
+            "store_sync",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: run the remote store mirror's sync job once now: read the store's change feed \
+                 (or list the folder), record new versions, file store proposals for edits that \
+                 stood still, archive proposals for deleted files, put renamed files' names back. \
+                 Returns the run's report.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_entry(
+            "store_resume",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: after looking: let a paused sync job run again, and let the remote store \
+                 client write again after it stopped on its own. Returns `{resumed_sync, \
+                 resumed_writes}`.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_entry(
+            "store_restore_page",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: write the accepted version of a mirrored page on the problem list back to the \
+                 remote store (over its unreadable file, conditional on the version found; as a new \
+                 file when it is gone) and close the page's open store proposal.",
+            json!({
+                "type": "object",
+                "required": ["page_id"],
+                "properties": { "page_id": { "type": "string" } }
+            }),
+        ),
+        tool_entry(
+            "store_adopt",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: attach a remote folder that already holds files, at a first start: claim it, \
+                 run the start probe, take every mirrored page's file into the ledger (equal to the \
+                 working copy: in step; different: a store proposal; anything else: the problem \
+                 list). Refused once a ledger exists.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_entry(
+            "store_take_over",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: claim a remote folder another deployment owns (a restored copy replacing the \
+                 original): the ownership marker gets this deployment and the next generation, so \
+                 the other deployment writes nothing more. Needs `confirm_stopped: true`.",
+            json!({
+                "type": "object",
+                "required": ["confirm_stopped"],
+                "properties": { "confirm_stopped": { "type": "boolean" } }
+            }),
+        ),
+        tool_entry(
+            "store_detach",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: detach the mirror from its remote folder once nothing is undecided: the \
+                 ownership marker is removed and the ledger cleared; every change of a mirrored \
+                 page is refused until the gateway restarts without the mirror. Needs \
+                 `confirm: \"detach\"`.",
+            json!({
+                "type": "object",
+                "required": ["confirm"],
+                "properties": { "confirm": { "type": "string" } }
+            }),
+        ),
+        tool_entry(
             "tenant_export",
             Execution::Deterministic,
             Scope::Admin,
@@ -2278,12 +2367,15 @@ fn annotations_of(name: &str) -> Value {
                 | "admin_lane_blob"
                 | "tenant_export"
                 | "export_pack"
+                | "store_status"
         );
     let destructive = !read_only
         && matches!(
             name,
             "delete_page"
                 | "purge_page"
+                | "store_detach"
+                | "store_take_over"
                 | "discard_draft"
                 | "discard_changeset"
                 | "abandon_branch"

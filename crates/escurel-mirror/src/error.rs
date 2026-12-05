@@ -30,6 +30,10 @@ pub enum MirrorError {
     /// codec refused it). Nothing was reserved or written.
     #[error("the page cannot be held in the remote store: {0}")]
     Codec(#[from] crate::CodecError),
+    /// The start check (or adopt, take over, detach) refused: the mirror
+    /// must not write to this folder as things are.
+    #[error("the remote store mirror refused: {0}")]
+    StartRefused(String),
 }
 
 impl MirrorError {

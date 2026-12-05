@@ -733,6 +733,17 @@ pub struct MirrorConfig {
     /// (`ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE`, comma-separated); every
     /// other namespace's values are lowercased.
     pub identity_case_sensitive: Vec<String>,
+    /// The file holding this deployment's instance id
+    /// (`ESCUREL_MIRROR_INSTANCE_FILE`; `<data dir>/mirror-instance-id` by
+    /// default, outside every tenant directory and so outside the backup
+    /// bundle). Created with a random id when missing.
+    pub instance_file: Option<PathBuf>,
+    /// How often the sync job reads the remote store's change feed
+    /// (`ESCUREL_MIRROR_SYNC_SECS`, default 60; `0` turns it off).
+    pub sync_every: Option<std::time::Duration>,
+    /// How long a direct edit stands still before it is filed
+    /// (`ESCUREL_MIRROR_SETTLE_SECS`, default 300).
+    pub settle: std::time::Duration,
 }
 
 /// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
@@ -2093,6 +2104,8 @@ fn build_mirror(
                     identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
                         &cfg.identity_case_sensitive,
                     ),
+                    instance_id: Some(mirror_instance_id(cfg, tenant_dir)?),
+                    settle: cfg.settle,
                     ..MirrorOptions::default()
                 },
             )
@@ -2170,6 +2183,8 @@ fn graph_mirror(
             identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
                 &cfg.identity_case_sensitive,
             ),
+            instance_id: Some(mirror_instance_id(cfg, tenant_dir)?),
+            settle: cfg.settle,
             ..escurel_mirror::MirrorOptions::default()
         },
     )
@@ -2253,6 +2268,8 @@ fn build_drive_mirror(
                 &cfg.identity_case_sensitive,
             ),
             codec: Arc::new(FencedFieldsCodec),
+            instance_id: Some(mirror_instance_id(cfg, tenant_dir)?),
+            settle: cfg.settle,
             ..MirrorOptions::default()
         },
     )
@@ -2472,6 +2489,26 @@ fn mirror_config(
         .map(|n| n.trim().to_ascii_lowercase())
         .filter(|n| !n.is_empty())
         .collect();
+    let secs = |var: &'static str, default: u64| -> Result<u64, ConfigError> {
+        match env.get(var).filter(|v| !v.trim().is_empty()) {
+            None => Ok(default),
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    var,
+                    value: raw,
+                    reason: "expected a whole number of seconds",
+                }),
+        }
+    };
+    let sync_secs = secs("ESCUREL_MIRROR_SYNC_SECS", 60)?;
+    let settle = std::time::Duration::from_secs(secs("ESCUREL_MIRROR_SETTLE_SECS", 300)?);
+    let instance_file = env
+        .get("ESCUREL_MIRROR_INSTANCE_FILE")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     Ok(Some(MirrorConfig {
         remote,
         kinds,
@@ -2479,7 +2516,53 @@ fn mirror_config(
         service_editor,
         identity_namespace,
         identity_case_sensitive,
+        instance_file,
+        sync_every: (sync_secs > 0).then(|| std::time::Duration::from_secs(sync_secs)),
+        settle,
     }))
+}
+
+/// This deployment's instance id: read from the instance file, or made and
+/// written there (mode 600) on the first start. The file lies outside every
+/// tenant directory, so a restored backup of a tenant does not carry it.
+fn mirror_instance_id(
+    cfg: &MirrorConfig,
+    tenant_dir: &std::path::Path,
+) -> Result<String, ConfigError> {
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_INSTANCE_FILE",
+        value: String::new(),
+        reason,
+    };
+    let path = match &cfg.instance_file {
+        Some(p) => p.clone(),
+        // <data dir>/tenants/<tenant> → <data dir>/mirror-instance-id
+        None => tenant_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(tenant_dir)
+            .join("mirror-instance-id"),
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(raw) if !raw.trim().is_empty() => return Ok(raw.trim().to_owned()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(refuse("the instance id file cannot be read")),
+    }
+    let id = ulid::Ulid::new().to_string().to_ascii_lowercase();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| refuse("the instance id file's directory cannot be made"))?;
+    }
+    std::fs::write(&path, format!("{id}\n"))
+        .map_err(|_| refuse("the instance id file cannot be written"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    tracing::info!(target: "escurel", path = %path.display(), "mirror: made this deployment's instance id");
+    Ok(id)
 }
 
 /// `ESCUREL_MIRROR_GRAPH_*`: every setting present, the tenant a GUID, and
@@ -3320,9 +3403,33 @@ impl EscurelConfig {
                 }
             };
 
-        // 4b. Finish or abandon remote writes a crash left in the mirror's
-        //     journal, before anything is served.
+        // 4a. The mirror's start check: the target is the ledger's, the folder
+        //     is ours (its ownership marker claimed), and a probe writes,
+        //     reads, replaces, is refused, moves and deletes a test file.
+        //     Wrong credentials or another target stop the start; a store that
+        //     is only down (with a ledger) starts read only.
         if let Some(m) = mirror.as_ref() {
+            match m.start().await {
+                Ok(report) => {
+                    for notice in &report.notices {
+                        tracing::warn!(target: "escurel", notice = %notice, "mirror start");
+                    }
+                    tracing::info!(target: "escurel", access = report.access.as_str(), reason = ?report.access.reason(), "mirror: start check done");
+                }
+                Err(e) => {
+                    tracing::error!(target: "escurel", error = %e, "mirror: the start check refused");
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_MIRROR_REMOTE",
+                        value: m.remote().backend().to_owned(),
+                        reason: "the remote store's start check refused (see the log)",
+                    });
+                }
+            }
+        }
+
+        // 4b. Finish or abandon remote writes a crash left in the mirror's
+        //     journal, before anything is served, once the folder is ours.
+        if let Some(m) = mirror.as_ref().filter(|m| m.claimed()) {
             let gate = tokio::sync::Mutex::new(());
             crate::mirror_write::recover(m, &indexer_handle.current(), &gate, None)
                 .await
@@ -3420,6 +3527,10 @@ impl EscurelConfig {
             // independent of the indexer, so it holds for every route.
             served_tenant: Some(self.tenant.clone()),
             indexer: Some(indexer_handle),
+            mirror_sync: mirror
+                .as_ref()
+                .and(self.mirror.as_ref())
+                .and_then(|m| m.sync_every),
             mirror,
             verifier,
             signer: self.build_signer()?,
@@ -5465,6 +5576,9 @@ mod mirror_config_tests {
             service_editor: None,
             identity_namespace: Some(mock::NAMESPACE.to_owned()),
             identity_case_sensitive: Vec::new(),
+            instance_file: None,
+            sync_every: None,
+            settle: std::time::Duration::ZERO,
         };
         let mirror = build_mirror(&cfg, &dir.path().join("tenant"), "acme").unwrap();
         assert_eq!(mirror.remote().backend(), "graph");

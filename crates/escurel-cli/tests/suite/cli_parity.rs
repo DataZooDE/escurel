@@ -177,6 +177,34 @@ const COVERAGE: &[(&str, Coverage)] = &[
     // are driven from the substrate/BFF, not the operator CLI. If one ever
     // earns a CLI command, move its row up to `Admin(…)`.
     (
+        "store_status",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_sync",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_resume",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_restore_page",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_adopt",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_take_over",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
+        "store_detach",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
         "admin_webhook_deliveries",
         Excluded("ops introspection; MCP-only"),
     ),

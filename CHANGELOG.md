@@ -10,6 +10,33 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 ## Unreleased
 
 Added:
+- **Remote store sync, status and ownership** (`docs/spec/storage.md` §"The sync job", §"Ownership, start
+  check, adopt, take over, detach"). A sync job (`ESCUREL_MIRROR_SYNC_SECS`, default 60) reads the remote
+  store's change feed (shared drive: `changes` with `driveId`; Graph: `delta` on the folder; a full listing
+  without or with an expired token), saves each new version as an observation, records it in the ledger (the
+  page locked, editors accumulating) and files it as a store proposal once it stood still
+  (`ESCUREL_MIRROR_SETTLE_SECS`, default 300). A version with the in-step bytes (a metadata edit) or with the
+  accepted page's content only advances the write base. Deleted or moved-out files, once a full listing and a
+  lookup by id agree, become store proposals to archive the page (accept: no remote write; reject: written
+  back as a new file); an unusual share gone at once pauses the sync. Renamed files keep their page and get
+  their name back. Unreadable files are on the problem list until `store_restore_page`. Other files are
+  ignored and counted; a change of an original is a notice. An ownership marker in the folder (instance id
+  from `ESCUREL_MIRROR_INSTANCE_FILE`, outside the backup bundle, and a generation) is claimed at start and
+  read again on each sync run and before writes, so a restored copy stays read only. The start check probes
+  the store (write, read, conditional replace, refused stale replace, move, delete); wrong credentials, a
+  different target or ignored preconditions stop the start, a store that is only down starts read only when a
+  ledger exists. A store-down breaker refuses every change at once (`store_unavailable`) until a sync run
+  reaches the store. New admin tools `store_status`, `store_sync`, `store_resume`, `store_restore_page`,
+  `store_adopt`, `store_take_over`, `store_detach`. `RemoteStore` gains the change feed, the listing, a
+  lookup and a rename by id, `target` and the halt; both clients and their test servers implement them.
+- **Slipped versions** (`StoreError::Slipped`): the shared-drive client's post-write check now answers our
+  version and the slipped ones; the mirror finalises ours, saves the newest slipped version and files it as a
+  direct edit, and the client stays halted until `store_resume`. The sync job checks the version set of an
+  accepted write again.
+- **Store proposal notices**: drafts carry `notices` (migration 0030), returned by the draft reads.
+- **`store_codec`**: a page the remote store's codec cannot hold (no front matter) answers a typed caller error
+  instead of an internal one.
+- The container image and the release binaries are built with `graph-store,drive-store`.
 - **Graph remote store client** (feature `graph-store`, `ESCUREL_MIRROR_REMOTE=graph`, `ESCUREL_MIRROR_GRAPH_*`):
   the mirror's `RemoteStore` for a document library reached through Microsoft Graph. Certificate sign-in (key read
   from a file at each sign-in, never logged), conditional writes by upload session with `If-Match: <cTag>`, creates

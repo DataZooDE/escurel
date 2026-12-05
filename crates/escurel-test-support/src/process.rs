@@ -568,6 +568,7 @@ impl EscurelProcess {
             // as a fixed (never-swapped) handle.
             indexer: indexer.clone().map(IndexerHandle::fixed),
             mirror: overrides.mirror.clone(),
+            mirror_sync: None,
             verifier,
             quota: overrides.quota.clone(),
             // #247: tests start un-suspended; a test flips it via tenant_update.

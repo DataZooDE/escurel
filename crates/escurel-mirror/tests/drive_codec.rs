@@ -27,7 +27,7 @@ const REMOTE_PATH: &str = "agent/test-agent.md";
 const PAGE: &str = include_str!("fixtures/fenced/page.md");
 const REMOTE: &str = include_str!("fixtures/fenced/page.remote.md");
 const AFTER_EDITOR: &str = include_str!("fixtures/fenced/page.after-editor.md");
-const EDITED_LAST_LINE: &str = "Last line without a trailing blank. Edited in Google Docs.";
+const EDITED_LAST_LINE: &str = "Last line without a trailing blank. Edited in the web editor.";
 
 #[derive(Debug, Clone)]
 struct Filing {

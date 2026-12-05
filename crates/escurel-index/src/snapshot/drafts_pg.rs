@@ -76,6 +76,7 @@ pub fn create_drafts_pg_table_sql() -> String {
             editors_complete BOOLEAN, \
             filed_by        VARCHAR, \
             authors         VARCHAR, \
+            notices         VARCHAR, \
             PRIMARY KEY (tenant, draft_id)\
         );"
     )
@@ -101,6 +102,7 @@ pub fn migrate_drafts_pg_columns_sql() -> Vec<String> {
         "editors_complete BOOLEAN",
         "filed_by VARCHAR",
         "authors VARCHAR",
+        "notices VARCHAR",
     ]
     .into_iter()
     .map(|col| {

@@ -129,6 +129,11 @@ pub struct DraftInfo {
     /// the people of a refused draft whose write landed late, and whoever
     /// filed a proposal this one replaced. Set by the gateway only.
     pub authors: Vec<String>,
+    /// What decoding the observed version did that a reviewer should know
+    /// (a changed or damaged field block replaced by the accepted fields, a
+    /// file deleted in the store). Set by the gateway on a store proposal
+    /// only; empty on a member draft.
+    pub notices: Vec<String>,
 }
 
 impl DraftInfo {
@@ -197,6 +202,8 @@ pub struct NewDraft {
     pub filed_by: Vec<String>,
     /// Further authors for separation of duties; server-set.
     pub authors: Vec<String>,
+    /// A store proposal's notices for the reviewer; server-set.
+    pub notices: Vec<String>,
 }
 
 /// Hex sha256 of a draft's bytes. Free function so the server can compute the
@@ -248,6 +255,7 @@ fn row_to_draft(row: &duckdb::Row<'_>) -> duckdb::Result<DraftInfo> {
         editors_complete: row.get::<_, Option<bool>>(19)?.unwrap_or(false),
         filed_by: filed_by_column(20, row.get(20)?)?,
         authors: id_list_column(21, row.get(21)?)?,
+        notices: id_list_column(22, row.get(22)?)?,
     })
 }
 
@@ -297,7 +305,7 @@ fn select_cols(table: &str) -> String {
          author, event_id, status, reason, decided_by, \
          strftime(created_at, '%Y-%m-%dT%H:%M:%SZ'), changeset_id, base_version, \
          run_id, root_event_id, minted_by, requested_by, \
-         origin, editors, editors_complete, filed_by, authors \
+         origin, editors, editors_complete, filed_by, authors, notices \
          FROM {table}"
     )
 }
@@ -354,6 +362,7 @@ impl Indexer {
         let editors_complete = draft.origin.as_ref().map(|_| draft.editors_complete);
         let filed_by = editors_column(draft.origin.as_deref(), &draft.filed_by);
         let authors = editors_column(draft.origin.as_deref(), &draft.authors);
+        let notices = editors_column(draft.origin.as_deref(), &draft.notices);
         let table = self.drafts_table();
         let tenant = self.drafts_tenant_scope().map(str::to_owned);
         let conn = self.conn.lock().await;
@@ -364,9 +373,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (tenant, draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
-                      origin, editors, editors_complete, filed_by, authors, \
+                      origin, editors, editors_complete, filed_by, authors, notices, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     t,
@@ -388,6 +397,7 @@ impl Indexer {
                     &editors_complete,
                     &filed_by,
                     &authors,
+                    &notices,
                 ],
             )?;
         } else {
@@ -396,9 +406,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
-                      origin, editors, editors_complete, filed_by, authors, \
+                      origin, editors, editors_complete, filed_by, authors, notices, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     &draft_id,
@@ -419,6 +429,7 @@ impl Indexer {
                     &editors_complete,
                     &filed_by,
                     &authors,
+                    &notices,
                 ],
             )?;
         }

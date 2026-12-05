@@ -32,7 +32,10 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use super::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion, sha256_hex};
+use super::{
+    Changes, ChangesSince, EntryKind, RemoteEntry, RemoteFile, RemoteMeta, RemoteRef, RemoteStore,
+    RemoteVersion, sha256_hex,
+};
 use crate::{Key, Result, StoreError};
 
 /// What the next write answers instead of (or in addition to) applying.
@@ -145,11 +148,24 @@ struct FakeFile {
     path: String,
     versions: Vec<FakeVersion>,
     deleted: bool,
+    /// Moved out of the mirrored folder by someone (still exists).
+    #[serde(default)]
+    outside: bool,
+    /// A document in the store's own format (its type): not a mirrored file.
+    #[serde(default)]
+    native: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct FakeState {
     next_id: u64,
+    /// The change feed: file ids in the order they changed. A token is a
+    /// position in it.
+    #[serde(default)]
+    changes: Vec<String>,
+    /// Positions below this are forgotten: an older token has expired.
+    #[serde(default)]
+    changes_floor: usize,
     /// By file id.
     files: BTreeMap<String, FakeFile>,
     /// Bodies by SHA-256 (in memory; on disk under `bodies/`).
@@ -171,6 +187,18 @@ pub struct FakeRemoteStore {
     writes: AtomicUsize,
     /// The editor the gateway's own writes are attributed to.
     service_editor: String,
+    /// What [`RemoteStore::target`] answers.
+    target: Mutex<String>,
+    /// Why writes are stopped ([`RemoteStore::halt`]).
+    halted: Mutex<Option<String>>,
+    /// While `true`, every write answers `PermissionDenied`: credentials
+    /// the store refuses.
+    refuse_writes: AtomicBool,
+    /// While `true`, a replace conditional on an old version is applied
+    /// anyway: a store that does not honour preconditions.
+    ignore_preconditions: AtomicBool,
+    /// A version that slips in before the next replace ([`Self::slip_next`]).
+    slip: Mutex<Option<(Bytes, Option<String>)>>,
 }
 
 impl Default for FakeRemoteStore {
@@ -197,7 +225,107 @@ impl FakeRemoteStore {
             reads_resumed: Notify::new(),
             writes: AtomicUsize::new(0),
             service_editor: Self::SERVICE_EDITOR.to_owned(),
+            target: Mutex::new("fake".to_owned()),
+            halted: Mutex::new(None),
+            refuse_writes: AtomicBool::new(false),
+            ignore_preconditions: AtomicBool::new(false),
+            slip: Mutex::new(None),
         }
+    }
+
+    /// The next replace finds that `body` (saved by `editor`) slipped in
+    /// right before it although the precondition held: both versions land,
+    /// the call answers [`StoreError::Slipped`] and every later write is
+    /// refused until [`RemoteStore::clear_halt`], as a client that checks
+    /// the version history after its write does.
+    pub fn slip_next(&self, body: impl Into<Bytes>, editor: Option<&str>) {
+        *self.slip.lock().unwrap() = Some((body.into(), editor.map(str::to_owned)));
+    }
+
+    /// Set what [`RemoteStore::target`] answers (another folder, for a
+    /// test of a start against a different target).
+    pub fn set_target(&self, target: &str) {
+        target.clone_into(&mut self.target.lock().unwrap());
+    }
+
+    /// While `refuse`, every write is refused as with wrong credentials.
+    pub fn refuse_writes(&self, refuse: bool) {
+        self.refuse_writes.store(refuse, Ordering::SeqCst);
+    }
+
+    /// While `ignore`, a replace or delete expecting an old version is
+    /// applied anyway, as a store that does not honour preconditions.
+    pub fn ignore_preconditions(&self, ignore: bool) {
+        self.ignore_preconditions.store(ignore, Ordering::SeqCst);
+    }
+
+    /// Forget the change feed so far: every token given out has expired.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn expire_changes(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.changes_floor = st.changes.len();
+        self.persist(&st, None).unwrap();
+    }
+
+    /// Someone deletes the file at `path` in the store (to the trash).
+    /// Returns whether there was one.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn remove(&self, path: &Key) -> bool {
+        self.mutate(path, |f| f.deleted = true)
+    }
+
+    /// Someone moves the file at `path` out of the mirrored folder.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn move_out(&self, path: &Key) -> bool {
+        self.mutate(path, |f| f.outside = true)
+    }
+
+    /// Someone renames or moves the file at `path` to `to`, inside the
+    /// folder. Adds no version.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn rename_direct(&self, path: &Key, to: &str) -> bool {
+        let to = to.to_owned();
+        self.mutate(path, move |f| f.path.clone_from(&to))
+    }
+
+    /// Someone makes a document of the store's own format (`kind`) at `path`.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn create_native(&self, path: &Key, kind: &str) {
+        let mut st = self.state.lock().unwrap();
+        let id = new_file(&mut st, path);
+        if let Some(f) = st.files.get_mut(&id) {
+            f.native = Some(kind.to_owned());
+        }
+        st.changes.push(id);
+        self.persist(&st, None).unwrap();
+    }
+
+    fn mutate(&self, path: &Key, change: impl FnOnce(&mut FakeFile)) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(id) = find_by_path(&st, path) else {
+            return false;
+        };
+        if let Some(f) = st.files.get_mut(&id) {
+            change(f);
+        }
+        st.changes.push(id);
+        self.persist(&st, None).unwrap();
+        true
     }
 
     /// A store whose files and versions live in `dir` (created if missing), so
@@ -466,11 +594,28 @@ impl FakeRemoteStore {
     /// Start a write: count it, check reachability, land earlier late
     /// commits, wait at a hold, and take the queued fault. `Err` means the
     /// write is refused before anything is applied.
-    async fn begin_write(&self) -> Result<WriteMode> {
+    async fn begin_write(&self, key: &Key) -> Result<WriteMode> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.check_reachable()?;
+        if self.refuse_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "fake remote store: write refused (403)",
+            )));
+        }
+        if let Some(why) = self.halted.lock().unwrap().as_ref() {
+            return Err(StoreError::Unavailable(format!(
+                "fake remote store: writes are stopped until an operator clears them: {why}"
+            )));
+        }
         self.land_late();
-        self.wait_at(HoldPoint::BeforeApply).await;
+        // A hold stops page writes; the mirror's own files (its ownership
+        // marker and start probe, `escurel-*`) pass, so a process can start
+        // and be stopped at a page write.
+        let own = key.path().starts_with("escurel-");
+        if !own {
+            self.wait_at(HoldPoint::BeforeApply).await;
+        }
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
             Some(FakeFault::Unavailable) => Err(StoreError::Unavailable(
@@ -495,7 +640,9 @@ impl FakeRemoteStore {
 
     /// Finish an applied write: hold if asked, then lose the reply if asked.
     async fn end_write(&self, meta: RemoteMeta, lose_reply: bool) -> Result<RemoteMeta> {
-        self.wait_at(HoldPoint::AfterApply).await;
+        if !meta.file.key.path().starts_with("escurel-") {
+            self.wait_at(HoldPoint::AfterApply).await;
+        }
         if lose_reply {
             return Err(StoreError::Unavailable(
                 "fake remote store: the reply was lost".to_owned(),
@@ -520,7 +667,7 @@ impl FakeRemoteStore {
 
     fn file(&self, st: &FakeState, file: &RemoteRef) -> Result<FakeFile> {
         match st.files.get(&file.id) {
-            Some(f) if !f.deleted => Ok(f.clone()),
+            Some(f) if !f.deleted && !f.outside && f.native.is_none() => Ok(f.clone()),
             _ => Err(StoreError::NotFound(file.key.clone())),
         }
     }
@@ -535,7 +682,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn find_by_path(st: &FakeState, path: &Key) -> Option<String> {
     st.files
         .iter()
-        .find(|(_, f)| !f.deleted && f.tenant == path.tenant() && f.path == path.path())
+        .find(|(_, f)| {
+            !f.deleted && !f.outside && f.tenant == path.tenant() && f.path == path.path()
+        })
         .map(|(id, _)| id.clone())
 }
 
@@ -549,6 +698,8 @@ fn new_file(st: &mut FakeState, path: &Key) -> String {
             path: path.path().to_owned(),
             versions: Vec::new(),
             deleted: false,
+            outside: false,
+            native: None,
         },
     );
     id
@@ -583,7 +734,20 @@ fn append_version(
         editor,
     };
     f.versions.push(v.clone());
-    meta_of(f, id, &v)
+    let meta = meta_of(f, id, &v);
+    st.changes.push(id.to_owned());
+    meta
+}
+
+fn entry_of(id: &str, f: &FakeFile) -> RemoteEntry {
+    RemoteEntry {
+        id: id.to_owned(),
+        path: (!f.deleted && !f.outside).then(|| f.path.clone()),
+        kind: match &f.native {
+            Some(kind) => EntryKind::Native(kind.clone()),
+            None => EntryKind::File,
+        },
+    }
 }
 
 #[async_trait]
@@ -597,12 +761,15 @@ impl RemoteStore for FakeRemoteStore {
         let st = self.state.lock().unwrap();
         Ok(find_by_path(&st, path).and_then(|id| {
             let f = &st.files[&id];
+            if f.native.is_some() {
+                return None;
+            }
             f.versions.last().map(|v| meta_of(f, &id, v))
         }))
     }
 
     async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta> {
-        let mode = self.begin_write().await?;
+        let mode = self.begin_write(path).await?;
         if matches!(mode, WriteMode::Late) {
             return self.defer(LateWrite::Create {
                 path: path.clone(),
@@ -630,7 +797,7 @@ impl RemoteStore for FakeRemoteStore {
         body: Bytes,
         expected: &RemoteVersion,
     ) -> Result<RemoteMeta> {
-        let mode = self.begin_write().await?;
+        let mode = self.begin_write(&file.key).await?;
         if matches!(mode, WriteMode::Late) {
             return self.defer(LateWrite::Replace {
                 file: file.clone(),
@@ -644,11 +811,31 @@ impl RemoteStore for FakeRemoteStore {
             let mut st = self.state.lock().unwrap();
             let f = self.file(&st, file)?;
             let head = f.versions.last().map(|v| v.version.as_str());
-            if refused || head != Some(expected.as_str()) {
+            let honoured = !self.ignore_preconditions.load(Ordering::SeqCst);
+            if refused || (honoured && head != Some(expected.as_str())) {
                 return Err(StoreError::Changed(file.key.clone()));
             }
+            let slipped = self.slip.lock().unwrap().take().map(|(b, editor)| {
+                let m = append_version(&mut st, &file.id, &b, editor);
+                (m, b)
+            });
             let meta = append_version(&mut st, &file.id, &body, Some(self.service_editor.clone()));
+            if let Some((m, b)) = &slipped {
+                self.persist(&st, Some((&m.sha256, b)))?;
+            }
             self.persist(&st, Some((&meta.sha256, &body)))?;
+            if let Some((m, _)) = slipped {
+                let why = format!(
+                    "version {} of file {} slipped in before our write {}",
+                    m.version, file.id, meta.version
+                );
+                *self.halted.lock().unwrap() = Some(why);
+                return Err(StoreError::Slipped {
+                    key: file.key.clone(),
+                    ours: Box::new(meta),
+                    slipped: vec![m],
+                });
+            }
             meta
         };
         self.end_write(meta, lose_reply).await
@@ -691,7 +878,7 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn delete(&self, file: &RemoteRef, expected: &RemoteVersion) -> Result<()> {
-        let mode = self.begin_write().await?;
+        let mode = self.begin_write(&file.key).await?;
         // A late delete is not modelled: nothing writes deletes yet.
         let refused = matches!(mode, WriteMode::RefusePrecondition);
         let lose_reply = matches!(mode, WriteMode::LoseReply | WriteMode::Late);
@@ -704,9 +891,87 @@ impl RemoteStore for FakeRemoteStore {
             }
             let meta = meta_of(&f, &file.id, head);
             st.files.get_mut(&file.id).expect("exists").deleted = true;
+            st.changes.push(file.id.clone());
             self.persist(&st, None)?;
             meta
         };
         self.end_write(meta, lose_reply).await.map(|_| ())
+    }
+
+    fn target(&self) -> String {
+        self.target.lock().unwrap().clone()
+    }
+
+    async fn change_token(&self) -> Result<String> {
+        self.begin_read().await?;
+        Ok(self.state.lock().unwrap().changes.len().to_string())
+    }
+
+    async fn changes(&self, token: &str) -> Result<ChangesSince> {
+        self.begin_read().await?;
+        let st = self.state.lock().unwrap();
+        let Some(from) = token
+            .parse::<usize>()
+            .ok()
+            .filter(|from| *from >= st.changes_floor && *from <= st.changes.len())
+        else {
+            return Ok(ChangesSince::Expired);
+        };
+        let entries = st.changes[from..]
+            .iter()
+            .filter_map(|id| st.files.get(id).map(|f| entry_of(id, f)))
+            .collect();
+        Ok(ChangesSince::Changes(Changes {
+            entries,
+            token: st.changes.len().to_string(),
+        }))
+    }
+
+    async fn list_folder(&self) -> Result<Vec<RemoteEntry>> {
+        self.begin_read().await?;
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .files
+            .iter()
+            .filter(|(_, f)| !f.deleted && !f.outside)
+            .map(|(id, f)| entry_of(id, f))
+            .collect())
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Option<RemoteEntry>> {
+        self.begin_read().await?;
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .files
+            .get(id)
+            .filter(|f| !f.deleted)
+            .map(|f| entry_of(id, f)))
+    }
+
+    async fn rename(&self, file: &RemoteRef, to: &Key) -> Result<()> {
+        let mode = self.begin_write(&file.key).await?;
+        let mut st = self.state.lock().unwrap();
+        self.file(&st, file)?;
+        if matches!(mode, WriteMode::RefusePrecondition) || find_by_path(&st, to).is_some() {
+            return Err(StoreError::Changed(to.clone()));
+        }
+        if let Some(f) = st.files.get_mut(&file.id) {
+            to.path().clone_into(&mut f.path);
+        }
+        st.changes.push(file.id.clone());
+        self.persist(&st, None)?;
+        Ok(())
+    }
+
+    fn halted(&self) -> Option<String> {
+        self.halted.lock().unwrap().clone()
+    }
+
+    fn halt(&self, why: String) {
+        *self.halted.lock().unwrap() = Some(why);
+    }
+
+    fn clear_halt(&self) -> bool {
+        self.halted.lock().unwrap().take().is_some()
     }
 }

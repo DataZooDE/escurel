@@ -32,7 +32,10 @@ pub use fs::FsStore;
 #[cfg(feature = "gcs")]
 pub use gcs::{GcsStore, GcsStoreConfig};
 pub use key::{Key, KeyError};
-pub use remote::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion};
+pub use remote::{
+    Changes, ChangesSince, EntryKind, RemoteEntry, RemoteFile, RemoteMeta, RemoteRef, RemoteStore,
+    RemoteVersion,
+};
 pub use retry::{RetryPolicy, RetryingStore};
 #[cfg(feature = "s3")]
 pub use s3::{S3Store, S3StoreConfig};
@@ -87,6 +90,29 @@ pub enum StoreError {
         "{0:?} is mirrored to a remote store; this operation does not write it through the mirror"
     )]
     Unsequenced(Key),
+    /// A replace landed as `ours`, but the store's version history shows
+    /// other versions (`slipped`) between the expected version and ours: the
+    /// store did not honour the precondition. Nothing is lost (those
+    /// versions are in the history), but they were never seen by whoever
+    /// wrote ours, so the caller records them as a direct edit. A client
+    /// that answers this also stops every further write until an operator
+    /// clears it ([`crate::RemoteStore::clear_halt`]).
+    #[error(
+        "{key:?}: a version slipped in before our write; the store did not honour the precondition"
+    )]
+    Slipped {
+        key: Key,
+        /// Our write, the file's newest version.
+        ours: Box<crate::RemoteMeta>,
+        /// The unexplained versions before ours, oldest first.
+        slipped: Vec<crate::RemoteMeta>,
+    },
+    /// The page cannot be held in the remote store's form (the mirror's
+    /// codec refused it, e.g. a page without front matter where the store
+    /// holds the fields in a block). Nothing was written. Permanent for the
+    /// same bytes.
+    #[error("the page cannot be held in the remote store: {0}")]
+    Codec(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

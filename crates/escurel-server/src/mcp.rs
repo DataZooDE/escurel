@@ -80,6 +80,7 @@ mod tool_output;
 mod tools_progress;
 mod tools_runtimes;
 mod tools_status;
+mod tools_store;
 mod tools_tool_calls;
 mod tools_transcript;
 mod tools_usage;
@@ -99,6 +100,7 @@ use tools_lineage::*;
 use tools_progress::*;
 use tools_read::*;
 use tools_status::*;
+use tools_store::*;
 pub(crate) use tools_write::{chat_message_to_json, event_to_json};
 
 /// The `search` tool for the WS live-search subscription (#355): same
@@ -1781,6 +1783,16 @@ async fn dispatch_tools_call(
         // Admin-gated ops tools (mirror the documented MCP admin
         // surface; delegate to the same logic as EscurelAdmin gRPC).
         "admin_quota" => tool_admin_quota(state, tenant_id, params.arguments),
+        // The remote store mirror's operator tools (admin).
+        "store_status" => tool_store_status(state),
+        "store_sync" => tool_store_sync(state).await,
+        "store_resume" => tool_store_resume(state),
+        "store_restore_page" => {
+            tool_store_restore_page(state, indexer, subject, params.arguments).await
+        }
+        "store_adopt" => tool_store_adopt(state, indexer).await,
+        "store_take_over" => tool_store_take_over(state, params.arguments).await,
+        "store_detach" => tool_store_detach(state, params.arguments).await,
         "admin_audit" => tool_admin_audit(indexer, params.arguments).await,
         "admin_index_query" => tool_admin_index_query(indexer, params.arguments).await,
         "admin_delete_chat_history" => {
@@ -3306,4 +3318,12 @@ mod run_hint_tests {
         assert_eq!(hint("a\"b"), "", "a quote would break the structured line");
         assert_eq!(run_id_hint(&HeaderMap::new()), "");
     }
+}
+
+/// [`tools_write::write_error`] as its wire JSON, for unit tests elsewhere in
+/// the crate.
+#[cfg(test)]
+pub(crate) fn write_error_for_tests(tool: &str, e: &escurel_index::IndexerError) -> Value {
+    let err = tools_write::write_error(tool, e);
+    serde_json::json!({ "code": err.code, "message": err.message, "data": err.data })
 }

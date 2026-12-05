@@ -38,4 +38,4 @@ key: value
 
 &nbsp;
 
-Last line without a trailing blank. Edited in Google Docs.
+Last line without a trailing blank. Edited in the web editor.
