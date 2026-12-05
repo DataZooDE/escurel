@@ -657,3 +657,13 @@ async fn exactly_one_way_to_sign_in_must_be_configured() {
     neither.credentials.private_key_file = std::path::PathBuf::new();
     assert!(GraphStore::new(neither).is_err());
 }
+
+#[tokio::test]
+async fn a_folder_that_does_not_exist_yet_lists_as_empty() {
+    // Measured on a real library: `children` of a missing folder is 404
+    // itemNotFound. A first start in a fresh folder must find it empty.
+    let (graph, store, _dir) = setup().await;
+    graph.strict_folders(true);
+    assert!(graph.folders().is_empty());
+    assert_eq!(store.list_folder().await.unwrap(), Vec::new());
+}

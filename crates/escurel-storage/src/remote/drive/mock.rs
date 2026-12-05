@@ -611,6 +611,14 @@ async fn handle(
         Some(MockFault::Hang(d)) => tokio::time::sleep(d).await,
         _ => {}
     }
+    // The service's front end refuses a POST, PUT or PATCH that names no
+    // length (measured: `411 Length Required` on a body-less trash call).
+    if matches!(method.as_str(), "POST" | "PUT" | "PATCH")
+        && !headers.contains_key("content-length")
+        && !headers.contains_key("transfer-encoding")
+    {
+        return error(StatusCode::LENGTH_REQUIRED, "lengthRequired");
+    }
     let q = query(uri);
     let all_drives = q.get("supportsAllDrives").map(String::as_str) == Some("true");
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();

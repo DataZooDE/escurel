@@ -1014,8 +1014,12 @@ the last sync and its report, and a pause.
 drive API base, the key file's `token_uri`, the Graph and login URLs, a
 Graph upload URL) must be `https` (plain `http` only to a loopback test
 server), and a private key file readable by other users is refused (mode
-600). Graph `delta` replies carry no `parentReference.path`: a changed
-file is read by id for its path, and the folder is listed by `children`.
+600). Graph `delta` replies may leave `parentReference.path` out (a live
+library measured on 2026-12-05 did carry it): a changed file without one is
+read by id for its path, and the folder is listed by `children`; a folder
+that does not exist yet lists as empty (Graph answers 404). The shared-drive
+client sends `Content-Length: 0` on its body-less `trash` call (the service
+answers 411 otherwise).
 The fenced-fields codec compares an indented code block byte for byte.
 
 **Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against

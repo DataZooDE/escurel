@@ -1389,6 +1389,12 @@ impl RemoteStore for GraphStore {
             let mut url = format!("{}/children", self.by_path(&segments));
             loop {
                 let reply = self.get(&url).await?;
+                // A folder that does not exist yet (nothing was ever put
+                // in it, measured: 404 itemNotFound) holds nothing; a
+                // sub-folder removed while it was listed, likewise.
+                if reply.status.as_u16() == 404 {
+                    break;
+                }
                 if reply.status.as_u16() != 200 {
                     return Err(self.unexpected("list the folder", &reply));
                 }

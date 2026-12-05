@@ -863,6 +863,14 @@ async fn by_path(
                     sub.insert(f[prefix.len()..].to_owned());
                 }
             }
+            // A folder nothing was ever put in does not exist: 404, as the
+            // real service answers (with strict folders).
+            let exists = !value.is_empty()
+                || !sub.is_empty()
+                || inner.folders.iter().any(|f| f.eq_ignore_ascii_case(full));
+            if !exists && s.strict_folders.load(Ordering::SeqCst) {
+                return reply(404, json!({ "error": { "code": "itemNotFound" } }));
+            }
             for dir in sub {
                 value.push(
                     json!({ "id": format!("folder:{full}/{dir}"), "name": dir, "folder": {} }),

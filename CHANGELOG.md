@@ -55,6 +55,11 @@ Added:
   as a direct edit and remote writes stay halted until `store_resume`. Before, recovery took the slipped
   version for someone else's edit and abandoned our landed write.
 - **Graph client**: `GraphStore::delta_path_counts` counts change-feed items with and without a parent path.
+- **Measured against the live stores (2026-12-05)**: the shared drive answers `411 Length Required` to the v2
+  `trash` POST without a body, so every delete (and the start probe) failed; it now sends `Content-Length: 0`
+  (the mock refuses a length-less POST, PUT or PATCH). Graph answers `404 itemNotFound` when listing a folder
+  that does not exist yet; the client now lists it as empty, so a first start in a fresh folder works. Graph
+  `delta` on a folder did carry `parentReference.path` in this library; reading by id stays the fallback.
 - **Graph client secret sign-in**: `ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE` (mode 600, read at each sign-in,
   never logged) instead of the certificate and key; exactly one of the two must be configured. A certificate is
   recommended for production.

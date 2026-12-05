@@ -1392,6 +1392,9 @@ impl RemoteStore for DriveStore {
                     c.post(&url)
                         .query(&[("supportsAllDrives", "true"), ("fields", "id")])
                         .header(reqwest::header::IF_MATCH, v.etag.as_str())
+                        // No body, but a length: the service answers
+                        // `411 Length Required` to a POST without one.
+                        .header(reqwest::header::CONTENT_LENGTH, "0")
                 })
                 .await?;
             if reply.status == StatusCode::PRECONDITION_FAILED {
