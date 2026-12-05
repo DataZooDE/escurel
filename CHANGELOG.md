@@ -73,6 +73,14 @@ Added:
   fence no longer waits for its own write gate when a mirror is configured, and publishes its review events
   after releasing the gate. The fake remote store's hanging reads go on when the hang is cleared.
 
+- **Remote store mirror: fourth review findings.** `WorkingCopy::decide` answers `Decided::Recorded` or
+  `Decided::Conflict { status }`; only a verified conflict lets recovery finalise past an unrecorded draft
+  decision. An operational failure of the decision keeps the journal entry (with its reviewer and reason) and
+  the page reserved, and the next recovery records it. A late landing whose abandoned entry a concurrent
+  recovery expired between the check under the gate and the move out of `abandoned` releases its page instead
+  of holding it for a row that is gone (the move reports whether it updated a row). New test step
+  `MirrorStep::LateLandingTaken`.
+
 Changed:
 - **A remote store mirror needs a token verifier and an enforced write ACL.** `ESCUREL_MIRROR_REMOTE` is
   refused at start without `ESCUREL_AUTH_OIDC_ISSUER` or with `ESCUREL_WRITE_ACL` other than `enforce`.

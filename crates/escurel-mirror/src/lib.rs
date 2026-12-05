@@ -107,6 +107,9 @@ pub enum MirrorStep {
     /// The working copy holds the new bytes; the draft decision and the
     /// ledger do not yet.
     WorkingCopyApplied,
+    /// Recovery took the page for an abandoned entry's late landing, under
+    /// the gate; the entry is not yet moved out of `Abandoned`.
+    LateLandingTaken,
 }
 
 impl MirrorStep {
@@ -116,15 +119,21 @@ impl MirrorStep {
             Self::Reserved => "after-reserve",
             Self::RemoteDone => "after-remote",
             Self::WorkingCopyApplied => "after-working-copy",
+            Self::LateLandingTaken => "after-late-take",
         }
     }
 
     /// The step named by [`Self::as_str`].
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Reserved, Self::RemoteDone, Self::WorkingCopyApplied]
-            .into_iter()
-            .find(|step| step.as_str() == s)
+        [
+            Self::Reserved,
+            Self::RemoteDone,
+            Self::WorkingCopyApplied,
+            Self::LateLandingTaken,
+        ]
+        .into_iter()
+        .find(|step| step.as_str() == s)
     }
 }
 
@@ -135,6 +144,18 @@ pub type StepHook =
 
 /// The error type a [`WorkingCopy`] answers.
 pub type WorkingCopyError = Box<dyn std::error::Error + Send + Sync>;
+
+/// What [`WorkingCopy::decide`] found. An operational failure (the working
+/// copy's database, for example) is not one of these: it is the call's
+/// `Err`, and the decision is tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decided {
+    /// The decision is recorded, now or earlier, or there is none to record.
+    Recorded,
+    /// A verified conflict: the draft was closed another way (`status`), so
+    /// its decision can never be recorded. Trying again does not help.
+    Conflict { status: String },
+}
 
 /// The working copy's side of the finalise step.
 #[async_trait]
@@ -153,11 +174,13 @@ pub trait WorkingCopy: Send + Sync {
     /// Record the draft decision `entry` carries (`draft_id`, `draft_sha256`,
     /// `reviewer`, `reason`, `operation`), after [`Self::apply`] and before
     /// the journal entry is closed. Called only for an entry with a draft.
-    /// Idempotent: recovery may call it for a decision already recorded. The
-    /// default records nothing.
-    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+    /// Idempotent: recovery may call it for a decision already recorded.
+    /// Answers [`Decided::Conflict`] only for a verified conflict, and `Err`
+    /// for any failure that may pass (recovery then keeps the journal entry
+    /// and tries again). The default records nothing.
+    async fn decide(&self, entry: &JournalEntry) -> Result<Decided, WorkingCopyError> {
         let _ = entry;
-        Ok(())
+        Ok(Decided::Recorded)
     }
 
     /// Whether the draft `draft_id` is still open, so that a write may still
@@ -943,11 +966,13 @@ impl Mirror {
     /// ledger, the journal. The head of `later`, if any, was saved as an
     /// observation before the gate was taken ([`Self::observe`]).
     ///
-    /// A draft decision that cannot be recorded (the draft was closed another
-    /// way meanwhile) fails the online write (`online`), which then answers
-    /// an error and hands the entry to recovery. Recovery records the
-    /// conflict in the log and finalises: the bytes are in the remote store
-    /// already, and holding the page would not undo them.
+    /// A draft decision that conflicts ([`Decided::Conflict`]: the draft was
+    /// closed another way meanwhile) fails the online write (`online`), which
+    /// then answers an error and hands the entry to recovery. Recovery
+    /// records the conflict in the log and finalises: the bytes are in the
+    /// remote store already, and holding the page would not undo them. A
+    /// decision that fails operationally (`Err`) fails both: the journal
+    /// entry stays with its reviewer and reason, and recovery tries again.
     async fn finalise_entry(
         &self,
         entry: &JournalEntry,
@@ -969,15 +994,24 @@ impl Mirror {
         .await
         .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         self.step(MirrorStep::WorkingCopyApplied).await;
-        if entry.draft_id.is_some()
-            && let Err(e) = wc.decide(entry).await
-        {
-            let e =
-                MirrorError::WorkingCopy(format!("the draft decision could not be recorded: {e}"));
-            if online {
-                return Err(e);
+        if entry.draft_id.is_some() {
+            match wc.decide(entry).await {
+                Ok(Decided::Recorded) => {}
+                Ok(Decided::Conflict { status }) => {
+                    let e = MirrorError::WorkingCopy(format!(
+                        "the promoted draft is {status}, not open; its promotion landed and needs a decision"
+                    ));
+                    if online {
+                        return Err(e);
+                    }
+                    tracing::error!(page_id = %entry.page_id, draft_id = ?entry.draft_id, error = %e, "mirror recovery: finalised a landed write whose draft decision conflicts");
+                }
+                Err(e) => {
+                    return Err(MirrorError::WorkingCopy(format!(
+                        "the draft decision could not be recorded yet, recovery tries again: {e}"
+                    )));
+                }
             }
-            tracing::error!(page_id = %entry.page_id, draft_id = ?entry.draft_id, error = %e, "mirror recovery: finalised a landed write whose draft decision conflicts");
         }
         let head = later.last().unwrap_or(ours);
         self.db.ledger_upsert(&LedgerEntry {
@@ -1369,8 +1403,11 @@ impl Mirror {
             Ok(Resolution::Ours { ours, later, .. }) => {
                 // A late landing takes the page first, unless another write
                 // holds it; it keeps the page until it is finalised.
-                if abandoned && !self.take_for_late_landing(entry) {
-                    return Ok(());
+                if abandoned {
+                    if !self.take_for_late_landing(entry) {
+                        return Ok(());
+                    }
+                    self.step(MirrorStep::LateLandingTaken).await;
                 }
                 if !self.ledger_admits(entry, &ours).map_err(let_go)? {
                     // A newer state was accepted since: finalising would move
@@ -1386,14 +1423,24 @@ impl Mirror {
                 }
                 if abandoned {
                     // Durably out of `Abandoned` before anything else can
-                    // fail: an entry that holds its page never expires.
-                    self.db
+                    // fail: an entry that holds its page never expires. The
+                    // expiry does not take the gate, so a concurrent
+                    // recovery may have deleted the row since it was checked
+                    // above: then nothing is left to finalise, and the page
+                    // is let go rather than held for a row that is gone.
+                    let moved = self
+                        .db
                         .journal_set_stage(
                             entry.entry_id,
                             Stage::RemoteDone,
                             Some((&ours.file.id, &ours.version)),
                         )
                         .map_err(let_go)?;
+                    if !moved {
+                        tracing::warn!(page_id = %entry.page_id, entry_id = entry.entry_id, "mirror recovery: an abandoned entry expired before its late landing was finalised; the page is let go");
+                        self.release(entry);
+                        return Ok(());
+                    }
                 }
                 let finalised = match observed {
                     Ok(()) => self.finalise_entry(entry, &ours, &later, wc, false).await,

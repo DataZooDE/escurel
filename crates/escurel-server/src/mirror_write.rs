@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use escurel_index::{Indexer, IndexerError, PreparedPage};
 use escurel_mirror::{
-    JournalEntry, Mirror, MirrorError, Operation, WorkingCopy, WorkingCopyError, WriteRequest,
+    Decided, JournalEntry, Mirror, MirrorError, Operation, WorkingCopy, WorkingCopyError,
+    WriteRequest,
 };
 use escurel_storage::StoreError;
 use tokio::sync::MutexGuard;
@@ -73,27 +74,28 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
     /// recovery can run it again (a draft already closed as promoted is
     /// fine); `promote_draft` closes the same draft after the write and finds
     /// it closed. A draft closed any other way (discarded) while its
-    /// promotion landed is an error: the online write is not answered as a
-    /// clean promotion; recovery then finalises the landed bytes and logs the
-    /// conflict.
-    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+    /// promotion landed is a [`Decided::Conflict`]: the online write is not
+    /// answered as a clean promotion; recovery then finalises the landed
+    /// bytes and logs the conflict. A failing indexer call is an `Err`:
+    /// recovery keeps the journal entry and tries again.
+    async fn decide(&self, entry: &JournalEntry) -> Result<Decided, WorkingCopyError> {
         let Some(draft_id) = entry.draft_id.as_deref() else {
-            return Ok(());
+            return Ok(Decided::Recorded);
         };
         if !matches!(
             entry.operation,
             Operation::Accept | Operation::AcceptWithChanges
         ) {
-            return Ok(());
+            return Ok(Decided::Recorded);
         }
         let Some(draft) = self.indexer.get_draft(draft_id).await? else {
             tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the accepted draft is gone; nothing to close");
-            return Ok(());
+            return Ok(Decided::Recorded);
         };
         match draft.status.as_str() {
             "open" => {}
-            PROMOTED => return Ok(()),
-            other => return Err(draft_conflict(draft_id, &entry.page_id, other)),
+            PROMOTED => return Ok(Decided::Recorded),
+            other => return Ok(draft_conflict(draft_id, &entry.page_id, other)),
         }
         if entry
             .draft_sha256
@@ -101,7 +103,7 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             .is_some_and(|sha| sha != draft.content_sha256)
         {
             tracing::warn!(draft_id, page_id = %entry.page_id, "mirror: the draft changed after it was accepted; left as it is");
-            return Ok(());
+            return Ok(Decided::Recorded);
         }
         let closed = self
             .indexer
@@ -119,10 +121,10 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 .await?
                 .map_or_else(|| "gone".to_owned(), |d| d.status);
             if now != PROMOTED {
-                return Err(draft_conflict(draft_id, &entry.page_id, &now));
+                return Ok(draft_conflict(draft_id, &entry.page_id, &now));
             }
         }
-        Ok(())
+        Ok(Decided::Recorded)
     }
 
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
@@ -135,14 +137,16 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
 }
 
 /// A promotion landed for a draft that was closed another way meanwhile.
-fn draft_conflict(draft_id: &str, page_id: &str, status: &str) -> WorkingCopyError {
+fn draft_conflict(draft_id: &str, page_id: &str, status: &str) -> Decided {
     tracing::error!(
         draft_id,
         page_id,
         status,
         "mirror: a promotion landed for a draft that is no longer open"
     );
-    format!("the promoted draft `{draft_id}` is {status}, not open; its promotion landed and needs a decision").into()
+    Decided::Conflict {
+        status: status.to_owned(),
+    }
 }
 
 /// The mirror, when `page_id` is one of its pages.
