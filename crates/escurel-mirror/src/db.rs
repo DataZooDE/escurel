@@ -1,0 +1,463 @@
+//! Ledger and journal: a DuckDB file of their own in the tenant directory.
+//!
+//! They are not in the index (`escurel.duckdb`) because the index is a cache
+//! that can be dropped and rebuilt from the working copy; the ledger and the
+//! journal cannot be rebuilt from anything.
+//!
+//! * **Journal**: one row per write in flight. It is written in the reserve
+//!   step, before the remote call, and holds everything recovery needs to
+//!   finish or abandon the write after a crash: the operation, the full
+//!   canonical bytes, the encoded remote form and its hash, the expected
+//!   remote version, draft, reviewer, reason, editors and the stage.
+//! * **Ledger**: one row per mirrored file: page id, remote id and path, the
+//!   accepted hash and version, the write base (the version the next write
+//!   expects), the observed version and hash, the editors since the accepted
+//!   version and whether that list is complete, the state, and the open store
+//!   proposal.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use duckdb::{Connection, OptionalExt, params};
+use escurel_storage::StoreError;
+use serde::{Deserialize, Serialize};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS journal (
+    entry_id          BIGINT PRIMARY KEY,
+    page_id           VARCHAR NOT NULL,
+    operation         VARCHAR NOT NULL,
+    canonical         BLOB NOT NULL,
+    encoded           BLOB NOT NULL,
+    encoded_sha256    VARCHAR NOT NULL,
+    remote_path       VARCHAR NOT NULL,
+    remote_id         VARCHAR,
+    expected_version  VARCHAR,
+    draft_id          VARCHAR,
+    draft_sha256      VARCHAR,
+    reviewer          VARCHAR,
+    reason            VARCHAR,
+    editors           VARCHAR NOT NULL,
+    principal         VARCHAR,
+    stage             VARCHAR NOT NULL,
+    result_id         VARCHAR,
+    result_version    VARCHAR,
+    created_ms        BIGINT NOT NULL,
+    updated_ms        BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger (
+    page_id           VARCHAR PRIMARY KEY,
+    remote_id         VARCHAR NOT NULL,
+    remote_path       VARCHAR NOT NULL,
+    accepted_sha256   VARCHAR NOT NULL,
+    accepted_version  VARCHAR NOT NULL,
+    write_base        VARCHAR NOT NULL,
+    observed_version  VARCHAR NOT NULL,
+    observed_sha256   VARCHAR NOT NULL,
+    editors           VARCHAR NOT NULL,
+    editors_complete  BOOLEAN NOT NULL,
+    state             VARCHAR NOT NULL,
+    open_proposal     VARCHAR,
+    updated_ms        BIGINT NOT NULL
+);
+";
+
+/// What a journalled write does. The design's full list; this release writes
+/// `create`, `update` and `original`, the others arrive with the operations
+/// that use them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Create,
+    Update,
+    Accept,
+    AcceptWithChanges,
+    Reject,
+    Restore,
+    Archive,
+    Move,
+    Original,
+}
+
+impl Operation {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Accept => "accept",
+            Self::AcceptWithChanges => "accept_with_changes",
+            Self::Reject => "reject",
+            Self::Restore => "restore",
+            Self::Archive => "archive",
+            Self::Move => "move",
+            Self::Original => "original",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "create" => Self::Create,
+            "accept" => Self::Accept,
+            "accept_with_changes" => Self::AcceptWithChanges,
+            "reject" => Self::Reject,
+            "restore" => Self::Restore,
+            "archive" => Self::Archive,
+            "move" => Self::Move,
+            "original" => Self::Original,
+            _ => Self::Update,
+        }
+    }
+}
+
+/// Where a journal entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Reserved; the remote call may or may not have happened.
+    Reserved,
+    /// The remote store confirmed the write; the working copy and the ledger
+    /// may not have it yet.
+    RemoteDone,
+    /// Given up: the remote write did not happen, or was overtaken. Kept for
+    /// a day, so that a late write of these bytes can still be recognised.
+    Abandoned,
+}
+
+impl Stage {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reserved => "reserved",
+            Self::RemoteDone => "remote_done",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "remote_done" => Self::RemoteDone,
+            "abandoned" => Self::Abandoned,
+            _ => Self::Reserved,
+        }
+    }
+}
+
+/// One journal row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub entry_id: i64,
+    pub page_id: String,
+    pub operation: Operation,
+    pub canonical: Vec<u8>,
+    pub encoded: Vec<u8>,
+    pub encoded_sha256: String,
+    pub remote_path: String,
+    /// `None` for a create: the file has no id before it exists.
+    pub remote_id: Option<String>,
+    /// `None` for a create: the write expects no file at the path.
+    pub expected_version: Option<String>,
+    pub draft_id: Option<String>,
+    pub draft_sha256: Option<String>,
+    pub reviewer: Option<String>,
+    pub reason: Option<String>,
+    pub editors: Vec<String>,
+    /// The verified writer the working copy records.
+    pub principal: Option<String>,
+    pub stage: Stage,
+    pub result_id: Option<String>,
+    pub result_version: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// The state of a mirrored file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileState {
+    /// The remote store holds the accepted version.
+    InStep,
+    /// The remote store holds a later version nobody accepted yet.
+    Edited,
+    /// The remote file cannot be read as a page.
+    Problem,
+    /// The remote file is gone.
+    Missing,
+}
+
+impl FileState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InStep => "in_step",
+            Self::Edited => "edited",
+            Self::Problem => "problem",
+            Self::Missing => "missing",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "edited" => Self::Edited,
+            "problem" => Self::Problem,
+            "missing" => Self::Missing,
+            _ => Self::InStep,
+        }
+    }
+}
+
+/// One ledger row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub page_id: String,
+    pub remote_id: String,
+    pub remote_path: String,
+    /// SHA-256 of the accepted canonical bytes (what the working copy holds).
+    pub accepted_sha256: String,
+    pub accepted_version: String,
+    /// The version the next write expects. Advances when only formatting
+    /// changed in the remote store; the accepted version does not.
+    pub write_base: String,
+    pub observed_version: String,
+    /// SHA-256 of the observed remote bytes.
+    pub observed_sha256: String,
+    /// Editors of the versions after the accepted one.
+    pub editors: Vec<String>,
+    /// `true` only if every one of those versions was read with an author.
+    pub editors_complete: bool,
+    pub state: FileState,
+    pub open_proposal: Option<String>,
+    pub updated_ms: i64,
+}
+
+pub(crate) struct MirrorDb {
+    conn: Mutex<Connection>,
+}
+
+fn db_err(e: duckdb::Error) -> StoreError {
+    StoreError::Io(std::io::Error::other(format!("mirror ledger: {e}")))
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn editors_json(editors: &[String]) -> String {
+    serde_json::to_string(editors).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn editors_parse(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+const JOURNAL_COLUMNS: &str = "entry_id, page_id, operation, canonical, encoded, encoded_sha256, \
+     remote_path, remote_id, expected_version, draft_id, draft_sha256, reviewer, reason, editors, \
+     principal, stage, result_id, result_version, created_ms, updated_ms";
+
+fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
+    Ok(JournalEntry {
+        entry_id: row.get(0)?,
+        page_id: row.get(1)?,
+        operation: Operation::parse(&row.get::<_, String>(2)?),
+        canonical: row.get(3)?,
+        encoded: row.get(4)?,
+        encoded_sha256: row.get(5)?,
+        remote_path: row.get(6)?,
+        remote_id: row.get(7)?,
+        expected_version: row.get(8)?,
+        draft_id: row.get(9)?,
+        draft_sha256: row.get(10)?,
+        reviewer: row.get(11)?,
+        reason: row.get(12)?,
+        editors: editors_parse(&row.get::<_, String>(13)?),
+        principal: row.get(14)?,
+        stage: Stage::parse(&row.get::<_, String>(15)?),
+        result_id: row.get(16)?,
+        result_version: row.get(17)?,
+        created_ms: row.get(18)?,
+        updated_ms: row.get(19)?,
+    })
+}
+
+const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
+     write_base, observed_version, observed_sha256, editors, editors_complete, state, \
+     open_proposal, updated_ms";
+
+fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
+    Ok(LedgerEntry {
+        page_id: row.get(0)?,
+        remote_id: row.get(1)?,
+        remote_path: row.get(2)?,
+        accepted_sha256: row.get(3)?,
+        accepted_version: row.get(4)?,
+        write_base: row.get(5)?,
+        observed_version: row.get(6)?,
+        observed_sha256: row.get(7)?,
+        editors: editors_parse(&row.get::<_, String>(8)?),
+        editors_complete: row.get(9)?,
+        state: FileState::parse(&row.get::<_, String>(10)?),
+        open_proposal: row.get(11)?,
+        updated_ms: row.get(12)?,
+    })
+}
+
+impl MirrorDb {
+    pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(db_err)?;
+        conn.execute_batch(SCHEMA).map_err(db_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Insert a new entry; its `entry_id` is assigned here and returned.
+    pub(crate) fn journal_insert(&self, e: &JournalEntry) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        let next: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(entry_id), 0) + 1 FROM journal",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        conn.execute(
+            &format!(
+                "INSERT INTO journal ({JOURNAL_COLUMNS}) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            params![
+                next,
+                e.page_id,
+                e.operation.as_str(),
+                e.canonical,
+                e.encoded,
+                e.encoded_sha256,
+                e.remote_path,
+                e.remote_id,
+                e.expected_version,
+                e.draft_id,
+                e.draft_sha256,
+                e.reviewer,
+                e.reason,
+                editors_json(&e.editors),
+                e.principal,
+                e.stage.as_str(),
+                e.result_id,
+                e.result_version,
+                e.created_ms,
+                e.updated_ms,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(next)
+    }
+
+    pub(crate) fn journal_set_stage(
+        &self,
+        entry_id: i64,
+        stage: Stage,
+        result: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
+        self.conn()
+            .execute(
+                "UPDATE journal SET stage = ?, result_id = COALESCE(?, result_id), \
+                 result_version = COALESCE(?, result_version), updated_ms = ? WHERE entry_id = ?",
+                params![
+                    stage.as_str(),
+                    result.map(|r| r.0),
+                    result.map(|r| r.1),
+                    now_ms(),
+                    entry_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn journal_delete(&self, entry_id: i64) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM journal WHERE entry_id = ?", params![entry_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Every entry, oldest first.
+    pub(crate) fn journal_all(&self) -> Result<Vec<JournalEntry>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {JOURNAL_COLUMNS} FROM journal ORDER BY entry_id"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], journal_row).map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// Drop abandoned entries older than `cutoff_ms`.
+    pub(crate) fn journal_expire(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        self.conn()
+            .execute(
+                "DELETE FROM journal WHERE stage = 'abandoned' AND updated_ms < ?",
+                params![cutoff_ms],
+            )
+            .map_err(db_err)
+    }
+
+    pub(crate) fn ledger_get(&self, page_id: &str) -> Result<Option<LedgerEntry>, StoreError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {LEDGER_COLUMNS} FROM ledger WHERE page_id = ?"),
+                params![page_id],
+                ledger_row,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub(crate) fn ledger_all(&self) -> Result<Vec<LedgerEntry>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {LEDGER_COLUMNS} FROM ledger ORDER BY page_id"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], ledger_row).map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    pub(crate) fn ledger_upsert(&self, e: &LedgerEntry) -> Result<(), StoreError> {
+        self.conn()
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO ledger ({LEDGER_COLUMNS}) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                params![
+                    e.page_id,
+                    e.remote_id,
+                    e.remote_path,
+                    e.accepted_sha256,
+                    e.accepted_version,
+                    e.write_base,
+                    e.observed_version,
+                    e.observed_sha256,
+                    editors_json(&e.editors),
+                    e.editors_complete,
+                    e.state.as_str(),
+                    e.open_proposal,
+                    e.updated_ms,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+}

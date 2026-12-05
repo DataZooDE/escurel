@@ -1188,8 +1188,12 @@ pub(super) async fn tool_promote_draft(
         .map(escurel_index::drafts::content_hash);
     let moved =
         escurel_index::drafts::base_moved(head_sha.as_deref(), draft.base_sha256.as_deref());
+    // A page mirrored to a remote store is never merged on `base_version`: the
+    // remote write must be the bytes the reviewer accepted, against the page
+    // the draft was based on, so an older draft is out of date, not merged.
+    let mirrored = crate::mirror_write::mirror_for(state, &draft.target_page_id).is_some();
     match (&draft.base_version, moved) {
-        (Some(version), true) => {
+        (Some(version), true) if !mirrored => {
             write_args["base_version"] = json!(version);
         }
         _ => {

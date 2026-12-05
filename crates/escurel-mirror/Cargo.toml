@@ -1,0 +1,32 @@
+[package]
+name = "escurel-mirror"
+description = "Mirror of a tenant's accepted pages to a remote store: write sequence, journal, ledger, observations."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+# The ledger and journal are a DuckDB file of their own in the tenant
+# directory (not the index, which can be dropped and rebuilt). Same
+# precompiled libduckdb as escurel-index (see `.cargo/config.toml`).
+duckdb = { version = "1", default-features = false }
+escurel-storage = { path = "../escurel-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

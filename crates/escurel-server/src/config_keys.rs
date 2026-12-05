@@ -108,6 +108,30 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "`fs`, `s3`, `gcs` or `duckvfs`",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_REMOTE",
+        component: "Server",
+        default: "—",
+        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index and `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_KINDS",
+        component: "Server",
+        default: "—",
+        doc: "comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE`",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_FAKE_DIR",
+        component: "Server",
+        default: "—",
+        doc: "directory holding the fake remote store's files and versions (`ESCUREL_MIRROR_REMOTE=fake`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_FAKE_HOLD",
+        component: "Server",
+        default: "—",
+        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`) after writing `held-<step>` into the fake's directory",
+    },
+    ConfigKey {
         name: "ESCUREL_STORAGE_DUCKVFS_ROOT",
         component: "Server",
         default: "—",

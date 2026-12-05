@@ -84,6 +84,7 @@ escurel-auth = { path = "../escurel-auth" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-mirror = { path = "../escurel-mirror" }
 escurel-md = { path = "../escurel-md" }
 escurel-obs = { path = "../escurel-obs" }
 escurel-quota = { path = "../escurel-quota" }
@@ -118,6 +119,7 @@ escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }
 escurel-storage = { path = "../escurel-storage" }
 # Key material held until it is parsed (the Okta service app's private key).

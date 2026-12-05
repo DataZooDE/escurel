@@ -2633,7 +2633,7 @@ async fn tool_close_session(
                 }
                 return Ok(held);
             }
-            let _gate = state.update_page_gate.lock().await;
+            let gate = state.update_page_gate.lock().await;
             // The page must still be what the session started from. Decided
             // under the gate, so no write can land between this check and the
             // write-through below. A refusal leaves the session OPEN, as the
@@ -2678,9 +2678,16 @@ async fn tool_close_session(
             // session is the page's last writer. Per-op authorship stays in
             // `crdt_ops.principal`, which is what tells you the other
             // people whose edits are in this body.
-            ix.update_page_as(&page_id, &body, tools_write::stamped_principal(subject))
-                .await
-                .map_err(|e| tools_write::write_error("close_session write-through", &e))?;
+            let (_gate, written) = crate::mirror_write::write_page(
+                state,
+                ix,
+                gate,
+                &page_id,
+                &body,
+                tools_write::stamped_principal(subject),
+            )
+            .await;
+            written.map_err(|e| tools_write::write_error("close_session write-through", &e))?;
         }
     }
 

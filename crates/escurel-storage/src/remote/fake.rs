@@ -1,0 +1,527 @@
+//! An in-process [`RemoteStore`] with versions, for tests.
+//!
+//! It behaves like a remote store that other people edit as well:
+//!
+//! * every file keeps all of its versions, numbered per file;
+//! * [`RemoteStore::replace`] and [`RemoteStore::delete`] honour the expected
+//!   version, [`RemoteStore::create`] refuses an existing path;
+//! * [`FakeRemoteStore::edit`] saves a version the way a person in the store's
+//!   own editor would (a *direct edit*);
+//! * faults are queued per write: a refused precondition, an unreachable store,
+//!   throttling, and a **lost reply** (the write is applied, the caller is told
+//!   the store is unavailable);
+//! * a write can be **held** before or after it is applied, so a test can act
+//!   while it is in flight, or kill the process at that point.
+//!
+//! [`FakeRemoteStore::open_dir`] keeps the state in a directory, so that a
+//! second process (or a restarted one) sees the same files and versions. That
+//! is what the `kill -9` tests of the mirror use.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+use super::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion, sha256_hex};
+use crate::{Key, Result, StoreError};
+
+/// What the next write answers instead of (or in addition to) applying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeFault {
+    /// The precondition fails; nothing is written.
+    Changed,
+    /// The store cannot be reached; nothing is written.
+    Unavailable,
+    /// The store refuses for now (rate limit); nothing is written.
+    Throttled,
+    /// The write is applied, but the reply never arrives: the caller sees
+    /// [`StoreError::Unavailable`].
+    LoseReply,
+}
+
+/// Where a held write waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldPoint {
+    /// Before anything is written.
+    BeforeApply,
+    /// After the write is applied, before the reply.
+    AfterApply,
+}
+
+impl HoldPoint {
+    /// The name used in marker files and settings.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeApply => "remote-before-apply",
+            Self::AfterApply => "remote-after-apply",
+        }
+    }
+}
+
+/// A test's handle on a held write.
+#[derive(Clone)]
+pub struct HoldHandle {
+    arrived: Arc<Notify>,
+    arrived_flag: Arc<AtomicBool>,
+    release: Arc<Notify>,
+}
+
+impl HoldHandle {
+    /// Wait until a write reached the hold point.
+    pub async fn arrived(&self) {
+        loop {
+            let notified = self.arrived.notified();
+            if self.arrived_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Let the held write continue.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+enum Hold {
+    /// Wait for [`HoldHandle::release`].
+    Handle(HoldPoint, HoldHandle),
+    /// Write a marker file, then wait forever: the test kills the process.
+    Park(HoldPoint, PathBuf),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FakeVersion {
+    version: String,
+    sha256: String,
+    editor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FakeFile {
+    tenant: String,
+    path: String,
+    versions: Vec<FakeVersion>,
+    deleted: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FakeState {
+    next_id: u64,
+    /// By file id.
+    files: BTreeMap<String, FakeFile>,
+    /// Bodies by SHA-256 (in memory; on disk under `bodies/`).
+    #[serde(skip)]
+    bodies: BTreeMap<String, Bytes>,
+}
+
+/// See the module documentation.
+pub struct FakeRemoteStore {
+    state: Mutex<FakeState>,
+    dir: Option<PathBuf>,
+    faults: Mutex<VecDeque<FakeFault>>,
+    hold: Mutex<Option<Hold>>,
+    reachable: AtomicBool,
+    writes: AtomicUsize,
+    /// The editor the gateway's own writes are attributed to.
+    service_editor: String,
+}
+
+impl Default for FakeRemoteStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeRemoteStore {
+    /// An empty store in memory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(FakeState::default()),
+            dir: None,
+            faults: Mutex::new(VecDeque::new()),
+            hold: Mutex::new(None),
+            reachable: AtomicBool::new(true),
+            writes: AtomicUsize::new(0),
+            service_editor: "service".to_owned(),
+        }
+    }
+
+    /// A store whose files and versions live in `dir` (created if missing), so
+    /// another process sees them.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be created or its state file cannot be read.
+    pub fn open_dir(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        std::fs::create_dir_all(dir.join("bodies"))?;
+        let mut state = match std::fs::read(dir.join("state.json")) {
+            Ok(raw) => serde_json::from_slice::<FakeState>(&raw)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FakeState::default(),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in std::fs::read_dir(dir.join("bodies"))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            state
+                .bodies
+                .insert(name, Bytes::from(std::fs::read(entry.path())?));
+        }
+        let mut store = Self::new();
+        store.state = Mutex::new(state);
+        store.dir = Some(dir);
+        Ok(store)
+    }
+
+    /// Queue a fault for the next write (create, replace or delete).
+    pub fn push_fault(&self, fault: FakeFault) {
+        self.faults.lock().unwrap().push_back(fault);
+    }
+
+    /// While `false`, every call answers [`StoreError::Unavailable`].
+    pub fn set_reachable(&self, reachable: bool) {
+        self.reachable.store(reachable, Ordering::SeqCst);
+    }
+
+    /// Hold the next write at `point` until the returned handle releases it.
+    #[must_use]
+    pub fn hold_next(&self, point: HoldPoint) -> HoldHandle {
+        let handle = HoldHandle {
+            arrived: Arc::new(Notify::new()),
+            arrived_flag: Arc::new(AtomicBool::new(false)),
+            release: Arc::new(Notify::new()),
+        };
+        *self.hold.lock().unwrap() = Some(Hold::Handle(point, handle.clone()));
+        handle
+    }
+
+    /// Hold every write at `point` forever, after writing the file `marker`.
+    /// For a test that kills the process while the write is in flight.
+    pub fn park_at(&self, point: HoldPoint, marker: PathBuf) {
+        *self.hold.lock().unwrap() = Some(Hold::Park(point, marker));
+    }
+
+    /// Drop any hold set by [`Self::hold_next`] or [`Self::park_at`].
+    pub fn clear_hold(&self) {
+        *self.hold.lock().unwrap() = None;
+    }
+
+    /// How many writes (create, replace, delete) reached the store, faults
+    /// included.
+    #[must_use]
+    pub fn write_calls(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// A direct edit: someone saves `body` at `path` in the store's own
+    /// editor. Creates the file when it does not exist. Returns the new
+    /// version.
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn edit(&self, path: &Key, body: impl Into<Bytes>, editor: Option<&str>) -> RemoteMeta {
+        let body = body.into();
+        let mut st = self.state.lock().unwrap();
+        let id = match find_by_path(&st, path) {
+            Some(id) => id,
+            None => new_file(&mut st, path),
+        };
+        let meta = append_version(&mut st, &id, &body, editor.map(str::to_owned));
+        self.persist(&st, Some((&meta.sha256, &body))).unwrap();
+        meta
+    }
+
+    /// The newest bytes at `path`, if a file is there.
+    #[must_use]
+    pub fn head_body(&self, path: &Key) -> Option<Bytes> {
+        let st = self.state.lock().unwrap();
+        let id = find_by_path(&st, path)?;
+        let v = st.files[&id].versions.last()?;
+        st.bodies.get(&v.sha256).cloned()
+    }
+
+    /// How many versions the file at `path` has (0 when there is none).
+    #[must_use]
+    pub fn version_count(&self, path: &Key) -> usize {
+        let st = self.state.lock().unwrap();
+        find_by_path(&st, path).map_or(0, |id| st.files[&id].versions.len())
+    }
+
+    /// Every live path, sorted.
+    #[must_use]
+    pub fn paths(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<String> = st
+            .files
+            .values()
+            .filter(|f| !f.deleted)
+            .map(|f| f.path.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn check_reachable(&self) -> Result<()> {
+        if self.reachable.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable(
+                "fake remote store: unreachable".to_owned(),
+            ))
+        }
+    }
+
+    async fn wait_at(&self, point: HoldPoint) {
+        let hold = {
+            let mut slot = self.hold.lock().unwrap();
+            match slot.as_ref() {
+                Some(Hold::Handle(p, _)) if *p == point => match slot.take() {
+                    Some(Hold::Handle(_, h)) => Some(Ok(h)),
+                    _ => None,
+                },
+                Some(Hold::Park(p, marker)) if *p == point => Some(Err(marker.clone())),
+                _ => None,
+            }
+        };
+        match hold {
+            Some(Ok(h)) => {
+                h.arrived_flag.store(true, Ordering::SeqCst);
+                h.arrived.notify_waiters();
+                h.release.notified().await;
+            }
+            Some(Err(marker)) => {
+                let _ = std::fs::write(&marker, point.as_str());
+                std::future::pending::<()>().await;
+            }
+            None => {}
+        }
+    }
+
+    /// Start a write: count it, check reachability, wait at a hold, and take
+    /// the queued fault. `Err` means the write is refused before anything is
+    /// applied; otherwise `(refuse_precondition, lose_reply)`.
+    async fn begin_write(&self) -> Result<(bool, bool)> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.check_reachable()?;
+        self.wait_at(HoldPoint::BeforeApply).await;
+        let fault = self.faults.lock().unwrap().pop_front();
+        match fault {
+            Some(FakeFault::Unavailable) => Err(StoreError::Unavailable(
+                "fake remote store: injected unavailable".to_owned(),
+            )),
+            Some(FakeFault::Throttled) => Err(StoreError::Unavailable(
+                "fake remote store: throttled (429), retry later".to_owned(),
+            )),
+            Some(FakeFault::Changed) => Ok((true, false)),
+            Some(FakeFault::LoseReply) => Ok((false, true)),
+            None => Ok((false, false)),
+        }
+    }
+
+    /// Finish an applied write: hold if asked, then lose the reply if asked.
+    async fn end_write(&self, meta: RemoteMeta, lose_reply: bool) -> Result<RemoteMeta> {
+        self.wait_at(HoldPoint::AfterApply).await;
+        if lose_reply {
+            return Err(StoreError::Unavailable(
+                "fake remote store: the reply was lost".to_owned(),
+            ));
+        }
+        Ok(meta)
+    }
+
+    fn persist(&self, st: &FakeState, body: Option<(&str, &Bytes)>) -> std::io::Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        if let Some((sha, bytes)) = body {
+            let path = dir.join("bodies").join(sha);
+            if !path.exists() {
+                write_atomic(&path, bytes)?;
+            }
+        }
+        let raw = serde_json::to_vec_pretty(st).map_err(std::io::Error::other)?;
+        write_atomic(&dir.join("state.json"), &raw)
+    }
+
+    fn file(&self, st: &FakeState, file: &RemoteRef) -> Result<FakeFile> {
+        match st.files.get(&file.id) {
+            Some(f) if !f.deleted => Ok(f.clone()),
+            _ => Err(StoreError::NotFound(file.key.clone())),
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+fn find_by_path(st: &FakeState, path: &Key) -> Option<String> {
+    st.files
+        .iter()
+        .find(|(_, f)| !f.deleted && f.tenant == path.tenant() && f.path == path.path())
+        .map(|(id, _)| id.clone())
+}
+
+fn new_file(st: &mut FakeState, path: &Key) -> String {
+    st.next_id += 1;
+    let id = format!("file-{}", st.next_id);
+    st.files.insert(
+        id.clone(),
+        FakeFile {
+            tenant: path.tenant().to_owned(),
+            path: path.path().to_owned(),
+            versions: Vec::new(),
+            deleted: false,
+        },
+    );
+    id
+}
+
+fn meta_of(f: &FakeFile, id: &str, v: &FakeVersion) -> RemoteMeta {
+    RemoteMeta {
+        file: RemoteRef {
+            key: Key::new(f.tenant.clone(), f.path.clone()).expect("stored keys are valid"),
+            id: id.to_owned(),
+        },
+        version: v.version.clone(),
+        sha256: v.sha256.clone(),
+        editor: v.editor.clone(),
+    }
+}
+
+fn append_version(
+    st: &mut FakeState,
+    id: &str,
+    body: &Bytes,
+    editor: Option<String>,
+) -> RemoteMeta {
+    let sha256 = sha256_hex(body);
+    st.bodies.insert(sha256.clone(), body.clone());
+    let f = st.files.get_mut(id).expect("file exists");
+    let v = FakeVersion {
+        version: (f.versions.len() + 1).to_string(),
+        sha256,
+        editor,
+    };
+    f.versions.push(v.clone());
+    meta_of(f, id, &v)
+}
+
+#[async_trait]
+impl RemoteStore for FakeRemoteStore {
+    fn backend(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn stat(&self, path: &Key) -> Result<Option<RemoteMeta>> {
+        self.check_reachable()?;
+        let st = self.state.lock().unwrap();
+        Ok(find_by_path(&st, path).and_then(|id| {
+            let f = &st.files[&id];
+            f.versions.last().map(|v| meta_of(f, &id, v))
+        }))
+    }
+
+    async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta> {
+        let (refused, lose_reply) = self.begin_write().await?;
+        let meta = {
+            let mut st = self.state.lock().unwrap();
+            if refused || find_by_path(&st, path).is_some() {
+                return Err(StoreError::Changed(path.clone()));
+            }
+            let id = new_file(&mut st, path);
+            let meta = append_version(&mut st, &id, &body, Some(self.service_editor.clone()));
+            self.persist(&st, Some((&meta.sha256, &body)))?;
+            meta
+        };
+        self.end_write(meta, lose_reply).await
+    }
+
+    async fn replace(
+        &self,
+        file: &RemoteRef,
+        body: Bytes,
+        expected: &RemoteVersion,
+    ) -> Result<RemoteMeta> {
+        let (refused, lose_reply) = self.begin_write().await?;
+        let meta = {
+            let mut st = self.state.lock().unwrap();
+            let f = self.file(&st, file)?;
+            let head = f.versions.last().map(|v| v.version.as_str());
+            if refused || head != Some(expected.as_str()) {
+                return Err(StoreError::Changed(file.key.clone()));
+            }
+            let meta = append_version(&mut st, &file.id, &body, Some(self.service_editor.clone()));
+            self.persist(&st, Some((&meta.sha256, &body)))?;
+            meta
+        };
+        self.end_write(meta, lose_reply).await
+    }
+
+    async fn read(&self, file: &RemoteRef) -> Result<RemoteFile> {
+        self.check_reachable()?;
+        let st = self.state.lock().unwrap();
+        let f = self.file(&st, file)?;
+        let v = f
+            .versions
+            .last()
+            .ok_or_else(|| StoreError::NotFound(file.key.clone()))?;
+        Ok(RemoteFile {
+            meta: meta_of(&f, &file.id, v),
+            body: st.bodies[&v.sha256].clone(),
+        })
+    }
+
+    async fn versions(&self, file: &RemoteRef) -> Result<Vec<RemoteMeta>> {
+        self.check_reachable()?;
+        let st = self.state.lock().unwrap();
+        let f = self.file(&st, file)?;
+        Ok(f.versions
+            .iter()
+            .map(|v| meta_of(&f, &file.id, v))
+            .collect())
+    }
+
+    async fn read_version(&self, file: &RemoteRef, version: &RemoteVersion) -> Result<Bytes> {
+        self.check_reachable()?;
+        let st = self.state.lock().unwrap();
+        let f = self.file(&st, file)?;
+        let v = f
+            .versions
+            .iter()
+            .find(|v| &v.version == version)
+            .ok_or_else(|| StoreError::NotFound(file.key.clone()))?;
+        Ok(st.bodies[&v.sha256].clone())
+    }
+
+    async fn delete(&self, file: &RemoteRef, expected: &RemoteVersion) -> Result<()> {
+        let (refused, lose_reply) = self.begin_write().await?;
+        let meta = {
+            let mut st = self.state.lock().unwrap();
+            let f = self.file(&st, file)?;
+            let head = f.versions.last().expect("a live file has a version");
+            if refused || &head.version != expected {
+                return Err(StoreError::Changed(file.key.clone()));
+            }
+            let meta = meta_of(&f, &file.id, head);
+            st.files.get_mut(&file.id).expect("exists").deleted = true;
+            self.persist(&st, None)?;
+            meta
+        };
+        self.end_write(meta, lose_reply).await.map(|_| ())
+    }
+}

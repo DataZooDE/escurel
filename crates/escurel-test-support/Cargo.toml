@@ -22,6 +22,7 @@ escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-mirror = { path = "../escurel-mirror" }
 escurel-quota = { path = "../escurel-quota" }
 escurel-server = { path = "../escurel-server", default-features = false, features = ["test-faults"] }
 escurel-storage = { path = "../escurel-storage" }

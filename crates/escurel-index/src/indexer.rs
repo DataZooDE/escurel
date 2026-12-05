@@ -53,6 +53,37 @@ pub const BLOCKS_DENSE_VEC_DIM: usize = 768;
 /// option.
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 60_000;
 
+/// A page write with every check and the embedding done and nothing written:
+/// [`Indexer::prepare_page`] makes one, [`Indexer::apply_prepared`] writes it.
+#[derive(Debug, Clone)]
+pub struct PreparedPage {
+    page_id: String,
+    content: String,
+    frontmatter_json: String,
+    body_hash: String,
+    page_kind_str: &'static str,
+    skill: String,
+    at_ts: Option<String>,
+    scenario: Option<String>,
+    slug: Option<String>,
+    body_text: String,
+    wikilinks: Vec<escurel_md::wikilink::WikilinkParsed>,
+    fm_wikilinks: Vec<(String, escurel_md::wikilink::WikilinkParsed)>,
+    dense_vec: Vec<f32>,
+}
+
+impl PreparedPage {
+    #[must_use]
+    pub fn page_id(&self) -> &str {
+        &self.page_id
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+}
+
 pub struct Indexer {
     pub(crate) store: Arc<dyn LaneStore>,
     pub(crate) embedder: Arc<dyn Embedder>,
@@ -1087,6 +1118,46 @@ impl Indexer {
         Ok(true)
     }
 
+    /// The first half of [`Self::update_page_as`]: the meta-skill guard, parse
+    /// and embedding of `content`, with nothing written. For a caller that has
+    /// to do something between the checks and the write, without holding a
+    /// lock (the remote store mirror). [`Self::apply_prepared`] is the second
+    /// half.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_page_as`] before its lane write.
+    pub async fn prepare_page(
+        &self,
+        page_id: &str,
+        content: &str,
+    ) -> Result<PreparedPage, IndexerError> {
+        let _write = self.write_lock.lock().await;
+        self.prepare_locked(page_id, content).await
+    }
+
+    /// The second half of [`Self::update_page_as`]: the lane write, the index
+    /// transaction and the search-projection refresh, for a page that
+    /// [`Self::prepare_page`] prepared.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_page_as`] from its lane write on.
+    pub async fn apply_prepared(
+        &self,
+        prepared: &PreparedPage,
+        principal: Option<&str>,
+    ) -> Result<(), IndexerError> {
+        {
+            let _write = self.write_lock.lock().await;
+            self.apply_locked(prepared, principal, true).await?;
+        }
+        if let Some(skill) = sql_view_skill_id(&prepared.content) {
+            self.refresh_search_projections_for_skill(&skill).await?;
+        }
+        Ok(())
+    }
+
     /// [`Self::update_page_as`] with the lane write switchable.
     ///
     /// `write_lane = false` is for a caller that has just READ `content` from the lane (a rebuild): the
@@ -1127,6 +1198,19 @@ impl Indexer {
         principal: Option<&str>,
         write_lane: bool,
     ) -> Result<(), IndexerError> {
+        let prepared = self.prepare_locked(page_id, content).await?;
+        self.apply_locked(&prepared, principal, write_lane).await
+    }
+
+    /// Everything of a page write that can refuse the content or fail on a
+    /// remote service, and nothing that changes state: the meta-skill guard,
+    /// parse, the derived row values, the embedding. The caller holds
+    /// `write_lock`.
+    async fn prepare_locked(
+        &self,
+        page_id: &str,
+        content: &str,
+    ) -> Result<PreparedPage, IndexerError> {
         // The mandatory `escurel` meta-skill is protected: a write that
         // drops its skill identity or one of its established sections is
         // rejected (operators may append, never remove). See
@@ -1232,6 +1316,49 @@ impl Indexer {
             });
         }
 
+        Ok(PreparedPage {
+            page_id: page_id.to_owned(),
+            content: content.to_owned(),
+            frontmatter_json,
+            body_hash,
+            page_kind_str,
+            skill,
+            at_ts,
+            scenario,
+            slug,
+            body_text,
+            wikilinks,
+            fm_wikilinks,
+            dense_vec,
+        })
+    }
+
+    /// The state-changing half of a page write: the lane write (when
+    /// `write_lane`), then the index transaction. The caller holds
+    /// `write_lock`.
+    async fn apply_locked(
+        &self,
+        prepared: &PreparedPage,
+        principal: Option<&str>,
+        write_lane: bool,
+    ) -> Result<(), IndexerError> {
+        let PreparedPage {
+            page_id,
+            content,
+            frontmatter_json,
+            body_hash,
+            page_kind_str,
+            skill,
+            at_ts,
+            scenario,
+            slug,
+            body_text,
+            wikilinks,
+            fm_wikilinks,
+            dense_vec,
+        } = prepared;
+        let (page_id, content, page_kind_str) =
+            (page_id.as_str(), content.as_str(), *page_kind_str);
         // Persist the canonical markdown to the LaneStore BEFORE indexing,
         // and only after everything that can refuse the content (parse, the
         // frontmatter conversion, the embed) has succeeded. The lane is the
@@ -1256,10 +1383,10 @@ impl Indexer {
             &tx,
             page_id,
             slug.as_deref(),
-            &skill,
+            skill,
             page_kind_str,
-            &frontmatter_json,
-            &body_hash,
+            frontmatter_json,
+            body_hash,
             at_ts.as_deref(),
             scenario.as_deref(),
             principal,
@@ -1267,7 +1394,7 @@ impl Indexer {
 
         // links: full refresh for this src page.
         tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
-        for wl in &wikilinks {
+        for wl in wikilinks {
             let link_skill = wl.skill.as_deref().unwrap_or("");
             let dst_page = wl.id.as_deref().unwrap_or("");
             if dst_page.is_empty() {
@@ -1290,7 +1417,7 @@ impl Indexer {
         // `src_field` (e.g. `frontmatter.about`). `INSERT OR IGNORE`
         // lets a body link for the same edge win the (PK) row; the edge
         // is reachable from `neighbours` either way.
-        for (field, wl) in &fm_wikilinks {
+        for (field, wl) in fm_wikilinks {
             let link_skill = wl.skill.as_deref().unwrap_or("");
             let dst_page = wl.id.as_deref().unwrap_or("");
             if dst_page.is_empty() {
@@ -1317,16 +1444,16 @@ impl Indexer {
         crate::materialise::replace_blocks(
             &tx,
             page_id,
-            &skill,
+            skill,
             page_kind_str,
             at_ts.as_deref(),
             scenario.as_deref(),
             &[crate::materialise::BlockRow {
                 anchor: "blk-0".to_owned(),
                 ordinal: 0,
-                body: &body_text,
+                body: body_text,
                 context: None,
-                dense_vec: crate::materialise::DenseVecLiteral::from_embedding(&dense_vec),
+                dense_vec: crate::materialise::DenseVecLiteral::from_embedding(dense_vec),
             }],
         )?;
 
