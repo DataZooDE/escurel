@@ -168,11 +168,100 @@ async fn the_attempt_limit_is_honoured_and_the_last_error_is_returned() {
         .expect_err("never recovers");
 
     assert!(err.to_string().contains("temporary Drive API failure"));
+    assert!(
+        matches!(err, StoreError::Unavailable(_)),
+        "a transient failure that outlasts the retry budget is the store being unavailable: {err:?}"
+    );
     assert_eq!(
         flaky.calls.load(Ordering::SeqCst),
         4,
         "exactly `attempts` tries"
     );
+}
+
+#[tokio::test]
+async fn an_unavailable_inner_store_is_retried_like_any_transient_failure() {
+    /// Answers `Unavailable` for its first `fail` writes, then writes.
+    struct Down {
+        inner: FsStore,
+        fail: AtomicUsize,
+    }
+    #[async_trait]
+    impl LaneStore for Down {
+        async fn read(&self, key: &Key) -> Result<Bytes> {
+            self.inner.read(key).await
+        }
+        async fn write(&self, key: &Key, body: Bytes) -> Result<escurel_storage::Version> {
+            if self.fail.load(Ordering::SeqCst) > 0 {
+                self.fail.fetch_sub(1, Ordering::SeqCst);
+                return Err(StoreError::Unavailable("store offline".to_owned()));
+            }
+            self.inner.write(key, body).await
+        }
+        async fn list(&self, prefix: &Key) -> Result<Vec<Key>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &Key) -> Result<()> {
+            self.inner.delete(key).await
+        }
+        fn url(&self, key: &Key) -> Result<Url> {
+            self.inner.url(key)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store = RetryingStore::new(
+        Arc::new(Down {
+            inner: FsStore::new(dir.path().to_path_buf()),
+            fail: AtomicUsize::new(2),
+        }),
+        fast(4),
+    );
+    store
+        .write(&key("markdown/a.md"), Bytes::from_static(b"x"))
+        .await
+        .expect("two refusals, then the store is back");
+}
+
+#[tokio::test]
+async fn a_changed_answer_is_permanent_and_never_retried() {
+    /// Answers every write with a failed precondition.
+    struct Moved {
+        inner: FsStore,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl LaneStore for Moved {
+        async fn read(&self, key: &Key) -> Result<Bytes> {
+            self.inner.read(key).await
+        }
+        async fn write(&self, key: &Key, _body: Bytes) -> Result<escurel_storage::Version> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::Changed(key.clone()))
+        }
+        async fn list(&self, prefix: &Key) -> Result<Vec<Key>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &Key) -> Result<()> {
+            self.inner.delete(key).await
+        }
+        fn url(&self, key: &Key) -> Result<Url> {
+            self.inner.url(key)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let moved = Arc::new(Moved {
+        inner: FsStore::new(dir.path().to_path_buf()),
+        calls: AtomicUsize::new(0),
+    });
+    let store = RetryingStore::new(moved.clone(), fast(4));
+    let err = store
+        .write(&key("markdown/a.md"), Bytes::from_static(b"x"))
+        .await
+        .expect_err("a changed value stays changed");
+    assert!(matches!(err, StoreError::Changed(_)), "{err:?}");
+    assert_eq!(moved.calls.load(Ordering::SeqCst), 1, "one try, no retry");
 }
 
 #[tokio::test]

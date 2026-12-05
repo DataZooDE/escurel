@@ -29,6 +29,7 @@ use escurel_index::Migrator;
 use escurel_test_support::{AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role};
 use loro::{ExportMode, LoroDoc};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
@@ -250,4 +251,119 @@ async fn a_machine_session_commit_on_a_review_skill_becomes_a_draft_not_a_write(
     assert_eq!(page["frontmatter"]["id"], "l1", "{page}");
     let drafts = call_as("list_drafts", json!({})).await;
     assert_eq!(drafts["drafts"].as_array().unwrap().len(), 1, "{drafts}");
+}
+
+/// One genuine Loro op from a new peer that starts from the session's
+/// `snapshot` (as `open_session` hands it out) and appends `text` to the body.
+fn append_op(opened: &Value, text: &str) -> String {
+    let doc = LoroDoc::new();
+    let snapshot = B64
+        .decode(sc(opened)["snapshot"].as_str().expect("snapshot"))
+        .unwrap();
+    doc.import(&snapshot).unwrap();
+    let vv = doc.oplog_vv();
+    let body = doc.get_text("body");
+    body.insert(body.len_unicode(), text).unwrap();
+    doc.commit();
+    B64.encode(doc.export(ExportMode::updates(&vv)).unwrap())
+}
+
+/// A commit must not overwrite a page that another writer changed after the
+/// session opened.
+///
+/// The session edits its own CRDT document; the page itself only changes at
+/// commit, when the merged body is written through. Before this fix the commit
+/// wrote that body without looking at the page, so an `update_page` (or an
+/// accepted draft) that landed while the session was open was silently
+/// replaced. The gateway now records the page's content hash at
+/// `open_session` and refuses the commit with the same `conflict` issue
+/// `update_page` gives for a stale `base_sha256`. The session stays open, so
+/// its owner can still discard it.
+#[tokio::test]
+async fn a_commit_is_refused_when_the_page_changed_since_open() {
+    let h = start().await;
+    let opened = call(&h, "open_session", json!({ "page_id": PAGE })).await;
+    let sid = sc(&opened)["session"].as_str().expect("session").to_owned();
+    let applied = call(
+        &h,
+        "apply_op",
+        json!({ "session": sid, "op": append_op(&opened, "SESSION-TEXT\n") }),
+    )
+    .await;
+    assert!(applied.get("error").is_none(), "{applied}");
+
+    let meanwhile =
+        "---\nkind: instance\nskill: customer\nid: c1\n---\n# Acme\n\nWRITTEN-MEANWHILE.\n";
+    let written = call(
+        &h,
+        "update_page",
+        json!({ "page_id": PAGE, "content": meanwhile }),
+    )
+    .await;
+    assert_eq!(sc(&written)["ok"], true, "{written}");
+
+    let closed = call(
+        &h,
+        "close_session",
+        json!({ "session": sid, "commit": true }),
+    )
+    .await;
+    let out = sc(&closed);
+    assert_eq!(
+        out["ok"], false,
+        "a commit over a moved page must be refused: {closed}"
+    );
+    assert_eq!(out["issues"][0]["code"], "conflict", "{closed}");
+    assert_eq!(out["issues"][0]["location"], "session", "{closed}");
+    let expected_head = format!("{:x}", sha2::Sha256::digest(meanwhile.as_bytes()));
+    assert_eq!(out["head_sha256"], json!(expected_head), "{closed}");
+
+    let ex = call(&h, "expand", json!({ "page_id": PAGE })).await;
+    let body = sc(&ex)["body"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        body.contains("WRITTEN-MEANWHILE") && !body.contains("SESSION-TEXT"),
+        "the other writer's text must survive: {body:?}"
+    );
+
+    // The session is still open, so its owner can discard it.
+    let discarded = call(
+        &h,
+        "close_session",
+        json!({ "session": sid, "commit": false }),
+    )
+    .await;
+    assert!(discarded.get("error").is_none(), "{discarded}");
+}
+
+/// The control: concurrent CRDT edits WITHIN the session are not a conflict.
+/// Two peers' ops merge in the session document, the page did not move, and
+/// the commit lands both.
+#[tokio::test]
+async fn two_peers_editing_inside_one_session_still_commit() {
+    let h = start().await;
+    let opened = call(&h, "open_session", json!({ "page_id": PAGE })).await;
+    let sid = sc(&opened)["session"].as_str().expect("session").to_owned();
+    for text in ["PEER-ONE\n", "PEER-TWO\n"] {
+        let applied = call(
+            &h,
+            "apply_op",
+            json!({ "session": sid, "op": append_op(&opened, text) }),
+        )
+        .await;
+        assert!(applied.get("error").is_none(), "{applied}");
+    }
+    let closed = call(
+        &h,
+        "close_session",
+        json!({ "session": sid, "commit": true }),
+    )
+    .await;
+    assert_eq!(sc(&closed)["ok"], true, "{closed}");
+
+    let ex = call(&h, "expand", json!({ "page_id": PAGE })).await;
+    let body = sc(&ex)["body"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        body.contains("PEER-ONE") && body.contains("PEER-TWO"),
+        "both peers' edits land: {body:?}"
+    );
 }

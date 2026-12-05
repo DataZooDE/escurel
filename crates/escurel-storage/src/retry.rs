@@ -133,9 +133,14 @@ fn has_code(text: &str, code: &str) -> bool {
 }
 
 /// Why `err` is transient, or `None` when it is permanent (or not an I/O error at all).
+///
+/// [`StoreError::Unavailable`] is transient by definition (a wrapped store that already gave up may
+/// still recover); [`StoreError::Changed`] is permanent.
 pub fn transient_reason(err: &StoreError) -> Option<&'static str> {
-    let StoreError::Io(io) = err else {
-        return None;
+    let io = match err {
+        StoreError::Io(io) => io,
+        StoreError::Unavailable(_) => return Some("unavailable"),
+        _ => return None,
     };
     let text = io.to_string().to_ascii_lowercase();
     // Permanent is the default: not found, permission, quota and bad-key errors carry none of these
@@ -151,6 +156,14 @@ pub fn transient_reason(err: &StoreError) -> Option<&'static str> {
 /// `true` when [`transient_reason`] finds one.
 pub fn is_transient(err: &StoreError) -> bool {
     transient_reason(err).is_some()
+}
+
+/// The error a spent retry budget returns: [`StoreError::Unavailable`] carrying the last error's text.
+fn unavailable(err: StoreError) -> StoreError {
+    match err {
+        StoreError::Unavailable(_) => err,
+        other => StoreError::Unavailable(other.to_string()),
+    }
 }
 
 /// A [`LaneStore`] that repeats transient failures of the store it wraps.
@@ -181,12 +194,14 @@ impl RetryingStore {
             let Some(reason) = transient_reason(&err) else {
                 return Err(err);
             };
+            // A transient failure that outlasts the budget is the store being unavailable: typed, so
+            // a caller can tell "try later" from a permanent fault without parsing the text.
             if attempt >= self.policy.attempts {
-                return Err(err);
+                return Err(unavailable(err));
             }
             let wait = self.policy.backoff(attempt + 1);
             if started.elapsed() + wait > self.policy.total {
-                return Err(err);
+                return Err(unavailable(err));
             }
             tracing::warn!(
                 target: "escurel_storage::retry",

@@ -58,6 +58,18 @@ pub enum StoreError {
     BlobTooLarge { limit: u64, actual: u64 },
     #[error("invalid blob id: {0}")]
     InvalidBlobId(String),
+    /// A precondition failed: the value at the key is no longer the version
+    /// the operation was based on. Permanent for that call: the caller has to
+    /// read again and decide again, so it is never retried. No backend
+    /// issues conditional writes yet; the variant exists so that one can
+    /// answer this without it collapsing into [`StoreError::Io`].
+    #[error("changed: {0:?} is no longer at the expected version")]
+    Changed(Key),
+    /// The store could not be reached, or kept failing transiently until the
+    /// retry budget ran out ([`crate::RetryingStore`] answers this). The same
+    /// call may succeed later. The text carries the last underlying error.
+    #[error("store unavailable: {0}")]
+    Unavailable(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

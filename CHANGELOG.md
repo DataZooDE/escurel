@@ -9,6 +9,27 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+Fixed:
+- **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the
+  markdown first and embedded after, so an embedder failure left the lane at the new text and the index at the
+  old one; the retry then met its own bytes and no step re-indexed the page until a rebuild. Parse, validation
+  and embedding now run before the lane write; a failure in them changes nothing. `docs/spec/storage.md`
+  described the opposite order (DuckDB commit before the markdown write) and is corrected.
+- **A retried promotion repairs the index.** When `promote_draft` finds its bytes already in the lane
+  (`already_applied`), it now re-indexes the page if the indexed body hash differs from the lane
+  (`Indexer::reindex_if_stale`) and republishes it to the lake, instead of only closing the draft.
+- **`close_session` no longer overwrites a page that changed while the session was open.** `open_session`
+  records the hash of the page's stored bytes; a commit after another writer changed the page is refused with
+  `update_page`'s stale-base `conflict` shape (`location: "session"`, `head_sha256`, `head_content`) and the
+  session stays open. Concurrent ops inside the session are unaffected; draft sessions carry no base.
+
+Added:
+- **Typed store errors.** `StoreError::Changed` (a precondition failed) and `StoreError::Unavailable`. The
+  retrying store answers `Unavailable` when a transient failure outlasts its budget, and retries an inner
+  `Unavailable`; `Changed` is permanent. Page writes map them to `-32000` with `data.code` `store_changed`
+  (`retryable: false`) and `store_unavailable` (`retryable: true`) instead of an unclassified `-32603`. No store
+  issues conditional writes yet.
+
 ## v2026.11.25.4
 
 Changed:

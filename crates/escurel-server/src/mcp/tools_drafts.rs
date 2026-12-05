@@ -1263,6 +1263,22 @@ pub(super) async fn tool_promote_draft(
             "promote_draft: the write had already landed; completing the \
              decision instead of refusing it"
         );
+        // The landed bytes may never have reached the index: the lane write
+        // and the index transaction are separate steps, and the attempt that
+        // died between them is exactly the one this branch completes. Bring
+        // the index (and the lake copy) up to the lane, or search would serve
+        // the old text until a full rebuild. A no-op when the index already
+        // matches.
+        let reindexed = indexer
+            .reindex_if_stale(
+                &target_page_id,
+                crate::mcp::tools_write::stamped_principal(caller.subject),
+            )
+            .await
+            .map_err(|e| crate::mcp::tools_write::write_error("promote_draft re-index", &e))?;
+        if reindexed {
+            crate::mcp::tools_write::publish_durably(state, indexer, &target_page_id).await?;
+        }
         result = json!({ "ok": true, "already_applied": true });
     }
 

@@ -1774,6 +1774,80 @@ async fn an_interrupted_promotion_completes_instead_of_wedging_the_draft() {
     );
 }
 
+/// An interrupted promotion whose INDEX step never ran is repaired by the
+/// retry, not just closed.
+///
+/// The lane write and the index transaction are two steps. When the process
+/// dies (or the index step fails) between them, the lane holds the draft's
+/// bytes and the index still holds the old text. The retry recognises the
+/// landed write (`already_applied`) and closes the draft; before this fix it
+/// stopped there, so search and `expand` served the old text until a full
+/// rebuild.
+///
+/// The first half is reproduced by writing the draft's bytes into the lane
+/// store directly, which is exactly what a write that died after its lane step
+/// leaves behind.
+#[tokio::test]
+async fn an_interrupted_promotion_re_indexes_a_page_the_index_never_saw() {
+    let p = start().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    let proposed = body("plan", "APPROVED; the lane has it, the index does not.");
+
+    let created = call(
+        &p,
+        &token,
+        "create_draft",
+        json!({
+            "target_page_id": PAGE,
+            "content": &proposed,
+            "base_sha256": sha(BASE),
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], json!(true), "{created}");
+    let draft_id = created["draft"]["draft_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let indexer = p.indexer().expect("the gateway has an indexer");
+    indexer
+        .lane_store()
+        .write(
+            &escurel_storage::Key::new(TENANT, PAGE.to_owned()).unwrap(),
+            bytes::Bytes::from(proposed.clone()),
+        )
+        .await
+        .unwrap();
+    let before = call(&p, &token, "expand", json!({ "page_id": PAGE })).await;
+    assert!(
+        before.to_string().contains("v1 body."),
+        "precondition: the index still serves the old text: {before}"
+    );
+
+    let retry = call(
+        &p,
+        &reviewer(&p),
+        "promote_draft",
+        json!({ "draft_id": &draft_id }),
+    )
+    .await;
+    assert_eq!(retry["ok"], json!(true), "{retry}");
+    assert_eq!(retry["already_applied"], json!(true), "{retry}");
+
+    let after = call(&p, &token, "expand", json!({ "page_id": PAGE })).await;
+    assert!(
+        after
+            .to_string()
+            .contains("APPROVED; the lane has it, the index does not."),
+        "the retry must bring the index up to the landed bytes: {after}"
+    );
+    assert!(
+        !after.to_string().contains("v1 body."),
+        "and the old text must be gone from the index: {after}"
+    );
+}
+
 /// A GENUINE stale base is still a conflict, and the draft still survives it.
 ///
 /// The control for the test above, and the reason that one is allowed to

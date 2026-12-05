@@ -2107,12 +2107,28 @@ async fn tool_open_session(
         None => page_id.clone(),
     };
 
+    // What the commit is conditioned on: the hash of the page bytes this
+    // session starts from (`""` for no page, the sentinel `base_sha256` uses).
+    // A page commit writes the whole merged body, so `close_session` refuses
+    // it when the page moved in between rather than replacing another
+    // writer's change. A draft session commits to the draft row, never the
+    // page, so it carries no condition; nor does a session-only server.
+    let base_sha256 = match (&draft, indexer) {
+        (None, Some(_)) => Some(
+            seed.as_deref()
+                .map(escurel_index::drafts::content_hash)
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    };
+
     let (session_id, head) = sessions
         .open(
             Arc::clone(backend),
             &key,
             guard,
             seed.as_deref(),
+            base_sha256,
             caller.subject,
         )
         .await
@@ -2618,6 +2634,35 @@ async fn tool_close_session(
                 return Ok(held);
             }
             let _gate = state.update_page_gate.lock().await;
+            // The page must still be what the session started from. Decided
+            // under the gate, so no write can land between this check and the
+            // write-through below. A refusal leaves the session OPEN, as the
+            // ACL refusal above does: its owner can still discard it.
+            if let Some(base) = sessions.base_sha256(&a.session) {
+                let current = ix.read_page_markdown(&page_id).await.map_err(|e| {
+                    JsonRpcError::internal(format!("close_session base check: {e}"))
+                })?;
+                let head_sha256 = current
+                    .as_deref()
+                    .map(escurel_index::drafts::content_hash)
+                    .unwrap_or_default();
+                if head_sha256 != base {
+                    return Ok(json!({
+                        "ok": false,
+                        "issues": [{
+                            "severity": "error",
+                            "code": "conflict",
+                            "location": "session",
+                            "message": "the page changed since this session was opened; \
+                                        the commit would replace that change, so it was \
+                                        not written — discard the session (`commit: false`) \
+                                        and reopen it on the current page",
+                        }],
+                        "head_sha256": head_sha256,
+                        "head_content": current,
+                    }));
+                }
+            }
             // A skill page's authority keys, judged on the merged body against the head read under
             // the gate (a held machine commit is a draft).
             tools_write::skill_authority_refusal(
@@ -2635,7 +2680,7 @@ async fn tool_close_session(
             // people whose edits are in this body.
             ix.update_page_as(&page_id, &body, tools_write::stamped_principal(subject))
                 .await
-                .map_err(|e| JsonRpcError::internal(format!("close_session write-through: {e}")))?;
+                .map_err(|e| tools_write::write_error("close_session write-through", &e))?;
         }
     }
 

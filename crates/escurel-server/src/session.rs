@@ -83,6 +83,13 @@ struct Entry {
     /// session id*, and a consultant on another engagement could terminate a
     /// live workshop in a room they have no relationship to.
     opened_by: String,
+    /// SHA-256 of the page's stored bytes when the session opened (`""` when
+    /// no page existed), or `None` for a session whose commit does not write
+    /// the page (a draft session). `close_session` refuses a commit when the
+    /// page no longer hashes to this: another writer changed it while the
+    /// session was open, and writing the session's body would replace that
+    /// change unseen.
+    base_sha256: Option<String>,
     doc: Arc<LiveDoc>,
     // Held for the lifetime of the session; dropped when the
     // entry is removed from the registry.
@@ -203,12 +210,15 @@ impl SessionManager {
     /// nothing about the page yet (#421). Passing `None` keeps the old
     /// behaviour of starting from an empty document, which is correct only for
     /// a page that genuinely has no content.
+    /// `base_sha256` is what the commit is conditioned on (see
+    /// [`Self::base_sha256`]); `None` records no condition.
     pub async fn open(
         &self,
         backend: Arc<dyn CrdtBackend>,
         page_id: &str,
         guard: Option<SessionGuard>,
         seed: Option<&str>,
+        base_sha256: Option<String>,
         opened_by: &str,
     ) -> Result<(String, Version), SessionError> {
         // One session per page (see [`SessionError::AlreadyOpen`]).
@@ -268,6 +278,7 @@ impl SessionManager {
             Entry {
                 page_id: page_id.to_owned(),
                 opened_by: opened_by.to_owned(),
+                base_sha256,
                 doc: Arc::new(doc),
                 _guard: guard,
                 last_activity: std::sync::Mutex::new(Instant::now()),
@@ -379,6 +390,16 @@ impl SessionManager {
         self.entries.get(session_id).map(|e| e.page_id.clone())
     }
 
+    /// The page hash the session's commit is conditioned on: the SHA-256 of
+    /// the page's stored bytes at open (`""` when no page existed). `None`
+    /// for an unknown session or one opened without a condition.
+    #[must_use]
+    pub fn base_sha256(&self, session_id: &str) -> Option<String> {
+        self.entries
+            .get(session_id)
+            .and_then(|e| e.base_sha256.clone())
+    }
+
     /// The verified subject that opened `session_id`, if it is still open.
     #[must_use]
     pub fn opened_by(&self, session_id: &str) -> Option<String> {
@@ -457,7 +478,7 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::new();
         let (sid, _v) = sm
-            .open(b, "page-x", None, None, "test-subject")
+            .open(b, "page-x", None, None, None, "test-subject")
             .await
             .unwrap();
         assert_eq!(sm.page_id_of(&sid).as_deref(), Some("page-x"));
@@ -479,18 +500,18 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::new();
         let (sid_a, _) = sm
-            .open(Arc::clone(&b), "page-x", None, None, "test-subject")
+            .open(Arc::clone(&b), "page-x", None, None, None, "test-subject")
             .await
             .unwrap();
         let err = sm
-            .open(Arc::clone(&b), "page-x", None, None, "test-subject")
+            .open(Arc::clone(&b), "page-x", None, None, None, "test-subject")
             .await
             .unwrap_err();
         assert!(matches!(err, SessionError::AlreadyOpen(_)));
         // After close, a second open is allowed again.
         let _ = sm.close(&sid_a, false).await.unwrap();
         let _ = sm
-            .open(b, "page-x", None, None, "test-subject")
+            .open(b, "page-x", None, None, None, "test-subject")
             .await
             .unwrap();
     }
@@ -506,7 +527,7 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::new();
         let (sid, _v) = sm
-            .open(b, "page-held", None, None, "test-subject")
+            .open(b, "page-held", None, None, None, "test-subject")
             .await
             .unwrap();
 
@@ -533,7 +554,7 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::new();
         let (sid, _) = sm
-            .open(b, "page-content", None, None, "test-subject")
+            .open(b, "page-content", None, None, None, "test-subject")
             .await
             .unwrap();
         // Empty doc → empty content.
@@ -553,7 +574,14 @@ mod tests {
         let sm = SessionManager::with_idle_ttl(Duration::ZERO);
 
         let (sid_a, _) = sm
-            .open(Arc::clone(&b), "page-lock", None, None, "test-subject")
+            .open(
+                Arc::clone(&b),
+                "page-lock",
+                None,
+                None,
+                None,
+                "test-subject",
+            )
             .await
             .unwrap();
         // Simulate a silent transport drop: no close() is called.
@@ -561,7 +589,14 @@ mod tests {
         // A second open on the same page succeeds by evicting the idle
         // predecessor (TTL is zero, so it's immediately idle).
         let (sid_b, _) = sm
-            .open(Arc::clone(&b), "page-lock", None, None, "test-subject")
+            .open(
+                Arc::clone(&b),
+                "page-lock",
+                None,
+                None,
+                None,
+                "test-subject",
+            )
             .await
             .expect("idle session must be evicted, not locked out");
         assert_ne!(sid_a, sid_b, "a new session was minted");
@@ -583,11 +618,18 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::with_idle_ttl(Duration::from_secs(3600));
         let (_sid, _) = sm
-            .open(Arc::clone(&b), "page-busy", None, None, "test-subject")
+            .open(
+                Arc::clone(&b),
+                "page-busy",
+                None,
+                None,
+                None,
+                "test-subject",
+            )
             .await
             .unwrap();
         let err = sm
-            .open(b, "page-busy", None, None, "test-subject")
+            .open(b, "page-busy", None, None, None, "test-subject")
             .await
             .unwrap_err();
         assert!(matches!(err, SessionError::AlreadyOpen(_)), "{err}");
@@ -598,11 +640,11 @@ mod tests {
         let (_dir, b) = backend();
         let sm = SessionManager::with_idle_ttl(Duration::from_secs(3600));
         let (_a, _) = sm
-            .open(Arc::clone(&b), "p1", None, None, "test-subject")
+            .open(Arc::clone(&b), "p1", None, None, None, "test-subject")
             .await
             .unwrap();
         let (_b, _) = sm
-            .open(Arc::clone(&b), "p2", None, None, "test-subject")
+            .open(Arc::clone(&b), "p2", None, None, None, "test-subject")
             .await
             .unwrap();
         assert_eq!(sm.open_count(), 2);
@@ -611,6 +653,9 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(sm.open_count(), 0);
         // Pages are freed → reopen succeeds.
-        let _ = sm.open(b, "p1", None, None, "test-subject").await.unwrap();
+        let _ = sm
+            .open(b, "p1", None, None, None, "test-subject")
+            .await
+            .unwrap();
     }
 }

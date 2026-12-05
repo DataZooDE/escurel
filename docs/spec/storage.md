@@ -210,7 +210,13 @@ Per-tenant write lock held throughout. Steps:
    required-frontmatter check; events get the extra check that
    `at:` parses as RFC 3339).
 4. **Embed** new/changed blocks (candle EmbeddingGemma).
-5. **One DuckDB transaction.** Upsert into `pages`; delete +
+5. **Publish** the markdown via `LaneStore::write`. Only now, after
+   everything that can refuse the content or fail on a remote
+   service (parse, validation, the embedder) has succeeded, so a
+   failure in steps 1-4 leaves both the markdown and the index at
+   the previous version. The markdown is canonical and written
+   first; the index is derived from it.
+6. **One DuckDB transaction.** Upsert into `pages`; delete +
    insert into `links` (with `link_skill` and `link_version`
    populated); delete + insert into `blocks` for changed
    blocks (populating `dense_vec`, `body`, denormalised
@@ -220,11 +226,13 @@ Per-tenant write lock held throughout. Steps:
    (`PRAGMA hnsw_compact_index` or per-row update — see
    "VSS index maintenance" below); refresh the `fts` index
    (`PRAGMA refresh_fts_index('blocks')` per the FTS
-   extension semantics). Commit.
-6. **Publish** the markdown file via `LaneStore::write` —
-   write-then-rename, so the markdown file appears only after
-   the DuckDB commit succeeds. On commit failure the markdown
-   stays at the previous version.
+   extension semantics). Commit. A failure here (or the
+   process dying between steps 5 and 6) leaves the markdown
+   ahead of the index: `rebuild` repairs it, and a writer that
+   retries and finds its bytes already in the lane re-indexes
+   the page when the indexed `body_hash` differs
+   (`Indexer::reindex_if_stale`; `promote_draft` does this on
+   its `already_applied` path).
 7. **Emit issues** (warnings) and return.
 
 ### `rebuild(tenant, scope=None)`
@@ -734,13 +742,14 @@ behaviour).
 
 | failure | recovery |
 |---|---|
-| Process killed mid-write | DuckDB rolls back the transaction; pages, links, blocks (with vss/fts updates), crdt_ops all revert together; markdown file is left at the previous version because the rename happens only after commit |
-| Process killed after DuckDB commit, before markdown rename | audit reports `markdown_not_in_duckdb` for the new page (DuckDB has it, markdown does not yet); rebuild reconciles by re-writing the markdown from the DuckDB row, or admin can re-run `update_page` from a re-submitted source |
+| Process killed or embedder failing before the markdown write | Nothing changed: the markdown and the index stay at the previous version, because parse, validation and embedding all run before the lane write |
+| Process killed mid-transaction | DuckDB rolls back the transaction; pages, links, blocks (with vss/fts updates), crdt_ops all revert together. The markdown already holds the new version (it is written first), so the index is behind it until repaired as in the next row |
+| Process killed after the markdown write, before the DuckDB commit | The lane holds the new markdown, the index the old rows (`body_hash` differs). `rebuild` reconciles from the markdown; a retried write that finds its bytes already in the lane re-indexes the page (`promote_draft`'s `already_applied` path) |
 | Markdown rename(2) crashed mid-write | The pre-existing markdown is intact (`.tmp` orphans cleaned on startup) |
 | External edit mid-session (live mode) | Two-stage reconciler: for cited pages the CRDT snapshot wins; for new or uncited pages the external edit wins |
 | DuckDB file corruption (rare) | Auto-suspend tenant (`status: suspended_corrupt`); admin runs `rebuild --tenant <id>` to recreate from canonical markdown |
 | `vss` or `fts` index corruption | `PRAGMA drop_index` plus rebuild — the index is derivable from `blocks.dense_vec` and `blocks.body` without re-embedding |
-| S3 backend timeout | Local spool under `${ESCUREL_SERVER_DATA_DIR}/spool/<tenant>/` — **host-local, not synced to the LaneStore**; queue flushes on reconnect. On a host recreate the previous host's spool is lost; the markdown source-of-truth is preserved (writes only enter the spool after a successful DuckDB commit per the row above), so recovery is a client re-submit |
+| S3 backend timeout | Local spool under `${ESCUREL_SERVER_DATA_DIR}/spool/<tenant>/` — **host-local, not synced to the LaneStore**; queue flushes on reconnect. On a host recreate the previous host's spool is lost; the markdown source-of-truth is preserved (a failed markdown write leaves the index at the previous version too, because the DuckDB transaction runs only after the markdown write succeeds; a store that stays unreachable through the retry budget answers the write with `store_unavailable`, see `protocol.md` §Error `data`), so recovery is a client re-submit |
 | Cattle node destroyed; `escurel.duckdb` gone; markdown intact on LaneStore | First request to the tenant triggers automatic `rebuild` from canonical markdown on the LaneStore (~32 ms/page; ~32 s for 1000 pages); transparent to agent except for one-time first-request latency |
 
 The two recovery primitives (`audit`, `rebuild`) are the full

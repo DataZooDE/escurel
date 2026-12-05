@@ -1302,7 +1302,7 @@ async fn update_page_checked(
                 "message": reason,
             }],
         })),
-        Err(e) => Err(JsonRpcError::internal(format!("update_page: {e}"))),
+        Err(e) => Err(write_error("update_page", &e)),
     }
 }
 
@@ -1338,7 +1338,7 @@ pub(super) struct MovePageArgs {
 /// or absent (a delete/purge/vacated move source, which correctly
 /// publishes zero rows and removes any stale lake copy) — both are valid
 /// inputs to the scoped publish.
-async fn publish_durably(
+pub(super) async fn publish_durably(
     state: &crate::server::AppState,
     indexer: &Indexer,
     page_id: &str,
@@ -1580,7 +1580,7 @@ pub(super) async fn tool_move_page(
                 "message": reason,
             }],
         })),
-        Err(e) => Err(JsonRpcError::internal(format!("move_page: {e}"))),
+        Err(e) => Err(write_error("move_page", &e)),
     }
 }
 
@@ -1838,7 +1838,7 @@ pub(super) async fn tool_delete_page(
                 "message": reason,
             }],
         })),
-        Err(e) => Err(JsonRpcError::internal(format!("delete_page: {e}"))),
+        Err(e) => Err(write_error("delete_page", &e)),
     }
 }
 
@@ -3786,6 +3786,30 @@ pub(super) fn revision_changed_error(tool: &str, page_id: &str) -> JsonRpcError 
         "{tool}: page `{page_id}` changed since it was read"
     ))
     .with_code("revision_changed", false)
+}
+
+/// A page write's indexer error as a JSON-RPC error.
+///
+/// The lane store's typed answers keep their meaning on the wire instead of
+/// collapsing into an unclassified internal error (`protocol.md` §Error
+/// `data`): `store_changed` (`-32000`, not retryable: the stored value moved
+/// under a conditional write, so read again and decide again) and
+/// `store_unavailable` (`-32000`, retryable: the store could not be reached;
+/// the same call may succeed later). Everything else stays `-32603`.
+pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
+    let (code, retryable) = match e {
+        IndexerError::Store(escurel_storage::StoreError::Changed(_)) => ("store_changed", false),
+        IndexerError::Store(escurel_storage::StoreError::Unavailable(_)) => {
+            ("store_unavailable", true)
+        }
+        _ => return JsonRpcError::internal(format!("{tool}: {e}")),
+    };
+    JsonRpcError {
+        code: -32000,
+        message: format!("{tool}: {e}"),
+        data: None,
+    }
+    .with_code(code, retryable)
 }
 
 /// An undecodable cursor is the caller's mistake (`invalid_params`),
