@@ -427,13 +427,16 @@ impl MirrorDb {
         Ok(next)
     }
 
+    /// Move entry `entry_id` to `stage`. `false` when its row is gone (an
+    /// abandoned entry a concurrent recovery expired, for example).
     pub(crate) fn journal_set_stage(
         &self,
         entry_id: i64,
         stage: Stage,
         result: Option<(&str, &str)>,
-    ) -> Result<(), MirrorError> {
-        self.conn()
+    ) -> Result<bool, MirrorError> {
+        let updated = self
+            .conn()
             .execute(
                 "UPDATE journal SET stage = ?, result_id = COALESCE(?, result_id), \
                  result_version = COALESCE(?, result_version), updated_ms = ? WHERE entry_id = ?",
@@ -446,7 +449,7 @@ impl MirrorDb {
                 ],
             )
             .map_err(db_err)?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     pub(crate) fn journal_delete(&self, entry_id: i64) -> Result<(), MirrorError> {

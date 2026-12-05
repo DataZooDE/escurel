@@ -418,7 +418,11 @@ after the remote write, and `promote_draft` itself finds it closed. A draft
 that was closed another way (discarded) when the promotion lands is a
 conflict: the online write answers an error instead of success, and recovery
 finalises the landed bytes and logs the conflict rather than holding the page.
-The review
+Only a verified conflict counts (`WorkingCopy::decide` answers
+`Decided::Conflict` with the draft's status). A decision that fails
+operationally (the draft table cannot be read or written) is an error in both
+paths: the journal entry stays with its reviewer and reason, the page stays
+reserved for recovery, and the next recovery records the decision. The review
 event and the inbox assignment that follow a promotion stay in
 `promote_draft` and do not run for a promotion that recovery finished.
 
@@ -492,7 +496,12 @@ page before it is finalised and keeps it if finalising fails part-way, so no
 other write can land in between. Right after it takes the page, recovery
 moves the entry out of `abandoned` (to `remote_done`), so an entry that holds
 its page never expires; every other exit releases the page, and expiring an
-abandoned entry releases a page it should still hold. Rejecting or discarding the draft an
+abandoned entry releases a page it should still hold. Expiry does not take
+the gate, and two recoveries can run at once on separate worker threads (the
+sweep's task and the settling before a write of any page, which also expires).
+So a row checked under the gate can still be expired before it is moved: the
+move then updates no row, and the late landing releases the page and stops
+instead of holding it for a row that is gone. Rejecting or discarding the draft an
 abandoned entry carries does not cancel the entry yet: a late landing of
 that entry is still finalised (to be decided with the reject operation). Once the page moved on,
 the version after the expected one is someone else's, and the entry is no

@@ -3,12 +3,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use escurel_mirror::{
-    FileState, JournalEntry, Mirror, MirrorError, MirrorOptions, MirrorScope, MirrorStep,
+    Decided, FileState, JournalEntry, Mirror, MirrorError, MirrorOptions, MirrorScope, MirrorStep,
     Operation, Stage, StepHook, WorkingCopy, WorkingCopyError, WriteRequest,
 };
 use escurel_storage::remote::fake::{FakeFault, FakeRemoteStore, HoldPoint};
@@ -28,10 +30,13 @@ fn remote_key(p: &str) -> Key {
 /// The working copy: a real `FsStore` lane behind the sequencing guard.
 struct Lane {
     store: SequencedLaneStore,
-    /// Draft decisions recorded: `(draft_id, reviewer)`.
-    decided: std::sync::Mutex<Vec<(String, String)>>,
+    /// Draft decisions recorded: `(draft_id, reviewer, reason)`.
+    decided: std::sync::Mutex<Vec<(String, String, String)>>,
     /// Drafts closed another way: their decision cannot be recorded.
     conflicting: std::sync::Mutex<Vec<String>>,
+    /// How many of the next decisions fail operationally (the working
+    /// copy's database, not a conflict).
+    decide_failures: AtomicUsize,
 }
 
 impl Lane {
@@ -43,10 +48,11 @@ impl Lane {
             ),
             decided: std::sync::Mutex::new(Vec::new()),
             conflicting: std::sync::Mutex::new(Vec::new()),
+            decide_failures: AtomicUsize::new(0),
         }
     }
 
-    fn decided(&self) -> Vec<(String, String)> {
+    fn decided(&self) -> Vec<(String, String, String)> {
         self.decided.lock().unwrap().clone()
     }
 
@@ -80,21 +86,31 @@ impl WorkingCopy for Lane {
         Ok(())
     }
 
-    async fn decide(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+    async fn decide(&self, entry: &JournalEntry) -> Result<Decided, WorkingCopyError> {
         let draft_id = entry.draft_id.clone().unwrap_or_default();
         if self.conflicting.lock().unwrap().contains(&draft_id) {
-            return Err(format!("draft {draft_id} is discarded").into());
+            return Ok(Decided::Conflict {
+                status: "discarded".to_owned(),
+            });
+        }
+        if self
+            .decide_failures
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err("the draft table is not reachable".into());
         }
         let decision = (
             entry.draft_id.clone().unwrap_or_default(),
             entry.reviewer.clone().unwrap_or_default(),
+            entry.reason.clone().unwrap_or_default(),
         );
         let mut decided = self.decided.lock().unwrap();
         // Idempotent, like closing a draft that is already closed.
         if !decided.contains(&decision) {
             decided.push(decision);
         }
-        Ok(())
+        Ok(Decided::Recorded)
     }
 
     async fn draft_open(&self, _draft_id: &str) -> Result<bool, WorkingCopyError> {
@@ -183,6 +199,7 @@ impl Fixture {
             draft_id: draft,
             draft_sha256: draft.map(|_| draft_sha.as_str()),
             reviewer: draft.map(|_| "reviewer"),
+            reason: draft.map(|_| "approved"),
             ..WriteRequest::default()
         };
         let (_guard, out) = mirror
@@ -193,6 +210,15 @@ impl Fixture {
             other => StoreError::Io(std::io::Error::other(other.to_string())),
         })
     }
+}
+
+/// The decision `write_draft` journals for `draft`.
+fn decision(draft: &str) -> (String, String, String) {
+    (
+        draft.to_owned(),
+        "reviewer".to_owned(),
+        "approved".to_owned(),
+    )
 }
 
 fn page(text: &str) -> String {
@@ -560,7 +586,7 @@ async fn a_promotion_journals_its_draft_and_records_the_decision_in_finalise() {
     f.write_draft(&m, PAGE, &page("two"), Some("d1"))
         .await
         .unwrap();
-    assert_eq!(f.lane.decided(), [("d1".to_owned(), "reviewer".to_owned())]);
+    assert_eq!(f.lane.decided(), [decision("d1")]);
     assert_settled_at(&f, &m, &page("two")).await;
 }
 
@@ -581,6 +607,32 @@ async fn a_conflicting_draft_decision_fails_the_write_and_recovery_finalises() {
     f.write(&m, PAGE, &page("three")).await.unwrap();
 }
 
+/// A draft decision that fails operationally (the working copy's database,
+/// not a conflict) is retried, never skipped: recovery keeps the journal
+/// entry and the page until the decision is recorded, with the reviewer and
+/// the reason the entry journalled.
+#[tokio::test]
+async fn an_operational_decide_failure_keeps_the_entry_until_the_decision_is_recorded() {
+    let f = Fixture::new();
+    let m = f.mirror();
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    // The online write's decision fails, and so does the first recovery's.
+    f.lane.decide_failures.store(2, SeqCst);
+    let out = f.write_draft(&m, PAGE, &page("two"), Some("d5")).await;
+    assert!(out.is_err(), "{out:?}");
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.pending, [PAGE], "{summary:?}");
+    assert!(summary.finalised.is_empty(), "{summary:?}");
+    let journal = m.journal().unwrap();
+    assert_eq!(journal.len(), 1, "the journal entry stays");
+    assert_eq!(journal[0].draft_id.as_deref(), Some("d5"));
+    assert!(f.lane.decided().is_empty());
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [PAGE], "{summary:?}");
+    assert_eq!(f.lane.decided(), [decision("d5")]);
+    assert_settled_at(&f, &m, &page("two")).await;
+}
+
 #[tokio::test]
 async fn recovery_records_the_draft_decision_of_a_killed_promotion() {
     for crash in [
@@ -590,7 +642,7 @@ async fn recovery_records_the_draft_decision_of_a_killed_promotion() {
     ] {
         let (f, m, s) = crash_and_recover_with(crash, Some("d2"), |_| {}).await;
         assert_eq!(s.finalised, [PAGE]);
-        assert_eq!(f.lane.decided(), [("d2".to_owned(), "reviewer".to_owned())]);
+        assert_eq!(f.lane.decided(), [decision("d2")]);
         assert_settled_at(&f, &m, &page("two")).await;
     }
     // Killed before the remote store applied it: the draft stays undecided.
@@ -1257,6 +1309,68 @@ async fn a_late_landing_that_holds_its_page_never_outlives_its_journal_row() {
     assert_eq!(row.state, FileState::Edited);
     assert_eq!(row.observed_version, "3");
     // The direct edit locks the page (changed); it is not "still unknown".
+    let out = f.write(&m, PAGE, &page("three")).await;
+    assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
+}
+
+/// A concurrent recovery expires an abandoned entry (its expiry does not
+/// take the gate) after another recovery checked the row and took the page
+/// for its late landing, before it moved the entry out of `Abandoned`. The
+/// late landing then finds no row to move: it lets go of the page instead of
+/// holding it for a row that no longer exists, and the page answers like any
+/// other, not "still unknown" until a restart.
+#[tokio::test]
+async fn a_late_landing_whose_row_expires_after_the_take_lets_go_of_its_page() {
+    let f = Arc::new(Fixture::new());
+    let keep = Duration::from_millis(1500);
+    let taken = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let hook: StepHook = {
+        let (taken, go) = (Arc::clone(&taken), Arc::clone(&go));
+        Arc::new(move |step| {
+            let (taken, go) = (Arc::clone(&taken), Arc::clone(&go));
+            Box::pin(async move {
+                if step == MirrorStep::LateLandingTaken {
+                    taken.notify_one();
+                    go.notified().await;
+                }
+            })
+        })
+    };
+    let m = Arc::new(
+        f.mirror_with(MirrorOptions {
+            abandoned_keep: keep,
+            ..no_retry()
+        })
+        .with_hook(hook),
+    );
+    f.write(&m, PAGE, &page("one")).await.unwrap();
+    f.remote.push_fault(FakeFault::CommitLate);
+    assert!(f.write(&m, PAGE, &page("two")).await.is_err());
+    assert_eq!(m.journal().unwrap()[0].stage, Stage::Abandoned);
+    assert_eq!(f.remote.land_late(), 1);
+    // A later version on top, whose bytes cannot be saved: the late
+    // landing's finalise fails after the take.
+    f.remote
+        .edit(&remote_key(REMOTE), page("theirs"), Some("someone"));
+    let observations = m.observations().root().to_path_buf();
+    std::fs::create_dir_all(observations.parent().unwrap()).unwrap();
+    std::fs::write(&observations, b"not a directory").unwrap();
+    // Recovery A lists the entry inside its keep time and stops after the
+    // take, holding the gate.
+    let (f2, m2) = (Arc::clone(&f), Arc::clone(&m));
+    let a = tokio::spawn(async move { m2.recover(f2.lane.as_ref(), &f2.gate).await });
+    taken.notified().await;
+    // Past the keep time, recovery B expires the row without the gate.
+    tokio::time::sleep(keep + Duration::from_millis(200)).await;
+    let summary = m.recover(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(summary.expired, 1, "{summary:?}");
+    assert!(m.journal().unwrap().is_empty());
+    go.notify_one();
+    let summary = a.await.unwrap().unwrap();
+    assert!(summary.pending.is_empty(), "{summary:?}");
+    std::fs::remove_file(&observations).unwrap();
+    // The page is not held for the vanished row.
     let out = f.write(&m, PAGE, &page("three")).await;
     assert!(matches!(out, Err(StoreError::Changed(_))), "{out:?}");
 }
