@@ -744,6 +744,34 @@ pub enum MirrorRemote {
     /// at which every write stops for good after writing a marker file, so a
     /// test can kill the process there.
     Fake { dir: PathBuf, hold: Option<String> },
+    /// A document library reached through Microsoft Graph
+    /// (`ESCUREL_MIRROR_GRAPH_*`; feature `graph-store`).
+    Graph(GraphRemote),
+}
+
+/// The settings of `ESCUREL_MIRROR_REMOTE=graph`. No secret is held here:
+/// the private key stays in its file and is read when the client signs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphRemote {
+    /// Directory (tenant) id, a GUID; also part of every editor identity.
+    pub tenant_id: String,
+    /// The app registration's client id.
+    pub client_id: String,
+    /// The document library's drive id.
+    pub drive_id: String,
+    /// The folder in the drive the pages are mirrored to; `{tenant}` is
+    /// replaced by the escurel tenant.
+    pub folder: String,
+    /// PEM file with the app's certificate.
+    pub certificate_file: PathBuf,
+    /// PEM file with the certificate's private key (may be the same file).
+    pub private_key_file: PathBuf,
+    /// Graph base URL (`ESCUREL_MIRROR_GRAPH_URL`), for tests and other
+    /// clouds; `None`: the public endpoint.
+    pub graph_url: Option<String>,
+    /// Sign-in authority (`ESCUREL_MIRROR_GRAPH_LOGIN_URL`); `None`: the
+    /// public one.
+    pub login_url: Option<String>,
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
@@ -2071,7 +2099,87 @@ fn build_mirror(
             );
             Ok(Arc::new(mirror))
         }
+        MirrorRemote::Graph(graph) => graph_mirror(cfg, graph, tenant_dir, tenant, scope),
     }
+}
+
+/// The mirror of `tenant` over the Graph client. Signs in on first use, not
+/// here: an unreachable store does not stop the start.
+#[cfg(feature = "graph-store")]
+fn graph_mirror(
+    cfg: &MirrorConfig,
+    graph: &GraphRemote,
+    tenant_dir: &std::path::Path,
+    tenant: &str,
+    scope: escurel_mirror::MirrorScope,
+) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
+    use escurel_storage::remote::graph::{GraphCredentials, GraphStore, GraphStoreConfig};
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason,
+    };
+    let folder = graph.folder.replace("{tenant}", tenant);
+    let mut store = GraphStoreConfig::new(
+        GraphCredentials {
+            tenant_id: graph.tenant_id.clone(),
+            client_id: graph.client_id.clone(),
+            certificate_file: graph.certificate_file.clone(),
+            private_key_file: graph.private_key_file.clone(),
+        },
+        graph.drive_id.clone(),
+        folder.clone(),
+    );
+    if let Some(url) = &graph.graph_url {
+        store.graph_url = url.clone();
+    }
+    if let Some(url) = &graph.login_url {
+        store.login_url = url.clone();
+    }
+    store.identity_namespace = cfg.identity_namespace.clone();
+    store.max_read_bytes = cfg.max_file_bytes;
+    let remote = GraphStore::new(store).map_err(|_| refuse("the Graph client cannot be built"))?;
+    let mirror = escurel_mirror::Mirror::open(
+        tenant_dir,
+        tenant,
+        scope,
+        Arc::new(remote),
+        escurel_mirror::MirrorOptions {
+            max_remote_bytes: cfg.max_file_bytes,
+            // The gateway's own writes carry no user id, so they have no
+            // editor anyway; a configured account is honoured as well.
+            service_editor: cfg.service_editor.clone(),
+            identity_namespace: cfg.identity_namespace.clone(),
+            identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
+                &cfg.identity_case_sensitive,
+            ),
+            ..escurel_mirror::MirrorOptions::default()
+        },
+    )
+    .map_err(|_| refuse("the mirror's ledger cannot be opened"))?;
+    tracing::info!(
+        target: "escurel",
+        kinds = ?cfg.kinds,
+        folder = %folder,
+        "mirroring pages to a document library through Microsoft Graph"
+    );
+    Ok(Arc::new(mirror))
+}
+
+/// Refused at configuration already ([`graph_remote`]).
+#[cfg(not(feature = "graph-store"))]
+fn graph_mirror(
+    _cfg: &MirrorConfig,
+    _graph: &GraphRemote,
+    _tenant_dir: &std::path::Path,
+    _tenant: &str,
+    _scope: escurel_mirror::MirrorScope,
+) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+    })
 }
 
 /// The rest of the configuration a remote store mirror depends on.
@@ -2180,11 +2288,8 @@ fn mirror_config(
                 hold,
             }
         }
-        _ => {
-            return Err(refuse(
-                "expected `fake` (the store clients are not built yet)",
-            ));
-        }
+        "graph" => MirrorRemote::Graph(graph_remote(env)?),
+        _ => return Err(refuse("expected `fake` or `graph`")),
     };
     let max_file_bytes =
         match env
@@ -2218,6 +2323,14 @@ fn mirror_config(
         }
         other => other,
     };
+    if matches!(remote, MirrorRemote::Graph(_)) && identity_namespace.is_none() {
+        // Every editor would be nameless: no direct edit could be accepted.
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+            value: String::new(),
+            reason: "required when ESCUREL_MIRROR_REMOTE=graph (editors are named in it)",
+        });
+    }
     let identity_case_sensitive = env
         .get("ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE")
         .unwrap_or_default()
@@ -2233,6 +2346,74 @@ fn mirror_config(
         identity_namespace,
         identity_case_sensitive,
     }))
+}
+
+/// `ESCUREL_MIRROR_GRAPH_*`: every setting present, the tenant a GUID, and
+/// a build that has the client.
+fn graph_remote(env: &dyn EnvSource) -> Result<GraphRemote, ConfigError> {
+    let required = |var: &'static str| {
+        env.get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or(ConfigError::InvalidValue {
+                var,
+                value: String::new(),
+                reason: "required when ESCUREL_MIRROR_REMOTE=graph",
+            })
+    };
+    let optional = |var: &'static str| {
+        env.get(var)
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let tenant_id = required("ESCUREL_MIRROR_GRAPH_TENANT_ID")?;
+    let guid = tenant_id.len() == 36
+        && tenant_id.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if !guid {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_GRAPH_TENANT_ID",
+            value: tenant_id,
+            reason: "expected the directory (tenant) id, a GUID",
+        });
+    }
+    let folder = required("ESCUREL_MIRROR_GRAPH_FOLDER")?
+        .trim_matches('/')
+        .to_owned();
+    if folder.is_empty()
+        || folder
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_GRAPH_FOLDER",
+            value: folder,
+            reason: "expected a folder path like `escurel/{tenant}` (not the drive's root)",
+        });
+    }
+    let graph = GraphRemote {
+        tenant_id,
+        client_id: required("ESCUREL_MIRROR_GRAPH_CLIENT_ID")?,
+        drive_id: required("ESCUREL_MIRROR_GRAPH_DRIVE_ID")?,
+        folder,
+        certificate_file: PathBuf::from(required("ESCUREL_MIRROR_GRAPH_CERT_FILE")?),
+        private_key_file: PathBuf::from(required("ESCUREL_MIRROR_GRAPH_KEY_FILE")?),
+        graph_url: optional("ESCUREL_MIRROR_GRAPH_URL"),
+        login_url: optional("ESCUREL_MIRROR_GRAPH_LOGIN_URL"),
+    };
+    if cfg!(not(feature = "graph-store")) {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_REMOTE",
+            value: "graph".to_owned(),
+            reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+        });
+    }
+    Ok(graph)
 }
 
 fn require_s3(
@@ -4952,7 +5133,138 @@ mod mirror_config_tests {
                 assert_eq!(dir, PathBuf::from("/srv/fake-remote"));
                 assert_eq!(hold.as_deref(), Some("after-reserve"));
             }
+            other => panic!("expected the fake, got {other:?}"),
         }
+    }
+
+    const GRAPH: [(&str, &str); 10] = [
+        ("ESCUREL_MIRROR_REMOTE", "graph"),
+        ("ESCUREL_MIRROR_KINDS", "customer"),
+        ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
+        ("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "store"),
+        (
+            "ESCUREL_MIRROR_GRAPH_TENANT_ID",
+            "0a1b2c3d-0000-4000-8000-00000000000a",
+        ),
+        ("ESCUREL_MIRROR_GRAPH_CLIENT_ID", "client"),
+        ("ESCUREL_MIRROR_GRAPH_DRIVE_ID", "b!drive"),
+        ("ESCUREL_MIRROR_GRAPH_FOLDER", "/escurel/{tenant}/"),
+        ("ESCUREL_MIRROR_GRAPH_CERT_FILE", "/run/secrets/graph.pem"),
+        ("ESCUREL_MIRROR_GRAPH_KEY_FILE", "/run/secrets/graph.pem"),
+    ];
+
+    fn graph_with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        let mut out: Vec<_> = GRAPH
+            .iter()
+            .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+            .copied()
+            .collect();
+        out.extend(extra.iter().filter(|(_, v)| !v.is_empty()).copied());
+        out
+    }
+
+    #[cfg(feature = "graph-store")]
+    #[test]
+    fn the_graph_remote_reads_its_settings() {
+        let m = cfg_from(&graph_with(&[(
+            "ESCUREL_MIRROR_GRAPH_URL",
+            "http://127.0.0.1:9/v1.0/",
+        )]))
+        .unwrap()
+        .mirror
+        .expect("mirror configured");
+        match m.remote {
+            MirrorRemote::Graph(g) => {
+                assert_eq!(g.tenant_id, "0a1b2c3d-0000-4000-8000-00000000000a");
+                assert_eq!(g.folder, "escurel/{tenant}");
+                assert_eq!(g.private_key_file, PathBuf::from("/run/secrets/graph.pem"));
+                assert_eq!(g.graph_url.as_deref(), Some("http://127.0.0.1:9/v1.0"));
+                assert_eq!(g.login_url, None);
+            }
+            other => panic!("expected graph, got {other:?}"),
+        }
+    }
+
+    /// The configured client reaches the drive, folder and sign-in it was
+    /// given: a page written through the mirror lands in the tenant's folder.
+    #[cfg(feature = "graph-store")]
+    #[tokio::test]
+    async fn the_graph_mirror_writes_into_the_configured_folder() {
+        use escurel_storage::remote::graph::mock::{self, MockGraph};
+        let graph = MockGraph::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = graph.config(dir.path());
+        let cfg = MirrorConfig {
+            remote: MirrorRemote::Graph(GraphRemote {
+                tenant_id: mock::TENANT_ID.to_owned(),
+                client_id: mock::CLIENT_ID.to_owned(),
+                drive_id: mock::DRIVE_ID.to_owned(),
+                folder: "escurel/{tenant}".to_owned(),
+                certificate_file: client.credentials.certificate_file.clone(),
+                private_key_file: client.credentials.private_key_file.clone(),
+                graph_url: Some(client.graph_url.clone()),
+                login_url: Some(client.login_url.clone()),
+            }),
+            kinds: vec!["customer".to_owned()],
+            max_file_bytes: escurel_mirror::DEFAULT_MAX_REMOTE_BYTES,
+            service_editor: None,
+            identity_namespace: Some(mock::NAMESPACE.to_owned()),
+            identity_case_sensitive: Vec::new(),
+        };
+        let mirror = build_mirror(&cfg, &dir.path().join("tenant"), "acme").unwrap();
+        assert_eq!(mirror.remote().backend(), "graph");
+        let key = escurel_storage::Key::new("acme", "customer/acme.md").unwrap();
+        let meta = mirror
+            .remote()
+            .create(&key, bytes::Bytes::from_static(b"# Acme\n"))
+            .await
+            .unwrap();
+        assert_eq!(meta.editor, None);
+        assert_eq!(graph.paths(), ["escurel/acme/customer/acme.md"]);
+    }
+
+    #[cfg(not(feature = "graph-store"))]
+    #[test]
+    fn the_graph_remote_is_refused_by_a_build_without_it() {
+        assert_eq!(refused_var(&graph_with(&[])), "ESCUREL_MIRROR_REMOTE");
+    }
+
+    #[test]
+    fn the_graph_remote_refuses_missing_or_malformed_settings() {
+        for var in [
+            "ESCUREL_MIRROR_GRAPH_TENANT_ID",
+            "ESCUREL_MIRROR_GRAPH_CLIENT_ID",
+            "ESCUREL_MIRROR_GRAPH_DRIVE_ID",
+            "ESCUREL_MIRROR_GRAPH_FOLDER",
+            "ESCUREL_MIRROR_GRAPH_CERT_FILE",
+            "ESCUREL_MIRROR_GRAPH_KEY_FILE",
+        ] {
+            assert_eq!(refused_var(&graph_with(&[(var, "")])), var);
+        }
+        assert_eq!(
+            refused_var(&graph_with(&[(
+                "ESCUREL_MIRROR_GRAPH_TENANT_ID",
+                "contoso.example"
+            )])),
+            "ESCUREL_MIRROR_GRAPH_TENANT_ID"
+        );
+        assert_eq!(
+            refused_var(&graph_with(&[("ESCUREL_MIRROR_GRAPH_FOLDER", "a/../b")])),
+            "ESCUREL_MIRROR_GRAPH_FOLDER"
+        );
+        assert_eq!(
+            refused_var(&graph_with(&[("ESCUREL_MIRROR_GRAPH_FOLDER", "/")])),
+            "ESCUREL_MIRROR_GRAPH_FOLDER"
+        );
+    }
+
+    #[cfg(feature = "graph-store")]
+    #[test]
+    fn the_graph_remote_needs_an_identity_namespace() {
+        assert_eq!(
+            refused_var(&graph_with(&[("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "")])),
+            "ESCUREL_MIRROR_IDENTITY_NAMESPACE"
+        );
     }
 
     #[test]

@@ -10,6 +10,13 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 ## Unreleased
 
 Added:
+- **Graph remote store client** (feature `graph-store`, `ESCUREL_MIRROR_REMOTE=graph`, `ESCUREL_MIRROR_GRAPH_*`):
+  the mirror's `RemoteStore` for a document library reached through Microsoft Graph. Certificate sign-in (key read
+  from a file at each sign-in, never logged), conditional writes by upload session with `If-Match: <cTag>`, creates
+  with conflict behaviour `fail`, versions with SHA-256, size and the editor as `<namespace>:<tenant id>:<object id>`,
+  `Retry-After` honoured within a short budget. Tested against an in-process HTTP mock (`remote::graph::mock`,
+  feature `graph-store-mock`), including the mirror's write sequence; a live test is ignored unless
+  `ESCUREL_GRAPH_LIVE_*` is set.
 - **Store proposals.** A direct edit of a mirrored page in the remote store is a draft of `origin: store` (every
   draft now answers `origin`, `member` or `store`; at most one open draft per origin and page), with the edit's
   `editors` (the remote store's account ids of every version since the accepted one) and `editors_complete`.

@@ -28,6 +28,8 @@ use bytes::Bytes;
 use crate::{Key, Result};
 
 pub mod fake;
+#[cfg(feature = "graph-store")]
+pub mod graph;
 
 /// The remote store's version of one file: a cTag, a revision id, a counter.
 /// Opaque; only equality and the order of [`RemoteStore::versions`] matter.
