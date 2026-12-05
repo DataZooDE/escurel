@@ -1,10 +1,12 @@
-//! App-only sign-in with a certificate (OAuth 2.0 client credentials with a
-//! signed JWT assertion), and the cached access token.
+//! App-only sign-in (OAuth 2.0 client credentials) with a certificate (a
+//! signed JWT assertion, recommended for production) or a client secret, and
+//! the cached access token.
 //!
-//! The certificate and its private key are read from files on every token
-//! refresh, so a rotated key is picked up without a restart. Neither the key,
-//! the assertion nor the token is ever logged or put into an error: errors
-//! name the file and what was wrong with it, never its content.
+//! The certificate and its private key, or the secret, are read from files on
+//! every token refresh, so a rotated key or secret is picked up without a
+//! restart. Neither the key, the secret, the assertion nor the token is ever
+//! logged or put into an error: errors name the file and what was wrong with
+//! it, never its content.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +31,27 @@ pub struct GraphCredentials {
     /// PEM file holding the certificate's RSA private key (PKCS#1 or
     /// PKCS#8). Mode 600; read on every refresh, never logged.
     pub private_key_file: PathBuf,
+    /// A file holding the app's client secret (mode 600), instead of the
+    /// certificate: then `certificate_file` and `private_key_file` are
+    /// empty. Exactly one of the two must be configured. A certificate is
+    /// recommended for production (a secret is a password that travels with
+    /// every sign-in).
+    pub client_secret_file: Option<PathBuf>,
+}
+
+impl GraphCredentials {
+    /// Whether exactly one way to sign in is configured.
+    #[must_use]
+    pub fn one_way_to_sign_in(&self) -> bool {
+        let cert = !self.certificate_file.as_os_str().is_empty()
+            && !self.private_key_file.as_os_str().is_empty();
+        let partial_cert = !self.certificate_file.as_os_str().is_empty()
+            || !self.private_key_file.as_os_str().is_empty();
+        match &self.client_secret_file {
+            Some(f) => !f.as_os_str().is_empty() && !partial_cert,
+            None => cert,
+        }
+    }
 }
 
 /// How long an assertion is valid. Short: it is used at once.
@@ -113,17 +136,22 @@ impl TokenSource {
     }
 
     async fn fetch(&self) -> crate::Result<(SecretString, Duration)> {
-        let assertion = self.assertion().await?;
-        let form = [
+        let (proof_key, proof) = match &self.creds.client_secret_file {
+            Some(file) => ("client_secret", self.secret(file).await?),
+            None => ("client_assertion", self.assertion().await?),
+        };
+        let mut form = vec![
             ("client_id", self.creds.client_id.as_str()),
             ("scope", self.scope.as_str()),
             ("grant_type", "client_credentials"),
-            (
+        ];
+        if proof_key == "client_assertion" {
+            form.push((
                 "client_assertion_type",
                 "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            ),
-            ("client_assertion", assertion.expose()),
-        ];
+            ));
+        }
+        form.push((proof_key, proof.expose()));
         let reply = self
             .http
             .post(&self.token_url)
@@ -155,8 +183,25 @@ impl TokenSource {
             )));
         }
         Err(StoreError::Io(std::io::Error::other(format!(
-            "graph sign-in refused: {status} ({code}); check the tenant id, client id and certificate"
+            "graph sign-in refused: {status} ({code}); check the tenant id, client id and {}",
+            if self.creds.client_secret_file.is_some() {
+                "client secret"
+            } else {
+                "certificate"
+            }
         ))))
+    }
+
+    /// The client secret from its file (mode 600), trimmed.
+    async fn secret(&self, file: &std::path::Path) -> crate::Result<SecretString> {
+        crate::remote::check_secret_mode(file)?;
+        let raw = read_file(file, "client secret").await?;
+        let text = String::from_utf8(raw).map_err(|_| bad_file(file, "is not UTF-8 text"))?;
+        let secret = text.trim();
+        if secret.is_empty() {
+            return Err(bad_file(file, "is empty"));
+        }
+        Ok(SecretString::new(secret.to_owned()))
     }
 
     /// The signed client assertion, from the key and certificate files.

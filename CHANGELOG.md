@@ -55,6 +55,13 @@ Added:
   as a direct edit and remote writes stay halted until `store_resume`. Before, recovery took the slipped
   version for someone else's edit and abandoned our landed write.
 - **Graph client**: `GraphStore::delta_path_counts` counts change-feed items with and without a parent path.
+- **Graph client secret sign-in**: `ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE` (mode 600, read at each sign-in,
+  never logged) instead of the certificate and key; exactly one of the two must be configured. A certificate is
+  recommended for production.
+- **Live tests** of both clients cover the change feed, the listing, a lookup and a rename by id; a live start-check
+  test (`crates/escurel-mirror/tests/live_start.rs`) claims, probes and claims again on both stores;
+  `scripts/remote-store-live.sh` runs all of them from `ESCUREL_GRAPH_LIVE_*` / `ESCUREL_DRIVE_LIVE_*` (file
+  paths only, mode 600 checked, nothing echoed). `DriveStore::ensure_folder` makes a scratch folder by path.
 - **Tests**: real `kill -9` rounds for `store_restore_page`, accepting and rejecting an archive proposal,
   accepting and rejecting a proposal for a new object, a slipped write and the start probe
   (`ESCUREL_MIRROR_FAKE_HOLD` also accepts `marker-claimed` and `probe-created`).

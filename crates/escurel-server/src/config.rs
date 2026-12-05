@@ -789,10 +789,17 @@ pub struct GraphRemote {
     /// The folder in the drive the pages are mirrored to; `{tenant}` is
     /// replaced by the escurel tenant.
     pub folder: String,
-    /// PEM file with the app's certificate.
+    /// PEM file with the app's certificate (empty when a client secret is
+    /// configured instead).
     pub certificate_file: PathBuf,
-    /// PEM file with the certificate's private key (may be the same file).
+    /// PEM file with the certificate's private key (may be the same file;
+    /// empty with a client secret).
     pub private_key_file: PathBuf,
+    /// File with the app's client secret
+    /// (`ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE`), instead of the
+    /// certificate. Exactly one of the two; a certificate is recommended
+    /// for production.
+    pub client_secret_file: Option<PathBuf>,
     /// Graph base URL (`ESCUREL_MIRROR_GRAPH_URL`), for tests and other
     /// clouds; `None`: the public endpoint.
     pub graph_url: Option<String>,
@@ -2160,6 +2167,7 @@ fn graph_mirror(
             client_id: graph.client_id.clone(),
             certificate_file: graph.certificate_file.clone(),
             private_key_file: graph.private_key_file.clone(),
+            client_secret_file: graph.client_secret_file.clone(),
         },
         graph.drive_id.clone(),
         folder.clone(),
@@ -2635,13 +2643,39 @@ fn graph_remote(env: &dyn EnvSource) -> Result<GraphRemote, ConfigError> {
             reason: "expected a folder path like `escurel/{tenant}` (not the drive's root)",
         });
     }
+    // Exactly one way to sign in: a certificate and its key (recommended
+    // for production), or a client secret.
+    let client_secret_file = optional("ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE").map(PathBuf::from);
+    let (certificate_file, private_key_file) = match &client_secret_file {
+        Some(_) => {
+            for var in [
+                "ESCUREL_MIRROR_GRAPH_CERT_FILE",
+                "ESCUREL_MIRROR_GRAPH_KEY_FILE",
+            ] {
+                if let Some(value) = optional(var) {
+                    return Err(ConfigError::InvalidValue {
+                        var,
+                        value,
+                        reason: "a client secret file is configured too; configure either the \
+                                 certificate and its key or the client secret, not both",
+                    });
+                }
+            }
+            (PathBuf::new(), PathBuf::new())
+        }
+        None => (
+            PathBuf::from(required("ESCUREL_MIRROR_GRAPH_CERT_FILE")?),
+            PathBuf::from(required("ESCUREL_MIRROR_GRAPH_KEY_FILE")?),
+        ),
+    };
     let graph = GraphRemote {
         tenant_id,
         client_id: required("ESCUREL_MIRROR_GRAPH_CLIENT_ID")?,
         drive_id: required("ESCUREL_MIRROR_GRAPH_DRIVE_ID")?,
         folder,
-        certificate_file: PathBuf::from(required("ESCUREL_MIRROR_GRAPH_CERT_FILE")?),
-        private_key_file: PathBuf::from(required("ESCUREL_MIRROR_GRAPH_KEY_FILE")?),
+        certificate_file,
+        private_key_file,
+        client_secret_file,
         graph_url: optional("ESCUREL_MIRROR_GRAPH_URL"),
         login_url: optional("ESCUREL_MIRROR_GRAPH_LOGIN_URL"),
     };
@@ -5595,6 +5629,7 @@ mod mirror_config_tests {
                 folder: "escurel/{tenant}".to_owned(),
                 certificate_file: client.credentials.certificate_file.clone(),
                 private_key_file: client.credentials.private_key_file.clone(),
+                client_secret_file: None,
                 graph_url: Some(client.graph_url.clone()),
                 login_url: Some(client.login_url.clone()),
             }),
@@ -5617,6 +5652,34 @@ mod mirror_config_tests {
             .unwrap();
         assert_eq!(meta.editor, None);
         assert_eq!(graph.paths(), ["escurel/acme/customer/acme.md"]);
+    }
+
+    #[cfg(feature = "graph-store")]
+    #[test]
+    fn the_graph_remote_signs_in_with_a_certificate_or_a_client_secret_never_both() {
+        let secret_only = graph_with(&[
+            ("ESCUREL_MIRROR_GRAPH_CERT_FILE", ""),
+            ("ESCUREL_MIRROR_GRAPH_KEY_FILE", ""),
+            (
+                "ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE",
+                "/run/secrets/graph-secret",
+            ),
+        ]);
+        match cfg_from(&secret_only).unwrap().mirror.unwrap().remote {
+            MirrorRemote::Graph(g) => {
+                assert_eq!(
+                    g.client_secret_file,
+                    Some(PathBuf::from("/run/secrets/graph-secret"))
+                );
+                assert!(g.certificate_file.as_os_str().is_empty());
+            }
+            other => panic!("expected graph, got {other:?}"),
+        }
+        let both = graph_with(&[(
+            "ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE",
+            "/run/secrets/graph-secret",
+        )]);
+        assert_eq!(refused_var(&both), "ESCUREL_MIRROR_GRAPH_CERT_FILE");
     }
 
     #[cfg(not(feature = "graph-store"))]

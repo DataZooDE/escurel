@@ -596,3 +596,64 @@ async fn the_delta_feed_listing_lookup_and_rename_follow_the_folder() {
         ChangesSince::Expired
     );
 }
+
+#[tokio::test]
+async fn a_client_secret_signs_in_instead_of_the_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = MockGraph::start().await;
+    let store = GraphStore::new(graph.secret_config(dir.path())).unwrap();
+    let made = store
+        .create(&path("customer/acme.md"), Bytes::from_static(b"one"))
+        .await
+        .unwrap();
+    assert_eq!(made.version, "1.0");
+    assert_eq!(graph.token_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_wrong_or_exposed_client_secret_is_refused_without_its_content() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let graph = MockGraph::start().await;
+    let cfg = graph.secret_config(dir.path());
+    let secret = cfg.credentials.client_secret_file.clone().unwrap();
+    // Readable by others: refused before it is read.
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = GraphStore::new(cfg.clone()).unwrap();
+    let err = store
+        .stat(&path("customer/acme.md"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mode 600"), "{err}");
+    assert!(!err.contains("mock-client-secret"), "{err}");
+    // A wrong secret: sign-in refused, the secret not quoted.
+    std::fs::write(&secret, "wrong-secret-value\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = GraphStore::new(cfg).unwrap();
+    let err = store
+        .stat(&path("customer/acme.md"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("client secret"), "{err}");
+    assert!(!err.contains("wrong-secret-value"), "{err}");
+}
+
+#[tokio::test]
+async fn exactly_one_way_to_sign_in_must_be_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = MockGraph::start().await;
+    // Both a certificate and a secret.
+    let mut both = graph.config(dir.path());
+    both.credentials.client_secret_file = graph
+        .secret_config(dir.path())
+        .credentials
+        .client_secret_file;
+    assert!(GraphStore::new(both).is_err());
+    // Neither.
+    let mut neither = graph.config(dir.path());
+    neither.credentials.certificate_file = std::path::PathBuf::new();
+    neither.credentials.private_key_file = std::path::PathBuf::new();
+    assert!(GraphStore::new(neither).is_err());
+}

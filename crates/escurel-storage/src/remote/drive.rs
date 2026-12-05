@@ -748,6 +748,20 @@ impl DriveStore {
 
     /// The id of the folder at `dirs` below the mirrored folder; created
     /// when `create` (else `None` when missing).
+    /// The id of the folder at `path` (`/`-separated) below the configured
+    /// folder, made when missing. For an operator or a test that needs a
+    /// fresh folder to mirror into.
+    ///
+    /// # Errors
+    ///
+    /// The drive cannot be read or written.
+    pub async fn ensure_folder(&self, path: &str) -> Result<String> {
+        let dirs: Vec<&str> = path.split('/').filter(|d| !d.is_empty()).collect();
+        self.folder(&dirs, true)
+            .await?
+            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))
+    }
+
     async fn folder(&self, dirs: &[&str], create: bool) -> Result<Option<String>> {
         let mut parent = self.cfg.folder_id.clone();
         let mut path = String::new();

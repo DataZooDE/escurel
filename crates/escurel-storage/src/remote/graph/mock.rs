@@ -56,6 +56,8 @@ pub const FOLDER: &str = "mirror/pages";
 pub const NAMESPACE: &str = "store";
 /// Another app that writes to the library (its writes have no user id).
 pub const OTHER_APP: &str = "99999999-0000-4000-8000-000000000099";
+/// The client secret the mock's sign-in accepts ([`MockGraph::secret_config`]).
+pub const CLIENT_SECRET: &str = "mock-client-secret-value";
 
 /// What the next requests answer instead of the normal behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +250,7 @@ impl MockGraph {
                 client_id: CLIENT_ID.to_owned(),
                 certificate_file: cert,
                 private_key_file: key,
+                client_secret_file: None,
             },
             DRIVE_ID.to_owned(),
             FOLDER.to_owned(),
@@ -263,6 +266,30 @@ impl MockGraph {
         };
         cfg.request_timeout = Duration::from_millis(1500);
         cfg.connect_timeout = Duration::from_millis(500);
+        cfg
+    }
+
+    /// [`Self::config`] signing in with the client secret
+    /// ([`CLIENT_SECRET`], in a mode-600 file in `dir`) instead of the
+    /// certificate.
+    ///
+    /// # Panics
+    ///
+    /// When the secret file cannot be written.
+    #[must_use]
+    pub fn secret_config(&self, dir: &Path) -> GraphStoreConfig {
+        let mut cfg = self.config(dir);
+        let secret = dir.join("graph-secret");
+        std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).expect("write secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))
+                .expect("secret mode");
+        }
+        cfg.credentials.certificate_file = std::path::PathBuf::new();
+        cfg.credentials.private_key_file = std::path::PathBuf::new();
+        cfg.credentials.client_secret_file = Some(secret);
         cfg
     }
 
@@ -630,6 +657,19 @@ impl Shared {
         let form: HashMap<String, String> =
             url::form_urlencoded::parse(body).into_owned().collect();
         let expect = |k: &str, v: &str| form.get(k).map(String::as_str) == Some(v);
+        // Sign-in with the client secret.
+        if form.contains_key("client_secret") {
+            if !expect("grant_type", "client_credentials")
+                || !expect("client_id", CLIENT_ID)
+                || form.contains_key("client_assertion")
+            {
+                return reply(400, json!({ "error": "invalid_request" }));
+            }
+            if !expect("client_secret", CLIENT_SECRET) {
+                return reply(401, json!({ "error": "invalid_client" }));
+            }
+            return self.issue_token();
+        }
         if !expect("grant_type", "client_credentials")
             || !expect("client_id", CLIENT_ID)
             || !expect(
@@ -663,6 +703,10 @@ impl Shared {
         if jsonwebtoken::decode::<Value>(assertion, &key, &validation).is_err() {
             return reply(401, json!({ "error": "invalid_client" }));
         }
+        self.issue_token()
+    }
+
+    fn issue_token(&self) -> Response {
         let mut inner = self.inner.lock().unwrap();
         inner.next_token += 1;
         let token = format!("mock-token-{}", inner.next_token);

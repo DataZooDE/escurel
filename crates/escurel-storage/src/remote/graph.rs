@@ -393,6 +393,13 @@ impl GraphStore {
                 "graph: tenant id, client id and drive id are required".to_owned(),
             ));
         }
+        if !c.one_way_to_sign_in() {
+            return Err(other(
+                "graph: configure exactly one way to sign in: a certificate and its key, or a \
+                 client secret file"
+                    .to_owned(),
+            ));
+        }
         let http = reqwest::Client::builder()
             .timeout(cfg.request_timeout)
             .connect_timeout(cfg.connect_timeout)

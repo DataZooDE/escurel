@@ -300,8 +300,11 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
 - **Graph client** (`escurel_storage::remote::graph`, feature `graph-store`;
   `ESCUREL_MIRROR_REMOTE=graph` with `ESCUREL_MIRROR_GRAPH_*`): a document
   library reached through Microsoft Graph, one drive and folder (`{tenant}`
-  in the folder is the tenant), signed in as an app with a certificate (the
-  key file is read at each sign-in and never logged; the token is cached).
+  in the folder is the tenant), signed in as an app with a certificate
+  (recommended for production) or a client secret
+  (`ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE`, exactly one of the two; the
+  key or secret file, mode 600, is read at each sign-in and never logged;
+  the token is cached).
   A version is Graph's version id; a metadata edit in the library adds one
   with the same bytes. `replace` checks the newest version id, then commits
   through an upload session opened with `If-Match: <cTag>` (a plain

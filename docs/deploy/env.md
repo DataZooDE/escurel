@@ -47,6 +47,7 @@ escurel-server.
 | `ESCUREL_MIRROR_GRAPH_FOLDER` | — | folder in that drive holding the mirrored pages (`<kind>/<id>.md` below it); `{tenant}` is replaced by the tenant; not the drive's root (`ESCUREL_MIRROR_REMOTE=graph`) |
 | `ESCUREL_MIRROR_GRAPH_CERT_FILE` | — | PEM file with the app's certificate; its thumbprint signs the client assertion (`ESCUREL_MIRROR_REMOTE=graph`) |
 | `ESCUREL_MIRROR_GRAPH_KEY_FILE` | — | PEM file (mode 600) with the certificate's RSA private key, PKCS#1 or PKCS#8; may be the certificate file. Read at each sign-in, so a rotated key needs no restart; never logged (`ESCUREL_MIRROR_REMOTE=graph`) |
+| `ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE` | — | file (mode 600) with the app's client secret, instead of `ESCUREL_MIRROR_GRAPH_CERT_FILE` / `_KEY_FILE` (exactly one of the two; a certificate is recommended for production). Read at each sign-in, never logged (`ESCUREL_MIRROR_REMOTE=graph`) |
 | `ESCUREL_MIRROR_GRAPH_URL` | https://graph.microsoft.com/v1.0 | Graph base URL, for national clouds and tests (`ESCUREL_MIRROR_REMOTE=graph`) |
 | `ESCUREL_MIRROR_GRAPH_LOGIN_URL` | https://login.microsoftonline.com | sign-in authority; the token URL is `<authority>/<tenant id>/oauth2/v2.0/token` (`ESCUREL_MIRROR_REMOTE=graph`) |
 | `ESCUREL_STORAGE_DUCKVFS_ROOT` | — | root URL, e.g. `gdrive://escurel/lanes` or `sharepoint://escurel/lanes` (backend=duckvfs); its scheme picks the filesystem and the extension that is loaded |

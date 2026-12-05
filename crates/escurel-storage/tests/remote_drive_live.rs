@@ -8,7 +8,11 @@
 //! cargo test -p escurel-storage --features drive-store --test remote_drive_live -- --ignored
 //! ```
 //!
+//! Instead of `ESCUREL_DRIVE_LIVE_FOLDER_ID`, `ESCUREL_DRIVE_LIVE_FOLDER=<path
+//! from the drive's root>` names a scratch folder that is made when missing.
 //! `ESCUREL_DRIVE_LIVE_NAMESPACE` (default `drive`) is the identity namespace.
+//! `scripts/remote-store-live.sh` runs this suite with the Graph one and the
+//! start probe.
 //! The account must be a content manager of the drive. Each test works in a
 //! folder of its own below the scratch folder and moves its files to the
 //! trash afterwards. A test whose variables are missing passes without doing
@@ -26,19 +30,33 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use escurel_storage::remote::drive::{DriveConfig, DriveStore};
 use escurel_storage::remote::sha256_hex;
-use escurel_storage::{Key, RemoteStore, StoreError};
+use escurel_storage::{ChangesSince, EntryKind, Key, RemoteStore, StoreError};
 
-fn live() -> Option<DriveStore> {
+async fn live() -> Option<DriveStore> {
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
-    let (Some(drive), Some(folder), Some(key)) = (
+    let (Some(drive), Some(key)) = (
         var("ESCUREL_DRIVE_LIVE_DRIVE_ID"),
-        var("ESCUREL_DRIVE_LIVE_FOLDER_ID"),
         var("ESCUREL_DRIVE_LIVE_KEY_FILE"),
     ) else {
-        eprintln!("skipped: ESCUREL_DRIVE_LIVE_DRIVE_ID, _FOLDER_ID and _KEY_FILE are not all set");
+        eprintln!("skipped: ESCUREL_DRIVE_LIVE_DRIVE_ID and _KEY_FILE are not both set");
         return None;
     };
     let ns = var("ESCUREL_DRIVE_LIVE_NAMESPACE").unwrap_or_else(|| "drive".to_owned());
+    let folder = match (
+        var("ESCUREL_DRIVE_LIVE_FOLDER_ID"),
+        var("ESCUREL_DRIVE_LIVE_FOLDER"),
+    ) {
+        (Some(id), _) => id,
+        (None, Some(path)) => {
+            let root =
+                DriveStore::open(DriveConfig::new(&drive, &drive, &key, &ns)).expect("client");
+            root.ensure_folder(&path).await.expect("scratch folder")
+        }
+        (None, None) => {
+            eprintln!("skipped: neither ESCUREL_DRIVE_LIVE_FOLDER_ID nor _FOLDER is set");
+            return None;
+        }
+    };
     Some(DriveStore::open(DriveConfig::new(drive, folder, key, ns)).expect("client"))
 }
 
@@ -54,7 +72,7 @@ fn path(test: &str, name: &str) -> Key {
 #[tokio::test]
 #[ignore = "live: needs ESCUREL_DRIVE_LIVE_* (see the module documentation)"]
 async fn a_file_is_created_read_and_versioned_with_the_service_account_as_editor() {
-    let Some(store) = live() else { return };
+    let Some(store) = live().await else { return };
     store.probe().await.unwrap();
     let p = path("basic", "a.md");
     let made = store
@@ -97,7 +115,7 @@ async fn a_file_is_created_read_and_versioned_with_the_service_account_as_editor
 #[tokio::test]
 #[ignore = "live: needs ESCUREL_DRIVE_LIVE_* (see the module documentation)"]
 async fn v2_if_match_still_refuses_a_stale_write() {
-    let Some(store) = live() else { return };
+    let Some(store) = live().await else { return };
     let store = std::sync::Arc::new(store);
     let p = path("ifmatch", "a.md");
     let made = store
@@ -147,4 +165,75 @@ async fn futures_join<T>(handles: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
         out.push(h.await.unwrap());
     }
     out
+}
+
+/// Poll the change feed from `token` until `id` shows up with `path`.
+async fn feed_shows(store: &DriveStore, token: &str, id: &str, path: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        match store.changes(token).await.unwrap() {
+            ChangesSince::Changes(c) => {
+                if c.entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.id == id)
+                    .is_some_and(|e| e.path.as_deref() == Some(path))
+                {
+                    return c.token;
+                }
+            }
+            ChangesSince::Expired => panic!("a fresh change token expired"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(90),
+            "the change feed never showed {path}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "live: needs ESCUREL_DRIVE_LIVE_* (see the module documentation)"]
+async fn the_change_feed_listing_lookup_and_rename_follow_the_folder() {
+    let Some(store) = live().await else { return };
+    let seed_path = path("feed", "seed.md");
+    let dir = seed_path.path().rsplit_once('/').unwrap().0.to_owned();
+    let seed = store
+        .create(&seed_path, Bytes::from_static(b"seed\n"))
+        .await
+        .unwrap();
+    let token = store.change_token().await.unwrap();
+    let at = format!("{dir}/feed.md");
+    let made = store
+        .create(
+            &Key::new("live", &at).unwrap(),
+            Bytes::from_static(b"feed\n"),
+        )
+        .await
+        .unwrap();
+    let token = feed_shows(&store, &token, &made.file.id, &at).await;
+    let listed = store.list_folder().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.id == made.file.id && e.path.as_deref() == Some(at.as_str())),
+        "listed"
+    );
+    let renamed_at = format!("{dir}/feed renamed.md");
+    store
+        .rename(&made.file, &Key::new("live", &renamed_at).unwrap())
+        .await
+        .unwrap();
+    let found = store.lookup(&made.file.id).await.unwrap().expect("found");
+    assert_eq!(found.path.as_deref(), Some(renamed_at.as_str()));
+    assert_eq!(found.kind, EntryKind::File);
+    feed_shows(&store, &token, &made.file.id, &renamed_at).await;
+    let taken = store.rename(&made.file, &seed_path).await;
+    assert!(matches!(taken, Err(StoreError::Changed(_))), "{taken:?}");
+    let versions = store.versions(&made.file).await.unwrap();
+    eprintln!("revisions after a rename: {}", versions.len());
+    let head = versions.last().unwrap();
+    store.delete(&made.file, &head.version).await.unwrap();
+    assert!(store.lookup(&made.file.id).await.unwrap().is_none());
+    store.delete(&seed.file, &seed.version).await.unwrap();
 }

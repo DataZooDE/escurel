@@ -234,6 +234,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "PEM file (mode 600) with the certificate's RSA private key, PKCS#1 or PKCS#8; may be the certificate file. Read at each sign-in, so a rotated key needs no restart; never logged (`ESCUREL_MIRROR_REMOTE=graph`)",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE",
+        component: "Server",
+        default: "—",
+        doc: "file (mode 600) with the app's client secret, instead of `ESCUREL_MIRROR_GRAPH_CERT_FILE` / `_KEY_FILE` (exactly one of the two; a certificate is recommended for production). Read at each sign-in, never logged (`ESCUREL_MIRROR_REMOTE=graph`)",
+    },
+    ConfigKey {
         name: "ESCUREL_MIRROR_GRAPH_URL",
         component: "Server",
         default: "https://graph.microsoft.com/v1.0",
