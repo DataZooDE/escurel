@@ -53,6 +53,9 @@ duckvfs = ["escurel-storage/duckvfs"]
 #   --features graph-store    → `ESCUREL_MIRROR_REMOTE=graph`: the remote store
 #     mirror over a document library reached through Microsoft Graph.
 graph-store = ["escurel-storage/graph-store"]
+#   --features drive-store   → ESCUREL_MIRROR_REMOTE=drive: the remote store
+#     mirror on a shared drive (Google Drive API, service account).
+drive-store = ["escurel-storage/drive-store"]
 embeddinggemma = ["escurel-embed/candle"]
 #   --features rerank        → candle XLM-RoBERTa cross-encoder reranker
 #     (issue #215). Opt-in build (heavy candle compile + ~GB model at boot);

@@ -304,6 +304,10 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
         Ok(())
     }
 
+    async fn accepted(&self, page_id: &str) -> Result<Option<String>, WorkingCopyError> {
+        Ok(self.indexer.read_page_markdown(page_id).await?)
+    }
+
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
         Ok(self
             .indexer
@@ -432,7 +436,7 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 .await;
             }
         }
-        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, replaced = ?open.iter().map(|o| o.draft_id.as_str()).collect::<Vec<_>>(), "mirror: a direct edit is filed as a store proposal");
+        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, replaced = ?open.iter().map(|o| o.draft_id.as_str()).collect::<Vec<_>>(), notices = ?p.notices, "mirror: a direct edit is filed as a store proposal");
         Ok(Filed::Draft(stored.draft_id))
     }
 }

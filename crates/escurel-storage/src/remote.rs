@@ -27,6 +27,8 @@ use bytes::Bytes;
 
 use crate::{Key, Result};
 
+#[cfg(feature = "drive-store")]
+pub mod drive;
 pub mod fake;
 #[cfg(feature = "graph-store")]
 pub mod graph;
