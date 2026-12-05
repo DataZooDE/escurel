@@ -71,8 +71,10 @@ mod tools_control;
 mod tools_drafts;
 mod tools_lineage;
 mod tools_mint;
+pub(crate) use tools_drafts::draft_review_event;
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
+pub(crate) use tools_write::blocking_issues_in;
 mod tool_detail;
 mod tool_output;
 mod tools_progress;
@@ -391,6 +393,10 @@ async fn mcp_inner(
     let issued_at = auth_ctx.as_ref().and_then(|c| c.issued_at);
     // The person the issuer asserts (`same_person`): turns on separation of duties in review.
     let same_person = auth_ctx.as_ref().and_then(|c| c.same_person.clone());
+    // The person's verified identities in a remote store: the one four-eyes rule of store proposals.
+    let verified_identities = auth_ctx
+        .as_ref()
+        .and_then(|c| c.verified_identities.clone());
 
     // JSON-RPC notifications (no `id`, method `notifications/*`) get
     // NO response envelope — the MCP Streamable-HTTP spec says the
@@ -481,6 +487,7 @@ async fn mcp_inner(
                 service,
                 issued_at,
                 same_person.as_deref(),
+                verified_identities.as_deref(),
                 req.params,
             ))
             .catch_unwind()
@@ -1194,6 +1201,7 @@ async fn dispatch_tools_call(
     service: Option<escurel_auth::ServiceRole>,
     issued_at: Option<u64>,
     same_person: Option<&[String]>,
+    verified_identities: Option<&[String]>,
     params: Value,
 ) -> Result<Value, JsonRpcError> {
     let params: ToolsCallParams = serde_json::from_value(params)
@@ -1267,6 +1275,7 @@ async fn dispatch_tools_call(
         agent: agent_profile.as_ref(),
         service,
         same_person,
+        verified_identities,
         unauthenticated: role.is_none(),
     };
     let write_acl = state.write_acl_for(&caller);
@@ -1504,6 +1513,9 @@ async fn dispatch_tools_call(
             if let Some(person) = caller.same_person {
                 me["same_person"] = json!(person);
             }
+            if let Some(ids) = caller.verified_identities {
+                me["verified_identities"] = json!(ids);
+            }
             if let Some(s) = service {
                 me["service"] = json!(match s {
                     escurel_auth::ServiceRole::Runner => "runner",
@@ -1568,6 +1580,9 @@ async fn dispatch_tools_call(
         }
         "discard_draft" => {
             tool_discard_draft(state, indexer, caller, write_acl, params.arguments).await
+        }
+        "file_store_proposal" => {
+            tool_file_store_proposal(state, indexer, caller, write_acl, params.arguments).await
         }
         "update_page" => {
             tool_update_page(state, indexer, caller, write_acl, params.arguments).await
@@ -1878,6 +1893,20 @@ async fn open_draft_for_session(
         .await
         .map_err(|e| JsonRpcError::internal(format!("open_session draft: {e}")))?
         .ok_or_else(denied)?;
+    // A store proposal holds what the remote store holds; it is never edited
+    // in place. A correction is an acceptance with changes.
+    if draft.is_store_proposal() {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: format!(
+                "open_session: draft `{draft_id}` is a store proposal (an edit in the remote \
+                 store) and cannot be edited in a session; accept it with changes \
+                 (`promote_draft` with `content`) instead"
+            ),
+            data: None,
+        }
+        .with_code("store_proposal", false));
+    }
     if !draft_session_owner_permitted(caller, &draft) {
         return Err(denied());
     }

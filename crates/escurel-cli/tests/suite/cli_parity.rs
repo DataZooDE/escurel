@@ -127,6 +127,12 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("discard_changeset", Agent(&["changeset", "discard"])),
     ("promote_draft", Agent(&["draft", "promote"])),
     ("discard_draft", Agent(&["draft", "discard"])),
+    (
+        "file_store_proposal",
+        Excluded(
+            "a review action on a remote store mirror's store proposal, taken in a review UI; MCP-only",
+        ),
+    ),
     ("open_session", Agent(&["session", "open"])),
     ("apply_op", Agent(&["session", "apply"])),
     ("close_session", Agent(&["session", "close"])),

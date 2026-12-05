@@ -358,9 +358,10 @@ promotes its members one by one, and the edits of `merge_branch`) and
    decision is made here.
 
 When the remote write is refused as *changed*, the mirror reads what the file
-holds instead: the head is saved as an observation and the ledger row becomes
-`edited`, so the next write of the page is refused at the reserve step without
-a round trip to the remote store. A create that finds a file someone else made
+holds instead: the head is saved as an observation, the ledger row becomes
+`edited` and the edit is filed as a store proposal (below), so the next write
+of the page is refused at the reserve step without a round trip to the remote
+store. A create that finds a file someone else made
 at the path records a `problem` row for the page (until the problem list
 exists), and the page answers `store_changed`.
 
@@ -391,10 +392,10 @@ holds when the mirror reserves, read under `update_page_gate`. That is the
 same page: every caller has held the gate since its own base check
 (`update_page`'s `base_sha256` or `base_version`, `close_session`'s hash
 recorded at `open_session`, `promote_draft`'s draft base), and no other write
-of the page can land while the gate is held. An `update_page` without any base
-is a blind write in hosted mode too; with a mirror it still cannot overwrite a
-direct edit, because the remote write is conditional on the ledger's version
-of the page the working copy holds.
+of the page can land while the gate is held. A write of a mirrored page
+without any base is refused (`update_page` answers `base_required`; a
+promotion of a draft without a base is the same write): the writer must name
+the page it read (`""` to create one).
 
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while
@@ -412,7 +413,8 @@ to be built with the operations that need it.
 draft's content, the deciding subject and the operation (`accept`, or
 `accept_with_changes` for a corrected promotion) into the journal entry. The
 finalise step closes that draft as `promoted` before the journal entry is
-deleted, and only if it is still open and still has that content hash; it is
+deleted, and only if it is still open and still has that content hash (a `reject` closes
+the store proposal as `discarded` with the reviewer's reason); it is
 idempotent, so recovery closes the draft of a promotion a crash interrupted
 after the remote write, and `promote_draft` itself finds it closed. A draft
 that was closed another way (discarded) when the promotion lands is a
@@ -422,14 +424,22 @@ Only a verified conflict counts (`WorkingCopy::decide` answers
 `Decided::Conflict` with the draft's status). A decision that fails
 operationally (the draft table cannot be read or written) is an error in both
 paths: the journal entry stays with its reviewer and reason, the page stays
-reserved for recovery, and the next recovery records the decision. The review
-event and the inbox assignment that follow a promotion stay in
-`promote_draft` and do not run for a promotion that recovery finished.
+reserved for recovery, and the next recovery records the decision. The
+finalise step that records a decision also announces it: the review event
+(`draft-promoted`, `draft-discarded`) and, for an acceptance, the assignment of
+the draft's inbox event to the page. Both are idempotent, so a decision that
+recovery finished is announced like one `promote_draft` answered, and the
+online path announcing again changes nothing.
 
 **Journal entry** (one row per write in flight): `entry_id`, `page_id`,
 `operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
 `restore`, `archive`, `move`, `original`; this release writes `create`,
-`update`, `accept` and `accept_with_changes`), `canonical` (the full bytes),
+`update`, `accept`, `accept_with_changes` and `reject`), `kind` (`write`: the
+remote write expects the ledger's write base; `proposal`: a decision on a
+store proposal, the remote write expects the observed version the reviewer
+saw; `adopt`: accepting a store proposal unchanged, no remote write, the entry
+is born `remote_done` with the observed version as its result; a journal
+written before the column existed reads as `write`), `canonical` (the full bytes),
 `encoded` and `encoded_sha256` (the remote form; identical to the canonical
 form until the store codecs exist), `remote_path`, `remote_id` and
 `expected_version` (both null for a create), `draft_id`, `draft_sha256`,
@@ -444,8 +454,73 @@ entry is deleted; an abandoned one is kept for a day.
 version the next write expects), `observed_version` and `observed_sha256`,
 `editors` of the versions after the accepted one and `editors_complete`
 (every one of them was read with an author), `state` (`in_step`, `edited`,
-`problem`, `missing`), `open_proposal`. A file that is `edited` (an undecided
-direct edit) refuses every write of its page with `store_changed`.
+`problem`, `missing`), `open_proposal` (the draft id of the page's store
+proposal). A file that is `edited` (an undecided direct edit) refuses every
+write of its page with `store_changed`. While a row stays `edited`, the
+editors of every further version are added to its list (nobody is dropped)
+and `editors_complete` stays false once one version had no author. Bytes that
+are not text, or that cannot be a page, make the row `problem`.
+
+### Store proposals
+
+A direct edit is decided in review like any other proposal: a **store
+proposal** is a draft of `origin` `store` (a member's draft has `origin`
+`member`; at most one draft per origin and page is open, so a colleague's
+draft does not prevent a store proposal). Its `content` is the observed
+bytes, its author `escurel:remote-store`, its base the accepted page, its
+`editors` and `editors_complete` the ledger's (set by the gateway only), and
+the ledger's `open_proposal` names it.
+
+**Filing.** `Mirror::file_proposal` (the internal entry point the sync job
+will call; the online paths call it whenever they record a direct edit: a
+write refused as *changed*, a write that finds later versions on top of its
+own, recovery that finds the head moved) reads the saved observation of the
+`edited` row and files it through `WorkingCopy::file_proposal`, under the
+gate and never while a write holds the page. An open store proposal of the
+same bytes is answered again (idempotent); one of an older version is closed
+`discarded` ("superseded") and its editors are carried into the new one.
+Bytes whose header cannot be read, whose `id` or `skill` changed, or that
+have a blocking validation issue (a required field deleted) are not filed:
+the row becomes `problem` and the page stays locked. A version that is not
+saved as an observation is left for the sync job.
+
+**Accepting** (`promote_draft`). Unchanged, the working copy takes the
+observed version over and nothing is written to the remote store (it holds
+those bytes): an `adopt` entry, finalised under the gate it was reserved
+under; the ledger's accepted version and write base become the observed
+version. With changes (`content`), the correction is written back through the
+write sequence, conditional on the observed version the reviewer saw (a
+`proposal` entry). The reserve step admits a decision on a store proposal
+only while the row is `edited`, its `open_proposal` is that draft, the
+working copy still holds the accepted page and the draft still holds the
+observed bytes; anything else is `store_changed`.
+
+**Rejecting** (`discard_draft` of a store proposal, `mirror_write::reject_proposal`)
+writes the accepted version (what the working copy holds) back through the
+write sequence, conditional on the observed version the reviewer saw (a
+`reject` operation, `proposal` entry); the finalise step closes the proposal
+`discarded` with the reviewer's reason and unlocks the page. If the write
+back fails, the proposal stays open. A newer version found instead of the
+observed one is recorded like any direct edit and replaces the proposal; the
+decision answers `store_changed`. `discard_changeset` never meets a store
+proposal (it has no changeset).
+
+**Who may decide** (the one four-eyes rule). Whoever edited may not accept
+the edit: the caller's verified identities come in a signed claim of the
+token (`ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`, an
+array of account ids in the form the remote store names its editors by; a
+service credential carries those of the person it acts for), and none of
+them may be one of the proposal's `editors`. Without the claim a store
+proposal cannot be accepted. An edit whose editors are not all known
+(`editors_complete` false) cannot be accepted directly: a member who may
+review the page files it under their own name (`file_store_proposal`: their
+verified identities join `editors`, nobody is removed, and they are
+`filed_by`, an author for separation of duties), and another member accepts
+it. The rule is checked when `promote_draft` starts and again under the gate
+at the write. The existing rules stay (an author, minter or requester never
+accepts their own draft). Rejecting is not an acceptance: anyone who may
+review the page (its write ACL as it stands) may restore its accepted
+version, an editor too. A draft session on a store proposal is refused.
 
 ### Recovery
 
@@ -501,9 +576,12 @@ the gate, and two recoveries can run at once on separate worker threads (the
 sweep's task and the settling before a write of any page, which also expires).
 So a row checked under the gate can still be expired before it is moved: the
 move then updates no row, and the late landing releases the page and stops
-instead of holding it for a row that is gone. Rejecting or discarding the draft an
-abandoned entry carries does not cancel the entry yet: a late landing of
-that entry is still finalised (to be decided with the reject operation). Once the page moved on,
+instead of holding it for a row that is gone. A late landing of an entry whose
+draft was rejected or discarded meanwhile is **not** finalised: the landed
+version (and any on top) is recorded as a direct edit and filed as a store
+proposal, and the entry is abandoned as overtaken. A late landing of a
+`proposal` entry (accept with changes, reject) is watched while the row is
+still observed at the version it expected. Once the page moved on,
 the version after the expected one is someone else's, and the entry is no
 longer looked at. Such an entry costs one versions read per sweep while it is
 watched.
@@ -512,11 +590,16 @@ The sweep counts the entries recovery has to look at with a count query (no
 bytes read) and runs recovery in a task of its own, one at a time, so a slow
 remote store does not hold up the other work of the 30 s tick.
 
+An `adopt` entry (accepting a store proposal unchanged) is finished without a
+remote read while the ledger still stands at that proposal (or already at its
+result), and abandoned as overtaken otherwise.
+
 The `kill -9` tests (`crates/escurel-server/tests/suite/mirror_sigkill.rs`)
 stop the real server at each step — after the reserve, before and after the
 remote store applies the write, after the remote step, after the working
-copy — for `update_page`, for `promote_draft` and for a `close_session` commit, and check the restarted
-gateway against this table and the draft's decision.
+copy — for `update_page`, for `promote_draft` and for a `close_session` commit, and for
+accepting (unchanged, with changes) and rejecting a store proposal, and check the restarted
+gateway against this table, the draft's decision, its review event and its inbox event.
 
 **Not on the sequence yet, refused with `store_unsequenced` before anything is
 written:** `delete_page` (archive), `move_page` when either end is mirrored,
@@ -541,8 +624,9 @@ without a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`), or with
 `ESCUREL_WRITE_ACL` other than `enforce`.
 
 Also not built yet: the store clients and their codecs, the sync job that
-turns direct edits into proposals (it will save observations without the
-gate), deletion checks, the ownership marker and the start check.
+finds direct edits (it will save observations without the gate and file them
+through `Mirror::file_proposal`), deletion checks, the problem list and
+restoring a page on it, the ownership marker and the start check.
 
 ## Instance backends — storage & indexing
 

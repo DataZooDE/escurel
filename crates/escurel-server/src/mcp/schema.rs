@@ -557,7 +557,16 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  since drafting returns `{ok:false, issues:[{code:conflict}], \
                  head_content}` and the draft stays OPEN to be re-drafted. A \
                  draft already promoted or discarded returns \
-                 `{code:already_decided}`.",
+                 `{code:already_decided}`. A STORE PROPOSAL (`origin: store`, a \
+                 direct edit of a mirrored page in the remote store) is accepted \
+                 under one four-eyes rule: the token must carry the reviewer's \
+                 verified identities (`identities_required`), none of them may be \
+                 one of its `editors` (`store_editor`), and an edit whose editors \
+                 are not all known (`editors_complete: false`) must first be filed \
+                 by a member (`file_store_proposal`) and accepted by another \
+                 (`store_editors_incomplete`). Accepted unchanged, the working copy \
+                 takes the edit over with no remote write; with `content`, the \
+                 correction is written back, conditional on the version you saw.",
             json!({
                 "type": "object",
                 "required": ["draft_id"],
@@ -576,7 +585,13 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Touches::shared(Surface::Drafts),
             "Refuse a held write. Nothing is written to the target. The row \
                  is kept with the reason and the deciding subject — \"did I \
-                 already deal with that?\" must stay answerable.",
+                 already deal with that?\" must stay answerable. EXCEPT a store \
+                 proposal (`origin: store`, its `on_discard` says so): discarding it \
+                 REJECTS the edit and WRITES the accepted version back to the remote \
+                 store over it (answered `rejected: true, written_back: true`), \
+                 conditional on the version you saw; it needs review authority on \
+                 the page (`not_reviewer`), and if the write back fails the proposal \
+                 stays open. Tell the reviewer before calling it.",
             json!({
                 "type": "object",
                 "required": ["draft_id"],
@@ -584,6 +599,26 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "draft_id": { "type": "string" },
                     "reason": { "type": "string" },
                     "decided_by": { "type": "string", "description": "the HUMAN who decided, when a gateway decides on their behalf (admin only)" }
+                }
+            }),
+        ),
+        tool_entry(
+            "file_store_proposal",
+            Execution::Orchestration,
+            Scope::Agent,
+            Touches::shared(Surface::Drafts),
+            "File an open store proposal (a direct edit of a mirrored page in the remote \
+                 store) under your own name: you take it on as your edit. Your verified \
+                 identities join its `editors` (nobody is removed) and you are recorded as \
+                 `filed_by`, so an edit whose editors are not all known can then be accepted \
+                 by ANOTHER member. Needs review authority on the page (`not_reviewer`). \
+                 Writes nothing to the page.",
+            json!({
+                "type": "object",
+                "required": ["draft_id"],
+                "properties": {
+                    "draft_id": { "type": "string" },
+                    "decided_by": { "type": "string", "description": "the HUMAN who files it, when a gateway acts on their behalf (an admin or a service credential)" }
                 }
             }),
         ),
@@ -605,7 +640,9 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  merged page is not the diff that was reviewed. Asking for either \
                  guard on a gateway that does not track versions returns \
                  `{ok:false, issues:[{code:versioning_unavailable}]}` rather than \
-                 writing unguarded.",
+                 writing unguarded. A page mirrored to a remote store needs a base \
+                 (`base_sha256`, `\"\"` to create, or `base_version`): without one the \
+                 write is refused `{code:base_required}`.",
             json!({
                 "type": "object",
                 "required": ["page_id", "content"],
@@ -2149,9 +2186,19 @@ fn group_of(name: &str, scope: Scope) -> &'static str {
         return "[ADMIN]";
     }
     match name {
-        "list_changesets" | "promote_changeset" | "discard_changeset" | "create_branch"
-        | "list_branches" | "merge_branch" | "abandon_branch" | "diff_draft" | "get_draft"
-        | "list_drafts" | "promote_draft" | "discard_draft" => "[REVIEW]",
+        "list_changesets"
+        | "promote_changeset"
+        | "discard_changeset"
+        | "create_branch"
+        | "list_branches"
+        | "merge_branch"
+        | "abandon_branch"
+        | "diff_draft"
+        | "get_draft"
+        | "list_drafts"
+        | "promote_draft"
+        | "discard_draft"
+        | "file_store_proposal" => "[REVIEW]",
         "mint_agent_token"
         | "report_progress"
         | "put_run_transcript"
@@ -2174,6 +2221,7 @@ fn group_of(name: &str, scope: Scope) -> &'static str {
 const REVIEWER_DECISIONS: &[&str] = &[
     "promote_draft",
     "discard_draft",
+    "file_store_proposal",
     "promote_changeset",
     "discard_changeset",
     "merge_branch",
@@ -2579,9 +2627,19 @@ fn write_envelope_schema() -> Value {
 fn output_schema_for(name: &str) -> Option<Value> {
     let obj = |props: Value| json!({ "type": "object", "properties": props, "additionalProperties": true });
     Some(match name {
-        "update_page" | "delete_page" | "move_page" | "purge_page" | "write_instance"
-        | "create_draft" | "promote_draft" | "discard_draft" | "apply_op" | "close_session"
-        | "import_pack" | "rebase_pack" => write_envelope_schema(),
+        "update_page"
+        | "delete_page"
+        | "move_page"
+        | "purge_page"
+        | "write_instance"
+        | "create_draft"
+        | "promote_draft"
+        | "discard_draft"
+        | "file_store_proposal"
+        | "apply_op"
+        | "close_session"
+        | "import_pack"
+        | "rebase_pack" => write_envelope_schema(),
         "validate" => obj(json!({ "issues": { "type": "array" } })),
         "search" => obj(json!({
             "hits": { "type": "array" },
@@ -2593,7 +2651,8 @@ fn output_schema_for(name: &str) -> Option<Value> {
             "tenant": { "type": "string" },
             "is_admin": { "type": "boolean" },
             "service": { "type": "string", "enum": ["runner", "bridge"], "description": "the built-in service role the credential holds; absent otherwise" },
-            "same_person": { "type": "array", "items": { "type": "string" }, "description": "the other subjects the token's issuer asserts are the same person (`same_person` claim); absent when it asserts none" }
+            "same_person": { "type": "array", "items": { "type": "string" }, "description": "the other subjects the token's issuer asserts are the same person (`same_person` claim); absent when it asserts none" },
+            "verified_identities": { "type": "array", "items": { "type": "string" }, "description": "the caller's verified identities in the remote store (the signed claim named by `ESCUREL_AUTH_IDENTITIES_CLAIM`); absent when the token carries none" }
         })),
         "resolve" => obj(json!({
             "parsed": { "type": "object" },

@@ -507,6 +507,7 @@ struct TomlAuth {
     runner_role_value: Option<String>,
     bridge_role_value: Option<String>,
     groups_claim: Option<String>,
+    identities_claim: Option<String>,
     jwks_refresh_secs: Option<u64>,
     jwks_uri: Option<String>,
 }
@@ -581,6 +582,9 @@ pub struct AuthConfig {
     /// JWT claim listing the subject's groups for the data-level ACL.
     /// Defaults to the same `roles` claim admin derives from.
     pub groups_claim: String,
+    /// JWT claim carrying the caller's verified identities in a remote store
+    /// (`ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`).
+    pub identities_claim: String,
     pub jwks_refresh: Duration,
     /// Explicit JWKS URL override. When `None`, the verifier derives one from
     /// the issuer (Keycloak's `<issuer>/protocol/openid-connect/certs`). Set
@@ -1387,6 +1391,11 @@ impl EscurelConfig {
                         "ESCUREL_AUTH_GROUPS_CLAIM",
                         toml_cfg.auth.groups_claim,
                         "roles",
+                    ),
+                    identities_claim: pick(
+                        "ESCUREL_AUTH_IDENTITIES_CLAIM",
+                        toml_cfg.auth.identities_claim,
+                        escurel_auth::IDENTITIES_CLAIM,
                     ),
                     jwks_refresh: Duration::from_secs(jwks_refresh_secs),
                     jwks_uri: env
@@ -2933,7 +2942,7 @@ impl EscurelConfig {
         //     journal, before anything is served.
         if let Some(m) = mirror.as_ref() {
             let gate = tokio::sync::Mutex::new(());
-            crate::mirror_write::recover(m, &indexer_handle.current(), &gate)
+            crate::mirror_write::recover(m, &indexer_handle.current(), &gate, None)
                 .await
                 .map_err(|e| {
                     tracing::error!(target: "escurel", error = %e, "mirror recovery failed");
@@ -3659,7 +3668,8 @@ impl EscurelConfig {
                 auth.runner_role_value.clone(),
                 auth.bridge_role_value.clone(),
             )
-            .with_groups_claim(auth.groups_claim.clone());
+            .with_groups_claim(auth.groups_claim.clone())
+            .with_identities_claim(auth.identities_claim.clone());
         if let Some(uri) = auth.jwks_uri.clone() {
             cfg = cfg.with_jwks_uri(uri);
         }

@@ -1290,3 +1290,77 @@ mod minted_bridge_turn {
         assert!(refused(c).await.contains("bridge_channel"));
     }
 }
+
+/// The verified identities (a remote store's account ids) come in a signed
+/// claim of their own, named by configuration: projected for a person's token
+/// and a service credential, read strictly (malformed is an invalid token),
+/// and never projected for a machine token.
+#[tokio::test]
+async fn the_verified_identities_claim_is_projected_strictly_and_never_for_a_machine() {
+    let server = MockServer::start().await;
+    let keys = make_keys();
+    mock_jwks(&server, &keys).await;
+    let issuer = format!("{}{ISSUER_PATH}", server.uri());
+    let now = now();
+    let base = json!({
+        "iss": issuer, "aud": AUDIENCE, "sub": "user:jr", "tenant": "acme",
+        "iat": now, "exp": now + 600, "roles": ["editors"],
+    });
+    let v = verifier_pointing_at(&server);
+
+    let ctx = v.verify(&sign_token(&keys, base.clone())).await.unwrap();
+    assert_eq!(ctx.verified_identities, None, "absent claim");
+
+    let mut with = base.clone();
+    with["verified_identities"] = json!(["store:t1:u1", "store:t1:u1", "mail:jr@example.org"]);
+    let ctx = v.verify(&sign_token(&keys, with.clone())).await.unwrap();
+    assert_eq!(
+        ctx.verified_identities,
+        Some(vec![
+            "store:t1:u1".to_owned(),
+            "mail:jr@example.org".to_owned()
+        ])
+    );
+
+    for bad in [
+        json!("store:t1:u1"),
+        json!([""]),
+        json!([1]),
+        json!(vec!["x"; 33]),
+    ] {
+        let mut t = base.clone();
+        t["verified_identities"] = bad.clone();
+        assert!(
+            matches!(
+                v.verify(&sign_token(&keys, t)).await,
+                Err(AuthError::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
+
+    // A machine token never carries a person's identities.
+    let mut machine = with.clone();
+    machine["run_id"] = json!("01HRUN");
+    let ctx = v.verify(&sign_token(&keys, machine)).await.unwrap();
+    assert_eq!(ctx.verified_identities, None);
+
+    // The claim name is configuration.
+    let renamed = OidcVerifier::new(
+        OidcConfig::new(issuer.clone(), AUDIENCE.to_owned())
+            .with_jwks_uri(format!("{issuer}/protocol/openid-connect/certs"))
+            .with_identities_claim("store_ids"),
+    );
+    let ctx = renamed.verify(&sign_token(&keys, with)).await.unwrap();
+    assert_eq!(
+        ctx.verified_identities, None,
+        "the default name is not read"
+    );
+    let mut other = base;
+    other["store_ids"] = json!(["store:t1:u2"]);
+    let ctx = renamed.verify(&sign_token(&keys, other)).await.unwrap();
+    assert_eq!(
+        ctx.verified_identities,
+        Some(vec!["store:t1:u2".to_owned()])
+    );
+}

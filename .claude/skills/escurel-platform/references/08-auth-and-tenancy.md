@@ -90,6 +90,13 @@ branch merges (`merge_branch`) are not covered, and an admin token without the c
 `whoami` echoes the claim. A machine token (a run, an agent, an actor, a narrowed skill token) never carries a person:
 the claim is ignored there. Tests: `resign_token_with_claim(&token, "same_person", json!([..]))`.
 
+**Verified identities in a remote store** (`verified_identities` claim, renamed by
+`ESCUREL_AUTH_IDENTITIES_CLAIM`). On a gateway that mirrors pages to a remote store, the person's account ids in that
+store (in the form the store names its editors) come in a signed claim of their own: an array of at most 32 non-empty
+strings; anything else is an invalid token, and a machine token never carries it. Accepting a store proposal needs it,
+and none of the ids may be one of the proposal's editors. A service credential that acts for a person carries that
+person's ids. Tests: `resign_token_with_claim(&token, "verified_identities", json!([..]))`.
+
 **Service roles** (`ESCUREL_AUTH_ROLE_TOOLS="app:worker=list_inbox,list_events,expand,create_draft,...;<role>=..."`).
 A token whose groups carry a listed role value may call only that role's tools; every other tool is refused with
 `-32001`, `data.code: "role_restricted"`, and `tools/list` shows only the allowed ones. Two listed roles give the

@@ -56,6 +56,12 @@ pub enum DraftsBackend {
     },
 }
 
+/// [`DraftInfo::origin`] of a draft a member (a person or an agent) filed.
+pub const ORIGIN_MEMBER: &str = "member";
+/// [`DraftInfo::origin`] of a store proposal: a direct edit found in the
+/// remote store a mirrored page is kept in.
+pub const ORIGIN_STORE: &str = "store";
+
 /// A held write, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftInfo {
@@ -104,6 +110,28 @@ pub struct DraftInfo {
     /// The person who asked for the run an agent author worked in, resolved by the gateway when the draft was
     /// filed; `None` outside a run. Separation of duties treats them as an author.
     pub requested_by: Option<String>,
+    /// [`ORIGIN_MEMBER`] or [`ORIGIN_STORE`]. At most one draft per origin and
+    /// page is open, so a member's draft does not prevent a store proposal.
+    pub origin: String,
+    /// A store proposal's editors: the remote store's account ids of every
+    /// version from the accepted to the observed one, and the verified
+    /// identities of a member who filed it. Set by the gateway only; empty on
+    /// a member draft.
+    pub editors: Vec<String>,
+    /// Every one of those versions was read with an author.
+    pub editors_complete: bool,
+    /// The member who filed a store proposal under their own name (needed when
+    /// its editors are not complete). Separation of duties treats them as an
+    /// author.
+    pub filed_by: Option<String>,
+}
+
+impl DraftInfo {
+    /// A store proposal (a direct edit in the remote store), not a member's draft.
+    #[must_use]
+    pub fn is_store_proposal(&self) -> bool {
+        self.origin == ORIGIN_STORE
+    }
 }
 
 /// A changeset as a queue row (#509 §1): the held writes of one run, counted
@@ -153,6 +181,12 @@ pub struct NewDraft {
     pub minted_by: Option<String>,
     /// The person who asked for the agent author's run; server-set.
     pub requested_by: Option<String>,
+    /// `None` (a member's draft) or [`ORIGIN_STORE`]; server-set.
+    pub origin: Option<String>,
+    /// A store proposal's editors; server-set.
+    pub editors: Vec<String>,
+    /// Whether every editor is known; server-set.
+    pub editors_complete: bool,
 }
 
 /// Hex sha256 of a draft's bytes. Free function so the server can compute the
@@ -197,7 +231,21 @@ fn row_to_draft(row: &duckdb::Row<'_>) -> duckdb::Result<DraftInfo> {
         root_event_id: row.get(14)?,
         minted_by: row.get(15)?,
         requested_by: row.get(16)?,
+        origin: row
+            .get::<_, Option<String>>(17)?
+            .unwrap_or_else(|| ORIGIN_MEMBER.to_owned()),
+        editors: row
+            .get::<_, Option<String>>(18)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
+        editors_complete: row.get::<_, Option<bool>>(19)?.unwrap_or(false),
+        filed_by: row.get(20)?,
     })
+}
+
+/// The editors list as stored: a JSON array, `NULL` for a member's draft.
+fn editors_column(origin: Option<&str>, editors: &[String]) -> Option<String> {
+    origin.map(|_| serde_json::to_string(editors).unwrap_or_else(|_| "[]".to_owned()))
 }
 
 fn select_cols(table: &str) -> String {
@@ -205,7 +253,8 @@ fn select_cols(table: &str) -> String {
         "SELECT draft_id, target_page_id, content, content_sha256, base_sha256, \
          author, event_id, status, reason, decided_by, \
          strftime(created_at, '%Y-%m-%dT%H:%M:%SZ'), changeset_id, base_version, \
-         run_id, root_event_id, minted_by, requested_by \
+         run_id, root_event_id, minted_by, requested_by, \
+         origin, editors, editors_complete, filed_by \
          FROM {table}"
     )
 }
@@ -258,6 +307,8 @@ impl Indexer {
     pub async fn create_draft(&self, draft: NewDraft) -> Result<DraftInfo, IndexerError> {
         let draft_id = Ulid::new().to_string();
         let hash = content_hash(&draft.content);
+        let editors = editors_column(draft.origin.as_deref(), &draft.editors);
+        let editors_complete = draft.origin.as_ref().map(|_| draft.editors_complete);
         let table = self.drafts_table();
         let tenant = self.drafts_tenant_scope().map(str::to_owned);
         let conn = self.conn.lock().await;
@@ -268,8 +319,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (tenant, draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
+                      origin, editors, editors_complete, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     t,
@@ -286,6 +338,9 @@ impl Indexer {
                     &draft.root_event_id,
                     &draft.minted_by,
                     &draft.requested_by,
+                    &draft.origin,
+                    &editors,
+                    &editors_complete,
                 ],
             )?;
         } else {
@@ -294,8 +349,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
+                      origin, editors, editors_complete, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     &draft_id,
@@ -311,6 +367,9 @@ impl Indexer {
                     &draft.root_event_id,
                     &draft.minted_by,
                     &draft.requested_by,
+                    &draft.origin,
+                    &editors,
+                    &editors_complete,
                 ],
             )?;
         }
@@ -383,6 +442,20 @@ impl Indexer {
         &self,
         target_page_id: &str,
     ) -> Result<Option<DraftInfo>, IndexerError> {
+        self.open_draft_for_page_of(target_page_id, ORIGIN_MEMBER)
+            .await
+    }
+
+    /// The OPEN draft of `origin` ([`ORIGIN_MEMBER`] or [`ORIGIN_STORE`])
+    /// against `target_page_id`: there is at most one per origin and page.
+    ///
+    /// # Errors
+    /// When the query fails.
+    pub async fn open_draft_for_page_of(
+        &self,
+        target_page_id: &str,
+        origin: &str,
+    ) -> Result<Option<DraftInfo>, IndexerError> {
         let table = self.drafts_table();
         let tenant = self.drafts_tenant_scope().map(str::to_owned);
         let conn = self.conn.lock().await;
@@ -390,18 +463,20 @@ impl Indexer {
             Some(t) => (
                 format!(
                     "{} WHERE tenant = ? AND target_page_id = ? AND status = 'open' \
+                     AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
                      ORDER BY created_at DESC LIMIT 1",
                     select_cols(&table)
                 ),
-                vec![t.clone(), target_page_id.to_owned()],
+                vec![t.clone(), target_page_id.to_owned(), origin.to_owned()],
             ),
             None => (
                 format!(
                     "{} WHERE target_page_id = ? AND status = 'open' \
+                     AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
                      ORDER BY created_at DESC LIMIT 1",
                     select_cols(&table)
                 ),
-                vec![target_page_id.to_owned()],
+                vec![target_page_id.to_owned(), origin.to_owned()],
             ),
         };
         let mut stmt = conn.prepare(&sql)?;
@@ -642,6 +717,62 @@ impl Indexer {
         }
         // The queue changed shape: a reviewer looking at this draft on another
         // device is looking at bytes that no longer exist (#474).
+        self.bump_mutation_epoch();
+        self.get_draft(draft_id).await
+    }
+
+    /// A member files an OPEN store proposal under their own name: `filed_by`
+    /// is set, and `add_editors` (the member's verified identities) join its
+    /// editors; nobody is removed. Returns the updated row, or `None` when no
+    /// open store proposal with that id exists.
+    ///
+    /// # Errors
+    /// When the update or the read-back fails.
+    pub async fn file_store_draft(
+        &self,
+        draft_id: &str,
+        filed_by: &str,
+        add_editors: &[String],
+    ) -> Result<Option<DraftInfo>, IndexerError> {
+        let Some(current) = self
+            .get_draft(draft_id)
+            .await?
+            .filter(|d| d.status == "open" && d.is_store_proposal())
+        else {
+            return Ok(None);
+        };
+        let mut editors = current.editors.clone();
+        for e in add_editors {
+            if !editors.contains(e) {
+                editors.push(e.clone());
+            }
+        }
+        let editors = serde_json::to_string(&editors).unwrap_or_else(|_| "[]".to_owned());
+        let table = self.drafts_table();
+        let tenant = self.drafts_tenant_scope().map(str::to_owned);
+        let n = {
+            let conn = self.conn.lock().await;
+            match &tenant {
+                Some(t) => conn.execute(
+                    &format!(
+                        "UPDATE {table} SET filed_by = ?, editors = ? \
+                         WHERE tenant = ? AND draft_id = ? AND status = 'open' \
+                         AND origin = '{ORIGIN_STORE}'"
+                    ),
+                    duckdb::params![filed_by, editors, t, draft_id],
+                )?,
+                None => conn.execute(
+                    &format!(
+                        "UPDATE {table} SET filed_by = ?, editors = ? \
+                         WHERE draft_id = ? AND status = 'open' AND origin = '{ORIGIN_STORE}'"
+                    ),
+                    duckdb::params![filed_by, editors, draft_id],
+                )?,
+            }
+        };
+        if n == 0 {
+            return Ok(None);
+        }
         self.bump_mutation_epoch();
         self.get_draft(draft_id).await
     }

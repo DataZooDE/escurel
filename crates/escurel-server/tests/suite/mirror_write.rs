@@ -145,7 +145,7 @@ async fn working_copy(h: &Harness, page: &str) -> Option<String> {
 async fn update_page_of_a_mirrored_kind_lands_in_the_remote_store_and_the_ledger() {
     let h = start().await;
     let one = customer("acme", "one");
-    let out = update(&h, ACME, &one, None).await;
+    let out = update(&h, ACME, &one, Some("")).await;
     assert!(ok(&out), "{out}");
     assert_eq!(
         h.remote
@@ -192,7 +192,7 @@ async fn a_page_of_an_unlisted_kind_and_a_skill_page_stay_local() {
 async fn an_alias_of_a_mirrored_page_with_an_empty_segment_is_refused() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let before = remote_state(&h);
     for alias in [
         "markdown/instances/customer//acme.md",
@@ -214,7 +214,7 @@ async fn an_alias_of_a_mirrored_page_with_an_empty_segment_is_refused() {
 async fn a_direct_edit_answers_store_changed_and_keeps_the_working_copy() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     h.remote.edit(
         &remote_key("customer/acme.md"),
         customer("acme", "edited in the remote store"),
@@ -239,7 +239,7 @@ async fn a_direct_edit_answers_store_changed_and_keeps_the_working_copy() {
 async fn an_unreachable_store_answers_store_unavailable_and_the_next_write_recovers() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     h.remote.set_reachable(false);
     let out = update(&h, ACME, &customer("acme", "two"), Some(&sha(&one))).await;
     assert_eq!(out["error"]["data"]["code"], "store_unavailable", "{out}");
@@ -266,7 +266,7 @@ async fn an_unreachable_store_answers_store_unavailable_and_the_next_write_recov
 async fn the_gate_is_free_while_a_remote_write_is_in_flight() {
     let h = Arc::new(start().await);
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let hold = h.remote.hold_next(HoldPoint::BeforeApply);
     let h2 = Arc::clone(&h);
     let base = sha(&one);
@@ -276,7 +276,7 @@ async fn the_gate_is_free_while_a_remote_write_is_in_flight() {
     // Another page writes while the first write waits in the remote store.
     let beta = tokio::time::timeout(
         Duration::from_secs(20),
-        update(&h, BETA, &customer("beta", "b"), None),
+        update(&h, BETA, &customer("beta", "b"), Some("")),
     )
     .await
     .expect("no lock is held across the remote call");
@@ -343,7 +343,7 @@ fn tarball(entries: &[(&str, &str)]) -> String {
 async fn a_mirrored_page_written_outside_the_sequence_is_refused() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let note = "---\nkind: instance\nskill: note\nid: n1\n---\n# n1\nlocal\n";
     assert!(ok(&update(&h, NOTE, note, None).await));
     let admin = h
@@ -415,8 +415,8 @@ async fn a_branch_merge_deleting_a_mirrored_page_is_refused_before_anything_land
     let h = start_with(true).await;
     let acme = customer("acme", "one");
     let beta = customer("beta", "b");
-    assert!(ok(&update(&h, ACME, &acme, None).await));
-    assert!(ok(&update(&h, BETA, &beta, None).await));
+    assert!(ok(&update(&h, ACME, &acme, Some("")).await));
+    assert!(ok(&update(&h, BETA, &beta, Some("")).await));
     let token = h.process.mint_token(TENANT, Role::Agent);
     let made = rpc(&h, &token, "create_branch", json!({ "name": "ready" })).await;
     assert!(made.get("error").is_none(), "{made}");
@@ -450,13 +450,59 @@ async fn a_branch_merge_deleting_a_mirrored_page_is_refused_before_anything_land
     assert_eq!(remote_state(&h), before);
 }
 
+/// A branch merge edits and creates mirrored pages through the write
+/// sequence: every member write names its base (a version to merge on, or the
+/// page as it stands), so a mirrored page's base requirement never refuses a
+/// merge half-way.
+#[tokio::test]
+async fn a_branch_merge_editing_and_creating_mirrored_pages_lands_through_the_sequence() {
+    for live_crdt in [false, true] {
+        let h = start_with(live_crdt).await;
+        let acme = customer("acme", "one");
+        assert!(ok(&update(&h, ACME, &acme, Some("")).await));
+        let token = h.process.mint_token(TENANT, Role::Agent);
+        let made = rpc(&h, &token, "create_branch", json!({ "name": "ready" })).await;
+        assert!(made.get("error").is_none(), "{made}");
+        for (page, content) in [
+            (ACME, customer("acme", "merged")),
+            (BETA, customer("beta", "new")),
+        ] {
+            let edit = rpc(
+                &h,
+                &token,
+                "update_page",
+                json!({ "page_id": page, "content": content, "branch": "ready" }),
+            )
+            .await;
+            assert!(ok(&edit), "{edit}");
+        }
+        let reviewer = h
+            .process
+            .mint_token_with_sub(TENANT, Role::Admin, "test-reviewer");
+        let merged = rpc(&h, &reviewer, "merge_branch", json!({ "name": "ready" })).await;
+        assert!(ok(&merged), "live_crdt={live_crdt}: {merged}");
+        for (page, path, text) in [
+            (ACME, "customer/acme.md", "merged"),
+            (BETA, "customer/beta.md", "new"),
+        ] {
+            let landed = working_copy(&h, page).await.unwrap_or_default();
+            assert!(landed.contains(text), "live_crdt={live_crdt}: {landed}");
+            assert_eq!(
+                h.remote.head_body(&remote_key(path)).as_deref(),
+                Some(landed.as_bytes()),
+                "live_crdt={live_crdt}: the remote store holds what landed"
+            );
+        }
+    }
+}
+
 /// A changeset's members are promoted one by one through `promote_draft`,
 /// so a mirrored member lands through the write sequence.
 #[tokio::test]
 async fn a_changeset_member_of_a_mirrored_kind_lands_through_the_sequence() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let author = h.process.mint_token(TENANT, Role::Agent);
     let drafted = customer("acme", "from a changeset");
     let created = rpc(
@@ -502,7 +548,7 @@ async fn a_changeset_member_of_a_mirrored_kind_lands_through_the_sequence() {
 async fn a_promoted_draft_of_a_mirrored_page_lands_through_the_sequence() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let author = h.process.mint_token(TENANT, Role::Agent);
     let proposed = customer("acme", "drafted");
     let created = rpc(
@@ -547,7 +593,7 @@ async fn a_promoted_draft_of_a_mirrored_page_lands_through_the_sequence() {
 async fn an_out_of_date_draft_of_a_mirrored_page_is_refused_not_merged() {
     let h = start_with(true).await;
     let base = "---\nkind: instance\nskill: customer\nid: acme\nowner: mara\nstatus: open\n---\n# acme\nbody\n";
-    assert!(ok(&update(&h, ACME, base, None).await));
+    assert!(ok(&update(&h, ACME, base, Some("")).await));
     let author = h.process.mint_token(TENANT, Role::Agent);
     let drafted = base.replace("status: open", "status: closed");
     let created = rpc(
@@ -596,7 +642,7 @@ async fn an_out_of_date_draft_of_a_mirrored_page_is_refused_not_merged() {
 async fn a_draft_cannot_be_discarded_while_its_promotion_is_in_flight() {
     let h = Arc::new(start().await);
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let author = h.process.mint_token(TENANT, Role::Agent);
     let proposed = customer("acme", "drafted");
     let created = rpc(
@@ -658,7 +704,7 @@ async fn a_draft_cannot_be_discarded_while_its_promotion_is_in_flight() {
 async fn a_discarded_draft_is_not_promoted_to_a_mirrored_page() {
     let h = start().await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let author = h.process.mint_token(TENANT, Role::Agent);
     let created = rpc(
         &h,
@@ -703,7 +749,7 @@ async fn a_discarded_draft_is_not_promoted_to_a_mirrored_page() {
 async fn a_discard_while_a_promotion_settles_an_earlier_write_wins() {
     let h = Arc::new(start().await);
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     // An earlier write whose outcome is unknown (it did not land).
     h.remote.set_reachable(false);
     let out = update(&h, ACME, &customer("acme", "two"), Some(&sha(&one))).await;
@@ -912,7 +958,7 @@ async fn commit_session(h: &Harness, session: &str, opened: &Value, text: &str) 
 async fn close_session_of_a_mirrored_page_lands_through_the_sequence() {
     let h = start_with(true).await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let edited = customer("acme", "edited in a session");
     let out = session_commit(&h, ACME, &edited).await;
     assert!(ok(&out), "{out}");
@@ -938,7 +984,7 @@ async fn close_session_of_a_mirrored_page_lands_through_the_sequence() {
 async fn close_session_after_the_page_moved_is_refused_and_writes_nothing() {
     let h = start_with(true).await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     let token = h.process.mint_token(TENANT, Role::Agent);
     let opened = rpc(&h, &token, "open_session", json!({ "page_id": ACME })).await;
     let session = opened["result"]["structuredContent"]["session"]
@@ -967,7 +1013,7 @@ async fn close_session_after_the_page_moved_is_refused_and_writes_nothing() {
 async fn close_session_over_a_direct_edit_answers_store_changed() {
     let h = start_with(true).await;
     let one = customer("acme", "one");
-    assert!(ok(&update(&h, ACME, &one, None).await));
+    assert!(ok(&update(&h, ACME, &one, Some("")).await));
     h.remote.edit(
         &remote_key("customer/acme.md"),
         customer("acme", "edited in the remote store"),

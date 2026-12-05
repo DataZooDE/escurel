@@ -10,6 +10,25 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 ## Unreleased
 
 Added:
+- **Store proposals.** A direct edit of a mirrored page in the remote store is a draft of `origin: store` (every
+  draft now answers `origin`, `member` or `store`; at most one open draft per origin and page), with the edit's
+  `editors` (the remote store's account ids of every version since the accepted one) and `editors_complete`.
+  The online paths that find an edit (a write refused as changed, later versions on top of a write, recovery)
+  file it; `Mirror::file_proposal` is the entry point for the sync job. A newer version replaces the proposal and
+  keeps every editor. `promote_draft` accepts it: unchanged, the working copy takes it over with no remote write
+  (journal kind `adopt`); with `content`, the correction is written back conditional on the version the reviewer
+  saw. `discard_draft` of a store proposal **rejects** it: the accepted version is written back to the remote
+  store through the write sequence (`rejected: true, written_back: true`; the draft's `on_discard` tells the
+  reviewer before), needs review authority on the page (`not_reviewer`), and leaves the proposal open if the
+  write back fails. A draft session on a store proposal is refused. Bytes that cannot be a page make the ledger
+  row `problem`. Journal rows gain `kind` (`write`, `proposal`, `adopt`).
+- **The one four-eyes rule for store proposals.** Whoever edited may not accept the edit: the reviewer's
+  verified identities come in a signed token claim (`verified_identities`, renamed by
+  `ESCUREL_AUTH_IDENTITIES_CLAIM`; an array of at most 32 account ids, read strictly, never on a machine token;
+  `whoami` returns it). Accepting needs it (`identities_required`), none of the ids may be an editor
+  (`store_editor`), and an edit whose editors are not all known is accepted only after a member filed it under
+  their own name (`file_store_proposal`, new tool) and by someone else (`store_editors_incomplete`). The existing
+  self-review rules stay; the member who filed it counts as an author.
 - **Remote store mirror: write sequence, journal, ledger, observations.** With `ESCUREL_MIRROR_REMOTE` and
   `ESCUREL_MIRROR_KINDS`, the accepted pages of the listed instance kinds are also written to a remote store
   that people edit directly. `update_page` (with `promote_draft`) and `close_session` write a mirrored page in
@@ -82,6 +101,15 @@ Added:
   `MirrorStep::LateLandingTaken`.
 
 Changed:
+- **A write of a mirrored page needs a base.** `update_page` of a page mirrored to a remote store without
+  `base_sha256` (`""` to create) or `base_version` answers `ok: false` with `base_required`; a promotion of a
+  draft without a base is the same write.
+- **A late landing of a rejected or discarded draft is not accepted.** An abandoned promotion whose draft was
+  decided otherwise before its bytes landed late in the remote store is filed as a store proposal like a direct
+  edit, instead of being finalised.
+- **A decision recovery finished is announced.** The finalise step that records a draft decision publishes its
+  review event and, for an acceptance, assigns the draft's inbox event (both idempotent), also when recovery
+  finished the decision after a crash.
 - **A remote store mirror needs a token verifier and an enforced write ACL.** `ESCUREL_MIRROR_REMOTE` is
   refused at start without `ESCUREL_AUTH_OIDC_ISSUER` or with `ESCUREL_WRITE_ACL` other than `enforce`.
 - **`store_unavailable` on a mirrored page may still land.** The write's outcome may be unknown, or it may

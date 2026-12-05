@@ -300,6 +300,21 @@ pub(super) async fn may_see(
 }
 
 fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
+    let mut out = draft_json_fields(d);
+    if d.is_store_proposal() {
+        // The reviewer is told before deciding: rejecting is not a local
+        // discard, it writes to the remote store.
+        out["on_discard"] = json!(STORE_REJECT_NOTICE);
+    }
+    out
+}
+
+/// What `discard_draft` does to a store proposal, as `list_drafts` and
+/// `get_draft` show it before the reviewer decides.
+pub(super) const STORE_REJECT_NOTICE: &str = "rejects the edit: the accepted version is written \
+     back to the remote store over it, and the proposal is closed";
+
+fn draft_json_fields(d: &escurel_index::drafts::DraftInfo) -> Value {
     json!({
         "draft_id": d.draft_id,
         "target_page_id": d.target_page_id,
@@ -318,6 +333,10 @@ fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
         "root_event_id": d.root_event_id,
         "minted_by": d.minted_by,
         "requested_by": d.requested_by,
+        "origin": d.origin,
+        "editors": d.editors,
+        "editors_complete": d.editors_complete,
+        "filed_by": d.filed_by,
     })
 }
 
@@ -347,6 +366,42 @@ struct ReviewTransition<'a> {
 /// names the row and the transition), so a retried decision is one event.
 async fn publish_review_event(
     state: &crate::server::AppState,
+    indexer: &Indexer,
+    t: ReviewTransition<'_>,
+) {
+    record_review_event(Some(&state.events_tx), indexer, t).await;
+}
+
+/// A single draft's review transition (`draft-promoted`, `draft-discarded`,
+/// `draft-created`), for a decision the mirror's finalise step recorded, also
+/// when recovery finished it (no `AppState` at boot: then nothing is
+/// broadcast, the event is stored). Idempotent like every review event.
+pub(crate) async fn draft_review_event(
+    events_tx: Option<&tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>>,
+    indexer: &Indexer,
+    title: &str,
+    draft: &DraftInfo,
+    decided_by: &str,
+    reason: &str,
+) {
+    record_review_event(
+        events_tx,
+        indexer,
+        ReviewTransition {
+            title,
+            draft: Some(draft),
+            lineage: draft,
+            changeset_id: None,
+            decided_by,
+            already_decided: false,
+            reason,
+        },
+    )
+    .await;
+}
+
+async fn record_review_event(
+    events_tx: Option<&tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>>,
     indexer: &Indexer,
     t: ReviewTransition<'_>,
 ) {
@@ -398,7 +453,9 @@ async fn publish_review_event(
         .await
     {
         Ok(stored) => {
-            let _ = state.events_tx.send(std::sync::Arc::new(stored));
+            if let Some(tx) = events_tx {
+                let _ = tx.send(std::sync::Arc::new(stored));
+            }
         }
         Err(e) => tracing::warn!(
             transition = t.title,
@@ -888,6 +945,7 @@ pub(super) async fn tool_create_draft(
                     .map(str::to_owned),
                 None => requester_of_run(indexer, &caller, "create_draft").await?,
             },
+            ..NewDraft::default()
         })
         .await
         .map_err(|e| JsonRpcError::internal(format!("create_draft: {e}")))?;
@@ -1125,9 +1183,18 @@ pub(super) async fn tool_promote_draft(
         &caller,
         &subject,
         &draft.author,
-        &[draft.minted_by.as_deref(), draft.requested_by.as_deref()],
+        &[
+            draft.minted_by.as_deref(),
+            draft.requested_by.as_deref(),
+            draft.filed_by.as_deref(),
+        ],
     ) {
         return Ok(self_review_refusal(&draft.draft_id));
+    }
+    // The one four-eyes rule of a store proposal; asked again under the gate
+    // at the write (`update_page`), on the draft as it is then.
+    if let Some(refused) = store_review_refusal(&caller, &draft) {
+        return Ok(refused);
     }
     let landing = match crate::write_back::run(
         state,
@@ -1401,6 +1468,12 @@ pub(super) async fn tool_discard_draft(
     }
     if let Some(d) = &draft
         && d.status == "open"
+        && d.is_store_proposal()
+    {
+        return reject_store_proposal(state, indexer, caller, write_acl, d, &a).await;
+    }
+    if let Some(d) = &draft
+        && d.status == "open"
         && !may_discard(indexer, &caller, write_acl, d).await?
     {
         return Ok(discard_refusal(&d.draft_id));
@@ -1449,6 +1522,227 @@ pub(super) async fn tool_discard_draft(
         .await;
     }
     Ok(json!({ "ok": true, "draft_id": a.draft_id }))
+}
+
+/// `discard_draft` of an open store proposal: a **rejection**. It needs review
+/// authority on the page (the write ACL on the page as it stands, whatever
+/// the token asserts): anyone who may review the page may restore its
+/// accepted version, the editor too. The accepted version is written back to
+/// the remote store, conditional on the version the reviewer saw; the
+/// proposal is closed as discarded and the page unlocked. If the write back
+/// fails the proposal stays open.
+async fn reject_store_proposal(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    draft: &DraftInfo,
+    a: &DecideDraftArgs,
+) -> Result<Value, JsonRpcError> {
+    if crate::mcp::tools_write::is_machine_caller(&caller) {
+        return Ok(promote_requires_human(&draft.draft_id));
+    }
+    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+        return Ok(not_reviewer_refusal(&draft.draft_id));
+    }
+    let decided_by = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    if service_needs_human(&caller, &decided_by) {
+        return Ok(service_needs_human_refusal(&draft.draft_id));
+    }
+    crate::mirror_write::reject_proposal(
+        state,
+        indexer,
+        draft,
+        &decided_by,
+        &a.reason,
+        crate::mcp::tools_write::stamped_principal(caller.subject),
+    )
+    .await
+    .map_err(|e| crate::mcp::tools_write::write_error("discard_draft", &e))?;
+    Ok(json!({
+        "ok": true,
+        "draft_id": draft.draft_id,
+        "rejected": true,
+        "written_back": true,
+        "decided_by": decided_by,
+    }))
+}
+
+/// Whether `caller` may review `page_id`: the write ACL on the page as it
+/// stands (an admin, or whoever may write it). A page that is gone or whose
+/// ACL cannot be read answers no. Follows `ESCUREL_WRITE_ACL`.
+async fn may_review_page(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    page_id: &str,
+) -> Result<bool, JsonRpcError> {
+    if caller.is_admin {
+        return Ok(true);
+    }
+    let Some(stored) = indexer
+        .read_page_markdown(page_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("review acl: {e}")))?
+    else {
+        return Ok(false);
+    };
+    if escurel_md::parse(&stored).is_err() {
+        return Ok(false);
+    }
+    Ok(
+        crate::mcp::tools_write::write_acl_refusal(indexer, caller, write_acl, page_id, &stored)
+            .await
+            .is_ok_and(|refused| refused.is_none()),
+    )
+}
+
+fn not_reviewer_refusal(id: &str) -> Value {
+    json!({
+        "ok": false,
+        "issues": [{
+            "severity": "error",
+            "code": "not_reviewer",
+            "location": "draft_id",
+            "message": format!(
+                "`{id}` is a store proposal: deciding it needs review authority on its page \
+                 (the right to write the page)"
+            ),
+        }],
+    })
+}
+
+/// The one four-eyes rule of a store proposal (separation of duties by
+/// verified identity): whoever edited the file in the remote store may not
+/// accept that edit. The caller must present verified identities (the
+/// signed claim `ESCUREL_AUTH_IDENTITIES_CLAIM`; a service credential carries
+/// those of the person it acts for), none of them may be one of the
+/// proposal's editors, and an edit whose editors are not all known is
+/// accepted only after a member filed it under their own name
+/// (`file_store_proposal`) — by someone else. `None` for a member's draft.
+pub(super) fn store_review_refusal(caller: &AclCaller<'_>, draft: &DraftInfo) -> Option<Value> {
+    if !draft.is_store_proposal() {
+        return None;
+    }
+    let refusal = |code: &str, message: String, suggestion: &str| {
+        json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": code,
+                "location": "draft_id",
+                "message": message,
+                "suggestion": suggestion,
+            }],
+        })
+    };
+    let Some(ids) = caller.verified_identities.filter(|ids| !ids.is_empty()) else {
+        return Some(refusal(
+            "identities_required",
+            format!(
+                "`{}` is a store proposal: accepting it needs your verified identities in the \
+                 remote store, and the token carries none",
+                draft.draft_id
+            ),
+            "sign in with a token that carries the verified-identities claim",
+        ));
+    };
+    if ids.iter().any(|id| draft.editors.contains(id)) {
+        return Some(refusal(
+            "store_editor",
+            format!(
+                "`{}` is an edit you made in the remote store: another person has to accept it",
+                draft.draft_id
+            ),
+            "ask a reviewer who did not edit the file; `discard_draft` rejects it",
+        ));
+    }
+    if !draft.editors_complete && draft.filed_by.is_none() {
+        return Some(refusal(
+            "store_editors_incomplete",
+            format!(
+                "`{}`: not every version of this edit names who saved it, so nobody can be sure \
+                 not to be accepting their own edit",
+                draft.draft_id
+            ),
+            "a member files it under their own name (`file_store_proposal`), then another \
+             member accepts it",
+        ));
+    }
+    None
+}
+
+#[derive(Deserialize)]
+pub(super) struct FileStoreProposalArgs {
+    draft_id: String,
+    /// As `promote_draft`'s: the human a gateway verified.
+    #[serde(default)]
+    decided_by: Option<String>,
+}
+
+/// A member files an open store proposal under their own name: they take it
+/// on as their edit (their verified identities join its editors, nobody is
+/// removed, and they are recorded as `filed_by`), so that an edit whose
+/// editors are not all known can be accepted by another member.
+pub(super) async fn tool_file_store_proposal(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    let a: FileStoreProposalArgs = parse_args(args, "file_store_proposal")?;
+    let draft = indexer
+        .get_draft(&a.draft_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("file_store_proposal: {e}")))?;
+    let Some(draft) = draft else {
+        return Ok(not_found(&a.draft_id));
+    };
+    if !may_see(indexer, &caller, &draft).await? {
+        return Ok(not_found(&a.draft_id));
+    }
+    if !draft.is_store_proposal() || draft.status != "open" {
+        return Ok(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "not_a_store_proposal",
+                "location": "draft_id",
+                "message": format!("`{}` is not an open store proposal", a.draft_id),
+            }],
+        }));
+    }
+    if crate::mcp::tools_write::is_machine_caller(&caller) {
+        return Ok(promote_requires_human(&draft.draft_id));
+    }
+    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+        return Ok(not_reviewer_refusal(&draft.draft_id));
+    }
+    let filed_by = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    if service_needs_human(&caller, &filed_by) {
+        return Ok(service_needs_human_refusal(&draft.draft_id));
+    }
+    // Under the write gate, like the decisions it enables: an acceptance in
+    // flight holds the draft.
+    let _gate = state.update_page_gate.lock().await;
+    if let Some(mirror) = state.mirror.as_ref()
+        && let Some(reserved) = mirror.draft_in_flight(&draft.draft_id)
+    {
+        return Err(crate::mcp::tools_write::write_error(
+            "file_store_proposal",
+            &IndexerError::Store(reserved),
+        ));
+    }
+    let ids = caller.verified_identities.unwrap_or_default();
+    let Some(filed) = indexer
+        .file_store_draft(&draft.draft_id, &filed_by, ids)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("file_store_proposal: {e}")))?
+    else {
+        return Ok(not_found(&a.draft_id));
+    };
+    Ok(json!({ "ok": true, "draft": draft_to_json(&filed) }))
 }
 
 /// The blocking set for a DRAFT, which is the shared one plus every key the
@@ -1974,7 +2268,11 @@ pub(super) async fn tool_promote_changeset(
             &caller,
             &subject,
             &m.author,
-            &[m.minted_by.as_deref(), m.requested_by.as_deref()],
+            &[
+                m.minted_by.as_deref(),
+                m.requested_by.as_deref(),
+                m.filed_by.as_deref(),
+            ],
         ) {
             return Ok(self_review_refusal(&a.changeset_id));
         }

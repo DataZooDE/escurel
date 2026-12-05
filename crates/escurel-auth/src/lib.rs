@@ -33,5 +33,6 @@ pub use signer::{
 };
 pub use token_file::{TokenFile, TokenFileError};
 pub use verifier::{
-    AuthContext, AuthError, OidcConfig, OidcVerifier, Role, RunClaims, ServiceRole,
+    AuthContext, AuthError, IDENTITIES_CLAIM, OidcConfig, OidcVerifier, Role, RunClaims,
+    ServiceRole,
 };

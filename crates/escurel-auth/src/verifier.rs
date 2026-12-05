@@ -41,6 +41,12 @@ pub struct OidcConfig {
     /// for the data-level ACL. Default `"roles"` (the same claim admin
     /// derives from). Parsed leniently — see [`parse_groups_claim`].
     pub groups_claim: String,
+    /// JWT claim name that carries the caller's VERIFIED IDENTITIES in a remote
+    /// store (the account ids a remote store names its editors by). Default
+    /// `"verified_identities"`. Read strictly, like `same_person`: an array of at
+    /// most [`SAME_PERSON_MAX`] non-empty strings, anything else is an invalid
+    /// token. See [`AuthContext::verified_identities`].
+    pub identities_claim: String,
     /// TTL for the in-memory JWKS cache.
     pub jwks_refresh: Duration,
     /// Optional override for the JWKS URL. When `None`, the
@@ -94,6 +100,7 @@ impl OidcConfig {
             runner_role_value: "escurel:runner".to_owned(),
             bridge_role_value: "escurel:bridge".to_owned(),
             groups_claim: "roles".to_owned(),
+            identities_claim: IDENTITIES_CLAIM.to_owned(),
             jwks_refresh: Duration::from_secs(300),
             jwks_uri: None,
             additional_issuers: Vec::new(),
@@ -197,6 +204,14 @@ impl OidcConfig {
         self
     }
 
+    /// Rename the claim that carries the caller's verified identities (see
+    /// [`Self::identities_claim`]).
+    #[must_use]
+    pub fn with_identities_claim(mut self, claim: impl Into<String>) -> Self {
+        self.identities_claim = claim.into();
+        self
+    }
+
     fn effective_jwks_uri(&self) -> String {
         derive_jwks_uri(&self.issuer, self.jwks_uri.as_deref())
     }
@@ -283,26 +298,37 @@ pub struct AuthContext {
     /// another person's draft needs the right to make that write. `None` when the claim is absent,
     /// and always for a machine token: a run, an agent or an actor is nobody's person.
     pub same_person: Option<Vec<String>>,
+    /// The caller's verified identities in a remote store (the claim named by
+    /// [`OidcConfig::identities_claim`], default `verified_identities`): the
+    /// account ids the remote store names its editors by, asserted by the
+    /// signed token, never by an argument. An authorization input: who edited
+    /// a file in the remote store may not accept that edit, and accepting a
+    /// store proposal needs them at all. A service credential carries the ids
+    /// of the person it acts for. `None` when the claim is absent, and always
+    /// for a machine token.
+    pub verified_identities: Option<Vec<String>>,
 }
+
+/// The default claim carrying the caller's verified identities
+/// ([`AuthContext::verified_identities`]).
+pub const IDENTITIES_CLAIM: &str = "verified_identities";
 
 /// The claim naming the other subjects of the same person ([`AuthContext::same_person`]).
 pub const SAME_PERSON_CLAIM: &str = "same_person";
 /// The most subjects a `same_person` claim may name; more is an invalid token, never a shorter list.
 pub const SAME_PERSON_MAX: usize = 32;
 
-/// The `same_person` claim, read strictly: absent is `None`; anything but an array of at most
-/// [`SAME_PERSON_MAX`] non-empty strings (each at most 256 bytes, no control characters) is invalid.
-fn same_person_claim(
+/// A list-of-ids claim (`same_person`, the verified identities), read strictly: absent is `None`;
+/// anything but an array of at most [`SAME_PERSON_MAX`] non-empty strings (each at most 256 bytes,
+/// no control characters) is invalid. Duplicates are dropped.
+fn id_list_claim(
     rest: &serde_json::Map<String, serde_json::Value>,
+    claim: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
-    let Some(value) = rest.get(SAME_PERSON_CLAIM) else {
+    let Some(value) = rest.get(claim) else {
         return Ok(None);
     };
-    let invalid = || {
-        AuthError::Invalid(format!(
-            "`{SAME_PERSON_CLAIM}` must be an array of subjects"
-        ))
-    };
+    let invalid = || AuthError::Invalid(format!("`{claim}` must be an array of ids"));
     let list = value.as_array().ok_or_else(invalid)?;
     if list.len() > SAME_PERSON_MAX {
         return Err(invalid());
@@ -318,6 +344,13 @@ fn same_person_claim(
         }
     }
     Ok(Some(out))
+}
+
+/// The `same_person` claim (see [`id_list_claim`]).
+fn same_person_claim(
+    rest: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<Vec<String>>, AuthError> {
+    id_list_claim(rest, SAME_PERSON_CLAIM)
 }
 
 pub use escurel_types::service_role::ServiceRole;
@@ -539,6 +572,8 @@ impl OidcVerifier {
         let claims = token_data.claims;
         // A malformed `same_person` is an invalid token on every path, also where the value is then dropped.
         let same_person = same_person_claim(&claims.rest)?;
+        // Likewise a malformed verified-identities claim.
+        let verified_identities = id_list_claim(&claims.rest, &self.config.identities_claim)?;
         if entry.bridge {
             return bridge_context(
                 claims,
@@ -722,6 +757,11 @@ impl OidcVerifier {
             } else {
                 same_person
             },
+            verified_identities: if machine || agent_skill_is_set {
+                None
+            } else {
+                verified_identities
+            },
         })
     }
 
@@ -866,6 +906,7 @@ fn bridge_context(
         issued_at: Some(iat),
         asker: None,
         same_person: None,
+        verified_identities: None,
     })
 }
 
@@ -926,6 +967,7 @@ fn minted_bridge_context(claims: Claims, cfg: &OidcConfig) -> Result<AuthContext
         issued_at: Some(iat),
         asker,
         same_person: None,
+        verified_identities: None,
     })
 }
 

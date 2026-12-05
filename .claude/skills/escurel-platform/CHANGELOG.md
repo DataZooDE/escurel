@@ -4,6 +4,17 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.46.0 — store proposals
+
+- On a gateway that mirrors pages to a remote store, an edit made directly in the remote store is a draft with
+  `origin: "store"` (`editors`, `editors_complete`, `filed_by`, `on_discard`); `promote_draft` accepts it under
+  one four-eyes rule (verified identities in the token, none of them an editor: `identities_required`,
+  `store_editor`, `store_editors_incomplete`), `discard_draft` rejects it and writes the accepted version back
+  (`not_reviewer`), new tool `file_store_proposal` (references/02, 08).
+- Every draft answers `origin` (`member` or `store`); one open draft per origin and page.
+- A write of a mirrored page without a base answers `base_required` (references/02).
+- New token claim `verified_identities` (configurable name); `whoami` returns it (references/08).
+
 ## 0.45.0 — no sub-folders under a mirrored kind
 
 - On a gateway that mirrors pages to a remote store, a write of a page in a sub-folder of a mirrored kind

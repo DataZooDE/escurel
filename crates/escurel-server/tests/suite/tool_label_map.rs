@@ -78,6 +78,7 @@ const EXPECTED: &[&str] = &[
     "delete_credential:orchestration",
     "delete_endpoint:orchestration",
     "discard_draft:orchestration",
+    "file_store_proposal:orchestration",
     "delete_page:orchestration",
     "embedding_reload:orchestration",
     "expand:deterministic",

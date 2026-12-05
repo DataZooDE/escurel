@@ -82,6 +82,7 @@ fn draft(n: u32) -> NewDraft {
         root_event_id: None,
         minted_by: None,
         requested_by: None,
+        ..Default::default()
     }
 }
 

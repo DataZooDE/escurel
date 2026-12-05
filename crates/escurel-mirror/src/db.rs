@@ -44,8 +44,11 @@ CREATE TABLE IF NOT EXISTS journal (
     result_id         VARCHAR,
     result_version    VARCHAR,
     created_ms        BIGINT NOT NULL,
-    updated_ms        BIGINT NOT NULL
+    updated_ms        BIGINT NOT NULL,
+    kind              VARCHAR DEFAULT 'write'
 );
+-- A journal written before store proposals has no `kind`: every entry was a write.
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'write';
 -- The highest journal entry id ever handed out. Ids are never reused: a
 -- finished entry is deleted, and a recovery that listed it must not find a
 -- different entry under the same id.
@@ -120,6 +123,44 @@ impl Operation {
     }
 }
 
+/// What a journal entry's remote step expects and does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JournalKind {
+    /// A write conditional on the ledger's write base (the accepted state):
+    /// every write of a page in step.
+    #[default]
+    Write,
+    /// A write conditional on the observed version of the page's open store
+    /// proposal: accepting it with changes, or rejecting it (the accepted
+    /// version written back). The version the reviewer saw.
+    Proposal,
+    /// No remote write: accepting a store proposal unchanged, the working copy
+    /// takes over the observed version the remote store already holds. The
+    /// entry is born at [`Stage::RemoteDone`] with that version as its result.
+    Adopt,
+}
+
+impl JournalKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Proposal => "proposal",
+            Self::Adopt => "adopt",
+        }
+    }
+
+    /// `None` for a value this release does not know.
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "write" => Self::Write,
+            "proposal" => Self::Proposal,
+            "adopt" => Self::Adopt,
+            _ => return None,
+        })
+    }
+}
+
 /// Where a journal entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -184,6 +225,8 @@ pub struct JournalEntry {
     pub result_version: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// What the remote step expects and does.
+    pub kind: JournalKind,
 }
 
 /// The state of a mirrored file.
@@ -287,7 +330,7 @@ fn editors_parse(column: usize, raw: &str) -> duckdb::Result<Vec<String>> {
 
 const JOURNAL_COLUMNS: &str = "entry_id, page_id, operation, canonical, encoded, encoded_sha256, \
      remote_path, remote_id, expected_version, draft_id, draft_sha256, reviewer, reason, editors, \
-     principal, stage, result_id, result_version, created_ms, updated_ms";
+     principal, stage, result_id, result_version, created_ms, updated_ms, kind";
 
 fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
     Ok(JournalEntry {
@@ -317,6 +360,10 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
         result_version: row.get(17)?,
         created_ms: row.get(18)?,
         updated_ms: row.get(19)?,
+        kind: match row.get::<_, Option<String>>(20)? {
+            None => JournalKind::Write,
+            Some(raw) => JournalKind::parse(&raw).ok_or_else(|| unreadable(20, "kind", &raw))?,
+        },
     })
 }
 
@@ -327,13 +374,16 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
 /// * An abandoned entry that may still land late: abandoned since the cutoff,
 ///   not overtaken (`result_version` null), and the page still where the
 ///   write expected it (a create: no ledger row; a replace: the same file at
-///   the same write base). Once the page moved on, the version after the
-///   expected one is someone else's, so the write can no longer be the one
-///   directly after it.
+///   the same write base; a write on a store proposal: the same file still
+///   observed at the version the reviewer saw). Once the page moved on, the
+///   version after the expected one is someone else's, so the write can no
+///   longer be the one directly after it.
 const RECOVERABLE: &str = "j.stage <> 'abandoned' \
      OR (j.updated_ms >= ? AND j.result_version IS NULL \
          AND ((j.expected_version IS NULL AND l.page_id IS NULL) \
-              OR (l.remote_id = j.remote_id AND l.write_base = j.expected_version)))";
+              OR (l.remote_id = j.remote_id \
+                  AND ((COALESCE(j.kind, 'write') = 'write' AND l.write_base = j.expected_version) \
+                       OR (j.kind = 'proposal' AND l.observed_version = j.expected_version)))))";
 
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
@@ -397,7 +447,7 @@ impl MirrorDb {
         tx.execute(
             &format!(
                 "INSERT INTO journal ({JOURNAL_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             params![
                 next,
@@ -420,6 +470,7 @@ impl MirrorDb {
                 e.result_version,
                 e.created_ms,
                 e.updated_ms,
+                e.kind.as_str(),
             ],
         )
         .map_err(db_err)?;
@@ -619,7 +670,7 @@ mod tests {
                 &format!(
                     "INSERT INTO journal ({JOURNAL_COLUMNS}) VALUES (?, 'p.md', ?, ''::BLOB, \
                      ''::BLOB, 'h', 'k/p.md', NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, \
-                     NULL, NULL, 0, 0)"
+                     NULL, NULL, 0, 0, NULL)"
                 ),
                 params![id, operation, editors, stage],
             )

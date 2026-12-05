@@ -106,6 +106,7 @@ fn member(subject: &str) -> AclCaller<'_> {
         agent: None,
         service: None,
         same_person: None,
+        verified_identities: None,
         unauthenticated: false,
     }
 }
@@ -121,6 +122,7 @@ fn admin<'a>() -> AclCaller<'a> {
         agent: None,
         service: None,
         same_person: None,
+        verified_identities: None,
         unauthenticated: false,
     }
 }
