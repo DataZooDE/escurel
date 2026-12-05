@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# The Graph client and its mock server, for `tests/graph_sequence.rs`.
+escurel-storage = { path = "../escurel-storage", features = ["graph-store-mock"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 

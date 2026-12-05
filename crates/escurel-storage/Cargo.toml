@@ -30,6 +30,13 @@ gcs = ["dep:google-cloud-storage", "dep:google-cloud-gax", "dep:google-cloud-aut
 # inside DuckDB, not here. See `duckvfs.rs` for what it needs from the
 # duckdb-gdrive extension.
 duckvfs = ["dep:duckdb"]
+# A `RemoteStore` for a document library reached through Microsoft Graph
+# (`remote::graph`): conditional writes by upload session, versions with
+# their editors, certificate sign-in. Small HTTP client over `reqwest`.
+graph-store = ["dep:reqwest", "dep:jsonwebtoken", "dep:pem", "dep:sha1", "dep:base64", "dep:uuid"]
+# An in-process mock of the Graph endpoints the client uses
+# (`remote::graph::mock`), for the tests of this crate and of the mirror.
+graph-store-mock = ["graph-store", "dep:axum", "dep:rsa", "dep:rand", "tokio/net"]
 
 [dependencies]
 async-trait = "0.1"
@@ -58,6 +65,18 @@ serde_json = "1.0.151"
 duckdb = { version = "1", default-features = false, optional = true }
 # `GenericImage` for the S3 test server (feature `test-s3-server`).
 testcontainers-modules = { version = "0.15", features = ["http_wait"], optional = true }
+
+# Graph remote store (feature `graph-store`).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+jsonwebtoken = { version = "9", optional = true }
+pem = { version = "3", optional = true }
+sha1 = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+# The mock Graph server (feature `graph-store-mock`).
+axum = { version = "0.8", optional = true }
+rsa = { version = "0.9", features = ["pem"], optional = true }
+rand = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

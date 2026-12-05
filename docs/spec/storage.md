@@ -284,6 +284,30 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   replies, late commits (the caller is told *unavailable*, the write commits
   afterwards), hanging reads, held writes, and a directory mode that outlives
   the process.
+- **Graph client** (`escurel_storage::remote::graph`, feature `graph-store`;
+  `ESCUREL_MIRROR_REMOTE=graph` with `ESCUREL_MIRROR_GRAPH_*`): a document
+  library reached through Microsoft Graph, one drive and folder (`{tenant}`
+  in the folder is the tenant), signed in as an app with a certificate (the
+  key file is read at each sign-in and never logged; the token is cached).
+  A version is Graph's version id; a metadata edit in the library adds one
+  with the same bytes. `replace` checks the newest version id, then commits
+  through an upload session opened with `If-Match: <cTag>` (a plain
+  conditional `PUT` is not atomic under contention and is never used); a
+  commit refused because the file changed answers 404, read as *changed*
+  unless the item is gone. `create` is an upload session with conflict
+  behaviour `fail`. The SHA-256 of a version is computed from its bytes
+  (cached per version; above `ESCUREL_MIRROR_MAX_FILE_BYTES` it is not
+  downloaded and carries a marker that equals no hash); `size` is the
+  version's, absent stays `None`. The editor is the version's user object id
+  as `<ESCUREL_MIRROR_IDENTITY_NAMESPACE>:<tenant id>:<object id>`; app-only
+  writes, the gateway's own included, carry no user id and have no editor,
+  so they are nobody's edit without `ESCUREL_MIRROR_SERVICE_EDITOR`. 429 and
+  503 are retried after `Retry-After` within about 8 s, then *unavailable*;
+  the request that commits a write is never repeated after an unclear answer.
+  `remote::graph::mock` is an HTTP mock with the same behaviour; the mirror's
+  scenarios run against it in `crates/escurel-mirror/tests/graph_sequence.rs`.
+  A live test (`crates/escurel-storage/tests/remote_graph_live.rs`, ignored;
+  its module documentation names the settings) runs against a real library.
 - **Scope** (`MirrorScope`): only `markdown/instances/<kind>/<id>.md` of the
   kinds listed in `ESCUREL_MIRROR_KINDS` is mirrored, at `<kind>/<id>.md` in
   the remote store. Skill pages, system pages, branch overlays
