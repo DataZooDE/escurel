@@ -28,6 +28,7 @@ fn k(tenant: &str, path: &str) -> Key {
 pub async fn run_lane_store_conformance(store: &dyn LaneStore, scope: &str) {
     write_then_read_roundtrip(store, scope).await;
     overwrite_replaces_bytes(store, scope).await;
+    concurrent_writes_publish_complete_bodies(store, scope).await;
     read_missing_returns_not_found(store, scope).await;
     delete_then_read_returns_not_found(store, scope).await;
     delete_missing_returns_not_found(store, scope).await;
@@ -303,4 +304,45 @@ async fn blob_list_excludes_the_inbox(store: &dyn LaneStore, scope: &str) {
         vec![canonical],
         "list_blobs must return canonical blobs only, never inbox entries",
     );
+}
+
+/// Both duplicate deposits and competing replacements must publish whole bodies.
+async fn concurrent_writes_publish_complete_bodies(store: &dyn LaneStore, scope: &str) {
+    let key = k(&format!("{scope}-concurrent"), "markdown/skills/race.md");
+    for identical in [true, false] {
+        for _ in 0..8 {
+            let bodies: [Bytes; 8] = std::array::from_fn(|i| {
+                Bytes::from(vec![
+                    if identical { 42 } else { i as u8 };
+                    64 * 1024 + i * usize::from(!identical)
+                ])
+            });
+            let results = tokio::join!(
+                store.write(&key, bodies[0].clone()),
+                store.write(&key, bodies[1].clone()),
+                store.write(&key, bodies[2].clone()),
+                store.write(&key, bodies[3].clone()),
+                store.write(&key, bodies[4].clone()),
+                store.write(&key, bodies[5].clone()),
+                store.write(&key, bodies[6].clone()),
+                store.write(&key, bodies[7].clone()),
+            );
+            for result in [
+                results.0, results.1, results.2, results.3, results.4, results.5, results.6,
+                results.7,
+            ] {
+                assert!(!result.expect("concurrent write must succeed").is_empty());
+            }
+            let published = store.read(&key).await.expect("published bytes");
+            assert!(
+                bodies.contains(&published),
+                "published bytes must be one complete submitted body"
+            );
+            assert_eq!(
+                store.list(&k(key.tenant(), "markdown/")).await.unwrap(),
+                vec![key.clone()],
+                "successful concurrent writes must leave no temporary files"
+            );
+        }
+    }
 }

@@ -742,3 +742,48 @@ async fn list_skills_reports_document_kind_and_capabilities() {
     assert_eq!(caps["supports_crdt"], true);
     s.process.shutdown().await;
 }
+
+/// #897: concurrent redeliveries must survive both deposit and inbox promotion.
+#[tokio::test]
+async fn concurrent_identical_uploads_return_the_same_page() {
+    let s = setup().await;
+    let token = s.process.mint_token(TENANT, Role::Admin);
+    let client = reqwest::Client::new();
+    for round in 0..12 {
+        let bytes = format!("Concurrent document {round}. ").repeat(128);
+        let blob = BlobId::of(bytes.as_bytes());
+        let body = json!({
+            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(bytes.as_bytes()),
+            "content_type": "text/plain",
+            "event_id": format!("concurrent-upload-{round}"),
+            "title": "Concurrent upload",
+        });
+        let upload = || {
+            client
+                .post(format!("{}/ingest/upload", s.process.base_url()))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+        };
+        let (first, second) = tokio::join!(upload(), upload());
+        let mut pages = Vec::new();
+        for response in [first, second] {
+            let response = response.expect("upload request");
+            let status = response.status();
+            let result: Value = response.json().await.unwrap();
+            assert!(status.is_success(), "round {round}: {status} {result}");
+            pages.push(
+                result["page_id"]
+                    .as_str()
+                    .expect("materialised page")
+                    .to_owned(),
+            );
+        }
+        assert_eq!(pages[0], pages[1]);
+        assert_eq!(
+            s.store.get_blob(TENANT, &blob).await.unwrap(),
+            bytes.as_bytes()
+        );
+    }
+    s.process.shutdown().await;
+}
