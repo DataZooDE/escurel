@@ -100,6 +100,12 @@ CREATE TABLE IF NOT EXISTS store (
     paused            VARCHAR,
     updated_ms        BIGINT NOT NULL
 );
+-- Why the store client's writes are stopped (a version slipped in), kept
+-- across restarts until an operator resumes; an adoption in progress; an
+-- operator's go-ahead for the deletions a paused sync found.
+ALTER TABLE store ADD COLUMN IF NOT EXISTS halted VARCHAR;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS adopting BOOLEAN DEFAULT false;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS accept_deletions BOOLEAN DEFAULT false;
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -454,6 +460,8 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
 const RECOVERABLE: &str = "j.stage <> 'abandoned' \
      OR (j.updated_ms >= ? AND j.result_version IS NULL \
          AND ((j.expected_version IS NULL AND l.page_id IS NULL) \
+              OR (j.expected_version IS NULL AND l.state = 'missing' \
+                  AND j.kind IN ('proposal', 'restore')) \
               OR (l.remote_id = j.remote_id \
                   AND ((COALESCE(j.kind, 'write') = 'write' AND l.write_base = j.expected_version) \
                        OR (j.kind IN ('proposal', 'restore') \
@@ -508,6 +516,15 @@ pub struct StoreRow {
     pub last_report: Option<String>,
     /// Why the sync job is paused until an operator resumes it.
     pub paused: Option<String>,
+    /// Why the store client's writes are stopped until an operator resumes
+    /// them (restored into the client at start).
+    pub halted: Option<String>,
+    /// An adoption started and did not finish: the mirror stays unclaimed
+    /// until `adopt` runs again.
+    pub adopting: bool,
+    /// The operator accepted the deletions a paused sync found: the next run
+    /// files them once.
+    pub accept_deletions: bool,
 }
 
 impl MirrorDb {
@@ -768,7 +785,8 @@ impl MirrorDb {
         self.conn()
             .query_row(
                 "SELECT target, instance_id, generation, marker_id, marker_version, \
-                 change_token, last_sync_ms, last_report, paused FROM store WHERE one = 1",
+                 change_token, last_sync_ms, last_report, paused, halted, adopting, \
+                 accept_deletions FROM store WHERE one = 1",
                 [],
                 |r| {
                     Ok(StoreRow {
@@ -781,6 +799,9 @@ impl MirrorDb {
                         last_sync_ms: r.get(6)?,
                         last_report: r.get(7)?,
                         paused: r.get(8)?,
+                        halted: r.get(9)?,
+                        adopting: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                        accept_deletions: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
                     })
                 },
             )
@@ -792,8 +813,9 @@ impl MirrorDb {
         self.conn()
             .execute(
                 "INSERT OR REPLACE INTO store (one, target, instance_id, generation, marker_id, \
-                 marker_version, change_token, last_sync_ms, last_report, paused, updated_ms) \
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 marker_version, change_token, last_sync_ms, last_report, paused, updated_ms, \
+                 halted, adopting, accept_deletions) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     row.target,
                     row.instance_id,
@@ -805,6 +827,9 @@ impl MirrorDb {
                     row.last_report,
                     row.paused,
                     now_ms(),
+                    row.halted,
+                    row.adopting,
+                    row.accept_deletions,
                 ],
             )
             .map_err(db_err)?;

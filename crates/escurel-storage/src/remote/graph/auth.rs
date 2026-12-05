@@ -162,6 +162,7 @@ impl TokenSource {
     /// The signed client assertion, from the key and certificate files.
     async fn assertion(&self) -> crate::Result<SecretString> {
         let cert_raw = read_file(&self.creds.certificate_file, "certificate").await?;
+        crate::remote::check_secret_mode(&self.creds.private_key_file)?;
         let key_raw = if self.creds.private_key_file == self.creds.certificate_file {
             cert_raw.clone()
         } else {

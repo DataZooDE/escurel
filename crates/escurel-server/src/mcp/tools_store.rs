@@ -61,9 +61,23 @@ pub(super) async fn tool_store_sync(
 
 /// `store_resume`: the paused sync runs again, and the store client writes
 /// again after it stopped on its own (a version slipped in before a write).
-pub(super) fn tool_store_resume(state: &crate::server::AppState) -> Result<Value, JsonRpcError> {
+#[derive(Deserialize, Default)]
+pub(super) struct ResumeArgs {
+    #[serde(default)]
+    accept_deletions: bool,
+}
+
+pub(super) fn tool_store_resume(
+    state: &crate::server::AppState,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    let a: ResumeArgs = if args.is_null() {
+        ResumeArgs::default()
+    } else {
+        parse_args(args, "store_resume")?
+    };
     let (paused, halted) = mirror(state, "store_resume")?
-        .resume()
+        .resume(a.accept_deletions)
         .map_err(|e| store_error("store_resume", e))?;
     Ok(json!({ "resumed_sync": paused, "resumed_writes": halted }))
 }

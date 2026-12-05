@@ -481,7 +481,16 @@ async fn a_broken_key_file_is_refused_without_quoting_it() {
     )
     .unwrap();
     let mut cfg = mock.config();
-    cfg.key_file = key;
+    cfg.key_file = key.clone();
+    // Readable by others: refused before it is read (mode 600 required).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = DriveStore::open(cfg.clone()).unwrap_err().to_string();
+        assert!(e.contains("mode 600") && !e.contains("SECRETSTUFF"), "{e}");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let e = DriveStore::open(cfg).unwrap_err().to_string();
     assert!(e.contains("not an RSA private key"), "{e}");
     assert!(!e.contains("SECRETSTUFF"), "{e}");

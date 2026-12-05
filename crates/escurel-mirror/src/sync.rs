@@ -275,6 +275,18 @@ impl Mirror {
         Ok(())
     }
 
+    /// Keep why the client's writes are stopped in the store row, so a
+    /// restart does not resume them silently.
+    pub(crate) fn persist_halt(&self, why: Option<String>) -> Result<(), MirrorError> {
+        if let Some(mut store) = self.db.store_get()?
+            && store.halted != why
+        {
+            store.halted = why;
+            self.db.store_put(&store)?;
+        }
+        Ok(())
+    }
+
     /// The page's archive proposal: the accepted page with `archived: true`,
     /// filed when its file is gone. Under the gate.
     async fn file_archive_locked(
@@ -525,9 +537,20 @@ impl Mirror {
             .filter(|r| r.state != FileState::Missing)
             .count();
         #[allow(clippy::cast_precision_loss)]
-        let unusual = confirmed.len() >= self.options.mass_deletion_min
-            && confirmed.len() as f64 > self.options.mass_deletion_share * live as f64;
-        if unusual {
+        let unusual = (confirmed.len() >= self.options.mass_deletion_min
+            && confirmed.len() as f64 > self.options.mass_deletion_share * live as f64)
+            // A small folder emptied completely is unusual too.
+            || (live >= 2 && confirmed.len() == live);
+        if unusual && store.accept_deletions {
+            tracing::warn!(
+                gone = confirmed.len(),
+                live,
+                "mirror: an operator accepted these deletions; archive proposals are filed"
+            );
+            store.accept_deletions = false;
+            store.paused = None;
+            self.db.store_put(&store)?;
+        } else if unusual {
             let why = format!(
                 "{} of {live} mirrored files are gone at once; the sync is paused until an \
                  operator looks (folder access revoked, or a mass deletion)",
@@ -643,7 +666,13 @@ impl Mirror {
         if let Some(path) = entry.path.as_deref()
             && path != row.remote_path
         {
-            if self.access() == Access::Writable {
+            // A rename adds no content version; it is skipped while a write
+            // holds the page, and a failure leaves this one file for the next
+            // run instead of stopping the run.
+            if self.owners().pages.contains_key(page_id) {
+                return Ok(false);
+            }
+            if self.access() == Access::Writable && self.remote.halted().is_none() {
                 let at = RemoteRef {
                     key: self.remote_key(path)?,
                     id: row.remote_id.clone(),
@@ -658,7 +687,10 @@ impl Mirror {
                     Err(StoreError::Changed(_)) => report.problems.push(format!(
                         "{page_id}: its file was renamed to {path}, and its own name is taken"
                     )),
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        tracing::warn!(page_id, error = %e, "mirror sync: the file's name could not be put back; tried again next run");
+                        return Ok(false);
+                    }
                 }
             } else {
                 report.notices.push(format!(
@@ -689,7 +721,8 @@ impl Mirror {
                     row.remote_path,
                     ours.version
                 );
-                self.remote.halt(why);
+                self.remote.halt(why.clone());
+                self.persist_halt(Some(why))?;
                 if head.version == ours.version {
                     let saved = self.observe_slipped(page_id, &ours, &slipped).await;
                     let _guard = gate.lock().await;
@@ -705,7 +738,9 @@ impl Mirror {
             } else {
                 let _guard = gate.lock().await;
                 if self.unchanged(row)? {
-                    let mut r = row.clone();
+                    let Some(mut r) = self.db.ledger_get(&row.page_id)? else {
+                        return Ok(false);
+                    };
                     r.accepted_base = None;
                     self.db.ledger_upsert(&r)?;
                 }
@@ -731,7 +766,9 @@ impl Mirror {
             if !self.unchanged(row)? {
                 return Ok(false);
             }
-            let mut r = row.clone();
+            let Some(mut r) = self.db.ledger_get(&row.page_id)? else {
+                return Ok(false);
+            };
             r.write_base.clone_from(&head.version);
             r.observed_version.clone_from(&head.version);
             r.updated_ms = now_ms();
@@ -769,7 +806,9 @@ impl Mirror {
         if !self.unchanged(row)? {
             return Ok(false);
         }
-        let mut r = row.clone();
+        let Some(mut r) = self.db.ledger_get(&row.page_id)? else {
+            return Ok(false);
+        };
         if same_as_accepted && r.open_proposal.is_none() {
             r.write_base.clone_from(&head.version);
             r.observed_version.clone_from(&head.version);
@@ -857,7 +896,9 @@ impl Mirror {
         if !self.unchanged(row)? {
             return Ok(false);
         }
-        let mut r = row.clone();
+        let Some(mut r) = self.db.ledger_get(&row.page_id)? else {
+            return Ok(false);
+        };
         r.state = FileState::Missing;
         r.problem = Some("the file was deleted or moved out of the remote folder".to_owned());
         r.observed_version = String::new();
@@ -903,7 +944,10 @@ impl Mirror {
             generation: store.as_ref().map(|s| s.generation),
             last_sync_ms: store.as_ref().and_then(|s| s.last_sync_ms),
             paused: store.as_ref().and_then(|s| s.paused.clone()),
-            halted: self.remote.halted(),
+            halted: self
+                .remote
+                .halted()
+                .or_else(|| store.as_ref().and_then(|s| s.halted.clone())),
             waiting: ledger
                 .iter()
                 .filter(|r| r.state == FileState::Edited)
@@ -937,21 +981,22 @@ impl Mirror {
     }
 
     /// An operator looked: the paused sync runs again, and the store client
-    /// writes again after it stopped on its own. Answers `(was paused, was
-    /// halted)`.
+    /// writes again after it stopped on its own. With `accept_deletions`
+    /// the next run files the archive proposals of the deletions it would
+    /// pause on (once). Answers `(was paused, was halted)`.
     ///
     /// # Errors
     ///
     /// The ledger cannot be written.
-    pub fn resume(&self) -> Result<(bool, bool), MirrorError> {
+    pub fn resume(&self, accept_deletions: bool) -> Result<(bool, bool), MirrorError> {
         let mut paused = false;
-        if let Some(mut store) = self.db.store_get()?
-            && store.paused.take().is_some()
-        {
+        let mut halted = self.remote.clear_halt();
+        if let Some(mut store) = self.db.store_get()? {
+            paused = store.paused.take().is_some();
+            halted |= store.halted.take().is_some();
+            store.accept_deletions = accept_deletions;
             self.db.store_put(&store)?;
-            paused = true;
         }
-        let halted = self.remote.clear_halt();
         if paused || halted {
             tracing::warn!(paused, halted, "mirror: resumed by an operator");
         }

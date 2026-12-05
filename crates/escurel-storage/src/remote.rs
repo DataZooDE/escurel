@@ -228,9 +228,97 @@ pub trait RemoteStore: Send + Sync + 'static {
     }
 }
 
+/// Whether `url` may carry tokens, signed assertions or document bytes:
+/// `https`, or plain `http` to a loopback host (test servers only).
+///
+/// # Errors
+///
+/// Why it may not, never quoting more than the scheme and host.
+pub fn secure_url(url: &str) -> std::result::Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "not a URL".to_owned())?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "plain http to {} is refused; use https",
+                    parsed.host_str().unwrap_or("?")
+                ))
+            }
+        }
+        other => Err(format!("the scheme {other:?} is refused; use https")),
+    }
+}
+
+/// Refuse a secret file (a private key) that other users can read: the
+/// spec keeps secrets in files of mode 600.
+///
+/// # Errors
+///
+/// [`StoreError::Io`] (`PermissionDenied`) naming the file, never its
+/// content.
+pub fn check_secret_mode(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the secret file {} can be read by other users; give it mode 600",
+                    path.display()
+                ),
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Lower-case hex SHA-256 of `body`, the hash [`RemoteMeta::sha256`] carries.
 #[must_use]
 pub fn sha256_hex(body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_or_loopback_http_carries_secrets() {
+        assert!(secure_url("https://graph.example/v1.0").is_ok());
+        assert!(secure_url("http://127.0.0.1:9/x").is_ok());
+        assert!(secure_url("http://[::1]:9/x").is_ok());
+        assert!(secure_url("http://localhost:9/x").is_ok());
+        assert!(secure_url("http://graph.example/v1.0").is_err());
+        assert!(secure_url("ftp://graph.example/").is_err());
+        assert!(secure_url("not a url").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_readable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.pem");
+        std::fs::write(&path, "-----BEGIN PRIVATE KEY-----secret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = check_secret_mode(&path).unwrap_err().to_string();
+        assert!(e.contains("mode 600") && !e.contains("BEGIN"), "{e}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check_secret_mode(&path).unwrap();
+    }
 }

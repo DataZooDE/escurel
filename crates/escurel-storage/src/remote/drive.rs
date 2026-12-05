@@ -422,6 +422,12 @@ impl DriveStore {
     /// namespace is empty, or the configured service editor is not the
     /// service account.
     pub fn open(cfg: DriveConfig) -> Result<Self> {
+        super::secure_url(&cfg.api_base).map_err(|why| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("the drive API base: {why}"),
+            ))
+        })?;
         let account = ServiceAccount::from_key_file(&cfg.key_file)?;
         let namespace = cfg.identity_namespace.trim().to_ascii_lowercase();
         if namespace.is_empty() {

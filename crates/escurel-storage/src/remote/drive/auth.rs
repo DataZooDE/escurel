@@ -91,7 +91,7 @@ impl ServiceAccount {
                 format!("service account key file {}: {e}", path.display()),
             ))
         })?;
-        warn_if_readable_by_others(path);
+        crate::remote::check_secret_mode(path)?;
         let file: KeyFile = serde_json::from_slice(&raw).map_err(|_| {
             config_error("not a service account key (JSON with client_email and private_key)")
         })?;
@@ -104,10 +104,15 @@ impl ServiceAccount {
             email: file.client_email.trim().to_owned(),
             key,
             key_id: file.private_key_id.filter(|k| !k.is_empty()),
-            token_uri: file
-                .token_uri
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned()),
+            token_uri: {
+                let uri = file
+                    .token_uri
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned());
+                crate::remote::secure_url(&uri)
+                    .map_err(|_| config_error("token_uri must be https (or http to loopback)"))?;
+                uri
+            },
             cached: tokio::sync::Mutex::new(None),
         })
     }
@@ -189,19 +194,3 @@ impl ServiceAccount {
         )))
     }
 }
-
-#[cfg(unix)]
-fn warn_if_readable_by_others(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().mode() & 0o077 != 0
-    {
-        tracing::warn!(
-            path = %path.display(),
-            "the service account key file is readable by other users; it should have mode 600"
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn warn_if_readable_by_others(_path: &Path) {}

@@ -1908,9 +1908,13 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Scope::Admin,
             Touches::INDEX,
             "Admin: after looking: let a paused sync job run again, and let the remote store \
-                 client write again after it stopped on its own. Returns `{resumed_sync, \
-                 resumed_writes}`.",
-            json!({ "type": "object", "properties": {} }),
+                 client write again after it stopped on its own. `accept_deletions: true` lets \
+                 the next run file the archive proposals of the deletions it paused on (once). \
+                 Returns `{resumed_sync, resumed_writes}`.",
+            json!({
+                "type": "object",
+                "properties": { "accept_deletions": { "type": "boolean" } }
+            }),
         ),
         tool_entry(
             "store_restore_page",

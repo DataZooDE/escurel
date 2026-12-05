@@ -135,8 +135,17 @@ impl Dirs {
 // The child is handed back to the caller, which reaps it in `sigkill` / `sigterm`.
 #[allow(clippy::zombie_processes)]
 fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, Gw) {
+    spawn_server_with(dirs, hold, &[])
+}
+
+// The child is handed back to the caller, which reaps it in `sigkill` / `sigterm`.
+#[allow(clippy::zombie_processes)]
+fn spawn_server_with(dirs: &Dirs, hold: Option<&str>, env: &[(&str, &str)]) -> (Child, Gw) {
     use assert_cmd::cargo::CommandCargoExt as _;
     let mut cmd = Command::cargo_bin("escurel-server").expect("locate escurel-server");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     cmd.env("ESCUREL_SERVER_DATA_DIR", dirs.data.path())
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
         .env("ESCUREL_OBSERVABILITY_METRICS_LISTEN", "127.0.0.1:0")
@@ -795,4 +804,90 @@ async fn a_sigkill_while_rejecting_a_store_proposal_is_recovered_on_restart() {
     ] {
         proposal_round(step, OnProposal::Reject, expect).await;
     }
+}
+
+/// A real SIGKILL of the sync job after it saved a direct edit
+/// (`sync-observed`) or after it noted it in the ledger (`sync-noted`): the
+/// restarted gateway's sync job files it, exactly once.
+#[tokio::test]
+async fn a_sigkill_inside_the_sync_job_files_the_edit_exactly_once() {
+    for step in ["sync-observed", "sync-noted"] {
+        let dirs = Dirs::new().await;
+        let one = customer("one");
+        let fast = [
+            ("ESCUREL_MIRROR_SYNC_SECS", "1"),
+            ("ESCUREL_MIRROR_SETTLE_SECS", "0"),
+        ];
+        {
+            let (server, base) = spawn_server_with(&dirs, None, &fast);
+            update(&base, &one, Some(""))
+                .await
+                .expect("clean first write");
+            sigterm(server);
+        }
+        dirs.remote_store().edit(
+            &Key::new(TENANT, REMOTE).unwrap(),
+            customer("theirs"),
+            Some(EDITOR),
+        );
+        {
+            let (server, _base) = spawn_server_with(&dirs, Some(step), &fast);
+            let started = Instant::now();
+            while !dirs.marker(step).exists() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "[{step}] the sync job never reached the hold"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            sigkill(server);
+        }
+        let (server, base) = spawn_server_with(&dirs, None, &fast);
+        let started = Instant::now();
+        let id = loop {
+            let store = store_drafts(&base).await;
+            if let Some(p) = store.first() {
+                assert_eq!(store.len(), 1, "[{step}] exactly one: {store:?}");
+                assert_eq!(p["content"], json!(customer("theirs")), "[{step}]");
+                break p["draft_id"].as_str().unwrap().to_owned();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "[{step}] never filed"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // More sync runs file nothing more.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let open = store_drafts(&base).await;
+        assert_eq!(open.len(), 1, "[{step}] {open:?}");
+        assert_eq!(open[0]["draft_id"], json!(id), "[{step}]");
+        sigterm(server);
+    }
+}
+
+/// The open store proposals (`list_drafts`).
+async fn store_drafts(base: &Gw) -> Vec<Value> {
+    let body: Value = reqwest::Client::new()
+        .post(format!("{}/mcp", base.url))
+        .bearer_auth(&base.token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_drafts", "arguments": {} },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["result"]["structuredContent"]["drafts"]
+        .as_array()
+        .map(|d| {
+            d.iter()
+                .filter(|d| d["origin"] == json!("store"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }

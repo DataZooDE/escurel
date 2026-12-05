@@ -843,14 +843,21 @@ takes it, and a page a write holds is left for the next run.
      is put back (`rename` by id) with a notice.
    - A version that slipped in between the version our accepted write
      expected and our write (`accepted_base`, checked while the row is in
-     step): saved, filed as a direct edit, and the client is halted.
+     step): saved, filed as a direct edit, and the client is halted. A halt
+     is kept in the store row and restored at start, and every change is
+     refused before it is reserved until `store_resume`.
+   - The decoded hash of the observed version is recorded only together
+     with the proposal that holds it, so a supersede that failed or was
+     killed half-way is filed again by the next run.
 4. **Gone files.** A file the feed reports deleted, trashed or moved out
    counts as gone only when a full listing and a lookup by id agree. When at
    least `mass_deletion_min` (5) files and more than a quarter of the
-   mirrored files are gone in one run, the sync **pauses** (status `paused`,
-   an error in the log) and files nothing until an operator resumes it
-   (`store_resume`): folder access revoked must not become archive
-   proposals. Otherwise each gone page is `missing` and gets a store
+   mirrored files are gone in one run, or every one of at least two, the
+   sync **pauses** (status `paused`, an error in the log) and files nothing
+   until an operator resumes it (`store_resume`; with
+   `accept_deletions: true` the next run files those archive proposals,
+   once). A folder this account can no longer see (no file and no marker)
+   is *unavailable*, never empty: revoked access files nothing. Otherwise each gone page is `missing` and gets a store
    proposal to archive it (the accepted page with `archived: true`, editors
    never complete, a notice). Accepting it archives the page and writes
    nothing to the store (the ledger row is dropped); rejecting it writes the
@@ -860,7 +867,8 @@ takes it, and a page a write holds is left for the next run.
    there is a notice only; the copy here stays). A page of a kind that is
    not mirrored, a second file at a mirrored page's path, and a new file at
    a page path are on the problem list of the run (new pages are not taken
-   from the store yet).
+   from the store yet: a deliberate deferral of the design's "proposal for a
+   new object", for the author to decide).
 
 After an index rebuild, recovery and every sync run re-file each `edited`
 row without an open store proposal from its saved observation.
@@ -889,7 +897,12 @@ mode 600), outside every tenant directory and so outside the backup bundle.
 The folder holds an **ownership marker** (`escurel-owner.json`: instance id,
 generation), claimed with a conditional write before recovery, probes or
 sync, read again on each sync run and before a write when it was last found
-ours more than a minute ago. A marker that names another instance, a higher
+ours more than a minute ago. Every claim takes a new generation, so of two
+processes with the same instance id (a copy restored with its instance
+file) only the later one stays owner. A marker above 4 KiB is not read and
+counts as foreign. When the marker is gone and the folder shows files,
+someone removed it (`not_owner`); when it shows nothing, the account lost
+access (`unavailable`). A marker that names another instance, a higher
 generation, or is gone makes the mirror read only (`not_owner`). A restored
 copy of a system therefore finds a foreign owner and writes nothing.
 
@@ -907,7 +920,9 @@ sync job runs the whole start check again once it answers. A first start
 with files in the folder starts read only (`unclaimed`) until an operator
 adopts it. Recovery runs only once the folder is ours.
 
-- **Adopt** (`store_adopt`, only without a ledger): claim, probe, take the
+- **Adopt** (`store_adopt`, only without a ledger, or to finish an
+  adoption that stopped part-way: the mirror stays `unclaimed` until it is
+  done, and files already taken in are skipped): claim, probe, take the
   token, list the folder, and take every file of a mirrored page into the
   ledger: equal to the working copy (after decoding) → in step; different →
   a store proposal (nothing is accepted silently); a page the working copy
@@ -918,7 +933,9 @@ adopts it. Recovery runs only once the folder is ours.
   changed and stops. Its process must be stopped: an upload session it
   issued before may still commit (not tested).
 - **Detach** (`store_detach`, `confirm: "detach"`): only when no page is
-  edited, a problem or missing and no write is unfinished. The marker is
+  edited, a problem or missing and no write is unfinished. From the check
+  on every change is refused and no sync run starts; a failure puts the
+  access back. The marker is
   deleted, the ledger, journal and store row are cleared, and every change
   of a mirrored page is refused until the gateway restarts without the
   mirror. The files stay in the folder.
@@ -927,12 +944,21 @@ The store row (`store` table of the ledger database) holds the target, the
 instance id and generation, the marker's id and version, the change token,
 the last sync and its report, and a pause.
 
+**Clients.** A URL that carries tokens, assertions or document bytes (the
+drive API base, the key file's `token_uri`, the Graph and login URLs, a
+Graph upload URL) must be `https` (plain `http` only to a loopback test
+server), and a private key file readable by other users is refused (mode
+600). Graph `delta` replies carry no `parentReference.path`: a changed
+file is read by id for its path, and the folder is listed by `children`.
+The fenced-fields codec compares an indented code block byte for byte.
+
 **Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against
 the fake (with dropped futures at `sync-observed`, `sync-noted`,
 `marker-claimed` and `probe-created` standing in for `kill -9`: the next
 process files the edit exactly once and starts cleanly), and the edit,
 metadata, deletion, reformatting and rename cases against both store
-clients and their local test servers. The live tests of both clients stay
+clients and their local test servers; `mirror_sigkill.rs` kills the real
+server inside the sync job (`sync-observed`, `sync-noted`). The live tests of both clients stay
 ignored without credentials.
 
 ## Instance backends — storage & indexing

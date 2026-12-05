@@ -362,9 +362,10 @@ fn split_blocks(body: &str) -> Vec<Block<'_>> {
         }
         if l.trim().is_empty() {
             if !cur.is_empty() {
+                let code = indented_code(&cur);
                 blocks.push(Block {
                     lines: std::mem::take(&mut cur),
-                    code: false,
+                    code,
                 });
             }
             continue;
@@ -372,12 +373,20 @@ fn split_blocks(body: &str) -> Vec<Block<'_>> {
         cur.push(line);
     }
     if !cur.is_empty() {
-        blocks.push(Block {
-            lines: cur,
-            code: fence.is_some(),
-        });
+        let code = fence.is_some() || indented_code(&cur);
+        blocks.push(Block { lines: cur, code });
     }
     blocks
+}
+
+/// A block that starts indented by four spaces or a tab and is not a list
+/// item may be an indented code block: it is compared byte for byte, never
+/// normalised (when unsure, a block counts as changed).
+fn indented_code(lines: &[&str]) -> bool {
+    lines.first().is_some_and(|first| {
+        (first.starts_with("    ") || first.starts_with('\t'))
+            && list_item(first.trim_start()).is_none()
+    })
 }
 
 /// One line of a text block in the normal form, before list depths are
@@ -759,6 +768,18 @@ mod tests {
             d.content,
             "---\nid: a\n---\nsee `\\[x\\]` and [[p]]\n\n```\n[[kept]]\n```\n"
         );
+    }
+
+    #[test]
+    fn an_indented_code_block_is_never_normalised() {
+        let page = "---\nid: a\n---\n# A\n\nText.\n\n    let x = \\[\\[y\\]\\];\n";
+        let remote = enc(page);
+        // An edit inside the indented code that the prose normal form would
+        // undo is kept: the block counts as changed.
+        let edited = remote.replace("\\[\\[y\\]\\]", "[[y]]");
+        let d = dec(&edited, Some(page));
+        assert!(d.content.contains("    let x = [[y]];"), "{}", d.content);
+        assert_ne!(d.content, page);
     }
 
     #[test]

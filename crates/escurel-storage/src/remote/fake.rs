@@ -199,6 +199,10 @@ pub struct FakeRemoteStore {
     ignore_preconditions: AtomicBool,
     /// A version that slips in before the next replace ([`Self::slip_next`]).
     slip: Mutex<Option<(Bytes, Option<String>)>>,
+    /// While `true`, the account sees nothing of the folder (its access was
+    /// revoked): lookups find nothing, listings are empty, reads answer
+    /// `NotFound`, writes `PermissionDenied`.
+    revoked: AtomicBool,
 }
 
 impl Default for FakeRemoteStore {
@@ -230,7 +234,17 @@ impl FakeRemoteStore {
             refuse_writes: AtomicBool::new(false),
             ignore_preconditions: AtomicBool::new(false),
             slip: Mutex::new(None),
+            revoked: AtomicBool::new(false),
         }
+    }
+
+    /// While `revoked`, the account sees nothing of the folder.
+    pub fn revoke_access(&self, revoked: bool) {
+        self.revoked.store(revoked, Ordering::SeqCst);
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
     }
 
     /// The next replace finds that `body` (saved by `editor`) slipped in
@@ -597,7 +611,7 @@ impl FakeRemoteStore {
     async fn begin_write(&self, key: &Key) -> Result<WriteMode> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.check_reachable()?;
-        if self.refuse_writes.load(Ordering::SeqCst) {
+        if self.refuse_writes.load(Ordering::SeqCst) || self.is_revoked() {
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "fake remote store: write refused (403)",
@@ -667,7 +681,9 @@ impl FakeRemoteStore {
 
     fn file(&self, st: &FakeState, file: &RemoteRef) -> Result<FakeFile> {
         match st.files.get(&file.id) {
-            Some(f) if !f.deleted && !f.outside && f.native.is_none() => Ok(f.clone()),
+            Some(f) if !f.deleted && !f.outside && f.native.is_none() && !self.is_revoked() => {
+                Ok(f.clone())
+            }
             _ => Err(StoreError::NotFound(file.key.clone())),
         }
     }
@@ -758,6 +774,9 @@ impl RemoteStore for FakeRemoteStore {
 
     async fn stat(&self, path: &Key) -> Result<Option<RemoteMeta>> {
         self.begin_read().await?;
+        if self.is_revoked() {
+            return Ok(None);
+        }
         let st = self.state.lock().unwrap();
         Ok(find_by_path(&st, path).and_then(|id| {
             let f = &st.files[&id];
@@ -929,6 +948,9 @@ impl RemoteStore for FakeRemoteStore {
 
     async fn list_folder(&self) -> Result<Vec<RemoteEntry>> {
         self.begin_read().await?;
+        if self.is_revoked() {
+            return Ok(Vec::new());
+        }
         let st = self.state.lock().unwrap();
         Ok(st
             .files
@@ -940,6 +962,9 @@ impl RemoteStore for FakeRemoteStore {
 
     async fn lookup(&self, id: &str) -> Result<Option<RemoteEntry>> {
         self.begin_read().await?;
+        if self.is_revoked() {
+            return Ok(None);
+        }
         let st = self.state.lock().unwrap();
         Ok(st
             .files

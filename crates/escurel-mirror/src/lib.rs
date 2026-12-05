@@ -688,10 +688,19 @@ impl Mirror {
 
     /// `Err(Unavailable)` naming why, unless changes may reach the store.
     fn check_writable(&self, key: &Key) -> Result<(), StoreError> {
-        match self.access().reason() {
-            None => Ok(()),
-            Some(why) => Err(StoreError::Unavailable(format!("{}: {why}", key.path()))),
+        if let Some(why) = self.access().reason() {
+            return Err(StoreError::Unavailable(format!("{}: {why}", key.path())));
         }
+        // Stopped on its own (a version slipped in): refused before anything
+        // is reserved, so the breaker does not take it for a store that is
+        // down.
+        if let Some(why) = self.remote.halted() {
+            return Err(StoreError::Unavailable(format!(
+                "{}: remote writes are stopped until an operator resumes them: {why}",
+                key.path()
+            )));
+        }
+        Ok(())
     }
 
     /// A write found the store unreachable: after
@@ -853,7 +862,9 @@ impl Mirror {
             .ledger_all()?
             .iter()
             .filter(|r| {
-                r.state == FileState::Edited && r.open_proposal.is_none() && self.settled(r)
+                r.state == FileState::Edited
+                    && (r.open_proposal.is_none() || r.observed_decoded_sha256.is_none())
+                    && self.settled(r)
             })
             .count())
     }
@@ -1851,11 +1862,10 @@ impl Mirror {
             self.db.ledger_upsert(&row)?;
             return Ok(None);
         }
-        if row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str()) {
-            row.observed_decoded_sha256 = Some(decoded_sha256);
-            row.updated_ms = now_ms();
-            self.db.ledger_upsert(&row)?;
-        }
+        // The decoded hash is recorded only together with the proposal that
+        // holds it: until then the row reads as not filed (a supersede that
+        // failed or was killed half-way is filed again), and a decision on
+        // the older proposal no longer matches.
         let filed = wc
             .file_proposal(&StoreProposal {
                 page_id,
@@ -1871,8 +1881,11 @@ impl Mirror {
             .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         match filed {
             Filed::Draft(id) => {
-                if row.open_proposal.as_deref() != Some(id.as_str()) {
+                if row.open_proposal.as_deref() != Some(id.as_str())
+                    || row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str())
+                {
                     row.open_proposal = Some(id.clone());
+                    row.observed_decoded_sha256 = Some(decoded_sha256);
                     row.updated_ms = now_ms();
                     self.db.ledger_upsert(&row)?;
                 }
@@ -1886,7 +1899,14 @@ impl Mirror {
                 self.db.ledger_upsert(&row)?;
                 Ok(None)
             }
-            Filed::NotFiled => Ok(row.open_proposal),
+            Filed::NotFiled => {
+                if row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str()) {
+                    row.observed_decoded_sha256 = Some(decoded_sha256);
+                    row.updated_ms = now_ms();
+                    self.db.ledger_upsert(&row)?;
+                }
+                Ok(row.open_proposal)
+            }
         }
     }
 
@@ -2172,6 +2192,9 @@ impl Mirror {
                 // before it is a direct edit nobody saw, filed at once.
                 match self.finalise_entry(entry, &ours, &[], wc, true).await {
                     Ok(()) => {
+                        if let Err(e) = self.persist_halt(self.remote.halted()) {
+                            tracing::error!(error = %e, "mirror: the stop of remote writes could not be recorded");
+                        }
                         if let Err(e) =
                             self.note_slipped(&entry.page_id, &ours, &slipped, slipped_saved)
                         {
@@ -2277,6 +2300,8 @@ impl Mirror {
             }
             let filed = match row.open_proposal.as_deref() {
                 None => false,
+                // A newer version whose filing did not finish.
+                Some(_) if row.observed_decoded_sha256.is_none() => false,
                 Some(id) => match wc.draft_open(id).await {
                     Ok(open) => open,
                     Err(e) => {

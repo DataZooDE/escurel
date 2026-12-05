@@ -802,13 +802,15 @@ pub struct GraphRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 6] = [
+pub const MIRROR_HOLD_STEPS: [&str; 8] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
     "after-remote",
     "after-working-copy",
     "after-decide",
+    "sync-observed",
+    "sync-noted",
 ];
 
 /// Resolved, validated configuration for the server binary.
@@ -2554,12 +2556,30 @@ fn mirror_instance_id(
         std::fs::create_dir_all(parent)
             .map_err(|_| refuse("the instance id file's directory cannot be made"))?;
     }
-    std::fs::write(&path, format!("{id}\n"))
-        .map_err(|_| refuse("the instance id file cannot be written"))?;
+    // Made at once with mode 600 and only if absent: two processes that
+    // start together end with one id.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    match open.open(&path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(format!("{id}\n").as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|_| refuse("the instance id file cannot be written"))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return std::fs::read_to_string(&path)
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+                .ok_or_else(|| refuse("the instance id file cannot be read"));
+        }
+        Err(_) => return Err(refuse("the instance id file cannot be written")),
     }
     tracing::info!(target: "escurel", path = %path.display(), "mirror: made this deployment's instance id");
     Ok(id)
@@ -5431,6 +5451,11 @@ mod mirror_config_tests {
             "private_key": pem.as_str(),
         });
         std::fs::write(&path, json.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         path
     }
 

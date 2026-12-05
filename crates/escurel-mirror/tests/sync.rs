@@ -53,6 +53,8 @@ struct Lane {
     store: SequencedLaneStore,
     proposals: std::sync::Mutex<Vec<Proposal>>,
     closed: std::sync::Mutex<Vec<String>>,
+    /// While set, filing fails (the draft table is not reachable).
+    fail_filing: std::sync::atomic::AtomicBool,
 }
 
 impl Lane {
@@ -64,6 +66,7 @@ impl Lane {
             ),
             proposals: std::sync::Mutex::new(Vec::new()),
             closed: std::sync::Mutex::new(Vec::new()),
+            fail_filing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -113,6 +116,9 @@ impl WorkingCopy for Lane {
     }
 
     async fn file_proposal(&self, p: &StoreProposal<'_>) -> Result<Filed, WorkingCopyError> {
+        if self.fail_filing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the draft table is not reachable".into());
+        }
         let mut proposals = self.proposals.lock().unwrap();
         if let Some(open) = p.open
             && let Some(same) = proposals
@@ -546,10 +552,48 @@ async fn many_files_gone_at_once_pause_the_sync_instead_of_filing() {
     assert!(f.lane.proposals().is_empty(), "nothing filed");
     assert!(m.status().unwrap().paused.is_some());
     assert!(f.sync(&m).await.paused.is_some(), "stays paused");
-    assert_eq!(m.resume().unwrap(), (true, false));
+    assert_eq!(m.resume(false).unwrap(), (true, false));
     let r = f.sync(&m).await;
     // Resumed with the same unusual share: it pauses again.
     assert!(r.paused.is_some());
+    // The operator accepts the deletions: the next run files them, once.
+    m.resume(true).unwrap();
+    let r = f.sync(&m).await;
+    assert!(r.paused.is_none(), "{r:?}");
+    assert_eq!(r.missing.len(), 3, "{r:?}");
+    assert_eq!(f.lane.proposals().len(), 3);
+}
+
+#[tokio::test]
+async fn a_small_folder_emptied_completely_pauses_too() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.write(&m, OTHER, &page("beta", "b")).await.unwrap();
+    f.sync(&m).await;
+    f.fake.remove(&key(REMOTE));
+    f.fake.remove(&key(OTHER_REMOTE));
+    assert!(f.sync(&m).await.paused.is_some());
+    assert!(f.lane.proposals().is_empty());
+}
+
+#[tokio::test]
+async fn revoked_folder_access_makes_the_store_unavailable_not_empty() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.write(&m, OTHER, &page("beta", "b")).await.unwrap();
+    f.sync(&m).await;
+    f.fake.revoke_access(true);
+    let r = f.sync(&m).await;
+    assert!(r.missing.is_empty() && r.paused.is_none(), "{r:?}");
+    assert!(f.lane.proposals().is_empty(), "no archive proposals");
+    let status = m.status().unwrap();
+    assert_eq!(status.access, "unavailable", "{status:?}");
+    assert!(status.reason.unwrap().contains("access revoked"));
+    assert!(f.write(&m, PAGE, &page("acme", "two")).await.is_err());
+    f.fake.revoke_access(false);
+    f.sync(&m).await;
+    assert_eq!(m.access(), Access::Writable);
+    f.write(&m, PAGE, &page("acme", "two")).await.unwrap();
 }
 
 // ---- files that are not pages --------------------------------------------
@@ -653,7 +697,7 @@ async fn a_version_that_slipped_in_is_saved_and_filed_as_a_direct_edit() {
         matches!(refused, Err(StoreError::Unavailable(_))),
         "{refused:?}"
     );
-    assert_eq!(m.resume().unwrap(), (false, true));
+    assert_eq!(m.resume(false).unwrap(), (false, true));
     // Accepting it writes its bytes over ours (the store holds ours).
     let p = f.lane.proposals().last().unwrap().clone();
     f.accept(&m, &p).await.unwrap();
@@ -866,6 +910,133 @@ async fn detach_needs_everything_decided_then_releases_the_folder() {
     assert!(!f.fake.paths().contains(&MARKER_PATH.to_owned()));
     assert!(m.ledger().unwrap().is_empty());
     assert!(f.write(&m, PAGE, &page("acme", "x")).await.is_err());
+}
+
+/// Two processes with the same instance id (a copy restored together with
+/// its instance file): the later claim wins, the earlier one stops writing.
+#[tokio::test]
+async fn two_processes_with_one_instance_id_are_never_both_owners() {
+    let f = Fx::new();
+    let first = f.started().await;
+    let copy_dir = f.dir.path().join("restored");
+    copy_dir_all(&f.tenant_dir(), &copy_dir);
+    let second = Mirror::open(
+        &copy_dir,
+        TENANT,
+        scope(),
+        Arc::clone(&f.fake) as _,
+        options("inst-a"),
+    )
+    .unwrap();
+    assert_eq!(second.start().await.unwrap().access, Access::Writable);
+    let refused = f.write(&first, PAGE, &page("acme", "from the first")).await;
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(matches!(first.access(), Access::NotOwner(_)));
+}
+
+/// A supersede whose filing failed is filed again: the newest edit is never
+/// left unfiled behind an older open proposal.
+#[tokio::test]
+async fn a_failed_supersede_is_filed_again_by_the_next_run() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake.edit(
+        &key(REMOTE),
+        page("acme", "first edit"),
+        Some("store:alice"),
+    );
+    f.sync(&m).await;
+    assert_eq!(f.lane.proposals().len(), 1);
+    f.fake.edit(
+        &key(REMOTE),
+        page("acme", "second edit"),
+        Some("store:alice"),
+    );
+    f.lane
+        .fail_filing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.sync(&m).await;
+    assert_eq!(f.lane.proposals().len(), 1, "not filed");
+    // The older proposal no longer matches what the store holds.
+    let old = f.lane.proposals()[0].clone();
+    assert!(f.accept(&m, &old).await.is_err());
+    f.lane
+        .fail_filing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+    let p = f.lane.proposals()[1].clone();
+    assert_eq!(p.content, page("acme", "second edit"));
+    assert_eq!(p.replaced.as_deref(), Some("p1"));
+    f.accept(&m, &p).await.unwrap();
+}
+
+/// Writes stopped after a slipped version stay stopped across a restart
+/// until an operator resumes them.
+#[tokio::test]
+async fn a_halt_survives_a_restart_until_resumed() {
+    let f = Fx::new();
+    {
+        let m = f.started().await;
+        f.fake
+            .slip_next(page("acme", "slipped"), Some("store:alice"));
+        f.write(&m, PAGE, &page("acme", "two")).await.unwrap();
+    }
+    // A new process with a fresh client (the halt was in memory only).
+    f.fake.clear_halt();
+    let m = f.open(options("inst-a"));
+    let r = m.start().await.unwrap();
+    assert!(
+        r.notices.iter().any(|n| n.contains("stay stopped")),
+        "{r:?}"
+    );
+    assert!(m.status().unwrap().halted.is_some());
+    let p = f.lane.proposals()[0].clone();
+    let refused = f.accept(&m, &p).await;
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(m.resume(false).unwrap().1);
+    f.accept(&m, &p).await.unwrap();
+}
+
+/// An adoption stopped part-way leaves the mirror unclaimed; running it
+/// again finishes it.
+#[tokio::test]
+async fn an_adoption_stopped_part_way_is_finished_by_running_it_again() {
+    let f = Fx::new();
+    let acme = page("acme", "one");
+    f.fake.edit(&key(REMOTE), acme.clone(), Some("store:alice"));
+    escurel_storage::sequenced::sequenced(PAGE, f.lane.apply(PAGE, &acme, None))
+        .await
+        .unwrap();
+    {
+        let m = f
+            .open(options("inst-a"))
+            .with_hook(park_at(MirrorStep::ProbeCreated));
+        assert!(matches!(
+            m.start().await.unwrap().access,
+            Access::Unclaimed(_)
+        ));
+        let adopt = m.adopt(f.lane.as_ref(), &f.gate);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), adopt)
+                .await
+                .is_err()
+        );
+    }
+    let m = f.open(options("inst-a"));
+    let r = m.start().await.unwrap();
+    assert!(matches!(r.access, Access::Unclaimed(_)), "{r:?}");
+    let report = m.adopt(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(report.in_step, [PAGE]);
+    assert_eq!(m.access(), Access::Writable);
+    f.write(&m, PAGE, &page("acme", "two")).await.unwrap();
 }
 
 // ---- crashes ---------------------------------------------------------------

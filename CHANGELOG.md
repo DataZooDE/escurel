@@ -37,6 +37,10 @@ Added:
 - **`store_codec`**: a page the remote store's codec cannot hold (no front matter) answers a typed caller error
   instead of an internal one.
 - The container image and the release binaries are built with `graph-store,drive-store`.
+- Remote store clients: URLs that carry tokens or document bytes must be https (http only to loopback), and
+  private key files must be mode 600 (both clients refuse otherwise); Graph paths of changed files are read by
+  id (delta replies carry none) and the folder is listed by `children`.
+- Not yet: a new file in the remote folder is on the problem list, not a proposal for a new object.
 - **Graph remote store client** (feature `graph-store`, `ESCUREL_MIRROR_REMOTE=graph`, `ESCUREL_MIRROR_GRAPH_*`):
   the mirror's `RemoteStore` for a document library reached through Microsoft Graph. Certificate sign-in (key read
   from a file at each sign-in, never logged), conditional writes by upload session with `If-Match: <cTag>`, creates

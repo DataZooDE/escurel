@@ -232,6 +232,14 @@ impl MockGraph {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+                .expect("key mode");
+            std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600))
+                .expect("cert mode");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600));
         }
         let mut cfg = GraphStoreConfig::new(
@@ -785,6 +793,39 @@ async fn by_path(
         }
         ("POST", "/children") => children(s, full, &body),
         ("GET", "/delta") => delta(s, full, query),
+        ("GET", "/children") => {
+            let inner = s.inner.lock().unwrap();
+            let prefix = format!("{}/", full.to_lowercase());
+            let mut value: Vec<Value> = Vec::new();
+            let mut sub: BTreeSet<String> = BTreeSet::new();
+            for (id, item) in &inner.items {
+                let lower = item.path.to_lowercase();
+                if item.deleted || !lower.starts_with(&prefix) {
+                    continue;
+                }
+                let rest = &item.path[prefix.len()..];
+                match rest.split_once('/') {
+                    None => value.push(s.item_json(id, item)),
+                    Some((dir, _)) => {
+                        sub.insert(dir.to_owned());
+                    }
+                }
+            }
+            for f in &inner.folders {
+                if let Some(rest) = f.to_lowercase().strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    sub.insert(f[prefix.len()..].to_owned());
+                }
+            }
+            for dir in sub {
+                value.push(
+                    json!({ "id": format!("folder:{full}/{dir}"), "name": dir, "folder": {} }),
+                );
+            }
+            reply(200, json!({ "value": value }))
+        }
         ("POST", "/createUploadSession") => {
             let fail = serde_json::from_slice::<Value>(&body)
                 .ok()
@@ -875,7 +916,13 @@ fn delta(s: &Shared, folder: &str, query: &str) -> Response {
     let mut value: Vec<Value> = Vec::new();
     let emit = |value: &mut Vec<Value>, id: &str, item: &MItem| {
         if !item.deleted && under(&item.path) {
-            value.push(s.item_json(id, item));
+            // As measured on SharePoint: delta items carry no
+            // `parentReference.path`.
+            let mut v = s.item_json(id, item);
+            if let Some(p) = v.get_mut("parentReference").and_then(Value::as_object_mut) {
+                p.remove("path");
+            }
+            value.push(v);
         } else {
             value.push(json!({ "id": id, "deleted": { "state": "deleted" } }));
         }

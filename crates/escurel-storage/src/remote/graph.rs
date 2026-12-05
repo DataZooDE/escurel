@@ -396,6 +396,12 @@ impl GraphStore {
             .build()
             .map_err(|e| other(format!("graph: HTTP client: {e}")))?;
         let graph_url = cfg.graph_url.trim_end_matches('/').to_owned();
+        for (what, url) in [
+            ("Graph URL", graph_url.as_str()),
+            ("login URL", cfg.login_url.as_str()),
+        ] {
+            super::secure_url(url).map_err(|why| other(format!("graph: the {what}: {why}")))?;
+        }
         let graph_origin = url::Url::parse(&graph_url)
             .map(|u| u.origin().ascii_serialization())
             .map_err(|e| other(format!("graph: bad Graph URL: {e}")))?;
@@ -900,15 +906,22 @@ impl GraphStore {
                 _ => return Err(self.unexpected("read the change feed", &reply)),
             }
             let page: DeltaPage = reply.json("delta")?;
-            entries.extend(
-                page.value
-                    .iter()
-                    .filter(|i| {
-                        // The folder itself is reported too.
-                        i.deleted.is_some() || self.relative_path(i).is_some()
-                    })
-                    .map(|i| self.entry_of(i)),
-            );
+            for item in &page.value {
+                if item.deleted.is_some() || self.relative_path(item).is_some() {
+                    entries.push(self.entry_of(item));
+                } else if item.folder.is_none() {
+                    // Delta replies leave `parentReference.path` out: the
+                    // item is read by id, which carries it.
+                    match self.lookup(&item.id).await? {
+                        Some(e) => entries.push(e),
+                        None => entries.push(RemoteEntry {
+                            id: item.id.clone(),
+                            path: None,
+                            kind: EntryKind::File,
+                        }),
+                    }
+                }
+            }
             let origin = format!("{}/", self.graph_origin);
             match (page.next_link, page.delta_link) {
                 // Never send the token anywhere but to the Graph origin.
@@ -974,6 +987,10 @@ impl GraphStore {
             .await?;
         if reply.status.is_success() {
             let s: UploadSession = reply.json("upload session")?;
+            // Document bytes go to the upload URL Graph names: https only
+            // (or a loopback test server).
+            super::secure_url(&s.upload_url)
+                .map_err(|why| other(format!("graph: the upload URL: {why}")))?;
             Ok(Ok(s.upload_url))
         } else {
             Ok(Err(reply))
@@ -1331,19 +1348,47 @@ impl RemoteStore for GraphStore {
         })
     }
 
-    /// A delta query without a token enumerates the folder's tree.
+    /// The folder's tree by `children` listings, paths made from the names.
     async fn list_folder(&self) -> Result<Vec<RemoteEntry>> {
-        let Some((entries, _)) = self.delta(self.delta_url()).await? else {
-            return Err(other("graph: the folder cannot be listed".to_owned()));
-        };
-        let mut seen = HashMap::new();
-        for e in entries {
-            seen.insert(e.id.clone(), e);
+        let mut out = Vec::new();
+        let mut queue: Vec<Vec<String>> = vec![Vec::new()];
+        let origin = format!("{}/", self.graph_origin);
+        while let Some(rel) = queue.pop() {
+            let segments: Vec<String> = self.folder.iter().chain(&rel).cloned().collect();
+            let mut url = format!("{}/children", self.by_path(&segments));
+            loop {
+                let reply = self.get(&url).await?;
+                if reply.status.as_u16() != 200 {
+                    return Err(self.unexpected("list the folder", &reply));
+                }
+                let page: DeltaPage = reply.json("children")?;
+                for item in page.value {
+                    let Some(name) = item.name.clone().filter(|n| !n.is_empty()) else {
+                        continue;
+                    };
+                    let mut path = rel.clone();
+                    path.push(name);
+                    if item.folder.is_some() {
+                        queue.push(path);
+                        continue;
+                    }
+                    let mut e = self.entry_of(&item);
+                    e.path = Some(path.join("/"));
+                    out.push(e);
+                }
+                match page.next_link {
+                    // Never send the token anywhere but to the Graph origin.
+                    Some(next) if next.starts_with(&origin) => url = next,
+                    Some(_) => {
+                        return Err(other(
+                            "graph: the listing continues on another host".to_owned(),
+                        ));
+                    }
+                    None => break,
+                }
+            }
         }
-        Ok(seen
-            .into_values()
-            .filter(|e| e.path.is_some() && e.kind != EntryKind::Folder)
-            .collect())
+        Ok(out)
     }
 
     async fn lookup(&self, id: &str) -> Result<Option<RemoteEntry>> {

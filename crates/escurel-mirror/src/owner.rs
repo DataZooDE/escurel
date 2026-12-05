@@ -30,6 +30,9 @@ pub const MARKER_PATH: &str = "escurel-owner.json";
 /// The folder the start probe writes its test file in.
 pub const PROBE_FOLDER: &str = "escurel-probe";
 
+/// A marker larger than this is not read.
+const MARKER_MAX_BYTES: u64 = 4096;
+
 /// What the ownership marker holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
@@ -76,6 +79,18 @@ impl Mirror {
         let Some(meta) = self.bounded(self.remote.stat(&key)).await? else {
             return Ok(None);
         };
+        // Anyone who can edit the folder can replace the marker: a large one
+        // is not read, and counts as foreign.
+        if meta.size.is_none_or(|n| n > MARKER_MAX_BYTES) {
+            return Ok(Some((
+                meta,
+                Marker {
+                    instance_id: "(marker too large or of unknown size)".to_owned(),
+                    generation: i64::MAX,
+                    claimed_ms: 0,
+                },
+            )));
+        }
         let body = self
             .bounded(self.remote.read_version(&meta.file, &meta.version))
             .await?;
@@ -208,13 +223,19 @@ impl Mirror {
             Err(e) => return Err(refused(format!("the remote store refused to read: {e}"))),
         };
         match found {
-            None if row.is_some() => {
-                let access = Access::NotOwner(
-                    "the ownership marker is missing from the folder; an operator takes over"
-                        .to_owned(),
-                );
-                self.set_access(access.clone());
-                return Ok(StartReport { access, notices });
+            None if has_ledger => {
+                // A folder that shows nothing at all is most likely one this
+                // account can no longer see (access revoked): unavailable,
+                // not taken over by somebody else.
+                match self.marker_gone_access().await {
+                    Access::Unavailable { reason, .. } => {
+                        return unreachable(StoreError::Unavailable(reason), notices);
+                    }
+                    access => {
+                        self.set_access(access.clone());
+                        return Ok(StartReport { access, notices });
+                    }
+                }
             }
             None => {
                 // A first start: the folder must be empty, or be adopted.
@@ -258,13 +279,25 @@ impl Mirror {
             }
             Some((meta, marker)) if marker.instance_id == instance_id => {
                 // Ours (also after a crash between claiming and recording).
+                // Every claim takes a new generation, so that a second process
+                // with the same instance id (a copy restored with its instance
+                // file) makes the first one see a marker that is not its own.
                 let generation = marker
                     .generation
-                    .max(row.as_ref().map_or(0, |r| r.generation));
+                    .max(row.as_ref().map_or(0, |r| r.generation))
+                    .saturating_add(1);
+                let adopting = row.as_ref().is_some_and(|r| r.adopting);
                 match self
                     .claim_marker(row, &meta, &instance_id, generation)
                     .await
                 {
+                    Ok(_) if adopting => {
+                        let access = Access::Unclaimed(
+                            "an adoption of the folder did not finish; run it again".to_owned(),
+                        );
+                        self.set_access(access.clone());
+                        return Ok(StartReport { access, notices });
+                    }
                     Ok(_) => {}
                     Err(StoreError::Changed(_)) => {
                         let access = Access::NotOwner(
@@ -288,7 +321,17 @@ impl Mirror {
                 return Ok(StartReport { access, notices });
             }
         }
-        match self.probe(&mut notices).await {
+        let halted = self.db.store_get()?.and_then(|r| r.halted);
+        let probed = self.probe(&mut notices).await;
+        // A stop of page writes an operator has not lifted yet holds across
+        // restarts (the probe's own test file is not a page write).
+        if let Some(why) = halted {
+            self.remote.halt(why.clone());
+            notices.push(format!(
+                "remote writes stay stopped until an operator resumes them: {why}"
+            ));
+        }
+        match probed {
             Ok(()) => {
                 self.set_access(Access::Writable);
                 self.note_reachable();
@@ -440,16 +483,44 @@ impl Mirror {
                 Some(std::time::Instant::now());
             return Ok(());
         }
-        let why = match found {
-            None => "the ownership marker is gone from the folder".to_owned(),
-            Some((_, m)) => format!(
+        let access = match found {
+            None => self.marker_gone_access().await,
+            Some((_, m)) => Access::NotOwner(format!(
                 "the folder is now owned by another deployment (generation {})",
                 m.generation
-            ),
+            )),
         };
+        let why = access.reason().unwrap_or_default();
+        if let Access::Unavailable { reason, .. } = &access {
+            tracing::warn!(reason = %reason, "mirror: the remote folder cannot be seen; changes are refused until it can");
+            return Err(StoreError::Unavailable(reason.clone()));
+        }
         tracing::error!(reason = %why, "mirror: the remote folder is not ours any more; every change is refused");
-        self.set_access(Access::NotOwner(why.clone()));
+        self.set_access(access);
         Err(StoreError::Unavailable(why))
+    }
+
+    /// The marker is not there although a ledger exists: when the folder
+    /// shows no file at all (or cannot be listed), the account most likely
+    /// lost access to it: unavailable. When it shows files, someone removed
+    /// the marker: not ours until an operator takes over.
+    async fn marker_gone_access(&self) -> Access {
+        match self.bounded(self.remote.list_folder()).await {
+            Ok(l) if l.iter().any(|e| e.path.is_some()) => Access::NotOwner(
+                "the ownership marker is missing from the folder; an operator takes over"
+                    .to_owned(),
+            ),
+            Ok(_) => Access::Unavailable {
+                reason: "the remote folder shows no file and no ownership marker (access \
+                         revoked, or another folder)"
+                    .to_owned(),
+                claimed: self.claimed(),
+            },
+            Err(e) => Access::Unavailable {
+                reason: e.to_string(),
+                claimed: self.claimed(),
+            },
+        }
     }
 
     /// Take over a folder another deployment owns (a restored copy that is
@@ -525,7 +596,11 @@ impl Mirror {
         gate: &tokio::sync::Mutex<()>,
     ) -> Result<crate::SyncReport, MirrorError> {
         let instance_id = self.instance_id()?;
-        if self.db.store_get()?.is_some() || !self.db.ledger_all()?.is_empty() {
+        // A first start, or an adoption that did not finish (resumed: the
+        // files already taken in are skipped).
+        let row = self.db.store_get()?;
+        let resuming = row.as_ref().is_some_and(|r| r.adopting);
+        if !resuming && (row.is_some() || !self.db.ledger_all()?.is_empty()) {
             return Err(refused(
                 "this mirror has a ledger already; adopting is for a first start",
             ));
@@ -538,7 +613,11 @@ impl Mirror {
                 )));
             }
             Some((meta, m)) => {
-                self.claim_marker(None, &meta, &instance_id, m.generation)
+                let generation = m
+                    .generation
+                    .max(row.as_ref().map_or(0, |r| r.generation))
+                    .saturating_add(1);
+                self.claim_marker(row, &meta, &instance_id, generation)
                     .await?;
             }
             None => {
@@ -546,9 +625,15 @@ impl Mirror {
                 let meta = self
                     .bounded(self.remote.create(&key, Self::marker_body(&instance_id, 1)))
                     .await?;
-                self.record_claim(None, &instance_id, 1, &meta)?;
+                self.record_claim(row, &instance_id, 1, &meta)?;
             }
         }
+        // Unclaimed until every file is taken in: a failure part-way leaves
+        // the mirror read only, and `adopt` runs again.
+        let mut started = self.db.store_get()?.unwrap_or_default();
+        started.adopting = true;
+        self.db.store_put(&started)?;
+        self.set_access(Access::Unclaimed("the folder is being adopted".to_owned()));
         let mut notices = Vec::new();
         self.probe(&mut notices).await?;
         // The feed from before the listing on: nothing changed during the
@@ -567,6 +652,9 @@ impl Mirror {
             let Some(page_id) = self.page_of(&path, &entry.kind, &mut report) else {
                 continue;
             };
+            if self.db.ledger_get(&page_id)?.is_some() {
+                continue;
+            }
             let file = RemoteRef {
                 key: self.key_or_io(&path)?,
                 id: entry.id.clone(),
@@ -665,6 +753,7 @@ impl Mirror {
             }
         }
         let mut row = self.db.store_get()?.unwrap_or_default();
+        row.adopting = false;
         row.change_token = Some(token);
         row.last_sync_ms = Some(now_ms());
         row.last_report = serde_json::to_string(&report).ok();
@@ -685,14 +774,23 @@ impl Mirror {
     ///
     /// Something is undecided, or the store fails.
     pub async fn detach(&self, gate: &tokio::sync::Mutex<()>) -> Result<(), MirrorError> {
-        // Checked under the gate before the marker goes (no lock held across
-        // the remote call), and again before the ledger is cleared.
-        {
+        // No sync run in between, and no write: the access is `Detached`
+        // (every change refused) from the first check on, put back when
+        // detaching fails. No lock is held across the remote call.
+        let _sync = self.sync_running.lock().await;
+        let before = {
             let _guard = gate.lock().await;
             self.detachable()?;
-        }
+            let before = self.access();
+            self.set_access(Access::Detached);
+            before
+        };
+        let undo = |e: MirrorError| {
+            self.set_access(before.clone());
+            e
+        };
         if self.claimed()
-            && let Some((meta, marker)) = self.read_marker().await?
+            && let Some((meta, marker)) = self.read_marker().await.map_err(|e| undo(e.into()))?
             && Some(marker.instance_id.as_str()) == self.options.instance_id.as_deref()
         {
             match self
@@ -700,15 +798,13 @@ impl Mirror {
                 .await
             {
                 Ok(()) | Err(StoreError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(undo(e.into())),
             }
         }
         let _guard = gate.lock().await;
-        self.detachable()?;
         self.db.clear_all()?;
         self.claimed
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.set_access(Access::Detached);
         tracing::warn!("mirror: detached from the remote folder");
         Ok(())
     }

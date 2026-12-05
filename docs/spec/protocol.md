@@ -1700,7 +1700,7 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `admin_delete_chat_history` | `{chat_group_id?, before_ts?, author?}` | `{deleted}` | destructive purge of the conversation log |
 | `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms}], problems: [{page_id, state, reason?, proposal?}], ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
 | `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred}` | run the mirror's sync job once now |
-| `store_resume` | `{}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again and a halted store client write again |
+| `store_resume` | `{accept_deletions?}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again (with `accept_deletions: true` it files the archive proposals it paused on, once) and a halted store client write again |
 | `store_restore_page` | `{page_id}` | `{page_id, restored}` | write the accepted version of a page on the problem list back to the remote store; its open store proposal is closed |
 | `store_adopt` | `{}` | the sync report | attach a folder that already holds files at a first start |
 | `store_take_over` | `{confirm_stopped: true}` | `{access, notices}` | claim a folder another deployment owns (that deployment must be stopped) |
