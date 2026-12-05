@@ -284,7 +284,7 @@ async fn bom_and_crlf_legacy_pages_migrate_and_an_unparsable_one_keeps_the_tenan
     );
 }
 
-/// `FsStore` publishes a page by writing `<page>.md.tmp` and renaming it. A kill -9 between the two
+/// `FsStore` publishes a page by writing a private `*.md.tmp` and renaming it. A kill -9 between the two
 /// leaves the temp file behind. The literal-SIGKILL test in `escurel-server` found that such an orphan
 /// was listed as if it were a page: the migration read it (it vanished when the SIBLING page's rewrite
 /// renamed over it, so the read failed `not found`), and a rebuild tried to parse it.
@@ -303,6 +303,8 @@ async fn lane_with_orphans(rig: &Rig) {
     // A truncated half-write (cannot parse) and a complete copy of a sibling (would be a duplicate).
     std::fs::write(dir.join("n1.md.tmp"), "---\ntype: inst").unwrap();
     std::fs::write(dir.join("n2.md.tmp"), legacy_page(2).1).unwrap();
+    std::fs::write(dir.join("n1.md.123-0.md.tmp"), "---\ntype: inst").unwrap();
+    std::fs::write(dir.join("n2.md.123-1.md.tmp"), legacy_page(2).1).unwrap();
 }
 
 #[tokio::test]
@@ -335,12 +337,18 @@ async fn an_orphaned_atomic_write_temp_file_is_not_a_page_and_does_not_break_the
     for orphan in [
         "markdown/instances/note/n1.md.tmp",
         "markdown/instances/note/n2.md.tmp",
+        "markdown/instances/note/n1.md.123-0.md.tmp",
+        "markdown/instances/note/n2.md.123-1.md.tmp",
     ] {
         assert!(
-            after.read_page_markdown(orphan).await.unwrap().is_none(),
+            after.expand(orphan, None, None).await.unwrap().is_none(),
             "{orphan} was indexed as a page"
         );
+        // Raw lane reads are not index queries. Publication must not accidentally
+        // consume an old writer's temporary just because its base page is rewritten.
+        assert!(after.read_page_markdown(orphan).await.unwrap().is_some());
     }
+    assert_eq!(rig.store.inner.sweep_orphan_temp_files(TENANT).unwrap(), 4);
     let instances = after
         .list_instances("note", None, None, None, None, None)
         .await

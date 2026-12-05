@@ -2,13 +2,13 @@
 //!
 //! Dev-only per the spec; production uses the S3 backend.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::fs as tfs;
+use tokio::io::AsyncWriteExt;
 use url::Url;
 use walkdir::WalkDir;
 
@@ -66,8 +66,8 @@ impl FsStore {
     }
 }
 
-/// Distinguishes this process's concurrent `create_if_absent` temporaries.
-static CREATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Distinguishes this process's concurrent publication temporaries.
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[async_trait]
 impl LaneStore for FsStore {
@@ -88,27 +88,19 @@ impl LaneStore for FsStore {
             tfs::create_dir_all(parent).await?;
         }
 
-        // Atomic publish: write to `<path>.tmp` then rename. Same-
-        // filesystem rename is atomic on POSIX, matching the
-        // storage-spec invariant. We use `.tmp` as a SUFFIX
-        // (`customer.md.tmp`), not an extension replacement —
-        // `Path::with_extension` would turn `customer.md` into
-        // `customer.tmp`, which is wrong.
-        let tmp = append_tmp_suffix(&path);
-        tfs::write(&tmp, &body).await?;
-        match tfs::rename(&tmp, &path).await {
-            Ok(()) => {}
-            Err(e) => {
-                // Best-effort cleanup of the tmp file on rename
-                // failure; ignore secondary errors.
-                let _ = tfs::remove_file(&tmp).await;
-                return Err(StoreError::Io(e));
-            }
+        let tmp = write_temp(&path, &body).await?;
+        let published = async {
+            // Capture OUR version before publication: another writer may replace
+            // the destination, or an ingest may promote and delete its inbox copy.
+            let version = format_version(tfs::metadata(&tmp).await?.modified()?);
+            tfs::rename(&tmp, &path).await?;
+            Ok(version)
         }
-
-        let meta = tfs::metadata(&path).await?;
-        let version = format_version(meta.modified()?);
-        Ok(version)
+        .await;
+        if published.is_err() {
+            let _ = tfs::remove_file(&tmp).await;
+        }
+        published
     }
 
     /// Atomic: the body goes to a temporary file unique to this call, which is
@@ -119,16 +111,7 @@ impl LaneStore for FsStore {
         if let Some(parent) = path.parent() {
             tfs::create_dir_all(parent).await?;
         }
-        let unique = format!(
-            // Ends in `.md.tmp` so a crash leftover is swept like any other half write.
-            ".{}-{}.md.tmp",
-            std::process::id(),
-            CREATE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let mut tmp = path.clone().into_os_string();
-        tmp.push(unique);
-        let tmp = std::path::PathBuf::from(tmp);
-        tfs::write(&tmp, &body).await?;
+        let tmp = write_temp(&path, &body).await?;
         let linked = tfs::hard_link(&tmp, &path).await;
         let _ = tfs::remove_file(&tmp).await;
         match linked {
@@ -187,12 +170,35 @@ impl LaneStore for FsStore {
     }
 }
 
-/// Append a literal `.tmp` to `path`, preserving its existing
-/// extension. Used for the atomic write-then-rename publish.
-fn append_tmp_suffix(path: &Path) -> PathBuf {
-    let mut bytes: OsString = path.as_os_str().to_owned();
-    bytes.push(".tmp");
-    PathBuf::from(bytes)
+/// Prepare a complete, private sibling for atomic rename or hard-link publication.
+/// Keep `.md.tmp` so the existing boot-time Markdown sweep finds crash leftovers.
+async fn write_temp(path: &Path, body: &[u8]) -> Result<PathBuf> {
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(
+            ".{}-{}.md.tmp",
+            std::process::id(),
+            WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(name);
+        let mut file = match tfs::File::create_new(&tmp).await {
+            Ok(file) => file,
+            // A previous process may have left this name behind before PID reuse.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let written = async {
+            file.write_all(body).await?;
+            file.flush().await
+        }
+        .await;
+        drop(file);
+        if let Err(e) = written {
+            let _ = tfs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        return Ok(tmp);
+    }
 }
 
 fn format_version(mtime: SystemTime) -> Version {
