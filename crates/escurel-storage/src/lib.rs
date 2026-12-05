@@ -16,9 +16,11 @@ pub mod fs;
 pub mod gcs;
 mod key;
 pub mod layout;
+pub mod remote;
 pub mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;
+pub mod sequenced;
 #[cfg(feature = "test-s3-server")]
 pub mod testing;
 mod vfs_credentials;
@@ -30,9 +32,11 @@ pub use fs::FsStore;
 #[cfg(feature = "gcs")]
 pub use gcs::{GcsStore, GcsStoreConfig};
 pub use key::{Key, KeyError};
+pub use remote::{RemoteFile, RemoteMeta, RemoteRef, RemoteStore, RemoteVersion};
 pub use retry::{RetryPolicy, RetryingStore};
 #[cfg(feature = "s3")]
 pub use s3::{S3Store, S3StoreConfig};
+pub use sequenced::SequencedLaneStore;
 pub use vfs_credentials::{CredentialError, SecretString, SharepointCredentials};
 
 use async_trait::async_trait;
@@ -70,6 +74,19 @@ pub enum StoreError {
     /// call may succeed later. The text carries the last underlying error.
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// The value at the key is reserved by a write that is in flight to a
+    /// remote store (the mirror's write sequence). Answered like
+    /// [`StoreError::Changed`]: the caller reads again after it finished.
+    #[error("changed: {key:?} is reserved by a pending {operation}")]
+    Reserved { key: Key, operation: String },
+    /// The key is mirrored to a remote store and this write did not come
+    /// through the mirror's write sequence (reserve, remote, finalise), so it
+    /// was refused rather than letting the working copy and the remote store
+    /// drift apart. See [`crate::sequenced::SequencedLaneStore`].
+    #[error(
+        "{0:?} is mirrored to a remote store; this operation does not write it through the mirror"
+    )]
+    Unsequenced(Key),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

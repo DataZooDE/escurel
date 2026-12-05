@@ -41,6 +41,10 @@ use crate::mcp_client::McpTestClient;
 /// CRDT backend, readiness probe, and indexer presence.
 #[derive(Default, Clone)]
 pub struct ConfigOverrides {
+    /// The remote store mirror. `None` (the default) mirrors nothing. A test
+    /// that sets it also hands in an `indexer` whose lane store is wrapped in
+    /// `SequencedLaneStore` with the mirror's scope.
+    pub mirror: Option<Arc<escurel_mirror::Mirror>>,
     /// Per-instance write-ACL enforcement mode. `None` → `Off` (the
     /// production default); write-ACL tests set `Enforce`.
     pub write_acl: Option<WriteAclMode>,
@@ -563,6 +567,7 @@ impl EscurelProcess {
             // tests keep handing a plain `Arc<Indexer>` and we wrap it
             // as a fixed (never-swapped) handle.
             indexer: indexer.clone().map(IndexerHandle::fixed),
+            mirror: overrides.mirror.clone(),
             verifier,
             quota: overrides.quota.clone(),
             // #247: tests start un-suspended; a test flips it via tenant_update.

@@ -4,6 +4,7 @@ members = [
     "crates/escurel-md",
     "crates/escurel-obs",
     "crates/escurel-storage",
+    "crates/escurel-mirror",
     "crates/escurel-index",
     "crates/escurel-embed",
     "crates/escurel-auth",

@@ -4,6 +4,12 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.43.0 — remote store mirror errors
+
+- On a gateway that mirrors pages to a remote store, a page whose remote copy was edited directly, or whose
+  remote write is in flight, answers `store_changed`; an operation not yet on the mirror's write sequence
+  answers `store_unsequenced` (not retryable) (references/02, 03).
+
 ## 0.42.0 — session commits check their base; typed store errors
 
 - `close_session(commit: true)` refuses with a `conflict` (`location: "session"`) when the page was written

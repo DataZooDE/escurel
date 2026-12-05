@@ -9,6 +9,26 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+Added:
+- **Remote store mirror: write sequence, journal, ledger, observations.** With `ESCUREL_MIRROR_REMOTE` and
+  `ESCUREL_MIRROR_KINDS`, the accepted pages of the listed instance kinds are also written to a remote store
+  that people edit directly. `update_page` (with `promote_draft`) and `close_session` write a mirrored page in
+  three steps: reserve under `update_page_gate` (checks, embedding, journal entry with the full bytes),
+  the remote write conditional on the version that belongs to the page the caller checked against, with no
+  lock held, then finalise under the gate (working copy, index, ledger). The journal and the ledger are a
+  database of their own (`<tenant>/mirror/mirror.duckdb`); saved remote versions live in
+  `<tenant>/mirror/observations/`, outside `markdown/**`. Recovery at boot (and on the 30 s sweep) finishes or
+  abandons what a crash left; `kill -9` tests stop the real server at each step. New crate `escurel-mirror`;
+  `escurel_storage::RemoteStore` and the fake remote store for tests; `Indexer::prepare_page` /
+  `apply_prepared`. Only the fake remote store exists yet (`ESCUREL_MIRROR_REMOTE=fake`); the store clients,
+  the sync job and the other page operations follow. A mirror refuses to start with a non-`fs` lane, the
+  DuckLake index or `ESCUREL_REBUILD_INDEX_ON_BOOT=always`.
+- **`store_unsequenced`.** With a mirror configured, an operation that is not on the write sequence yet
+  (`delete_page`, `move_page`, `purge_page`, changesets, branch merges, materialisation, pack import, admin
+  instance tools) refuses a mirrored page with `data.code` `store_unsequenced` instead of changing the working
+  copy alone. Another write of a page whose remote write is in flight answers `store_changed`. Without a mirror
+  nothing changes.
+
 Fixed:
 - **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the
   markdown first and embedded after, so an embedder failure left the lane at the new text and the index at the

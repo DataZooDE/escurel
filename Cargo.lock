@@ -2781,6 +2781,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "escurel-mirror"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "duckdb",
+ "escurel-storage",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "escurel-obs"
 version = "1.0.0"
 dependencies = [
@@ -2912,6 +2929,7 @@ dependencies = [
  "escurel-embed",
  "escurel-index",
  "escurel-md",
+ "escurel-mirror",
  "escurel-obs",
  "escurel-quota",
  "escurel-storage",
@@ -2962,6 +2980,7 @@ dependencies = [
  "google-cloud-auth",
  "google-cloud-gax",
  "google-cloud-storage",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2987,6 +3006,7 @@ dependencies = [
  "escurel-crdt",
  "escurel-embed",
  "escurel-index",
+ "escurel-mirror",
  "escurel-quota",
  "escurel-server",
  "escurel-storage",

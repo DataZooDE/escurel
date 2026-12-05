@@ -26,6 +26,10 @@ escurel-server.
 | `ESCUREL_TENANT` | default | single-tenant indexer's tenant id |
 | `ESCUREL_REBUILD_INDEX_ON_BOOT` | if-missing | derived-index boot policy: `if-missing` (reuse an existing DuckDB; rebuild only when absent, and the default everywhere including the container) or `always` (drop + rebuild from the markdown LaneStore each start — re-embeds the whole corpus, so expect minutes) |
 | `ESCUREL_STORAGE_BACKEND` | fs | `fs`, `s3`, `gcs` or `duckvfs` |
+| `ESCUREL_MIRROR_REMOTE` | — | remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index and `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing` |
+| `ESCUREL_MIRROR_KINDS` | — | comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE` |
+| `ESCUREL_MIRROR_FAKE_DIR` | — | directory holding the fake remote store's files and versions (`ESCUREL_MIRROR_REMOTE=fake`) |
+| `ESCUREL_MIRROR_FAKE_HOLD` | — | test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`) after writing `held-<step>` into the fake's directory |
 | `ESCUREL_STORAGE_DUCKVFS_ROOT` | — | root URL, e.g. `gdrive://escurel/lanes` or `sharepoint://escurel/lanes` (backend=duckvfs); its scheme picks the filesystem and the extension that is loaded |
 | `ESCUREL_STORAGE_DUCKVFS_EXTENSION` | — | path to a built `gdrive.duckdb_extension` (backend=duckvfs); needed for every scheme, not only `gdrive://`. Prefer `…_EXTENSION_REPO` — a path is a local build a container does not have |
 | `ESCUREL_STORAGE_DUCKVFS_EXTENSION_REPO` | — | `community` (the DuckDB community repository) or a repository URL, used when `…_EXTENSION` is unset. Setting NEITHER skips the load rather than failing, so the store opens and the first WRITE fails on a missing `write_blob` |

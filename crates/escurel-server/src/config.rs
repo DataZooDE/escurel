@@ -697,6 +697,37 @@ pub struct DuckVfsConfig {
     pub sharepoint: Option<escurel_storage::SharepointCredentials>,
 }
 
+/// The remote store mirror (`ESCUREL_MIRROR_*`). Absent: the gateway keeps
+/// every page in its own lane only, exactly as before.
+#[derive(Debug, Clone)]
+pub struct MirrorConfig {
+    /// The remote store client.
+    pub remote: MirrorRemote,
+    /// The instance kinds (skill ids) whose pages are mirrored
+    /// (`ESCUREL_MIRROR_KINDS`, comma-separated). Everything else stays local.
+    pub kinds: Vec<String>,
+}
+
+/// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
+#[derive(Debug, Clone)]
+pub enum MirrorRemote {
+    /// The in-process fake with versions, keeping its state in a directory
+    /// (`ESCUREL_MIRROR_FAKE_DIR`). For tests and local trials only.
+    /// `hold` (`ESCUREL_MIRROR_FAKE_HOLD`) names a step of the write sequence
+    /// at which every write stops for good after writing a marker file, so a
+    /// test can kill the process there.
+    Fake { dir: PathBuf, hold: Option<String> },
+}
+
+/// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
+pub const MIRROR_HOLD_STEPS: [&str; 5] = [
+    "after-reserve",
+    "remote-before-apply",
+    "remote-after-apply",
+    "after-remote",
+    "after-working-copy",
+];
+
 /// Resolved, validated configuration for the server binary.
 #[derive(Debug, Clone)]
 pub struct EscurelConfig {
@@ -845,6 +876,8 @@ pub struct EscurelConfig {
     pub index_backend: IndexBackend,
     /// This instance's role (`ESCUREL_ROLE`, default `writer`).
     pub role: ServerRole,
+    /// The remote store mirror; `None` (the default) mirrors nothing.
+    pub mirror: Option<MirrorConfig>,
     /// The DuckLake this instance attaches to/adopts from. `Some` iff
     /// `index_backend == DuckLake`; validated + built from the
     /// `ESCUREL_DUCKLAKE_*` vars at [`EscurelConfig::from_env`] time.
@@ -1776,6 +1809,7 @@ impl EscurelConfig {
             IndexBackend::DuckLake => Some(build_lake_config(env)?),
             IndexBackend::SingleFile => None,
         };
+        let mirror = mirror_config(env, storage_backend, index_backend, rebuild_index_on_boot)?;
         // Where the CRDT op-log lives. Defaults to the catalog DSN — the
         // shape DuckLake PR 10 shipped — but is overridable so the payload
         // can be relocated without a code change. Only meaningful for a
@@ -1905,6 +1939,7 @@ impl EscurelConfig {
             rebuild_index_on_boot,
             index_backend,
             role,
+            mirror,
             lake,
             crdt_pg_dsn,
             chat_backend,
@@ -1916,6 +1951,152 @@ impl EscurelConfig {
             writer_lease,
         })
     }
+}
+
+/// Open the mirror of `tenant` with the configured remote store client.
+fn build_mirror(
+    cfg: &MirrorConfig,
+    tenant_dir: &std::path::Path,
+    tenant: &str,
+) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
+    use escurel_mirror::{Mirror, MirrorOptions, MirrorScope, MirrorStep};
+    use escurel_storage::remote::fake::{FakeRemoteStore, HoldPoint};
+    let open_err = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "fake".to_owned(),
+        reason,
+    };
+    let scope = MirrorScope::new(cfg.kinds.iter().cloned());
+    match &cfg.remote {
+        MirrorRemote::Fake { dir, hold } => {
+            let remote = FakeRemoteStore::open_dir(dir.clone())
+                .map_err(|_| open_err("the fake remote store directory cannot be opened"))?;
+            let marker = |step: &str| dir.join(format!("held-{step}"));
+            match hold.as_deref() {
+                Some("remote-before-apply") => {
+                    remote.park_at(HoldPoint::BeforeApply, marker("remote-before-apply"));
+                }
+                Some("remote-after-apply") => {
+                    remote.park_at(HoldPoint::AfterApply, marker("remote-after-apply"));
+                }
+                _ => {}
+            }
+            let mut mirror = Mirror::open(
+                tenant_dir,
+                tenant,
+                scope,
+                Arc::new(remote),
+                MirrorOptions::default(),
+            )
+            .map_err(|_| open_err("the mirror's ledger cannot be opened"))?;
+            if let Some(at) = hold.as_deref().and_then(MirrorStep::parse) {
+                let marker = marker(at.as_str());
+                mirror = mirror.with_hook(Arc::new(move |step| {
+                    let marker = marker.clone();
+                    Box::pin(async move {
+                        if step == at {
+                            let _ = std::fs::write(&marker, step.as_str());
+                            std::future::pending::<()>().await;
+                        }
+                    })
+                }));
+            }
+            tracing::warn!(
+                target: "escurel",
+                kinds = ?cfg.kinds,
+                "mirroring pages to the FAKE remote store (ESCUREL_MIRROR_REMOTE=fake): for tests only"
+            );
+            Ok(Arc::new(mirror))
+        }
+    }
+}
+
+/// `ESCUREL_MIRROR_*`, with the combinations the mirror cannot work with
+/// refused: a lane that is not the local filesystem (the older remote lanes
+/// write unconditionally), the DuckLake index, and dropping the index on every
+/// boot.
+fn mirror_config(
+    env: &dyn EnvSource,
+    storage_backend: StorageBackend,
+    index_backend: IndexBackend,
+    rebuild_index_on_boot: RebuildIndexOnBoot,
+) -> Result<Option<MirrorConfig>, ConfigError> {
+    let Some(remote) = env
+        .get("ESCUREL_MIRROR_REMOTE")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "none")
+    else {
+        return Ok(None);
+    };
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: remote.clone(),
+        reason,
+    };
+    if storage_backend != StorageBackend::Fs {
+        return Err(refuse(
+            "a remote store mirror needs ESCUREL_STORAGE_BACKEND=fs",
+        ));
+    }
+    if index_backend != IndexBackend::SingleFile {
+        return Err(refuse(
+            "a remote store mirror needs ESCUREL_INDEX_BACKEND=single-file",
+        ));
+    }
+    if rebuild_index_on_boot == RebuildIndexOnBoot::Always {
+        return Err(refuse(
+            "a remote store mirror cannot run with ESCUREL_REBUILD_INDEX_ON_BOOT=always",
+        ));
+    }
+    let kinds: Vec<String> = env
+        .get("ESCUREL_MIRROR_KINDS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if kinds.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_KINDS",
+            value: String::new(),
+            reason: "name the mirrored instance kinds (comma-separated skill ids)",
+        });
+    }
+    let remote = match remote.as_str() {
+        "fake" => {
+            let dir = env
+                .get("ESCUREL_MIRROR_FAKE_DIR")
+                .filter(|d| !d.trim().is_empty())
+                .ok_or(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_FAKE_DIR",
+                    value: String::new(),
+                    reason: "required when ESCUREL_MIRROR_REMOTE=fake",
+                })?;
+            let hold = env
+                .get("ESCUREL_MIRROR_FAKE_HOLD")
+                .filter(|h| !h.is_empty());
+            if let Some(h) = &hold
+                && !MIRROR_HOLD_STEPS.contains(&h.as_str())
+            {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_FAKE_HOLD",
+                    value: h.clone(),
+                    reason: "expected after-reserve, remote-before-apply, remote-after-apply, \
+                             after-remote or after-working-copy",
+                });
+            }
+            MirrorRemote::Fake {
+                dir: PathBuf::from(dir),
+                hold,
+            }
+        }
+        _ => {
+            return Err(refuse(
+                "expected `fake` (the store clients are not built yet)",
+            ));
+        }
+    };
+    Ok(Some(MirrorConfig { remote, kinds }))
 }
 
 fn require_s3(
@@ -2175,6 +2356,24 @@ impl EscurelConfig {
                 cfg.attach_retrieval(base).await
             })
         });
+
+        // The remote store mirror: open it, and put the sequencing guard on
+        // the lane so a mirrored page cannot be written past the mirror.
+        // Without `ESCUREL_MIRROR_*` the lane is left exactly as it was.
+        let mirror = match self.mirror.as_ref() {
+            Some(cfg) => Some(build_mirror(cfg, &tenant_dir, &self.tenant)?),
+            None => None,
+        };
+        let store: Arc<dyn LaneStore> = match mirror.as_ref() {
+            Some(m) => {
+                let scope = m.scope().clone();
+                Arc::new(escurel_storage::SequencedLaneStore::new(
+                    store,
+                    Arc::new(move |p: &str| scope.is_mirrored(p)),
+                ))
+            }
+            None => store,
+        };
 
         let single_file = SingleFileStore {
             tenant_dir,
@@ -2673,6 +2872,22 @@ impl EscurelConfig {
                 }
             };
 
+        // 4b. Finish or abandon remote writes a crash left in the mirror's
+        //     journal, before anything is served.
+        if let Some(m) = mirror.as_ref() {
+            let gate = tokio::sync::Mutex::new(());
+            crate::mirror_write::recover(m, &indexer_handle.current(), &gate)
+                .await
+                .map_err(|e| {
+                    tracing::error!(target: "escurel", error = %e, "mirror recovery failed");
+                    ConfigError::InvalidValue {
+                        var: "ESCUREL_MIRROR_REMOTE",
+                        value: m.remote().backend().to_owned(),
+                        reason: "the mirror's journal could not be read for recovery",
+                    }
+                })?;
+        }
+
         // 5. OIDC verifier (only when an issuer is configured).
         let verifier = self.build_verifier();
 
@@ -2757,6 +2972,7 @@ impl EscurelConfig {
             // independent of the indexer, so it holds for every route.
             served_tenant: Some(self.tenant.clone()),
             indexer: Some(indexer_handle),
+            mirror,
             verifier,
             signer: self.build_signer()?,
             bridge_mint: self.bridge_mint.clone(),
@@ -4488,5 +4704,100 @@ mod bridge_config_tests {
             .unwrap();
             assert!(bare.bridge_mint.unwrap().directories.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod mirror_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg_from(pairs: &[(&str, &str)]) -> Result<EscurelConfig, ConfigError> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        EscurelConfig::from_source(&move |k: &str| map.get(k).cloned())
+    }
+
+    const FAKE: [(&str, &str); 3] = [
+        ("ESCUREL_MIRROR_REMOTE", "fake"),
+        ("ESCUREL_MIRROR_KINDS", "customer, meeting"),
+        ("ESCUREL_MIRROR_FAKE_DIR", "/srv/fake-remote"),
+    ];
+
+    fn with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        FAKE.iter().chain(extra.iter()).copied().collect()
+    }
+
+    #[test]
+    fn no_mirror_settings_mirror_nothing() {
+        assert!(cfg_from(&[]).unwrap().mirror.is_none());
+        assert!(
+            cfg_from(&[("ESCUREL_MIRROR_REMOTE", "none")])
+                .unwrap()
+                .mirror
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_fake_remote_reads_its_kinds_directory_and_hold() {
+        let cfg = cfg_from(&with(&[("ESCUREL_MIRROR_FAKE_HOLD", "after-reserve")])).unwrap();
+        let m = cfg.mirror.expect("mirror configured");
+        assert_eq!(m.kinds, ["customer", "meeting"]);
+        match m.remote {
+            MirrorRemote::Fake { dir, hold } => {
+                assert_eq!(dir, PathBuf::from("/srv/fake-remote"));
+                assert_eq!(hold.as_deref(), Some("after-reserve"));
+            }
+        }
+    }
+
+    fn refused_var(pairs: &[(&str, &str)]) -> &'static str {
+        match cfg_from(pairs) {
+            Err(ConfigError::InvalidValue { var, .. }) => var,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn combinations_the_mirror_cannot_work_with_are_refused_at_start() {
+        assert_eq!(
+            refused_var(&with(&[
+                ("ESCUREL_STORAGE_BACKEND", "s3"),
+                ("ESCUREL_STORAGE_S3_BUCKET", "b"),
+                ("ESCUREL_STORAGE_S3_ENDPOINT", "http://127.0.0.1:9000"),
+                ("ESCUREL_STORAGE_S3_ACCESS_KEY_ID", "k"),
+                ("ESCUREL_STORAGE_S3_SECRET_ACCESS_KEY", "s"),
+            ])),
+            "ESCUREL_MIRROR_REMOTE"
+        );
+        assert_eq!(
+            refused_var(&with(&[("ESCUREL_REBUILD_INDEX_ON_BOOT", "always")])),
+            "ESCUREL_MIRROR_REMOTE"
+        );
+        assert_eq!(
+            refused_var(&[("ESCUREL_MIRROR_REMOTE", "fake")]),
+            "ESCUREL_MIRROR_KINDS"
+        );
+        assert_eq!(
+            refused_var(&[
+                ("ESCUREL_MIRROR_REMOTE", "fake"),
+                ("ESCUREL_MIRROR_KINDS", "customer")
+            ]),
+            "ESCUREL_MIRROR_FAKE_DIR"
+        );
+        assert_eq!(
+            refused_var(&with(&[("ESCUREL_MIRROR_FAKE_HOLD", "somewhere")])),
+            "ESCUREL_MIRROR_FAKE_HOLD"
+        );
+        assert_eq!(
+            refused_var(&[
+                ("ESCUREL_MIRROR_REMOTE", "elsewhere"),
+                ("ESCUREL_MIRROR_KINDS", "customer")
+            ]),
+            "ESCUREL_MIRROR_REMOTE"
+        );
     }
 }

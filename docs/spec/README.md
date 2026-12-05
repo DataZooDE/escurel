@@ -244,7 +244,8 @@ escurel/
 ├── crates/
 │   ├── escurel-server/        # binary, gateway, dispatcher, tenant manager
 │   ├── escurel-cli/           # binary, thin MCP client (agent + admin tools)
-│   ├── escurel-storage/       # LaneStore trait, FS impl, S3 impl
+│   ├── escurel-storage/       # LaneStore trait, FS impl, S3 impl; RemoteStore trait + fake
+│   ├── escurel-mirror/        # remote store mirror: write sequence, journal, ledger, observations
 │   ├── escurel-index/         # DuckDB lane logic (relational + vss + fts); indexer; audit/rebuild
 │   ├── escurel-md/            # markdown parser, wikilink parser, frontmatter
 │   ├── escurel-crdt/          # Loro adapter, LiveDoc, session manager (persistence via escurel-index crdt_ops table)

@@ -41,6 +41,9 @@ ${ESCUREL_SERVER_DATA_DIR}/tenants/<tenant_id>/
 │                              # (with vss + fts indexes), crdt_ops,
 │                              # crdt_snapshots,
 │                              # external_credentials (sql_view secrets)
+├── mirror/                    # only with a remote store mirror (§Remote store mirror):
+│   ├── mirror.duckdb          #   ledger + journal (not derivable; not the index)
+│   └── observations/          #   saved remote versions; never indexed
 ├── blobs/                     # document-backend canonical originals (sha256-keyed)
 │   ├── inbox/                 # deposited-but-not-yet-processed uploads
 │   └── <sha256>               # ingested originals (PDF/DOCX/…); chunks derive from these
@@ -255,6 +258,126 @@ admin response. `audit` also reconciles the external backends:
 managed `vw_` views ⟂ `sql_view` `backend_ref`s (no orphan views) and
 `blobs/` ⟂ `document` `backend_ref`s / inbox ⟂ ingest Events (no orphan
 blobs).
+
+## Remote store mirror
+
+A deployment can keep a tenant's **accepted pages** of chosen instance kinds
+in a **remote store** that people also edit directly (a document library, a
+shared drive). The lane store stays the **working copy**: every page, the
+index, drafts, sessions and backups stay where they are. Without
+`ESCUREL_MIRROR_REMOTE` nothing of this section is active and every write path
+is unchanged.
+
+The pieces (crates `escurel-storage` and `escurel-mirror`):
+
+- **`RemoteStore`** (`escurel_storage::remote`): the narrow trait a remote store
+  client implements. `stat(path)`, `create(path, body)` (refuses an existing
+  path), `replace(file, body, expected_version)` (conditional), `read(file)`,
+  `versions(file)` (oldest first, each with its SHA-256 and editor),
+  `read_version(file, version)`, `delete(file, expected_version)`. Files are
+  addressed by path when created and by the store's file id afterwards.
+  Errors: `StoreError::Changed` (the precondition failed, nothing written),
+  `StoreError::NotFound` (gone), `StoreError::Unavailable` (unreachable,
+  throttled or timed out — **ambiguous for a write**: it may have landed).
+  `remote::fake::FakeRemoteStore` is the in-process implementation for tests:
+  versions, direct edits, injected `Changed`/`Unavailable`/throttling, lost
+  replies, held writes, and a directory mode that outlives the process.
+- **Scope** (`MirrorScope`): only `markdown/instances/<kind>/<id>.md` of the
+  kinds listed in `ESCUREL_MIRROR_KINDS` is mirrored, at `<kind>/<id>.md` in
+  the remote store. Skill pages, system pages, branch overlays
+  (`<id>@<branch>.md`), pack layers, operation boards, transcripts and every
+  other file stay local. Original files go to `originals/<name>`
+  (`Mirror::put_original`, create-only).
+- **Sequencing guard** (`SequencedLaneStore`): wraps the working copy's
+  `LaneStore` when a mirror is configured and refuses `write`,
+  `create_if_absent` and `delete` of a mirrored key with
+  `StoreError::Unsequenced` unless the call runs inside the finalise step of
+  that key's sequence. An operation that is not on the sequence therefore
+  fails (`store_unsequenced`) instead of changing the working copy behind the
+  remote store's back.
+- **Ledger and journal**: `<tenant>/mirror/mirror.duckdb`, a database of their
+  own, because the index can be dropped and these cannot be rebuilt.
+- **Observations**: `<tenant>/mirror/observations/`, saved remote versions
+  nobody accepted yet. Outside `markdown/**`: never listed, indexed, searched
+  or read by a rebuild.
+
+### The write sequence
+
+`update_page` (and `promote_draft`, which writes through it) and
+`close_session` call `mirror_write::write_page` where they called
+`Indexer::update_page_as`. For a mirrored page:
+
+1. **Reserve**, under `update_page_gate`: the caller's checks have run on the
+   final bytes; `Indexer::prepare_page` parses and embeds them. The mirror
+   compares the working-copy page the caller's write was checked against
+   with the ledger (its accepted hash must match, its state must be
+   `in_step`), takes the expected remote version from that ledger row,
+   writes the journal entry and reserves the page. The gate is released.
+2. **Remote**, with no lock held: `create` (no ledger row) or `replace`
+   conditional on the expected version, with a 10 s timeout per call. An
+   answer that may have landed is resolved by reading the file's versions:
+   ours directly after the expected version is success; the expected version
+   still on top means not written (retried with backoff within a 10 s
+   budget, then answered `store_unavailable`); anything else is *changed*.
+   If the versions cannot be read either, the outcome is **unknown**: the
+   entry and the reservation stay, the caller gets `store_unavailable`, and
+   recovery settles it.
+3. **Finalise**, under the gate again: `Indexer::apply_prepared` writes the
+   working copy and the index (inside the sequencing guard), then the ledger
+   row, then the journal entry is closed and the reservation released. No
+   authority decision is made here.
+
+Lock order: `update_page_gate`, then `Indexer::write_lock`; no lock is held
+across a remote call. Another write of a reserved page is answered
+`store_changed`, naming the pending operation. `promote_draft` of a mirrored
+page never merges on `base_version`: an out-of-date draft is refused with
+`conflict`.
+
+**Journal entry** (one row per write in flight): `entry_id`, `page_id`,
+`operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
+`restore`, `archive`, `move`, `original`; this release writes `create`,
+`update` and `original`), `canonical` (the full bytes), `encoded` and
+`encoded_sha256` (the remote form; identical to the canonical form until the
+store codecs exist), `remote_path`, `remote_id` and `expected_version` (both
+null for a create), `draft_id`, `draft_sha256`, `reviewer`, `reason`,
+`editors`, `principal`, `stage` (`reserved`, `remote_done`, `abandoned`),
+`result_id`, `result_version`, timestamps. A finished entry is deleted; an
+abandoned one is kept for a day.
+
+**Ledger row** (one per mirrored file): `page_id`, `remote_id`,
+`remote_path`, `accepted_sha256` and `accepted_version`, `write_base` (the
+version the next write expects), `observed_version` and `observed_sha256`,
+`editors` of the versions after the accepted one and `editors_complete`
+(every one of them was read with an author), `state` (`in_step`, `edited`,
+`problem`, `missing`), `open_proposal`. A file that is `edited` (an undecided
+direct edit) refuses every write of its page with `store_changed`.
+
+### Recovery
+
+At boot, before anything is served, and on the 30 s sweep while entries are
+pending, `Mirror::recover` reads each unfinished entry's remote versions (no
+lock) and finishes or abandons it through the same finalise step (under the
+gate):
+
+| Remote state found | Recovery |
+|---|---|
+| Still the expected version (or no file, for a create) | Abandon; the entry is kept for a day, marked abandoned |
+| Our bytes directly after the expected version | Finalise |
+| Our bytes, with later versions on top | Finalise ours; the head is saved as an observation and the row is `edited` |
+| Something else | Abandon; the head is saved as an observation and the row is `edited` |
+| The store cannot be read | Keep the entry and the reservation; the next write of the page or the sweep tries again |
+
+The `kill -9` tests (`crates/escurel-server/tests/suite/mirror_sigkill.rs`)
+stop the real server at each step — after the reserve, before and after the
+remote store applies the write, after the remote step, after the working
+copy — and check the restarted gateway against this table.
+
+Not built yet: the store clients and their codecs, the sync job that turns
+direct edits into proposals, deletion checks, the ownership marker and the
+start check; the other page operations (`delete_page`, `move_page`,
+`purge_page`, `promote_changeset`, `merge_branch`, document materialisation,
+pack import, admin instance tools) refuse a mirrored page until they are put
+on the sequence.
 
 ## Instance backends — storage & indexing
 

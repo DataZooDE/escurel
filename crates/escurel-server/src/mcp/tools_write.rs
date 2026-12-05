@@ -962,8 +962,9 @@ async fn update_page_checked(
     // same stale base all pass validation and silently last-write-win
     // (observed downstream: 20 racing read-modify-writes converged to one
     // survivor). Held to the end of the version bump below; every early
-    // return releases it on drop.
-    let _cas_gate = state.update_page_gate.lock().await;
+    // return releases it on drop. A page mirrored to a remote store releases it
+    // for the remote call only (`crate::mirror_write`).
+    let cas_gate = state.update_page_gate.lock().await;
 
     if let Some(draft) = promoting_draft {
         if let Some(refused) =
@@ -1199,14 +1200,16 @@ async fn update_page_checked(
     // The write, attributed. `stamped_principal` reads ONLY the verified
     // token subject — nothing from `a`, so no argument, frontmatter key or
     // `provenance` block the caller sent can reach the column (#357).
-    match indexer
-        .update_page_as(
-            &a.page_id,
-            &content_to_write,
-            stamped_principal(caller.subject),
-        )
-        .await
-    {
+    let (_cas_gate, written) = crate::mirror_write::write_page(
+        state,
+        indexer,
+        cas_gate,
+        &a.page_id,
+        &content_to_write,
+        stamped_principal(caller.subject),
+    )
+    .await;
+    match written {
         Ok(()) => {
             // #558: the write above is only durable in the local DuckDB,
             // which `SingleFileStore::Always` wipes on every writer
@@ -3798,7 +3801,12 @@ pub(super) fn revision_changed_error(tool: &str, page_id: &str) -> JsonRpcError 
 /// the same call may succeed later). Everything else stays `-32603`.
 pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
     let (code, retryable) = match e {
-        IndexerError::Store(escurel_storage::StoreError::Changed(_)) => ("store_changed", false),
+        IndexerError::Store(
+            escurel_storage::StoreError::Changed(_) | escurel_storage::StoreError::Reserved { .. },
+        ) => ("store_changed", false),
+        IndexerError::Store(escurel_storage::StoreError::Unsequenced(_)) => {
+            ("store_unsequenced", false)
+        }
         IndexerError::Store(escurel_storage::StoreError::Unavailable(_)) => {
             ("store_unavailable", true)
         }
@@ -4297,7 +4305,7 @@ pub(super) async fn tool_purge_page(
                 "message": reason,
             }],
         })),
-        Err(e) => Err(JsonRpcError::internal(format!("purge_page: {e}"))),
+        Err(e) => Err(write_error("purge_page", &e)),
     }
 }
 

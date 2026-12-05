@@ -280,6 +280,12 @@ pub struct ServerConfig {
     /// `tools/call` returns a JSON-RPC `method not found` when
     /// absent.
     pub indexer: Option<IndexerHandle>,
+    /// The remote store mirror of the served tenant's accepted pages
+    /// (`ESCUREL_MIRROR_*`). `None` (the default) mirrors nothing and leaves
+    /// every write path exactly as it was. When set, the indexer's lane store
+    /// must be wrapped in [`escurel_storage::SequencedLaneStore`] with the
+    /// mirror's scope, so that a mirrored page cannot be written past it.
+    pub mirror: Option<Arc<escurel_mirror::Mirror>>,
     /// OIDC verifier. When `Some`, `/mcp` requires a valid
     /// `Authorization: Bearer <jwt>` header; `None` runs the
     /// gateway unauthenticated (dev / on-host use).
@@ -566,6 +572,7 @@ pub(crate) struct AppState {
     /// holds even for control-plane deployments with no indexer wired.
     pub(crate) served_tenant: Option<String>,
     pub(crate) indexer: Option<IndexerHandle>,
+    pub(crate) mirror: Option<Arc<escurel_mirror::Mirror>>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
     /// The gateway's signing identity for `mint_agent_token` (P2-6).
     pub(crate) signer: Option<Arc<escurel_auth::Signer>>,
@@ -788,6 +795,7 @@ pub async fn serve(
         readiness: Arc::clone(&config.readiness),
         served_tenant,
         indexer: config.indexer.clone(),
+        mirror: config.mirror.clone(),
         verifier: config.verifier.clone(),
         signer: config.signer.clone(),
         bridge_mint,
@@ -928,6 +936,7 @@ pub async fn serve(
                 _ = mint_tick.tick() => {
                     crate::mcp::sweep_expired_minted_runs(&mint_state).await;
                     crate::mcp::sweep_run_transcripts(&mint_state).await;
+                    crate::mirror_write::recover_pending(&mint_state).await;
                 }
                 _ = async {
                     match fts_tick.as_mut() {

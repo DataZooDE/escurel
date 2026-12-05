@@ -173,7 +173,11 @@ If the write fails, the session is left **open** and the call errors —
 retry `close_session` rather than assuming the edit landed. A lane store
 that cannot be reached answers `-32000` with `data.code`
 `store_unavailable` (`retryable: true`); `store_changed` (not retryable)
-means the stored page moved under a conditional write.
+means the stored page moved under a conditional write. On a gateway that
+mirrors pages to a remote store (`ESCUREL_MIRROR_REMOTE`), `store_changed`
+also answers a page whose remote copy was edited directly or that another
+write is putting to the remote store right now, and `store_unsequenced`
+(not retryable) answers an operation that cannot write a mirrored page yet.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the

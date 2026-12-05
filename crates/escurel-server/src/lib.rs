@@ -50,6 +50,7 @@ pub mod group_directory;
 mod health;
 mod live_dispatch;
 mod mcp;
+mod mirror_write;
 pub mod pack;
 pub mod rate_limit;
 mod remote_backend;
