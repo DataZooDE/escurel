@@ -574,6 +574,17 @@ pub(super) async fn tool_merge_branch(
         return Ok(refusal);
     }
 
+    // A tombstone of a page mirrored to a remote store would be a
+    // `delete_page`, which is not on the mirror's write sequence yet: refused
+    // here, before anything lands, rather than after the branch's edits did.
+    for (_, base_twin, landed, _) in &plan {
+        if landed.is_none()
+            && let Some(base) = base_twin
+        {
+            crate::mcp::tools_write::refuse_mirrored(state, "merge_branch", &[base])?;
+        }
+    }
+
     // ── Apply. ──
     let mut results = Vec::new();
     for (page, base_twin, landed, page_fork) in plan {

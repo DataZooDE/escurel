@@ -4,6 +4,13 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.43.1 — which operations answer `store_unsequenced`
+
+- On a gateway that mirrors pages to a remote store, `store_unsequenced` comes before anything is written, and
+  the list is named: `delete_page`, `move_page` when either end is mirrored, `purge_page`, a `merge_branch`
+  deleting a mirrored page, and always `tenant_import` and `migrate_kind` with `apply`. Promotions, changesets
+  and a branch's edits write through the mirror (references/02).
+
 ## 0.43.0 — remote store mirror errors
 
 - On a gateway that mirrors pages to a remote store, a page whose remote copy was edited directly, or whose

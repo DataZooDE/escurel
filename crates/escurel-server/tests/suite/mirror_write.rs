@@ -200,6 +200,15 @@ async fn a_direct_edit_answers_store_changed_and_keeps_the_working_copy() {
     assert_eq!(out["error"]["data"]["code"], "store_changed", "{out}");
     assert_eq!(out["error"]["data"]["retryable"], false, "{out}");
     assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
+    // The edit is recorded: the row is `edited`, and the next write is refused
+    // without a round trip to the remote store.
+    let row = h.mirror.ledger_entry(ACME).unwrap().unwrap();
+    assert_eq!(row.state, FileState::Edited);
+    assert_eq!(row.observed_version, "2");
+    let calls = h.remote.write_calls();
+    let out = update(&h, ACME, &customer("acme", "again"), Some(&sha(&one))).await;
+    assert_eq!(out["error"]["data"]["code"], "store_changed", "{out}");
+    assert_eq!(h.remote.write_calls(), calls);
 }
 
 #[tokio::test]
@@ -267,17 +276,202 @@ async fn the_gate_is_free_while_a_remote_write_is_in_flight() {
     );
 }
 
+/// What the remote store holds: every path with its newest bytes, and how
+/// many writes reached it.
+type RemoteState = (Vec<(String, Option<Vec<u8>>)>, usize);
+
+fn remote_state(h: &Harness) -> RemoteState {
+    let files = h
+        .remote
+        .paths()
+        .into_iter()
+        .map(|p| {
+            let body = h.remote.head_body(&remote_key(&p)).map(|b| b.to_vec());
+            (p, body)
+        })
+        .collect();
+    (files, h.remote.write_calls())
+}
+
+/// A gzipped tar of `entries` (paths relative to the tenant's `markdown/`),
+/// base64, as `tenant_export` makes it.
+fn tarball(entries: &[(&str, &str)]) -> String {
+    use base64::Engine as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    {
+        let mut tar = tar::Builder::new(&mut gz);
+        for (path, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, path, body.as_bytes()).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap())
+}
+
+/// Every operation that is not on the write sequence yet refuses a mirrored
+/// page with `store_unsequenced` before it writes anything: the working copy
+/// and the remote store are both unchanged afterwards.
 #[tokio::test]
 async fn a_mirrored_page_written_outside_the_sequence_is_refused() {
     let h = start().await;
     let one = customer("acme", "one");
     assert!(ok(&update(&h, ACME, &one, None).await));
-    // `delete_page` (archive) is not on the write sequence yet: it must refuse
-    // rather than change the working copy behind the remote store's back.
-    let token = h.process.mint_token(TENANT, Role::Agent);
-    let out = rpc(&h, &token, "delete_page", json!({ "page_id": ACME })).await;
+    let note = "---\nkind: instance\nskill: note\nid: n1\n---\n# n1\nlocal\n";
+    assert!(ok(&update(&h, NOTE, note, None).await));
+    let admin = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Admin, "test-admin");
+    let moved_out = "markdown/instances/note/moved.md";
+    let moved_in = "markdown/instances/customer/gamma.md";
+    let before = remote_state(&h);
+
+    for (tool, args) in [
+        ("delete_page", json!({ "page_id": ACME })),
+        // A move writes both ends: refused when either is mirrored, before
+        // the destination is written.
+        ("move_page", json!({ "from": ACME, "to": moved_out })),
+        ("move_page", json!({ "from": NOTE, "to": moved_in })),
+        ("migrate_kind", json!({ "apply": true })),
+        (
+            "tenant_import",
+            json!({
+                "tenant_id": TENANT,
+                "tarball_b64": tarball(&[(
+                    "instances/customer/acme.md",
+                    &customer("acme", "imported"),
+                )]),
+            }),
+        ),
+    ] {
+        let out = rpc(&h, &admin, tool, args).await;
+        assert_eq!(
+            out["error"]["data"]["code"], "store_unsequenced",
+            "{tool}: {out}"
+        );
+        assert_eq!(
+            working_copy(&h, ACME).await.as_deref(),
+            Some(one.as_str()),
+            "{tool}"
+        );
+        assert_eq!(
+            working_copy(&h, NOTE).await.as_deref(),
+            Some(note),
+            "{tool}"
+        );
+        assert_eq!(working_copy(&h, moved_out).await, None, "{tool}");
+        assert_eq!(working_copy(&h, moved_in).await, None, "{tool}");
+        assert_eq!(remote_state(&h), before, "{tool}: the remote store");
+    }
+    // A dry run of `migrate_kind` only reads: answered as before.
+    let dry = rpc(&h, &admin, "migrate_kind", json!({ "apply": false })).await;
+    assert!(dry.get("error").is_none(), "{dry}");
+
+    // `purge_page` of an archived mirrored page: the archive is a write
+    // through the sequence, the purge is not.
+    let archived = one.replace("id: acme\n", "id: acme\narchived: true\n");
+    assert!(ok(&update(&h, ACME, &archived, Some(&sha(&one))).await));
+    let before = remote_state(&h);
+    let out = rpc(&h, &admin, "purge_page", json!({ "page_id": ACME })).await;
     assert_eq!(out["error"]["data"]["code"], "store_unsequenced", "{out}");
-    assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(one.as_str()));
+    assert_eq!(
+        working_copy(&h, ACME).await.as_deref(),
+        Some(archived.as_str())
+    );
+    assert_eq!(remote_state(&h), before, "purge_page: the remote store");
+}
+
+/// A branch merge whose tombstone would delete a mirrored page is refused
+/// before any of the branch lands, not after its edits did.
+#[tokio::test]
+async fn a_branch_merge_deleting_a_mirrored_page_is_refused_before_anything_lands() {
+    let h = start_with(true).await;
+    let acme = customer("acme", "one");
+    let beta = customer("beta", "b");
+    assert!(ok(&update(&h, ACME, &acme, None).await));
+    assert!(ok(&update(&h, BETA, &beta, None).await));
+    let token = h.process.mint_token(TENANT, Role::Agent);
+    let made = rpc(&h, &token, "create_branch", json!({ "name": "ready" })).await;
+    assert!(made.get("error").is_none(), "{made}");
+    let edit = rpc(
+        &h,
+        &token,
+        "update_page",
+        json!({ "page_id": ACME, "content": customer("acme", "merged"), "branch": "ready" }),
+    )
+    .await;
+    assert!(ok(&edit), "{edit}");
+    let tomb = rpc(
+        &h,
+        &token,
+        "delete_page",
+        json!({ "page_id": BETA, "branch": "ready" }),
+    )
+    .await;
+    assert!(ok(&tomb), "{tomb}");
+    let before = remote_state(&h);
+    let reviewer = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Admin, "test-reviewer");
+    let merged = rpc(&h, &reviewer, "merge_branch", json!({ "name": "ready" })).await;
+    assert_eq!(
+        merged["error"]["data"]["code"], "store_unsequenced",
+        "{merged}"
+    );
+    assert_eq!(working_copy(&h, ACME).await.as_deref(), Some(acme.as_str()));
+    assert_eq!(working_copy(&h, BETA).await.as_deref(), Some(beta.as_str()));
+    assert_eq!(remote_state(&h), before);
+}
+
+/// A changeset's members are promoted one by one through `promote_draft`,
+/// so a mirrored member lands through the write sequence.
+#[tokio::test]
+async fn a_changeset_member_of_a_mirrored_kind_lands_through_the_sequence() {
+    let h = start().await;
+    let one = customer("acme", "one");
+    assert!(ok(&update(&h, ACME, &one, None).await));
+    let author = h.process.mint_token(TENANT, Role::Agent);
+    let drafted = customer("acme", "from a changeset");
+    let created = rpc(
+        &h,
+        &author,
+        "create_draft",
+        json!({
+            "target_page_id": ACME,
+            "content": drafted,
+            "base_sha256": sha(&one),
+            "new_changeset": true,
+        }),
+    )
+    .await;
+    let changeset = created["result"]["structuredContent"]["draft"]["changeset_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("create_draft: {created}"))
+        .to_owned();
+    let reviewer = h
+        .process
+        .mint_token_with_sub(TENANT, Role::Agent, "test-reviewer");
+    let promoted = rpc(
+        &h,
+        &reviewer,
+        "promote_changeset",
+        json!({ "changeset_id": changeset }),
+    )
+    .await;
+    assert!(ok(&promoted), "{promoted}");
+    assert_eq!(
+        h.remote
+            .head_body(&remote_key("customer/acme.md"))
+            .as_deref(),
+        Some(drafted.as_bytes())
+    );
+    assert_eq!(
+        working_copy(&h, ACME).await.as_deref(),
+        Some(drafted.as_str())
+    );
 }
 
 #[tokio::test]

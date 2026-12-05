@@ -1214,7 +1214,7 @@ pub(super) async fn tool_promote_draft(
     // A changeset member was judged with its batch before anything landed; a lone draft's archive
     // was judged above, before the upstream write-back.
     let mut result = crate::mcp::tools_write::tool_update_page_promoting_draft(
-        state, indexer, caller, write_acl, write_args, &draft,
+        state, indexer, caller, write_acl, write_args, &draft, &subject,
     )
     .await?;
 

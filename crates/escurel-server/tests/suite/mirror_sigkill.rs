@@ -16,7 +16,10 @@
 //!   gateway finalises it and serves the new page;
 //! * either way the next write, based on what the restarted gateway serves,
 //!   lands: the ledger, the working copy and the remote store agree, and no
-//!   reservation is left behind.
+//!   reservation is left behind;
+//! * a killed `promote_draft` leaves its draft open when the write never
+//!   reached the remote store, and closed as promoted when recovery finishes
+//!   the write: the draft decision is part of the finalise step.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -148,11 +151,16 @@ async fn update(base: &str, content: &str, base_sha: Option<&str>) -> Result<Val
     if let Some(b) = base_sha {
         args["base_sha256"] = json!(b);
     }
+    tool(base, "update_page", args).await
+}
+
+/// `tools/call` of `name`; `Ok` when the result says `ok: true`.
+async fn tool(base: &str, name: &str, args: Value) -> Result<Value, String> {
     let resp = reqwest::Client::new()
         .post(format!("{base}/mcp"))
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "update_page", "arguments": args },
+            "params": { "name": name, "arguments": args },
         }))
         .timeout(Duration::from_secs(60))
         .send()
@@ -164,6 +172,26 @@ async fn update(base: &str, content: &str, base_sha: Option<&str>) -> Result<Val
     } else {
         Err(body.to_string())
     }
+}
+
+/// The status of draft `id` (`open`, `promoted`, ...).
+async fn draft_status(base: &str, id: &str) -> String {
+    let body: Value = reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "get_draft", "arguments": { "draft_id": id } },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["result"]["structuredContent"]["draft"]["status"]
+        .as_str()
+        .unwrap_or_else(|| panic!("get_draft: {body}"))
+        .to_owned()
 }
 
 async fn expand_sha(base: &str) -> Option<String> {
@@ -192,9 +220,21 @@ enum Expect {
     New,
 }
 
+/// The killed write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    UpdatePage,
+    /// `promote_draft` of a draft made in the same process just before.
+    PromoteDraft,
+}
+
 /// One round. `existing`: the killed write replaces a page written cleanly
 /// before (else it is the page's first write, a create).
 async fn round(step: &str, existing: bool, expect: Expect) {
+    round_via(step, existing, expect, Via::UpdatePage).await;
+}
+
+async fn round_via(step: &str, existing: bool, expect: Expect, via: Via) {
     let started = Instant::now();
     let dirs = Dirs::new();
     let one = customer("one");
@@ -209,10 +249,34 @@ async fn round(step: &str, existing: bool, expect: Expect) {
     // The write that dies.
     let (server, base) = spawn_server(&dirs, Some(step));
     let base_sha = previous.map(sha);
+    let draft = match via {
+        Via::UpdatePage => None,
+        Via::PromoteDraft => {
+            let mut args = json!({ "target_page_id": PAGE, "content": two });
+            if let Some(b) = &base_sha {
+                args["base_sha256"] = json!(b);
+            }
+            let created = tool(&base, "create_draft", args)
+                .await
+                .unwrap_or_else(|e| panic!("[{step}] create_draft: {e}"));
+            Some(
+                created["result"]["structuredContent"]["draft"]["draft_id"]
+                    .as_str()
+                    .expect("draft_id")
+                    .to_owned(),
+            )
+        }
+    };
     let write = {
         let base = base.clone();
         let two = two.clone();
-        tokio::spawn(async move { update(&base, &two, base_sha.as_deref()).await })
+        let draft = draft.clone();
+        tokio::spawn(async move {
+            match draft {
+                Some(id) => tool(&base, "promote_draft", json!({ "draft_id": id })).await,
+                None => update(&base, &two, base_sha.as_deref()).await,
+            }
+        })
     };
     let marker = dirs.marker(step);
     while !marker.exists() {
@@ -251,6 +315,13 @@ async fn round(step: &str, existing: bool, expect: Expect) {
         remote_versions,
         "[{step}] remote versions after recovery"
     );
+    if let Some(id) = &draft {
+        let status = draft_status(&base, id).await;
+        match expect {
+            Expect::Previous => assert_eq!(status, "open", "[{step}] the draft stays undecided"),
+            Expect::New => assert_eq!(status, "promoted", "[{step}] recovery closes the draft"),
+        }
+    }
 
     // The next write, based on what the gateway serves, lands.
     let three = customer("three");
@@ -301,6 +372,19 @@ async fn a_sigkill_at_each_step_of_a_mirrored_write_is_recovered_on_restart() {
     ] {
         round(step, true, expect).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_during_a_mirrored_promotion_is_recovered_with_its_draft_decision() {
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("after-working-copy", Expect::New),
+    ] {
+        round_via(step, true, expect, Via::PromoteDraft).await;
+    }
+    round_via("remote-after-apply", false, Expect::New, Via::PromoteDraft).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

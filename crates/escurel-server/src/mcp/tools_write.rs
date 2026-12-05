@@ -711,8 +711,18 @@ pub(super) async fn tool_update_page_promoting_draft(
     write_acl: crate::server::WriteAclMode,
     args: Value,
     draft: &escurel_index::drafts::DraftInfo,
+    reviewer: &str,
 ) -> Result<Value, JsonRpcError> {
-    update_page_checked(state, indexer, caller, write_acl, args, false, Some(draft)).await
+    update_page_checked(
+        state,
+        indexer,
+        caller,
+        write_acl,
+        args,
+        false,
+        Some((draft, reviewer)),
+    )
+    .await
 }
 
 async fn update_page_checked(
@@ -722,7 +732,8 @@ async fn update_page_checked(
     write_acl: crate::server::WriteAclMode,
     args: Value,
     relation_guard: bool,
-    promoting_draft: Option<&escurel_index::drafts::DraftInfo>,
+    // The draft this write promotes, with the subject that accepted it.
+    promoting_draft: Option<(&escurel_index::drafts::DraftInfo, &str)>,
 ) -> Result<Value, JsonRpcError> {
     let mut a: UpdatePageArgs = parse_args(args, "update_page")?;
 
@@ -966,7 +977,7 @@ async fn update_page_checked(
     // for the remote call only (`crate::mirror_write`).
     let cas_gate = state.update_page_gate.lock().await;
 
-    if let Some(draft) = promoting_draft {
+    if let Some((draft, _)) = promoting_draft {
         if let Some(refused) =
             super::skill_improvement::promotion_refusal(indexer, draft, &a.content).await?
         {
@@ -1207,6 +1218,8 @@ async fn update_page_checked(
         &a.page_id,
         &content_to_write,
         stamped_principal(caller.subject),
+        promoting_draft
+            .map(|(draft, reviewer)| crate::mirror_write::DraftDecision { draft, reviewer }),
     )
     .await;
     match written {
@@ -1417,6 +1430,10 @@ pub(super) async fn tool_move_page(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: MovePageArgs = parse_args(args, "move_page")?;
+    // Not on the remote store mirror's write sequence yet: refused before
+    // anything is written when either end is mirrored, so a move never
+    // half-applies (the destination written, the source refused).
+    refuse_mirrored(state, "move_page", &[&a.from, &a.to])?;
     // A move writes BOTH ids: it removes `from` and creates `to`, so a machine may not move a page out
     // of a review skill, nor INTO one (that would land bytes in the namespace unreviewed).
     for id in [&a.from, &a.to] {
@@ -3789,6 +3806,35 @@ pub(super) fn revision_changed_error(tool: &str, page_id: &str) -> JsonRpcError 
         "{tool}: page `{page_id}` changed since it was read"
     ))
     .with_code("revision_changed", false)
+}
+
+/// `store_unsequenced` for an operation that is not on the remote store
+/// mirror's write sequence yet, when any of `page_ids` is mirrored. Answered
+/// before the operation writes anything.
+pub(super) fn refuse_mirrored(
+    state: &crate::server::AppState,
+    tool: &str,
+    page_ids: &[&str],
+) -> Result<(), JsonRpcError> {
+    match page_ids
+        .iter()
+        .find(|p| crate::mirror_write::mirror_for(state, p).is_some())
+    {
+        Some(p) => Err(unsequenced(state, tool, p)),
+        None => Ok(()),
+    }
+}
+
+/// `store_unsequenced` for `tool`, naming `path`.
+pub(super) fn unsequenced(state: &crate::server::AppState, tool: &str, path: &str) -> JsonRpcError {
+    let tenant = state.served_tenant.as_deref().unwrap_or("default");
+    match escurel_storage::Key::new(tenant.to_owned(), path.to_owned()) {
+        Ok(key) => write_error(
+            tool,
+            &IndexerError::Store(escurel_storage::StoreError::Unsequenced(key)),
+        ),
+        Err(e) => JsonRpcError::internal(format!("{tool}: {e}")),
+    }
 }
 
 /// A page write's indexer error as a JSON-RPC error.

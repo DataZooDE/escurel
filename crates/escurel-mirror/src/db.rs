@@ -19,8 +19,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use duckdb::{Connection, OptionalExt, params};
-use escurel_storage::StoreError;
 use serde::{Deserialize, Serialize};
+
+use crate::MirrorError;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS journal (
@@ -63,8 +64,8 @@ CREATE TABLE IF NOT EXISTS ledger (
 ";
 
 /// What a journalled write does. The design's full list; this release writes
-/// `create`, `update` and `original`, the others arrive with the operations
-/// that use them.
+/// `create`, `update`, `accept` and `accept_with_changes`, the others arrive
+/// with the operations that use them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
@@ -119,7 +120,8 @@ pub enum Stage {
     /// may not have it yet.
     RemoteDone,
     /// Given up: the remote write did not happen, or was overtaken. Kept for
-    /// a day, so that a late write of these bytes can still be recognised.
+    /// a day, so that a late write of these bytes can still be recognised;
+    /// see [`JournalEntry::result_version`].
     Abandoned,
 }
 
@@ -164,6 +166,9 @@ pub struct JournalEntry {
     /// The verified writer the working copy records.
     pub principal: Option<String>,
     pub stage: Stage,
+    /// The remote file and version the write ended at. For an abandoned
+    /// entry: the version that overtook it (both empty when the file is
+    /// gone), and `None` while the write may still land late.
     pub result_id: Option<String>,
     pub result_version: Option<String>,
     pub created_ms: i64,
@@ -232,8 +237,8 @@ pub(crate) struct MirrorDb {
     conn: Mutex<Connection>,
 }
 
-fn db_err(e: duckdb::Error) -> StoreError {
-    StoreError::Io(std::io::Error::other(format!("mirror ledger: {e}")))
+fn db_err(e: duckdb::Error) -> MirrorError {
+    MirrorError::Ledger(e.to_string())
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -279,6 +284,21 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
     })
 }
 
+/// Which journal rows (`j`, joined with their page's ledger row `l`) recovery
+/// looks at; the parameter is the cutoff of the abandoned entries kept.
+///
+/// * Every unfinished entry.
+/// * An abandoned entry that may still land late: abandoned since the cutoff,
+///   not overtaken (`result_version` null), and the page still where the
+///   write expected it (a create: no ledger row; a replace: the same file at
+///   the same write base). Once the page moved on, the version after the
+///   expected one is someone else's, so the write can no longer be the one
+///   directly after it.
+const RECOVERABLE: &str = "j.stage <> 'abandoned' \
+     OR (j.updated_ms >= ? AND j.result_version IS NULL \
+         AND ((j.expected_version IS NULL AND l.page_id IS NULL) \
+              OR (l.remote_id = j.remote_id AND l.write_base = j.expected_version)))";
+
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
      open_proposal, updated_ms";
@@ -302,7 +322,7 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
 }
 
 impl MirrorDb {
-    pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, MirrorError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -320,7 +340,7 @@ impl MirrorDb {
     }
 
     /// Insert a new entry; its `entry_id` is assigned here and returned.
-    pub(crate) fn journal_insert(&self, e: &JournalEntry) -> Result<i64, StoreError> {
+    pub(crate) fn journal_insert(&self, e: &JournalEntry) -> Result<i64, MirrorError> {
         let conn = self.conn();
         let next: i64 = conn
             .query_row(
@@ -366,7 +386,7 @@ impl MirrorDb {
         entry_id: i64,
         stage: Stage,
         result: Option<(&str, &str)>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), MirrorError> {
         self.conn()
             .execute(
                 "UPDATE journal SET stage = ?, result_id = COALESCE(?, result_id), \
@@ -383,15 +403,69 @@ impl MirrorDb {
         Ok(())
     }
 
-    pub(crate) fn journal_delete(&self, entry_id: i64) -> Result<(), StoreError> {
+    pub(crate) fn journal_delete(&self, entry_id: i64) -> Result<(), MirrorError> {
         self.conn()
             .execute("DELETE FROM journal WHERE entry_id = ?", params![entry_id])
             .map_err(db_err)?;
         Ok(())
     }
 
+    /// One entry, if it is still there.
+    pub(crate) fn journal_get(&self, entry_id: i64) -> Result<Option<JournalEntry>, MirrorError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {JOURNAL_COLUMNS} FROM journal WHERE entry_id = ?"),
+                params![entry_id],
+                journal_row,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// The entries recovery has to look at, oldest first: every unfinished
+    /// one, and every abandoned one since `cutoff_ms` that may still land
+    /// late ([`RECOVERABLE`]).
+    pub(crate) fn journal_recoverable(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<Vec<JournalEntry>, MirrorError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {} FROM journal j LEFT JOIN ledger l ON l.page_id = j.page_id \
+                 WHERE {RECOVERABLE} ORDER BY j.entry_id",
+                JOURNAL_COLUMNS
+                    .split(", ")
+                    .map(|c| format!("j.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![cutoff_ms], journal_row)
+            .map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    /// How many entries [`Self::journal_recoverable`] would return; reads no
+    /// bytes.
+    pub(crate) fn journal_recoverable_count(&self, cutoff_ms: i64) -> Result<usize, MirrorError> {
+        let n: i64 = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM journal j LEFT JOIN ledger l ON l.page_id = j.page_id \
+                     WHERE {RECOVERABLE}"
+                ),
+                params![cutoff_ms],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Every entry, oldest first.
-    pub(crate) fn journal_all(&self) -> Result<Vec<JournalEntry>, StoreError> {
+    pub(crate) fn journal_all(&self) -> Result<Vec<JournalEntry>, MirrorError> {
         let conn = self.conn();
         let mut stmt = conn
             .prepare(&format!(
@@ -403,7 +477,7 @@ impl MirrorDb {
     }
 
     /// Drop abandoned entries older than `cutoff_ms`.
-    pub(crate) fn journal_expire(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+    pub(crate) fn journal_expire(&self, cutoff_ms: i64) -> Result<usize, MirrorError> {
         self.conn()
             .execute(
                 "DELETE FROM journal WHERE stage = 'abandoned' AND updated_ms < ?",
@@ -412,7 +486,7 @@ impl MirrorDb {
             .map_err(db_err)
     }
 
-    pub(crate) fn ledger_get(&self, page_id: &str) -> Result<Option<LedgerEntry>, StoreError> {
+    pub(crate) fn ledger_get(&self, page_id: &str) -> Result<Option<LedgerEntry>, MirrorError> {
         self.conn()
             .query_row(
                 &format!("SELECT {LEDGER_COLUMNS} FROM ledger WHERE page_id = ?"),
@@ -423,7 +497,7 @@ impl MirrorDb {
             .map_err(db_err)
     }
 
-    pub(crate) fn ledger_all(&self) -> Result<Vec<LedgerEntry>, StoreError> {
+    pub(crate) fn ledger_all(&self) -> Result<Vec<LedgerEntry>, MirrorError> {
         let conn = self.conn();
         let mut stmt = conn
             .prepare(&format!(
@@ -434,7 +508,7 @@ impl MirrorDb {
         rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
     }
 
-    pub(crate) fn ledger_upsert(&self, e: &LedgerEntry) -> Result<(), StoreError> {
+    pub(crate) fn ledger_upsert(&self, e: &LedgerEntry) -> Result<(), MirrorError> {
         self.conn()
             .execute(
                 &format!(

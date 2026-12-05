@@ -31,6 +31,10 @@ use serde::{Deserialize, Serialize};
 /// The loader tenant name. The transfer re-keys blobs/overlays into the live
 /// tenant, so this is internal and never leaks.
 const LOADER_TENANT: &str = "loader";
+/// The directory a tenant mirrored to a remote store keeps its ledger in
+/// (`escurel_mirror::MIRROR_DIR`; the loader does not depend on the mirror
+/// crate for one name).
+const MIRROR_DIR: &str = "mirror";
 /// Manifest filename inside the loader directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
@@ -344,6 +348,12 @@ pub struct TransferReport {
 /// the loader DuckDB read-only → `merge_from_attached` (rows last, in one
 /// transaction). A crash before the merge leaves orphan blobs the audit
 /// reclaims, never rows pointing at missing content.
+///
+/// A tenant whose pages are mirrored to a remote store (it has a `mirror/`
+/// directory, `escurel_mirror::MIRROR_DIR`) is refused with
+/// [`LoaderError::Incompatible`]: its instance pages change only through the
+/// gateway's write sequence, and the files copy writes
+/// `markdown/instances/**` directly.
 pub async fn transfer(
     from: &Path,
     to: &Path,
@@ -351,6 +361,17 @@ pub async fn transfer(
     expect_model: &str,
     on_collision: OnCollision,
 ) -> Result<TransferReport, LoaderError> {
+    if to
+        .join("tenants")
+        .join(live_tenant)
+        .join(MIRROR_DIR)
+        .exists()
+    {
+        return Err(LoaderError::Incompatible(format!(
+            "tenant '{live_tenant}' is mirrored to a remote store: its pages change only through \
+             the gateway's write sequence, and a transfer writes them directly"
+        )));
+    }
     let manifest = read_manifest(from)?;
     if manifest.model_id != expect_model {
         return Err(LoaderError::Incompatible(format!(

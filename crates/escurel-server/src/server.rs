@@ -573,6 +573,8 @@ pub(crate) struct AppState {
     pub(crate) served_tenant: Option<String>,
     pub(crate) indexer: Option<IndexerHandle>,
     pub(crate) mirror: Option<Arc<escurel_mirror::Mirror>>,
+    /// `true` while the sweep's mirror recovery task runs (one at a time).
+    pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
     /// The gateway's signing identity for `mint_agent_token` (P2-6).
     pub(crate) signer: Option<Arc<escurel_auth::Signer>>,
@@ -796,6 +798,7 @@ pub async fn serve(
         served_tenant,
         indexer: config.indexer.clone(),
         mirror: config.mirror.clone(),
+        mirror_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         verifier: config.verifier.clone(),
         signer: config.signer.clone(),
         bridge_mint,
@@ -936,7 +939,7 @@ pub async fn serve(
                 _ = mint_tick.tick() => {
                     crate::mcp::sweep_expired_minted_runs(&mint_state).await;
                     crate::mcp::sweep_run_transcripts(&mint_state).await;
-                    crate::mirror_write::recover_pending(&mint_state).await;
+                    crate::mirror_write::recover_pending(&mint_state);
                 }
                 _ = async {
                     match fts_tick.as_mut() {
