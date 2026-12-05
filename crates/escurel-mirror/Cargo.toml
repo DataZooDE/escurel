@@ -25,6 +25,9 @@ tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# The shared-drive client and its local test server, for the codec's
+# end-to-end tests (`tests/drive_codec.rs`).
+escurel-storage = { path = "../escurel-storage", features = ["drive-mock"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 

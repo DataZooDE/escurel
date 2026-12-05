@@ -27,6 +27,8 @@ use bytes::Bytes;
 
 use crate::{Key, Result};
 
+#[cfg(feature = "drive-store")]
+pub mod drive;
 pub mod fake;
 
 /// The remote store's version of one file: a cTag, a revision id, a counter.

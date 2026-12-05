@@ -744,6 +744,22 @@ pub enum MirrorRemote {
     /// at which every write stops for good after writing a marker file, so a
     /// test can kill the process there.
     Fake { dir: PathBuf, hold: Option<String> },
+    /// A folder of a shared drive through the Google Drive API, signed in
+    /// as a service account (`ESCUREL_MIRROR_DRIVE_*`; build feature
+    /// `drive-store`). Pages are held with their fields in a fenced `yaml`
+    /// block (the fenced-fields codec).
+    Drive {
+        /// The shared drive (`ESCUREL_MIRROR_DRIVE_ID`).
+        drive_id: String,
+        /// The mirrored folder (`ESCUREL_MIRROR_DRIVE_FOLDER_ID`; the
+        /// drive's root by default).
+        folder_id: String,
+        /// The service account's JSON key file
+        /// (`ESCUREL_MIRROR_DRIVE_KEY_FILE`, mode 600).
+        key_file: PathBuf,
+        /// Another API base URL (`ESCUREL_MIRROR_DRIVE_API_BASE`; tests).
+        api_base: Option<String>,
+    },
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
@@ -2019,6 +2035,7 @@ fn build_mirror(
     };
     let scope = MirrorScope::new(cfg.kinds.iter().cloned());
     match &cfg.remote {
+        MirrorRemote::Drive { .. } => build_drive_mirror(cfg, tenant_dir, tenant, scope),
         MirrorRemote::Fake { dir, hold } => {
             let remote = FakeRemoteStore::open_dir(dir.clone())
                 .map_err(|_| open_err("the fake remote store directory cannot be opened"))?;
@@ -2072,6 +2089,90 @@ fn build_mirror(
             Ok(Arc::new(mirror))
         }
     }
+}
+
+/// Open the mirror of `tenant` on a shared drive (`ESCUREL_MIRROR_REMOTE=drive`).
+#[cfg(feature = "drive-store")]
+fn build_drive_mirror(
+    cfg: &MirrorConfig,
+    tenant_dir: &std::path::Path,
+    tenant: &str,
+    scope: escurel_mirror::MirrorScope,
+) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
+    use escurel_mirror::{FencedFieldsCodec, Mirror, MirrorOptions};
+    use escurel_storage::remote::drive::{DriveConfig, DriveStore};
+    let MirrorRemote::Drive {
+        drive_id,
+        folder_id,
+        key_file,
+        api_base,
+    } = &cfg.remote
+    else {
+        unreachable!("called for the drive remote only");
+    };
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason,
+    };
+    let namespace = cfg
+        .identity_namespace
+        .clone()
+        .ok_or_else(|| refuse("needs ESCUREL_MIRROR_IDENTITY_NAMESPACE"))?;
+    let mut drive = DriveConfig::new(drive_id, folder_id, key_file, namespace);
+    drive.service_editor.clone_from(&cfg.service_editor);
+    if let Some(base) = api_base {
+        drive.api_base = base.trim_end_matches('/').to_owned();
+    }
+    let store = DriveStore::open(drive).map_err(|e| {
+        // The error names the file and what is wrong with it, never its content.
+        tracing::error!(target: "escurel", error = %e, "the shared drive client cannot be set up");
+        refuse(
+            "the shared drive client cannot be set up (key file, identity namespace or service              editor; see the log)",
+        )
+    })?;
+    let service_editor = store.service_editor().to_owned();
+    let mirror = Mirror::open(
+        tenant_dir,
+        tenant,
+        scope,
+        Arc::new(store),
+        MirrorOptions {
+            max_remote_bytes: cfg.max_file_bytes,
+            service_editor: Some(service_editor.clone()),
+            identity_namespace: cfg.identity_namespace.clone(),
+            identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
+                &cfg.identity_case_sensitive,
+            ),
+            codec: Arc::new(FencedFieldsCodec),
+            ..MirrorOptions::default()
+        },
+    )
+    .map_err(|_| refuse("the mirror's ledger cannot be opened"))?;
+    tracing::info!(
+        target: "escurel",
+        kinds = ?cfg.kinds,
+        drive_id = %drive_id,
+        folder_id = %folder_id,
+        service_editor = %service_editor,
+        "mirroring pages to a shared drive"
+    );
+    Ok(Arc::new(mirror))
+}
+
+/// Without the `drive-store` feature there is no client for a shared drive.
+#[cfg(not(feature = "drive-store"))]
+fn build_drive_mirror(
+    _cfg: &MirrorConfig,
+    _tenant_dir: &std::path::Path,
+    _tenant: &str,
+    _scope: escurel_mirror::MirrorScope,
+) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason: "this build has no shared drive client (build feature `drive-store`)",
+    })
 }
 
 /// The rest of the configuration a remote store mirror depends on.
@@ -2180,10 +2281,37 @@ fn mirror_config(
                 hold,
             }
         }
+        "drive" => {
+            let required = |var: &'static str| {
+                env.get(var)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .ok_or(ConfigError::InvalidValue {
+                        var,
+                        value: String::new(),
+                        reason: "required when ESCUREL_MIRROR_REMOTE=drive",
+                    })
+            };
+            let drive_id = required("ESCUREL_MIRROR_DRIVE_ID")?;
+            let key_file = PathBuf::from(required("ESCUREL_MIRROR_DRIVE_KEY_FILE")?);
+            let folder_id = env
+                .get("ESCUREL_MIRROR_DRIVE_FOLDER_ID")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| drive_id.clone());
+            let api_base = env
+                .get("ESCUREL_MIRROR_DRIVE_API_BASE")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            MirrorRemote::Drive {
+                drive_id,
+                folder_id,
+                key_file,
+                api_base,
+            }
+        }
         _ => {
-            return Err(refuse(
-                "expected `fake` (the store clients are not built yet)",
-            ));
+            return Err(refuse("expected `fake` or `drive`"));
         }
     };
     let max_file_bytes =
@@ -2218,6 +2346,13 @@ fn mirror_config(
         }
         other => other,
     };
+    if identity_namespace.is_none() && matches!(remote, MirrorRemote::Drive { .. }) {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+            value: String::new(),
+            reason: "required when ESCUREL_MIRROR_REMOTE=drive: the editors' identities are in it",
+        });
+    }
     let identity_case_sensitive = env
         .get("ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE")
         .unwrap_or_default()
@@ -4952,6 +5087,128 @@ mod mirror_config_tests {
                 assert_eq!(dir, PathBuf::from("/srv/fake-remote"));
                 assert_eq!(hold.as_deref(), Some("after-reserve"));
             }
+            other => panic!("expected the fake, got {other:?}"),
+        }
+    }
+
+    const DRIVE: [(&str, &str); 6] = [
+        ("ESCUREL_MIRROR_REMOTE", "drive"),
+        ("ESCUREL_MIRROR_KINDS", "agent"),
+        ("ESCUREL_MIRROR_DRIVE_ID", "drive-1"),
+        ("ESCUREL_MIRROR_DRIVE_KEY_FILE", "/run/secrets/drive.json"),
+        ("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "drive"),
+        ("ESCUREL_AUTH_OIDC_ISSUER", "https://issuer.example"),
+    ];
+
+    #[test]
+    fn the_drive_remote_reads_its_target_and_key_file() {
+        let m = cfg_from(&DRIVE).unwrap().mirror.expect("mirror configured");
+        match m.remote {
+            MirrorRemote::Drive {
+                drive_id,
+                folder_id,
+                key_file,
+                api_base,
+            } => {
+                assert_eq!(drive_id, "drive-1");
+                assert_eq!(folder_id, "drive-1", "the drive's root by default");
+                assert_eq!(key_file, PathBuf::from("/run/secrets/drive.json"));
+                assert_eq!(api_base, None);
+            }
+            other => panic!("expected the drive, got {other:?}"),
+        }
+        let with_folder: Vec<(&str, &str)> = DRIVE
+            .iter()
+            .copied()
+            .chain([("ESCUREL_MIRROR_DRIVE_FOLDER_ID", "folder-9")])
+            .collect();
+        let m = cfg_from(&with_folder).unwrap().mirror.unwrap();
+        assert!(
+            matches!(m.remote, MirrorRemote::Drive { folder_id, .. } if folder_id == "folder-9")
+        );
+    }
+
+    /// A service account key file with a fresh RSA key.
+    #[cfg(feature = "drive-store")]
+    fn key_file(dir: &std::path::Path) -> PathBuf {
+        use rsa::pkcs8::EncodePrivateKey;
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let pem = key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let path = dir.join("key.json");
+        let json = serde_json::json!({
+            "client_email": "Mirror@Service.Example",
+            "private_key": pem.as_str(),
+        });
+        std::fs::write(&path, json.to_string()).unwrap();
+        path
+    }
+
+    #[cfg(feature = "drive-store")]
+    #[test]
+    fn the_drive_mirror_opens_with_the_service_account_as_service_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path());
+        let mut m = cfg_from(&DRIVE).unwrap().mirror.unwrap();
+        m.remote = MirrorRemote::Drive {
+            drive_id: "drive-1".to_owned(),
+            folder_id: "drive-1".to_owned(),
+            key_file: key,
+            api_base: None,
+        };
+        let mirror = build_mirror(&m, &dir.path().join("t"), "t").unwrap();
+        assert_eq!(mirror.remote().backend(), "drive");
+        m.service_editor = Some("drive:someone@else.example".to_owned());
+        let refused = build_mirror(&m, &dir.path().join("t2"), "t2");
+        assert!(
+            matches!(
+                refused,
+                Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_REMOTE",
+                    ..
+                })
+            ),
+            "{:?}",
+            refused.as_ref().err()
+        );
+        m.service_editor = Some("DRIVE:mirror@service.example".to_owned());
+        build_mirror(&m, &dir.path().join("t3"), "t3").unwrap();
+    }
+
+    #[cfg(not(feature = "drive-store"))]
+    #[test]
+    fn without_the_drive_feature_the_drive_mirror_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = cfg_from(&DRIVE).unwrap().mirror.unwrap();
+        let refused = build_mirror(&m, dir.path(), "t");
+        assert!(
+            matches!(
+                refused,
+                Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_REMOTE",
+                    ..
+                })
+            ),
+            "{:?}",
+            refused.as_ref().err()
+        );
+    }
+
+    #[test]
+    fn the_drive_remote_needs_its_drive_key_file_and_namespace() {
+        for (var, missing) in [
+            ("ESCUREL_MIRROR_DRIVE_ID", "ESCUREL_MIRROR_DRIVE_ID"),
+            (
+                "ESCUREL_MIRROR_DRIVE_KEY_FILE",
+                "ESCUREL_MIRROR_DRIVE_KEY_FILE",
+            ),
+            (
+                "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+                "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+            ),
+        ] {
+            let pairs: Vec<(&str, &str)> =
+                DRIVE.iter().copied().filter(|(k, _)| *k != var).collect();
+            assert_eq!(refused_var(&pairs), missing);
         }
     }
 

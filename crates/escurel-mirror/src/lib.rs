@@ -43,12 +43,17 @@ use escurel_storage::remote::sha256_hex;
 use escurel_storage::{Key, RemoteMeta, RemoteRef, RemoteStore, StoreError};
 use tokio::sync::MutexGuard;
 
+mod codec;
 mod db;
 mod error;
 mod identity;
 mod observations;
 mod scope;
 
+pub use codec::{
+    Codec, CodecError, Decoded, FencedFieldsCodec, NOTICE_FIELDS_CHANGED, NOTICE_FIELDS_DAMAGED,
+    NOTICE_FIELDS_MISSING, PlainCodec,
+};
 pub use db::{FileState, JournalEntry, JournalKind, LedgerEntry, Operation, Stage};
 pub use error::MirrorError;
 pub use identity::{
@@ -97,6 +102,10 @@ pub struct MirrorOptions {
     pub identity_namespace: Option<String>,
     /// How identities are canonicalised (which namespaces keep their case).
     pub identity_rules: IdentityRules,
+    /// How a page is held in the remote store ([`Codec`]): the journal's
+    /// `encoded` form is this codec's encoding, and every observed version is
+    /// decoded with it before it becomes a store proposal.
+    pub codec: Arc<dyn Codec>,
 }
 
 impl Default for MirrorOptions {
@@ -110,6 +119,7 @@ impl Default for MirrorOptions {
             service_editor: None,
             identity_namespace: None,
             identity_rules: IdentityRules::default(),
+            codec: Arc::new(PlainCodec),
         }
     }
 }
@@ -228,6 +238,15 @@ pub trait WorkingCopy: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The accepted page: what the working copy holds for `page_id`, `None`
+    /// when it holds nothing. The codec decodes an observed version against
+    /// it ([`Codec::decode`]); it is used only while its hash is the ledger's
+    /// accepted hash. The default holds nothing.
+    async fn accepted(&self, page_id: &str) -> Result<Option<String>, WorkingCopyError> {
+        let _ = page_id;
+        Ok(None)
+    }
+
     /// Whether the draft `draft_id` is still open, so that a write may still
     /// decide it. [`Mirror::write_sequence`] asks under the caller's gate
     /// before every reservation of a write that carries a draft, also after
@@ -254,8 +273,10 @@ pub trait WorkingCopy: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct StoreProposal<'a> {
     pub page_id: &'a str,
-    /// The observed bytes.
+    /// The observed version, decoded ([`Codec::decode`]).
     pub content: &'a str,
+    /// What decoding it did that the reviewer should know ([`Decoded::notices`]).
+    pub notices: &'a [String],
     /// SHA-256 of the accepted page (what the working copy holds): the
     /// draft's base.
     pub base_sha256: &'a str,
@@ -893,13 +914,15 @@ impl Mirror {
             // remote write (if any) expects the observed version: the one the
             // reviewer saw.
             (Some(row), JournalKind::Proposal | JournalKind::Adopt) => {
+                // The store proposal holds the observed version decoded.
+                let proposed = row.proposal_sha256();
                 let adopt_matches = req.kind != JournalKind::Adopt
-                    || sha256_hex(req.content.as_bytes()) == row.observed_sha256;
+                    || sha256_hex(req.content.as_bytes()) == proposed;
                 if row.state != FileState::Edited
                     || req.draft_id.is_none()
                     || row.open_proposal.as_deref() != req.draft_id
                     || req.base_sha256 != Some(row.accepted_sha256.as_str())
-                    || req.draft_sha256 != Some(row.observed_sha256.as_str())
+                    || req.draft_sha256 != Some(proposed)
                     || !adopt_matches
                 {
                     return Err(changed(&key).into());
@@ -936,13 +959,22 @@ impl Mirror {
                 None,
             ),
         };
-        // The codec arrives with the store clients; until then the remote
-        // form is the canonical form.
-        let encoded = req.content.as_bytes().to_vec();
+        let encoded = self.options.codec.encode(req.content)?;
+        // Accepting a store proposal unchanged adopts the observed version
+        // and writes nothing, unless its remote form differs from the
+        // observed bytes (the codec undid an editor's reformatting): then
+        // the canonical form is written back, conditional on the observed
+        // version, like an acceptance with changes.
+        let kind = match (&row, req.kind) {
+            (Some(row), JournalKind::Adopt) if sha256_hex(&encoded) != row.observed_sha256 => {
+                JournalKind::Proposal
+            }
+            (_, kind) => kind,
+        };
         let now = now_ms();
         // Adopting writes nothing: the remote store holds the observed
         // version already, so the entry is born with it as its result.
-        let (stage, result_id, result_version) = match req.kind {
+        let (stage, result_id, result_version) = match kind {
             JournalKind::Adopt => (
                 Stage::RemoteDone,
                 remote_id.clone(),
@@ -971,7 +1003,7 @@ impl Mirror {
             result_version,
             created_ms: now,
             updated_ms: now,
-            kind: req.kind,
+            kind,
         };
         entry.entry_id = self.db.journal_insert(&entry)?;
         owners.pages.insert(
@@ -1261,6 +1293,8 @@ impl Mirror {
             write_base: ours.version.clone(),
             observed_version: head.version.clone(),
             observed_sha256: head.sha256.clone(),
+            // Our own bytes: the accepted page itself.
+            observed_decoded_sha256: later.is_empty().then(|| sha256_hex(&entry.canonical)),
             editors,
             editors_complete,
             authors: Vec::new(),
@@ -1400,6 +1434,7 @@ impl Mirror {
                 }
                 row.observed_version = head.version.clone();
                 row.observed_sha256 = head.sha256.clone();
+                row.observed_decoded_sha256 = None;
                 row.state = if too_large || unreadable {
                     FileState::Problem
                 } else {
@@ -1422,6 +1457,7 @@ impl Mirror {
                     write_base: String::new(),
                     observed_version: head.version.clone(),
                     observed_sha256: head.sha256.clone(),
+                    observed_decoded_sha256: None,
                     editors,
                     editors_complete,
                     authors,
@@ -1472,16 +1508,56 @@ impl Mirror {
             tracing::warn!(page_id, version = %row.observed_version, "mirror: the observed version is not saved; no store proposal filed yet");
             return Ok(None);
         };
-        let Ok(content) = String::from_utf8(body) else {
-            row.state = FileState::Problem;
+        let accepted = wc
+            .accepted(page_id)
+            .await
+            .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?
+            .filter(|a| sha256_hex(a.as_bytes()) == row.accepted_sha256);
+        let decoded = match self.options.codec.decode(&body, accepted.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(page_id, version = %row.observed_version, codec = self.options.codec.name(), error = %e, "mirror: the observed version cannot be decoded; recorded as a problem");
+                row.state = FileState::Problem;
+                row.updated_ms = now_ms();
+                self.db.ledger_upsert(&row)?;
+                return Ok(None);
+            }
+        };
+        let decoded_sha256 = sha256_hex(decoded.content.as_bytes());
+        // Only the remote form changed (the store's editor reformatted the
+        // file; it decodes to the accepted page): the write base advances,
+        // nothing is proposed. Bytes equal to the accepted page's own remote
+        // form are a real save (an edit and its revert) and are filed.
+        if row.open_proposal.is_none()
+            && decoded.notices.is_empty()
+            && accepted.as_deref() == Some(decoded.content.as_str())
+            && self
+                .options
+                .codec
+                .encode(&decoded.content)
+                .is_ok_and(|ours| ours != body)
+        {
+            tracing::info!(page_id, version = %row.observed_version, "mirror: the remote file was only reformatted; the write base advances");
+            row.write_base = row.observed_version.clone();
+            row.observed_decoded_sha256 = Some(decoded_sha256);
+            row.editors = Vec::new();
+            row.editors_complete = true;
+            row.authors = Vec::new();
+            row.state = FileState::InStep;
             row.updated_ms = now_ms();
             self.db.ledger_upsert(&row)?;
             return Ok(None);
-        };
+        }
+        if row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str()) {
+            row.observed_decoded_sha256 = Some(decoded_sha256);
+            row.updated_ms = now_ms();
+            self.db.ledger_upsert(&row)?;
+        }
         let filed = wc
             .file_proposal(&StoreProposal {
                 page_id,
-                content: &content,
+                content: &decoded.content,
+                notices: &decoded.notices,
                 base_sha256: &row.accepted_sha256,
                 editors: &row.editors,
                 editors_complete: row.editors_complete,

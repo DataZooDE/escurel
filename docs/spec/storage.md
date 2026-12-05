@@ -284,6 +284,45 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   replies, late commits (the caller is told *unavailable*, the write commits
   afterwards), hanging reads, held writes, and a directory mode that outlives
   the process.
+- **`DriveStore`** (`escurel_storage::remote::drive`, cargo feature
+  `drive-store`; `ESCUREL_MIRROR_REMOTE=drive`): a folder of a shared drive
+  through the Google Drive API, signed in as a service account (JWT
+  assertion, token cached; the key file is never logged). Versions are
+  revisions; a replace or delete is conditional through the API's previous
+  version (`If-Match` with the file's `etag`), and the revisions are read
+  again after a replace: a version found between the expected one and ours
+  answers *unavailable* (so the mirror records it as a direct edit) and stops
+  every further write until an operator clears it. Editors are the canonical
+  identity `<namespace>:<address>`, the address taken from the drive's member
+  list by `permissionId`; a revision without a known author has none. Sizes
+  come from the metadata (absent: `None`). Native documents of the store are
+  not mirrored files. Delete moves to the trash. The module documentation has
+  the full mapping; `remote::drive::mock` (feature `drive-mock`) is a local
+  server speaking the same API subset, for tests.
+- **Codec** (`escurel_mirror::Codec`, `MirrorOptions::codec`): how a page is
+  held in the remote store. The journal's `encoded` bytes and hash are the
+  codec's encoding of the canonical bytes; every observed version is decoded
+  (against the accepted page, `WorkingCopy::accepted`) before it becomes a
+  store proposal, and the proposal carries the decoding's notices. A page the
+  codec cannot hold is refused before anything is reserved
+  (`MirrorError::Codec`); bytes it cannot decode make the page a problem.
+  `PlainCodec` (the default) is the identity. `FencedFieldsCodec` (the drive)
+  holds the fields in a fenced `yaml` block at the top instead of front
+  matter, because the drive's web editor flattens front matter but keeps a
+  code block; a direct edit there changes the text only. Decoding undoes what
+  that editor rewrites without the person meaning it (escaped `[[links]]`,
+  list markers and indentation, table spacing and alignment marks, `&nbsp;`
+  lines, trailing blanks), outside code only, block by block: a block equal
+  to an accepted one in that normal form keeps the accepted bytes. A changed,
+  damaged or missing field block keeps the accepted fields, with a notice. A
+  version that decodes to the accepted page although its bytes differ from
+  the accepted page's remote form was only reformatted: the ledger's write
+  base advances to it and nothing is proposed. Accepting a store proposal
+  unchanged writes nothing unless the proposal's remote form differs from the
+  observed bytes; then the clean form is written back, conditional on the
+  observed version (the entry becomes a `proposal` entry). The ledger keeps
+  the decoded hash of the observed version (`observed_decoded_sha256`): a
+  decision on a store proposal is admitted only for a draft holding it.
 - **Scope** (`MirrorScope`): only `markdown/instances/<kind>/<id>.md` of the
   kinds listed in `ESCUREL_MIRROR_KINDS` is mirrored, at `<kind>/<id>.md` in
   the remote store. Skill pages, system pages, branch overlays

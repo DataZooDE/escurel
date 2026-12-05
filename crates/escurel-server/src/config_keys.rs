@@ -111,7 +111,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_REMOTE",
         component: "Server",
         default: "—",
-        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. Only `fake` (tests) exists yet. Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise",
+        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. `fake` (tests) or `drive` (a shared drive through the Google Drive API; build feature `drive-store`; `ESCUREL_MIRROR_DRIVE_*`). Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_KINDS",
@@ -136,6 +136,30 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         component: "Server",
         default: "—",
         doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`) after writing `held-<step>` into the fake's directory",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_DRIVE_ID",
+        component: "Server",
+        default: "—",
+        doc: "the shared drive the pages are mirrored to; required with `ESCUREL_MIRROR_REMOTE=drive`",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_DRIVE_FOLDER_ID",
+        component: "Server",
+        default: "the drive's root",
+        doc: "the folder of that drive the mirrored paths (`<kind>/<id>.md`) are relative to (`ESCUREL_MIRROR_REMOTE=drive`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_DRIVE_KEY_FILE",
+        component: "Server",
+        default: "—",
+        doc: "path of the service account's JSON key file (mode 600; never logged). The account is a content manager of the drive; its identity `<namespace>:<address>` is the service editor, and `ESCUREL_MIRROR_SERVICE_EDITOR`, if set, must name it. Required with `ESCUREL_MIRROR_REMOTE=drive`, as is `ESCUREL_MIRROR_IDENTITY_NAMESPACE`",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_DRIVE_API_BASE",
+        component: "Server",
+        default: "https://www.googleapis.com",
+        doc: "base URL of the drive API (`ESCUREL_MIRROR_REMOTE=drive`); for tests against a local server",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_IDENTITY_NAMESPACE",

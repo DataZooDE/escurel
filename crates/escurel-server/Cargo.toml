@@ -50,6 +50,9 @@ gcs = ["escurel-storage/gcs"]
 #     One backend for every scheme DuckDB can reach; `gdrive://` (a Google
 #     Shared Drive as the markdown corpus) is what it was built for.
 duckvfs = ["escurel-storage/duckvfs"]
+#   --features drive-store   → ESCUREL_MIRROR_REMOTE=drive: the remote store
+#     mirror on a shared drive (Google Drive API, service account).
+drive-store = ["escurel-storage/drive-store"]
 embeddinggemma = ["escurel-embed/candle"]
 #   --features rerank        → candle XLM-RoBERTa cross-encoder reranker
 #     (issue #215). Opt-in build (heavy candle compile + ~GB model at boot);

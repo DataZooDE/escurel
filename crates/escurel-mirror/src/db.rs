@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS ledger (
 -- file (the people of a refused draft whose write landed late). A ledger
 -- written before the column existed has none.
 ALTER TABLE ledger ADD COLUMN IF NOT EXISTS authors VARCHAR DEFAULT '[]';
+-- SHA-256 of the observed version decoded by the store's codec: what its
+-- store proposal holds. NULL until it was decoded; a ledger written before
+-- the column existed had the plain codec, whose decoding is the bytes.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS observed_decoded_sha256 VARCHAR;
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -298,6 +302,9 @@ pub struct LedgerEntry {
     pub observed_version: String,
     /// SHA-256 of the observed remote bytes.
     pub observed_sha256: String,
+    /// SHA-256 of the observed version decoded by the store's codec (what
+    /// its store proposal holds); `None` until it was decoded.
+    pub observed_decoded_sha256: Option<String>,
     /// Editors of the versions after the accepted one.
     pub editors: Vec<String>,
     /// `true` only if every one of those versions was read with an author.
@@ -309,6 +316,18 @@ pub struct LedgerEntry {
     pub state: FileState,
     pub open_proposal: Option<String>,
     pub updated_ms: i64,
+}
+
+impl LedgerEntry {
+    /// The hash a store proposal of the observed version holds: the decoded
+    /// version's, or the observed bytes' before it was decoded (the plain
+    /// codec's decoding).
+    #[must_use]
+    pub fn proposal_sha256(&self) -> &str {
+        self.observed_decoded_sha256
+            .as_deref()
+            .unwrap_or(&self.observed_sha256)
+    }
 }
 
 pub(crate) struct MirrorDb {
@@ -401,7 +420,7 @@ const RECOVERABLE: &str = "j.stage <> 'abandoned' \
 
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
-     open_proposal, updated_ms, authors";
+     open_proposal, updated_ms, authors, observed_decoded_sha256";
 
 fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
     Ok(LedgerEntry {
@@ -422,6 +441,7 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
             None => Vec::new(),
             Some(raw) => editors_parse(13, &raw)?,
         },
+        observed_decoded_sha256: row.get(14)?,
     })
 }
 
@@ -637,7 +657,7 @@ impl MirrorDb {
             .execute(
                 &format!(
                     "INSERT OR REPLACE INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 params![
                     e.page_id,
@@ -654,6 +674,7 @@ impl MirrorDb {
                     e.open_proposal,
                     e.updated_ms,
                     editors_json(&e.authors),
+                    e.observed_decoded_sha256,
                 ],
             )
             .map_err(db_err)?;
@@ -676,7 +697,7 @@ mod tests {
             .execute(
                 &format!(
                     "INSERT INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]')"
+                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]', NULL)"
                 ),
                 params![page, editors, state],
             )

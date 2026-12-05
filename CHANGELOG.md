@@ -10,6 +10,16 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 ## Unreleased
 
 Added:
+- **Remote store on a shared drive.** `ESCUREL_MIRROR_REMOTE=drive` (build feature `drive-store`) mirrors the
+  pages to a folder of a shared drive through the Google Drive API, signed in as a service account
+  (`ESCUREL_MIRROR_DRIVE_ID`, `_FOLDER_ID`, `_KEY_FILE`, `_API_BASE`; `ESCUREL_MIRROR_IDENTITY_NAMESPACE` is
+  required). Writes are conditional (`If-Match` on the API's previous version) and checked afterwards: a version
+  that slipped in is recorded as a direct edit and stops remote writes until an operator clears it. Editors are
+  `<namespace>:<address>` from the drive's member list. New: the mirror's **codec**: the drive holds a page with
+  its fields in a fenced `yaml` block, and an edit made in the drive's web editor is decoded back (escaped links,
+  list and table layout undone; changed fields kept with a notice) before it becomes a store proposal; a file
+  that was only reformatted moves the write base and proposes nothing. Ledger rows gain
+  `observed_decoded_sha256`; store proposals carry `notices`; `WorkingCopy::accepted` is new.
 - **Store proposals.** A direct edit of a mirrored page in the remote store is a draft of `origin: store` (every
   draft now answers `origin`, `member` or `store`; at most one open draft per origin and page), with the edit's
   `editors` (the remote store's account ids of every version since the accepted one) and `editors_complete`.

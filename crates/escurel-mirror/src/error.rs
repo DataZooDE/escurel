@@ -26,6 +26,10 @@ pub enum MirrorError {
     /// it. The journal entry stays; recovery applies it again.
     #[error("the remote store holds the write, the working copy failed: {0}")]
     WorkingCopy(String),
+    /// The page cannot be held in the remote store's form (the store's
+    /// codec refused it). Nothing was reserved or written.
+    #[error("the page cannot be held in the remote store: {0}")]
+    Codec(#[from] crate::CodecError),
 }
 
 impl MirrorError {

@@ -12,3 +12,7 @@
 # A SKILL.md fixture that must keep its CRLF line endings: it pins how both
 # exporters (Rust and the VS Code port) treat a Windows-authored skill page.
 crates/escurel-md/tests/fixtures/skill-md/crlf/** -text
+
+# Files a remote store's web editor produced, byte for byte (trailing blanks,
+# no final newline): the fenced-fields codec's fixtures.
+crates/escurel-mirror/tests/fixtures/fenced/** -text
