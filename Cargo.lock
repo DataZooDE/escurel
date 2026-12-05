@@ -2787,6 +2787,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "duckdb",
+ "escurel-md",
  "escurel-storage",
  "serde",
  "serde_json",

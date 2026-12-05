@@ -46,11 +46,13 @@ Added:
   the usual completeness and four-eyes rules. Accepting creates the page and adopts the existing remote file;
   rejecting (`discard_draft`, a new `dismiss` journal entry) moves the file to `archive/` (trashed where the
   store cannot move files), conditional on the version the reviewer saw, and records it as a rejected new file
-  that is proposed again once someone edits it. A header whose id already exists here, whose kind is not
-  mirrored or not its folder's, or no readable header, is a problem with its reason. A new file removed before
+  that is proposed again once someone edits it (an edit that lands just before the move is archived with it and
+  proposed again by the next run; a rejected file that cannot be moved back is tried again). A header whose id is
+  not the file's name, whose kind is not mirrored or not its folder's, or no readable header (read with the
+  gateway's page parser), is a problem with its reason. A new file removed before
   a decision withdraws its proposal (`WorkingCopy::withdraw_proposal`). `store_status` marks waiting new
   objects (`new_object`); a rejection answers `file_archived`. Such a proposal is seen and decided by whoever
-  may review pages of its kind (the kind's `acl.update` grant, never the proposed bytes' owner field or `acl:`
+  may review pages of its kind (the kind's `acl.update` and `acl.create` grants by group, never the proposed bytes' owner field or `acl:`
   block) and by an admin; the four-eyes rule is unchanged (author decision 2026-12-05).
 - **Recovery of a slipped write**: a write killed after the store applied it with another version slipped in
   before it is finalised by recovery (our bytes found above the slipped version), the slipped version is filed
@@ -68,7 +70,8 @@ Added:
 - **Live tests** of both clients cover the change feed, the listing, a lookup and a rename by id; a live start-check
   test (`crates/escurel-mirror/tests/live_start.rs`) claims, probes and claims again on both stores;
   `scripts/remote-store-live.sh` runs all of them from `ESCUREL_GRAPH_LIVE_*` / `ESCUREL_DRIVE_LIVE_*` (file
-  paths only, mode 600 checked, nothing echoed). `DriveStore::ensure_folder` makes a scratch folder by path.
+  paths only, mode 600 checked, nothing echoed; `REMOTE_STORE_LIVE_ENV` is parsed, never sourced, and takes only
+  those settings). `DriveStore::ensure_folder` makes a scratch folder by path.
 - **Tests**: real `kill -9` rounds for `store_restore_page`, accepting and rejecting an archive proposal,
   accepting and rejecting a proposal for a new object, a slipped write and the start probe
   (`ESCUREL_MIRROR_FAKE_HOLD` also accepts `marker-claimed` and `probe-created`).

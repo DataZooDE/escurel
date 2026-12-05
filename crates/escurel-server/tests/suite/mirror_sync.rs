@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 const TENANT: &str = "acme";
 const CUSTOMER_SKILL: &str = "---\nkind: skill\nid: customer\ndescription: A customer.\n\
-    acl:\n  read: [public]\n  create: [editors]\n  update: [editors]\n---\n# customer\n";
+    acl:\n  read: [public]\n  create: [editors]\n  update: [editors, auditors]\n---\n# customer\n";
 const ACME: &str = "markdown/instances/customer/acme.md";
 const REMOTE: &str = "customer/acme.md";
 const ALICE: &str = "store:t1:alice";
@@ -516,6 +516,12 @@ async fn a_new_object_is_seen_and_decided_by_the_reviewers_of_its_kind() {
         .unwrap()
         .to_owned();
 
+    // Someone who may update customers but not create them does not see it.
+    let auditor = h.member_of("user:auditor", &["auditors"], &["store:t1:dave"]);
+    let got = h
+        .call(&auditor, "get_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(got["issues"][0]["code"], json!("not_found"), "{got}");
     // Someone who may not write customers neither sees nor decides it.
     let outsider = h.member_of("user:outsider", &["staff"], &["store:t1:carol"]);
     let got = h

@@ -1072,7 +1072,8 @@ impl Indexer {
     }
 
     /// Whether `caller` may REVIEW pages of the kind `skill`: the kind's own
-    /// write grant (`acl.update` on the skill page), judged without any page.
+    /// write grant (`acl.update` and `acl.create` on the skill page, by
+    /// group), judged without any page.
     ///
     /// Used for a proposal for a new object from a remote store (author
     /// decision 2026-12-05): there is no accepted page to judge from, and the
@@ -1100,8 +1101,16 @@ impl Indexer {
         };
         let mut effective = self.caller_groups(caller).await?;
         effective.remove("owner");
-        let policy = self.resolve_policy(&[None, acl], Verb::Update).await?;
-        Ok(intersects(&policy, &effective))
+        // Accepting creates a page: the kind must grant its reviewer both
+        // the update (review) and the create right by group, so accepting
+        // never makes a page the reviewer could not create with
+        // `update_page` on a group grant (a kind whose create is narrower
+        // than its update stays with those it grants).
+        let update = self
+            .resolve_policy(&[None, acl.clone()], Verb::Update)
+            .await?;
+        let create = self.resolve_policy(&[None, acl], Verb::Create).await?;
+        Ok(intersects(&update, &effective) && intersects(&create, &effective))
     }
 
     /// Whether `caller` may review `content` proposed as a NEW page at

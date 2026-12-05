@@ -595,8 +595,9 @@ grows), and the ledger's `open_proposal` names it.
 ACCEPTED page, judged from the accepted page's frontmatter, never from the
 edit: an edit that widens its own `acl.read` exposes nothing. A proposal for
 a new object has no accepted page: it is shown to whoever may review pages of
-its kind (author decision, 2026-12-05): the kind's write grant (`acl.update`
-on the skill page of the kind its path names), judged without any page, so
+its kind (author decision, 2026-12-05): the kind's write grant by group
+(`acl.update` and `acl.create` on the skill page of the kind its path names;
+the per-page `owner` group never counts), judged without any page, so
 the proposed bytes' owner field and `acl:` block grant nothing; an admin
 always. Any other store proposal without an accepted page only an admin sees.
 
@@ -897,10 +898,12 @@ row knows is proposed as a new object:
   page applies as for any store proposal.
 - **Collisions** are on the problem list of the run with their reason, and
   nothing is filed (no ledger row is kept): a page already at that path
-  here, a header whose `id` names a page that exists here (or that another
-  new file already proposes), a header whose kind (`skill`) is not mirrored
+  here, a header whose `id` is not the file's name (as for every page here,
+  `<kind>/<id>.md`: so two files cannot claim one id, and an id that exists
+  here is a page at that path), a header whose kind (`skill`) is not mirrored
   or is not the kind of its folder, no header or no `id`, a file that cannot
-  be decoded, or a file above the read limit. A later version is looked at
+  be decoded, or a file above the read limit. The header is read with the
+  page parser the gateway validates with. A later version is looked at
   again. A newer version of a file already proposed that has such a problem
   keeps the open proposal (it can be rejected, not accepted) and shows the
   reason in the status.
@@ -909,7 +912,9 @@ row knows is proposed as a new object:
   its kind (the kind's write grant, §"Who may see it"; author decision
   2026-12-05) sees the proposal and may decide it, not only an admin:
   accepting and rejecting are judged by that grant, not by the create rule
-  of a page (whose owner field would come from the edit).
+  of a page (whose owner field would come from the edit). The grant needs
+  both `acl.update` and `acl.create`, so accepting never makes a page the
+  reviewer could not create on a group grant.
 - **Accept** (`promote_draft`) creates the page in the working copy and the
   ledger row **adopts the existing remote file** (same file id, its observed
   version becomes the accepted one): no second file, and no remote write
@@ -919,8 +924,13 @@ row knows is proposed as a new object:
 - **Reject** (`discard_draft`, a `dismiss` journal entry, operation
   `reject`) moves the file by id to `archive/<its path>` (to
   `archive/<stem> (<id>).md` when that name is taken), conditional on the
-  observed version the reviewer saw (a newer version answers
-  `store_changed`; the sync job files it). Where the store cannot move files,
+  observed version the reviewer saw: the proposal must still hold the
+  observed version (a newer version, also one still settling, answers
+  `store_changed`; the sync job files it), unless that newer version has a
+  problem (it can only be rejected, and is archived with it). The stores'
+  move has no precondition, so an edit that lands between the version check
+  and the move is archived too; the rejection records the version the
+  reviewer saw, so the next run proposes that edit again (below). Where the store cannot move files,
   the file is deleted (into the store's trash), conditional on that version.
   The decision is recorded on the draft (`discarded` with the reason), the
   ledger row dropped and the file recorded as a **rejected new file**. Its
@@ -929,7 +939,9 @@ row knows is proposed as a new object:
   other bytes than the version rejected is proposed again: it is moved back
   to its page path (a problem if that path is taken) and filed like a new
   file. Moving it back unchanged proposes nothing. A rejected file that is
-  deleted or moved out is forgotten.
+  deleted or moved out is forgotten. The record of a rejected file is kept
+  until it is back at its page path, so a run that cannot move it back
+  tries again next run.
 - **Gone before a decision.** A new file confirmed gone (a full listing and a
   lookup agree) withdraws its proposal (`WorkingCopy::withdraw_proposal`,
   closed `discarded`) and drops its ledger row. It never counts towards a

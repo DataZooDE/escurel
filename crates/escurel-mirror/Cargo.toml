@@ -16,6 +16,9 @@ bytes = "1"
 # directory (not the index, which can be dropped and rebuilt). Same
 # precompiled libduckdb as escurel-index (see `.cargo/config.toml`).
 duckdb = { version = "1", default-features = false }
+# The page parser the gateway validates with, so a new file's header is read
+# the same way here (kind, id) as there.
+escurel-md = { path = "../escurel-md" }
 escurel-storage = { path = "../escurel-storage" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

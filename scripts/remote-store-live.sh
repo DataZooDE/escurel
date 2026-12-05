@@ -16,7 +16,8 @@
 #   Drive:  ESCUREL_DRIVE_LIVE_DRIVE_ID, _KEY_FILE and _FOLDER_ID or _FOLDER
 #
 # Optionally REMOTE_STORE_LIVE_ENV names a file of `export VAR=...` lines
-# (mode 600) that is sourced first; it should hold paths, not secrets.
+# (mode 600) of those settings, read first (parsed, not sourced); it should
+# hold paths, not secrets.
 #
 # A store whose settings are missing is skipped (said so). Exit status: that
 # of the first failing suite, 0 when all ran (or were skipped) cleanly.
@@ -53,10 +54,31 @@ secret_file_ok() {
 	fi
 }
 
+# Read, never sourced: only `[export ]NAME=value` lines whose NAME is one of
+# the live settings (`ESCUREL_GRAPH_LIVE_*`, `ESCUREL_DRIVE_LIVE_*`) are taken;
+# anything else is refused by line number (the line itself is not shown).
+load_env_file() {
+	local file="$1" n=0 line name value
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		n=$((n + 1))
+		[[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+		if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?((ESCUREL_GRAPH_LIVE|ESCUREL_DRIVE_LIVE)_[A-Z0-9_]+)=(.*)$ ]]; then
+			name="${BASH_REMATCH[2]}"
+			value="${BASH_REMATCH[4]}"
+			if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+				value="${BASH_REMATCH[1]}"
+			fi
+			export "$name=$value"
+		else
+			echo "error: $file line $n is not a live setting (\`[export ]ESCUREL_{GRAPH,DRIVE}_LIVE_*=...\`)" >&2
+			return 1
+		fi
+	done <"$file"
+}
+
 if [[ -n "${REMOTE_STORE_LIVE_ENV:-}" ]]; then
 	secret_file_ok REMOTE_STORE_LIVE_ENV
-	# shellcheck disable=SC1090
-	source "$REMOTE_STORE_LIVE_ENV"
+	load_env_file "$REMOTE_STORE_LIVE_ENV"
 fi
 
 for v in ESCUREL_GRAPH_LIVE_KEY_FILE ESCUREL_GRAPH_LIVE_CLIENT_SECRET_FILE ESCUREL_DRIVE_LIVE_KEY_FILE; do

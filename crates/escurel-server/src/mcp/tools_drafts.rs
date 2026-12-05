@@ -1617,7 +1617,7 @@ async fn reject_store_proposal(
     if crate::mcp::tools_write::is_machine_caller(&caller) {
         return Ok(promote_requires_human(&draft.draft_id));
     }
-    if !may_review_store_proposal(indexer, &caller, write_acl, &draft).await? {
+    if !may_review_store_proposal(indexer, &caller, write_acl, draft).await? {
         return Ok(not_reviewer_refusal(&draft.draft_id));
     }
     let decided_by = match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {

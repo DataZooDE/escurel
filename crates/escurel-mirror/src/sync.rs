@@ -645,7 +645,7 @@ impl Mirror {
             }
         }
         for (page, e) in new_files {
-            match self.sync_new(&page, &e, wc, gate, &mut report).await {
+            match self.sync_new(&page, &e, None, wc, gate, &mut report).await {
                 Ok(true) => {}
                 Ok(false) => report.deferred += 1,
                 Err(MirrorError::Store(err @ StoreError::Unavailable(_))) => {
@@ -1150,40 +1150,24 @@ pub(crate) enum NewFiled {
     Pending,
 }
 
-/// The value of top-level field `key` in a page's front matter, unquoted.
-/// `None` without front matter or without the field.
+/// A top-level string field of a page's header, read with the parser the
+/// gateway validates with. `None` when the page has no parseable header or
+/// the field is not a non-empty string.
 fn front_matter_field(content: &str, key: &str) -> Option<String> {
-    let rest = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"))?;
-    for line in rest.lines() {
-        let line = line.trim_end_matches('\r');
-        if line == "---" || line == "..." {
-            return None;
-        }
-        if line.starts_with([' ', '\t', '#']) {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim() == key
-        {
-            let v = v.trim();
-            let v = v
-                .strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-                .unwrap_or(v);
-            return (!v.is_empty()).then(|| v.to_owned());
-        }
-    }
-    None
+    let page = escurel_md::parse(content).ok()?;
+    page.frontmatter
+        .fields
+        .get(key)
+        .and_then(escurel_md::YamlValue::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 impl Mirror {
     /// Why the decoded `content` of a new file at page `page_id` cannot be
-    /// proposed as a new object, or `None`: the header must name a mirrored
-    /// kind that is the kind of its folder, and an id; neither the page
-    /// path nor `<kind>/<id>` may exist in the working copy already.
+    /// proposed as a new object, or `None`: no page may exist at its path
+    /// here, and the header must name a mirrored kind that is the kind of
+    /// its folder and an id that is the file's name.
     async fn new_object_problem(
         &self,
         page_id: &str,
@@ -1217,18 +1201,17 @@ impl Mirror {
         let Some(id) = front_matter_field(content, "id") else {
             return Ok(Some("the header names no `id`".to_owned()));
         };
-        let by_id = format!("markdown/instances/{kind}/{id}.md");
-        if by_id != page_id && wc.accepted(&by_id).await.map_err(wc_err)?.is_some() {
-            return Ok(Some(format!("the id `{id}` already exists here")));
-        }
-        if by_id != page_id
-            && self
-                .db
-                .ledger_get(&by_id)?
-                .is_some_and(|r| r.state == FileState::New)
-        {
+        // The id is the file's name, as for every page here
+        // (`<kind>/<id>.md`): two files cannot then claim one id, and an id
+        // that exists here is the page path checked above.
+        let stem = page_id
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.strip_suffix(".md"))
+            .unwrap_or_default();
+        if id != stem {
             return Ok(Some(format!(
-                "the id `{id}` is already proposed by another new file"
+                "the header's id `{id}` is not the file's name `{stem}`"
             )));
         }
         Ok(None)
@@ -1329,6 +1312,9 @@ impl Mirror {
         &self,
         page_id: &str,
         entry: &RemoteEntry,
+        // The rejected-file record of `entry`, when it is a rejected new file
+        // edited again: dropped once the file is at its page path.
+        rejected: Option<&str>,
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
         report: &mut SyncReport,
@@ -1360,6 +1346,11 @@ impl Mirror {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        // At its page path from here on: a failure below leaves a new file
+        // there, which the next run proposes like any other.
+        if let Some(id) = rejected {
+            self.db.rejected_delete(id)?;
         }
         let versions = self.bounded(self.remote.versions(&file)).await?;
         let Some(head) = versions.last().cloned() else {
@@ -1452,18 +1443,20 @@ impl Mirror {
             self.page_of(path, &entry.kind, &mut scratch)
                 .unwrap_or_else(|| rejected.page_id.clone())
         };
+        // The rejected record is kept until the file is back at its page
+        // path (`sync_new` drops it there): a run that cannot move it back
+        // leaves it for the next run instead of forgetting it.
         if self.db.ledger_get(&page)?.is_some() {
             report.problems.push(format!(
                 "{path}: a rejected new file changed, and its page path is taken"
             ));
-            self.db.rejected_delete(&rejected.remote_id)?;
             return Ok(true);
         }
-        self.db.rejected_delete(&rejected.remote_id)?;
         report.notices.push(format!(
             "{path}: a rejected new file was edited again; it is proposed again"
         ));
-        self.sync_new(&page, entry, wc, gate, report).await
+        self.sync_new(&page, entry, Some(&rejected.remote_id), wc, gate, report)
+            .await
     }
 
     /// A new file confirmed gone before anyone decided it: its proposal is
@@ -1511,5 +1504,9 @@ mod new_object_tests {
         assert_eq!(front_matter_field(page, "id").as_deref(), Some("acme"));
         assert_eq!(front_matter_field(page, "owner"), None);
         assert_eq!(front_matter_field("# no header\nid: x\n", "id"), None);
+        assert_eq!(
+            front_matter_field("---\nkind: instance\nid: [a]\n---\n", "id"),
+            None
+        );
     }
 }

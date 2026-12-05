@@ -17,7 +17,7 @@ use escurel_mirror::{
     Mirror, MirrorError, MirrorOptions, MirrorScope, MirrorStep, Operation, StepHook,
     StoreProposal, WorkingCopy, WorkingCopyError, WriteRequest,
 };
-use escurel_storage::remote::fake::FakeRemoteStore;
+use escurel_storage::remote::fake::{FakeFault, FakeRemoteStore, HoldPoint};
 use escurel_storage::remote::sha256_hex;
 use escurel_storage::{FsStore, Key, LaneStore, RemoteStore, SequencedLaneStore, StoreError};
 use tokio::sync::Mutex;
@@ -1333,6 +1333,128 @@ async fn rejecting_a_new_object_that_changed_meanwhile_answers_changed() {
     assert_eq!(r.filed, ["p2"], "{r:?}");
 }
 
+/// The reviewer rejected the version filed; a newer one still settling is not
+/// it, so the rejection answers `changed` and nothing moves.
+#[tokio::test]
+async fn rejecting_a_new_object_while_a_newer_version_settles_answers_changed() {
+    let f = Fx::new();
+    let m = f.open(MirrorOptions {
+        settle: Duration::from_millis(300),
+        ..options("inst-a")
+    });
+    m.start().await.unwrap();
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(f.sync(&m).await.filed, ["p1"]);
+    let p1 = f.lane.proposals()[0].clone();
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "y"), Some("store:bob"));
+    let r = f.sync(&m).await;
+    assert!(r.filed.is_empty(), "still settling: {r:?}");
+    assert_eq!(f.row(&m, NEW_PAGE).open_proposal.as_deref(), Some("p1"));
+    assert!(matches!(
+        f.dismiss(&m, &p1).await,
+        Err(StoreError::Changed(_))
+    ));
+    assert_eq!(
+        f.fake.head_body(&key(NEW_REMOTE)).unwrap(),
+        Bytes::from(page("new", "y")),
+        "not moved"
+    );
+    assert_eq!(f.row(&m, NEW_PAGE).state, FileState::New);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(f.sync(&m).await.filed, ["p2"]);
+}
+
+/// The store's move has no precondition: an edit that lands between the
+/// version check and the move is archived with the file, but the rejection
+/// records the version the reviewer saw, so the next run proposes the edit.
+#[tokio::test]
+async fn an_edit_slipped_in_before_the_archive_move_is_proposed_again() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    let held = f.fake.hold_next(HoldPoint::BeforeApply);
+    let slip = async {
+        held.arrived().await;
+        f.fake
+            .edit(&key(NEW_REMOTE), page("new", "slipped"), Some("store:bob"));
+        held.release();
+    };
+    let (dismissed, ()) = tokio::join!(f.dismiss(&m, &p), slip);
+    dismissed.unwrap();
+    assert_eq!(
+        f.fake.head_body(&key("archive/customer/new.md")).unwrap(),
+        Bytes::from(page("new", "slipped"))
+    );
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+    let p2 = f.lane.proposals()[1].clone();
+    assert_eq!(p2.content, page("new", "slipped"));
+    assert!(p2.editors.contains(&"store:bob".to_owned()), "{p2:?}");
+}
+
+/// A rejected file edited again keeps its record until it is back at its
+/// page path: a run that cannot move it back leaves it for the next run.
+#[tokio::test]
+async fn a_rejected_file_that_cannot_be_moved_back_is_tried_again() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake
+        .edit(&key(NEW_REMOTE), page("new", "x"), Some("store:alice"));
+    f.sync(&m).await;
+    let p = f.lane.proposals()[0].clone();
+    f.dismiss(&m, &p).await.unwrap();
+    f.fake.edit(
+        &key("archive/customer/new.md"),
+        page("new", "better"),
+        Some("store:carol"),
+    );
+    f.fake.push_fault(FakeFault::Throttled);
+    let r = f.sync(&m).await;
+    assert!(r.filed.is_empty(), "{r:?}");
+    assert!(f.fake.head_body(&key("archive/customer/new.md")).is_some());
+    let r = f.sync(&m).await;
+    assert_eq!(r.filed, ["p2"], "{r:?}");
+    assert_eq!(f.lane.proposals()[1].content, page("new", "better"));
+}
+
+#[tokio::test]
+async fn two_new_files_cannot_claim_one_id() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.sync(&m).await;
+    f.fake.edit(
+        &key("customer/first.md"),
+        page("shared", "one"),
+        Some("store:alice"),
+    );
+    f.fake.edit(
+        &key("customer/second.md"),
+        page("shared", "two"),
+        Some("store:alice"),
+    );
+    let r = f.sync(&m).await;
+    assert!(f.lane.proposals().is_empty(), "{:?}", f.lane.proposals());
+    let joined = r.problems.join("\n");
+    for name in ["first", "second"] {
+        assert!(
+            joined.contains(&format!(
+                "customer/{name}.md: the header's id `shared` is not the file's name `{name}`"
+            )),
+            "{joined}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_new_file_whose_id_exists_or_whose_kind_is_not_mirrored_is_a_problem() {
     let f = Fx::new();
@@ -1367,7 +1489,9 @@ id: odd
     assert!(f.lane.proposals().is_empty(), "{:?}", f.lane.proposals());
     let joined = r.problems.join("\n");
     assert!(
-        joined.contains("customer/acme-copy.md: the id `acme` already exists"),
+        joined.contains(
+            "customer/acme-copy.md: the header's id `acme` is not the file's name `acme-copy`"
+        ),
         "{joined}"
     );
     assert!(

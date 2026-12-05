@@ -1198,11 +1198,16 @@ impl Mirror {
             // Rejecting a proposal for a new object: its file moves to
             // `archive/`, conditional on the observed version. Only the open
             // proposal of a new file; the working copy holds no page.
+            // The proposal must still hold the observed version: a newer
+            // version still settling (not filed yet) is not what the reviewer
+            // saw. A newer version with a problem keeps the open proposal and
+            // can only be rejected, so it is archived with it.
             (Some(row), JournalKind::Dismiss) => {
                 if row.state != FileState::New
                     || req.draft_id.is_none()
                     || row.open_proposal.as_deref() != req.draft_id
                     || req.base_sha256.is_some()
+                    || (row.problem.is_none() && req.draft_sha256 != Some(row.proposal_sha256()))
                 {
                     return Err(changed(&key).into());
                 }

@@ -1248,8 +1248,8 @@ write of its page answers `store_changed`.
   store proposal whose `base_sha256` is `""` (the create sentinel) and whose
   `editors` are the editors of every version of the file. The same four-eyes
   rule decides it. There is no accepted page, so it is seen and decided by
-  whoever may review pages of its kind: the kind's write grant (`acl.update`
-  on the skill page), judged without the proposed bytes' owner field or
+  whoever may review pages of its kind: the kind's write grant by group
+  (`acl.update` and `acl.create` on the skill page), judged without the proposed bytes' owner field or
   `acl:` block, and an admin (author decision 2026-12-05). The kind is the
   one the path names; a file that declares another is never filed. Accepting
   it creates the page, and the gateway adopts the existing remote file (no
@@ -1258,7 +1258,7 @@ write of its page answers `store_changed`.
   conditional on the version the reviewer saw, and answers
   `{ok, draft_id, rejected: true, written_back: false, file_archived: true}`;
   `on_discard` says so before. A later edit of the rejected file is proposed
-  again. A file whose id already exists here, whose header names a kind that
+  again. A file whose header `id` is not its file name, whose header names a kind that
   is not mirrored (or not its folder's), or that has no readable header, is
   on the status's problem list instead. A file removed before a decision
   withdraws its proposal (closed `discarded`).
