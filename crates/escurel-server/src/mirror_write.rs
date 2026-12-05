@@ -73,14 +73,24 @@ impl<'a> IndexerWorkingCopy<'a> {
     /// acceptance the assignment of the draft's inbox event: also when
     /// recovery finished the decision. Both idempotent (the review event's id
     /// names the draft and the transition; assigning to the same page again
-    /// is a no-op), so the online `promote_draft` doing the same is harmless.
-    async fn announce(&self, draft: &DraftInfo, status: &str, reviewer: &str, reason: &str) {
+    /// is a no-op), so the online `promote_draft` doing the same, or recovery
+    /// announcing again, is harmless. A failure to store either is an `Err`
+    /// (the journal entry stays and recovery announces again), except an
+    /// inbox event that is gone or assigned elsewhere: trying again cannot
+    /// change that, so it is logged.
+    async fn announce_decision(
+        &self,
+        draft: &DraftInfo,
+        status: &str,
+        reviewer: &str,
+        reason: &str,
+    ) -> Result<(), IndexerError> {
         let title = if status == PROMOTED {
             "draft-promoted"
         } else {
             "draft-discarded"
         };
-        crate::mcp::draft_review_event(
+        crate::mcp::try_draft_review_event(
             self.state.map(|s| &s.events_tx),
             self.indexer,
             title,
@@ -88,12 +98,12 @@ impl<'a> IndexerWorkingCopy<'a> {
             reviewer,
             reason,
         )
-        .await;
+        .await?;
         if status != PROMOTED {
-            return;
+            return Ok(());
         }
         let Some(event_id) = draft.event_id.as_deref().filter(|e| !e.is_empty()) else {
-            return;
+            return Ok(());
         };
         match self
             .indexer
@@ -106,13 +116,21 @@ impl<'a> IndexerWorkingCopy<'a> {
                 {
                     let _ = state.assigned_tx.send(Arc::new(stored));
                 }
+                Ok(())
             }
-            Err(e) => tracing::warn!(
-                draft_id = %draft.draft_id,
-                event_id,
-                error = %e,
-                "mirror: accepted a draft but could not retire its event"
-            ),
+            Err(
+                e
+                @ (IndexerError::EventNotFound { .. } | IndexerError::EventAlreadyAssigned { .. }),
+            ) => {
+                tracing::warn!(
+                    draft_id = %draft.draft_id,
+                    event_id,
+                    error = %e,
+                    "mirror: accepted a draft but could not retire its event"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -204,8 +222,8 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
     /// [`Decided::Conflict`]: the online write is not answered as a clean
     /// decision; recovery then finalises the landed bytes and logs the
     /// conflict. A failing indexer call is an `Err`: recovery keeps the
-    /// journal entry and tries again. A decision this call records is
-    /// announced (review event, inbox assignment), also from recovery.
+    /// journal entry and tries again. The decision is announced by
+    /// [`WorkingCopy::announce`], which the mirror calls next.
     async fn decide(&self, entry: &JournalEntry) -> Result<Decided, WorkingCopyError> {
         let Some(draft_id) = entry.draft_id.as_deref() else {
             return Ok(Decided::Recorded);
@@ -237,9 +255,7 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             .indexer
             .close_draft(draft_id, status, reviewer, reason)
             .await?;
-        if closed {
-            self.announce(&draft, status, reviewer, reason).await;
-        } else {
+        if !closed {
             let now = self
                 .indexer
                 .get_draft(draft_id)
@@ -252,6 +268,33 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
         Ok(Decided::Recorded)
     }
 
+    /// Announce the decision `entry` carries (review event, inbox
+    /// assignment), when the draft holds it: also when it was recorded before
+    /// a crash and not announced. Idempotent.
+    async fn announce(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let Some(draft_id) = entry.draft_id.as_deref() else {
+            return Ok(());
+        };
+        let status = match entry.operation {
+            Operation::Accept | Operation::AcceptWithChanges => PROMOTED,
+            Operation::Reject => DISCARDED,
+            _ => return Ok(()),
+        };
+        let Some(draft) = self.indexer.get_draft(draft_id).await? else {
+            return Ok(());
+        };
+        let reviewer = entry.reviewer.as_deref().unwrap_or_default();
+        // Only the decision this entry recorded: the draft closed with this
+        // status by this reviewer.
+        if draft.status != status || draft.decided_by != reviewer {
+            return Ok(());
+        }
+        let reason = entry.reason.as_deref().unwrap_or_default();
+        self.announce_decision(&draft, status, reviewer, reason)
+            .await?;
+        Ok(())
+    }
+
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError> {
         Ok(self
             .indexer
@@ -260,46 +303,84 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             .is_some_and(|d| d.status == "open"))
     }
 
+    /// The draft's author, whoever an agent author acted for, the requester
+    /// of its run, every member who filed it and its further authors.
+    async fn draft_people(&self, draft_id: &str) -> Result<Vec<String>, WorkingCopyError> {
+        let Some(d) = self.indexer.get_draft(draft_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut people: Vec<String> = Vec::new();
+        for p in std::iter::once(d.author.as_str())
+            .chain(d.minted_by.as_deref())
+            .chain(d.requested_by.as_deref())
+            .chain(d.filed_by.iter().map(String::as_str))
+            .chain(d.authors.iter().map(String::as_str))
+        {
+            let p = p.trim();
+            if !p.is_empty() && p != STORE_AUTHOR && !people.iter().any(|x| x == p) {
+                people.push(p.to_owned());
+            }
+        }
+        Ok(people)
+    }
+
     /// File the observed version as the page's store proposal: a draft of
-    /// origin `store` by [`STORE_AUTHOR`], based on the accepted page, with
-    /// the editors (the replaced proposal's carried forward, nobody removed).
-    /// The replaced proposal is closed as superseded. Bytes that cannot be a
-    /// page (an unreadable header, a changed `id` or `skill`, a blocking
-    /// validation issue) are a problem instead.
+    /// origin `store` by [`STORE_AUTHOR`], based on the accepted page.
+    ///
+    /// Everyone involved is carried forward, nobody is dropped: the editors
+    /// of every open store proposal of the page (normally one; two after a
+    /// crash between filing a replacement and closing the replaced one) and
+    /// the ledger's; their further authors, and whoever filed them. A
+    /// proposal that already holds these bytes and these people is answered
+    /// again (idempotent). Otherwise a new one is created FIRST and the open
+    /// ones are closed as superseded after, so a crash in between leaves two
+    /// open proposals (the next filing settles them), never none with the
+    /// people only in memory. Whoever filed a replaced proposal stays
+    /// `filed_by` when the bytes did not change, and becomes one of the
+    /// further `authors` when they did (they took on other bytes). Bytes that
+    /// cannot be a page (an unreadable header, a changed `id` or `skill`, a
+    /// blocking validation issue) are a problem instead.
     async fn file_proposal(&self, p: &StoreProposal<'_>) -> Result<Filed, WorkingCopyError> {
         let open = self
             .indexer
-            .open_draft_for_page_of(p.page_id, ORIGIN_STORE)
+            .open_drafts_for_page_of(p.page_id, ORIGIN_STORE)
             .await?;
-        if let Some(o) = &open
-            && o.content_sha256 == content_hash(p.content)
+        let sha = content_hash(p.content);
+        let push = |into: &mut Vec<String>, from: &[String]| {
+            for e in from {
+                if !into.contains(e) {
+                    into.push(e.clone());
+                }
+            }
+        };
+        let mut editors: Vec<String> = Vec::new();
+        let mut authors: Vec<String> = Vec::new();
+        let mut filed_by: Vec<String> = Vec::new();
+        let mut complete = p.editors_complete;
+        for o in &open {
+            push(&mut editors, &o.editors);
+            push(&mut authors, &o.authors);
+            complete = complete && o.editors_complete;
+            if o.content_sha256 == sha {
+                push(&mut filed_by, &o.filed_by);
+            } else {
+                push(&mut authors, &o.filed_by);
+            }
+        }
+        push(&mut editors, p.editors);
+        push(&mut authors, p.authors);
+        // The newest open proposal stands when it already holds all of it.
+        if let [current, ..] = open.as_slice()
+            && current.content_sha256 == sha
+            && open.len() == 1
+            && editors.iter().all(|e| current.editors.contains(e))
+            && authors.iter().all(|a| current.authors.contains(a))
+            && current.editors_complete == complete
         {
-            return Ok(Filed::Draft(o.draft_id.clone()));
+            return Ok(Filed::Draft(current.draft_id.clone()));
         }
         if let Some(problem) = self.proposal_problem(p.page_id, p.content).await? {
             return Ok(Filed::Problem(problem));
-        }
-        let mut editors: Vec<String> = open.as_ref().map(|o| o.editors.clone()).unwrap_or_default();
-        for e in p.editors {
-            if !editors.contains(e) {
-                editors.push(e.clone());
-            }
-        }
-        if let Some(o) = &open
-            && self
-                .indexer
-                .close_draft(&o.draft_id, DISCARDED, STORE_AUTHOR, SUPERSEDED)
-                .await?
-        {
-            crate::mcp::draft_review_event(
-                self.state.map(|s| &s.events_tx),
-                self.indexer,
-                "draft-discarded",
-                o,
-                STORE_AUTHOR,
-                SUPERSEDED,
-            )
-            .await;
         }
         let stored = self
             .indexer
@@ -310,7 +391,9 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
                 author: STORE_AUTHOR.to_owned(),
                 origin: Some(ORIGIN_STORE.to_owned()),
                 editors,
-                editors_complete: p.editors_complete,
+                editors_complete: complete,
+                filed_by,
+                authors,
                 ..NewDraft::default()
             })
             .await?;
@@ -323,7 +406,24 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
             "",
         )
         .await;
-        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, replaced = ?open.map(|o| o.draft_id), "mirror: a direct edit is filed as a store proposal");
+        for o in &open {
+            if self
+                .indexer
+                .close_draft(&o.draft_id, DISCARDED, STORE_AUTHOR, SUPERSEDED)
+                .await?
+            {
+                crate::mcp::draft_review_event(
+                    self.state.map(|s| &s.events_tx),
+                    self.indexer,
+                    "draft-discarded",
+                    o,
+                    STORE_AUTHOR,
+                    SUPERSEDED,
+                )
+                .await;
+            }
+        }
+        tracing::info!(page_id = %p.page_id, draft_id = %stored.draft_id, replaced = ?open.iter().map(|o| o.draft_id.as_str()).collect::<Vec<_>>(), "mirror: a direct edit is filed as a store proposal");
         Ok(Filed::Draft(stored.draft_id))
     }
 }
@@ -507,10 +607,11 @@ pub(crate) async fn recover(
 }
 
 /// The sweep's share: settle journal entries whose remote outcome was
-/// unknown, once the remote store answers again, and finalise abandoned
-/// writes that landed late. A no-op without a mirror or without pending
-/// entries. Runs in a task of its own, one at a time, so a slow remote store
-/// never holds up the other work of the shared tick.
+/// unknown, once the remote store answers again, finalise abandoned writes
+/// that landed late, and file direct edits that have no store proposal. A
+/// no-op without a mirror, or with nothing pending and nothing unfiled. Runs
+/// in a task of its own, one at a time, so a slow remote store never holds up
+/// the other work of the shared tick.
 pub(crate) fn recover_pending(state: &crate::server::AppState) {
     let Some(mirror) = state.mirror.as_ref() else {
         return;
@@ -518,7 +619,12 @@ pub(crate) fn recover_pending(state: &crate::server::AppState) {
     if state.indexer.is_none() {
         return;
     }
-    match mirror.pending_count() {
+    // Pending journal entries, or a direct edit whose store proposal was
+    // never filed: recovery settles the one and files the other.
+    match mirror
+        .pending_count()
+        .and_then(|n| Ok(n + mirror.unfiled_count()?))
+    {
         Ok(0) => return,
         Ok(_) => {}
         // Run recovery anyway: it reads the same journal and reports the

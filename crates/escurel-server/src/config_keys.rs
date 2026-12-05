@@ -135,7 +135,25 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_FAKE_HOLD",
         component: "Server",
         default: "—",
-        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`) after writing `held-<step>` into the fake's directory",
+        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`) after writing `held-<step>` into the fake's directory",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+        component: "Server",
+        default: "—",
+        doc: "namespace of the remote store's accounts in the canonical identity form `<namespace>:<value>` (1 to 64 ASCII letters, digits, `.`, `_`, `-`; lowercased). Accepting or filing a store proposal needs a verified identity of the caller in it (`identities_required`); unset, no store proposal can be accepted (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE",
+        component: "Server",
+        default: "—",
+        doc: "comma-separated identity namespaces whose values keep their case; every other namespace's values are lowercased before identities are compared (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_SERVICE_EDITOR",
+        component: "Server",
+        default: "—",
+        doc: "the remote store's account the gateway writes as; a version saved by it is nobody's edit and counts as a version with no author (the fake's own account by default with `ESCUREL_MIRROR_REMOTE=fake`)",
     },
     ConfigKey {
         name: "ESCUREL_STORAGE_DUCKVFS_ROOT",
@@ -1167,7 +1185,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_AUTH_IDENTITIES_CLAIM",
         component: "Server",
         default: "`verified_identities`",
-        doc: "JWT claim carrying the caller's verified identities in the remote store (an array of at most 32 account ids, in the form the remote store names its editors by; malformed is an invalid token, a machine token never carries it). Accepting a store proposal needs them, and none may be an editor of the edit (`ESCUREL_MIRROR_REMOTE`)",
+        doc: "JWT claim carrying the caller's verified identities in the remote store (an array of at most 32 ids `<namespace>:<value>`, compared in canonical form; malformed is an invalid token, an entry that is not an identity drops the claim, a machine token never carries it). Asserted by the primary issuer and the issuers listed in `ESCUREL_AUTH_IDENTITIES_ISSUERS`. Accepting a store proposal needs one in `ESCUREL_MIRROR_IDENTITY_NAMESPACE`, and none may be an editor of the edit. A claim the gateway reads for something else (`sub`, `roles`, `same_person`, the tenant or groups claim, ...) is refused at start",
+    },
+    ConfigKey {
+        name: "ESCUREL_AUTH_IDENTITIES_ISSUERS",
+        component: "Server",
+        default: "—",
+        doc: "comma-separated additional trusted issuers (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) that may assert the verified-identities claim; the primary issuer always may, any other issuer's claim is ignored. Naming an issuer that is not trusted is refused at start",
     },
     ConfigKey {
         name: "ESCUREL_INDEX_HNSW",

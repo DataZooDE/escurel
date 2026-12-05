@@ -319,6 +319,10 @@ pub enum ConfigError {
     /// gateway does not trust. Fatal at boot: a restriction that cannot bind must not start.
     #[error("invalid chat-bridge trust: {0}")]
     Bridge(String),
+    /// The verified-identities claim (`ESCUREL_AUTH_IDENTITIES_*`) names a claim the gateway reads
+    /// for something else, or trusts an issuer that is not trusted at all. Fatal at boot.
+    #[error("invalid verified-identities configuration: {0}")]
+    Identities(String),
     #[error("{var} is required when ESCUREL_STORAGE_BACKEND={backend}")]
     MissingStorageField {
         var: &'static str,
@@ -585,6 +589,10 @@ pub struct AuthConfig {
     /// JWT claim carrying the caller's verified identities in a remote store
     /// (`ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`).
     pub identities_claim: String,
+    /// The ADDITIONAL issuers (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) trusted to assert the
+    /// verified-identities claim (`ESCUREL_AUTH_IDENTITIES_ISSUERS`, comma-separated). The primary
+    /// issuer always is; any other issuer's claim is ignored.
+    pub identities_issuers: Vec<String>,
     pub jwks_refresh: Duration,
     /// Explicit JWKS URL override. When `None`, the verifier derives one from
     /// the issuer (Keycloak's `<issuer>/protocol/openid-connect/certs`). Set
@@ -713,6 +721,18 @@ pub struct MirrorConfig {
     /// A remote version larger than this is not read; its page is recorded
     /// as a problem (`ESCUREL_MIRROR_MAX_FILE_BYTES`, default 8 MiB).
     pub max_file_bytes: u64,
+    /// The remote store's account the gateway writes as
+    /// (`ESCUREL_MIRROR_SERVICE_EDITOR`; the fake's own by default): never an
+    /// editor of a store proposal.
+    pub service_editor: Option<String>,
+    /// The namespace of the remote store's accounts in the canonical identity
+    /// form (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`). Without it no store
+    /// proposal can be accepted or filed.
+    pub identity_namespace: Option<String>,
+    /// Namespaces whose identity values keep their case
+    /// (`ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE`, comma-separated); every
+    /// other namespace's values are lowercased.
+    pub identity_case_sensitive: Vec<String>,
 }
 
 /// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
@@ -727,12 +747,13 @@ pub enum MirrorRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 5] = [
+pub const MIRROR_HOLD_STEPS: [&str; 6] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
     "after-remote",
     "after-working-copy",
+    "after-decide",
 ];
 
 /// Resolved, validated configuration for the server binary.
@@ -1397,6 +1418,14 @@ impl EscurelConfig {
                         toml_cfg.auth.identities_claim,
                         escurel_auth::IDENTITIES_CLAIM,
                     ),
+                    identities_issuers: env
+                        .get("ESCUREL_AUTH_IDENTITIES_ISSUERS")
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|i| !i.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
                     jwks_refresh: Duration::from_secs(jwks_refresh_secs),
                     jwks_uri: env
                         .get("ESCUREL_AUTH_JWKS_URI")
@@ -1493,6 +1522,7 @@ impl EscurelConfig {
 
         if let Some(a) = auth.as_ref() {
             validate_bridge_trust(a, &tenant).map_err(ConfigError::Bridge)?;
+            validate_identities(a).map_err(ConfigError::Identities)?;
         }
 
         // --- signing (optional; workbench backend P2-6) ---
@@ -2009,6 +2039,15 @@ fn build_mirror(
                 Arc::new(remote),
                 MirrorOptions {
                     max_remote_bytes: cfg.max_file_bytes,
+                    service_editor: Some(
+                        cfg.service_editor
+                            .clone()
+                            .unwrap_or_else(|| FakeRemoteStore::SERVICE_EDITOR.to_owned()),
+                    ),
+                    identity_namespace: cfg.identity_namespace.clone(),
+                    identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
+                        &cfg.identity_case_sensitive,
+                    ),
                     ..MirrorOptions::default()
                 },
             )
@@ -2133,7 +2172,7 @@ fn mirror_config(
                     var: "ESCUREL_MIRROR_FAKE_HOLD",
                     value: h.clone(),
                     reason: "expected after-reserve, remote-before-apply, remote-after-apply, \
-                             after-remote or after-working-copy",
+                             after-remote, after-working-copy or after-decide",
                 });
             }
             MirrorRemote::Fake {
@@ -2161,10 +2200,38 @@ fn mirror_config(
                 },
             )?,
         };
+    let service_editor = env
+        .get("ESCUREL_MIRROR_SERVICE_EDITOR")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let identity_namespace = match env
+        .get("ESCUREL_MIRROR_IDENTITY_NAMESPACE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        Some(ns) if !escurel_mirror::namespace_ok(&ns) => {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_IDENTITY_NAMESPACE",
+                value: ns,
+                reason: "expected 1 to 64 ASCII letters, digits, `.`, `_` or `-`",
+            });
+        }
+        other => other,
+    };
+    let identity_case_sensitive = env
+        .get("ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE")
+        .unwrap_or_default()
+        .split(',')
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
     Ok(Some(MirrorConfig {
         remote,
         kinds,
         max_file_bytes,
+        service_editor,
+        identity_namespace,
+        identity_case_sensitive,
     }))
 }
 
@@ -3670,6 +3737,9 @@ impl EscurelConfig {
             )
             .with_groups_claim(auth.groups_claim.clone())
             .with_identities_claim(auth.identities_claim.clone());
+        for issuer in &auth.identities_issuers {
+            cfg = cfg.with_identities_issuer(issuer.clone());
+        }
         if let Some(uri) = auth.jwks_uri.clone() {
             cfg = cfg.with_jwks_uri(uri);
         }
@@ -3700,6 +3770,26 @@ impl EscurelConfig {
 /// with no bridge entry to pin, a bridge entry the gateway does not trust, or a
 /// bridge entry with no kid (every token from it would be refused) cannot mean
 /// what the operator wrote.
+fn validate_identities(a: &AuthConfig) -> Result<(), String> {
+    let cfg = OidcConfig::new(a.issuer.clone(), a.audience.clone())
+        .with_tenant_claim(a.tenant_claim.clone())
+        .with_admin_role(a.admin_role_claim.clone(), a.admin_role_value.clone())
+        .with_groups_claim(a.groups_claim.clone())
+        .with_identities_claim(a.identities_claim.clone());
+    if let Some(problem) = cfg.identities_claim_problem() {
+        return Err(format!("ESCUREL_AUTH_IDENTITIES_CLAIM: {problem}"));
+    }
+    for issuer in &a.identities_issuers {
+        if !a.additional_issuers.iter().any(|(i, _)| i == issuer) {
+            return Err(format!(
+                "ESCUREL_AUTH_IDENTITIES_ISSUERS names `{issuer}`, which is not an additional \
+                 trusted issuer (ESCUREL_AUTH_OIDC_ISSUER_<N>); the primary issuer needs no entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_bridge_trust(a: &AuthConfig, served_tenant: &str) -> Result<(), String> {
     let Some(bridge) = a.bridge_issuer.as_deref() else {
         return match a.bridge_kids.first() {
@@ -4775,6 +4865,49 @@ mod bridge_config_tests {
 }
 
 #[cfg(test)]
+mod identities_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const ISS: &str = "https://idp.example/realms/main";
+    const OTHER: &str = "https://other.example";
+
+    fn cfg_from(pairs: &[(&str, &str)]) -> Result<EscurelConfig, ConfigError> {
+        let mut map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        map.insert("ESCUREL_AUTH_OIDC_ISSUER".into(), ISS.into());
+        EscurelConfig::from_source(&move |k: &str| map.get(k).cloned())
+    }
+
+    #[test]
+    fn the_identities_claim_may_not_name_a_claim_read_for_something_else() {
+        for name in ["sub", "roles", "same_person", "tenant"] {
+            match cfg_from(&[("ESCUREL_AUTH_IDENTITIES_CLAIM", name)]) {
+                Err(ConfigError::Identities(why)) => assert!(why.contains(name), "{why}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        assert!(cfg_from(&[("ESCUREL_AUTH_IDENTITIES_CLAIM", "store_ids")]).is_ok());
+    }
+
+    #[test]
+    fn only_trusted_additional_issuers_may_be_listed_for_identities() {
+        match cfg_from(&[("ESCUREL_AUTH_IDENTITIES_ISSUERS", OTHER)]) {
+            Err(ConfigError::Identities(why)) => assert!(why.contains(OTHER), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let cfg = cfg_from(&[
+            ("ESCUREL_AUTH_OIDC_ISSUER_2", OTHER),
+            ("ESCUREL_AUTH_IDENTITIES_ISSUERS", OTHER),
+        ])
+        .unwrap();
+        assert_eq!(cfg.auth.unwrap().identities_issuers, [OTHER]);
+    }
+}
+
+#[cfg(test)]
 mod mirror_config_tests {
     use super::*;
     use std::collections::HashMap;
@@ -4820,6 +4953,25 @@ mod mirror_config_tests {
                 assert_eq!(hold.as_deref(), Some("after-reserve"));
             }
         }
+    }
+
+    #[test]
+    fn the_mirror_reads_its_identity_settings() {
+        let cfg = cfg_from(&with(&[
+            ("ESCUREL_MIRROR_IDENTITY_NAMESPACE", " Store "),
+            ("ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE", "Perm, other"),
+            ("ESCUREL_MIRROR_SERVICE_EDITOR", "store:gateway"),
+            ("ESCUREL_MIRROR_FAKE_HOLD", "after-decide"),
+        ]))
+        .unwrap();
+        let m = cfg.mirror.expect("mirror configured");
+        assert_eq!(m.identity_namespace.as_deref(), Some("store"));
+        assert_eq!(m.identity_case_sensitive, ["perm", "other"]);
+        assert_eq!(m.service_editor.as_deref(), Some("store:gateway"));
+        assert_eq!(
+            refused_var(&with(&[("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "st ore")])),
+            "ESCUREL_MIRROR_IDENTITY_NAMESPACE"
+        );
     }
 
     fn refused_var(pairs: &[(&str, &str)]) -> &'static str {

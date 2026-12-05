@@ -203,11 +203,14 @@ and `editors_complete`. It locks its page (`store_changed`) until decided:
 correction is written back); `discard_draft` **rejects** it, which writes the
 accepted version back to the remote store (`rejected: true, written_back:
 true`; the draft's `on_discard` says so — tell the reviewer first). Accepting
-needs the reviewer's verified identities in the token
-(`verified_identities` claim; `identities_required`), none of which may be an
-editor (`store_editor`); an edit with unknown editors is first taken on by a
-member with `file_store_proposal {draft_id}` and then accepted by another
-(`store_editors_incomplete` until then). Rejecting and filing need the right
+needs a verified identity of the reviewer in the store's namespace
+(`verified_identities` claim; `identities_required`), none of the reviewer's
+identities may be an editor (`store_editor`), and nobody in `filed_by` or
+`authors` may accept it (`self_review`); an edit with unknown editors is first
+taken on by a member with `file_store_proposal {draft_id}` and then accepted by
+another (`store_editors_incomplete` until then). `decided_by` may name only the
+caller, except for a service credential (`decided_by_not_caller`). Who may see
+a store proposal follows the accepted page. Rejecting and filing need the right
 to write the page (`not_reviewer`). A store proposal cannot be opened in a
 draft session.
 
@@ -286,7 +289,7 @@ privately, which put consumer-shaped objects in the knowledge base and made
 
 | `promote_draft` | Land it, under the approver's identity. Never by the draft's author: the caller (or any subject its `same_person` claim lists) or the human it names in `decided_by` (`self_review`, references/08). A store proposal (`origin: "store"`) also needs the reviewer's verified identities, none of them an editor (see "Store proposals" above). |
 | `discard_draft` | Refuse it, with a `reason`. Nothing is written — except for a store proposal, where it rejects the edit and writes the accepted version back to the remote store (needs the right to write the page, `not_reviewer`). With a `same_person` claim, another person's draft only for an admin or a caller that may make its write (`not_author`). |
-| `file_store_proposal` | `draft_id`, `decided_by?`: take an open store proposal on under your own name (your verified identities join its `editors`, you become `filed_by`), so another member may accept an edit whose editors are not all known. Needs the right to write the page. |
+| `file_store_proposal` | `draft_id`, `decided_by?`: take an open store proposal on under your own name (your verified identities join its `editors`, you join the list `filed_by`), so another member may accept an edit whose editors are not all known. Needs the right to write the page and a verified identity in the store's namespace (`identities_required`). |
 
 Three properties are worth relying on:
 

@@ -180,6 +180,9 @@ impl Default for FakeRemoteStore {
 }
 
 impl FakeRemoteStore {
+    /// The account the fake attributes the gateway's own writes to.
+    pub const SERVICE_EDITOR: &'static str = "service";
+
     /// An empty store in memory.
     #[must_use]
     pub fn new() -> Self {
@@ -193,7 +196,7 @@ impl FakeRemoteStore {
             hang_reads: AtomicBool::new(false),
             reads_resumed: Notify::new(),
             writes: AtomicUsize::new(0),
-            service_editor: "service".to_owned(),
+            service_editor: Self::SERVICE_EDITOR.to_owned(),
         }
     }
 

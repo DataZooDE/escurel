@@ -101,6 +101,26 @@ Added:
   `MirrorStep::LateLandingTaken`.
 
 Changed:
+- **Store proposals: identities in one canonical form.** Verified identities and the editors a remote store
+  reports are compared as `<namespace>:<value>` (`escurel_mirror::Identity`: namespace lowercased, value lowercased
+  unless the namespace is listed in `ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE`, no whitespace or control characters,
+  at most 256 bytes). A claim entry that is not an identity drops the whole claim; an editor that is not one, or
+  is the gateway's own account (`ESCUREL_MIRROR_SERVICE_EDITOR`, the fake's own by default), counts as a version
+  with no author. Accepting or filing a store proposal needs a verified identity in the store's namespace
+  (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`), otherwise `identities_required`. `whoami` answers the canonical form.
+- **Who may assert verified identities.** The primary issuer, and an additional issuer only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS`; any other issuer's claim is ignored. `ESCUREL_AUTH_IDENTITIES_CLAIM` naming a
+  claim the gateway reads for something else (`sub`, `roles`, `same_person`, the tenant or groups claim, ...) is
+  refused at start.
+- **A store proposal is decided under the caller's own subject.** `promote_draft`, `discard_draft` and
+  `file_store_proposal` of a store proposal refuse a `decided_by` other than the caller (`decided_by_not_caller`),
+  except for a service credential, whose verified identities must then be the named person's.
+- **`filed_by` is a list, and store proposals carry `authors`.** Every member who filed a store proposal stays in
+  `filed_by` (it only grows; each counts as an author), and `authors` lists further people separation of duties
+  treats as authors (a refused draft's people, filers of a proposal whose bytes were replaced). Drafts gain the
+  column `authors` (migration 0029), the mirror ledger the column `authors`.
+- **A direct edit that changes `acl` or `owner`** is an ordinary store proposal (author decision); who may see a
+  store proposal is now judged from the accepted page, never from the edit.
 - **A write of a mirrored page needs a base.** `update_page` of a page mirrored to a remote store without
   `base_sha256` (`""` to create) or `base_version` answers `ok: false` with `base_required`; a promotion of a
   draft without a base is the same write.
@@ -122,6 +142,16 @@ Changed:
   mirrored page) instead of an unclassified `-32603`.
 
 Fixed:
+- **Store proposal four-eyes gaps (review of the store proposal change).** Filing without verified identities is
+  refused (`identities_required`), and a second filing no longer erases the first filer. A late landing of a
+  refused draft is no longer acceptable by that draft's author: its people become the proposal's `authors` and its
+  editors are never complete. The same bytes saved again by a new editor, or by a version without an author, now
+  replace the proposal with every editor and the right completeness. A replacement proposal is created before the
+  replaced one is closed, and a filing settles every open store proposal of the page into one. Recovery asks
+  whether a late landing's draft is still open under the gate, announces a decision recorded before a crash (new
+  hold step `after-decide`) and keeps the journal entry when the review event cannot be stored, and files every
+  `edited` row that has no open store proposal. A malformed `editors` list on a draft is a read error, not an
+  empty list. `merge_branch` writes a page the branch creates as a create (`""`), not against the head.
 - **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the
   markdown first and embedded after, so an embedder failure left the lane at the new text and the index at the
   old one; the retry then met its own bytes and no step re-indexed the page until a rebuild. Parse, validation

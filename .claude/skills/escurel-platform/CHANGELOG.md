@@ -4,6 +4,19 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.47.0 — store proposals: canonical identities, filers, authors
+
+- Verified identities are `<namespace>:<value>` and compared in canonical form (namespace lowercased, value
+  lowercased unless its namespace is case-sensitive); `whoami` answers the canonical form. An entry that is not an
+  identity drops the whole claim. The primary issuer asserts the claim; an additional issuer only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS` (references/08).
+- Accepting or filing a store proposal needs a verified identity in the remote store's namespace
+  (`identities_required`); `file_store_proposal` without one is refused.
+- `filed_by` is now a list (every member who filed; it only grows) and store proposals carry `authors`; nobody in
+  either may accept (`self_review`). `decided_by` on a store proposal may name only the caller, except for a
+  service credential (`decided_by_not_caller`) (references/02).
+- A store proposal is visible to whoever may read the accepted page, not judged from the edit.
+
 ## 0.46.0 — store proposals
 
 - On a gateway that mirrors pages to a remote store, an edit made directly in the remote store is a draft with

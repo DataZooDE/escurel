@@ -397,6 +397,16 @@ without any base is refused (`update_page` answers `base_required`; a
 promotion of a draft without a base is the same write): the writer must name
 the page it read (`""` to create one).
 
+`merge_branch` writes each mirrored page against the branch's fork point
+where the branch recorded one (the page's CRDT version at the fork, sent as
+`base_version`). A page the branch creates (no base twin) is written as a
+create (`base_sha256: ""`), so a page someone made meanwhile conflicts instead
+of being overwritten. Without a recorded fork point (a gateway without a CRDT
+backend) the merge is based on the page as it stands when the merge runs,
+read before the gate: what a merge always wrote, a blind write with a base
+attached. If the page moves before the gate is taken, that member is refused
+as changed (half-way through the merge, like any other member failing).
+
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while
 a write of page A that links to B is in its remote step, a write of B (which
@@ -427,9 +437,15 @@ paths: the journal entry stays with its reviewer and reason, the page stays
 reserved for recovery, and the next recovery records the decision. The
 finalise step that records a decision also announces it: the review event
 (`draft-promoted`, `draft-discarded`) and, for an acceptance, the assignment of
-the draft's inbox event to the page. Both are idempotent, so a decision that
-recovery finished is announced like one `promote_draft` answered, and the
-online path announcing again changes nothing.
+the draft's inbox event to the page (`WorkingCopy::announce`, called after
+`decide` answered recorded). Both are idempotent, so a decision that recovery
+finished is announced like one `promote_draft` answered, and the online path
+announcing again changes nothing. A decision recorded before a crash and not
+yet announced is announced by recovery (the draft already holds it). A failure
+to store the review event or the assignment is an error like a failed
+decision: the journal entry stays and recovery announces again (an inbox event
+that is gone, or assigned to another page, is logged: trying again cannot
+change it).
 
 **Journal entry** (one row per write in flight): `entry_id`, `page_id`,
 `operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
@@ -453,13 +469,26 @@ entry is deleted; an abandoned one is kept for a day.
 `remote_path`, `accepted_sha256` and `accepted_version`, `write_base` (the
 version the next write expects), `observed_version` and `observed_sha256`,
 `editors` of the versions after the accepted one and `editors_complete`
-(every one of them was read with an author), `state` (`in_step`, `edited`,
+(every one of them was read with an author), `authors` (people who count as
+authors of the undecided edit without having edited the file: the people of a
+refused draft whose write landed late), `state` (`in_step`, `edited`,
 `problem`, `missing`), `open_proposal` (the draft id of the page's store
 proposal). A file that is `edited` (an undecided direct edit) refuses every
 write of its page with `store_changed`. While a row stays `edited`, the
 editors of every further version are added to its list (nobody is dropped)
 and `editors_complete` stays false once one version had no author. Bytes that
 are not text, or that cannot be a page, make the row `problem`.
+
+**Editors are identities.** An editor is recorded in the canonical identity
+form `<namespace>:<value>` (`escurel_mirror::Identity`): the namespace is 1 to
+64 ASCII letters, digits, `.`, `_` or `-` and is lowercased; the value has no
+whitespace or control characters and is lowercased unless its namespace is
+listed in `ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE` (lowercasing an id that is
+in fact case-sensitive can only make two accounts compare equal, which refuses
+a reviewer, never lets an editor through); at most 256 bytes. A version whose
+editor is not an identity, or is the gateway's own account in the remote store
+(`ESCUREL_MIRROR_SERVICE_EDITOR`; the fake's own account by default), counts
+as a version with no author: the gateway's own writes are nobody's edit.
 
 ### Store proposals
 
@@ -468,17 +497,44 @@ proposal** is a draft of `origin` `store` (a member's draft has `origin`
 `member`; at most one draft per origin and page is open, so a colleague's
 draft does not prevent a store proposal). Its `content` is the observed
 bytes, its author `escurel:remote-store`, its base the accepted page, its
-`editors` and `editors_complete` the ledger's (set by the gateway only), and
-the ledger's `open_proposal` names it.
+`editors` and `editors_complete` the ledger's (set by the gateway only), its
+`authors` (people separation of duties treats as authors although they did not
+edit the file) and `filed_by` (every member who filed it, a list that only
+grows), and the ledger's `open_proposal` names it.
+
+**Who may see it.** A store proposal is shown to whoever may read the
+ACCEPTED page, judged from the accepted page's frontmatter, never from the
+edit: an edit that widens its own `acl.read` exposes nothing. Without an
+accepted page only an admin sees it.
+
+**Authority-bearing fields** (author decision, 2026-12-05). A direct edit that
+changes `acl` or `owner` is an ordinary store proposal: it is decided like any
+other, under the one four-eyes rule, by a reviewer who may write the page. It
+is not put on the problem list and does not need an admin. The reviewer sees
+the change in the proposal's diff; the visibility rule above keeps the edit
+from exposing itself.
 
 **Filing.** `Mirror::file_proposal` (the internal entry point the sync job
 will call; the online paths call it whenever they record a direct edit: a
 write refused as *changed*, a write that finds later versions on top of its
 own, recovery that finds the head moved) reads the saved observation of the
 `edited` row and files it through `WorkingCopy::file_proposal`, under the
-gate and never while a write holds the page. An open store proposal of the
-same bytes is answered again (idempotent); one of an older version is closed
-`discarded` ("superseded") and its editors are carried into the new one.
+gate and never while a write holds the page. Everyone involved is carried
+forward and nobody is dropped: the editors, `authors` and `filed_by` of every
+open store proposal of the page, and the ledger's editors and authors. An open
+proposal that already holds the same bytes, these editors and authors and the
+same completeness is answered again (idempotent); otherwise a new proposal is
+filed: the same bytes saved again by someone new (an edit and its revert) or
+by a version with no author replace it as well. The new proposal is created
+FIRST and the open ones are closed `discarded` ("superseded") after it, so a
+crash in between leaves two open proposals (the next filing settles them into
+one), never none with the people only in memory. Whoever filed a replaced
+proposal stays in `filed_by` when the bytes did not change and moves to
+`authors` when they did (they took on other bytes): the new bytes need a new
+filing. The recovery sweep also files every `edited` row whose store proposal
+is missing or no longer open (a filing that failed, a process that died after
+the row became `edited`), so a page never stays locked with nothing to
+decide.
 Bytes whose header cannot be read, whose `id` or `skill` changed, or that
 have a blocking validation issue (a required field deleted) are not filed:
 the row becomes `problem` and the page stays locked. A version that is not
@@ -508,19 +564,52 @@ proposal (it has no changeset).
 **Who may decide** (the one four-eyes rule). Whoever edited may not accept
 the edit: the caller's verified identities come in a signed claim of the
 token (`ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`, an
-array of account ids in the form the remote store names its editors by; a
-service credential carries those of the person it acts for), and none of
-them may be one of the proposal's `editors`. Without the claim a store
-proposal cannot be accepted. An edit whose editors are not all known
-(`editors_complete` false) cannot be accepted directly: a member who may
-review the page files it under their own name (`file_store_proposal`: their
-verified identities join `editors`, nobody is removed, and they are
-`filed_by`, an author for separation of duties), and another member accepts
-it. The rule is checked when `promote_draft` starts and again under the gate
-at the write. The existing rules stay (an author, minter or requester never
-accepts their own draft). Rejecting is not an acceptance: anyone who may
-review the page (its write ACL as it stands) may restore its accepted
-version, an editor too. A draft session on a store proposal is refused.
+array of identities), and none of them may be one of the proposal's
+`editors`.
+
+- **The claim.** The primary issuer may assert it; an additional issuer
+  (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS` (any other issuer's claim is ignored, the
+  token stays valid). The claim may not be named after a claim the gateway
+  reads for something else (`sub`, `roles`, `same_person`, the tenant, admin
+  or groups claim, the run and agent claims): refused at start. A malformed
+  claim is an invalid token; an entry that is not an identity drops the whole
+  claim (the caller then has none, never a shorter list). The entries are
+  compared in canonical form (above), so a difference only in case or in the
+  namespace's spelling does not hide an editor.
+- **The store's namespace.** Accepting and filing need at least one verified
+  identity in the remote store's namespace (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`),
+  otherwise `identities_required`; without a configured namespace no store
+  proposal can be accepted or filed. An identity in another namespace cannot
+  be matched against the store's editors, so it proves nothing.
+- **Who is credited.** A store proposal is decided (accepted, rejected,
+  filed) under the caller's own subject: `decided_by` may name only the
+  caller (`decided_by_not_caller`), except for a built-in service credential,
+  which names the person it acts for. Such a credential's verified identities
+  must then be those of the person in `decided_by`: the identities compared
+  are the token's, so they must belong to the person credited with the
+  decision. An admin vouching for someone else is refused, because the
+  identities checked would be the admin's.
+- **Incomplete editors.** An edit whose editors are not all known
+  (`editors_complete` false) cannot be accepted directly: a member who may
+  review the page files it under their own name (`file_store_proposal`, which
+  needs a verified identity in the store's namespace: their identities join
+  `editors`, they join `filed_by`, nobody is removed from either), and
+  another member accepts it.
+- **Everyone involved.** Separation of duties treats the draft's author, the
+  minter and requester, every member in `filed_by` and every person in
+  `authors` as authors. A member's draft that a reviewer refused after its
+  promotion's write went unclear, and whose write then lands late, becomes a
+  store proposal (below, §Recovery): the refused draft's people (author,
+  minter, requester, filers) and the write's principal are its `authors`,
+  the gateway's own write is nobody's edit, and its editors are never
+  complete, so a member has to file it and another member accept it.
+
+The rule (self-review over everyone involved, then the identities) is checked
+when `promote_draft` starts and again under the gate at the write, on the
+draft as it is then. Rejecting is not an acceptance: anyone who may review the
+page (its write ACL as it stands) may restore its accepted version, an editor
+too. A draft session on a store proposal is refused.
 
 ### Recovery
 
@@ -579,7 +668,11 @@ move then updates no row, and the late landing releases the page and stops
 instead of holding it for a row that is gone. A late landing of an entry whose
 draft was rejected or discarded meanwhile is **not** finalised: the landed
 version (and any on top) is recorded as a direct edit and filed as a store
-proposal, and the entry is abandoned as overtaken. A late landing of a
+proposal, and the entry is abandoned as overtaken. Whether the draft is still
+open is asked under the gate, after the landed bytes were saved as an
+observation, so a discard that holds the gate meanwhile wins over the late
+landing. The refused draft's people become the proposal's `authors` and its
+editors are not complete (§"Who may decide"). A late landing of a
 `proposal` entry (accept with changes, reject) is watched while the row is
 still observed at the version it expected. Once the page moved on,
 the version after the expected one is someone else's, and the entry is no
@@ -587,8 +680,9 @@ longer looked at. Such an entry costs one versions read per sweep while it is
 watched.
 
 The sweep counts the entries recovery has to look at with a count query (no
-bytes read) and runs recovery in a task of its own, one at a time, so a slow
-remote store does not hold up the other work of the 30 s tick.
+bytes read), and the `edited` ledger rows that have no store proposal, and
+runs recovery in a task of its own, one at a time, so a slow remote store does
+not hold up the other work of the 30 s tick.
 
 An `adopt` entry (accepting a store proposal unchanged) is finished without a
 remote read while the ledger still stands at that proposal (or already at its
@@ -597,7 +691,7 @@ result), and abandoned as overtaken otherwise.
 The `kill -9` tests (`crates/escurel-server/tests/suite/mirror_sigkill.rs`)
 stop the real server at each step — after the reserve, before and after the
 remote store applies the write, after the remote step, after the working
-copy — for `update_page`, for `promote_draft` and for a `close_session` commit, and for
+copy, after the draft decision is recorded (`after-decide`) — for `update_page`, for `promote_draft` and for a `close_session` commit, and for
 accepting (unchanged, with changes) and rejecting a store proposal, and check the restarted
 gateway against this table, the draft's decision, its review event and its inbox event.
 

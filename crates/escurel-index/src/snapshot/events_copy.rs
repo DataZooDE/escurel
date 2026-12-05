@@ -121,6 +121,7 @@ impl CopyTable {
                     "editors",
                     "editors_complete",
                     "filed_by",
+                    "authors",
                 ],
                 order: "s.created_at NULLS LAST, s.draft_id",
             },

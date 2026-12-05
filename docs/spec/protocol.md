@@ -1154,13 +1154,14 @@ draft by id, open or decided.
 get_draft({draft_id}) -> {draft: {draft_id, target_page_id, content,
   content_sha256, base_sha256, author, event_id, status, reason, decided_by,
   created_at, run_id, root_event_id, origin, editors, editors_complete,
-  filed_by, on_discard?, ...}}
+  filed_by, authors, on_discard?, ...}}
                       | {ok: false, issues: [{code: "not_found", ...}]}
 ```
 
 `origin` is `member` (a draft a person or an agent filed) or `store` (a
-**store proposal**, below); `editors`, `editors_complete` and `filed_by` are
-set on a store proposal only, by the gateway.
+**store proposal**, below); `editors`, `editors_complete`, `filed_by` (a list)
+and `authors` (a list) are set on a store proposal only, by the gateway; a
+member's draft answers empty lists.
 
 `status` is `open`, `promoted` or `discarded`. A promoted draft returns the
 bytes that were approved, so a client can check them against the page's
@@ -1184,23 +1185,34 @@ most one open draft per origin and page, so a member's draft and a store
 proposal stay open side by side. While the store proposal is undecided, every
 write of its page answers `store_changed`.
 
-- **Accept** (`promote_draft`). One four-eyes rule: the token must carry the
-  reviewer's verified identities in the remote store (the signed claim named
-  by `ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`, an array
-  of account ids; a service credential carries those of the person it acts
-  for) — otherwise `identities_required`; none of them may be one of the
-  `editors` (`store_editor`); and while `editors_complete` is false and nobody
-  filed it, nobody may accept it (`store_editors_incomplete`). The rule is
-  checked again under the write gate. Accepted unchanged, the working copy
+- **Identities.** The reviewer's verified identities come in a signed claim
+  (named by `ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`):
+  an array of identities `<namespace>:<value>`, compared in canonical form
+  (namespace lowercased; value lowercased unless the namespace is declared
+  case-sensitive). The primary issuer may assert it, an additional issuer only
+  when listed in `ESCUREL_AUTH_IDENTITIES_ISSUERS`. An entry that is not an
+  identity drops the whole claim. `whoami` answers them in canonical form.
+- **Accept** (`promote_draft`). One four-eyes rule: the token must carry a
+  verified identity in the remote store's namespace
+  (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`) — otherwise `identities_required`;
+  none of its identities may be one of the `editors` (`store_editor`); nobody
+  in `filed_by` or `authors` (or the usual author, minter, requester) may
+  accept it (`self_review`); and while `editors_complete` is false and nobody
+  filed it, nobody may accept it (`store_editors_incomplete`). `decided_by`
+  may name only the caller (`decided_by_not_caller`), except for a service
+  credential, whose verified identities must then be those of the person it
+  names. The rule is checked again under the write gate. Accepted unchanged, the working copy
   takes the edit over and nothing is written to the remote store; with
   `content` (accept with changes), the correction is written back,
   conditional on the version the reviewer saw. A newer version found instead
   answers `store_changed` and replaces the proposal.
 - **File** (`file_store_proposal {draft_id, decided_by?}` →
   `{ok, draft}`). A member who may review the page takes the edit on under
-  their own name: their verified identities join `editors` (nobody is
-  removed) and they are `filed_by`. Then another member may accept it; the
-  one who filed it may not (`self_review` / `store_editor`).
+  their own name: their verified identities join `editors` and they join
+  `filed_by` (nobody is removed from either). It needs a verified identity in
+  the store's namespace (`identities_required`); `decided_by` as for
+  accepting. Then another member may accept it; nobody who filed it may
+  (`self_review` / `store_editor`).
 - **Reject** (`discard_draft`). Not a local discard: the accepted version is
   written back to the remote store over the edit, conditional on the version
   the reviewer saw, then the proposal is closed `discarded` and the page
@@ -1208,10 +1220,16 @@ write of its page answers `store_changed`.
   says so before (`on_discard`); tell the reviewer. Rejecting needs review
   authority on the page, the write ACL on the page as it stands
   (`not_reviewer`): anyone who may review the page may restore its accepted
-  version, an editor too. If the write back fails the proposal stays open.
+  version, an editor too. `decided_by` as for accepting. If the write back
+  fails the proposal stays open.
 - **Changed again before review**: the newer version replaces the proposal
   (the old one is closed `discarded`, "superseded"); the editors of every
-  version are kept.
+  version are kept, also when the same bytes are saved again by someone new
+  or without an author. Whoever filed the old proposal stays in `filed_by` if
+  the bytes are the same, and moves to `authors` if they changed.
+- **Who sees it**: whoever may read the accepted page (not the edit).
+- A refused draft whose write lands late is a store proposal whose `authors`
+  are the refused draft's people; its editors are never complete.
 - A draft session on a store proposal is refused (`open_session` answers
   `store_proposal`); a correction is an acceptance with changes.
 

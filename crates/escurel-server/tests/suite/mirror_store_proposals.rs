@@ -106,6 +106,8 @@ async fn start_with(setup: Setup) -> Harness {
                     Duration::from_millis(200)
                 },
                 retry_backoff: Duration::from_millis(20),
+                service_editor: Some(FakeRemoteStore::SERVICE_EDITOR.to_owned()),
+                identity_namespace: Some("store".to_owned()),
                 ..MirrorOptions::default()
             },
         )
@@ -312,7 +314,7 @@ async fn an_edit_with_unknown_editors_is_filed_by_a_member_and_accepted_by_anoth
         .call(&carol, "file_store_proposal", json!({ "draft_id": id }))
         .await;
     assert_eq!(filed["ok"], json!(true), "{filed}");
-    assert_eq!(filed["draft"]["filed_by"], json!("user:carol"));
+    assert_eq!(filed["draft"]["filed_by"], json!(["user:carol"]));
     assert_eq!(filed["draft"]["editors"], json!([CAROL]));
     // The member who filed it is one of the people involved.
     let out = h
@@ -673,7 +675,7 @@ async fn a_replacement_left_beside_the_proposal_it_replaced_is_settled_with_ever
         .unwrap();
     h.remote
         .edit(&remote_key(), customer("theirs again"), Some(BOB));
-    discover_newer(&h, &left.draft_id).await;
+    discover_newer(&h, &first).await;
     let open = open_store_proposals(&h).await;
     assert_eq!(open.len(), 1, "one open store proposal: {open:?}");
     let editors: Vec<String> = serde_json::from_value(open[0]["editors"].clone()).unwrap();
@@ -688,6 +690,14 @@ async fn a_replacement_left_beside_the_proposal_it_replaced_is_settled_with_ever
         )
         .await;
     assert_eq!(old["draft"]["status"], json!("discarded"), "{old}");
+    let left = h
+        .call(
+            &h.member("user:viewer", None),
+            "get_draft",
+            json!({ "draft_id": left.draft_id }),
+        )
+        .await;
+    assert_eq!(left["draft"]["status"], json!("discarded"), "{left}");
 }
 
 #[tokio::test]
@@ -874,7 +884,11 @@ async fn the_author_of_a_withdrawn_draft_may_not_accept_its_late_landing() {
         .await;
     assert_eq!(out["ok"], json!(true), "{out}");
     let out = h
-        .call(&alice, "promote_draft", json!({ "draft_id": p["draft_id"] }))
+        .call(
+            &alice,
+            "promote_draft",
+            json!({ "draft_id": p["draft_id"] }),
+        )
         .await;
     assert_eq!(issue_code(&out), Some("self_review"), "{out}");
     assert_eq!(h.working_copy().await, Some(one));

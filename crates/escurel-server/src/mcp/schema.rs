@@ -559,12 +559,16 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  draft already promoted or discarded returns \
                  `{code:already_decided}`. A STORE PROPOSAL (`origin: store`, a \
                  direct edit of a mirrored page in the remote store) is accepted \
-                 under one four-eyes rule: the token must carry the reviewer's \
-                 verified identities (`identities_required`), none of them may be \
-                 one of its `editors` (`store_editor`), and an edit whose editors \
-                 are not all known (`editors_complete: false`) must first be filed \
-                 by a member (`file_store_proposal`) and accepted by another \
-                 (`store_editors_incomplete`). Accepted unchanged, the working copy \
+                 under one four-eyes rule: the token must carry a verified identity \
+                 of the reviewer in the remote store's namespace \
+                 (`identities_required`), none of its identities may be one of the \
+                 `editors` (`store_editor`), nobody in `filed_by` or `authors` may \
+                 accept it (`self_review`), and an edit whose editors are not all \
+                 known (`editors_complete: false`) must first be filed by a member \
+                 (`file_store_proposal`) and accepted by another \
+                 (`store_editors_incomplete`). `decided_by` may name only the \
+                 caller, except for a service credential \
+                 (`decided_by_not_caller`). Accepted unchanged, the working copy \
                  takes the edit over with no remote write; with `content`, the \
                  correction is written back, conditional on the version you saw.",
             json!({
@@ -590,8 +594,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  REJECTS the edit and WRITES the accepted version back to the remote \
                  store over it (answered `rejected: true, written_back: true`), \
                  conditional on the version you saw; it needs review authority on \
-                 the page (`not_reviewer`), and if the write back fails the proposal \
-                 stays open. Tell the reviewer before calling it.",
+                 the page (`not_reviewer`), `decided_by` may name only the caller \
+                 unless it is a service credential (`decided_by_not_caller`), and \
+                 if the write back fails the proposal stays open. Tell the reviewer \
+                 before calling it.",
             json!({
                 "type": "object",
                 "required": ["draft_id"],
@@ -609,16 +615,19 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Touches::shared(Surface::Drafts),
             "File an open store proposal (a direct edit of a mirrored page in the remote \
                  store) under your own name: you take it on as your edit. Your verified \
-                 identities join its `editors` (nobody is removed) and you are recorded as \
-                 `filed_by`, so an edit whose editors are not all known can then be accepted \
-                 by ANOTHER member. Needs review authority on the page (`not_reviewer`). \
-                 Writes nothing to the page.",
+                 identities join its `editors` and you join `filed_by` (nobody is removed \
+                 from either), so an edit whose editors are not all known can then be \
+                 accepted by ANOTHER member. Needs review authority on the page \
+                 (`not_reviewer`) and a verified identity in the remote store's namespace \
+                 (`identities_required`); `decided_by` may name only the caller unless it \
+                 is a service credential (`decided_by_not_caller`). Writes nothing to the \
+                 page.",
             json!({
                 "type": "object",
                 "required": ["draft_id"],
                 "properties": {
                     "draft_id": { "type": "string" },
-                    "decided_by": { "type": "string", "description": "the HUMAN who files it, when a gateway acts on their behalf (an admin or a service credential)" }
+                    "decided_by": { "type": "string", "description": "the HUMAN who files it, when a service credential acts on their behalf (its verified identities must be that person's)" }
                 }
             }),
         ),
@@ -2652,7 +2661,7 @@ fn output_schema_for(name: &str) -> Option<Value> {
             "is_admin": { "type": "boolean" },
             "service": { "type": "string", "enum": ["runner", "bridge"], "description": "the built-in service role the credential holds; absent otherwise" },
             "same_person": { "type": "array", "items": { "type": "string" }, "description": "the other subjects the token's issuer asserts are the same person (`same_person` claim); absent when it asserts none" },
-            "verified_identities": { "type": "array", "items": { "type": "string" }, "description": "the caller's verified identities in the remote store (the signed claim named by `ESCUREL_AUTH_IDENTITIES_CLAIM`); absent when the token carries none" }
+            "verified_identities": { "type": "array", "items": { "type": "string" }, "description": "the caller's verified identities in the remote store (the signed claim named by `ESCUREL_AUTH_IDENTITIES_CLAIM`), in canonical form `<namespace>:<value>`; absent when the token carries none, when its issuer may not assert it, or when an entry is not an identity" }
         })),
         "resolve" => obj(json!({
             "parsed": { "type": "object" },

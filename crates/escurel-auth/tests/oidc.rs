@@ -1364,3 +1364,74 @@ async fn the_verified_identities_claim_is_projected_strictly_and_never_for_a_mac
         Some(vec!["store:t1:u2".to_owned()])
     );
 }
+
+/// The primary issuer asserts verified identities; an additional issuer only
+/// when it is listed. Another issuer's claim is ignored, not an error.
+#[tokio::test]
+async fn only_the_primary_and_listed_issuers_assert_verified_identities() {
+    let primary = MockServer::start().await;
+    let other = MockServer::start().await;
+    let (primary_keys, other_keys) = (make_keys(), make_keys());
+    mock_jwks(&primary, &primary_keys).await;
+    mock_jwks(&other, &other_keys).await;
+    let primary_iss = format!("{}{ISSUER_PATH}", primary.uri());
+    let other_iss = format!("{}{ISSUER_PATH}", other.uri());
+    let config = || {
+        OidcConfig::new(primary_iss.clone(), AUDIENCE.to_owned())
+            .with_jwks_uri(format!("{primary_iss}/protocol/openid-connect/certs"))
+            .with_additional_issuer(
+                other_iss.clone(),
+                Some(format!("{other_iss}/protocol/openid-connect/certs")),
+            )
+    };
+    let claims = |iss: &str| {
+        let now = now();
+        json!({
+            "iss": iss, "aud": AUDIENCE, "sub": "user:jr", "tenant": "acme",
+            "iat": now, "exp": now + 600, "roles": ["editors"],
+            "verified_identities": ["store:t1:u1"],
+        })
+    };
+    let ids = Some(vec!["store:t1:u1".to_owned()]);
+
+    let v = OidcVerifier::new(config());
+    let ctx = v
+        .verify(&sign_token(&primary_keys, claims(&primary_iss)))
+        .await
+        .unwrap();
+    assert_eq!(ctx.verified_identities, ids, "the primary issuer");
+    let ctx = v
+        .verify(&sign_token(&other_keys, claims(&other_iss)))
+        .await
+        .unwrap();
+    assert_eq!(ctx.verified_identities, None, "an unlisted issuer");
+
+    let v = OidcVerifier::new(config().with_identities_issuer(other_iss.clone()));
+    let ctx = v
+        .verify(&sign_token(&other_keys, claims(&other_iss)))
+        .await
+        .unwrap();
+    assert_eq!(ctx.verified_identities, ids, "a listed issuer");
+}
+
+#[test]
+fn the_identities_claim_may_not_be_a_claim_the_gateway_reads_otherwise() {
+    let cfg = OidcConfig::new("https://issuer.example".to_owned(), AUDIENCE.to_owned());
+    assert!(cfg.identities_claim_problem().is_none());
+    for reserved in [
+        "sub",
+        "roles",
+        "same_person",
+        "tenant",
+        "run_id",
+        "act",
+        " ",
+    ] {
+        let cfg = cfg.clone().with_identities_claim(reserved);
+        assert!(cfg.identities_claim_problem().is_some(), "{reserved}");
+    }
+    let cfg = cfg
+        .with_groups_claim("member_of")
+        .with_identities_claim("member_of");
+    assert!(cfg.identities_claim_problem().is_some());
+}

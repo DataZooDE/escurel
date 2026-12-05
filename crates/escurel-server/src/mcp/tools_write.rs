@@ -1011,8 +1011,9 @@ async fn update_page_checked(
     let cas_gate = state.update_page_gate.lock().await;
 
     // A store proposal's one four-eyes rule, again under the gate, on the
-    // draft as it is now (filing adds editors; a newer version replaces it).
-    if let Some((draft, _)) = promoting_draft
+    // draft as it is now (filing adds editors and filers; a newer version
+    // replaces it).
+    if let Some((draft, reviewer)) = promoting_draft
         && draft.is_store_proposal()
     {
         let current = indexer
@@ -1034,7 +1035,11 @@ async fn update_page_checked(
                 )),
             ));
         };
-        if let Some(refused) = super::tools_drafts::store_review_refusal(&caller, &current) {
+        // Every person involved, as the draft is now: a member who filed it
+        // meanwhile is one of them.
+        if let Some(refused) =
+            super::tools_drafts::store_acceptance_refusal(state, &caller, reviewer, &current)
+        {
             return Ok(refused);
         }
     }

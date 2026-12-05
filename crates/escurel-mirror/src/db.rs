@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS ledger (
     open_proposal     VARCHAR,
     updated_ms        BIGINT NOT NULL
 );
+-- People who count as authors of an undecided edit without having edited the
+-- file (the people of a refused draft whose write landed late). A ledger
+-- written before the column existed has none.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS authors VARCHAR DEFAULT '[]';
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -292,6 +296,10 @@ pub struct LedgerEntry {
     pub editors: Vec<String>,
     /// `true` only if every one of those versions was read with an author.
     pub editors_complete: bool,
+    /// People who count as authors of the undecided edit for separation of
+    /// duties without having edited the file (the people of a refused draft
+    /// whose write landed late). Kept while the row stays `edited`.
+    pub authors: Vec<String>,
     pub state: FileState,
     pub open_proposal: Option<String>,
     pub updated_ms: i64,
@@ -387,7 +395,7 @@ const RECOVERABLE: &str = "j.stage <> 'abandoned' \
 
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
-     open_proposal, updated_ms";
+     open_proposal, updated_ms, authors";
 
 fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
     Ok(LedgerEntry {
@@ -404,6 +412,10 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
         state: FileState::parse(&row.get::<_, String>(10)?),
         open_proposal: row.get(11)?,
         updated_ms: row.get(12)?,
+        authors: match row.get::<_, Option<String>>(13)? {
+            None => Vec::new(),
+            Some(raw) => editors_parse(13, &raw)?,
+        },
     })
 }
 
@@ -619,7 +631,7 @@ impl MirrorDb {
             .execute(
                 &format!(
                     "INSERT OR REPLACE INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 params![
                     e.page_id,
@@ -635,6 +647,7 @@ impl MirrorDb {
                     e.state.as_str(),
                     e.open_proposal,
                     e.updated_ms,
+                    editors_json(&e.authors),
                 ],
             )
             .map_err(db_err)?;
@@ -657,7 +670,7 @@ mod tests {
             .execute(
                 &format!(
                     "INSERT INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0)"
+                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]')"
                 ),
                 params![page, editors, state],
             )

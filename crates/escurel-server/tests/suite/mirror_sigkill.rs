@@ -144,6 +144,7 @@ fn spawn_server(dirs: &Dirs, hold: Option<&str>) -> (Child, Gw) {
         .env("ESCUREL_MIRROR_REMOTE", "fake")
         .env("ESCUREL_MIRROR_KINDS", "customer")
         .env("ESCUREL_MIRROR_FAKE_DIR", dirs.remote.path())
+        .env("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "store")
         .env("ESCUREL_AUTH_OIDC_ISSUER", dirs.issuer.issuer_url())
         .env("ESCUREL_AUTH_JWKS_URI", dirs.issuer.jwks_url())
         .env("ESCUREL_WRITE_ACL", "enforce")

@@ -45,11 +45,15 @@ use tokio::sync::MutexGuard;
 
 mod db;
 mod error;
+mod identity;
 mod observations;
 mod scope;
 
 pub use db::{FileState, JournalEntry, JournalKind, LedgerEntry, Operation, Stage};
 pub use error::MirrorError;
+pub use identity::{
+    IDENTITY_MAX_BYTES, Identity, IdentityError, IdentityRules, canonical_identities, namespace_ok,
+};
 pub use observations::{Observation, Observations};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
 
@@ -83,6 +87,16 @@ pub struct MirrorOptions {
     /// A remote version larger than this is not read: its page is recorded
     /// as a problem and nothing is saved as an observation.
     pub max_remote_bytes: u64,
+    /// The remote store's account the gateway itself writes as. A version
+    /// saved by it is nobody's edit: it never counts as an editor, and such
+    /// a version counts as one with no author.
+    pub service_editor: Option<String>,
+    /// The namespace of the remote store's accounts in the canonical
+    /// identity form ([`Identity`]). Accepting or filing a store proposal
+    /// needs a verified identity of the caller in it; `None` refuses both.
+    pub identity_namespace: Option<String>,
+    /// How identities are canonicalised (which namespaces keep their case).
+    pub identity_rules: IdentityRules,
 }
 
 impl Default for MirrorOptions {
@@ -93,6 +107,9 @@ impl Default for MirrorOptions {
             retry_backoff: Duration::from_millis(250),
             abandoned_keep: Duration::from_secs(24 * 3600),
             max_remote_bytes: DEFAULT_MAX_REMOTE_BYTES,
+            service_editor: None,
+            identity_namespace: None,
+            identity_rules: IdentityRules::default(),
         }
     }
 }
@@ -110,6 +127,9 @@ pub enum MirrorStep {
     /// Recovery took the page for an abandoned entry's late landing, under
     /// the gate; the entry is not yet moved out of `Abandoned`.
     LateLandingTaken,
+    /// The draft decision is recorded; it is not yet announced, and the
+    /// ledger and the journal entry are not yet updated.
+    DraftDecided,
 }
 
 impl MirrorStep {
@@ -120,6 +140,7 @@ impl MirrorStep {
             Self::RemoteDone => "after-remote",
             Self::WorkingCopyApplied => "after-working-copy",
             Self::LateLandingTaken => "after-late-take",
+            Self::DraftDecided => "after-decide",
         }
     }
 
@@ -131,6 +152,7 @@ impl MirrorStep {
             Self::RemoteDone,
             Self::WorkingCopyApplied,
             Self::LateLandingTaken,
+            Self::DraftDecided,
         ]
         .into_iter()
         .find(|step| step.as_str() == s)
@@ -183,6 +205,28 @@ pub trait WorkingCopy: Send + Sync {
         Ok(Decided::Recorded)
     }
 
+    /// Announce the decision `entry` carries (a review event, an inbox
+    /// assignment), after [`Self::decide`] answered
+    /// [`Decided::Recorded`]: also when the decision had been recorded
+    /// before (a crash between recording and announcing), so it must be
+    /// idempotent and announce only a decision the draft actually holds. An
+    /// `Err` keeps the journal entry, and recovery announces again. The
+    /// default announces nothing.
+    async fn announce(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let _ = entry;
+        Ok(())
+    }
+
+    /// The people of draft `draft_id` who count as its authors for
+    /// separation of duties (its author, whoever an agent author acted for,
+    /// the requester of its run, whoever filed it). A refused draft whose
+    /// write lands late becomes a store proposal: these people may not
+    /// accept it. The default knows nobody.
+    async fn draft_people(&self, draft_id: &str) -> Result<Vec<String>, WorkingCopyError> {
+        let _ = draft_id;
+        Ok(Vec::new())
+    }
+
     /// Whether the draft `draft_id` is still open, so that a write may still
     /// decide it. [`Mirror::write_sequence`] asks under the caller's gate
     /// before every reservation of a write that carries a draft, also after
@@ -219,6 +263,10 @@ pub struct StoreProposal<'a> {
     pub editors: &'a [String],
     /// Every one of those versions was read with an author.
     pub editors_complete: bool,
+    /// People who count as authors for separation of duties without having
+    /// edited the file (the people of a refused draft whose write landed
+    /// late).
+    pub authors: &'a [String],
     /// The page's open store proposal, if any: replaced.
     pub open: Option<&'a str>,
 }
@@ -465,6 +513,67 @@ impl Mirror {
         &self.scope
     }
 
+    /// The namespace of the remote store's accounts
+    /// ([`MirrorOptions::identity_namespace`]), lowercased.
+    #[must_use]
+    pub fn identity_namespace(&self) -> Option<String> {
+        self.options
+            .identity_namespace
+            .as_deref()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| namespace_ok(n))
+    }
+
+    /// How identities are canonicalised.
+    #[must_use]
+    pub fn identity_rules(&self) -> &IdentityRules {
+        &self.options.identity_rules
+    }
+
+    /// The editor of version `v` in canonical form, or `None` when the
+    /// version names nobody: no editor, the gateway's own account
+    /// ([`MirrorOptions::service_editor`]), or a name that is not an
+    /// identity.
+    fn editor_of(&self, v: &RemoteMeta) -> Option<String> {
+        let raw = v.editor.as_deref()?.trim();
+        let rules = &self.options.identity_rules;
+        if let Some(service) = self.options.service_editor.as_deref() {
+            let service = service.trim();
+            if raw == service
+                || Identity::parse(service, rules)
+                    .ok()
+                    .zip(Identity::parse(raw, rules).ok())
+                    .is_some_and(|(a, b)| a == b)
+            {
+                return None;
+            }
+        }
+        match Identity::parse(raw, rules) {
+            Ok(id) => Some(id.into_string()),
+            Err(e) => {
+                tracing::warn!(editor = raw, error = %e, "mirror: a version's editor is not an identity; counted as a version with no author");
+                None
+            }
+        }
+    }
+
+    /// The editors of `versions` and whether every one named somebody.
+    fn editors_of(&self, versions: &[RemoteMeta]) -> (Vec<String>, bool) {
+        let mut editors = Vec::new();
+        let mut complete = true;
+        for v in versions {
+            match self.editor_of(v) {
+                Some(e) => {
+                    if !editors.contains(&e) {
+                        editors.push(e);
+                    }
+                }
+                None => complete = false,
+            }
+        }
+        (editors, complete)
+    }
+
     #[must_use]
     pub fn remote(&self) -> &Arc<dyn RemoteStore> {
         &self.remote
@@ -517,6 +626,22 @@ impl Mirror {
     /// The journal cannot be read.
     pub fn pending_count(&self) -> Result<usize, MirrorError> {
         self.db.journal_recoverable_count(self.keep_cutoff())
+    }
+
+    /// How many `edited` ledger rows have no store proposal recorded (a
+    /// filing that failed, or a process that died after the row became
+    /// `edited`): recovery files them.
+    ///
+    /// # Errors
+    ///
+    /// The ledger cannot be read.
+    pub fn unfiled_count(&self) -> Result<usize, MirrorError> {
+        Ok(self
+            .db
+            .ledger_all()?
+            .iter()
+            .filter(|r| r.state == FileState::Edited && r.open_proposal.is_none())
+            .count())
     }
 
     /// Test fault: make the next finalise step fail after it wrote the
@@ -1095,7 +1220,14 @@ impl Mirror {
         self.step(MirrorStep::WorkingCopyApplied).await;
         if entry.draft_id.is_some() {
             match wc.decide(entry).await {
-                Ok(Decided::Recorded) => {}
+                Ok(Decided::Recorded) => {
+                    self.step(MirrorStep::DraftDecided).await;
+                    wc.announce(entry).await.map_err(|e| {
+                        MirrorError::WorkingCopy(format!(
+                            "the draft decision could not be announced yet, recovery tries again: {e}"
+                        ))
+                    })?;
+                }
                 Ok(Decided::Conflict { status }) => {
                     let e = MirrorError::WorkingCopy(format!(
                         "the promoted draft is {status}, not open; its promotion landed and needs a decision"
@@ -1113,6 +1245,7 @@ impl Mirror {
             }
         }
         let head = later.last().unwrap_or(ours);
+        let (editors, editors_complete) = self.editors_of(later);
         self.db.ledger_upsert(&LedgerEntry {
             page_id: entry.page_id.clone(),
             remote_id: ours.file.id.clone(),
@@ -1122,8 +1255,9 @@ impl Mirror {
             write_base: ours.version.clone(),
             observed_version: head.version.clone(),
             observed_sha256: head.sha256.clone(),
-            editors: later.iter().filter_map(|v| v.editor.clone()).collect(),
-            editors_complete: later.iter().all(|v| v.editor.is_some()),
+            editors,
+            editors_complete,
+            authors: Vec::new(),
             state: if later.is_empty() {
                 FileState::InStep
             } else if self.too_large(head) {
@@ -1167,7 +1301,16 @@ impl Mirror {
     /// expected none, is a problem). Only while the ledger still stands at the
     /// version `entry` expected. The head's bytes were saved as an
     /// observation before the gate was taken ([`Self::observe`]).
-    fn note_overtaken(&self, entry: &JournalEntry, o: &Overtaken) -> Result<(), MirrorError> {
+    ///
+    /// `refused` carries the people of a refused draft whose write landed
+    /// late (the versions are then that write and any on top): they join the
+    /// row's authors, and the editors are never complete.
+    fn note_overtaken(
+        &self,
+        entry: &JournalEntry,
+        o: &Overtaken,
+        refused: Option<&[String]>,
+    ) -> Result<(), MirrorError> {
         let Some(head) = &o.head else {
             return Ok(());
         };
@@ -1175,8 +1318,9 @@ impl Mirror {
         if o.head_body.is_none() && !too_large {
             return Ok(());
         }
-        let editors: Vec<String> = o.later.iter().filter_map(|v| v.editor.clone()).collect();
-        let editors_complete = !o.later.is_empty() && o.later.iter().all(|v| v.editor.is_some());
+        let (editors, complete) = self.editors_of(&o.later);
+        let editors_complete = !o.later.is_empty() && complete && refused.is_none();
+        let authors: Vec<String> = refused.map(<[String]>::to_vec).unwrap_or_default();
         // Bytes that are not text cannot be a page: a problem, like a version
         // above the size limit.
         let unreadable = o
@@ -1207,9 +1351,15 @@ impl Mirror {
                             row.editors.push(e);
                         }
                     }
+                    for a in authors {
+                        if !row.authors.contains(&a) {
+                            row.authors.push(a);
+                        }
+                    }
                     row.editors_complete = row.editors_complete && editors_complete;
                 } else {
                     row.editors = editors;
+                    row.authors = authors;
                     row.editors_complete = editors_complete;
                 }
                 row.observed_version = head.version.clone();
@@ -1236,8 +1386,9 @@ impl Mirror {
                     write_base: String::new(),
                     observed_version: head.version.clone(),
                     observed_sha256: head.sha256.clone(),
-                    editors: o.later.iter().filter_map(|v| v.editor.clone()).collect(),
-                    editors_complete: o.later.iter().all(|v| v.editor.is_some()),
+                    editors,
+                    editors_complete,
+                    authors,
                     state: FileState::Problem,
                     open_proposal: None,
                     updated_ms: now_ms(),
@@ -1298,6 +1449,7 @@ impl Mirror {
                 base_sha256: &row.accepted_sha256,
                 editors: &row.editors,
                 editors_complete: row.editors_complete,
+                authors: &row.authors,
                 open: row.open_proposal.as_deref(),
             })
             .await
@@ -1522,7 +1674,7 @@ impl Mirror {
                 certain,
             } => {
                 if let Some(o) = &overtaken
-                    && let Err(e) = self.note_overtaken(entry, o)
+                    && let Err(e) = self.note_overtaken(entry, o, None)
                 {
                     tracing::warn!(page_id = %entry.page_id, error = %e, "mirror: could not record the direct edit; the next write of the page meets it again");
                 }
@@ -1608,6 +1760,7 @@ impl Mirror {
             drop(claim);
             settled?;
         }
+        self.refile_unfiled(wc, gate, only).await;
         if !summary.finalised.is_empty()
             || !summary.abandoned.is_empty()
             || !summary.pending.is_empty()
@@ -1615,6 +1768,54 @@ impl Mirror {
             tracing::info!(?summary, "mirror recovery");
         }
         Ok(summary)
+    }
+
+    /// File again every `edited` row whose store proposal is missing (its
+    /// filing failed, or the process died after the row became `edited`) or
+    /// no longer open: otherwise its page would stay locked with nothing to
+    /// decide. Best effort, under the gate, never while a write holds the
+    /// page.
+    async fn refile_unfiled(
+        &self,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        only: Option<&str>,
+    ) {
+        let rows = match self.db.ledger_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "mirror recovery: the ledger cannot be read; unfiled edits are filed later");
+                return;
+            }
+        };
+        for row in rows {
+            if row.state != FileState::Edited || only.is_some_and(|p| p != row.page_id) {
+                continue;
+            }
+            let filed = match row.open_proposal.as_deref() {
+                None => false,
+                Some(id) => match wc.draft_open(id).await {
+                    Ok(open) => open,
+                    Err(e) => {
+                        tracing::warn!(page_id = %row.page_id, error = %e, "mirror recovery: the store proposal cannot be read; filed later");
+                        continue;
+                    }
+                },
+            };
+            if filed {
+                continue;
+            }
+            let _guard = gate.lock().await;
+            match self.file_proposal_locked(&row.page_id, wc).await {
+                Ok(Some(id)) => {
+                    tracing::info!(page_id = %row.page_id, draft_id = %id, "mirror recovery: filed a direct edit that had no open store proposal");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(page_id = %row.page_id, error = %e, "mirror recovery: the direct edit's store proposal is not filed yet");
+                }
+            }
+        }
     }
 
     /// One claimed entry.
@@ -1633,26 +1834,19 @@ impl Mirror {
         let abandoned = entry.stage == Stage::Abandoned;
         // A late landing of a draft that was rejected or discarded meanwhile
         // is not accepted: it becomes a store proposal like a direct edit.
-        // Asked before the gate (the draft table, not the remote store).
-        let decided_otherwise = match (&resolution, entry.draft_id.as_deref()) {
-            (Ok(Resolution::Ours { .. }), Some(draft_id)) if abandoned => {
-                match wc.draft_open(draft_id).await {
-                    Ok(open) => !open,
-                    Err(e) => {
-                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the late landing's draft cannot be read; tried again later");
-                        return Ok(());
-                    }
-                }
-            }
-            _ => false,
-        };
+        // Whether the draft is still open is asked under the gate (below), so
+        // a discard that holds the gate meanwhile wins; the head is saved as
+        // an observation before, in case it is needed.
+        let late_draft = abandoned
+            && entry.draft_id.is_some()
+            && matches!(resolution, Ok(Resolution::Ours { .. }));
         // Observations are files of their own: saved before the gate.
         let observed = match &resolution {
             Ok(Resolution::Ours {
                 ours,
                 later,
                 head_body,
-            }) if decided_otherwise => self.observe(
+            }) if late_draft => self.observe(
                 &entry.page_id,
                 Some(later.last().unwrap_or(ours)),
                 head_body.as_ref(),
@@ -1690,6 +1884,17 @@ impl Mirror {
             }
             e
         };
+        let decided_otherwise = match entry.draft_id.as_deref() {
+            Some(draft_id) if late_draft => match wc.draft_open(draft_id).await {
+                Ok(open) => !open,
+                Err(e) => {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the late landing's draft cannot be read; tried again later");
+                    self.release(entry);
+                    return Ok(());
+                }
+            },
+            _ => false,
+        };
         match resolution {
             Ok(Resolution::Ours {
                 ours,
@@ -1708,6 +1913,28 @@ impl Mirror {
                     return Ok(());
                 }
                 observed.map_err(let_go)?;
+                // The refused draft's people may not accept its bytes: they
+                // are carried onto the proposal as its authors.
+                let mut people = match wc
+                    .draft_people(entry.draft_id.as_deref().unwrap_or_default())
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the refused draft's people cannot be read; tried again later");
+                        self.release(entry);
+                        return Ok(());
+                    }
+                };
+                if let Some(p) = entry
+                    .principal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    && !people.iter().any(|x| x == p)
+                {
+                    people.push(p.to_owned());
+                }
                 let mut versions = vec![ours];
                 versions.extend(later);
                 let o = Overtaken {
@@ -1716,7 +1943,8 @@ impl Mirror {
                     later: versions,
                 };
                 tracing::warn!(page_id = %entry.page_id, draft_id = ?entry.draft_id, "mirror recovery: a write whose draft was decided otherwise landed late; it is filed as a store proposal");
-                self.note_overtaken(entry, &o).map_err(let_go)?;
+                self.note_overtaken(entry, &o, Some(&people))
+                    .map_err(let_go)?;
                 self.abandon_overtaken(entry, &o).map_err(let_go)?;
                 self.file_after_edit(&entry.page_id, wc).await;
             }
@@ -1788,7 +2016,7 @@ impl Mirror {
                 summary.abandoned.push(entry.page_id.clone());
             }
             Ok(Resolution::Overtaken(o)) => {
-                self.note_overtaken(entry, &o).map_err(let_go)?;
+                self.note_overtaken(entry, &o, None).map_err(let_go)?;
                 self.abandon_overtaken(entry, &o).map_err(let_go)?;
                 if !abandoned {
                     summary.abandoned.push(entry.page_id.clone());

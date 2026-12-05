@@ -71,7 +71,7 @@ mod tools_control;
 mod tools_drafts;
 mod tools_lineage;
 mod tools_mint;
-pub(crate) use tools_drafts::draft_review_event;
+pub(crate) use tools_drafts::{draft_review_event, try_draft_review_event};
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
 pub(crate) use tools_write::blocking_issues_in;
@@ -267,6 +267,27 @@ fn run_id_hint(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
+/// The verified-identities claim in canonical form (`escurel_mirror::Identity`),
+/// under the mirror's rules (or the default ones without a mirror), so that it
+/// compares with the editors a remote store reports regardless of spelling. A
+/// claim with an entry that is not an identity is dropped as a whole: the
+/// caller then has no verified identities (fail closed: nothing can be
+/// accepted on them), never a shorter list.
+fn canonical_claim(state: &crate::server::AppState, ids: &[String]) -> Option<Vec<String>> {
+    let default_rules = escurel_mirror::IdentityRules::default();
+    let rules = state
+        .mirror
+        .as_ref()
+        .map_or(&default_rules, |m| m.identity_rules());
+    match escurel_mirror::canonical_identities(ids, rules) {
+        Ok(canonical) => Some(canonical),
+        Err(e) => {
+            tracing::warn!(error = %e, "the verified-identities claim holds an entry that is not an identity; the caller has none");
+            None
+        }
+    }
+}
+
 async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
@@ -396,7 +417,8 @@ async fn mcp_inner(
     // The person's verified identities in a remote store: the one four-eyes rule of store proposals.
     let verified_identities = auth_ctx
         .as_ref()
-        .and_then(|c| c.verified_identities.clone());
+        .and_then(|c| c.verified_identities.as_deref())
+        .and_then(|ids| canonical_claim(&state, ids));
 
     // JSON-RPC notifications (no `id`, method `notifications/*`) get
     // NO response envelope — the MCP Streamable-HTTP spec says the
