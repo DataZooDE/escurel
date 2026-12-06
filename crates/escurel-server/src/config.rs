@@ -744,6 +744,17 @@ pub struct MirrorConfig {
     /// How long a direct edit stands still before it is filed
     /// (`ESCUREL_MIRROR_SETTLE_SECS`, default 300).
     pub settle: std::time::Duration,
+    /// The identity directory asked before a store proposal nobody filed is
+    /// accepted (`ESCUREL_MIRROR_DIRECTORY_URL` and
+    /// `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`, both or neither).
+    pub directory: Option<MirrorDirectory>,
+}
+
+/// `ESCUREL_MIRROR_DIRECTORY_*` ([`crate::store_directory`]).
+#[derive(Debug, Clone)]
+pub struct MirrorDirectory {
+    pub url: String,
+    pub token_file: PathBuf,
 }
 
 /// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
@@ -2521,6 +2532,7 @@ fn mirror_config(
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let directory = mirror_directory(env)?;
     Ok(Some(MirrorConfig {
         remote,
         kinds,
@@ -2531,7 +2543,70 @@ fn mirror_config(
         instance_file,
         sync_every: (sync_secs > 0).then(|| std::time::Duration::from_secs(sync_secs)),
         settle,
+        directory,
     }))
+}
+
+/// `ESCUREL_MIRROR_DIRECTORY_URL` and `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`:
+/// both or neither, the URL `https` (or plain `http` to a loopback or
+/// private address). The token file is checked when the directory is built.
+fn mirror_directory(env: &dyn EnvSource) -> Result<Option<MirrorDirectory>, ConfigError> {
+    let get = |var: &str| {
+        env.get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    match (
+        get("ESCUREL_MIRROR_DIRECTORY_URL"),
+        get("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(url), Some(token_file)) => {
+            if crate::store_directory::directory_url(&url).is_err() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_DIRECTORY_URL",
+                    value: url,
+                    reason: "expected an https URL (plain http only to a loopback or private IP \
+                             address)",
+                });
+            }
+            Ok(Some(MirrorDirectory {
+                url,
+                token_file: PathBuf::from(token_file),
+            }))
+        }
+        (Some(_), None) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+            value: String::new(),
+            reason: "required with ESCUREL_MIRROR_DIRECTORY_URL",
+        }),
+        (None, Some(_)) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_DIRECTORY_URL",
+            value: String::new(),
+            reason: "required with ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+        }),
+    }
+}
+
+/// The identity directory of `cfg`, built (its token file checked: readable,
+/// not empty, mode 600).
+fn build_directory(
+    cfg: &MirrorConfig,
+) -> Result<Option<Arc<crate::store_directory::StoreDirectory>>, ConfigError> {
+    let Some(d) = cfg.directory.as_ref() else {
+        return Ok(None);
+    };
+    crate::store_directory::StoreDirectory::new(&d.url, &d.token_file)
+        .map(|dir| Some(Arc::new(dir)))
+        .map_err(|why| {
+            tracing::error!(target: "escurel", reason = %why, "the identity directory cannot be set up");
+            ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+                value: d.token_file.display().to_string(),
+                reason: "the token file cannot be read, is empty, or can be read by other users \
+                         (mode 600); see the log",
+            }
+        })
 }
 
 /// This deployment's instance id: read from the instance file, or made and
@@ -2952,6 +3027,10 @@ impl EscurelConfig {
         // Without `ESCUREL_MIRROR_*` the lane is left exactly as it was.
         let mirror = match self.mirror.as_ref() {
             Some(cfg) => Some(build_mirror(cfg, &tenant_dir, &self.tenant)?),
+            None => None,
+        };
+        let mirror_directory = match self.mirror.as_ref() {
+            Some(cfg) => build_directory(cfg)?,
             None => None,
         };
         let store: Arc<dyn LaneStore> = match mirror.as_ref() {
@@ -3592,6 +3671,7 @@ impl EscurelConfig {
                 .and(self.mirror.as_ref())
                 .and_then(|m| m.sync_every),
             mirror,
+            mirror_directory,
             verifier,
             signer: self.build_signer()?,
             bridge_mint: self.bridge_mint.clone(),
@@ -5645,6 +5725,7 @@ mod mirror_config_tests {
             instance_file: None,
             sync_every: None,
             settle: std::time::Duration::ZERO,
+            directory: None,
         };
         let mirror = build_mirror(&cfg, &dir.path().join("tenant"), "acme").unwrap();
         assert_eq!(mirror.remote().backend(), "graph");
@@ -5746,6 +5827,53 @@ mod mirror_config_tests {
         assert_eq!(
             refused_var(&with(&[("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "st ore")])),
             "ESCUREL_MIRROR_IDENTITY_NAMESPACE"
+        );
+    }
+
+    #[test]
+    fn the_identity_directory_needs_both_settings_and_a_near_or_https_url() {
+        let m = cfg_from(&FAKE).unwrap().mirror.unwrap();
+        assert!(m.directory.is_none());
+        let m = cfg_from(&with(&[
+            (
+                "ESCUREL_MIRROR_DIRECTORY_URL",
+                "https://members.example/ask",
+            ),
+            (
+                "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+                "/run/secrets/directory",
+            ),
+        ]))
+        .unwrap()
+        .mirror
+        .unwrap();
+        let d = m.directory.expect("a directory");
+        assert_eq!(d.url, "https://members.example/ask");
+        assert_eq!(d.token_file, PathBuf::from("/run/secrets/directory"));
+        assert!(
+            cfg_from(&with(&[
+                ("ESCUREL_MIRROR_DIRECTORY_URL", "http://10.0.0.7:8080/ask"),
+                ("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t"),
+            ]))
+            .is_ok()
+        );
+        assert_eq!(
+            refused_var(&with(&[
+                ("ESCUREL_MIRROR_DIRECTORY_URL", "http://members.example/ask"),
+                ("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t"),
+            ])),
+            "ESCUREL_MIRROR_DIRECTORY_URL"
+        );
+        assert_eq!(
+            refused_var(&with(&[(
+                "ESCUREL_MIRROR_DIRECTORY_URL",
+                "https://members.example/ask"
+            )])),
+            "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE"
+        );
+        assert_eq!(
+            refused_var(&with(&[("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t")])),
+            "ESCUREL_MIRROR_DIRECTORY_URL"
         );
     }
 

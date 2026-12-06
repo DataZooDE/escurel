@@ -45,6 +45,13 @@ struct Harness {
 }
 
 async fn start(codec: Option<Arc<dyn Codec>>) -> Harness {
+    start_with(codec, None).await
+}
+
+async fn start_with(
+    codec: Option<Arc<dyn Codec>>,
+    directory: Option<Arc<escurel_server::store_directory::StoreDirectory>>,
+) -> Harness {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     let scope = MirrorScope::new(["customer"]);
@@ -90,6 +97,7 @@ async fn start(codec: Option<Arc<dyn Codec>>) -> Harness {
         config_overrides: ConfigOverrides {
             indexer: Some(Arc::clone(&indexer)),
             mirror: Some(Arc::clone(&mirror)),
+            mirror_directory: directory,
             write_acl: Some(WriteAclMode::Enforce),
             ..Default::default()
         },
@@ -632,3 +640,186 @@ async fn a_reviewer_of_the_page_restores_it_and_nobody_else_does() {
 }
 
 // ---- the identity directory ---------------------------------------------------
+
+/// The questions a [`Directory`] was asked: the bearer and the body.
+type Asked = Arc<std::sync::Mutex<Vec<(Option<String>, Value)>>>;
+
+/// A local stand-in for the identity directory: answers each question from
+/// `members` (or with `status`, or with a body that is not an answer), and
+/// records what it was asked and with which bearer.
+#[derive(Clone, Default)]
+struct Directory {
+    members: Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
+    status: Arc<std::sync::Mutex<Option<u16>>>,
+    malformed: Arc<std::sync::atomic::AtomicBool>,
+    asked: Asked,
+}
+
+impl Directory {
+    async fn serve(&self) -> String {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        async fn answer(
+            State(d): State<Directory>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> (StatusCode, String) {
+            let bearer = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            d.asked.lock().unwrap().push((bearer, body.clone()));
+            if let Some(code) = *d.status.lock().unwrap() {
+                return (StatusCode::from_u16(code).unwrap(), String::new());
+            }
+            if d.malformed.load(std::sync::atomic::Ordering::SeqCst) {
+                return (StatusCode::OK, "{\"members\": [\"not a map\"]}".to_owned());
+            }
+            let known = d.members.lock().unwrap().clone();
+            let members: serde_json::Map<String, Value> = body["identities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|id| {
+                    let id = id.as_str().unwrap();
+                    known.get(id).map(|m| (id.to_owned(), json!(m)))
+                })
+                .collect();
+            (StatusCode::OK, json!({ "members": members }).to_string())
+        }
+        let app = axum::Router::new()
+            .route("/members", axum::routing::post(answer))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/members")
+    }
+
+    fn set(&self, id: &str, member: bool) {
+        self.members.lock().unwrap().insert(id.to_owned(), member);
+    }
+}
+
+/// With an identity directory configured, an edit nobody filed is accepted
+/// only when every editor is a member; a non-member's edit needs a member
+/// to file it first; a directory that cannot answer refuses (fail closed,
+/// retryable). The bearer comes from the token file and the question names
+/// the editors' canonical identities.
+#[tokio::test]
+async fn the_identity_directory_keeps_edits_of_non_members_from_direct_acceptance() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote
+        .edit(&remote_key(), customer("edited by a guest"), Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let id = h.store_proposals().await[0]["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+
+    // Not a member: refused, whatever the reviewer.
+    dir.set(ALICE, false);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editor_not_member"),
+        "{out}"
+    );
+    assert_eq!(out["issues"][0]["retryable"], json!(false), "{out}");
+    let (bearer, asked) = dir.asked.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(bearer.as_deref(), Some("Bearer directory-bearer"));
+    assert_eq!(asked, json!({ "identities": [ALICE] }));
+
+    // The directory down, answering nonsense, or leaving an editor out:
+    // refused as unavailable, retryable.
+    *dir.status.lock().unwrap() = Some(503);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+    assert_eq!(out["issues"][0]["retryable"], json!(true), "{out}");
+    *dir.status.lock().unwrap() = None;
+    dir.malformed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+    dir.malformed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    dir.members.lock().unwrap().clear();
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+
+    // A member files it under their own name; then another member accepts
+    // it, and the directory is not asked again.
+    let carol = h.member_of("user:carol", &["editors"], &["store:t1:carol"]);
+    let filed = h
+        .call(&carol, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(filed["ok"], json!(true), "{filed}");
+    let filed_id = filed["draft"]["draft_id"].as_str().unwrap().to_owned();
+    let asked_before = dir.asked.lock().unwrap().len();
+    *dir.status.lock().unwrap() = Some(503);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": filed_id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(dir.asked.lock().unwrap().len(), asked_before);
+    *dir.status.lock().unwrap() = None;
+
+    // A member's own edit is accepted directly by another member.
+    h.remote
+        .edit(&remote_key(), customer("edited by a member"), Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let id = h
+        .store_proposals()
+        .await
+        .into_iter()
+        .find(|d| d["status"] == json!("open"))
+        .unwrap()["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dir.set(ALICE, true);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("edited by a member"))
+    );
+}
