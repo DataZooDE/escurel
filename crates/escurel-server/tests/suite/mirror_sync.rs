@@ -45,6 +45,13 @@ struct Harness {
 }
 
 async fn start(codec: Option<Arc<dyn Codec>>) -> Harness {
+    start_with(codec, None).await
+}
+
+async fn start_with(
+    codec: Option<Arc<dyn Codec>>,
+    directory: Option<Arc<dyn escurel_server::store_directory::MembershipDirectory>>,
+) -> Harness {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     let scope = MirrorScope::new(["customer"]);
@@ -90,6 +97,7 @@ async fn start(codec: Option<Arc<dyn Codec>>) -> Harness {
         config_overrides: ConfigOverrides {
             indexer: Some(Arc::clone(&indexer)),
             mirror: Some(Arc::clone(&mirror)),
+            mirror_directory: directory,
             write_acl: Some(WriteAclMode::Enforce),
             ..Default::default()
         },
@@ -591,4 +599,488 @@ async fn a_reviewer_of_the_kind_rejects_a_new_object() {
     assert_eq!(out["ok"], json!(true), "{out}");
     assert_eq!(out["file_archived"], json!(true), "{out}");
     assert!(h.mirror.ledger_entry(NEW).unwrap().is_none());
+}
+
+/// Whoever may review a page may restore it (author decision): a member who
+/// may write the page restores it without the admin role; somebody who may
+/// not write it is refused (`forbidden`) and nothing is written.
+#[tokio::test]
+async fn a_reviewer_of_the_page_restores_it_and_nobody_else_does() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(&remote_key(), "no header\n", Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+
+    let outsider = h.member_of("user:outsider", &["staff"], &[]);
+    let out = h
+        .rpc(&outsider, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["error"]["data"]["code"], json!("forbidden"), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from_static(b"no header\n"),
+        "nothing written"
+    );
+
+    // The person who broke the file may restore it too: restoring is not an
+    // acceptance.
+    let auditor = h.member_of("user:auditor", &["auditors"], &[ALICE]);
+    let out = h
+        .call(&auditor, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["restored"], json!(true), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from(customer("one"))
+    );
+    let status = h.call(&admin, "store_status", json!({})).await;
+    assert_eq!(status["problems"], json!([]), "{status}");
+}
+
+// ---- the identity directory ---------------------------------------------------
+
+/// The questions a [`Directory`] was asked: the bearer and the body.
+type Asked = Arc<std::sync::Mutex<Vec<(Option<String>, Value)>>>;
+
+/// A local stand-in for the identity directory: answers each question from
+/// `members` (or with `status`, or with a body that is not an answer), and
+/// records what it was asked and with which bearer.
+#[derive(Clone, Default)]
+struct Directory {
+    members: Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
+    status: Arc<std::sync::Mutex<Option<u16>>>,
+    malformed: Arc<std::sync::atomic::AtomicBool>,
+    asked: Asked,
+}
+
+impl Directory {
+    async fn serve(&self) -> String {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        async fn answer(
+            State(d): State<Directory>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> (StatusCode, String) {
+            let bearer = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            d.asked.lock().unwrap().push((bearer, body.clone()));
+            if let Some(code) = *d.status.lock().unwrap() {
+                return (StatusCode::from_u16(code).unwrap(), String::new());
+            }
+            if d.malformed.load(std::sync::atomic::Ordering::SeqCst) {
+                return (StatusCode::OK, "{\"members\": [\"not a map\"]}".to_owned());
+            }
+            let known = d.members.lock().unwrap().clone();
+            let members: serde_json::Map<String, Value> = body["identities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|id| {
+                    let id = id.as_str().unwrap();
+                    known.get(id).map(|m| (id.to_owned(), json!(m)))
+                })
+                .collect();
+            (StatusCode::OK, json!({ "members": members }).to_string())
+        }
+        let app = axum::Router::new()
+            .route("/members", axum::routing::post(answer))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/members")
+    }
+
+    fn set(&self, id: &str, member: bool) {
+        self.members.lock().unwrap().insert(id.to_owned(), member);
+    }
+}
+
+/// With an identity directory configured, an edit nobody filed is accepted
+/// only when every editor is a member; a non-member's edit needs a member
+/// to file it first; a directory that cannot answer refuses (fail closed,
+/// retryable). The bearer comes from the token file and the question names
+/// the editors' canonical identities.
+#[tokio::test]
+async fn the_identity_directory_keeps_edits_of_non_members_from_direct_acceptance() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote
+        .edit(&remote_key(), customer("edited by a guest"), Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let id = h.store_proposals().await[0]["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+
+    // Not a member: refused, whatever the reviewer.
+    dir.set(ALICE, false);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editor_not_member"),
+        "{out}"
+    );
+    assert_eq!(out["issues"][0]["retryable"], json!(false), "{out}");
+    let (bearer, asked) = dir.asked.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(bearer.as_deref(), Some("Bearer directory-bearer"));
+    assert_eq!(asked, json!({ "identities": [ALICE] }));
+
+    // The directory down, answering nonsense, or leaving an editor out:
+    // refused as unavailable, retryable.
+    *dir.status.lock().unwrap() = Some(503);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+    assert_eq!(out["issues"][0]["retryable"], json!(true), "{out}");
+    // A redirect is not followed: the bearer goes to the configured URL only.
+    *dir.status.lock().unwrap() = Some(302);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+    *dir.status.lock().unwrap() = None;
+    dir.malformed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+    dir.malformed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    dir.members.lock().unwrap().clear();
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
+
+    // A member files it under their own name; then another member accepts
+    // it, and the directory is not asked again.
+    let carol = h.member_of("user:carol", &["editors"], &["store:t1:carol"]);
+    let filed = h
+        .call(&carol, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(filed["ok"], json!(true), "{filed}");
+    let filed_id = filed["draft"]["draft_id"].as_str().unwrap().to_owned();
+    let asked_before = dir.asked.lock().unwrap().len();
+    *dir.status.lock().unwrap() = Some(503);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": filed_id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(dir.asked.lock().unwrap().len(), asked_before);
+    *dir.status.lock().unwrap() = None;
+
+    // A member's own edit is accepted directly by another member.
+    h.remote
+        .edit(&remote_key(), customer("edited by a member"), Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let id = h
+        .store_proposals()
+        .await
+        .into_iter()
+        .find(|d| d["status"] == json!("open"))
+        .unwrap()["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dir.set(ALICE, true);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("edited by a member"))
+    );
+}
+
+/// A store proposal as the sync job files it, written straight into the
+/// draft table: `editors` named by the store, complete or not.
+async fn store_draft(h: &Harness, editors: &[&str], changeset: Option<&str>) -> String {
+    let draft = h
+        .indexer
+        .create_draft(escurel_index::drafts::NewDraft {
+            target_page_id: ACME.to_owned(),
+            content: customer("from the store"),
+            base_sha256: Some(escurel_index::drafts::content_hash(&customer("one"))),
+            author: "escurel:store".to_owned(),
+            origin: Some(escurel_index::drafts::ORIGIN_STORE.to_owned()),
+            editors: editors.iter().map(|e| (*e).to_owned()).collect(),
+            editors_complete: true,
+            changeset_id: changeset.map(str::to_owned),
+            ..escurel_index::drafts::NewDraft::default()
+        })
+        .await
+        .unwrap();
+    draft.draft_id
+}
+
+/// With a directory configured, a store proposal that names no editor at
+/// all is not accepted directly: nobody can be confirmed as a member.
+#[tokio::test]
+async fn a_store_proposal_naming_no_editor_is_refused_with_a_directory() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let id = store_draft(&h, &[], None).await;
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editors_incomplete"),
+        "{out}"
+    );
+    assert!(dir.asked.lock().unwrap().is_empty(), "nobody to ask about");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("one"))
+    );
+}
+
+/// An open store proposal is decided on its own: a changeset that holds one
+/// is neither promoted nor discarded as a whole. Decided alone, it no longer
+/// holds the changeset up, and a retry answers `already_decided`.
+#[tokio::test]
+async fn a_changeset_holding_a_store_proposal_is_refused_until_it_is_decided() {
+    let h = start(None).await;
+    h.write_one().await;
+    let store = store_draft(&h, &[ALICE], Some("cs-store")).await;
+    let member = h
+        .indexer
+        .create_draft(escurel_index::drafts::NewDraft {
+            target_page_id: NEW.to_owned(),
+            content: newco("from a run"),
+            base_sha256: Some(String::new()),
+            author: "user:writer".to_owned(),
+            changeset_id: Some("cs-store".to_owned()),
+            ..escurel_index::drafts::NewDraft::default()
+        })
+        .await
+        .unwrap();
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    for tool in ["promote_changeset", "discard_changeset"] {
+        let out = h
+            .call(
+                &bob,
+                tool,
+                json!({ "changeset_id": "cs-store", "reason": "no" }),
+            )
+            .await;
+        assert_eq!(
+            out["issues"][0]["code"],
+            json!("store_proposal_in_changeset"),
+            "{tool}: {out}"
+        );
+    }
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("one"))
+    );
+
+    // Decided alone, as the refusal suggests (recorded straight in the
+    // draft table: no store edit backs this proposal, and no tool puts a
+    // store proposal into a changeset): the changeset goes through.
+    assert!(
+        h.indexer
+            .close_draft(&store, "discarded", "user:bob", "not now")
+            .await
+            .unwrap()
+    );
+    let out = h
+        .call(
+            &bob,
+            "promote_changeset",
+            json!({ "changeset_id": "cs-store" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        h.indexer.read_page_markdown(NEW).await.unwrap(),
+        Some(newco("from a run")),
+        "{}",
+        member.draft_id
+    );
+    // A retry answers as for any decided changeset.
+    let out = h
+        .call(
+            &bob,
+            "promote_changeset",
+            json!({ "changeset_id": "cs-store" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["already_decided"], json!(true), "{out}");
+    let out = h
+        .call(
+            &bob,
+            "discard_changeset",
+            json!({ "changeset_id": "cs-store", "reason": "again" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["discarded"], json!(0), "{out}");
+}
+
+/// `store_seed` is an admin tool. Its answer says what was copied, and why
+/// nothing was when no copy is owed (`skipped`).
+#[tokio::test]
+async fn store_seed_answers_for_an_admin_only() {
+    let h = start(None).await;
+    let member = h.member("user:writer", None);
+    let refused = h.rpc(&member, "store_seed", json!({})).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    // A page that came into the working copy without a write (a folder
+    // claimed while the working copy was empty): the copy takes it over.
+    escurel_storage::sequenced::sequenced(ACME, h.indexer.update_page(ACME, &customer("one")))
+        .await
+        .unwrap();
+    let admin = h.admin();
+    let out = h.call(&admin, "store_seed", json!({})).await;
+    assert_eq!(out["finished"], json!(true), "{out}");
+    assert_eq!(out["copied"], json!([ACME]), "{out}");
+    assert_eq!(out["in_progress"], json!(false), "{out}");
+    assert!(out["skipped"].is_null(), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from(customer("one"))
+    );
+    let out = h.call(&admin, "store_seed", json!({})).await;
+    assert_eq!(out["finished"], json!(true), "{out}");
+    assert!(
+        out["skipped"]
+            .as_str()
+            .is_some_and(|w| w.contains("no first copy is owed")),
+        "{out}"
+    );
+}
+
+/// A machine token is never a reviewer: even one that may write the page
+/// may not restore it without the admin role.
+#[tokio::test]
+async fn a_machine_token_that_may_write_the_page_may_not_restore_it() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(&remote_key(), "no header\n", Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let agent = h
+        .process
+        .mint_token_narrowed(TENANT, "customer", &["editors"]);
+    let out = h
+        .rpc(&agent, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["error"]["data"]["code"], json!("forbidden"), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from_static(b"no header\n"),
+        "nothing written"
+    );
+}
+
+/// The recovery the refusal of a store proposal with no known editor
+/// names: a member files it under their own name, another member accepts
+/// it, and the directory is not asked.
+#[tokio::test]
+async fn an_editorless_store_proposal_is_accepted_once_a_member_files_it() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote
+        .edit(&remote_key(), customer("edited by nobody known"), None);
+    h.call(&admin, "store_sync", json!({})).await;
+    let proposal = h.store_proposals().await[0].clone();
+    assert_eq!(proposal["editors"], json!([]), "{proposal}");
+    let id = proposal["draft_id"].as_str().unwrap().to_owned();
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editors_incomplete"),
+        "{out}"
+    );
+    let carol = h.member_of("user:carol", &["editors"], &["store:t1:carol"]);
+    let filed = h
+        .call(&carol, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(filed["ok"], json!(true), "{filed}");
+    let filed_id = filed["draft"]["draft_id"].as_str().unwrap().to_owned();
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": filed_id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert!(dir.asked.lock().unwrap().is_empty(), "nobody to ask about");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("edited by nobody known"))
+    );
 }

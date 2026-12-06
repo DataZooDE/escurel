@@ -289,3 +289,11 @@ jobs:
 
       - name: cargo clippy --features s3,gcs
         run: scripts/check.sh clippy-features
+
+      # The remote store tests under the store clients' features (the
+      # `store-check` Graph / shared-drive paths compile only there). Here,
+      # not in `ci`: that job's target and memory budget are spent already.
+      - name: cargo test --features graph-store,drive-store (remote store suites)
+        run: scripts/check.sh test-store-features
+        env:
+          CARGO_BUILD_JOBS: "2"

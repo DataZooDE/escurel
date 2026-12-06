@@ -75,34 +75,20 @@ impl Mirror {
     /// The marker's newest version and what it says. `Ok(None)`: there is
     /// none. A marker that cannot be read as one counts as foreign.
     pub(crate) async fn read_marker(&self) -> Result<Option<(RemoteMeta, Marker)>, StoreError> {
-        let key = self.marker_key()?;
-        let Some(meta) = self.bounded(self.remote.stat(&key)).await? else {
-            return Ok(None);
-        };
-        // Anyone who can edit the folder can replace the marker: a large one
-        // is not read, and counts as foreign.
-        if meta.size.is_none_or(|n| n > MARKER_MAX_BYTES) {
-            return Ok(Some((
-                meta,
-                Marker {
-                    instance_id: "(marker too large or of unknown size)".to_owned(),
-                    generation: i64::MAX,
-                    claimed_ms: 0,
-                },
-            )));
-        }
-        let body = self
-            .bounded(self.remote.read_version(&meta.file, &meta.version))
-            .await?;
-        let marker = serde_json::from_slice::<Marker>(&body).unwrap_or(Marker {
-            instance_id: "(unreadable marker)".to_owned(),
-            generation: i64::MAX,
-            claimed_ms: 0,
-        });
-        Ok(Some((meta, marker)))
+        self.prober().read_marker().await
     }
 
-    fn marker_key(&self) -> Result<escurel_storage::Key, StoreError> {
+    /// The probe and the marker's reader over this mirror's store.
+    pub(crate) fn prober(&self) -> Prober<'_> {
+        Prober {
+            remote: self.remote.as_ref(),
+            tenant: &self.tenant,
+            timeout: self.options.remote_timeout,
+            hook: self.hook.as_ref(),
+        }
+    }
+
+    pub(crate) fn marker_key(&self) -> Result<escurel_storage::Key, StoreError> {
         escurel_storage::Key::new(self.tenant.clone(), MARKER_PATH)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
     }
@@ -130,7 +116,10 @@ impl Mirror {
         Bytes::from(serde_json::to_vec_pretty(&marker).unwrap_or_default())
     }
 
-    /// Record a claimed marker in the store row and in memory.
+    /// Record a claimed marker in the store row and in memory. Only the
+    /// claim's fields change, in the row as it is now (`row` only when there
+    /// is none): a copy or a sync run that wrote the row meanwhile keeps
+    /// what it wrote.
     fn record_claim(
         &self,
         row: Option<StoreRow>,
@@ -138,7 +127,7 @@ impl Mirror {
         generation: i64,
         meta: &RemoteMeta,
     ) -> Result<(), MirrorError> {
-        let mut row = row.unwrap_or_default();
+        let mut row = self.db.store_get()?.or(row).unwrap_or_default();
         row.target = self.remote.target();
         instance_id.clone_into(&mut row.instance_id);
         row.generation = generation;
@@ -186,10 +175,36 @@ impl Mirror {
     /// does not honour conditional writes, or one that is unreachable at a
     /// first start (no ledger yet).
     pub async fn start(&self) -> Result<StartReport, MirrorError> {
+        self.start_with(None).await
+    }
+
+    /// [`Self::start`] that also looks at the working copy: a first start
+    /// with an empty folder and mirrored pages in the working copy claims
+    /// the folder for a first copy of those pages ([`Self::seed`], run by
+    /// the caller afterwards); the mirror stays [`Access::Seeding`] until
+    /// the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`]; also when the working copy cannot list its pages.
+    pub async fn start_with_working_copy(
+        &self,
+        wc: &dyn WorkingCopy,
+    ) -> Result<StartReport, MirrorError> {
+        self.start_with(Some(wc)).await
+    }
+
+    pub(crate) async fn start_with(
+        &self,
+        wc: Option<&dyn WorkingCopy>,
+    ) -> Result<StartReport, MirrorError> {
         let instance_id = self.instance_id()?;
         let target = self.remote.target();
         let row = self.db.store_get()?;
-        let has_ledger = row.is_some() || !self.db.ledger_all()?.is_empty();
+        // A row that records no claim holds only the intent of a first copy
+        // (written before the marker is created): still a first start.
+        let has_ledger = row.as_ref().is_some_and(|r| r.marker_id.is_some())
+            || !self.db.ledger_all()?.is_empty();
         if let Some(r) = &row
             && r.target != target
         {
@@ -251,22 +266,47 @@ impl Mirror {
                     .filter(|e| e.path.as_deref().is_some_and(|p| !own_path(p)))
                     .count();
                 if foreign > 0 {
+                    // Adopted or emptied, not copied into.
+                    self.clear_seed_intent()?;
                     let access = Access::Unclaimed(format!(
                         "the folder holds {foreign} file(s); adopt it or empty it"
                     ));
                     self.set_access(access.clone());
                     return Ok(StartReport { access, notices });
                 }
+                // Pages the working copy holds already are copied into the
+                // empty folder before anything changes. The intent is
+                // recorded before the marker is created, so a crash or a lost
+                // reply between creating and recording still copies them.
+                let row = self.seed_intent(row, wc).await?;
+                let pages = row
+                    .as_ref()
+                    .filter(|r| r.seeding)
+                    .map_or(0, |r| r.seed_total);
                 let key = self.marker_key()?;
                 match self
                     .bounded(self.remote.create(&key, Self::marker_body(&instance_id, 1)))
                     .await
                 {
                     Ok(meta) => {
+                        self.step(MirrorStep::MarkerCreated).await;
                         self.record_claim(row, &instance_id, 1, &meta)?;
+                        if pages == 0 && wc.is_some() {
+                            // Claimed empty with nothing to copy: no copy is
+                            // owed later either.
+                            self.settle_seed()?;
+                        }
                         self.step(MirrorStep::MarkerClaimed).await;
+                        if pages > 0 {
+                            notices.push(format!(
+                                "the folder is empty: {pages} page(s) of the working copy are \
+                                 copied to it before changes are accepted"
+                            ));
+                        }
                     }
                     Err(StoreError::Changed(_)) => {
+                        // Not ours: no copy is owed to that folder.
+                        self.clear_seed_intent()?;
                         return Err(refused(
                             "another deployment claimed the folder at the same time",
                         ));
@@ -287,6 +327,15 @@ impl Mirror {
                     .max(row.as_ref().map_or(0, |r| r.generation))
                     .saturating_add(1);
                 let adopting = row.as_ref().is_some_and(|r| r.adopting);
+                // A claim that was never recorded (a crash or a lost reply
+                // right after the marker was created): a first copy is owed
+                // when the working copy holds pages, also when its intent was
+                // not recorded either.
+                let row = if has_ledger {
+                    row
+                } else {
+                    self.seed_intent(row, wc).await?
+                };
                 match self
                     .claim_marker(row, &meta, &instance_id, generation)
                     .await
@@ -313,6 +362,9 @@ impl Mirror {
                 }
             }
             Some((_, marker)) => {
+                if !has_ledger {
+                    self.clear_seed_intent()?;
+                }
                 let access = Access::NotOwner(format!(
                     "the folder is owned by another deployment (generation {})",
                     marker.generation
@@ -333,12 +385,12 @@ impl Mirror {
         }
         match probed {
             Ok(()) => {
-                self.set_access(Access::Writable);
+                // A first copy that has not finished keeps every change
+                // refused until it has.
+                let access = self.settled_access()?;
+                self.set_access(access.clone());
                 self.note_reachable();
-                Ok(StartReport {
-                    access: Access::Writable,
-                    notices,
-                })
+                Ok(StartReport { access, notices })
             }
             Err(e @ StoreError::Unavailable(_)) => {
                 let access = Access::Unavailable {
@@ -353,81 +405,66 @@ impl Mirror {
         }
     }
 
+    /// Record that no first copy is owed any more.
+    pub(crate) fn settle_seed(&self) -> Result<(), MirrorError> {
+        if let Some(mut r) = self.db.store_get()?.filter(|r| !r.seed_settled) {
+            r.seed_settled = true;
+            self.db.store_put(&r)?;
+        }
+        Ok(())
+    }
+
+    /// Forget the intent of a first copy that no claim was recorded for (a
+    /// first start that found the folder someone else's, or not empty).
+    pub(crate) fn clear_seed_intent(&self) -> Result<(), MirrorError> {
+        if let Some(mut r) = self
+            .db
+            .store_get()?
+            .filter(|r| r.marker_id.is_none() && r.seeding)
+        {
+            r.seeding = false;
+            r.seed_total = 0;
+            r.seed_stopped = None;
+            self.db.store_put(&r)?;
+        }
+        Ok(())
+    }
+
+    /// At a first start: when the working copy holds mirrored pages, the
+    /// intent of a first copy (`seeding`, their number), written to the store
+    /// row now and answered for the claim to keep. `row` unchanged without a
+    /// working copy or pages, or when it records the intent already.
+    async fn seed_intent(
+        &self,
+        row: Option<StoreRow>,
+        wc: Option<&dyn WorkingCopy>,
+    ) -> Result<Option<StoreRow>, MirrorError> {
+        if row.as_ref().is_some_and(|r| r.seeding) {
+            return Ok(row);
+        }
+        let pages = match wc {
+            Some(wc) => self.seed_pages(wc).await?.len(),
+            None => 0,
+        };
+        if pages == 0 {
+            return Ok(row);
+        }
+        let intent = StoreRow {
+            target: self.remote.target(),
+            seeding: true,
+            seed_total: i64::try_from(pages).unwrap_or(i64::MAX),
+            seed_stopped: None,
+            ..row.unwrap_or_default()
+        };
+        self.db.store_put(&intent)?;
+        Ok(Some(intent))
+    }
+
     /// Write, read, replace if unchanged, be refused when changed, move and
     /// delete a test file in [`PROBE_FOLDER`]. Leftovers of an earlier probe
     /// (a process killed mid-probe) are removed first.
     async fn probe(&self, notices: &mut Vec<String>) -> Result<(), StoreError> {
-        let listing = self.bounded(self.remote.list_folder()).await?;
-        for left in listing.iter().filter(|e| {
-            e.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with(&format!("{PROBE_FOLDER}/")))
-        }) {
-            let key = self.key_or_io(left.path.as_deref().unwrap_or_default())?;
-            if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
-                match self
-                    .bounded(self.remote.delete(&meta.file, &meta.version))
-                    .await
-                {
-                    Ok(()) | Err(StoreError::NotFound(_) | StoreError::Changed(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                notices.push(format!(
-                    "removed a test file of an earlier start: {}",
-                    key.path()
-                ));
-            }
-        }
-        let n = format!("{}-{}", now_ms(), std::process::id());
-        let key = self.key_or_io(&format!("{PROBE_FOLDER}/probe-{n}.txt"))?;
-        let moved = self.key_or_io(&format!("{PROBE_FOLDER}/moved-{n}.txt"))?;
-        let created = self
-            .bounded(self.remote.create(&key, Bytes::from_static(b"probe 1\n")))
-            .await?;
-        self.step(MirrorStep::ProbeCreated).await;
-        let read = self.bounded(self.remote.read(&created.file)).await?;
-        if read.body != Bytes::from_static(b"probe 1\n") {
-            return Err(probe_failed("the test file reads back other bytes"));
-        }
-        let second = self
-            .bounded(self.remote.replace(
-                &created.file,
-                Bytes::from_static(b"probe 2\n"),
-                &created.version,
-            ))
-            .await?;
-        match self
-            .bounded(self.remote.replace(
-                &created.file,
-                Bytes::from_static(b"probe 3\n"),
-                &created.version,
-            ))
-            .await
-        {
-            Err(StoreError::Changed(_)) => {}
-            Ok(_) | Err(StoreError::Slipped { .. }) => {
-                return Err(probe_failed(
-                    "the store applied a write conditional on an old version",
-                ));
-            }
-            Err(e) => return Err(e),
-        }
-        self.bounded(self.remote.rename(&second.file, &moved))
-            .await?;
-        let head = self
-            .bounded(self.remote.stat(&moved))
-            .await?
-            .ok_or_else(|| probe_failed("the moved test file is not at its new path"))?;
-        if head.file.id != created.file.id {
-            return Err(probe_failed("a move by id gave the file another id"));
-        }
-        let file = RemoteRef {
-            key: moved,
-            id: head.file.id.clone(),
-        };
-        self.bounded(self.remote.delete(&file, &head.version))
-            .await?;
-        Ok(())
+        Ok(self.prober().probe(notices, true).await?)
     }
 
     fn key_or_io(&self, path: &str) -> Result<escurel_storage::Key, StoreError> {
@@ -533,7 +570,16 @@ impl Mirror {
     ///
     /// The marker cannot be read or written, or the probe fails.
     pub async fn take_over(&self) -> Result<StartReport, MirrorError> {
+        // Never while a copy or a sync run writes the store row.
+        let Ok(_running) = self.sync_running.try_lock() else {
+            return Err(refused(
+                "a sync run or a copy is in progress; try again shortly",
+            ));
+        };
         let instance_id = self.instance_id()?;
+        // A copy intent no claim was recorded for was meant for an empty
+        // folder at a first start, not for the folder taken over.
+        self.clear_seed_intent()?;
         let row = self.db.store_get()?;
         let target = self.remote.target();
         if let Some(r) = &row
@@ -570,12 +616,10 @@ impl Mirror {
         tracing::warn!(generation, marker_version = %claimed.version, "mirror: took over the remote folder");
         let mut notices = vec![format!("took over the folder (generation {generation})")];
         self.probe(&mut notices).await.map_err(MirrorError::Store)?;
-        self.set_access(Access::Writable);
+        let access = self.settled_access()?;
+        self.set_access(access.clone());
         self.note_reachable();
-        Ok(StartReport {
-            access: Access::Writable,
-            notices,
-        })
+        Ok(StartReport { access, notices })
     }
 
     /// Attach a folder that already holds files: the start conditions are
@@ -595,12 +639,20 @@ impl Mirror {
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
     ) -> Result<crate::SyncReport, MirrorError> {
+        let Ok(_running) = self.sync_running.try_lock() else {
+            return Err(refused(
+                "a sync run or a copy is in progress; try again shortly",
+            ));
+        };
         let instance_id = self.instance_id()?;
-        // A first start, or an adoption that did not finish (resumed: the
-        // files already taken in are skipped).
+        // A first start (a row that records no claim holds at most the
+        // intent of a first copy, as for `start`), or an adoption that did
+        // not finish (resumed: the files already taken in are skipped).
         let row = self.db.store_get()?;
         let resuming = row.as_ref().is_some_and(|r| r.adopting);
-        if !resuming && (row.is_some() || !self.db.ledger_all()?.is_empty()) {
+        let first =
+            row.as_ref().is_none_or(|r| r.marker_id.is_none()) && self.db.ledger_all()?.is_empty();
+        if !resuming && !first {
             return Err(refused(
                 "this mirror has a ledger already; adopting is for a first start",
             ));
@@ -632,6 +684,12 @@ impl Mirror {
         // the mirror read only, and `adopt` runs again.
         let mut started = self.db.store_get()?.unwrap_or_default();
         started.adopting = true;
+        // An adopted folder is taken in, not copied into: the intent of a
+        // first copy ends with the claim the adoption records, not before
+        // (a refused adoption keeps it).
+        started.seeding = false;
+        started.seed_total = 0;
+        started.seed_stopped = None;
         self.db.store_put(&started)?;
         self.set_access(Access::Unclaimed("the folder is being adopted".to_owned()));
         let mut notices = Vec::new();
@@ -754,6 +812,7 @@ impl Mirror {
         }
         let mut row = self.db.store_get()?.unwrap_or_default();
         row.adopting = false;
+        row.seed_settled = true;
         row.change_token = Some(token);
         row.last_sync_ms = Some(now_ms());
         row.last_report = serde_json::to_string(&report).ok();
@@ -830,6 +889,218 @@ impl Mirror {
             return Err(refused("a write is still unfinished; try again shortly"));
         }
         Ok(())
+    }
+}
+
+/// The start probe and the marker's reader over a remote store, without a
+/// mirror (the start check uses it, and so does the check of a folder before
+/// a deployment switches to it, [`crate::check_folder`]).
+pub(crate) struct Prober<'a> {
+    pub(crate) remote: &'a dyn escurel_storage::RemoteStore,
+    pub(crate) tenant: &'a str,
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) hook: Option<&'a crate::StepHook>,
+}
+
+impl Prober<'_> {
+    async fn bounded<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Unavailable(format!(
+                "remote store did not answer within {:?}",
+                self.timeout
+            ))),
+        }
+    }
+
+    fn key(&self, path: &str) -> Result<escurel_storage::Key, StoreError> {
+        escurel_storage::Key::new(self.tenant.to_owned(), path.to_owned())
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// The marker's newest version and what it says. `Ok(None)`: there is
+    /// none. A marker that cannot be read as one counts as foreign.
+    pub(crate) async fn read_marker(&self) -> Result<Option<(RemoteMeta, Marker)>, StoreError> {
+        let key = self.key(MARKER_PATH)?;
+        let Some(meta) = self.bounded(self.remote.stat(&key)).await? else {
+            return Ok(None);
+        };
+        // Anyone who can edit the folder can replace the marker: a large one
+        // is not read, and counts as foreign.
+        if meta.size.is_none_or(|n| n > MARKER_MAX_BYTES) {
+            return Ok(Some((
+                meta,
+                Marker {
+                    instance_id: "(marker too large or of unknown size)".to_owned(),
+                    generation: i64::MAX,
+                    claimed_ms: 0,
+                },
+            )));
+        }
+        let body = self
+            .bounded(self.remote.read_version(&meta.file, &meta.version))
+            .await?;
+        let marker = serde_json::from_slice::<Marker>(&body).unwrap_or(Marker {
+            instance_id: "(unreadable marker)".to_owned(),
+            generation: i64::MAX,
+            claimed_ms: 0,
+        });
+        Ok(Some((meta, marker)))
+    }
+
+    /// Write, read, replace if unchanged, be refused when changed, move and
+    /// delete a test file in [`PROBE_FOLDER`], under a random name. With
+    /// `clean_leftovers`, leftovers of an earlier probe (a process killed
+    /// mid-probe) are removed first (the start check: the folder is ours);
+    /// without it, a probe that fails part-way removes only the file it
+    /// created itself, recognised by its id (a check of a folder that may be
+    /// another deployment's).
+    pub(crate) async fn probe(
+        &self,
+        notices: &mut Vec<String>,
+        clean_leftovers: bool,
+    ) -> Result<(), ProbeError> {
+        if clean_leftovers {
+            let listing = self.bounded(self.remote.list_folder()).await?;
+            for left in listing.iter().filter(|e| {
+                e.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&format!("{PROBE_FOLDER}/")))
+            }) {
+                let key = self.key(left.path.as_deref().unwrap_or_default())?;
+                if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
+                    match self
+                        .bounded(self.remote.delete(&meta.file, &meta.version))
+                        .await
+                    {
+                        Ok(()) | Err(StoreError::NotFound(_) | StoreError::Changed(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    notices.push(format!(
+                        "removed a test file of an earlier start: {}",
+                        key.path()
+                    ));
+                }
+            }
+        }
+        let n = format!("{}-{:016x}", now_ms(), rand::random::<u64>());
+        let key = self.key(&format!("{PROBE_FOLDER}/probe-{n}.txt"))?;
+        let moved = self.key(&format!("{PROBE_FOLDER}/moved-{n}.txt"))?;
+        let mut created = None;
+        let probed = self.probe_file(&key, &moved, &mut created).await;
+        if probed.is_err()
+            && !clean_leftovers
+            && let Some(id) = created
+        {
+            for at in [&key, &moved] {
+                self.remove_if_ours(at, &id).await;
+            }
+        }
+        probed
+    }
+
+    /// The probe's steps; `created` gets the id of the test file as soon as
+    /// it exists.
+    async fn probe_file(
+        &self,
+        key: &escurel_storage::Key,
+        moved: &escurel_storage::Key,
+        created_id: &mut Option<String>,
+    ) -> Result<(), ProbeError> {
+        let created = self
+            .bounded(self.remote.create(key, Bytes::from_static(b"probe 1\n")))
+            .await?;
+        *created_id = Some(created.file.id.clone());
+        if let Some(hook) = self.hook {
+            hook(MirrorStep::ProbeCreated).await;
+        }
+        let read = self.bounded(self.remote.read(&created.file)).await?;
+        if read.body != Bytes::from_static(b"probe 1\n") {
+            return Err(ProbeError::Behaviour(
+                "the test file reads back other bytes",
+            ));
+        }
+        let second = self
+            .bounded(self.remote.replace(
+                &created.file,
+                Bytes::from_static(b"probe 2\n"),
+                &created.version,
+            ))
+            .await?;
+        match self
+            .bounded(self.remote.replace(
+                &created.file,
+                Bytes::from_static(b"probe 3\n"),
+                &created.version,
+            ))
+            .await
+        {
+            Err(StoreError::Changed(_)) => {}
+            Ok(_) | Err(StoreError::Slipped { .. }) => {
+                return Err(ProbeError::Behaviour(
+                    "the store applied a write conditional on an old version",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.bounded(self.remote.rename(&second.file, moved))
+            .await?;
+        let head = self
+            .bounded(self.remote.stat(moved))
+            .await?
+            .ok_or(ProbeError::Behaviour(
+                "the moved test file is not at its new path",
+            ))?;
+        if head.file.id != created.file.id {
+            return Err(ProbeError::Behaviour(
+                "a move by id gave the file another id",
+            ));
+        }
+        let file = RemoteRef {
+            key: moved.clone(),
+            id: head.file.id.clone(),
+        };
+        self.bounded(self.remote.delete(&file, &head.version))
+            .await?;
+        Ok(())
+    }
+
+    /// Delete the file at `key` when it is the one with id `id`; failures
+    /// are ignored.
+    async fn remove_if_ours(&self, key: &escurel_storage::Key, id: &str) {
+        if let Ok(Some(meta)) = self.bounded(self.remote.stat(key)).await
+            && meta.file.id == id
+        {
+            let _ = self
+                .bounded(self.remote.delete(&meta.file, &meta.version))
+                .await;
+        }
+    }
+}
+
+/// Why the probe failed: the store failed a call, or it answered in a way
+/// the mirror cannot work with.
+#[derive(Debug)]
+pub(crate) enum ProbeError {
+    Store(StoreError),
+    Behaviour(&'static str),
+}
+
+impl From<StoreError> for ProbeError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<ProbeError> for StoreError {
+    fn from(e: ProbeError) -> Self {
+        match e {
+            ProbeError::Store(e) => e,
+            ProbeError::Behaviour(why) => probe_failed(why),
+        }
     }
 }
 

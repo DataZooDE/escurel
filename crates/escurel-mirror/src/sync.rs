@@ -145,6 +145,10 @@ pub struct StoreStatus {
     /// Writes whose outcome recovery still has to settle.
     pub pending_writes: usize,
     pub in_step: usize,
+    /// The first copy of the working copy's pages into the folder, while
+    /// it has not finished.
+    #[serde(default)]
+    pub seeding: Option<crate::SeedProgress>,
 }
 
 /// The newest entry per file id, in first-seen order.
@@ -382,6 +386,39 @@ impl Mirror {
             });
         };
         let mut report = SyncReport::default();
+        // A first copy into the folder that has not finished: this run
+        // resumes it instead of syncing (the next run syncs).
+        if self.db.store_get()?.is_some_and(|r| r.seeding)
+            && !matches!(
+                self.access(),
+                Access::Detached | Access::NotOwner(_) | Access::Unclaimed(_)
+            )
+        {
+            if matches!(self.access(), Access::Unavailable { claimed: false, .. }) {
+                let started = self.start_with(Some(wc)).await?;
+                report.notices.extend(started.notices);
+                if !matches!(started.access, Access::Seeding { .. } | Access::Writable) {
+                    report.notices.push(format!(
+                        "not synced: {}",
+                        started.access.reason().unwrap_or_default()
+                    ));
+                    return Ok(report);
+                }
+            }
+            let seeded = self.seed_locked(wc, gate).await?;
+            report.notices.push(match &seeded.stopped {
+                Some(why) => format!(
+                    "not synced: the copy of the pages to the remote store stopped at {} of {}: \
+                     {why}",
+                    seeded.done, seeded.total
+                ),
+                None => format!(
+                    "not synced: copied the pages to the remote store ({} of {})",
+                    seeded.done, seeded.total
+                ),
+            });
+            return Ok(report);
+        }
         match self.access() {
             Access::Detached => {
                 return Err(MirrorError::StartRefused(
@@ -392,9 +429,16 @@ impl Mirror {
                 report.notices.push(format!("not synced: {why}"));
                 return Ok(report);
             }
+            access @ Access::Seeding { .. } => {
+                report.notices.push(format!(
+                    "not synced: {}",
+                    access.reason().unwrap_or_default()
+                ));
+                return Ok(report);
+            }
             Access::Unavailable { claimed: false, .. } => {
                 // Down at the start: the whole start check, now.
-                let started = self.start().await?;
+                let started = self.start_with(Some(wc)).await?;
                 if started.access != Access::Writable {
                     report.notices.extend(started.notices);
                     report
@@ -1077,6 +1121,10 @@ impl Mirror {
                 .iter()
                 .filter(|r| r.state == FileState::InStep)
                 .count(),
+            seeding: store
+                .as_ref()
+                .filter(|s| s.seeding)
+                .map(|s| crate::seed::seed_progress(s, ledger.len())),
         })
     }
 

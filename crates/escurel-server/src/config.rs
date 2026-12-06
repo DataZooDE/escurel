@@ -744,6 +744,17 @@ pub struct MirrorConfig {
     /// How long a direct edit stands still before it is filed
     /// (`ESCUREL_MIRROR_SETTLE_SECS`, default 300).
     pub settle: std::time::Duration,
+    /// The identity directory asked before a store proposal nobody filed is
+    /// accepted (`ESCUREL_MIRROR_DIRECTORY_URL` and
+    /// `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`, both or neither).
+    pub directory: Option<MirrorDirectory>,
+}
+
+/// `ESCUREL_MIRROR_DIRECTORY_*` ([`crate::store_directory`]).
+#[derive(Debug, Clone)]
+pub struct MirrorDirectory {
+    pub url: String,
+    pub token_file: PathBuf,
 }
 
 /// Which remote store client the mirror uses (`ESCUREL_MIRROR_REMOTE`).
@@ -809,7 +820,7 @@ pub struct GraphRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 10] = [
+pub const MIRROR_HOLD_STEPS: [&str; 12] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
@@ -820,6 +831,8 @@ pub const MIRROR_HOLD_STEPS: [&str; 10] = [
     "sync-noted",
     "marker-claimed",
     "probe-created",
+    "marker-created",
+    "seed-created",
 ];
 
 /// Resolved, validated configuration for the server binary.
@@ -2144,6 +2157,97 @@ fn build_mirror(
     }
 }
 
+/// The remote store client of `cfg` for `tenant`, without a mirror: no
+/// ledger is opened and nothing is claimed (`escurel-server store-check`).
+///
+/// # Errors
+///
+/// The client cannot be built (a key file, a build without the client).
+pub fn mirror_remote_client(
+    cfg: &MirrorConfig,
+    tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    match &cfg.remote {
+        MirrorRemote::Fake { dir, .. } => {
+            escurel_storage::remote::fake::FakeRemoteStore::open_dir(dir.clone())
+                .map(|r| Arc::new(r) as Arc<dyn escurel_storage::RemoteStore>)
+                .map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_FAKE_DIR",
+                    value: dir.display().to_string(),
+                    reason: "the fake remote store directory cannot be opened",
+                })
+        }
+        MirrorRemote::Graph(graph) => graph_remote_client(cfg, graph, tenant),
+        MirrorRemote::Drive { .. } => drive_remote_client(cfg),
+    }
+}
+
+#[cfg(feature = "graph-store")]
+fn graph_remote_client(
+    cfg: &MirrorConfig,
+    graph: &GraphRemote,
+    tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Ok(Arc::new(graph_client(cfg, graph, tenant)?.0))
+}
+
+#[cfg(not(feature = "graph-store"))]
+fn graph_remote_client(
+    _cfg: &MirrorConfig,
+    _graph: &GraphRemote,
+    _tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+    })
+}
+
+#[cfg(feature = "drive-store")]
+fn drive_remote_client(
+    cfg: &MirrorConfig,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Ok(Arc::new(drive_client(cfg)?))
+}
+
+#[cfg(not(feature = "drive-store"))]
+fn drive_remote_client(
+    _cfg: &MirrorConfig,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason: "this build has no shared drive client (build feature `drive-store`)",
+    })
+}
+
+/// This deployment's instance id as `escurel-server store-check` sees it:
+/// read from `ESCUREL_MIRROR_INSTANCE_FILE` (or `<data_dir>/mirror-instance-id`),
+/// never made. `Ok(None)`: no file (or an empty one), so no instance yet.
+///
+/// # Errors
+///
+/// The file exists but cannot be read.
+pub fn mirror_instance_id_if_any(
+    cfg: &MirrorConfig,
+    data_dir: &std::path::Path,
+) -> Result<Option<String>, ConfigError> {
+    let path = cfg
+        .instance_file
+        .clone()
+        .unwrap_or_else(|| data_dir.join("mirror-instance-id"));
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(Some(raw.trim().to_owned()).filter(|id| !id.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_INSTANCE_FILE",
+            value: path.display().to_string(),
+            reason: "the instance id file cannot be read",
+        }),
+    }
+}
+
 /// The mirror of `tenant` over the Graph client. Signs in on first use, not
 /// here: an unreachable store does not stop the start.
 #[cfg(feature = "graph-store")]
@@ -2154,33 +2258,12 @@ fn graph_mirror(
     tenant: &str,
     scope: escurel_mirror::MirrorScope,
 ) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
-    use escurel_storage::remote::graph::{GraphCredentials, GraphStore, GraphStoreConfig};
     let refuse = |reason: &'static str| ConfigError::InvalidValue {
         var: "ESCUREL_MIRROR_REMOTE",
         value: "graph".to_owned(),
         reason,
     };
-    let folder = graph.folder.replace("{tenant}", tenant);
-    let mut store = GraphStoreConfig::new(
-        GraphCredentials {
-            tenant_id: graph.tenant_id.clone(),
-            client_id: graph.client_id.clone(),
-            certificate_file: graph.certificate_file.clone(),
-            private_key_file: graph.private_key_file.clone(),
-            client_secret_file: graph.client_secret_file.clone(),
-        },
-        graph.drive_id.clone(),
-        folder.clone(),
-    );
-    if let Some(url) = &graph.graph_url {
-        store.graph_url = url.clone();
-    }
-    if let Some(url) = &graph.login_url {
-        store.login_url = url.clone();
-    }
-    store.identity_namespace = cfg.identity_namespace.clone();
-    store.max_read_bytes = cfg.max_file_bytes;
-    let remote = GraphStore::new(store).map_err(|_| refuse("the Graph client cannot be built"))?;
+    let (remote, folder) = graph_client(cfg, graph, tenant)?;
     let mirror = escurel_mirror::Mirror::open(
         tenant_dir,
         tenant,
@@ -2210,6 +2293,44 @@ fn graph_mirror(
     Ok(Arc::new(mirror))
 }
 
+/// The Graph client of `cfg` for `tenant`, and its folder. Signs in on
+/// first use, not here.
+#[cfg(feature = "graph-store")]
+fn graph_client(
+    cfg: &MirrorConfig,
+    graph: &GraphRemote,
+    tenant: &str,
+) -> Result<(escurel_storage::remote::graph::GraphStore, String), ConfigError> {
+    use escurel_storage::remote::graph::{GraphCredentials, GraphStore, GraphStoreConfig};
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason,
+    };
+    let folder = graph.folder.replace("{tenant}", tenant);
+    let mut store = GraphStoreConfig::new(
+        GraphCredentials {
+            tenant_id: graph.tenant_id.clone(),
+            client_id: graph.client_id.clone(),
+            certificate_file: graph.certificate_file.clone(),
+            private_key_file: graph.private_key_file.clone(),
+            client_secret_file: graph.client_secret_file.clone(),
+        },
+        graph.drive_id.clone(),
+        folder.clone(),
+    );
+    if let Some(url) = &graph.graph_url {
+        store.graph_url = url.clone();
+    }
+    if let Some(url) = &graph.login_url {
+        store.login_url = url.clone();
+    }
+    store.identity_namespace = cfg.identity_namespace.clone();
+    store.max_read_bytes = cfg.max_file_bytes;
+    let remote = GraphStore::new(store).map_err(|_| refuse("the Graph client cannot be built"))?;
+    Ok((remote, folder))
+}
+
 /// Refused at configuration already ([`graph_remote`]).
 #[cfg(not(feature = "graph-store"))]
 fn graph_mirror(
@@ -2235,12 +2356,10 @@ fn build_drive_mirror(
     scope: escurel_mirror::MirrorScope,
 ) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
     use escurel_mirror::{FencedFieldsCodec, Mirror, MirrorOptions};
-    use escurel_storage::remote::drive::{DriveConfig, DriveStore};
     let MirrorRemote::Drive {
         drive_id,
         folder_id,
-        key_file,
-        api_base,
+        ..
     } = &cfg.remote
     else {
         unreachable!("called for the drive remote only");
@@ -2250,22 +2369,7 @@ fn build_drive_mirror(
         value: "drive".to_owned(),
         reason,
     };
-    let namespace = cfg
-        .identity_namespace
-        .clone()
-        .ok_or_else(|| refuse("needs ESCUREL_MIRROR_IDENTITY_NAMESPACE"))?;
-    let mut drive = DriveConfig::new(drive_id, folder_id, key_file, namespace);
-    drive.service_editor.clone_from(&cfg.service_editor);
-    if let Some(base) = api_base {
-        drive.api_base = base.trim_end_matches('/').to_owned();
-    }
-    let store = DriveStore::open(drive).map_err(|e| {
-        // The error names the file and what is wrong with it, never its content.
-        tracing::error!(target: "escurel", error = %e, "the shared drive client cannot be set up");
-        refuse(
-            "the shared drive client cannot be set up (key file, identity namespace or service              editor; see the log)",
-        )
-    })?;
+    let store = drive_client(cfg)?;
     let service_editor = store.service_editor().to_owned();
     let mirror = Mirror::open(
         tenant_dir,
@@ -2295,6 +2399,47 @@ fn build_drive_mirror(
         "mirroring pages to a shared drive"
     );
     Ok(Arc::new(mirror))
+}
+
+/// The shared drive client of `cfg` (`ESCUREL_MIRROR_REMOTE=drive`). Signs in
+/// on first use, not here.
+#[cfg(feature = "drive-store")]
+fn drive_client(
+    cfg: &MirrorConfig,
+) -> Result<escurel_storage::remote::drive::DriveStore, ConfigError> {
+    use escurel_storage::remote::drive::{DriveConfig, DriveStore};
+    let MirrorRemote::Drive {
+        drive_id,
+        folder_id,
+        key_file,
+        api_base,
+    } = &cfg.remote
+    else {
+        unreachable!("called for the drive remote only");
+    };
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason,
+    };
+    let namespace = cfg
+        .identity_namespace
+        .clone()
+        .ok_or_else(|| refuse("needs ESCUREL_MIRROR_IDENTITY_NAMESPACE"))?;
+    let mut drive = DriveConfig::new(drive_id, folder_id, key_file, namespace);
+    drive.service_editor.clone_from(&cfg.service_editor);
+    if let Some(base) = api_base {
+        drive.api_base = base.trim_end_matches('/').to_owned();
+    }
+    let store = DriveStore::open(drive).map_err(|e| {
+        // The error names the file and what is wrong with it, never its content.
+        tracing::error!(target: "escurel", error = %e, "the shared drive client cannot be set up");
+        refuse(
+            "the shared drive client cannot be set up (key file, identity namespace or service \
+             editor; see the log)",
+        )
+    })?;
+    Ok(store)
 }
 
 /// Without the `drive-store` feature there is no client for a shared drive.
@@ -2376,6 +2521,34 @@ fn mirror_config(
             "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
         ));
     }
+    mirror_settings(env, &remote).map(Some)
+}
+
+/// `ESCUREL_MIRROR_*` alone, without the rest of the gateway's configuration
+/// (`escurel-server store-check`): `None` when `ESCUREL_MIRROR_REMOTE` is
+/// unset or `none`.
+///
+/// # Errors
+///
+/// A `ESCUREL_MIRROR_*` value is refused.
+pub fn mirror_config_alone(env: &dyn EnvSource) -> Result<Option<MirrorConfig>, ConfigError> {
+    match env
+        .get("ESCUREL_MIRROR_REMOTE")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "none")
+    {
+        Some(remote) => mirror_settings(env, &remote).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The `ESCUREL_MIRROR_*` settings of the remote store `remote`.
+fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, ConfigError> {
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: remote.to_owned(),
+        reason,
+    };
     let kinds: Vec<String> = env
         .get("ESCUREL_MIRROR_KINDS")
         .unwrap_or_default()
@@ -2390,7 +2563,7 @@ fn mirror_config(
             reason: "name the mirrored instance kinds (comma-separated skill ids)",
         });
     }
-    let remote = match remote.as_str() {
+    let remote = match remote {
         "fake" => {
             let dir = env
                 .get("ESCUREL_MIRROR_FAKE_DIR")
@@ -2409,8 +2582,7 @@ fn mirror_config(
                 return Err(ConfigError::InvalidValue {
                     var: "ESCUREL_MIRROR_FAKE_HOLD",
                     value: h.clone(),
-                    reason: "expected after-reserve, remote-before-apply, remote-after-apply, \
-                             after-remote, after-working-copy or after-decide",
+                    reason: "expected one of the hold steps listed for ESCUREL_MIRROR_FAKE_HOLD",
                 });
             }
             MirrorRemote::Fake {
@@ -2521,7 +2693,8 @@ fn mirror_config(
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    Ok(Some(MirrorConfig {
+    let directory = mirror_directory(env)?;
+    Ok(MirrorConfig {
         remote,
         kinds,
         max_file_bytes,
@@ -2531,7 +2704,70 @@ fn mirror_config(
         instance_file,
         sync_every: (sync_secs > 0).then(|| std::time::Duration::from_secs(sync_secs)),
         settle,
-    }))
+        directory,
+    })
+}
+
+/// `ESCUREL_MIRROR_DIRECTORY_URL` and `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`:
+/// both or neither, the URL `https` (or plain `http` to a loopback or
+/// private address). The token file is checked when the directory is built.
+fn mirror_directory(env: &dyn EnvSource) -> Result<Option<MirrorDirectory>, ConfigError> {
+    let get = |var: &str| {
+        env.get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    match (
+        get("ESCUREL_MIRROR_DIRECTORY_URL"),
+        get("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(url), Some(token_file)) => {
+            if crate::store_directory::directory_url(&url).is_err() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_DIRECTORY_URL",
+                    value: url,
+                    reason: "expected an https URL (plain http only to a loopback or private IP \
+                             address)",
+                });
+            }
+            Ok(Some(MirrorDirectory {
+                url,
+                token_file: PathBuf::from(token_file),
+            }))
+        }
+        (Some(_), None) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+            value: String::new(),
+            reason: "required with ESCUREL_MIRROR_DIRECTORY_URL",
+        }),
+        (None, Some(_)) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_DIRECTORY_URL",
+            value: String::new(),
+            reason: "required with ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+        }),
+    }
+}
+
+/// The identity directory of `cfg`, built (its token file checked: readable,
+/// not empty, mode 600).
+fn build_directory(
+    cfg: &MirrorConfig,
+) -> Result<Option<Arc<dyn crate::store_directory::MembershipDirectory>>, ConfigError> {
+    let Some(d) = cfg.directory.as_ref() else {
+        return Ok(None);
+    };
+    crate::store_directory::StoreDirectory::new(&d.url, &d.token_file)
+        .map(|dir| Some(Arc::new(dir) as Arc<dyn crate::store_directory::MembershipDirectory>))
+        .map_err(|why| {
+            tracing::error!(target: "escurel", reason = %why, "the identity directory cannot be set up");
+            ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+                value: d.token_file.display().to_string(),
+                reason: "the token file cannot be read, is empty, or can be read by other users \
+                         (mode 600); see the log",
+            }
+        })
 }
 
 /// This deployment's instance id: read from the instance file, or made and
@@ -2952,6 +3188,10 @@ impl EscurelConfig {
         // Without `ESCUREL_MIRROR_*` the lane is left exactly as it was.
         let mirror = match self.mirror.as_ref() {
             Some(cfg) => Some(build_mirror(cfg, &tenant_dir, &self.tenant)?),
+            None => None,
+        };
+        let mirror_directory = match self.mirror.as_ref() {
+            Some(cfg) => build_directory(cfg)?,
             None => None,
         };
         let store: Arc<dyn LaneStore> = match mirror.as_ref() {
@@ -3465,7 +3705,11 @@ impl EscurelConfig {
         //     Wrong credentials or another target stop the start; a store that
         //     is only down (with a ledger) starts read only.
         if let Some(m) = mirror.as_ref() {
-            match m.start().await {
+            // The working copy: a first start with an empty folder copies
+            // the pages it holds there (after serving starts).
+            let indexer = indexer_handle.current();
+            let wc = crate::mirror_write::IndexerWorkingCopy::new(&indexer, None);
+            match m.start_with_working_copy(&wc).await {
                 Ok(report) => {
                     for notice in &report.notices {
                         tracing::warn!(target: "escurel", notice = %notice, "mirror start");
@@ -3588,6 +3832,7 @@ impl EscurelConfig {
                 .and(self.mirror.as_ref())
                 .and_then(|m| m.sync_every),
             mirror,
+            mirror_directory,
             verifier,
             signer: self.build_signer()?,
             bridge_mint: self.bridge_mint.clone(),
@@ -5641,6 +5886,7 @@ mod mirror_config_tests {
             instance_file: None,
             sync_every: None,
             settle: std::time::Duration::ZERO,
+            directory: None,
         };
         let mirror = build_mirror(&cfg, &dir.path().join("tenant"), "acme").unwrap();
         assert_eq!(mirror.remote().backend(), "graph");
@@ -5742,6 +5988,53 @@ mod mirror_config_tests {
         assert_eq!(
             refused_var(&with(&[("ESCUREL_MIRROR_IDENTITY_NAMESPACE", "st ore")])),
             "ESCUREL_MIRROR_IDENTITY_NAMESPACE"
+        );
+    }
+
+    #[test]
+    fn the_identity_directory_needs_both_settings_and_a_near_or_https_url() {
+        let m = cfg_from(&FAKE).unwrap().mirror.unwrap();
+        assert!(m.directory.is_none());
+        let m = cfg_from(&with(&[
+            (
+                "ESCUREL_MIRROR_DIRECTORY_URL",
+                "https://members.example/ask",
+            ),
+            (
+                "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+                "/run/secrets/directory",
+            ),
+        ]))
+        .unwrap()
+        .mirror
+        .unwrap();
+        let d = m.directory.expect("a directory");
+        assert_eq!(d.url, "https://members.example/ask");
+        assert_eq!(d.token_file, PathBuf::from("/run/secrets/directory"));
+        assert!(
+            cfg_from(&with(&[
+                ("ESCUREL_MIRROR_DIRECTORY_URL", "http://10.0.0.7:8080/ask"),
+                ("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t"),
+            ]))
+            .is_ok()
+        );
+        assert_eq!(
+            refused_var(&with(&[
+                ("ESCUREL_MIRROR_DIRECTORY_URL", "http://members.example/ask"),
+                ("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t"),
+            ])),
+            "ESCUREL_MIRROR_DIRECTORY_URL"
+        );
+        assert_eq!(
+            refused_var(&with(&[(
+                "ESCUREL_MIRROR_DIRECTORY_URL",
+                "https://members.example/ask"
+            )])),
+            "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE"
+        );
+        assert_eq!(
+            refused_var(&with(&[("ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE", "/t")])),
+            "ESCUREL_MIRROR_DIRECTORY_URL"
         );
     }
 

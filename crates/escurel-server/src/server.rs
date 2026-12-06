@@ -290,6 +290,9 @@ pub struct ServerConfig {
     /// (`ESCUREL_MIRROR_SYNC_SECS`); `None`: no sync job (`store_sync` still
     /// runs one on request).
     pub mirror_sync: Option<std::time::Duration>,
+    /// The identity directory asked before a store proposal nobody filed is
+    /// accepted (`ESCUREL_MIRROR_DIRECTORY_*`); `None`: not asked.
+    pub mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// OIDC verifier. When `Some`, `/mcp` requires a valid
     /// `Authorization: Bearer <jwt>` header; `None` runs the
     /// gateway unauthenticated (dev / on-host use).
@@ -577,6 +580,7 @@ pub(crate) struct AppState {
     pub(crate) served_tenant: Option<String>,
     pub(crate) indexer: Option<IndexerHandle>,
     pub(crate) mirror: Option<Arc<escurel_mirror::Mirror>>,
+    pub(crate) mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// `true` while the sweep's mirror recovery task runs (one at a time).
     pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
@@ -802,6 +806,7 @@ pub async fn serve(
         served_tenant,
         indexer: config.indexer.clone(),
         mirror: config.mirror.clone(),
+        mirror_directory: config.mirror_directory.clone(),
         mirror_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         verifier: config.verifier.clone(),
         signer: config.signer.clone(),
@@ -918,6 +923,9 @@ pub async fn serve(
     // their retention (#822) go on the same tick.
     // The mirror's sync job: one run at a time, on its own task, so a slow
     // remote store never holds up the other ticks.
+    // A first copy into the remote folder that has not finished, on its own
+    // task: readiness does not wait for it.
+    crate::mirror_write::spawn_seed(&state);
     if let (Some(every), Some(_)) = (config.mirror_sync, state.mirror.as_ref()) {
         let sync_state = state.clone();
         tokio::spawn(async move {

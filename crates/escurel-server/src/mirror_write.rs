@@ -308,6 +308,16 @@ impl WorkingCopy for IndexerWorkingCopy<'_> {
         Ok(self.indexer.read_page_markdown(page_id).await?)
     }
 
+    /// Every instance page in the lane; the mirror keeps those it covers.
+    async fn mirrored_pages(&self) -> Result<Vec<String>, WorkingCopyError> {
+        let prefix = escurel_storage::Key::new(self.indexer.tenant(), "markdown/instances/")?;
+        match self.indexer.lane_store().list(&prefix).await {
+            Ok(keys) => Ok(keys.into_iter().map(|k| k.path().to_owned()).collect()),
+            Err(StoreError::NotFound(_)) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The accepted page stamped `archived: true`, as `delete_page` stamps it.
     async fn archived(&self, content: &str) -> Result<Option<String>, WorkingCopyError> {
         Ok(Some(escurel_md::set_frontmatter_bool(
@@ -694,19 +704,21 @@ const RESTORED: &str = "superseded: the accepted version was restored in the rem
 /// unreadable file, a changed header) back over its file, conditional on its
 /// observed version, or as a new file when it is gone; then close any store
 /// proposal of the page that is still open (it held the problem's bytes).
-/// The caller has checked that `principal` may do this.
-pub(crate) async fn restore_page(
-    state: &crate::server::AppState,
+/// The caller holds `guard` (`update_page_gate`) and has checked under it
+/// that `principal` may do this; the page is reserved under that guard, and
+/// the gate is released for the remote write as for every mirrored write.
+pub(crate) async fn restore_page<'g>(
+    state: &'g crate::server::AppState,
     indexer: &Indexer,
     page_id: &str,
     principal: Option<&str>,
+    guard: tokio::sync::MutexGuard<'g, ()>,
 ) -> Result<(), IndexerError> {
     let mirror = mirror_for(state, page_id).ok_or_else(|| {
         IndexerError::Store(StoreError::Io(std::io::Error::other(format!(
             "{page_id} is not a mirrored page"
         ))))
     })?;
-    let guard = state.update_page_gate.lock().await;
     let Some(accepted) = indexer.read_page_markdown(page_id).await? else {
         let key = mirror
             .remote_key_of(page_id)
@@ -760,6 +772,55 @@ pub(crate) async fn sync_now(
     let indexer = handle.current();
     let wc = IndexerWorkingCopy::new(&indexer, None).with_state(state);
     mirror.sync(&wc, &state.update_page_gate).await
+}
+
+/// Run (or resume) the first copy of the working copy's pages into the
+/// remote folder now (the `store_seed` tool, and the task spawned at boot).
+pub(crate) async fn seed_now(
+    state: &crate::server::AppState,
+) -> Result<escurel_mirror::SeedReport, MirrorError> {
+    let (Some(mirror), Some(handle)) = (state.mirror.as_ref(), state.indexer.as_ref()) else {
+        return Err(MirrorError::StartRefused(
+            "this gateway mirrors nothing".to_owned(),
+        ));
+    };
+    let indexer = handle.current();
+    let wc = IndexerWorkingCopy::new(&indexer, None).with_state(state);
+    mirror.seed(&wc, &state.update_page_gate).await
+}
+
+/// At boot, once serving: a first copy into the folder that has not
+/// finished runs on a task of its own, so readiness does not wait for it.
+/// A copy that stops is resumed by the sync job (and `store_seed`).
+pub(crate) fn spawn_seed(state: &crate::server::AppState) {
+    let Some(mirror) = state.mirror.as_ref() else {
+        return;
+    };
+    match mirror.seeding() {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "mirror: cannot tell whether a first copy is unfinished");
+            return;
+        }
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        match seed_now(&state).await {
+            Ok(report) if report.finished => {
+                tracing::info!(
+                    pages = report.done,
+                    "mirror: the first copy into the remote folder is done"
+                );
+            }
+            Ok(report) => {
+                tracing::warn!(done = report.done, total = report.total, stopped = ?report.stopped, "mirror: the first copy into the remote folder is not finished; the sync job resumes it");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "mirror: the first copy into the remote folder failed; the sync job resumes it");
+            }
+        }
+    });
 }
 
 /// The timer's run of the sync job: failures are logged, the next tick

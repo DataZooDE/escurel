@@ -18,7 +18,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # those trees — the same path filters their workflows use.
 PRE_PUSH=(fmt clippy clippy-features test)
 # `release` is CI's build job; explore-web is explore.yml's smoke build.
-EXTRA=(explore vscode release explore-web)
+EXTRA=(explore vscode release explore-web test-store-features)
 
 step_fmt() {
   cargo fmt --all -- --check || { echo "fix with: cargo fmt --all" >&2; return 1; }
@@ -37,6 +37,15 @@ step_clippy_features() {
 
 step_test() {
   cargo test --workspace --all-targets
+}
+
+# The server's remote store tests with the store clients compiled in: the
+# `store-check` subcommand's Graph and shared-drive paths only exist under
+# these features, and the mirror suites run against the same build. CI runs
+# it in the shipped-features job.
+step_test_store_features() {
+  cargo test -p escurel-server --features graph-store,drive-store --test suite -- \
+    store_check mirror_sync:: mirror_sigkill::
 }
 
 step_release() {

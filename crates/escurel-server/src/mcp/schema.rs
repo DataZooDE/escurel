@@ -1883,12 +1883,14 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Scope::Admin,
             Touches::READ,
             "Admin: the remote store mirror's status: `access` (`writable`, `unavailable`, \
-                 `not_owner`, `unclaimed`, `detached`) and `reason`, `reachable`, `last_sync_ms`, \
+                 `not_owner`, `unclaimed`, `seeding`, `detached`) and `reason`, `reachable`, `last_sync_ms`, \
                  `paused` (the sync job stopped on an unusual share of deleted files), `halted` \
                  (the store client stopped writing after a version slipped in), `waiting` (direct \
                  edits with their store proposal and editors), `problems` (pages whose file is \
                  unreadable or gone), `ignored` counts, `notices` and `folder_problems` of the last \
-                 sync run, `pending_writes`. `{mirrored: false}` without a mirror.",
+                 sync run, `pending_writes`, `seeding` (`{done, total, stopped?}` while the first \
+                 copy of the pages into an empty folder has not finished). `{mirrored: false}` \
+                 without a mirror.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_entry(
@@ -1900,6 +1902,20 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  (or list the folder), record new versions, file store proposals for edits that \
                  stood still, archive proposals for deleted files, put renamed files' names back. \
                  Returns the run's report.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_entry(
+            "store_seed",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: run (or resume) the first copy of the working copy's pages into the remote \
+                 folder now, and wait for it. A first start with an empty folder and pages here \
+                 copies them in the background and keeps every change refused (`seeding`) until \
+                 every page is in the store; the sync job resumes a copy that stopped. Also starts \
+                 the copy for a folder claimed while it was empty before first copies existed \
+                 (no ledger row, nothing in the folder but the marker). Returns \
+                 `{finished, in_progress, done, total, copied, recorded, stopped?}`.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_entry(
@@ -1919,11 +1935,14 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         tool_entry(
             "store_restore_page",
             Execution::Deterministic,
-            Scope::Admin,
+            Scope::Agent,
             Touches::INDEX,
-            "Admin: write the accepted version of a mirrored page on the problem list back to the \
+            "Write the accepted version of a mirrored page on the problem list back to the \
                  remote store (over its unreadable file, conditional on the version found; as a new \
-                 file when it is gone) and close the page's open store proposal.",
+                 file when it is gone) and close the page's open store proposal. For an admin and \
+                 for a person who may review the page (its write ACL as it stands); a machine \
+                 caller (an agent or service token) needs the admin role; others are refused \
+                 (`forbidden`).",
             json!({
                 "type": "object",
                 "required": ["page_id"],
