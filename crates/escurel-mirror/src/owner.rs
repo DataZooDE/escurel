@@ -75,31 +75,17 @@ impl Mirror {
     /// The marker's newest version and what it says. `Ok(None)`: there is
     /// none. A marker that cannot be read as one counts as foreign.
     pub(crate) async fn read_marker(&self) -> Result<Option<(RemoteMeta, Marker)>, StoreError> {
-        let key = self.marker_key()?;
-        let Some(meta) = self.bounded(self.remote.stat(&key)).await? else {
-            return Ok(None);
-        };
-        // Anyone who can edit the folder can replace the marker: a large one
-        // is not read, and counts as foreign.
-        if meta.size.is_none_or(|n| n > MARKER_MAX_BYTES) {
-            return Ok(Some((
-                meta,
-                Marker {
-                    instance_id: "(marker too large or of unknown size)".to_owned(),
-                    generation: i64::MAX,
-                    claimed_ms: 0,
-                },
-            )));
+        self.prober().read_marker().await
+    }
+
+    /// The probe and the marker's reader over this mirror's store.
+    pub(crate) fn prober(&self) -> Prober<'_> {
+        Prober {
+            remote: self.remote.as_ref(),
+            tenant: &self.tenant,
+            timeout: self.options.remote_timeout,
+            hook: self.hook.as_ref(),
         }
-        let body = self
-            .bounded(self.remote.read_version(&meta.file, &meta.version))
-            .await?;
-        let marker = serde_json::from_slice::<Marker>(&body).unwrap_or(Marker {
-            instance_id: "(unreadable marker)".to_owned(),
-            generation: i64::MAX,
-            claimed_ms: 0,
-        });
-        Ok(Some((meta, marker)))
     }
 
     fn marker_key(&self) -> Result<escurel_storage::Key, StoreError> {
@@ -401,77 +387,7 @@ impl Mirror {
     /// delete a test file in [`PROBE_FOLDER`]. Leftovers of an earlier probe
     /// (a process killed mid-probe) are removed first.
     async fn probe(&self, notices: &mut Vec<String>) -> Result<(), StoreError> {
-        let listing = self.bounded(self.remote.list_folder()).await?;
-        for left in listing.iter().filter(|e| {
-            e.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with(&format!("{PROBE_FOLDER}/")))
-        }) {
-            let key = self.key_or_io(left.path.as_deref().unwrap_or_default())?;
-            if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
-                match self
-                    .bounded(self.remote.delete(&meta.file, &meta.version))
-                    .await
-                {
-                    Ok(()) | Err(StoreError::NotFound(_) | StoreError::Changed(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                notices.push(format!(
-                    "removed a test file of an earlier start: {}",
-                    key.path()
-                ));
-            }
-        }
-        let n = format!("{}-{}", now_ms(), std::process::id());
-        let key = self.key_or_io(&format!("{PROBE_FOLDER}/probe-{n}.txt"))?;
-        let moved = self.key_or_io(&format!("{PROBE_FOLDER}/moved-{n}.txt"))?;
-        let created = self
-            .bounded(self.remote.create(&key, Bytes::from_static(b"probe 1\n")))
-            .await?;
-        self.step(MirrorStep::ProbeCreated).await;
-        let read = self.bounded(self.remote.read(&created.file)).await?;
-        if read.body != Bytes::from_static(b"probe 1\n") {
-            return Err(probe_failed("the test file reads back other bytes"));
-        }
-        let second = self
-            .bounded(self.remote.replace(
-                &created.file,
-                Bytes::from_static(b"probe 2\n"),
-                &created.version,
-            ))
-            .await?;
-        match self
-            .bounded(self.remote.replace(
-                &created.file,
-                Bytes::from_static(b"probe 3\n"),
-                &created.version,
-            ))
-            .await
-        {
-            Err(StoreError::Changed(_)) => {}
-            Ok(_) | Err(StoreError::Slipped { .. }) => {
-                return Err(probe_failed(
-                    "the store applied a write conditional on an old version",
-                ));
-            }
-            Err(e) => return Err(e),
-        }
-        self.bounded(self.remote.rename(&second.file, &moved))
-            .await?;
-        let head = self
-            .bounded(self.remote.stat(&moved))
-            .await?
-            .ok_or_else(|| probe_failed("the moved test file is not at its new path"))?;
-        if head.file.id != created.file.id {
-            return Err(probe_failed("a move by id gave the file another id"));
-        }
-        let file = RemoteRef {
-            key: moved,
-            id: head.file.id.clone(),
-        };
-        self.bounded(self.remote.delete(&file, &head.version))
-            .await?;
-        Ok(())
+        self.prober().probe(notices, true).await
     }
 
     fn key_or_io(&self, path: &str) -> Result<escurel_storage::Key, StoreError> {
@@ -875,6 +791,176 @@ impl Mirror {
             return Err(refused("a write is still unfinished; try again shortly"));
         }
         Ok(())
+    }
+}
+
+/// The start probe and the marker's reader over a remote store, without a
+/// mirror (the start check uses it, and so does the check of a folder before
+/// a deployment switches to it, [`crate::check_folder`]).
+pub(crate) struct Prober<'a> {
+    pub(crate) remote: &'a dyn escurel_storage::RemoteStore,
+    pub(crate) tenant: &'a str,
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) hook: Option<&'a crate::StepHook>,
+}
+
+impl Prober<'_> {
+    async fn bounded<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Unavailable(format!(
+                "remote store did not answer within {:?}",
+                self.timeout
+            ))),
+        }
+    }
+
+    fn key(&self, path: &str) -> Result<escurel_storage::Key, StoreError> {
+        escurel_storage::Key::new(self.tenant.to_owned(), path.to_owned())
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// The marker's newest version and what it says. `Ok(None)`: there is
+    /// none. A marker that cannot be read as one counts as foreign.
+    pub(crate) async fn read_marker(&self) -> Result<Option<(RemoteMeta, Marker)>, StoreError> {
+        let key = self.key(MARKER_PATH)?;
+        let Some(meta) = self.bounded(self.remote.stat(&key)).await? else {
+            return Ok(None);
+        };
+        // Anyone who can edit the folder can replace the marker: a large one
+        // is not read, and counts as foreign.
+        if meta.size.is_none_or(|n| n > MARKER_MAX_BYTES) {
+            return Ok(Some((
+                meta,
+                Marker {
+                    instance_id: "(marker too large or of unknown size)".to_owned(),
+                    generation: i64::MAX,
+                    claimed_ms: 0,
+                },
+            )));
+        }
+        let body = self
+            .bounded(self.remote.read_version(&meta.file, &meta.version))
+            .await?;
+        let marker = serde_json::from_slice::<Marker>(&body).unwrap_or(Marker {
+            instance_id: "(unreadable marker)".to_owned(),
+            generation: i64::MAX,
+            claimed_ms: 0,
+        });
+        Ok(Some((meta, marker)))
+    }
+
+    /// Write, read, replace if unchanged, be refused when changed, move and
+    /// delete a test file in [`PROBE_FOLDER`]. With `clean_leftovers`,
+    /// leftovers of an earlier probe (a process killed mid-probe) are
+    /// removed first (the start check: the folder is ours); without it, only
+    /// the probe's own file is removed, also when the probe fails part-way
+    /// (a check of a folder that may be another deployment's).
+    pub(crate) async fn probe(
+        &self,
+        notices: &mut Vec<String>,
+        clean_leftovers: bool,
+    ) -> Result<(), StoreError> {
+        if clean_leftovers {
+            let listing = self.bounded(self.remote.list_folder()).await?;
+            for left in listing.iter().filter(|e| {
+                e.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&format!("{PROBE_FOLDER}/")))
+            }) {
+                let key = self.key(left.path.as_deref().unwrap_or_default())?;
+                if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
+                    match self
+                        .bounded(self.remote.delete(&meta.file, &meta.version))
+                        .await
+                    {
+                        Ok(()) | Err(StoreError::NotFound(_) | StoreError::Changed(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                    notices.push(format!(
+                        "removed a test file of an earlier start: {}",
+                        key.path()
+                    ));
+                }
+            }
+        }
+        let n = format!("{}-{}", now_ms(), std::process::id());
+        let key = self.key(&format!("{PROBE_FOLDER}/probe-{n}.txt"))?;
+        let moved = self.key(&format!("{PROBE_FOLDER}/moved-{n}.txt"))?;
+        let probed = self.probe_file(&key, &moved).await;
+        if probed.is_err() && !clean_leftovers {
+            self.remove_quietly(&key).await;
+            self.remove_quietly(&moved).await;
+        }
+        probed
+    }
+
+    async fn probe_file(
+        &self,
+        key: &escurel_storage::Key,
+        moved: &escurel_storage::Key,
+    ) -> Result<(), StoreError> {
+        let created = self
+            .bounded(self.remote.create(key, Bytes::from_static(b"probe 1\n")))
+            .await?;
+        if let Some(hook) = self.hook {
+            hook(MirrorStep::ProbeCreated).await;
+        }
+        let read = self.bounded(self.remote.read(&created.file)).await?;
+        if read.body != Bytes::from_static(b"probe 1\n") {
+            return Err(probe_failed("the test file reads back other bytes"));
+        }
+        let second = self
+            .bounded(self.remote.replace(
+                &created.file,
+                Bytes::from_static(b"probe 2\n"),
+                &created.version,
+            ))
+            .await?;
+        match self
+            .bounded(self.remote.replace(
+                &created.file,
+                Bytes::from_static(b"probe 3\n"),
+                &created.version,
+            ))
+            .await
+        {
+            Err(StoreError::Changed(_)) => {}
+            Ok(_) | Err(StoreError::Slipped { .. }) => {
+                return Err(probe_failed(
+                    "the store applied a write conditional on an old version",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        self.bounded(self.remote.rename(&second.file, moved))
+            .await?;
+        let head = self
+            .bounded(self.remote.stat(moved))
+            .await?
+            .ok_or_else(|| probe_failed("the moved test file is not at its new path"))?;
+        if head.file.id != created.file.id {
+            return Err(probe_failed("a move by id gave the file another id"));
+        }
+        let file = RemoteRef {
+            key: moved.clone(),
+            id: head.file.id.clone(),
+        };
+        self.bounded(self.remote.delete(&file, &head.version))
+            .await?;
+        Ok(())
+    }
+
+    /// Delete the file at `key` if there is one; failures are ignored.
+    async fn remove_quietly(&self, key: &escurel_storage::Key) {
+        if let Ok(Some(meta)) = self.bounded(self.remote.stat(key)).await {
+            let _ = self
+                .bounded(self.remote.delete(&meta.file, &meta.version))
+                .await;
+        }
     }
 }
 

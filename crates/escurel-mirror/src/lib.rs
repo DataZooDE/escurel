@@ -43,6 +43,7 @@ use escurel_storage::remote::sha256_hex;
 use escurel_storage::{Key, RemoteMeta, RemoteRef, RemoteStore, StoreError};
 use tokio::sync::MutexGuard;
 
+mod check;
 mod codec;
 mod db;
 mod dismiss;
@@ -54,6 +55,7 @@ mod scope;
 mod seed;
 mod sync;
 
+pub use check::{FolderCheck, FolderState, ProbeState, check_folder};
 pub use codec::{
     Codec, CodecError, Decoded, FencedFieldsCodec, NOTICE_FIELDS_CHANGED, NOTICE_FIELDS_DAMAGED,
     NOTICE_FIELDS_MISSING, PlainCodec,

@@ -2156,6 +2156,97 @@ fn build_mirror(
     }
 }
 
+/// The remote store client of `cfg` for `tenant`, without a mirror: no
+/// ledger is opened and nothing is claimed (`escurel-server store-check`).
+///
+/// # Errors
+///
+/// The client cannot be built (a key file, a build without the client).
+pub fn mirror_remote_client(
+    cfg: &MirrorConfig,
+    tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    match &cfg.remote {
+        MirrorRemote::Fake { dir, .. } => {
+            escurel_storage::remote::fake::FakeRemoteStore::open_dir(dir.clone())
+                .map(|r| Arc::new(r) as Arc<dyn escurel_storage::RemoteStore>)
+                .map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_MIRROR_FAKE_DIR",
+                    value: dir.display().to_string(),
+                    reason: "the fake remote store directory cannot be opened",
+                })
+        }
+        MirrorRemote::Graph(graph) => graph_remote_client(cfg, graph, tenant),
+        MirrorRemote::Drive { .. } => drive_remote_client(cfg),
+    }
+}
+
+#[cfg(feature = "graph-store")]
+fn graph_remote_client(
+    cfg: &MirrorConfig,
+    graph: &GraphRemote,
+    tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Ok(Arc::new(graph_client(cfg, graph, tenant)?.0))
+}
+
+#[cfg(not(feature = "graph-store"))]
+fn graph_remote_client(
+    _cfg: &MirrorConfig,
+    _graph: &GraphRemote,
+    _tenant: &str,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+    })
+}
+
+#[cfg(feature = "drive-store")]
+fn drive_remote_client(
+    cfg: &MirrorConfig,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Ok(Arc::new(drive_client(cfg)?))
+}
+
+#[cfg(not(feature = "drive-store"))]
+fn drive_remote_client(
+    _cfg: &MirrorConfig,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason: "this build has no shared drive client (build feature `drive-store`)",
+    })
+}
+
+/// This deployment's instance id as `escurel-server store-check` sees it:
+/// read from `ESCUREL_MIRROR_INSTANCE_FILE` (or `<data_dir>/mirror-instance-id`),
+/// never made. `Ok(None)`: no file (or an empty one), so no instance yet.
+///
+/// # Errors
+///
+/// The file exists but cannot be read.
+pub fn mirror_instance_id_if_any(
+    cfg: &MirrorConfig,
+    data_dir: &std::path::Path,
+) -> Result<Option<String>, ConfigError> {
+    let path = cfg
+        .instance_file
+        .clone()
+        .unwrap_or_else(|| data_dir.join("mirror-instance-id"));
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(Some(raw.trim().to_owned()).filter(|id| !id.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_INSTANCE_FILE",
+            value: path.display().to_string(),
+            reason: "the instance id file cannot be read",
+        }),
+    }
+}
+
 /// The mirror of `tenant` over the Graph client. Signs in on first use, not
 /// here: an unreachable store does not stop the start.
 #[cfg(feature = "graph-store")]
@@ -2166,33 +2257,12 @@ fn graph_mirror(
     tenant: &str,
     scope: escurel_mirror::MirrorScope,
 ) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
-    use escurel_storage::remote::graph::{GraphCredentials, GraphStore, GraphStoreConfig};
     let refuse = |reason: &'static str| ConfigError::InvalidValue {
         var: "ESCUREL_MIRROR_REMOTE",
         value: "graph".to_owned(),
         reason,
     };
-    let folder = graph.folder.replace("{tenant}", tenant);
-    let mut store = GraphStoreConfig::new(
-        GraphCredentials {
-            tenant_id: graph.tenant_id.clone(),
-            client_id: graph.client_id.clone(),
-            certificate_file: graph.certificate_file.clone(),
-            private_key_file: graph.private_key_file.clone(),
-            client_secret_file: graph.client_secret_file.clone(),
-        },
-        graph.drive_id.clone(),
-        folder.clone(),
-    );
-    if let Some(url) = &graph.graph_url {
-        store.graph_url = url.clone();
-    }
-    if let Some(url) = &graph.login_url {
-        store.login_url = url.clone();
-    }
-    store.identity_namespace = cfg.identity_namespace.clone();
-    store.max_read_bytes = cfg.max_file_bytes;
-    let remote = GraphStore::new(store).map_err(|_| refuse("the Graph client cannot be built"))?;
+    let (remote, folder) = graph_client(cfg, graph, tenant)?;
     let mirror = escurel_mirror::Mirror::open(
         tenant_dir,
         tenant,
@@ -2222,6 +2292,44 @@ fn graph_mirror(
     Ok(Arc::new(mirror))
 }
 
+/// The Graph client of `cfg` for `tenant`, and its folder. Signs in on
+/// first use, not here.
+#[cfg(feature = "graph-store")]
+fn graph_client(
+    cfg: &MirrorConfig,
+    graph: &GraphRemote,
+    tenant: &str,
+) -> Result<(escurel_storage::remote::graph::GraphStore, String), ConfigError> {
+    use escurel_storage::remote::graph::{GraphCredentials, GraphStore, GraphStoreConfig};
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "graph".to_owned(),
+        reason,
+    };
+    let folder = graph.folder.replace("{tenant}", tenant);
+    let mut store = GraphStoreConfig::new(
+        GraphCredentials {
+            tenant_id: graph.tenant_id.clone(),
+            client_id: graph.client_id.clone(),
+            certificate_file: graph.certificate_file.clone(),
+            private_key_file: graph.private_key_file.clone(),
+            client_secret_file: graph.client_secret_file.clone(),
+        },
+        graph.drive_id.clone(),
+        folder.clone(),
+    );
+    if let Some(url) = &graph.graph_url {
+        store.graph_url = url.clone();
+    }
+    if let Some(url) = &graph.login_url {
+        store.login_url = url.clone();
+    }
+    store.identity_namespace = cfg.identity_namespace.clone();
+    store.max_read_bytes = cfg.max_file_bytes;
+    let remote = GraphStore::new(store).map_err(|_| refuse("the Graph client cannot be built"))?;
+    Ok((remote, folder))
+}
+
 /// Refused at configuration already ([`graph_remote`]).
 #[cfg(not(feature = "graph-store"))]
 fn graph_mirror(
@@ -2247,6 +2355,57 @@ fn build_drive_mirror(
     scope: escurel_mirror::MirrorScope,
 ) -> Result<Arc<escurel_mirror::Mirror>, ConfigError> {
     use escurel_mirror::{FencedFieldsCodec, Mirror, MirrorOptions};
+    let MirrorRemote::Drive {
+        drive_id,
+        folder_id,
+        ..
+    } = &cfg.remote
+    else {
+        unreachable!("called for the drive remote only");
+    };
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: "drive".to_owned(),
+        reason,
+    };
+    let store = drive_client(cfg)?;
+    let service_editor = store.service_editor().to_owned();
+    let mirror = Mirror::open(
+        tenant_dir,
+        tenant,
+        scope,
+        Arc::new(store),
+        MirrorOptions {
+            max_remote_bytes: cfg.max_file_bytes,
+            service_editor: Some(service_editor.clone()),
+            identity_namespace: cfg.identity_namespace.clone(),
+            identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
+                &cfg.identity_case_sensitive,
+            ),
+            codec: Arc::new(FencedFieldsCodec),
+            instance_id: Some(mirror_instance_id(cfg, tenant_dir)?),
+            settle: cfg.settle,
+            ..MirrorOptions::default()
+        },
+    )
+    .map_err(|_| refuse("the mirror's ledger cannot be opened"))?;
+    tracing::info!(
+        target: "escurel",
+        kinds = ?cfg.kinds,
+        drive_id = %drive_id,
+        folder_id = %folder_id,
+        service_editor = %service_editor,
+        "mirroring pages to a shared drive"
+    );
+    Ok(Arc::new(mirror))
+}
+
+/// The shared drive client of `cfg` (`ESCUREL_MIRROR_REMOTE=drive`). Signs in
+/// on first use, not here.
+#[cfg(feature = "drive-store")]
+fn drive_client(
+    cfg: &MirrorConfig,
+) -> Result<escurel_storage::remote::drive::DriveStore, ConfigError> {
     use escurel_storage::remote::drive::{DriveConfig, DriveStore};
     let MirrorRemote::Drive {
         drive_id,
@@ -2278,35 +2437,7 @@ fn build_drive_mirror(
             "the shared drive client cannot be set up (key file, identity namespace or service              editor; see the log)",
         )
     })?;
-    let service_editor = store.service_editor().to_owned();
-    let mirror = Mirror::open(
-        tenant_dir,
-        tenant,
-        scope,
-        Arc::new(store),
-        MirrorOptions {
-            max_remote_bytes: cfg.max_file_bytes,
-            service_editor: Some(service_editor.clone()),
-            identity_namespace: cfg.identity_namespace.clone(),
-            identity_rules: escurel_mirror::IdentityRules::with_case_sensitive(
-                &cfg.identity_case_sensitive,
-            ),
-            codec: Arc::new(FencedFieldsCodec),
-            instance_id: Some(mirror_instance_id(cfg, tenant_dir)?),
-            settle: cfg.settle,
-            ..MirrorOptions::default()
-        },
-    )
-    .map_err(|_| refuse("the mirror's ledger cannot be opened"))?;
-    tracing::info!(
-        target: "escurel",
-        kinds = ?cfg.kinds,
-        drive_id = %drive_id,
-        folder_id = %folder_id,
-        service_editor = %service_editor,
-        "mirroring pages to a shared drive"
-    );
-    Ok(Arc::new(mirror))
+    Ok(store)
 }
 
 /// Without the `drive-store` feature there is no client for a shared drive.
@@ -2388,6 +2519,34 @@ fn mirror_config(
             "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
         ));
     }
+    mirror_settings(env, &remote).map(Some)
+}
+
+/// `ESCUREL_MIRROR_*` alone, without the rest of the gateway's configuration
+/// (`escurel-server store-check`): `None` when `ESCUREL_MIRROR_REMOTE` is
+/// unset or `none`.
+///
+/// # Errors
+///
+/// A `ESCUREL_MIRROR_*` value is refused.
+pub fn mirror_config_alone(env: &dyn EnvSource) -> Result<Option<MirrorConfig>, ConfigError> {
+    match env
+        .get("ESCUREL_MIRROR_REMOTE")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "none")
+    {
+        Some(remote) => mirror_settings(env, &remote).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The `ESCUREL_MIRROR_*` settings of the remote store `remote`.
+fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, ConfigError> {
+    let refuse = |reason: &'static str| ConfigError::InvalidValue {
+        var: "ESCUREL_MIRROR_REMOTE",
+        value: remote.to_owned(),
+        reason,
+    };
     let kinds: Vec<String> = env
         .get("ESCUREL_MIRROR_KINDS")
         .unwrap_or_default()
@@ -2402,7 +2561,7 @@ fn mirror_config(
             reason: "name the mirrored instance kinds (comma-separated skill ids)",
         });
     }
-    let remote = match remote.as_str() {
+    let remote = match remote {
         "fake" => {
             let dir = env
                 .get("ESCUREL_MIRROR_FAKE_DIR")
@@ -2533,7 +2692,7 @@ fn mirror_config(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let directory = mirror_directory(env)?;
-    Ok(Some(MirrorConfig {
+    Ok(MirrorConfig {
         remote,
         kinds,
         max_file_bytes,
@@ -2544,7 +2703,7 @@ fn mirror_config(
         sync_every: (sync_secs > 0).then(|| std::time::Duration::from_secs(sync_secs)),
         settle,
         directory,
-    }))
+    })
 }
 
 /// `ESCUREL_MIRROR_DIRECTORY_URL` and `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`:

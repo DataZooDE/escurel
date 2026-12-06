@@ -42,6 +42,11 @@ USAGE
     escurel-server events-copy [--apply] [--tables events,drafts,chat]  copy this tenant's escurel_events / escurel_drafts /
                                          escurel_chat_messages from the catalog Postgres into the lake (dry run unless --apply;
                                          stop the writer first; the Postgres rows are never touched)
+    escurel-server store-check      check the remote folder the ESCUREL_MIRROR_* settings name before a deployment
+                                         switches to it: whose it is (empty / ours / other_owner / foreign_files) and the
+                                         start probe; claims nothing, opens no ledger, needs no data dir. Prints one JSON
+                                         line {ok, target, folder, foreign_files, probe, code, message}; exit 0 usable,
+                                         1 not usable, 2 usage or configuration error
 
 CONFIGURATION (environment; the full table with defaults is docs/deploy/env.md, generated from the code)
     ESCUREL_SERVER_DATA_DIR            data volume (default /data); lanes + index live under tenants/<tenant>/
@@ -99,6 +104,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("unpack") => return cmd_unpack(&args[2..]),
         Some("lake-upgrade") => return cmd_lake_upgrade(&args[2..]).await,
         Some("events-copy") => return cmd_events_copy(&args[2..]).await,
+        Some("store-check") => {
+            let (code, line) =
+                escurel_server::store_check::run(&args[2..], &escurel_server::config::OsEnv).await;
+            {
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+            std::process::exit(i32::from(code));
+        }
         _ => {}
     }
 

@@ -128,8 +128,9 @@ escurel-index = { path = "../escurel-index" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }
 # `graph-store-mock`: the wiring of `ESCUREL_MIRROR_REMOTE=graph` is tested
-# against the mock Graph server (with `--features graph-store`).
-escurel-storage = { path = "../escurel-storage", features = ["graph-store-mock"] }
+# against the mock Graph server (with `--features graph-store`), and
+# `ESCUREL_MIRROR_REMOTE=drive` against the local drive server (`drive-mock`).
+escurel-storage = { path = "../escurel-storage", features = ["graph-store-mock", "drive-mock"] }
 # Key material held until it is parsed (the Okta service app's private key).
 secrecy = "0.10"
 escurel-test-support = { path = "../escurel-test-support" }

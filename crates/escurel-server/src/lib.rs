@@ -64,6 +64,7 @@ mod session;
 pub mod snapshot_publish;
 pub mod snapshot_refresh;
 mod sql_rows;
+pub mod store_check;
 pub mod store_directory;
 pub mod teams_verify;
 mod tenant_archive;
