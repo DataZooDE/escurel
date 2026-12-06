@@ -9,6 +9,8 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+## v2026.12.06.1
+
 Added:
 - **First copy into an empty folder** (`docs/spec/storage.md` §"Ownership, start check, adopt, take over,
   detach"). A first start that finds an empty remote folder and mirrored pages in the working copy records the
