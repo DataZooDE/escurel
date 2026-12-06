@@ -51,6 +51,7 @@ mod identity;
 mod observations;
 mod owner;
 mod scope;
+mod seed;
 mod sync;
 
 pub use codec::{
@@ -67,6 +68,7 @@ pub use identity::{
 pub use observations::{Observation, Observations};
 pub use owner::{MARKER_PATH, Marker, PROBE_FOLDER, StartReport};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
+pub use seed::{SeedProgress, SeedReport};
 pub use sync::{Ignored, ProblemPage, StoreStatus, SyncReport, WaitingEdit};
 
 use db::{MirrorDb, now_ms};
@@ -173,7 +175,8 @@ pub enum Access {
     /// a restored copy stays read only until an operator takes over.
     NotOwner(String),
     /// First start with a folder that is not empty: an operator adopts it
-    /// ([`Mirror::adopt`]) or empties it.
+    /// ([`Mirror::adopt`]) or empties it. Also while the first copy of the
+    /// working copy's pages into an empty folder runs ([`Mirror::seed`]).
     Unclaimed(String),
     /// Detached from its folder ([`Mirror::detach`]); restart without the
     /// mirror.
@@ -237,6 +240,9 @@ pub enum MirrorStep {
     MarkerClaimed,
     /// The start probe created its test file; nothing else of the probe ran.
     ProbeCreated,
+    /// The first copy into an empty folder created a page's file; it is not
+    /// read back and the ledger does not know it yet.
+    SeedCreated,
 }
 
 impl MirrorStep {
@@ -252,6 +258,7 @@ impl MirrorStep {
             Self::SyncNoted => "sync-noted",
             Self::MarkerClaimed => "marker-claimed",
             Self::ProbeCreated => "probe-created",
+            Self::SeedCreated => "seed-created",
         }
     }
 
@@ -268,6 +275,7 @@ impl MirrorStep {
             Self::SyncNoted,
             Self::MarkerClaimed,
             Self::ProbeCreated,
+            Self::SeedCreated,
         ]
         .into_iter()
         .find(|step| step.as_str() == s)
@@ -367,6 +375,14 @@ pub trait WorkingCopy: Send + Sync {
     /// before every reservation of a write that carries a draft, also after
     /// it settled an earlier write of the page with the gate released.
     async fn draft_open(&self, draft_id: &str) -> Result<bool, WorkingCopyError>;
+
+    /// The page ids (lane paths) of every page the working copy holds that
+    /// may be mirrored: the first copy into an empty folder
+    /// ([`Mirror::seed`]) copies those of them the mirror's scope covers. It
+    /// may answer more (the mirror filters). The default holds nothing.
+    async fn mirrored_pages(&self) -> Result<Vec<String>, WorkingCopyError> {
+        Ok(Vec::new())
+    }
 
     /// File the observed version of a mirrored page as a **store proposal**:
     /// a draft of origin `store` with `proposal.content`, its editors and

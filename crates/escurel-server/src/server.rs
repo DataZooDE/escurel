@@ -918,6 +918,9 @@ pub async fn serve(
     // their retention (#822) go on the same tick.
     // The mirror's sync job: one run at a time, on its own task, so a slow
     // remote store never holds up the other ticks.
+    // A first copy into the remote folder that has not finished, on its own
+    // task: readiness does not wait for it.
+    crate::mirror_write::spawn_seed(&state);
     if let (Some(every), Some(_)) = (config.mirror_sync, state.mirror.as_ref()) {
         let sync_state = state.clone();
         tokio::spawn(async move {

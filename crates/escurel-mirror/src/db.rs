@@ -106,6 +106,11 @@ CREATE TABLE IF NOT EXISTS store (
 ALTER TABLE store ADD COLUMN IF NOT EXISTS halted VARCHAR;
 ALTER TABLE store ADD COLUMN IF NOT EXISTS adopting BOOLEAN DEFAULT false;
 ALTER TABLE store ADD COLUMN IF NOT EXISTS accept_deletions BOOLEAN DEFAULT false;
+-- A first copy of the working copy's pages into an empty folder: in progress,
+-- how many pages it copies, and why it stopped (it is resumed).
+ALTER TABLE store ADD COLUMN IF NOT EXISTS seeding BOOLEAN DEFAULT false;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS seed_total BIGINT DEFAULT 0;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS seed_stopped VARCHAR;
 -- New files of the store whose proposal for a new object was rejected (the
 -- file moved to `archive/`, or trashed): filed again only once it holds
 -- other bytes than the version rejected.
@@ -562,6 +567,14 @@ pub struct StoreRow {
     /// The operator accepted the deletions a paused sync found: the next run
     /// files them once.
     pub accept_deletions: bool,
+    /// A first copy of the working copy's pages into the (empty) folder has
+    /// not finished: the mirror stays unclaimed until it has
+    /// ([`crate::Mirror::seed`]).
+    pub seeding: bool,
+    /// How many pages that copy covers.
+    pub seed_total: i64,
+    /// Why the copy stopped, until it is resumed.
+    pub seed_stopped: Option<String>,
 }
 
 impl MirrorDb {
@@ -881,7 +894,7 @@ impl MirrorDb {
             .query_row(
                 "SELECT target, instance_id, generation, marker_id, marker_version, \
                  change_token, last_sync_ms, last_report, paused, halted, adopting, \
-                 accept_deletions FROM store WHERE one = 1",
+                 accept_deletions, seeding, seed_total, seed_stopped FROM store WHERE one = 1",
                 [],
                 |r| {
                     Ok(StoreRow {
@@ -897,6 +910,9 @@ impl MirrorDb {
                         halted: r.get(9)?,
                         adopting: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
                         accept_deletions: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
+                        seeding: r.get::<_, Option<bool>>(12)?.unwrap_or(false),
+                        seed_total: r.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                        seed_stopped: r.get(14)?,
                     })
                 },
             )
@@ -909,8 +925,8 @@ impl MirrorDb {
             .execute(
                 "INSERT OR REPLACE INTO store (one, target, instance_id, generation, marker_id, \
                  marker_version, change_token, last_sync_ms, last_report, paused, updated_ms, \
-                 halted, adopting, accept_deletions) \
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 halted, adopting, accept_deletions, seeding, seed_total, seed_stopped) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     row.target,
                     row.instance_id,
@@ -925,6 +941,9 @@ impl MirrorDb {
                     row.halted,
                     row.adopting,
                     row.accept_deletions,
+                    row.seeding,
+                    row.seed_total,
+                    row.seed_stopped,
                 ],
             )
             .map_err(db_err)?;

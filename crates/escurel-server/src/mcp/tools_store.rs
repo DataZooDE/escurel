@@ -1,5 +1,5 @@
 //! The remote store mirror's operator tools (admin scope): `store_status`,
-//! `store_sync`, `store_resume`, `store_restore_page`, `store_adopt`,
+//! `store_sync`, `store_seed`, `store_resume`, `store_restore_page`, `store_adopt`,
 //! `store_take_over` and `store_detach`. See `docs/spec/storage.md`
 //! §"Remote store mirror" (sync job, ownership, start check).
 
@@ -57,6 +57,18 @@ pub(super) async fn tool_store_sync(
         .await
         .map_err(|e| store_error("store_sync", e))?;
     serde_json::to_value(report).map_err(|e| JsonRpcError::internal(format!("store_sync: {e}")))
+}
+
+/// `store_seed`: run (or resume) the first copy of the working copy's pages
+/// into an empty remote folder now, and wait for it.
+pub(super) async fn tool_store_seed(
+    state: &crate::server::AppState,
+) -> Result<Value, JsonRpcError> {
+    mirror(state, "store_seed")?;
+    let report = crate::mirror_write::seed_now(state)
+        .await
+        .map_err(|e| store_error("store_seed", e))?;
+    serde_json::to_value(report).map_err(|e| JsonRpcError::internal(format!("store_seed: {e}")))
 }
 
 /// `store_resume`: the paused sync runs again, and the store client writes

@@ -809,7 +809,7 @@ pub struct GraphRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 10] = [
+pub const MIRROR_HOLD_STEPS: [&str; 11] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
@@ -820,6 +820,7 @@ pub const MIRROR_HOLD_STEPS: [&str; 10] = [
     "sync-noted",
     "marker-claimed",
     "probe-created",
+    "seed-created",
 ];
 
 /// Resolved, validated configuration for the server binary.
@@ -2409,8 +2410,7 @@ fn mirror_config(
                 return Err(ConfigError::InvalidValue {
                     var: "ESCUREL_MIRROR_FAKE_HOLD",
                     value: h.clone(),
-                    reason: "expected after-reserve, remote-before-apply, remote-after-apply, \
-                             after-remote, after-working-copy or after-decide",
+                    reason: "expected one of the hold steps listed for ESCUREL_MIRROR_FAKE_HOLD",
                 });
             }
             MirrorRemote::Fake {
@@ -3465,7 +3465,11 @@ impl EscurelConfig {
         //     Wrong credentials or another target stop the start; a store that
         //     is only down (with a ledger) starts read only.
         if let Some(m) = mirror.as_ref() {
-            match m.start().await {
+            // The working copy: a first start with an empty folder copies
+            // the pages it holds there (after serving starts).
+            let indexer = indexer_handle.current();
+            let wc = crate::mirror_write::IndexerWorkingCopy::new(&indexer, None);
+            match m.start_with_working_copy(&wc).await {
                 Ok(report) => {
                     for notice in &report.notices {
                         tracing::warn!(target: "escurel", notice = %notice, "mirror start");

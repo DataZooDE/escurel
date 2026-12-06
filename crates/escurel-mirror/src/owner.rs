@@ -186,6 +186,29 @@ impl Mirror {
     /// does not honour conditional writes, or one that is unreachable at a
     /// first start (no ledger yet).
     pub async fn start(&self) -> Result<StartReport, MirrorError> {
+        self.start_with(None).await
+    }
+
+    /// [`Self::start`] that also looks at the working copy: a first start
+    /// with an empty folder and mirrored pages in the working copy claims
+    /// the folder for a first copy of those pages ([`Self::seed`], run by
+    /// the caller afterwards); the mirror stays [`Access::Unclaimed`] until
+    /// the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`]; also when the working copy cannot list its pages.
+    pub async fn start_with_working_copy(
+        &self,
+        wc: &dyn WorkingCopy,
+    ) -> Result<StartReport, MirrorError> {
+        self.start_with(Some(wc)).await
+    }
+
+    pub(crate) async fn start_with(
+        &self,
+        wc: Option<&dyn WorkingCopy>,
+    ) -> Result<StartReport, MirrorError> {
         let instance_id = self.instance_id()?;
         let target = self.remote.target();
         let row = self.db.store_get()?;
@@ -257,6 +280,18 @@ impl Mirror {
                     self.set_access(access.clone());
                     return Ok(StartReport { access, notices });
                 }
+                // Pages the working copy holds already are copied into the
+                // empty folder before anything changes: recorded with the
+                // claim itself, so a crash right after it still copies them.
+                let pages = match wc {
+                    Some(wc) => self.seed_pages(wc).await?.len(),
+                    None => 0,
+                };
+                let row = (pages > 0).then(|| StoreRow {
+                    seeding: true,
+                    seed_total: i64::try_from(pages).unwrap_or(i64::MAX),
+                    ..row.unwrap_or_default()
+                });
                 let key = self.marker_key()?;
                 match self
                     .bounded(self.remote.create(&key, Self::marker_body(&instance_id, 1)))
@@ -265,6 +300,12 @@ impl Mirror {
                     Ok(meta) => {
                         self.record_claim(row, &instance_id, 1, &meta)?;
                         self.step(MirrorStep::MarkerClaimed).await;
+                        if pages > 0 {
+                            notices.push(format!(
+                                "the folder is empty: {pages} page(s) of the working copy are \
+                                 copied to it before changes are accepted"
+                            ));
+                        }
                     }
                     Err(StoreError::Changed(_)) => {
                         return Err(refused(
@@ -333,12 +374,15 @@ impl Mirror {
         }
         match probed {
             Ok(()) => {
-                self.set_access(Access::Writable);
+                // A first copy that has not finished keeps every change
+                // refused until it has.
+                let access = match self.db.store_get()?.filter(|r| r.seeding) {
+                    Some(r) => crate::seed::copying(r.seed_total),
+                    None => Access::Writable,
+                };
+                self.set_access(access.clone());
                 self.note_reachable();
-                Ok(StartReport {
-                    access: Access::Writable,
-                    notices,
-                })
+                Ok(StartReport { access, notices })
             }
             Err(e @ StoreError::Unavailable(_)) => {
                 let access = Access::Unavailable {
@@ -570,12 +614,13 @@ impl Mirror {
         tracing::warn!(generation, marker_version = %claimed.version, "mirror: took over the remote folder");
         let mut notices = vec![format!("took over the folder (generation {generation})")];
         self.probe(&mut notices).await.map_err(MirrorError::Store)?;
-        self.set_access(Access::Writable);
+        let access = match self.db.store_get()?.filter(|r| r.seeding) {
+            Some(r) => crate::seed::copying(r.seed_total),
+            None => Access::Writable,
+        };
+        self.set_access(access.clone());
         self.note_reachable();
-        Ok(StartReport {
-            access: Access::Writable,
-            notices,
-        })
+        Ok(StartReport { access, notices })
     }
 
     /// Attach a folder that already holds files: the start conditions are

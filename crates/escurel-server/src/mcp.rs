@@ -1786,10 +1786,11 @@ async fn dispatch_tools_call(
         // The remote store mirror's operator tools (admin).
         "store_status" => tool_store_status(state),
         "store_sync" => tool_store_sync(state).await,
-        "store_resume" => tool_store_resume(state, params.arguments),
+        "store_seed" => tool_store_seed(state).await,
         "store_restore_page" => {
             tool_store_restore_page(state, indexer, subject, params.arguments).await
         }
+        "store_resume" => tool_store_resume(state, params.arguments),
         "store_adopt" => tool_store_adopt(state, indexer).await,
         "store_take_over" => tool_store_take_over(state, params.arguments).await,
         "store_detach" => tool_store_detach(state, params.arguments).await,
