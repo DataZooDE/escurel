@@ -165,7 +165,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_FAKE_HOLD",
         component: "Server",
         default: "—",
-        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, the start check's `marker-claimed`, `probe-created`, or the first copy's `seed-created`) after writing `held-<step>` into the fake's directory",
+        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, the start check's `marker-created`, `marker-claimed`, `probe-created`, or the first copy's `seed-created`) after writing `held-<step>` into the fake's directory",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_DRIVE_ID",

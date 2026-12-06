@@ -419,6 +419,13 @@ impl Mirror {
                 report.notices.push(format!("not synced: {why}"));
                 return Ok(report);
             }
+            access @ Access::Seeding { .. } => {
+                report.notices.push(format!(
+                    "not synced: {}",
+                    access.reason().unwrap_or_default()
+                ));
+                return Ok(report);
+            }
             Access::Unavailable { claimed: false, .. } => {
                 // Down at the start: the whole start check, now.
                 let started = self.start_with(Some(wc)).await?;
@@ -1107,11 +1114,7 @@ impl Mirror {
             seeding: store
                 .as_ref()
                 .filter(|s| s.seeding)
-                .map(|s| crate::SeedProgress {
-                    done: ledger.len(),
-                    total: usize::try_from(s.seed_total).unwrap_or(0),
-                    stopped: s.seed_stopped.clone(),
-                }),
+                .map(|s| crate::seed::seed_progress(s, ledger.len())),
         })
     }
 

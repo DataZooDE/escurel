@@ -1883,7 +1883,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Scope::Admin,
             Touches::READ,
             "Admin: the remote store mirror's status: `access` (`writable`, `unavailable`, \
-                 `not_owner`, `unclaimed`, `detached`) and `reason`, `reachable`, `last_sync_ms`, \
+                 `not_owner`, `unclaimed`, `seeding`, `detached`) and `reason`, `reachable`, `last_sync_ms`, \
                  `paused` (the sync job stopped on an unusual share of deleted files), `halted` \
                  (the store client stopped writing after a version slipped in), `waiting` (direct \
                  edits with their store proposal and editors), `problems` (pages whose file is \
@@ -1911,8 +1911,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Touches::INDEX,
             "Admin: run (or resume) the first copy of the working copy's pages into the remote \
                  folder now, and wait for it. A first start with an empty folder and pages here \
-                 copies them in the background and keeps every change refused (`unclaimed`) until \
-                 every page is in the store; the sync job resumes a copy that stopped. Returns \
+                 copies them in the background and keeps every change refused (`seeding`) until \
+                 every page is in the store; the sync job resumes a copy that stopped. Also starts \
+                 the copy for a folder claimed while it was empty before first copies existed \
+                 (no ledger row, nothing in the folder but the marker). Returns \
                  `{finished, in_progress, done, total, copied, recorded, stopped?}`.",
             json!({ "type": "object", "properties": {} }),
         ),

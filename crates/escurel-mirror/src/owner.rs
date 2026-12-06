@@ -88,7 +88,7 @@ impl Mirror {
         }
     }
 
-    fn marker_key(&self) -> Result<escurel_storage::Key, StoreError> {
+    pub(crate) fn marker_key(&self) -> Result<escurel_storage::Key, StoreError> {
         escurel_storage::Key::new(self.tenant.clone(), MARKER_PATH)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
     }
@@ -178,7 +178,7 @@ impl Mirror {
     /// [`Self::start`] that also looks at the working copy: a first start
     /// with an empty folder and mirrored pages in the working copy claims
     /// the folder for a first copy of those pages ([`Self::seed`], run by
-    /// the caller afterwards); the mirror stays [`Access::Unclaimed`] until
+    /// the caller afterwards); the mirror stays [`Access::Seeding`] until
     /// the copy is done.
     ///
     /// # Errors
@@ -198,7 +198,10 @@ impl Mirror {
         let instance_id = self.instance_id()?;
         let target = self.remote.target();
         let row = self.db.store_get()?;
-        let has_ledger = row.is_some() || !self.db.ledger_all()?.is_empty();
+        // A row that records no claim holds only the intent of a first copy
+        // (written before the marker is created): still a first start.
+        let has_ledger = row.as_ref().is_some_and(|r| r.marker_id.is_some())
+            || !self.db.ledger_all()?.is_empty();
         if let Some(r) = &row
             && r.target != target
         {
@@ -267,23 +270,21 @@ impl Mirror {
                     return Ok(StartReport { access, notices });
                 }
                 // Pages the working copy holds already are copied into the
-                // empty folder before anything changes: recorded with the
-                // claim itself, so a crash right after it still copies them.
-                let pages = match wc {
-                    Some(wc) => self.seed_pages(wc).await?.len(),
-                    None => 0,
-                };
-                let row = (pages > 0).then(|| StoreRow {
-                    seeding: true,
-                    seed_total: i64::try_from(pages).unwrap_or(i64::MAX),
-                    ..row.unwrap_or_default()
-                });
+                // empty folder before anything changes. The intent is
+                // recorded before the marker is created, so a crash or a lost
+                // reply between creating and recording still copies them.
+                let row = self.seed_intent(row, wc).await?;
+                let pages = row
+                    .as_ref()
+                    .filter(|r| r.seeding)
+                    .map_or(0, |r| r.seed_total);
                 let key = self.marker_key()?;
                 match self
                     .bounded(self.remote.create(&key, Self::marker_body(&instance_id, 1)))
                     .await
                 {
                     Ok(meta) => {
+                        self.step(MirrorStep::MarkerCreated).await;
                         self.record_claim(row, &instance_id, 1, &meta)?;
                         self.step(MirrorStep::MarkerClaimed).await;
                         if pages > 0 {
@@ -314,6 +315,15 @@ impl Mirror {
                     .max(row.as_ref().map_or(0, |r| r.generation))
                     .saturating_add(1);
                 let adopting = row.as_ref().is_some_and(|r| r.adopting);
+                // A claim that was never recorded (a crash or a lost reply
+                // right after the marker was created): a first copy is owed
+                // when the working copy holds pages, also when its intent was
+                // not recorded either.
+                let row = if has_ledger {
+                    row
+                } else {
+                    self.seed_intent(row, wc).await?
+                };
                 match self
                     .claim_marker(row, &meta, &instance_id, generation)
                     .await
@@ -362,10 +372,7 @@ impl Mirror {
             Ok(()) => {
                 // A first copy that has not finished keeps every change
                 // refused until it has.
-                let access = match self.db.store_get()?.filter(|r| r.seeding) {
-                    Some(r) => crate::seed::copying(r.seed_total),
-                    None => Access::Writable,
-                };
+                let access = self.settled_access()?;
                 self.set_access(access.clone());
                 self.note_reachable();
                 Ok(StartReport { access, notices })
@@ -383,11 +390,41 @@ impl Mirror {
         }
     }
 
+    /// At a first start: when the working copy holds mirrored pages, the
+    /// intent of a first copy (`seeding`, their number), written to the store
+    /// row now and answered for the claim to keep. `row` unchanged without a
+    /// working copy or pages, or when it records the intent already.
+    async fn seed_intent(
+        &self,
+        row: Option<StoreRow>,
+        wc: Option<&dyn WorkingCopy>,
+    ) -> Result<Option<StoreRow>, MirrorError> {
+        if row.as_ref().is_some_and(|r| r.seeding) {
+            return Ok(row);
+        }
+        let pages = match wc {
+            Some(wc) => self.seed_pages(wc).await?.len(),
+            None => 0,
+        };
+        if pages == 0 {
+            return Ok(row);
+        }
+        let intent = StoreRow {
+            target: self.remote.target(),
+            seeding: true,
+            seed_total: i64::try_from(pages).unwrap_or(i64::MAX),
+            seed_stopped: None,
+            ..row.unwrap_or_default()
+        };
+        self.db.store_put(&intent)?;
+        Ok(Some(intent))
+    }
+
     /// Write, read, replace if unchanged, be refused when changed, move and
     /// delete a test file in [`PROBE_FOLDER`]. Leftovers of an earlier probe
     /// (a process killed mid-probe) are removed first.
     async fn probe(&self, notices: &mut Vec<String>) -> Result<(), StoreError> {
-        self.prober().probe(notices, true).await
+        Ok(self.prober().probe(notices, true).await?)
     }
 
     fn key_or_io(&self, path: &str) -> Result<escurel_storage::Key, StoreError> {
@@ -530,10 +567,7 @@ impl Mirror {
         tracing::warn!(generation, marker_version = %claimed.version, "mirror: took over the remote folder");
         let mut notices = vec![format!("took over the folder (generation {generation})")];
         self.probe(&mut notices).await.map_err(MirrorError::Store)?;
-        let access = match self.db.store_get()?.filter(|r| r.seeding) {
-            Some(r) => crate::seed::copying(r.seed_total),
-            None => Access::Writable,
-        };
+        let access = self.settled_access()?;
         self.set_access(access.clone());
         self.note_reachable();
         Ok(StartReport { access, notices })

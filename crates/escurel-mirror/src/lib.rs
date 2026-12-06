@@ -177,9 +177,17 @@ pub enum Access {
     /// a restored copy stays read only until an operator takes over.
     NotOwner(String),
     /// First start with a folder that is not empty: an operator adopts it
-    /// ([`Mirror::adopt`]) or empties it. Also while the first copy of the
-    /// working copy's pages into an empty folder runs ([`Mirror::seed`]).
+    /// ([`Mirror::adopt`]) or empties it.
     Unclaimed(String),
+    /// The first copy of the working copy's pages into an empty folder has
+    /// not finished ([`Mirror::seed`]): `done` of `total` pages are copied;
+    /// `stopped` says why the copy stopped, until it is resumed (by a sync
+    /// run or `store_seed`). Changes are refused until it is done.
+    Seeding {
+        done: usize,
+        total: usize,
+        stopped: Option<String>,
+    },
     /// Detached from its folder ([`Mirror::detach`]); restart without the
     /// mirror.
     Detached,
@@ -194,6 +202,7 @@ impl Access {
             Self::Unavailable { .. } => "unavailable",
             Self::NotOwner(_) => "not_owner",
             Self::Unclaimed(_) => "unclaimed",
+            Self::Seeding { .. } => "seeding",
             Self::Detached => "detached",
         }
     }
@@ -210,6 +219,20 @@ impl Access {
                 "this deployment does not own the remote folder: {why}"
             )),
             Self::Unclaimed(why) => Some(format!("the remote folder is not attached yet: {why}")),
+            Self::Seeding {
+                done,
+                total,
+                stopped: None,
+            } => Some(format!(
+                "the pages are being copied to the remote store ({done} of {total})"
+            )),
+            Self::Seeding {
+                done,
+                total,
+                stopped: Some(why),
+            } => Some(format!(
+                "the copy of the pages to the remote store stopped at {done} of {total}: {why}"
+            )),
             Self::Detached => Some("the mirror is detached from its remote folder".to_owned()),
         }
     }
@@ -242,6 +265,9 @@ pub enum MirrorStep {
     MarkerClaimed,
     /// The start probe created its test file; nothing else of the probe ran.
     ProbeCreated,
+    /// A first start created the ownership marker; the store row does not
+    /// record the claim yet (only the intent of a first copy, if any).
+    MarkerCreated,
     /// The first copy into an empty folder created a page's file; it is not
     /// read back and the ledger does not know it yet.
     SeedCreated,
@@ -260,6 +286,7 @@ impl MirrorStep {
             Self::SyncNoted => "sync-noted",
             Self::MarkerClaimed => "marker-claimed",
             Self::ProbeCreated => "probe-created",
+            Self::MarkerCreated => "marker-created",
             Self::SeedCreated => "seed-created",
         }
     }
@@ -277,6 +304,7 @@ impl MirrorStep {
             Self::SyncNoted,
             Self::MarkerClaimed,
             Self::ProbeCreated,
+            Self::MarkerCreated,
             Self::SeedCreated,
         ]
         .into_iter()
@@ -713,7 +741,14 @@ impl Mirror {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *a != access {
-            tracing::warn!(from = a.as_str(), to = access.as_str(), reason = ?access.reason(), "mirror: access to the remote store changed");
+            // A copy that only counts on is not worth a warning per page.
+            let progress_only = matches!(
+                (&*a, &access),
+                (Access::Seeding { stopped: s1, .. }, Access::Seeding { stopped: s2, .. }) if s1 == s2
+            );
+            if !progress_only {
+                tracing::warn!(from = a.as_str(), to = access.as_str(), reason = ?access.reason(), "mirror: access to the remote store changed");
+            }
             *a = access;
         }
     }

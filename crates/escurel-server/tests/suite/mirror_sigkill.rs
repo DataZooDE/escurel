@@ -1514,6 +1514,7 @@ async fn a_sigkill_during_the_first_copy_is_resumed_on_restart() {
     // The status shows the copy in progress.
     let status = store_status(&base).await;
     assert_eq!(status["seeding"]["total"], json!(2), "{tag} {status}");
+    assert_eq!(status["access"], json!("seeding"), "{tag} {status}");
     sigkill(server);
     std::fs::remove_file(dirs.marker("seed-created")).unwrap();
     assert_eq!(
@@ -1564,4 +1565,63 @@ async fn a_sigkill_during_the_first_copy_is_resumed_on_restart() {
         assert_eq!(row.state, FileState::InStep, "{tag} {page}");
     }
     no_unfinished_entry(&mirror, tag);
+}
+
+/// A first start killed right after it created the ownership marker, before
+/// it recorded the claim: the intent of the first copy was recorded before
+/// the create, so the next start copies the pages before it serves writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_between_creating_the_marker_and_recording_the_claim_still_copies() {
+    let tag = "[seed marker-created]";
+    let dirs = Dirs::new().await;
+    let acme = customer("acme before the mirror");
+    std::fs::create_dir_all(dirs.tenant().join("markdown/instances/customer")).unwrap();
+    std::fs::write(dirs.tenant().join(PAGE), &acme).unwrap();
+    let child = spawn_held_start(&dirs, "marker-created");
+    let started = Instant::now();
+    while !dirs.marker("marker-created").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{tag} never reached the hold"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sigkill(child);
+    std::fs::remove_file(dirs.marker("marker-created")).unwrap();
+    assert_eq!(
+        dirs.remote_store().paths(),
+        ["escurel-owner.json".to_owned()],
+        "{tag} the marker only"
+    );
+
+    let (server, base) = spawn_server(&dirs, None);
+    poll(&format!("{tag} the copy finishes"), || {
+        let base = base.clone();
+        async move {
+            let s = store_status(&base).await;
+            (s["access"] == json!("writable") && s["seeding"].is_null()).then_some(())
+        }
+    })
+    .await;
+    let two = customer("two");
+    update(&base, &two, Some(&sha(&acme)))
+        .await
+        .unwrap_or_else(|e| panic!("{tag} a write after the copy: {e}"));
+    sigterm(server);
+    let remote = dirs.remote_store();
+    assert_eq!(
+        remote.paths(),
+        [
+            "customer/acme.md".to_owned(),
+            "escurel-owner.json".to_owned()
+        ],
+        "{tag}"
+    );
+    assert_eq!(
+        remote
+            .head_body(&Key::new(TENANT, REMOTE).unwrap())
+            .unwrap()
+            .as_ref(),
+        two.as_bytes()
+    );
 }
