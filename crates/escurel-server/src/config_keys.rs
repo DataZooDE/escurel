@@ -111,7 +111,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_REMOTE",
         component: "Server",
         default: "—",
-        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. `fake` (tests), `graph` (a document library through Microsoft Graph, `ESCUREL_MIRROR_GRAPH_*`; a build with `--features graph-store`) or `drive` (a shared drive through the Google Drive API, `ESCUREL_MIRROR_DRIVE_*`; a build with `--features drive-store`). Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise",
+        doc: "remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. `fake` (tests), `graph` (a document library through Microsoft Graph, `ESCUREL_MIRROR_GRAPH_*`; a build with `--features graph-store`) or `drive` (a shared drive through the Google Drive API, `ESCUREL_MIRROR_DRIVE_*`; a build with `--features drive-store`). Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise. Before a deployment switches to a folder, `escurel-server store-check` checks it with the same `ESCUREL_MIRROR_*` settings (and `ESCUREL_MIRROR_INSTANCE_FILE`) without claiming it: one JSON line `{ok, target, folder, foreign_files, probe, code, message}`, exit 0 usable, 1 not, 2 usage or configuration error",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_KINDS",
@@ -144,6 +144,18 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "file holding this deployment's instance id (made with a random id, mode 600, when missing). The remote folder's ownership marker names it; keep it OUT of the backup bundle, so that a restored copy finds a foreign owner and stays read only until `store_take_over` (`ESCUREL_MIRROR_REMOTE`)",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_DIRECTORY_URL",
+        component: "Server",
+        default: "—",
+        doc: "identity directory asked before a store proposal nobody filed is accepted: `POST` `{\"identities\": [<canonical ids>]}` with the bearer from `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`, answered `{\"members\": {\"<id>\": true|false}}` within 5 s. An editor who is not a member refuses the acceptance (`store_editor_not_member`: a member files it, another member accepts); no clear answer for every editor refuses it as `store_directory_unavailable` (retryable). `https`, or plain `http` to a loopback or private IP address; unset, nobody is asked (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE",
+        component: "Server",
+        default: "—",
+        doc: "file (mode 600) with the identity directory's bearer token; read at each question, never logged. Required with `ESCUREL_MIRROR_DIRECTORY_URL`, and only with it (`ESCUREL_MIRROR_REMOTE`)",
+    },
+    ConfigKey {
         name: "ESCUREL_MIRROR_FAKE_DIR",
         component: "Server",
         default: "—",
@@ -153,7 +165,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_FAKE_HOLD",
         component: "Server",
         default: "—",
-        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, or the start check's `marker-claimed`, `probe-created`) after writing `held-<step>` into the fake's directory",
+        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, the start check's `marker-claimed`, `probe-created`, or the first copy's `seed-created`) after writing `held-<step>` into the fake's directory",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_DRIVE_ID",

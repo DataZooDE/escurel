@@ -698,6 +698,22 @@ array of identities), and none of them may be one of the proposal's
   minter, requester, filers) and the write's principal are its `authors`,
   the gateway's own write is nobody's edit, and its editors are never
   complete, so a member has to file it and another member accept it.
+- **Members only** (optional). A remote store can be edited by people who are
+  not members of the deployment. With an identity directory configured
+  (`ESCUREL_MIRROR_DIRECTORY_URL`, `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`,
+  mode 600), accepting a store proposal nobody filed (`filed_by` empty) first
+  asks it whether every editor is a member: `POST <url>` with
+  `{"identities": [<canonical ids>]}` and the bearer token from the file
+  (read at each question, never logged; no redirects followed), answered
+  `{"members": {"<id>": true | false}}` within 5 s. An editor who is not a
+  member refuses the acceptance (`store_editor_not_member`): a member files
+  the edit under their own name, then another member accepts it. A directory
+  that cannot answer for every editor (unreachable, not 2xx, a malformed
+  answer, an editor missing from it, no answer in time) refuses it as
+  `store_directory_unavailable` (retryable): fail closed. A proposal someone
+  filed is not asked about (a member took it on). The URL is `https`, or
+  plain `http` to a loopback or private IP address; a host name over plain
+  `http` is refused at start. Unset, nobody is asked.
 
 The rule (self-review over everyone involved, then the identities) is checked
 when `promote_draft` starts and again under the gate at the write, on the
@@ -844,9 +860,11 @@ takes it, and a page a write holds is left for the next run.
      header, a changed `id` or `skill`, or a blocking validation issue, or is
      larger than the read limit: the row is `problem` with its reason; the
      page stays locked until the file is corrected (a later version is looked
-     at like any other) or an operator restores the accepted version
-     (`store_restore_page`: written back conditional on the observed
-     version, the page's open store proposal closed).
+     at like any other) or an administrator or anyone who may review the page
+     (its write ACL, as for rejecting a proposal) restores the accepted
+     version (`store_restore_page`: written back conditional on the observed
+     version, the page's open store proposal closed; anyone else is refused
+     `forbidden`).
    - Renamed or moved inside the folder: the same page (by file id); its name
      is put back (`rename` by id) with a notice.
    - A version that slipped in between the version our accepted write
@@ -962,7 +980,8 @@ row without an open store proposal from its saved observation.
 whether the store answered, the generation of the claim, the last sync, a
 pause, a halted client, the direct edits and new objects waiting (page,
 proposal, editors, `new_object`),
-the problem list (problem and missing pages with their reason), and the
+the problem list (problem and missing pages with their reason), the first
+copy's progress while it runs (`seeding: {done, total, stopped?}`), and the
 last run's ignored counts, notices and folder problems. In English; the
 product translates.
 
@@ -1005,6 +1024,47 @@ sync job runs the whole start check again once it answers. A first start
 with files in the folder starts read only (`unclaimed`) until an operator
 adopts it. Recovery runs only once the folder is ours.
 
+**First copy into an empty folder.** A first start (no ledger) that finds the
+folder empty (only the mirror's own files) while the working copy holds
+mirrored pages records `seeding` together with the claim, in the same store
+row write, so a process killed right after the claim still copies. The
+gateway listens at once (`/readyz` does not wait); the mirror stays
+`unclaimed` ("copying N page(s) to the remote store"): reading and searching
+go on, every change of a mirrored page is refused. In the background the
+copy reads the marker (the folder must still be ours), then for each mirrored
+page without a ledger row encodes it with the codec, creates its file, reads
+it back and compares the SHA-256 with the encoded bytes, and records the
+ledger row in step. A file already at the path (a copy killed between
+creating and recording) is recorded when its newest version holds exactly
+the encoded bytes; anything else there stops the copy with the reason (kept
+in the store row and shown in the access and in `store_status`), until it is
+removed. When every page has a row, `seeding` is cleared, the change token
+dropped (the next sync run lists in full) and the mirror becomes writable.
+The copy and the sync job never run at the same time: while `seeding` is set,
+every sync run resumes the copy instead of syncing, and `store_seed` resumes
+it at once. Only pages are copied; original files are not mirrored yet. A
+deployment that started on an empty folder before this rule (a store row
+without `seeding`, pages without ledger rows) is not copied: the pages get
+their files at their next accepted write.
+
+**Checking a folder before switching to it** (`escurel-server store-check`).
+A deployment tool asks the binary, with the same `ESCUREL_MIRROR_*`
+environment, whether the folder is usable before it switches a deployment to
+it. The check builds the store client only: no tenant data directory, no
+ledger, no claim. It lists the folder, reads the marker and compares it with
+the instance id in `ESCUREL_MIRROR_INSTANCE_FILE` (a missing file: no
+instance yet), and runs the probe above in `escurel-probe/` (removing only its
+own test file, also when it fails part-way). It prints exactly one JSON line,
+`{"ok", "target", "folder", "foreign_files", "probe", "code", "message"}`:
+`folder` is `empty`, `ours`, `other_owner` (any marker not naming this
+instance; the probe is then skipped, so the check never writes into another
+deployment's folder), `foreign_files` (files and no marker) or `unknown` (not
+listed); `probe` `passed`, `failed` or `skipped`; `code` `ready`,
+`other_owner`, `foreign_files`, `store_unavailable`, `store_refused`,
+`probe_failed`, or `config` / `usage`; `message` is written for an end user.
+Exit 0 when the folder is empty or ours and the probe passed, 1 otherwise, 2
+for a usage or configuration error.
+
 - **Adopt** (`store_adopt`, only without a ledger, or to finish an
   adoption that stopped part-way: the mirror stays `unclaimed` until it is
   done, and files already taken in are skipped): claim, probe, take the
@@ -1043,7 +1103,9 @@ The fenced-fields codec compares an indented code block byte for byte.
 
 **Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against
 the fake (with dropped futures at `sync-observed`, `sync-noted`,
-`marker-claimed` and `probe-created`), and the edit, metadata, deletion,
+`marker-claimed` and `probe-created`; the first copy with a file created and
+not recorded, a foreign file at a page's path, a store that refuses), the
+first copy against both store clients, and the edit, metadata, deletion,
 reformatting, rename and new-object cases against both store clients and
 their local test servers. `mirror_sigkill.rs` kills the real server with
 `kill -9` inside the sync job (`sync-observed`, `sync-noted`), during
@@ -1052,7 +1114,12 @@ accepting and rejecting a proposal for a new object, after a write whose
 version slipped (recovery finds our bytes above the slipped version,
 finalises ours, files the slipped one and keeps the halt), and in the start
 probe (`marker-claimed`, `probe-created`; the next start serves writes and
-leaves no probe file). The live tests of both clients
+leaves no probe file), and in the first copy right after a file was created
+(`seed-created`; the next start records that file, copies the rest and serves
+writes). `crates/escurel-mirror/tests/check.rs` and `store_check_cmd.rs` run
+the folder check against the fake (through the binary) and both clients'
+local test servers; `mirror_sync.rs` covers who may restore a page and the
+identity directory. The live tests of both clients
 (`crates/escurel-storage/tests/remote_{graph,drive}_live.rs`, run together by
 `scripts/remote-store-live.sh`) stay ignored without credentials; they cover
 conditional writes, versions, the change feed, a rename by id and the start

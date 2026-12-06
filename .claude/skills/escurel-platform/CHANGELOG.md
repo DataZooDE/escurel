@@ -4,6 +4,15 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.50.0 — first copy, reviewers restore, identity directory
+
+- A deployment that starts on an empty remote folder copies its pages there first; until the copy is done, changes
+  of mirrored pages answer `store_unavailable` and `store_status` shows `seeding: {done, total, stopped?}`. New admin
+  tool `store_seed` resumes the copy (references/02).
+- `store_restore_page` is no longer admin-only: anyone who may review the page may restore it (others: `forbidden`).
+- With an identity directory configured, accepting a store proposal nobody filed needs every editor to be a member:
+  new error codes `store_editor_not_member` and `store_directory_unavailable` (retryable).
+
 ## 0.49.0 — proposals for a new object
 
 - A new file in the remote folder at a page path is a store proposal for a new object (`base_sha256: ""`, the
