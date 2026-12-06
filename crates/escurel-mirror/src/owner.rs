@@ -116,7 +116,10 @@ impl Mirror {
         Bytes::from(serde_json::to_vec_pretty(&marker).unwrap_or_default())
     }
 
-    /// Record a claimed marker in the store row and in memory.
+    /// Record a claimed marker in the store row and in memory. Only the
+    /// claim's fields change, in the row as it is now (`row` only when there
+    /// is none): a copy or a sync run that wrote the row meanwhile keeps
+    /// what it wrote.
     fn record_claim(
         &self,
         row: Option<StoreRow>,
@@ -124,7 +127,7 @@ impl Mirror {
         generation: i64,
         meta: &RemoteMeta,
     ) -> Result<(), MirrorError> {
-        let mut row = row.unwrap_or_default();
+        let mut row = self.db.store_get()?.or(row).unwrap_or_default();
         row.target = self.remote.target();
         instance_id.clone_into(&mut row.instance_id);
         row.generation = generation;
@@ -263,6 +266,8 @@ impl Mirror {
                     .filter(|e| e.path.as_deref().is_some_and(|p| !own_path(p)))
                     .count();
                 if foreign > 0 {
+                    // Adopted or emptied, not copied into.
+                    self.clear_seed_intent()?;
                     let access = Access::Unclaimed(format!(
                         "the folder holds {foreign} file(s); adopt it or empty it"
                     ));
@@ -295,6 +300,8 @@ impl Mirror {
                         }
                     }
                     Err(StoreError::Changed(_)) => {
+                        // Not ours: no copy is owed to that folder.
+                        self.clear_seed_intent()?;
                         return Err(refused(
                             "another deployment claimed the folder at the same time",
                         ));
@@ -350,6 +357,9 @@ impl Mirror {
                 }
             }
             Some((_, marker)) => {
+                if !has_ledger {
+                    self.clear_seed_intent()?;
+                }
                 let access = Access::NotOwner(format!(
                     "the folder is owned by another deployment (generation {})",
                     marker.generation
@@ -388,6 +398,22 @@ impl Mirror {
             }
             Err(e) => Err(refused(format!("the start probe failed: {e}"))),
         }
+    }
+
+    /// Forget the intent of a first copy that no claim was recorded for (a
+    /// first start that found the folder someone else's, or not empty).
+    pub(crate) fn clear_seed_intent(&self) -> Result<(), MirrorError> {
+        if let Some(mut r) = self
+            .db
+            .store_get()?
+            .filter(|r| r.marker_id.is_none() && r.seeding)
+        {
+            r.seeding = false;
+            r.seed_total = 0;
+            r.seed_stopped = None;
+            self.db.store_put(&r)?;
+        }
+        Ok(())
     }
 
     /// At a first start: when the working copy holds mirrored pages, the
@@ -530,7 +556,16 @@ impl Mirror {
     ///
     /// The marker cannot be read or written, or the probe fails.
     pub async fn take_over(&self) -> Result<StartReport, MirrorError> {
+        // Never while a copy or a sync run writes the store row.
+        let Ok(_running) = self.sync_running.try_lock() else {
+            return Err(refused(
+                "a sync run or a copy is in progress; try again shortly",
+            ));
+        };
         let instance_id = self.instance_id()?;
+        // A copy intent no claim was recorded for was meant for an empty
+        // folder at a first start, not for the folder taken over.
+        self.clear_seed_intent()?;
         let row = self.db.store_get()?;
         let target = self.remote.target();
         if let Some(r) = &row
@@ -590,15 +625,33 @@ impl Mirror {
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
     ) -> Result<crate::SyncReport, MirrorError> {
+        let Ok(_running) = self.sync_running.try_lock() else {
+            return Err(refused(
+                "a sync run or a copy is in progress; try again shortly",
+            ));
+        };
         let instance_id = self.instance_id()?;
-        // A first start, or an adoption that did not finish (resumed: the
-        // files already taken in are skipped).
+        // A first start (a row that records no claim holds at most the
+        // intent of a first copy, as for `start`), or an adoption that did
+        // not finish (resumed: the files already taken in are skipped).
         let row = self.db.store_get()?;
         let resuming = row.as_ref().is_some_and(|r| r.adopting);
-        if !resuming && (row.is_some() || !self.db.ledger_all()?.is_empty()) {
+        let first =
+            row.as_ref().is_none_or(|r| r.marker_id.is_none()) && self.db.ledger_all()?.is_empty();
+        if !resuming && !first {
             return Err(refused(
                 "this mirror has a ledger already; adopting is for a first start",
             ));
+        }
+        // An adopted folder is taken in, not copied into.
+        let row = row.map(|mut r| {
+            r.seeding = false;
+            r.seed_total = 0;
+            r.seed_stopped = None;
+            r
+        });
+        if let Some(r) = &row {
+            self.db.store_put(r)?;
         }
         match self.read_marker().await? {
             Some((_, m)) if m.instance_id != instance_id => {

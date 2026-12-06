@@ -144,6 +144,19 @@ async fn a_store_that_ignores_preconditions_or_cannot_be_reached_is_not_usable()
     );
 }
 
+/// A probe that fails part-way removes the file it created and nothing
+/// else: another process's probe file stays.
+#[tokio::test]
+async fn a_failed_probe_leaves_another_processs_probe_file_alone() {
+    let fake = FakeRemoteStore::new();
+    let theirs = Key::new(TENANT, "escurel-probe/probe-1-theirs.txt").unwrap();
+    fake.edit(&theirs, "probe 1\n", None);
+    fake.ignore_preconditions(true);
+    let c = check_folder(&fake, TENANT, None, TIMEOUT).await;
+    assert_eq!(c.probe, ProbeState::Failed, "{c:?}");
+    assert_eq!(fake.paths(), ["escurel-probe/probe-1-theirs.txt"]);
+}
+
 mod clients {
     use super::*;
     use escurel_mirror::FencedFieldsCodec;

@@ -389,11 +389,21 @@ impl Mirror {
         // A first copy into the folder that has not finished: this run
         // resumes it instead of syncing (the next run syncs).
         if self.db.store_get()?.is_some_and(|r| r.seeding)
-            && !matches!(self.access(), Access::Detached | Access::NotOwner(_))
+            && !matches!(
+                self.access(),
+                Access::Detached | Access::NotOwner(_) | Access::Unclaimed(_)
+            )
         {
             if matches!(self.access(), Access::Unavailable { claimed: false, .. }) {
                 let started = self.start_with(Some(wc)).await?;
                 report.notices.extend(started.notices);
+                if !matches!(started.access, Access::Seeding { .. } | Access::Writable) {
+                    report.notices.push(format!(
+                        "not synced: {}",
+                        started.access.reason().unwrap_or_default()
+                    ));
+                    return Ok(report);
+                }
             }
             let seeded = self.seed_locked(wc, gate).await?;
             report.notices.push(match &seeded.stopped {

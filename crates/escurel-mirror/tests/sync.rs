@@ -1164,6 +1164,20 @@ impl Fx {
     async fn seed(&self, m: &Mirror) -> escurel_mirror::SeedReport {
         m.seed(self.lane.as_ref(), &self.gate).await.unwrap()
     }
+
+    /// Take `page_id` out of the working copy.
+    async fn unhold(&self, page_id: &str) {
+        escurel_storage::sequenced::sequenced(page_id, self.lane.store.delete(&key(page_id)))
+            .await
+            .unwrap();
+    }
+}
+
+/// Put `content` into `lane` as if it had always been there.
+async fn hold_in(lane: &Lane, page_id: &str, content: &str) {
+    escurel_storage::sequenced::sequenced(page_id, lane.apply(page_id, content, None))
+        .await
+        .unwrap();
 }
 
 /// A first start with an empty folder and pages in the working copy: the
@@ -1295,7 +1309,10 @@ async fn a_foreign_file_at_a_page_path_stops_the_copy_until_it_is_removed() {
     );
     let report = f.seed(&m).await;
     let why = report.stopped.clone().expect("stopped");
-    assert!(why.contains("other bytes"), "{why}");
+    assert!(
+        why.contains("saved by store:alice") && why.contains("someone else"),
+        "somebody else's file is not called a leftover: {why}"
+    );
     assert!(m.ledger_entry(PAGE).unwrap().is_none());
     assert_eq!(
         f.fake.head_body(&key(REMOTE)).unwrap(),
@@ -1477,6 +1494,244 @@ async fn store_seed_copies_into_a_folder_claimed_empty_before() {
     let report = f.seed(&m).await;
     assert!(report.copied.is_empty(), "{report:?}");
     assert_eq!(f.fake.paths(), [MARKER_PATH, "notes.txt"]);
+}
+
+/// A first start whose marker could not be created (the store refused),
+/// then somebody put a file into the folder: the intent of the copy is
+/// forgotten, the folder is adopted, not copied into.
+#[tokio::test]
+async fn an_intent_without_a_claim_does_not_block_adopting() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    f.fake.push_fault(FakeFault::Unavailable);
+    let m = f.open(options("inst-a"));
+    assert!(m.start_with_working_copy(f.lane.as_ref()).await.is_err());
+    drop(m);
+    f.fake
+        .edit(&key("notes.txt"), "a note", Some("store:alice"));
+    let m = f.open(options("inst-a"));
+    let r = m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    assert!(
+        matches!(&r.access, Access::Unclaimed(why) if why.contains("adopt")),
+        "{r:?}"
+    );
+    assert!(m.status().unwrap().seeding.is_none(), "no stale copy shown");
+    let r = f.sync(&m).await;
+    assert!(r.notices.iter().any(|n| n.contains("adopt")), "{r:?}");
+    m.adopt(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert_eq!(m.access(), Access::Writable);
+    assert!(m.status().unwrap().seeding.is_none());
+    assert!(m.ledger_entry(PAGE).is_ok());
+}
+
+/// Another deployment wins the marker at the same time: the start is
+/// refused and the intent of the copy forgotten, so a later take-over does
+/// not copy into that deployment's folder.
+#[tokio::test]
+async fn a_lost_marker_race_leaves_no_copy_for_a_take_over() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    f.fake.push_fault(FakeFault::Changed);
+    let m = f.open(options("inst-a"));
+    assert!(m.start_with_working_copy(f.lane.as_ref()).await.is_err());
+    drop(m);
+    let marker = serde_json::json!({ "instance_id": "inst-b", "generation": 3, "claimed_ms": 1 });
+    f.fake
+        .edit(&key(MARKER_PATH), marker.to_string(), Some("store:other"));
+    f.fake.edit(
+        &key(OTHER_REMOTE),
+        page("beta", "theirs"),
+        Some("store:other"),
+    );
+    let m = f.open(options("inst-a"));
+    let r = m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    assert!(matches!(r.access, Access::NotOwner(_)), "{r:?}");
+    assert!(m.status().unwrap().seeding.is_none());
+    let writes = f.fake.write_calls();
+    let taken = m.take_over().await.unwrap();
+    assert_eq!(taken.access, Access::Writable, "{taken:?}");
+    assert!(m.status().unwrap().seeding.is_none());
+    assert_eq!(
+        f.fake.paths(),
+        [OTHER_REMOTE, MARKER_PATH],
+        "nothing copied there"
+    );
+    assert!(f.fake.write_calls() > writes, "the marker was claimed");
+}
+
+/// A copy or a sync run holds the copy: a second one answers in_progress,
+/// a sync run says so, and take-over and adopt wait for it.
+#[tokio::test]
+async fn a_copy_in_progress_is_not_run_twice() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    let m = f
+        .open(options("inst-a"))
+        .with_hook(park_at(MirrorStep::SeedCreated));
+    m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    let first = m.seed(f.lane.as_ref(), &f.gate);
+    tokio::pin!(first);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut first)
+            .await
+            .is_err()
+    );
+    let second = m.seed(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(second.in_progress && !second.finished, "{second:?}");
+    let r = m.sync(f.lane.as_ref(), &f.gate).await.unwrap();
+    assert!(r.notices.iter().any(|n| n.contains("in progress")), "{r:?}");
+    assert!(m.take_over().await.is_err());
+}
+
+/// The store was down when the deployment started during a copy: the next
+/// sync run runs the start check and resumes the copy.
+#[tokio::test]
+async fn a_sync_run_resumes_a_copy_after_the_store_was_down_at_start() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    {
+        let m = f.open(options("inst-a"));
+        m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    }
+    f.fake.set_reachable(false);
+    let m = f.open(options("inst-a"));
+    let r = m.start().await.unwrap();
+    assert!(
+        matches!(r.access, Access::Unavailable { claimed: false, .. }),
+        "{r:?}"
+    );
+    f.fake.set_reachable(true);
+    let r = f.sync(&m).await;
+    assert!(r.notices.iter().any(|n| n.contains("copied")), "{r:?}");
+    assert_eq!(m.access(), Access::Writable);
+    assert_eq!(f.fake.paths(), [REMOTE, MARKER_PATH]);
+}
+
+/// A folder another deployment took over before the copy resumed: neither a
+/// sync run nor `store_seed` writes there.
+#[tokio::test]
+async fn nothing_is_copied_into_a_folder_that_is_not_ours() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    {
+        let m = f.open(options("inst-a"));
+        m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    }
+    let marker = serde_json::json!({ "instance_id": "inst-b", "generation": 9, "claimed_ms": 1 });
+    f.fake
+        .edit(&key(MARKER_PATH), marker.to_string(), Some("store:other"));
+    let m = f.open(options("inst-a"));
+    assert!(matches!(
+        m.start().await.unwrap().access,
+        Access::NotOwner(_)
+    ));
+    let writes = f.fake.write_calls();
+    let r = f.sync(&m).await;
+    assert!(r.notices.iter().any(|n| n.contains("not synced")), "{r:?}");
+    let report = f.seed(&m).await;
+    assert!(report.skipped.is_some() && !report.finished, "{report:?}");
+    assert_eq!(f.fake.write_calls(), writes, "nothing written");
+    assert_eq!(f.fake.paths(), [MARKER_PATH]);
+}
+
+/// Pages that come into and leave the working copy while the copy runs: the
+/// copy ends only when every page there has its file, and counts them.
+#[tokio::test]
+async fn pages_added_and_removed_during_the_copy_are_followed() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    f.hold(OTHER, &page("beta", "two")).await;
+    let lane = Arc::clone(&f.lane);
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook: StepHook = Arc::new(move |s| {
+        let lane = Arc::clone(&lane);
+        let once = Arc::clone(&once);
+        Box::pin(async move {
+            if s == MirrorStep::SeedCreated && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                hold_in(&lane, NEW_PAGE, &page("new", "came in")).await;
+                escurel_storage::sequenced::sequenced(OTHER, lane.store.delete(&key(OTHER)))
+                    .await
+                    .unwrap();
+            }
+        })
+    });
+    let m = f.open(options("inst-a")).with_hook(hook);
+    let r = m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    assert!(
+        matches!(r.access, Access::Seeding { total: 2, .. }),
+        "{r:?}"
+    );
+    let report = f.seed(&m).await;
+    assert!(report.finished, "{report:?}");
+    assert_eq!((report.done, report.total), (2, 2), "{report:?}");
+    assert_eq!(report.copied, [PAGE, NEW_PAGE], "{report:?}");
+    assert_eq!(f.fake.paths(), [REMOTE, NEW_REMOTE, MARKER_PATH]);
+    assert!(m.ledger_entry(OTHER).unwrap().is_none());
+    f.unhold(NEW_PAGE).await;
+}
+
+/// `store_seed` on a folder claimed empty before, while a write is in
+/// flight: the copy does not start (nothing changes), and starts once the
+/// write is done.
+#[tokio::test]
+async fn a_late_copy_waits_for_writes_in_flight() {
+    let f = Fx::new();
+    let m = f.open(options("inst-a"));
+    assert_eq!(m.start().await.unwrap().access, Access::Writable);
+    f.hold(PAGE, &page("acme", "one")).await;
+    let beta = page("beta", "new");
+    let held = f.fake.hold_next(HoldPoint::BeforeApply);
+    let during = async {
+        held.arrived().await;
+        let report = f.seed(&m).await;
+        held.release();
+        report
+    };
+    let (written, report) = tokio::join!(f.write(&m, OTHER, &beta), during);
+    written.unwrap();
+    let why = report.skipped.clone().expect("skipped");
+    assert!(why.contains("unfinished"), "{why}");
+    assert_eq!(m.access(), Access::Writable);
+    assert!(m.status().unwrap().seeding.is_none());
+    // The write is done: the copy has a ledger row to find now, so no first
+    // copy is owed any more (the page without a row is copied by its next
+    // write).
+    let report = f.seed(&m).await;
+    assert!(
+        report
+            .skipped
+            .as_ref()
+            .is_some_and(|w| w.contains("ledger")),
+        "{report:?}"
+    );
+}
+
+/// Detaching while a copy is unfinished is allowed: the folder keeps the
+/// pages copied so far, and the next attach has to adopt or empty it.
+#[tokio::test]
+async fn detaching_during_a_copy_leaves_a_partly_copied_folder() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    f.hold(OTHER, &page("beta", "two")).await;
+    let m = f.open(options("inst-a"));
+    m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    f.fake.edit(
+        &key(OTHER_REMOTE),
+        page("beta", "in the way"),
+        Some("store:alice"),
+    );
+    let report = f.seed(&m).await;
+    assert!(report.stopped.is_some(), "{report:?}");
+    m.detach(&f.gate).await.unwrap();
+    assert_eq!(m.access(), Access::Detached);
+    assert_eq!(f.fake.paths(), [REMOTE, OTHER_REMOTE], "the marker is gone");
+    let m = f.open(options("inst-a"));
+    let r = m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    assert!(
+        matches!(&r.access, Access::Unclaimed(why) if why.contains("adopt")),
+        "{r:?}"
+    );
 }
 
 // ---- new files: proposals for new objects --------------------------------
