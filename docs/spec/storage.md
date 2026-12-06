@@ -1031,7 +1031,11 @@ folder empty (only the mirror's own files) while the working copy holds
 mirrored pages records the intent of a copy (`seeding`, the number of pages)
 in the store row **before** it creates the marker, and keeps it when it
 records the claim. A row with the intent and no claim still counts as a first
-start. A start that finds the marker ours and no claim recorded (a crash or a
+start (also for `store_adopt`, which clears the intent: an adopted folder is
+taken in, not copied into). A first start that is refused (another deployment
+claimed the folder at the same time, or owns it) or finds files in the folder
+clears the intent, and so does a take-over of a folder for which no claim was
+recorded: no copy goes into a folder that is not the one claimed empty. A start that finds the marker ours and no claim recorded (a crash or a
 lost reply between the create and recording) takes the intent over, or works
 it out again from the working copy, so the pages are copied either way. The
 gateway listens at once (`/readyz` does not wait); the access is `seeding`
@@ -1046,15 +1050,32 @@ records the ledger row in step. A file already at the path (a copy killed betwee
 creating and recording) is recorded when its newest version holds exactly
 the encoded bytes; anything else there stops the copy with the reason (kept
 in the store row and shown in the access and in `store_status`), until it is
-removed. When every page has a row, `seeding` is cleared, the change token
-dropped (the next sync run lists in full) and the mirror becomes writable.
+removed. The reason says whether the file looks like a leftover of an earlier
+copy or was saved by somebody else (the folder may be in use: choose an empty
+folder, or detach and adopt this one, rather than removing their file). The
+copy ends only when, under the write gate, the pages listed again from the
+working copy all have a ledger row: pages that came in during the copy are
+copied in a further round (at most five; then the copy stops and the next
+sync run resumes it), and `seed_total` follows the list. Then `seeding` is
+cleared, the change token dropped (the next sync run lists in full) and the
+mirror becomes writable. The copy covers exactly what the mirror scope covers
+for normal writes: every page at `<kind>/<id>.md` of a mirrored kind,
+archived pages included (they stay at their path); pack-layer pages and
+branch overlays (`@` in the name) are never mirrored.
 The copy and the sync job never run at the same time: while `seeding` is set,
-every sync run resumes the copy instead of syncing, and `store_seed` resumes
-it at once. `store_seed` also starts a copy for a deployment that claimed an
-empty folder before first copies existed: a claimed store row without
-`seeding`, no ledger row, nothing in the folder but the mirror's own files,
-and mirrored pages in the working copy. Only pages are copied; original files
-are not mirrored yet.
+every sync run resumes the copy instead of syncing (after the start check
+again, when the remote store was not reachable at start), and `store_seed`
+resumes it at once; a second copy or a sync run during one answers that a
+copy is in progress, and adopt and take-over wait for it. `store_seed` also
+starts a copy for a deployment that claimed an empty folder before first
+copies existed: a claimed store row without `seeding`, no ledger row,
+nothing in the folder but the mirror's own files, and mirrored pages in the
+working copy. It records the intent and switches the access to `seeding`
+together, under the write gate, and only while no write is in flight
+(otherwise it changes nothing and says to try again). Its answer carries
+`skipped` with the reason when it copied nothing: no copy owed (`finished`
+true), or none possible (not ours, unclaimed, unavailable, a write in
+flight). Only pages are copied; original files are not mirrored yet.
 
 **Checking a folder before switching to it** (`escurel-server store-check`).
 A deployment tool asks the binary, with the same `ESCUREL_MIRROR_*`
@@ -1095,7 +1116,11 @@ for a usage or configuration error.
   access back. The marker is
   deleted, the ledger, journal and store row are cleared, and every change
   of a mirrored page is refused until the gateway restarts without the
-  mirror. The files stay in the folder.
+  mirror. The files stay in the folder. Detaching is allowed while a first
+  copy is unfinished (stopped or stuck), so the owner can go back to
+  hosted: the folder then holds the pages copied so far and no marker, and
+  must be emptied or adopted before the next attach (a start finds files
+  and stays `unclaimed`).
 
 The store row (`store` table of the ledger database) holds the target, the
 instance id and generation, the marker's id and version, the change token,

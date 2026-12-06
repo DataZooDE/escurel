@@ -18,9 +18,15 @@ Added:
   `/readyz` does not wait, changes of mirrored pages are refused until the copy is done. A file left by a killed
   copy is recorded when it holds the same bytes; anything else at a page's path stops the copy with the reason.
   New access value `seeding` (`store_status` also answers `seeding: {done, total, stopped?}`). Every sync run
-  resumes an unfinished copy; new admin tool `store_seed` resumes it at once, or starts it for a folder claimed
-  empty before. New fake hold steps `marker-created` and `seed-created`. Only pages are copied (originals are
-  not mirrored yet).
+  resumes an unfinished copy (after the start check again when the store was down at start); new admin tool
+  `store_seed` resumes it at once, or starts it for a folder claimed empty before (under the write gate, only
+  while no write is in flight), and answers `skipped` with the reason when it copied nothing and `in_progress`
+  when a copy or sync run holds it; adopt and take-over wait for one. The copy ends only when the pages listed
+  again under the write gate all have a ledger row (pages added meanwhile are copied too). A first start that
+  is refused or finds files forgets the copy's intent; `store_adopt` takes over an intent-only row as a first
+  start. A file saved by somebody else at a page path stops the copy with a reason of its own. Detaching during
+  a copy is allowed and leaves the folder partly copied (empty or adopt it before the next attach). New fake
+  hold steps `marker-created` and `seed-created`. Only pages are copied (originals are not mirrored yet).
 - **`escurel-server store-check`**: checks the remote folder the `ESCUREL_MIRROR_*` settings name before a
   deployment switches to it, without a data directory, ledger or claim: whose it is (`empty`, `ours`,
   `other_owner`, `foreign_files`) and the start probe (cleaned up; skipped in another deployment's folder and in
@@ -29,12 +35,16 @@ Added:
 - **Identity directory** (`ESCUREL_MIRROR_DIRECTORY_URL`, `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`): accepting a
   store proposal nobody filed asks whether every editor is a member (`POST {"identities": [...]}` →
   `{"members": {...}}`, bearer from a mode-600 file, 5 s). A non-member editor refuses it
-  (`store_editor_not_member`), no clear answer refuses it as `store_directory_unavailable` (retryable). `https`,
+  (`store_editor_not_member`), no clear answer (also a redirect) refuses it as `store_directory_unavailable`
+  (retryable), a proposal naming no editor as `store_editors_incomplete`. A changeset holding a store proposal is
+  refused (`store_proposal_in_changeset`). `https`,
   or plain `http` to a loopback or private IP address. Unset, nothing changes.
 
 Changed:
-- `store_restore_page` is an agent tool: an administrator or a person who may review the page (checked under the
-  write gate) may restore it; a machine token needs the admin role; anyone else is refused `forbidden`.
+- `store_restore_page` is an agent tool: an administrator or a person who may review the page may restore it (the
+  check runs under the write gate, up to the page's reservation; the remote write of the accepted version runs
+  without it, as every mirrored write does); a machine token needs the admin role; anyone else is refused
+  `forbidden`.
 - The start probe's test file has a random name; a probe that fails part-way in `store-check` removes only the
   file it created.
 

@@ -13,7 +13,11 @@ pin (see `SKILL.md` → "How this skill is installed").
 - `store_restore_page` is no longer admin-only: a person who may review the page may restore it (a machine token
   needs the admin role; others: `forbidden`).
 - With an identity directory configured, accepting a store proposal nobody filed needs every editor to be a member:
-  new error codes `store_editor_not_member` and `store_directory_unavailable` (retryable).
+  new error codes `store_editor_not_member` and `store_directory_unavailable` (retryable); an edit naming no editor
+  answers `store_editors_incomplete`.
+- `store_seed` answers `skipped` (why nothing was copied) and `in_progress`; detaching during a copy leaves the folder
+  partly copied (empty or adopt it before the next attach).
+- A changeset holding a store proposal is refused (`store_proposal_in_changeset`): decide store proposals one by one.
 
 ## 0.49.0 — proposals for a new object
 

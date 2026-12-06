@@ -212,7 +212,10 @@ another (`store_editors_incomplete` until then). When the deployment asks an
 identity directory, accepting an edit nobody filed also needs every editor to be
 a member: otherwise `store_editor_not_member` (not retryable; a member files it,
 another accepts), or `store_directory_unavailable` (`retryable: true`) when the
-directory could not answer. `decided_by` may name only the
+directory could not answer; an edit that names no editor at all answers
+`store_editors_incomplete`. A store proposal is decided on its own:
+`promote_changeset` / `discard_changeset` refuse a changeset holding one
+(`store_proposal_in_changeset`). `decided_by` may name only the
 caller, except for a service credential (`decided_by_not_caller`). Who may see
 a store proposal follows the accepted page. Rejecting and filing need the right
 to write the page (`not_reviewer`). A store proposal cannot be opened in a
@@ -235,13 +238,18 @@ copy), every change of a mirrored page answers `store_unavailable` at once;
 reading goes on; the same holds while the deployment's first copy of its pages
 into an empty remote folder runs (`store_status` → `access: "seeding"` and
 `seeding: {done, total, stopped?}`; the operator action is `store_seed`, not
-`store_adopt`, which is for `access: "unclaimed"`). `store_restore_page`
+`store_adopt`, which is for `access: "unclaimed"`; `store_detach` is allowed
+during the copy and leaves the folder partly copied, to be emptied or adopted
+before the next attach). `store_restore_page`
 (`{page_id}`) writes the accepted version of a page on the problem list back;
 an admin or a person who may review the page may call it (a machine token needs
 the admin role; others: `forbidden`). The other operator tools are admin-only:
 `store_status` (access, last sync, direct edits waiting, problem list, the first
 copy's progress, ignored files), `store_sync`, `store_seed` (resume the first
-copy now, or start it for a folder claimed empty before), `store_resume`, `store_adopt`, `store_take_over`
+copy now, or start it for a folder claimed empty before; it answers
+`{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}`,
+`skipped` saying why nothing was copied — no copy owed, or not possible now,
+e.g. a write still in flight: try again), `store_resume`, `store_adopt`, `store_take_over`
 (`{confirm_stopped: true}`), `store_detach` (`{confirm: "detach"}`); refusals
 `store_refused`, `store_not_configured`.
 

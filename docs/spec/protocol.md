@@ -1208,8 +1208,12 @@ write of its page answers `store_changed`.
   when the directory answers that every editor is a member: an editor who is
   not refuses it (`store_editor_not_member`; a member files it, another
   accepts), a directory that cannot answer for every editor refuses it as
-  `store_directory_unavailable` (retryable). The rule is checked again under
-  the write gate. On a mirrored
+  `store_directory_unavailable` (retryable, also for a redirect, which is
+  never followed), and a proposal that names no editor at all refuses it as
+  `store_editors_incomplete` (nobody can be confirmed). The rule is checked
+  again under the write gate. A store proposal is decided on its own:
+  `promote_changeset` and `discard_changeset` refuse a changeset that holds
+  one (`store_proposal_in_changeset`). On a mirrored
   page, a promotion whose page and decision landed but whose review event or
   inbox assignment could not be stored yet answers `ok: true` with
   `announced: false`; the gateway announces it later. Accepted unchanged, the working copy
@@ -1727,7 +1731,7 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], seeding?: {done, total, stopped?}, ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
 | `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred}` | run the mirror's sync job once now |
 | `store_resume` | `{accept_deletions?}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again (with `accept_deletions: true` it files the archive proposals it paused on, once) and a halted store client write again |
-| `store_seed` | `{}` | `{finished, in_progress, done, total, copied, recorded, stopped?}` | resume the first copy of the pages into an empty folder now (`finished: true` when none is unfinished) |
+| `store_seed` | `{}` | `{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}` | resume the first copy of the pages into an empty folder now, or start one owed to a folder claimed empty before (`finished: true` when none is unfinished; `skipped` says why nothing was copied; `in_progress` when a copy or sync run holds it) |
 | `store_adopt` | `{}` | the sync report | attach a folder that already holds files at a first start |
 | `store_take_over` | `{confirm_stopped: true}` | `{access, notices}` | claim a folder another deployment owns (that deployment must be stopped) |
 | `store_detach` | `{confirm: "detach"}` | `{detached}` | release the folder once nothing is undecided; changes of mirrored pages are refused until a restart without the mirror |
@@ -1739,7 +1743,9 @@ is gone: a restored copy stays read only until `store_take_over`),
 `unclaimed` (a first start found files in the folder: `store_adopt`),
 `seeding` (the first copy of the pages into an empty folder runs or stopped:
 the `seeding` object shows how far, `stopped` why; every sync run or
-`store_seed` resumes it, `store_adopt` does not apply) or `detached`; `reason`
+`store_seed` resumes it, `store_adopt` does not apply; `store_detach` is
+allowed and leaves the folder partly copied, to be emptied or adopted before
+the next attach) or `detached`; `reason`
 says why. `paused`: the sync job stopped filing because
 an unusual share of files is gone at once (access revoked, or a mass
 deletion). `halted`: the store client stopped writing after a version slipped
