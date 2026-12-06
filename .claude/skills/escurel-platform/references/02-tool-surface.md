@@ -233,13 +233,15 @@ fields in a block) answers `store_codec` (not retryable). While the remote
 store is down, or the deployment does not own the remote folder (a restored
 copy), every change of a mirrored page answers `store_unavailable` at once;
 reading goes on; the same holds while the deployment's first copy of its pages
-into an empty remote folder runs (`store_status` → `seeding: {done, total,
-stopped?}`). `store_restore_page` (`{page_id}`) writes the accepted version of a
-page on the problem list back; an admin or anyone who may review the page may
-call it (others: `forbidden`). The other operator tools are admin-only:
+into an empty remote folder runs (`store_status` → `access: "seeding"` and
+`seeding: {done, total, stopped?}`; the operator action is `store_seed`, not
+`store_adopt`, which is for `access: "unclaimed"`). `store_restore_page`
+(`{page_id}`) writes the accepted version of a page on the problem list back;
+an admin or a person who may review the page may call it (a machine token needs
+the admin role; others: `forbidden`). The other operator tools are admin-only:
 `store_status` (access, last sync, direct edits waiting, problem list, the first
 copy's progress, ignored files), `store_sync`, `store_seed` (resume the first
-copy now), `store_resume`, `store_adopt`, `store_take_over`
+copy now, or start it for a folder claimed empty before), `store_resume`, `store_adopt`, `store_take_over`
 (`{confirm_stopped: true}`), `store_detach` (`{confirm: "detach"}`); refusals
 `store_refused`, `store_not_configured`.
 

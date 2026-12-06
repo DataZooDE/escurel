@@ -7,9 +7,11 @@ pin (see `SKILL.md` → "How this skill is installed").
 ## 0.50.0 — first copy, reviewers restore, identity directory
 
 - A deployment that starts on an empty remote folder copies its pages there first; until the copy is done, changes
-  of mirrored pages answer `store_unavailable` and `store_status` shows `seeding: {done, total, stopped?}`. New admin
-  tool `store_seed` resumes the copy (references/02).
-- `store_restore_page` is no longer admin-only: anyone who may review the page may restore it (others: `forbidden`).
+  of mirrored pages answer `store_unavailable`, `store_status` answers the new access value `seeding` and
+  `seeding: {done, total, stopped?}`. New admin tool `store_seed` resumes the copy, or starts it for a folder claimed
+  empty before (references/02).
+- `store_restore_page` is no longer admin-only: a person who may review the page may restore it (a machine token
+  needs the admin role; others: `forbidden`).
 - With an identity directory configured, accepting a store proposal nobody filed needs every editor to be a member:
   new error codes `store_editor_not_member` and `store_directory_unavailable` (retryable).
 

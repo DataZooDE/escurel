@@ -11,18 +11,21 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 Added:
 - **First copy into an empty folder** (`docs/spec/storage.md` §"Ownership, start check, adopt, take over,
-  detach"). A first start that finds an empty remote folder and mirrored pages in the working copy records
-  `seeding` with the claim and copies every page in the background (encode, create, read back and compare the
-  SHA-256, record the ledger row in step); `/readyz` does not wait, changes of mirrored pages are refused until
-  the copy is done. A file left by a killed copy is recorded when it holds the same bytes; anything else at a
-  page's path stops the copy with the reason. Every sync run resumes an unfinished copy; new admin tool
-  `store_seed` resumes it at once; `store_status` shows `seeding: {done, total, stopped?}`. New fake hold step
-  `seed-created`. Only pages are copied (originals are not mirrored yet).
+  detach"). A first start that finds an empty remote folder and mirrored pages in the working copy records the
+  intent of a copy before it creates the ownership marker (a crash or lost reply in between still copies) and
+  copies every page in the background (encode, create, read back and compare the SHA-256, record the ledger row
+  in step), looking at the marker before each page and stopping at once when the folder is no longer ours;
+  `/readyz` does not wait, changes of mirrored pages are refused until the copy is done. A file left by a killed
+  copy is recorded when it holds the same bytes; anything else at a page's path stops the copy with the reason.
+  New access value `seeding` (`store_status` also answers `seeding: {done, total, stopped?}`). Every sync run
+  resumes an unfinished copy; new admin tool `store_seed` resumes it at once, or starts it for a folder claimed
+  empty before. New fake hold steps `marker-created` and `seed-created`. Only pages are copied (originals are
+  not mirrored yet).
 - **`escurel-server store-check`**: checks the remote folder the `ESCUREL_MIRROR_*` settings name before a
   deployment switches to it, without a data directory, ledger or claim: whose it is (`empty`, `ours`,
-  `other_owner`, `foreign_files`) and the start probe (cleaned up; skipped in another deployment's folder).
-  One JSON line `{ok, target, folder, foreign_files, probe, code, message}`; exit 0 usable, 1 not, 2 usage or
-  configuration error.
+  `other_owner`, `foreign_files`) and the start probe (cleaned up; skipped in another deployment's folder and in
+  one with foreign files). One JSON line `{ok, target, folder, foreign_files, probe, code, message}`; exit 0
+  usable, 1 not, 2 usage or configuration error.
 - **Identity directory** (`ESCUREL_MIRROR_DIRECTORY_URL`, `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`): accepting a
   store proposal nobody filed asks whether every editor is a member (`POST {"identities": [...]}` →
   `{"members": {...}}`, bearer from a mode-600 file, 5 s). A non-member editor refuses it
@@ -30,8 +33,10 @@ Added:
   or plain `http` to a loopback or private IP address. Unset, nothing changes.
 
 Changed:
-- `store_restore_page` is an agent tool: an administrator or anyone who may review the page may restore it;
-  anyone else is refused `forbidden`.
+- `store_restore_page` is an agent tool: an administrator or a person who may review the page (checked under the
+  write gate) may restore it; a machine token needs the admin role; anyone else is refused `forbidden`.
+- The start probe's test file has a random name; a probe that fails part-way in `store-check` removes only the
+  file it created.
 
 ## v2026.12.06
 

@@ -976,7 +976,8 @@ After an index rebuild, recovery and every sync run re-file each `edited`
 row without an open store proposal from its saved observation.
 
 **Status** (`Mirror::status`, the admin tool `store_status`): access
-(`writable`, `unavailable`, `not_owner`, `unclaimed`, `detached`) and why,
+(`writable`, `unavailable`, `not_owner`, `unclaimed`, `seeding`, `detached`)
+and why,
 whether the store answered, the generation of the claim, the last sync, a
 pause, a halted client, the direct edits and new objects waiting (page,
 proposal, editors, `new_object`),
@@ -1018,7 +1019,8 @@ back, replaces it if unchanged, is refused when replacing an old version,
 moves it by id and deletes it (leftovers of a probe a killed process left are
 removed first). Wrong credentials, a different target, or a store that
 applies a write conditional on an old version **stop the start**
-(`ESCUREL_MIRROR_REMOTE` refused). A store that is only unreachable starts
+(`ESCUREL_MIRROR_REMOTE` refused). The probe's file has a random name. A
+store that is only unreachable starts
 **read only** when a ledger exists (and not at all at a first start); the
 sync job runs the whole start check again once it answers. A first start
 with files in the folder starts read only (`unclaimed`) until an operator
@@ -1026,15 +1028,21 @@ adopts it. Recovery runs only once the folder is ours.
 
 **First copy into an empty folder.** A first start (no ledger) that finds the
 folder empty (only the mirror's own files) while the working copy holds
-mirrored pages records `seeding` together with the claim, in the same store
-row write, so a process killed right after the claim still copies. The
-gateway listens at once (`/readyz` does not wait); the mirror stays
-`unclaimed` ("copying N page(s) to the remote store"): reading and searching
-go on, every change of a mirrored page is refused. In the background the
-copy reads the marker (the folder must still be ours), then for each mirrored
-page without a ledger row encodes it with the codec, creates its file, reads
-it back and compares the SHA-256 with the encoded bytes, and records the
-ledger row in step. A file already at the path (a copy killed between
+mirrored pages records the intent of a copy (`seeding`, the number of pages)
+in the store row **before** it creates the marker, and keeps it when it
+records the claim. A row with the intent and no claim still counts as a first
+start. A start that finds the marker ours and no claim recorded (a crash or a
+lost reply between the create and recording) takes the intent over, or works
+it out again from the working copy, so the pages are copied either way. The
+gateway listens at once (`/readyz` does not wait); the access is `seeding`
+(with `done`, `total` and, once stopped, why): reading and searching go on,
+every change of a mirrored page is refused. In the background the copy reads
+the marker (the folder must still be ours); then, for each mirrored page
+without a ledger row, it looks at the marker again (its version; a full read
+when it changed) and stops at once, writing nothing more, when the folder is
+not ours any more (`not_owner`); it encodes the page with the codec, creates
+its file, reads it back and compares the SHA-256 with the encoded bytes, and
+records the ledger row in step. A file already at the path (a copy killed between
 creating and recording) is recorded when its newest version holds exactly
 the encoded bytes; anything else there stops the copy with the reason (kept
 in the store row and shown in the access and in `store_status`), until it is
@@ -1042,10 +1050,11 @@ removed. When every page has a row, `seeding` is cleared, the change token
 dropped (the next sync run lists in full) and the mirror becomes writable.
 The copy and the sync job never run at the same time: while `seeding` is set,
 every sync run resumes the copy instead of syncing, and `store_seed` resumes
-it at once. Only pages are copied; original files are not mirrored yet. A
-deployment that started on an empty folder before this rule (a store row
-without `seeding`, pages without ledger rows) is not copied: the pages get
-their files at their next accepted write.
+it at once. `store_seed` also starts a copy for a deployment that claimed an
+empty folder before first copies existed: a claimed store row without
+`seeding`, no ledger row, nothing in the folder but the mirror's own files,
+and mirrored pages in the working copy. Only pages are copied; original files
+are not mirrored yet.
 
 **Checking a folder before switching to it** (`escurel-server store-check`).
 A deployment tool asks the binary, with the same `ESCUREL_MIRROR_*`
@@ -1053,13 +1062,16 @@ environment, whether the folder is usable before it switches a deployment to
 it. The check builds the store client only: no tenant data directory, no
 ledger, no claim. It lists the folder, reads the marker and compares it with
 the instance id in `ESCUREL_MIRROR_INSTANCE_FILE` (a missing file: no
-instance yet), and runs the probe above in `escurel-probe/` (removing only its
-own test file, also when it fails part-way). It prints exactly one JSON line,
+instance yet), and runs the probe above in `escurel-probe/` under a random
+name (removing only the file it created, recognised by its id, also when it
+fails part-way). It prints exactly one JSON line,
 `{"ok", "target", "folder", "foreign_files", "probe", "code", "message"}`:
-`folder` is `empty`, `ours`, `other_owner` (any marker not naming this
-instance; the probe is then skipped, so the check never writes into another
-deployment's folder), `foreign_files` (files and no marker) or `unknown` (not
-listed); `probe` `passed`, `failed` or `skipped`; `code` `ready`,
+`folder` is `empty`, `ours` (the marker names this instance id; the check
+cannot tell a restored copy with the same instance file from the original),
+`other_owner` (any marker not naming this instance), `foreign_files` (files
+and no marker) or `unknown` (not listed); for `other_owner` and
+`foreign_files` the probe is skipped, so the check never writes into a folder
+it would not use; `probe` `passed`, `failed` or `skipped`; `code` `ready`,
 `other_owner`, `foreign_files`, `store_unavailable`, `store_refused`,
 `probe_failed`, or `config` / `usage`; `message` is written for an end user.
 Exit 0 when the folder is empty or ours and the probe passed, 1 otherwise, 2
@@ -1104,7 +1116,9 @@ The fenced-fields codec compares an indented code block byte for byte.
 **Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against
 the fake (with dropped futures at `sync-observed`, `sync-noted`,
 `marker-claimed` and `probe-created`; the first copy with a file created and
-not recorded, a foreign file at a page's path, a store that refuses), the
+not recorded, a lost reply to the marker's create, a takeover in the middle
+of the copy, a foreign file at a page's path, a store that refuses, a copy
+started on request for a folder claimed empty before), the
 first copy against both store clients, and the edit, metadata, deletion,
 reformatting, rename and new-object cases against both store clients and
 their local test servers. `mirror_sigkill.rs` kills the real server with
@@ -1114,9 +1128,10 @@ accepting and rejecting a proposal for a new object, after a write whose
 version slipped (recovery finds our bytes above the slipped version,
 finalises ours, files the slipped one and keeps the halt), and in the start
 probe (`marker-claimed`, `probe-created`; the next start serves writes and
-leaves no probe file), and in the first copy right after a file was created
-(`seed-created`; the next start records that file, copies the rest and serves
-writes). `crates/escurel-mirror/tests/check.rs` and `store_check_cmd.rs` run
+leaves no probe file), between creating the marker and recording the claim at
+a first start with pages (`marker-created`; the next start still copies them),
+and in the first copy right after a file was created (`seed-created`; the next
+start records that file, copies the rest and serves writes). `crates/escurel-mirror/tests/check.rs` and `store_check_cmd.rs` run
 the folder check against the fake (through the binary) and both clients'
 local test servers; `mirror_sync.rs` covers who may restore a page and the
 identity directory. The live tests of both clients

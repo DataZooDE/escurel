@@ -1736,10 +1736,11 @@ require an operator (`-32001`, `data.code: operator_required`). See
 store did not answer: changes are refused at once until a sync run reaches
 it), `not_owner` (the folder's ownership marker names another deployment, or
 is gone: a restored copy stays read only until `store_take_over`),
-`unclaimed` (a first start found files in the folder: `store_adopt`; or the
-first copy of the pages into an empty folder runs or stopped: `seeding` shows
-how far, `stopped` why, and every sync run or `store_seed` resumes it) or
-`detached`; `reason` says why. `paused`: the sync job stopped filing because
+`unclaimed` (a first start found files in the folder: `store_adopt`),
+`seeding` (the first copy of the pages into an empty folder runs or stopped:
+the `seeding` object shows how far, `stopped` why; every sync run or
+`store_seed` resumes it, `store_adopt` does not apply) or `detached`; `reason`
+says why. `paused`: the sync job stopped filing because
 an unusual share of files is gone at once (access revoked, or a mass
 deletion). `halted`: the store client stopped writing after a version slipped
 in before one of its writes. `waiting` are the direct edits awaiting a
