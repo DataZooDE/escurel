@@ -113,8 +113,10 @@ pub(super) async fn tool_store_restore_page(
 ) -> Result<Value, JsonRpcError> {
     let a: RestoreArgs = parse_args(args, "store_restore_page")?;
     mirror(state, "store_restore_page")?;
-    // Checked under the gate the restore holds, so an ACL change cannot slip
-    // in between the check and the write.
+    // Checked under the write gate, which the restore takes over: an ACL
+    // change cannot land between the check and the restore's reservation of
+    // the page. The remote write itself runs without the gate, as every
+    // mirrored write does; it writes only the accepted version.
     let gate = state.update_page_gate.lock().await;
     let may = caller.is_admin
         || (!caller.is_machine()

@@ -760,6 +760,16 @@ async fn the_identity_directory_keeps_edits_of_non_members_from_direct_acceptanc
         "{out}"
     );
     assert_eq!(out["issues"][0]["retryable"], json!(true), "{out}");
+    // A redirect is not followed: the bearer goes to the configured URL only.
+    *dir.status.lock().unwrap() = Some(302);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_directory_unavailable"),
+        "{out}"
+    );
     *dir.status.lock().unwrap() = None;
     dir.malformed
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -821,5 +831,147 @@ async fn the_identity_directory_keeps_edits_of_non_members_from_direct_acceptanc
     assert_eq!(
         h.indexer.read_page_markdown(ACME).await.unwrap(),
         Some(customer("edited by a member"))
+    );
+}
+
+/// A store proposal as the sync job files it, written straight into the
+/// draft table: `editors` named by the store, complete or not.
+async fn store_draft(h: &Harness, editors: &[&str], changeset: Option<&str>) -> String {
+    let draft = h
+        .indexer
+        .create_draft(escurel_index::drafts::NewDraft {
+            target_page_id: ACME.to_owned(),
+            content: customer("from the store"),
+            base_sha256: Some(escurel_index::drafts::content_hash(&customer("one"))),
+            author: "escurel:store".to_owned(),
+            origin: Some(escurel_index::drafts::ORIGIN_STORE.to_owned()),
+            editors: editors.iter().map(|e| (*e).to_owned()).collect(),
+            editors_complete: true,
+            changeset_id: changeset.map(str::to_owned),
+            ..escurel_index::drafts::NewDraft::default()
+        })
+        .await
+        .unwrap();
+    draft.draft_id
+}
+
+/// With a directory configured, a store proposal that names no editor at
+/// all is not accepted directly: nobody can be confirmed as a member.
+#[tokio::test]
+async fn a_store_proposal_naming_no_editor_is_refused_with_a_directory() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let id = store_draft(&h, &[], None).await;
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editors_incomplete"),
+        "{out}"
+    );
+    assert!(dir.asked.lock().unwrap().is_empty(), "nobody to ask about");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("one"))
+    );
+}
+
+/// A store proposal is decided on its own: a changeset that holds one is
+/// neither promoted nor discarded as a whole.
+#[tokio::test]
+async fn a_changeset_holding_a_store_proposal_is_refused() {
+    let h = start(None).await;
+    h.write_one().await;
+    store_draft(&h, &[ALICE], Some("cs-store")).await;
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    for tool in ["promote_changeset", "discard_changeset"] {
+        let out = h
+            .call(
+                &bob,
+                tool,
+                json!({ "changeset_id": "cs-store", "reason": "no" }),
+            )
+            .await;
+        assert_eq!(
+            out["issues"][0]["code"],
+            json!("store_proposal_in_changeset"),
+            "{tool}: {out}"
+        );
+    }
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("one"))
+    );
+}
+
+/// `store_seed` is an admin tool. Its answer says what was copied, and why
+/// nothing was when no copy is owed (`skipped`).
+#[tokio::test]
+async fn store_seed_answers_for_an_admin_only() {
+    let h = start(None).await;
+    let member = h.member("user:writer", None);
+    let refused = h.rpc(&member, "store_seed", json!({})).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    // A page that came into the working copy without a write (a folder
+    // claimed while the working copy was empty): the copy takes it over.
+    escurel_storage::sequenced::sequenced(ACME, h.indexer.update_page(ACME, &customer("one")))
+        .await
+        .unwrap();
+    let admin = h.admin();
+    let out = h.call(&admin, "store_seed", json!({})).await;
+    assert_eq!(out["finished"], json!(true), "{out}");
+    assert_eq!(out["copied"], json!([ACME]), "{out}");
+    assert_eq!(out["in_progress"], json!(false), "{out}");
+    assert!(out["skipped"].is_null(), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from(customer("one"))
+    );
+    let out = h.call(&admin, "store_seed", json!({})).await;
+    assert_eq!(out["finished"], json!(true), "{out}");
+    assert!(
+        out["skipped"]
+            .as_str()
+            .is_some_and(|w| w.contains("no first copy is owed")),
+        "{out}"
+    );
+}
+
+/// A machine token is never a reviewer: even one that may write the page
+/// may not restore it without the admin role.
+#[tokio::test]
+async fn a_machine_token_that_may_write_the_page_may_not_restore_it() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(&remote_key(), "no header\n", Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+    let agent = h
+        .process
+        .mint_token_narrowed(TENANT, "customer", &["editors"]);
+    let out = h
+        .rpc(&agent, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["error"]["data"]["code"], json!("forbidden"), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from_static(b"no header\n"),
+        "nothing written"
     );
 }

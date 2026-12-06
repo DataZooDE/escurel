@@ -1895,7 +1895,7 @@ pub(super) async fn store_directory_refusal(
     draft: &DraftInfo,
 ) -> Option<Value> {
     let directory = state.mirror_directory.as_ref()?;
-    if !draft.is_store_proposal() || !draft.filed_by.is_empty() || draft.editors.is_empty() {
+    if !draft.is_store_proposal() || !draft.filed_by.is_empty() {
         return None;
     }
     let issue = |code: &str, message: String, suggestion: &str, retryable: bool| {
@@ -1911,6 +1911,21 @@ pub(super) async fn store_directory_refusal(
             }],
         })
     };
+    // Nobody named as an editor: the directory cannot vouch for anyone, so
+    // the edit is not accepted directly (fail closed).
+    if draft.editors.is_empty() {
+        return Some(issue(
+            "store_editors_incomplete",
+            format!(
+                "`{}` names nobody who edited it in the remote store, so the directory of \
+                 members cannot confirm its editors; it cannot be accepted directly",
+                draft.draft_id
+            ),
+            "a member files it under their own name (`file_store_proposal`), then another \
+             member accepts it",
+            false,
+        ));
+    }
     match directory.members(&draft.editors).await {
         Ok(members) => {
             let outside: Vec<&str> = draft
@@ -2379,6 +2394,25 @@ async fn changeset_members(
         if !may_see(indexer, caller, m).await? {
             return Ok(Err(not_found_changeset(changeset_id)));
         }
+    }
+    // A store proposal is decided on its own (`promote_draft` /
+    // `discard_draft`): the four-eyes rule, the identity directory and the
+    // write-back on rejection apply there, not to a changeset's members.
+    if let Some(store) = members.iter().find(|m| m.is_store_proposal()) {
+        return Ok(Err(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "store_proposal_in_changeset",
+                "location": "changeset_id",
+                "message": format!(
+                    "changeset `{changeset_id}` holds the store proposal `{}`, which is decided \
+                     on its own",
+                    store.draft_id
+                ),
+                "suggestion": "decide it with promote_draft or discard_draft",
+            }],
+        })));
     }
     Ok(Ok(members))
 }

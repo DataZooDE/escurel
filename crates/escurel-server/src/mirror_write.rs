@@ -705,7 +705,8 @@ const RESTORED: &str = "superseded: the accepted version was restored in the rem
 /// observed version, or as a new file when it is gone; then close any store
 /// proposal of the page that is still open (it held the problem's bytes).
 /// The caller holds `guard` (`update_page_gate`) and has checked under it
-/// that `principal` may do this.
+/// that `principal` may do this; the page is reserved under that guard, and
+/// the gate is released for the remote write as for every mirrored write.
 pub(crate) async fn restore_page<'g>(
     state: &'g crate::server::AppState,
     indexer: &Indexer,
