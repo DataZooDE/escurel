@@ -9,6 +9,8 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+## v2026.12.06
+
 Added:
 - **Remote store sync, status and ownership** (`docs/spec/storage.md` §"The sync job", §"Ownership, start
   check, adopt, take over, detach"). A sync job (`ESCUREL_MIRROR_SYNC_SECS`, default 60) reads the remote
