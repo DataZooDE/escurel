@@ -126,6 +126,7 @@ async fn the_fake_folder_is_checked_without_claiming_it() {
     assert_eq!(code, 1, "{json}");
     assert_eq!(json["folder"], "foreign_files");
     assert_eq!(json["foreign_files"], 1);
+    assert_eq!(json["probe"], "skipped", "nothing written there");
 }
 
 #[test]

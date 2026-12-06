@@ -8,15 +8,17 @@
 //! **another** deployment (any other marker, also when this deployment has
 //! no instance id yet), or holds **foreign files** without a marker. The
 //! probe is the start check's ([`crate::Mirror::start`]); it is skipped for a
-//! folder another deployment owns, so a check never writes there. The
-//! folder is usable when it is empty or ours and the probe passed.
+//! folder another deployment owns or that holds foreign files, so a check
+//! never writes there. The folder is usable when it is empty or ours and the
+//! probe passed. "Ours" compares the instance id only: a restored copy with
+//! the same instance file sees the original's folder as ours.
 
 use std::time::Duration;
 
 use escurel_storage::{RemoteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use crate::owner::{Prober, own_path};
+use crate::owner::{ProbeError, Prober, own_path};
 
 /// Whose the folder is ([`FolderCheck::folder`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +42,8 @@ pub enum FolderState {
 pub enum ProbeState {
     Passed,
     Failed,
-    /// Not run: the folder could not be listed, or another deployment owns
-    /// it.
+    /// Not run: the folder could not be listed, another deployment owns it,
+    /// or it holds foreign files.
     Skipped,
 }
 
@@ -120,28 +122,39 @@ pub async fn check_folder(
             .to_owned();
         return out;
     }
+    // A folder with somebody else's files is not usable whatever the probe
+    // would show: nothing is written there.
+    if out.folder == FolderState::ForeignFiles {
+        out.code = "foreign_files".to_owned();
+        out.message = format!(
+            "This folder already contains {} file(s) that were not written by this \
+             installation. Choose an empty folder.",
+            out.foreign_files
+        );
+        return out;
+    }
     let mut notices = Vec::new();
     match prober.probe(&mut notices, false).await {
         Ok(()) => out.probe = ProbeState::Passed,
-        Err(e) => {
+        Err(ProbeError::Behaviour(why)) => {
+            out.probe = ProbeState::Failed;
+            "probe_failed".clone_into(&mut out.code);
+            out.message =
+                format!("The storage does not work as needed: {why}. This storage cannot be used.");
+            return out;
+        }
+        Err(ProbeError::Store(e)) => {
             out.probe = ProbeState::Failed;
             return refused(out, &e, "write a test file");
         }
     }
     match out.folder {
-        FolderState::ForeignFiles => {
-            out.code = "foreign_files".to_owned();
-            out.message = format!(
-                "This folder already contains {} file(s) that were not written by this \
-                 installation. Choose an empty folder.",
-                out.foreign_files
-            );
-        }
         FolderState::Ours => {
             out.ok = true;
             "ready".clone_into(&mut out.code);
-            out.message = "This folder is already connected to this installation and works \
-                           as needed."
+            out.message = "This folder carries this installation's ownership marker, and the \
+                           storage works as needed. If this installation was restored from a \
+                           copy, make sure the original no longer uses the folder."
                 .to_owned();
         }
         _ => {
@@ -163,13 +176,6 @@ fn refused(mut out: FolderCheck, e: &StoreError, what: &str) -> FolderCheck {
             format!(
                 "The storage could not be reached while trying to {what} ({why}). Check the \
                  connection and try again."
-            ),
-        ),
-        StoreError::Io(io) if io.to_string().starts_with("start probe:") => (
-            "probe_failed",
-            format!(
-                "The storage does not work as needed: {}. This storage cannot be used.",
-                io.to_string().trim_start_matches("start probe:").trim()
             ),
         ),
         StoreError::Changed(_) | StoreError::Slipped { .. } => (

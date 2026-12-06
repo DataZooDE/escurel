@@ -2435,7 +2435,8 @@ fn drive_client(
         // The error names the file and what is wrong with it, never its content.
         tracing::error!(target: "escurel", error = %e, "the shared drive client cannot be set up");
         refuse(
-            "the shared drive client cannot be set up (key file, identity namespace or service              editor; see the log)",
+            "the shared drive client cannot be set up (key file, identity namespace or service \
+             editor; see the log)",
         )
     })?;
     Ok(store)

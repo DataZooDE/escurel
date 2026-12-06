@@ -888,16 +888,17 @@ impl Prober<'_> {
     }
 
     /// Write, read, replace if unchanged, be refused when changed, move and
-    /// delete a test file in [`PROBE_FOLDER`]. With `clean_leftovers`,
-    /// leftovers of an earlier probe (a process killed mid-probe) are
-    /// removed first (the start check: the folder is ours); without it, only
-    /// the probe's own file is removed, also when the probe fails part-way
-    /// (a check of a folder that may be another deployment's).
+    /// delete a test file in [`PROBE_FOLDER`], under a random name. With
+    /// `clean_leftovers`, leftovers of an earlier probe (a process killed
+    /// mid-probe) are removed first (the start check: the folder is ours);
+    /// without it, a probe that fails part-way removes only the file it
+    /// created itself, recognised by its id (a check of a folder that may be
+    /// another deployment's).
     pub(crate) async fn probe(
         &self,
         notices: &mut Vec<String>,
         clean_leftovers: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), ProbeError> {
         if clean_leftovers {
             let listing = self.bounded(self.remote.list_folder()).await?;
             for left in listing.iter().filter(|e| {
@@ -912,7 +913,7 @@ impl Prober<'_> {
                         .await
                     {
                         Ok(()) | Err(StoreError::NotFound(_) | StoreError::Changed(_)) => {}
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(e.into()),
                     }
                     notices.push(format!(
                         "removed a test file of an earlier start: {}",
@@ -921,31 +922,42 @@ impl Prober<'_> {
                 }
             }
         }
-        let n = format!("{}-{}", now_ms(), std::process::id());
+        let n = format!("{}-{:016x}", now_ms(), rand::random::<u64>());
         let key = self.key(&format!("{PROBE_FOLDER}/probe-{n}.txt"))?;
         let moved = self.key(&format!("{PROBE_FOLDER}/moved-{n}.txt"))?;
-        let probed = self.probe_file(&key, &moved).await;
-        if probed.is_err() && !clean_leftovers {
-            self.remove_quietly(&key).await;
-            self.remove_quietly(&moved).await;
+        let mut created = None;
+        let probed = self.probe_file(&key, &moved, &mut created).await;
+        if probed.is_err()
+            && !clean_leftovers
+            && let Some(id) = created
+        {
+            for at in [&key, &moved] {
+                self.remove_if_ours(at, &id).await;
+            }
         }
         probed
     }
 
+    /// The probe's steps; `created` gets the id of the test file as soon as
+    /// it exists.
     async fn probe_file(
         &self,
         key: &escurel_storage::Key,
         moved: &escurel_storage::Key,
-    ) -> Result<(), StoreError> {
+        created_id: &mut Option<String>,
+    ) -> Result<(), ProbeError> {
         let created = self
             .bounded(self.remote.create(key, Bytes::from_static(b"probe 1\n")))
             .await?;
+        *created_id = Some(created.file.id.clone());
         if let Some(hook) = self.hook {
             hook(MirrorStep::ProbeCreated).await;
         }
         let read = self.bounded(self.remote.read(&created.file)).await?;
         if read.body != Bytes::from_static(b"probe 1\n") {
-            return Err(probe_failed("the test file reads back other bytes"));
+            return Err(ProbeError::Behaviour(
+                "the test file reads back other bytes",
+            ));
         }
         let second = self
             .bounded(self.remote.replace(
@@ -964,20 +976,24 @@ impl Prober<'_> {
         {
             Err(StoreError::Changed(_)) => {}
             Ok(_) | Err(StoreError::Slipped { .. }) => {
-                return Err(probe_failed(
+                return Err(ProbeError::Behaviour(
                     "the store applied a write conditional on an old version",
                 ));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
         self.bounded(self.remote.rename(&second.file, moved))
             .await?;
         let head = self
             .bounded(self.remote.stat(moved))
             .await?
-            .ok_or_else(|| probe_failed("the moved test file is not at its new path"))?;
+            .ok_or(ProbeError::Behaviour(
+                "the moved test file is not at its new path",
+            ))?;
         if head.file.id != created.file.id {
-            return Err(probe_failed("a move by id gave the file another id"));
+            return Err(ProbeError::Behaviour(
+                "a move by id gave the file another id",
+            ));
         }
         let file = RemoteRef {
             key: moved.clone(),
@@ -988,12 +1004,38 @@ impl Prober<'_> {
         Ok(())
     }
 
-    /// Delete the file at `key` if there is one; failures are ignored.
-    async fn remove_quietly(&self, key: &escurel_storage::Key) {
-        if let Ok(Some(meta)) = self.bounded(self.remote.stat(key)).await {
+    /// Delete the file at `key` when it is the one with id `id`; failures
+    /// are ignored.
+    async fn remove_if_ours(&self, key: &escurel_storage::Key, id: &str) {
+        if let Ok(Some(meta)) = self.bounded(self.remote.stat(key)).await
+            && meta.file.id == id
+        {
             let _ = self
                 .bounded(self.remote.delete(&meta.file, &meta.version))
                 .await;
+        }
+    }
+}
+
+/// Why the probe failed: the store failed a call, or it answered in a way
+/// the mirror cannot work with.
+#[derive(Debug)]
+pub(crate) enum ProbeError {
+    Store(StoreError),
+    Behaviour(&'static str),
+}
+
+impl From<StoreError> for ProbeError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<ProbeError> for StoreError {
+    fn from(e: ProbeError) -> Self {
+        match e {
+            ProbeError::Store(e) => e,
+            ProbeError::Behaviour(why) => probe_failed(why),
         }
     }
 }

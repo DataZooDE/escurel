@@ -87,23 +87,25 @@ async fn another_deployments_folder_is_not_usable_and_is_not_written_to() {
 }
 
 #[tokio::test]
-async fn a_folder_with_files_and_no_marker_is_not_usable_but_probed() {
+async fn a_folder_with_files_and_no_marker_is_not_usable_and_not_written_to() {
     let fake = FakeRemoteStore::new();
     fake.edit(&Key::new(TENANT, "notes.txt").unwrap(), "a note", None);
     fake.edit(&Key::new(TENANT, "customer/x.md").unwrap(), "x", None);
+    let writes = fake.write_calls();
     let c = check_folder(&fake, TENANT, Some("inst-a"), TIMEOUT).await;
     assert!(!c.ok, "{c:?}");
     assert_eq!(
         (c.folder, c.probe, c.code.as_str()),
         (
             FolderState::ForeignFiles,
-            ProbeState::Passed,
+            ProbeState::Skipped,
             "foreign_files"
         )
     );
     assert_eq!(c.foreign_files, 2);
     assert!(c.message.contains("2 file(s)"), "{c:?}");
     assert_eq!(fake.paths(), ["customer/x.md", "notes.txt"]);
+    assert_eq!(fake.write_calls(), writes, "nothing written");
 }
 
 #[tokio::test]
