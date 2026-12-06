@@ -43,15 +43,31 @@ use escurel_storage::remote::sha256_hex;
 use escurel_storage::{Key, RemoteMeta, RemoteRef, RemoteStore, StoreError};
 use tokio::sync::MutexGuard;
 
+mod codec;
 mod db;
+mod dismiss;
 mod error;
+mod identity;
 mod observations;
+mod owner;
 mod scope;
+mod sync;
 
-pub use db::{FileState, JournalEntry, JournalKind, LedgerEntry, Operation, Stage};
+pub use codec::{
+    Codec, CodecError, Decoded, FencedFieldsCodec, NOTICE_FIELDS_CHANGED, NOTICE_FIELDS_DAMAGED,
+    NOTICE_FIELDS_MISSING, PlainCodec,
+};
+pub use db::{
+    FileState, JournalEntry, JournalKind, LedgerEntry, Operation, RejectedFile, Stage, StoreRow,
+};
 pub use error::MirrorError;
+pub use identity::{
+    IDENTITY_MAX_BYTES, Identity, IdentityError, IdentityRules, canonical_identities, namespace_ok,
+};
 pub use observations::{Observation, Observations};
+pub use owner::{MARKER_PATH, Marker, PROBE_FOLDER, StartReport};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
+pub use sync::{Ignored, ProblemPage, StoreStatus, SyncReport, WaitingEdit};
 
 use db::{MirrorDb, now_ms};
 
@@ -83,6 +99,38 @@ pub struct MirrorOptions {
     /// A remote version larger than this is not read: its page is recorded
     /// as a problem and nothing is saved as an observation.
     pub max_remote_bytes: u64,
+    /// The remote store's account the gateway itself writes as. A version
+    /// saved by it is nobody's edit: it never counts as an editor, and such
+    /// a version counts as one with no author.
+    pub service_editor: Option<String>,
+    /// The namespace of the remote store's accounts in the canonical
+    /// identity form ([`Identity`]). Accepting or filing a store proposal
+    /// needs a verified identity of the caller in it; `None` refuses both.
+    pub identity_namespace: Option<String>,
+    /// How identities are canonicalised (which namespaces keep their case).
+    pub identity_rules: IdentityRules,
+    /// How a page is held in the remote store ([`Codec`]): the journal's
+    /// `encoded` form is this codec's encoding, and every observed version is
+    /// decoded with it before it becomes a store proposal.
+    pub codec: Arc<dyn Codec>,
+    /// This deployment's instance id, kept outside the backup bundle: the
+    /// ownership marker in the folder names it ([`Mirror::start`]). `None`:
+    /// the start check refuses.
+    pub instance_id: Option<String>,
+    /// A direct edit found by the sync job is filed once its version has
+    /// been unchanged this long (editors save while people type).
+    pub settle: Duration,
+    /// After this many writes in a row that found the store unreachable,
+    /// every change is refused at once until a sync run reaches it again.
+    pub breaker_after: u32,
+    /// Before a write, the ownership marker is read again when it was last
+    /// checked longer ago than this.
+    pub owner_recheck: Duration,
+    /// The sync job pauses instead of filing archive proposals when at
+    /// least this many mirrored files ...
+    pub mass_deletion_min: usize,
+    /// ... and more than this share of them are gone in one run.
+    pub mass_deletion_share: f64,
 }
 
 impl Default for MirrorOptions {
@@ -93,6 +141,71 @@ impl Default for MirrorOptions {
             retry_backoff: Duration::from_millis(250),
             abandoned_keep: Duration::from_secs(24 * 3600),
             max_remote_bytes: DEFAULT_MAX_REMOTE_BYTES,
+            service_editor: None,
+            identity_namespace: None,
+            identity_rules: IdentityRules::default(),
+            codec: Arc::new(PlainCodec),
+            instance_id: None,
+            settle: Duration::from_secs(5 * 60),
+            breaker_after: 3,
+            owner_recheck: Duration::from_secs(60),
+            mass_deletion_min: 5,
+            mass_deletion_share: 0.25,
+        }
+    }
+}
+
+/// Whether the mirror may change the remote store. Reading and searching go
+/// on in every state; a change of a mirrored page is refused as
+/// `Unavailable` unless the mirror is [`Access::Writable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    Writable,
+    /// The store did not answer (the breaker is open, or it was down at the
+    /// start). `claimed`: the folder's ownership was claimed before; a sync
+    /// run that reaches the store makes the mirror writable again, otherwise
+    /// it runs the start check again.
+    Unavailable {
+        reason: String,
+        claimed: bool,
+    },
+    /// Another deployment owns the folder, or its ownership marker is gone:
+    /// a restored copy stays read only until an operator takes over.
+    NotOwner(String),
+    /// First start with a folder that is not empty: an operator adopts it
+    /// ([`Mirror::adopt`]) or empties it.
+    Unclaimed(String),
+    /// Detached from its folder ([`Mirror::detach`]); restart without the
+    /// mirror.
+    Detached,
+}
+
+impl Access {
+    /// A short name for status and logs.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Writable => "writable",
+            Self::Unavailable { .. } => "unavailable",
+            Self::NotOwner(_) => "not_owner",
+            Self::Unclaimed(_) => "unclaimed",
+            Self::Detached => "detached",
+        }
+    }
+
+    /// Why changes are refused, `None` when they are not.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::Writable => None,
+            Self::Unavailable { reason, .. } => {
+                Some(format!("the remote store is unavailable: {reason}"))
+            }
+            Self::NotOwner(why) => Some(format!(
+                "this deployment does not own the remote folder: {why}"
+            )),
+            Self::Unclaimed(why) => Some(format!("the remote folder is not attached yet: {why}")),
+            Self::Detached => Some("the mirror is detached from its remote folder".to_owned()),
         }
     }
 }
@@ -110,6 +223,20 @@ pub enum MirrorStep {
     /// Recovery took the page for an abandoned entry's late landing, under
     /// the gate; the entry is not yet moved out of `Abandoned`.
     LateLandingTaken,
+    /// The draft decision is recorded; it is not yet announced, and the
+    /// ledger and the journal entry are not yet updated.
+    DraftDecided,
+    /// The sync job saved a new version as an observation; the ledger does
+    /// not know it yet.
+    SyncObserved,
+    /// The sync job recorded the new version in the ledger; its store
+    /// proposal is not filed yet.
+    SyncNoted,
+    /// The start check claimed the folder's ownership marker; the probe has
+    /// not run yet.
+    MarkerClaimed,
+    /// The start probe created its test file; nothing else of the probe ran.
+    ProbeCreated,
 }
 
 impl MirrorStep {
@@ -120,6 +247,11 @@ impl MirrorStep {
             Self::RemoteDone => "after-remote",
             Self::WorkingCopyApplied => "after-working-copy",
             Self::LateLandingTaken => "after-late-take",
+            Self::DraftDecided => "after-decide",
+            Self::SyncObserved => "sync-observed",
+            Self::SyncNoted => "sync-noted",
+            Self::MarkerClaimed => "marker-claimed",
+            Self::ProbeCreated => "probe-created",
         }
     }
 
@@ -131,6 +263,11 @@ impl MirrorStep {
             Self::RemoteDone,
             Self::WorkingCopyApplied,
             Self::LateLandingTaken,
+            Self::DraftDecided,
+            Self::SyncObserved,
+            Self::SyncNoted,
+            Self::MarkerClaimed,
+            Self::ProbeCreated,
         ]
         .into_iter()
         .find(|step| step.as_str() == s)
@@ -183,6 +320,48 @@ pub trait WorkingCopy: Send + Sync {
         Ok(Decided::Recorded)
     }
 
+    /// Announce the decision `entry` carries (a review event, an inbox
+    /// assignment), after [`Self::decide`] answered
+    /// [`Decided::Recorded`]: also when the decision had been recorded
+    /// before (a crash between recording and announcing), so it must be
+    /// idempotent and announce only a decision the draft actually holds. An
+    /// `Err` does not fail the write (the page and the decision stand): the
+    /// journal entry stays as [`Stage::Decided`] and recovery announces
+    /// again. The default announces nothing.
+    async fn announce(&self, entry: &JournalEntry) -> Result<(), WorkingCopyError> {
+        let _ = entry;
+        Ok(())
+    }
+
+    /// The people of draft `draft_id` who count as its authors for
+    /// separation of duties (its author, whoever an agent author acted for,
+    /// the requester of its run, whoever filed it). A refused draft whose
+    /// write lands late becomes a store proposal: these people may not
+    /// accept it. The default knows nobody.
+    async fn draft_people(&self, draft_id: &str) -> Result<Vec<String>, WorkingCopyError> {
+        let _ = draft_id;
+        Ok(Vec::new())
+    }
+
+    /// The accepted page: what the working copy holds for `page_id`, `None`
+    /// when it holds nothing. The codec decodes an observed version against
+    /// it ([`Codec::decode`]); it is used only while its hash is the ledger's
+    /// accepted hash. The default holds nothing.
+    async fn accepted(&self, page_id: &str) -> Result<Option<String>, WorkingCopyError> {
+        let _ = page_id;
+        Ok(None)
+    }
+
+    /// `content` as an archived page (`archived: true` in its fields): what
+    /// a store proposal to archive proposes when the page's file was deleted
+    /// or moved out of the remote folder. `None`: the working copy cannot
+    /// say, and the page is recorded as missing without a proposal. The
+    /// default cannot say.
+    async fn archived(&self, content: &str) -> Result<Option<String>, WorkingCopyError> {
+        let _ = content;
+        Ok(None)
+    }
+
     /// Whether the draft `draft_id` is still open, so that a write may still
     /// decide it. [`Mirror::write_sequence`] asks under the caller's gate
     /// before every reservation of a write that carries a draft, also after
@@ -202,6 +381,19 @@ pub trait WorkingCopy: Send + Sync {
         let _ = proposal;
         Ok(Filed::NotFiled)
     }
+
+    /// Close the store proposal `draft_id` as discarded with `reason`,
+    /// because what it proposed is gone: a proposal for a new object whose
+    /// file was deleted or moved out of the remote folder before anyone
+    /// decided it. Idempotent. The default closes nothing.
+    async fn withdraw_proposal(
+        &self,
+        draft_id: &str,
+        reason: &str,
+    ) -> Result<(), WorkingCopyError> {
+        let _ = (draft_id, reason);
+        Ok(())
+    }
 }
 
 /// An observed version of a mirrored page, to be filed as a store proposal
@@ -209,8 +401,10 @@ pub trait WorkingCopy: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct StoreProposal<'a> {
     pub page_id: &'a str,
-    /// The observed bytes.
+    /// The observed version, decoded ([`Codec::decode`]).
     pub content: &'a str,
+    /// What decoding it did that the reviewer should know ([`Decoded::notices`]).
+    pub notices: &'a [String],
     /// SHA-256 of the accepted page (what the working copy holds): the
     /// draft's base.
     pub base_sha256: &'a str,
@@ -219,8 +413,16 @@ pub struct StoreProposal<'a> {
     pub editors: &'a [String],
     /// Every one of those versions was read with an author.
     pub editors_complete: bool,
+    /// People who count as authors for separation of duties without having
+    /// edited the file (the people of a refused draft whose write landed
+    /// late).
+    pub authors: &'a [String],
     /// The page's open store proposal, if any: replaced.
     pub open: Option<&'a str>,
+    /// A proposal for a new object: a file that appeared in the remote
+    /// store, for a page the working copy does not hold (`base_sha256` is
+    /// empty). Accepting it creates the page.
+    pub new_object: bool,
 }
 
 /// What [`WorkingCopy::file_proposal`] did.
@@ -305,6 +507,14 @@ pub(crate) enum RemoteOutcome {
     /// The store could not tell whether the write landed. The entry and the
     /// reservation stay until [`Mirror::recover`] can tell.
     Unknown(StoreError),
+    /// Our bytes landed as `ours`, but other versions (`slipped`) lie between
+    /// the expected version and ours: the store did not honour the
+    /// precondition. Ours is finalised; the newest slipped version is a
+    /// direct edit of the page.
+    Slipped {
+        ours: RemoteMeta,
+        slipped: Vec<RemoteMeta>,
+    },
 }
 
 /// What [`Mirror::recover`] did.
@@ -419,6 +629,18 @@ pub struct Mirror {
     /// Test fault: the next close of a journal entry in the finalise step
     /// fails after the ledger was written.
     fail_journal_close: std::sync::atomic::AtomicBool,
+    /// Whether changes may reach the remote store ([`Access`]).
+    access: Mutex<Access>,
+    /// Writes in a row that found the store unreachable (the breaker).
+    failures: std::sync::atomic::AtomicU32,
+    /// The ownership marker was claimed by this process ([`Mirror::start`],
+    /// [`Mirror::adopt`], [`Mirror::take_over`]); only then is it read again
+    /// before writes.
+    claimed: std::sync::atomic::AtomicBool,
+    /// When the ownership marker was last found to be ours.
+    owner_checked: Mutex<Option<std::time::Instant>>,
+    /// One sync run at a time.
+    sync_running: tokio::sync::Mutex<()>,
 }
 
 fn changed(key: &Key) -> StoreError {
@@ -450,7 +672,74 @@ impl Mirror {
             options,
             hook: None,
             fail_journal_close: std::sync::atomic::AtomicBool::new(false),
+            access: Mutex::new(Access::Writable),
+            failures: std::sync::atomic::AtomicU32::new(0),
+            claimed: std::sync::atomic::AtomicBool::new(false),
+            owner_checked: Mutex::new(None),
+            sync_running: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Whether changes may reach the remote store now.
+    #[must_use]
+    pub fn access(&self) -> Access {
+        self.access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_access(&self, access: Access) {
+        let mut a = self
+            .access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *a != access {
+            tracing::warn!(from = a.as_str(), to = access.as_str(), reason = ?access.reason(), "mirror: access to the remote store changed");
+            *a = access;
+        }
+    }
+
+    /// Whether this process claimed the folder's ownership marker.
+    #[must_use]
+    pub fn claimed(&self) -> bool {
+        self.claimed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `Err(Unavailable)` naming why, unless changes may reach the store.
+    fn check_writable(&self, key: &Key) -> Result<(), StoreError> {
+        if let Some(why) = self.access().reason() {
+            return Err(StoreError::Unavailable(format!("{}: {why}", key.path())));
+        }
+        // Stopped on its own (a version slipped in): refused before anything
+        // is reserved, so the breaker does not take it for a store that is
+        // down.
+        if let Some(why) = self.remote.halted() {
+            return Err(StoreError::Unavailable(format!(
+                "{}: remote writes are stopped until an operator resumes them: {why}",
+                key.path()
+            )));
+        }
+        Ok(())
+    }
+
+    /// A write found the store unreachable: after
+    /// [`MirrorOptions::breaker_after`] in a row the breaker opens.
+    fn note_unreachable(&self, why: &str) {
+        let n = self
+            .failures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if n >= self.options.breaker_after && self.access() == Access::Writable {
+            self.set_access(Access::Unavailable {
+                reason: why.to_owned(),
+                claimed: self.claimed(),
+            });
+        }
+    }
+
+    fn note_reachable(&self) {
+        self.failures.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Install a [`StepHook`].
@@ -463,6 +752,67 @@ impl Mirror {
     #[must_use]
     pub fn scope(&self) -> &MirrorScope {
         &self.scope
+    }
+
+    /// The namespace of the remote store's accounts
+    /// ([`MirrorOptions::identity_namespace`]), lowercased.
+    #[must_use]
+    pub fn identity_namespace(&self) -> Option<String> {
+        self.options
+            .identity_namespace
+            .as_deref()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| namespace_ok(n))
+    }
+
+    /// How identities are canonicalised.
+    #[must_use]
+    pub fn identity_rules(&self) -> &IdentityRules {
+        &self.options.identity_rules
+    }
+
+    /// The editor of version `v` in canonical form, or `None` when the
+    /// version names nobody: no editor, the gateway's own account
+    /// ([`MirrorOptions::service_editor`]), or a name that is not an
+    /// identity.
+    fn editor_of(&self, v: &RemoteMeta) -> Option<String> {
+        let raw = v.editor.as_deref()?.trim();
+        let rules = &self.options.identity_rules;
+        if let Some(service) = self.options.service_editor.as_deref() {
+            let service = service.trim();
+            if raw == service
+                || Identity::parse(service, rules)
+                    .ok()
+                    .zip(Identity::parse(raw, rules).ok())
+                    .is_some_and(|(a, b)| a == b)
+            {
+                return None;
+            }
+        }
+        match Identity::parse(raw, rules) {
+            Ok(id) => Some(id.into_string()),
+            Err(e) => {
+                tracing::warn!(editor = raw, error = %e, "mirror: a version's editor is not an identity; counted as a version with no author");
+                None
+            }
+        }
+    }
+
+    /// The editors of `versions` and whether every one named somebody.
+    fn editors_of(&self, versions: &[RemoteMeta]) -> (Vec<String>, bool) {
+        let mut editors = Vec::new();
+        let mut complete = true;
+        for v in versions {
+            match self.editor_of(v) {
+                Some(e) => {
+                    if !editors.contains(&e) {
+                        editors.push(e);
+                    }
+                }
+                None => complete = false,
+            }
+        }
+        (editors, complete)
     }
 
     #[must_use]
@@ -517,6 +867,33 @@ impl Mirror {
     /// The journal cannot be read.
     pub fn pending_count(&self) -> Result<usize, MirrorError> {
         self.db.journal_recoverable_count(self.keep_cutoff())
+    }
+
+    /// How many `edited` ledger rows have no store proposal recorded (a
+    /// filing that failed, or a process that died after the row became
+    /// `edited`): recovery files them.
+    ///
+    /// # Errors
+    ///
+    /// The ledger cannot be read.
+    pub fn unfiled_count(&self) -> Result<usize, MirrorError> {
+        Ok(self
+            .db
+            .ledger_all()?
+            .iter()
+            .filter(|r| {
+                r.state == FileState::Edited
+                    && (r.open_proposal.is_none() || r.observed_decoded_sha256.is_none())
+                    && self.settled(r)
+            })
+            .count())
+    }
+
+    /// Whether the row's observed version has stood still for
+    /// [`MirrorOptions::settle`] (or was met by a write: filed at once).
+    pub(crate) fn settled(&self, row: &LedgerEntry) -> bool {
+        let settle = i64::try_from(self.options.settle.as_millis()).unwrap_or(i64::MAX);
+        row.observed_ms <= 0 || now_ms().saturating_sub(row.observed_ms) >= settle
     }
 
     /// Test fault: make the next finalise step fail after it wrote the
@@ -619,7 +996,9 @@ impl Mirror {
             return Ok(None);
         }
         owners.claimed.insert(entry.entry_id);
-        if entry.stage != Stage::Abandoned {
+        // An abandoned entry holds no page until a late landing takes it; a
+        // decided one holds none at all (only its announcement is left).
+        if !matches!(entry.stage, Stage::Abandoned | Stage::Decided) {
             owners
                 .pages
                 .entry(entry.page_id.clone())
@@ -721,9 +1100,28 @@ impl Mirror {
             {
                 &row.remote_id == id
                     && &row.observed_version == expected
-                    && row.state == FileState::Edited
+                    && matches!(
+                        row.state,
+                        FileState::Edited | FileState::Missing | FileState::New
+                    )
                     && row.open_proposal.is_some()
                     && row.open_proposal == entry.draft_id
+            }
+            // Refusing an archive proposal: the file is still gone and the
+            // proposal still open.
+            (None, None, Some(row)) if entry.kind == JournalKind::Proposal => {
+                row.state == FileState::Missing
+                    && row.open_proposal.is_some()
+                    && row.open_proposal == entry.draft_id
+            }
+            // Restoring a problem file (or a gone one): still that problem.
+            (Some(id), Some(expected), Some(row)) if entry.kind == JournalKind::Restore => {
+                &row.remote_id == id
+                    && &row.observed_version == expected
+                    && row.state == FileState::Problem
+            }
+            (None, None, Some(row)) if entry.kind == JournalKind::Restore => {
+                row.state == FileState::Missing
             }
             (None, None, None) => true,
             (Some(id), Some(expected), Some(row)) => {
@@ -748,6 +1146,7 @@ impl Mirror {
             .remote_path(req.page_id)
             .ok_or_else(|| MirrorError::NotMirrored(req.page_id.to_owned()))?;
         let key = self.remote_key(&remote_path)?;
+        self.check_writable(&key)?;
         let mut owners = self.owners();
         if let Some(owner) = owners.pages.get(req.page_id) {
             return Err(StoreError::Reserved {
@@ -765,25 +1164,86 @@ impl Mirror {
             // remote write (if any) expects the observed version: the one the
             // reviewer saw.
             (Some(row), JournalKind::Proposal | JournalKind::Adopt) => {
+                // The store proposal holds the observed version decoded.
+                let proposed = row.proposal_sha256();
                 let adopt_matches = req.kind != JournalKind::Adopt
-                    || sha256_hex(req.content.as_bytes()) == row.observed_sha256;
-                if row.state != FileState::Edited
-                    || req.draft_id.is_none()
+                    || sha256_hex(req.content.as_bytes()) == proposed;
+                // A new object has no accepted page: the working copy holds
+                // none (`base_sha256` none) and the ledger's accepted hash is
+                // empty.
+                if !matches!(
+                    row.state,
+                    FileState::Edited | FileState::Missing | FileState::New
+                ) || req.draft_id.is_none()
                     || row.open_proposal.as_deref() != req.draft_id
-                    || req.base_sha256 != Some(row.accepted_sha256.as_str())
-                    || req.draft_sha256 != Some(row.observed_sha256.as_str())
+                    || req.base_sha256.unwrap_or_default() != row.accepted_sha256
+                    || (row.state == FileState::New && row.problem.is_some())
+                    || req.draft_sha256 != Some(proposed)
                     || !adopt_matches
                 {
                     return Err(changed(&key).into());
                 }
+                if row.state == FileState::Missing && req.kind == JournalKind::Proposal {
+                    // The file is gone: refusing its archiving writes the
+                    // accepted page back as a new file.
+                    (plain, None, None)
+                } else {
+                    (
+                        plain,
+                        Some(row.remote_id.clone()),
+                        Some(row.observed_version.clone()),
+                    )
+                }
+            }
+            // Rejecting a proposal for a new object: its file moves to
+            // `archive/`, conditional on the observed version. Only the open
+            // proposal of a new file; the working copy holds no page.
+            // The proposal must still hold the observed version: a newer
+            // version still settling (not filed yet) is not what the reviewer
+            // saw. A newer version with a problem keeps the open proposal and
+            // can only be rejected, so it is archived with it.
+            (Some(row), JournalKind::Dismiss) => {
+                if row.state != FileState::New
+                    || req.draft_id.is_none()
+                    || row.open_proposal.as_deref() != req.draft_id
+                    || req.base_sha256.is_some()
+                    || (row.problem.is_none() && req.draft_sha256 != Some(row.proposal_sha256()))
+                {
+                    return Err(changed(&key).into());
+                }
                 (
-                    plain,
+                    Operation::Reject,
                     Some(row.remote_id.clone()),
                     Some(row.observed_version.clone()),
                 )
             }
-            (None, JournalKind::Proposal | JournalKind::Adopt) => {
+            (
+                None,
+                JournalKind::Proposal
+                | JournalKind::Adopt
+                | JournalKind::Restore
+                | JournalKind::Dismiss,
+            ) => {
                 return Err(changed(&key).into());
+            }
+            // Restoring the accepted version over a problem file, or as a new
+            // file where the file is gone without a proposal.
+            (Some(row), JournalKind::Restore) => {
+                if !matches!(row.state, FileState::Problem | FileState::Missing)
+                    || req.base_sha256 != Some(row.accepted_sha256.as_str())
+                    || row.accepted_sha256.is_empty()
+                {
+                    return Err(changed(&key).into());
+                }
+                if row.state == FileState::Missing {
+                    (Operation::Restore, None, None)
+                } else {
+                    (
+                        Operation::Restore,
+                        Some(row.remote_id.clone()),
+                        Some(row.observed_version.clone()),
+                    )
+                }
             }
             (Some(row), JournalKind::Write) => {
                 if row.state != FileState::InStep
@@ -808,13 +1268,31 @@ impl Mirror {
                 None,
             ),
         };
-        // The codec arrives with the store clients; until then the remote
-        // form is the canonical form.
-        let encoded = req.content.as_bytes().to_vec();
+        // A dismissal writes no bytes: the file is moved as it stands.
+        let encoded = if req.kind == JournalKind::Dismiss {
+            Vec::new()
+        } else {
+            self.options.codec.encode(req.content)?
+        };
+        // Accepting a store proposal unchanged adopts the observed version
+        // and writes nothing, unless its remote form differs from the
+        // observed bytes (the codec undid an editor's reformatting): then
+        // the canonical form is written back, conditional on the observed
+        // version, like an acceptance with changes.
+        let kind = match (&row, req.kind) {
+            // A gone file holds nothing: archiving it writes nothing.
+            (Some(row), JournalKind::Adopt) if row.state == FileState::Missing => {
+                JournalKind::Adopt
+            }
+            (Some(row), JournalKind::Adopt) if sha256_hex(&encoded) != row.observed_sha256 => {
+                JournalKind::Proposal
+            }
+            (_, kind) => kind,
+        };
         let now = now_ms();
         // Adopting writes nothing: the remote store holds the observed
         // version already, so the entry is born with it as its result.
-        let (stage, result_id, result_version) = match req.kind {
+        let (stage, result_id, result_version) = match kind {
             JournalKind::Adopt => (
                 Stage::RemoteDone,
                 remote_id.clone(),
@@ -843,7 +1321,7 @@ impl Mirror {
             result_version,
             created_ms: now,
             updated_ms: now,
-            kind: req.kind,
+            kind,
         };
         entry.entry_id = self.db.journal_insert(&entry)?;
         owners.pages.insert(
@@ -977,6 +1455,12 @@ impl Mirror {
                         head_body: None,
                     };
                 }
+                Err(StoreError::Slipped { ours, slipped, .. }) => {
+                    return RemoteOutcome::Slipped {
+                        ours: *ours,
+                        slipped,
+                    };
+                }
                 Err(e) => e,
             };
             // 404, 409 and 412 all mean changed or gone: nothing written.
@@ -1093,9 +1577,19 @@ impl Mirror {
         .await
         .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         self.step(MirrorStep::WorkingCopyApplied).await;
+        // Whether announcing the decision failed: the write and the decision
+        // stand (the caller is answered as such), and the journal entry stays
+        // as `decided` so recovery announces again.
+        let mut announce_pending = false;
         if entry.draft_id.is_some() {
             match wc.decide(entry).await {
-                Ok(Decided::Recorded) => {}
+                Ok(Decided::Recorded) => {
+                    self.step(MirrorStep::DraftDecided).await;
+                    if let Err(e) = wc.announce(entry).await {
+                        tracing::warn!(page_id = %entry.page_id, draft_id = ?entry.draft_id, error = %e, "mirror: the draft decision is recorded but not announced yet; recovery announces it");
+                        announce_pending = true;
+                    }
+                }
                 Ok(Decided::Conflict { status }) => {
                     let e = MirrorError::WorkingCopy(format!(
                         "the promoted draft is {status}, not open; its promotion landed and needs a decision"
@@ -1113,27 +1607,54 @@ impl Mirror {
             }
         }
         let head = later.last().unwrap_or(ours);
-        self.db.ledger_upsert(&LedgerEntry {
-            page_id: entry.page_id.clone(),
-            remote_id: ours.file.id.clone(),
-            remote_path: ours.file.key.path().to_owned(),
-            accepted_sha256: sha256_hex(&entry.canonical),
-            accepted_version: ours.version.clone(),
-            write_base: ours.version.clone(),
-            observed_version: head.version.clone(),
-            observed_sha256: head.sha256.clone(),
-            editors: later.iter().filter_map(|v| v.editor.clone()).collect(),
-            editors_complete: later.iter().all(|v| v.editor.is_some()),
-            state: if later.is_empty() {
-                FileState::InStep
-            } else if self.too_large(head) {
-                FileState::Problem
-            } else {
-                FileState::Edited
-            },
-            open_proposal: None,
-            updated_ms: now_ms(),
-        })?;
+        // Versions on top that hold our very bytes (a metadata edit in the
+        // store) are no edit: the write base moves to the newest of them.
+        let same_bytes = !ours.sha256.is_empty() && later.iter().all(|v| v.sha256 == ours.sha256);
+        let (editors, editors_complete) = self.editors_of(later);
+        if entry.kind == JournalKind::Adopt && ours.version.is_empty() {
+            // An archive proposal accepted: the file is gone, so the remote
+            // store holds nothing of the page any more.
+            self.db.ledger_delete(&entry.page_id)?;
+        } else {
+            let in_step = later.is_empty() || same_bytes;
+            self.db.ledger_upsert(&LedgerEntry {
+                page_id: entry.page_id.clone(),
+                remote_id: ours.file.id.clone(),
+                remote_path: ours.file.key.path().to_owned(),
+                accepted_sha256: sha256_hex(&entry.canonical),
+                accepted_version: ours.version.clone(),
+                write_base: if in_step {
+                    head.version.clone()
+                } else {
+                    ours.version.clone()
+                },
+                observed_version: head.version.clone(),
+                observed_sha256: head.sha256.clone(),
+                // Our own bytes: the accepted page itself.
+                observed_decoded_sha256: in_step.then(|| sha256_hex(&entry.canonical)),
+                editors: if in_step { Vec::new() } else { editors },
+                editors_complete: in_step || editors_complete,
+                authors: Vec::new(),
+                state: if in_step {
+                    FileState::InStep
+                } else if self.too_large(head) {
+                    FileState::Problem
+                } else {
+                    FileState::Edited
+                },
+                open_proposal: None,
+                updated_ms: now_ms(),
+                observed_ms: 0,
+                // Our write expected this version right before it; the sync
+                // job checks that nothing else slipped in between.
+                accepted_base: match entry.kind {
+                    JournalKind::Adopt => None,
+                    _ => entry.expected_version.clone(),
+                },
+                problem: (!in_step && self.too_large(head))
+                    .then(|| "a newer version is larger than the read limit".to_owned()),
+            })?;
+        }
         if self
             .fail_journal_close
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1142,8 +1663,38 @@ impl Mirror {
                 "injected: the journal entry could not be closed".to_owned(),
             ));
         }
-        self.db.journal_delete(entry.entry_id)?;
+        if announce_pending {
+            self.db.journal_set_stage(
+                entry.entry_id,
+                Stage::Decided,
+                Some((&ours.file.id, &ours.version)),
+            )?;
+        } else {
+            self.db.journal_delete(entry.entry_id)?;
+        }
         self.release(entry);
+        Ok(())
+    }
+
+    /// Recovery of a `decided` entry: everything stands except the
+    /// decision's announcement, which is made again (idempotent); then the
+    /// entry is deleted. Holds no page.
+    async fn recover_announce(
+        &self,
+        entry: &JournalEntry,
+        wc: &dyn WorkingCopy,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), MirrorError> {
+        match wc.announce(entry).await {
+            Ok(()) => {
+                self.db.journal_delete(entry.entry_id)?;
+                summary.finalised.push(entry.page_id.clone());
+            }
+            Err(e) => {
+                tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the draft decision is still not announced; tried again later");
+                summary.pending.push(entry.page_id.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1167,7 +1718,16 @@ impl Mirror {
     /// expected none, is a problem). Only while the ledger still stands at the
     /// version `entry` expected. The head's bytes were saved as an
     /// observation before the gate was taken ([`Self::observe`]).
-    fn note_overtaken(&self, entry: &JournalEntry, o: &Overtaken) -> Result<(), MirrorError> {
+    ///
+    /// `refused` carries the people of a refused draft whose write landed
+    /// late (the versions are then that write and any on top): they join the
+    /// row's authors, and the editors are never complete.
+    fn note_overtaken(
+        &self,
+        entry: &JournalEntry,
+        o: &Overtaken,
+        refused: Option<&[String]>,
+    ) -> Result<(), MirrorError> {
         let Some(head) = &o.head else {
             return Ok(());
         };
@@ -1175,8 +1735,9 @@ impl Mirror {
         if o.head_body.is_none() && !too_large {
             return Ok(());
         }
-        let editors: Vec<String> = o.later.iter().filter_map(|v| v.editor.clone()).collect();
-        let editors_complete = !o.later.is_empty() && o.later.iter().all(|v| v.editor.is_some());
+        let (editors, complete) = self.editors_of(&o.later);
+        let editors_complete = !o.later.is_empty() && complete && refused.is_none();
+        let authors: Vec<String> = refused.map(<[String]>::to_vec).unwrap_or_default();
         // Bytes that are not text cannot be a page: a problem, like a version
         // above the size limit.
         let unreadable = o
@@ -1189,7 +1750,10 @@ impl Mirror {
             JournalKind::Write => {
                 entry.expected_version.as_deref() == Some(row.write_base.as_str())
             }
-            JournalKind::Proposal | JournalKind::Adopt => {
+            JournalKind::Proposal
+            | JournalKind::Adopt
+            | JournalKind::Restore
+            | JournalKind::Dismiss => {
                 entry.expected_version.as_deref() == Some(row.observed_version.as_str())
             }
         };
@@ -1199,26 +1763,60 @@ impl Mirror {
                     && at_base(&row)
                     && row.observed_version != head.version =>
             {
+                // Versions that hold the bytes the file was in step with (a
+                // metadata edit): no edit, the write base moves.
+                if row.state == FileState::InStep
+                    && refused.is_none()
+                    && !row.observed_sha256.is_empty()
+                    && head.sha256 == row.observed_sha256
+                    && o.later.iter().all(|v| v.sha256 == row.observed_sha256)
+                {
+                    row.write_base = head.version.clone();
+                    row.observed_version = head.version.clone();
+                    row.updated_ms = now_ms();
+                    self.db.ledger_upsert(&row)?;
+                    return Ok(());
+                }
                 // Edits since the accepted version accumulate: nobody who
                 // edited is forgotten while the edit is undecided.
-                if row.state == FileState::Edited {
+                let new_object = row.state == FileState::New;
+                if matches!(row.state, FileState::Edited | FileState::New) {
                     for e in editors {
                         if !row.editors.contains(&e) {
                             row.editors.push(e);
                         }
                     }
+                    for a in authors {
+                        if !row.authors.contains(&a) {
+                            row.authors.push(a);
+                        }
+                    }
                     row.editors_complete = row.editors_complete && editors_complete;
                 } else {
                     row.editors = editors;
+                    row.authors = authors;
                     row.editors_complete = editors_complete;
                 }
                 row.observed_version = head.version.clone();
                 row.observed_sha256 = head.sha256.clone();
-                row.state = if too_large || unreadable {
+                row.observed_decoded_sha256 = None;
+                // A new object stays one: it has no accepted page to restore.
+                row.state = if new_object {
+                    FileState::New
+                } else if too_large || unreadable {
                     FileState::Problem
                 } else {
                     FileState::Edited
                 };
+                row.problem = if too_large {
+                    Some("the newest version is larger than the read limit".to_owned())
+                } else if unreadable {
+                    Some("the newest version is not UTF-8 text".to_owned())
+                } else {
+                    None
+                };
+                // Met by a write: filed at once.
+                row.observed_ms = 0;
                 row.updated_ms = now_ms();
                 self.db.ledger_upsert(&row)?;
             }
@@ -1236,11 +1834,16 @@ impl Mirror {
                     write_base: String::new(),
                     observed_version: head.version.clone(),
                     observed_sha256: head.sha256.clone(),
-                    editors: o.later.iter().filter_map(|v| v.editor.clone()).collect(),
-                    editors_complete: o.later.iter().all(|v| v.editor.is_some()),
+                    observed_decoded_sha256: None,
+                    editors,
+                    editors_complete,
+                    authors,
                     state: FileState::Problem,
                     open_proposal: None,
                     updated_ms: now_ms(),
+                    observed_ms: 0,
+                    accepted_base: None,
+                    problem: Some("a file someone else made is at the page's path".to_owned()),
                 })?;
             }
             _ => {}
@@ -1275,8 +1878,18 @@ impl Mirror {
         let Some(mut row) = self.db.ledger_get(page_id)? else {
             return Ok(None);
         };
+        if row.state == FileState::New {
+            return Ok(match self.file_new_locked(page_id, wc).await? {
+                crate::sync::NewFiled::Draft(id) => Some(id),
+                _ => None,
+            });
+        }
         if row.state != FileState::Edited || self.owners().pages.contains_key(page_id) {
             return Ok(None);
+        }
+        if !self.settled(&row) {
+            // Still being typed: the sync job files it once it stood still.
+            return Ok(row.open_proposal);
         }
         let Some(body) = self
             .observations
@@ -1285,27 +1898,70 @@ impl Mirror {
             tracing::warn!(page_id, version = %row.observed_version, "mirror: the observed version is not saved; no store proposal filed yet");
             return Ok(None);
         };
-        let Ok(content) = String::from_utf8(body) else {
-            row.state = FileState::Problem;
+        let accepted = wc
+            .accepted(page_id)
+            .await
+            .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?
+            .filter(|a| sha256_hex(a.as_bytes()) == row.accepted_sha256);
+        let decoded = match self.options.codec.decode(&body, accepted.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(page_id, version = %row.observed_version, codec = self.options.codec.name(), error = %e, "mirror: the observed version cannot be decoded; recorded as a problem");
+                row.state = FileState::Problem;
+                row.problem = Some(format!("the newest version cannot be read as a page: {e}"));
+                row.updated_ms = now_ms();
+                self.db.ledger_upsert(&row)?;
+                return Ok(None);
+            }
+        };
+        let decoded_sha256 = sha256_hex(decoded.content.as_bytes());
+        // The version decodes to the accepted page (the store's editor only
+        // reformatted it, a metadata edit added a version with the same
+        // bytes, or an edit was undone before anyone decided it): there is
+        // nothing to decide. The write base advances, nothing is proposed.
+        // With an open proposal the edit it holds is still undecided, so the
+        // version replaces it like any other.
+        if row.open_proposal.is_none()
+            && decoded.notices.is_empty()
+            && accepted.as_deref() == Some(decoded.content.as_str())
+        {
+            tracing::info!(page_id, version = %row.observed_version, "mirror: the remote file holds the accepted page; the write base advances");
+            row.write_base = row.observed_version.clone();
+            row.observed_decoded_sha256 = Some(decoded_sha256);
+            row.editors = Vec::new();
+            row.editors_complete = true;
+            row.authors = Vec::new();
+            row.state = FileState::InStep;
+            row.problem = None;
             row.updated_ms = now_ms();
             self.db.ledger_upsert(&row)?;
             return Ok(None);
-        };
+        }
+        // The decoded hash is recorded only together with the proposal that
+        // holds it: until then the row reads as not filed (a supersede that
+        // failed or was killed half-way is filed again), and a decision on
+        // the older proposal no longer matches.
         let filed = wc
             .file_proposal(&StoreProposal {
                 page_id,
-                content: &content,
+                content: &decoded.content,
+                notices: &decoded.notices,
                 base_sha256: &row.accepted_sha256,
                 editors: &row.editors,
                 editors_complete: row.editors_complete,
+                authors: &row.authors,
                 open: row.open_proposal.as_deref(),
+                new_object: false,
             })
             .await
             .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         match filed {
             Filed::Draft(id) => {
-                if row.open_proposal.as_deref() != Some(id.as_str()) {
+                if row.open_proposal.as_deref() != Some(id.as_str())
+                    || row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str())
+                {
                     row.open_proposal = Some(id.clone());
+                    row.observed_decoded_sha256 = Some(decoded_sha256);
                     row.updated_ms = now_ms();
                     self.db.ledger_upsert(&row)?;
                 }
@@ -1314,11 +1970,19 @@ impl Mirror {
             Filed::Problem(reason) => {
                 tracing::warn!(page_id, %reason, "mirror: the observed version cannot be a page; recorded as a problem");
                 row.state = FileState::Problem;
+                row.problem = Some(reason);
                 row.updated_ms = now_ms();
                 self.db.ledger_upsert(&row)?;
                 Ok(None)
             }
-            Filed::NotFiled => Ok(row.open_proposal),
+            Filed::NotFiled => {
+                if row.observed_decoded_sha256.as_deref() != Some(decoded_sha256.as_str()) {
+                    row.observed_decoded_sha256 = Some(decoded_sha256);
+                    row.updated_ms = now_ms();
+                    self.db.ledger_upsert(&row)?;
+                }
+                Ok(row.open_proposal)
+            }
         }
     }
 
@@ -1328,6 +1992,21 @@ impl Mirror {
     async fn file_after_edit(&self, page_id: &str, wc: &dyn WorkingCopy) {
         if let Err(e) = self.file_proposal_locked(page_id, wc).await {
             tracing::warn!(page_id, error = %e, "mirror: the direct edit is recorded, its store proposal is not filed yet");
+        }
+    }
+
+    /// File the page's noted but unsettled direct edit at once (a write met
+    /// it). Under the gate. Best effort.
+    async fn file_met_edit(&self, page_id: &str, wc: &dyn WorkingCopy) {
+        let Ok(Some(mut row)) = self.db.ledger_get(page_id) else {
+            return;
+        };
+        if row.state != FileState::Edited || row.open_proposal.is_some() || row.observed_ms <= 0 {
+            return;
+        }
+        row.observed_ms = 0;
+        if self.db.ledger_upsert(&row).is_ok() {
+            self.file_after_edit(page_id, wc).await;
         }
     }
 
@@ -1435,6 +2114,13 @@ impl Mirror {
                     .into()),
                 );
             }
+            Err(e @ MirrorError::Store(StoreError::Changed(_))) => {
+                // A write ran into a direct edit the sync job noted but did
+                // not file yet (still settling): it is filed now, so the
+                // writer has something to decide.
+                self.file_met_edit(req.page_id, wc).await;
+                return (guard, Err(e));
+            }
             Err(e) => return (guard, Err(e)),
         };
         let mut live = Live {
@@ -1463,9 +2149,33 @@ impl Mirror {
             live.settled = true;
             return (guard, result);
         }
+        if ticket.entry.kind == JournalKind::Dismiss {
+            let result = self.dismiss_sequence(gate, guard, &ticket, wc).await;
+            live.settled = true;
+            return result;
+        }
         drop(guard);
-        let outcome = self.remote_write(&ticket).await;
-        if let RemoteOutcome::Written { ours, .. } = &outcome {
+        // A claimed folder's marker is read again after a pause: a restored
+        // copy, or one whose folder was taken over, writes nothing.
+        let outcome = match self.ensure_owner(&ticket.key).await {
+            Ok(()) => self.remote_write(&ticket).await,
+            Err(error) => RemoteOutcome::Refused {
+                error,
+                overtaken: None,
+                certain: true,
+            },
+        };
+        match &outcome {
+            RemoteOutcome::Written { .. } | RemoteOutcome::Slipped { .. } => self.note_reachable(),
+            RemoteOutcome::Unknown(e)
+            | RemoteOutcome::Refused {
+                error: e @ StoreError::Unavailable(_),
+                ..
+            } => self.note_unreachable(&e.to_string()),
+            RemoteOutcome::Refused { .. } => {}
+        }
+        if let RemoteOutcome::Written { ours, .. } | RemoteOutcome::Slipped { ours, .. } = &outcome
+        {
             // Best effort: recovery reads the remote store either way.
             if let Err(e) = self.db.journal_set_stage(
                 ticket.entry.entry_id,
@@ -1495,6 +2205,13 @@ impl Mirror {
             }
             _ => Ok(()),
         };
+        // The newest slipped version's bytes, saved at once.
+        let slipped_saved = match &outcome {
+            RemoteOutcome::Slipped { ours, slipped } => {
+                self.observe_slipped(&entry.page_id, ours, slipped).await
+            }
+            _ => false,
+        };
         let guard = gate.lock().await;
         let result = match outcome {
             RemoteOutcome::Written { ours, later, .. } => {
@@ -1522,7 +2239,7 @@ impl Mirror {
                 certain,
             } => {
                 if let Some(o) = &overtaken
-                    && let Err(e) = self.note_overtaken(entry, o)
+                    && let Err(e) = self.note_overtaken(entry, o, None)
                 {
                     tracing::warn!(page_id = %entry.page_id, error = %e, "mirror: could not record the direct edit; the next write of the page meets it again");
                 }
@@ -1550,6 +2267,28 @@ impl Mirror {
                 // The page stays reserved until recovery can tell.
                 self.hold_for_recovery(entry);
                 Err(e.into())
+            }
+            RemoteOutcome::Slipped { ours, slipped } => {
+                // Ours landed and is finalised; the version that slipped in
+                // before it is a direct edit nobody saw, filed at once.
+                match self.finalise_entry(entry, &ours, &[], wc, true).await {
+                    Ok(()) => {
+                        if let Err(e) = self.persist_halt(self.remote.halted()) {
+                            tracing::error!(error = %e, "mirror: the stop of remote writes could not be recorded");
+                        }
+                        if let Err(e) =
+                            self.note_slipped(&entry.page_id, &ours, &slipped, slipped_saved)
+                        {
+                            tracing::error!(page_id = %entry.page_id, error = %e, "mirror: a version slipped in before our write and could not be recorded; the sync job checks the version set again");
+                        }
+                        self.file_after_edit(&entry.page_id, wc).await;
+                        Ok(ours)
+                    }
+                    Err(e) => {
+                        self.hold_for_recovery(entry);
+                        Err(e)
+                    }
+                }
             }
         };
         // Every branch above settled the entry or handed it to recovery.
@@ -1608,6 +2347,7 @@ impl Mirror {
             drop(claim);
             settled?;
         }
+        self.refile_unfiled(wc, gate, only).await;
         if !summary.finalised.is_empty()
             || !summary.abandoned.is_empty()
             || !summary.pending.is_empty()
@@ -1615,6 +2355,58 @@ impl Mirror {
             tracing::info!(?summary, "mirror recovery");
         }
         Ok(summary)
+    }
+
+    /// File again every `edited` row whose store proposal is missing (its
+    /// filing failed, or the process died after the row became `edited`) or
+    /// no longer open: otherwise its page would stay locked with nothing to
+    /// decide. Best effort, under the gate, never while a write holds the
+    /// page.
+    async fn refile_unfiled(
+        &self,
+        wc: &dyn WorkingCopy,
+        gate: &tokio::sync::Mutex<()>,
+        only: Option<&str>,
+    ) {
+        let rows = match self.db.ledger_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "mirror recovery: the ledger cannot be read; unfiled edits are filed later");
+                return;
+            }
+        };
+        for row in rows {
+            if !matches!(row.state, FileState::Edited | FileState::New)
+                || only.is_some_and(|p| p != row.page_id)
+            {
+                continue;
+            }
+            let filed = match row.open_proposal.as_deref() {
+                None => false,
+                // A newer version whose filing did not finish.
+                Some(_) if row.observed_decoded_sha256.is_none() => false,
+                Some(id) => match wc.draft_open(id).await {
+                    Ok(open) => open,
+                    Err(e) => {
+                        tracing::warn!(page_id = %row.page_id, error = %e, "mirror recovery: the store proposal cannot be read; filed later");
+                        continue;
+                    }
+                },
+            };
+            if filed {
+                continue;
+            }
+            let _guard = gate.lock().await;
+            match self.file_proposal_locked(&row.page_id, wc).await {
+                Ok(Some(id)) => {
+                    tracing::info!(page_id = %row.page_id, draft_id = %id, "mirror recovery: filed a direct edit that had no open store proposal");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(page_id = %row.page_id, error = %e, "mirror recovery: the direct edit's store proposal is not filed yet");
+                }
+            }
+        }
     }
 
     /// One claimed entry.
@@ -1625,34 +2417,67 @@ impl Mirror {
         gate: &tokio::sync::Mutex<()>,
         summary: &mut RecoverySummary,
     ) -> Result<(), MirrorError> {
+        if entry.stage == Stage::Decided {
+            return self.recover_announce(entry, wc, summary).await;
+        }
         if entry.kind == JournalKind::Adopt {
             return self.recover_adopt(entry, wc, gate, summary).await;
         }
+        if entry.kind == JournalKind::Dismiss {
+            return self.recover_dismiss(entry, wc, gate, summary).await;
+        }
         let key = self.remote_key(&entry.remote_path)?;
         let resolution = self.resolve_bounded(entry, &key).await;
+        // Our bytes further up than directly after the expected version:
+        // versions slipped in before our write (a store that did not honour
+        // the precondition, and the process was gone before it could tell).
+        // Ours is finalised, the slipped versions are a direct edit, and the
+        // client is halted, as the online write does.
+        let mut slipped_in: Option<(Vec<RemoteMeta>, bool)> = None;
+        let resolution = match resolution {
+            Ok(Resolution::Overtaken(o))
+                if entry.kind != JournalKind::Adopt
+                    && entry.expected_version.is_some()
+                    && !entry.encoded_sha256.is_empty() =>
+            {
+                match o
+                    .later
+                    .iter()
+                    .position(|v| v.sha256 == entry.encoded_sha256)
+                {
+                    Some(k) if k > 0 => {
+                        let slipped = o.later[..k].to_vec();
+                        let ours = o.later[k].clone();
+                        let rest = o.later[k + 1..].to_vec();
+                        let saved = self.observe_slipped(&entry.page_id, &ours, &slipped).await;
+                        slipped_in = Some((slipped, saved));
+                        Ok(Resolution::Ours {
+                            ours,
+                            later: rest,
+                            head_body: o.head_body,
+                        })
+                    }
+                    _ => Ok(Resolution::Overtaken(o)),
+                }
+            }
+            other => other,
+        };
         let abandoned = entry.stage == Stage::Abandoned;
         // A late landing of a draft that was rejected or discarded meanwhile
         // is not accepted: it becomes a store proposal like a direct edit.
-        // Asked before the gate (the draft table, not the remote store).
-        let decided_otherwise = match (&resolution, entry.draft_id.as_deref()) {
-            (Ok(Resolution::Ours { .. }), Some(draft_id)) if abandoned => {
-                match wc.draft_open(draft_id).await {
-                    Ok(open) => !open,
-                    Err(e) => {
-                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the late landing's draft cannot be read; tried again later");
-                        return Ok(());
-                    }
-                }
-            }
-            _ => false,
-        };
+        // Whether the draft is still open is asked under the gate (below), so
+        // a discard that holds the gate meanwhile wins; the head is saved as
+        // an observation before, in case it is needed.
+        let late_draft = abandoned
+            && entry.draft_id.is_some()
+            && matches!(resolution, Ok(Resolution::Ours { .. }));
         // Observations are files of their own: saved before the gate.
         let observed = match &resolution {
             Ok(Resolution::Ours {
                 ours,
                 later,
                 head_body,
-            }) if decided_otherwise => self.observe(
+            }) if late_draft => self.observe(
                 &entry.page_id,
                 Some(later.last().unwrap_or(ours)),
                 head_body.as_ref(),
@@ -1690,6 +2515,17 @@ impl Mirror {
             }
             e
         };
+        let decided_otherwise = match entry.draft_id.as_deref() {
+            Some(draft_id) if late_draft => match wc.draft_open(draft_id).await {
+                Ok(open) => !open,
+                Err(e) => {
+                    tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the late landing's draft cannot be read; tried again later");
+                    self.release(entry);
+                    return Ok(());
+                }
+            },
+            _ => false,
+        };
         match resolution {
             Ok(Resolution::Ours {
                 ours,
@@ -1708,6 +2544,28 @@ impl Mirror {
                     return Ok(());
                 }
                 observed.map_err(let_go)?;
+                // The refused draft's people may not accept its bytes: they
+                // are carried onto the proposal as its authors.
+                let mut people = match wc
+                    .draft_people(entry.draft_id.as_deref().unwrap_or_default())
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery: the refused draft's people cannot be read; tried again later");
+                        self.release(entry);
+                        return Ok(());
+                    }
+                };
+                if let Some(p) = entry
+                    .principal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    && !people.iter().any(|x| x == p)
+                {
+                    people.push(p.to_owned());
+                }
                 let mut versions = vec![ours];
                 versions.extend(later);
                 let o = Overtaken {
@@ -1716,7 +2574,8 @@ impl Mirror {
                     later: versions,
                 };
                 tracing::warn!(page_id = %entry.page_id, draft_id = ?entry.draft_id, "mirror recovery: a write whose draft was decided otherwise landed late; it is filed as a store proposal");
-                self.note_overtaken(entry, &o).map_err(let_go)?;
+                self.note_overtaken(entry, &o, Some(&people))
+                    .map_err(let_go)?;
                 self.abandon_overtaken(entry, &o).map_err(let_go)?;
                 self.file_after_edit(&entry.page_id, wc).await;
             }
@@ -1769,7 +2628,10 @@ impl Mirror {
                 match finalised {
                     Ok(()) => {
                         summary.finalised.push(entry.page_id.clone());
-                        if !later.is_empty() {
+                        if let Some((slipped, saved)) = &slipped_in {
+                            self.recover_slipped(entry, &ours, slipped, *saved, &later)?;
+                            self.file_after_edit(&entry.page_id, wc).await;
+                        } else if !later.is_empty() {
                             self.file_after_edit(&entry.page_id, wc).await;
                         }
                     }
@@ -1788,7 +2650,7 @@ impl Mirror {
                 summary.abandoned.push(entry.page_id.clone());
             }
             Ok(Resolution::Overtaken(o)) => {
-                self.note_overtaken(entry, &o).map_err(let_go)?;
+                self.note_overtaken(entry, &o, None).map_err(let_go)?;
                 self.abandon_overtaken(entry, &o).map_err(let_go)?;
                 if !abandoned {
                     summary.abandoned.push(entry.page_id.clone());
@@ -1804,6 +2666,47 @@ impl Mirror {
                     summary.pending.push(entry.page_id.clone());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Recovery found versions that slipped in before our write `ours` (now
+    /// finalised): the client is halted (kept in the store row), and the
+    /// slipped versions are a direct edit, filed at once. With versions on
+    /// top of ours those are the edit, and the slipped versions' editors
+    /// join it (never complete). Under the gate.
+    fn recover_slipped(
+        &self,
+        entry: &JournalEntry,
+        ours: &RemoteMeta,
+        slipped: &[RemoteMeta],
+        saved: bool,
+        later: &[RemoteMeta],
+    ) -> Result<(), MirrorError> {
+        let why = format!(
+            "versions {:?} of {} slipped in before our write {} (found by recovery)",
+            slipped
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            entry.remote_path,
+            ours.version
+        );
+        self.remote.halt(why.clone());
+        self.persist_halt(Some(why))?;
+        if later.is_empty() {
+            return self.note_slipped(&entry.page_id, ours, slipped, saved);
+        }
+        if let Some(mut row) = self.db.ledger_get(&entry.page_id)? {
+            let (editors, _) = self.editors_of(slipped);
+            for e in editors {
+                if !row.editors.contains(&e) {
+                    row.editors.push(e);
+                }
+            }
+            row.editors_complete = false;
+            row.updated_ms = now_ms();
+            self.db.ledger_upsert(&row)?;
         }
         Ok(())
     }

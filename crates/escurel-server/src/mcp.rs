@@ -71,7 +71,7 @@ mod tools_control;
 mod tools_drafts;
 mod tools_lineage;
 mod tools_mint;
-pub(crate) use tools_drafts::draft_review_event;
+pub(crate) use tools_drafts::{draft_review_event, try_draft_review_event};
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
 pub(crate) use tools_write::blocking_issues_in;
@@ -80,6 +80,7 @@ mod tool_output;
 mod tools_progress;
 mod tools_runtimes;
 mod tools_status;
+mod tools_store;
 mod tools_tool_calls;
 mod tools_transcript;
 mod tools_usage;
@@ -99,6 +100,7 @@ use tools_lineage::*;
 use tools_progress::*;
 use tools_read::*;
 use tools_status::*;
+use tools_store::*;
 pub(crate) use tools_write::{chat_message_to_json, event_to_json};
 
 /// The `search` tool for the WS live-search subscription (#355): same
@@ -267,6 +269,27 @@ fn run_id_hint(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
+/// The verified-identities claim in canonical form (`escurel_mirror::Identity`),
+/// under the mirror's rules (or the default ones without a mirror), so that it
+/// compares with the editors a remote store reports regardless of spelling. A
+/// claim with an entry that is not an identity is dropped as a whole: the
+/// caller then has no verified identities (fail closed: nothing can be
+/// accepted on them), never a shorter list.
+fn canonical_claim(state: &crate::server::AppState, ids: &[String]) -> Option<Vec<String>> {
+    let default_rules = escurel_mirror::IdentityRules::default();
+    let rules = state
+        .mirror
+        .as_ref()
+        .map_or(&default_rules, |m| m.identity_rules());
+    match escurel_mirror::canonical_identities(ids, rules) {
+        Ok(canonical) => Some(canonical),
+        Err(e) => {
+            tracing::warn!(error = %e, "the verified-identities claim holds an entry that is not an identity; the caller has none");
+            None
+        }
+    }
+}
+
 async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
@@ -396,7 +419,8 @@ async fn mcp_inner(
     // The person's verified identities in a remote store: the one four-eyes rule of store proposals.
     let verified_identities = auth_ctx
         .as_ref()
-        .and_then(|c| c.verified_identities.clone());
+        .and_then(|c| c.verified_identities.as_deref())
+        .and_then(|ids| canonical_claim(&state, ids));
 
     // JSON-RPC notifications (no `id`, method `notifications/*`) get
     // NO response envelope — the MCP Streamable-HTTP spec says the
@@ -1759,6 +1783,16 @@ async fn dispatch_tools_call(
         // Admin-gated ops tools (mirror the documented MCP admin
         // surface; delegate to the same logic as EscurelAdmin gRPC).
         "admin_quota" => tool_admin_quota(state, tenant_id, params.arguments),
+        // The remote store mirror's operator tools (admin).
+        "store_status" => tool_store_status(state),
+        "store_sync" => tool_store_sync(state).await,
+        "store_resume" => tool_store_resume(state, params.arguments),
+        "store_restore_page" => {
+            tool_store_restore_page(state, indexer, subject, params.arguments).await
+        }
+        "store_adopt" => tool_store_adopt(state, indexer).await,
+        "store_take_over" => tool_store_take_over(state, params.arguments).await,
+        "store_detach" => tool_store_detach(state, params.arguments).await,
         "admin_audit" => tool_admin_audit(indexer, params.arguments).await,
         "admin_index_query" => tool_admin_index_query(indexer, params.arguments).await,
         "admin_delete_chat_history" => {
@@ -2717,7 +2751,9 @@ async fn tool_close_session(
                 None,
             )
             .await;
-            written.map_err(|e| tools_write::write_error("close_session write-through", &e))?;
+            written
+                .map(|_| ())
+                .map_err(|e| tools_write::write_error("close_session write-through", &e))?;
         }
     }
 
@@ -3282,4 +3318,12 @@ mod run_hint_tests {
         assert_eq!(hint("a\"b"), "", "a quote would break the structured line");
         assert_eq!(run_id_hint(&HeaderMap::new()), "");
     }
+}
+
+/// [`tools_write::write_error`] as its wire JSON, for unit tests elsewhere in
+/// the crate.
+#[cfg(test)]
+pub(crate) fn write_error_for_tests(tool: &str, e: &escurel_index::IndexerError) -> Value {
+    let err = tools_write::write_error(tool, e);
+    serde_json::json!({ "code": err.code, "message": err.message, "data": err.data })
 }

@@ -165,10 +165,11 @@ jobs:
           git diff --stat -- Cargo.lock
 
       # Feature set: the shipped binaries carry the same optional backends as the container image
-      # (Dockerfile: `gemini,s3,gcs,duckvfs`); `gemini` and `kreuzberg` are default features, so the
-      # explicit list adds s3, gcs and duckvfs (the DuckDB-virtual-filesystem lane store, gdrive://).
+      # (Dockerfile: `gemini,s3,gcs,duckvfs,graph-store,drive-store`); `gemini` and `kreuzberg` are
+      # default features, so the explicit list adds s3, gcs, duckvfs (the DuckDB-virtual-filesystem
+      # lane store, gdrive://) and the two remote store mirror clients (graph-store, drive-store).
       - name: Build release binaries
-        run: cargo build --locked --release --features s3,gcs,duckvfs --bin escurel --bin escurel-server
+        run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server
 
       # Stage both binaries, bundle the dynamic libduckdb next to the server,
       # and fix the rpath so the server loads libduckdb from its own dir.

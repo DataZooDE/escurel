@@ -44,7 +44,7 @@ summary for text-only clients. A refusal answers `isError: true` with `structure
   (`error: {code, message, data?}`). Branch on `error.data.code`
   (stable strings: `admin_required`, `unknown_session`,
   `event_not_found`, `already_assigned`, `read_only_replica`,
-  `quota_exhausted`, `store_unavailable` (retryable), `store_changed`, `store_unsequenced`, …) and honour `error.data.retryable` — never parse
+  `quota_exhausted`, `store_unavailable` (retryable), `store_changed`, `store_unsequenced`, `store_codec`, …) and honour `error.data.retryable` — never parse
   `message` wording.
 - **A refused tool call is `isError: true`, not a transport error — check it before you read anything.**
   A domain refusal (an ACL denial, `invalid_limit`, `field_not_filterable`, `query_not_found`,

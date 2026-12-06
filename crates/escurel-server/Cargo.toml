@@ -50,6 +50,12 @@ gcs = ["escurel-storage/gcs"]
 #     One backend for every scheme DuckDB can reach; `gdrive://` (a Google
 #     Shared Drive as the markdown corpus) is what it was built for.
 duckvfs = ["escurel-storage/duckvfs"]
+#   --features graph-store    → `ESCUREL_MIRROR_REMOTE=graph`: the remote store
+#     mirror over a document library reached through Microsoft Graph.
+graph-store = ["escurel-storage/graph-store"]
+#   --features drive-store   → ESCUREL_MIRROR_REMOTE=drive: the remote store
+#     mirror on a shared drive (Google Drive API, service account).
+drive-store = ["escurel-storage/drive-store"]
 embeddinggemma = ["escurel-embed/candle"]
 #   --features rerank        → candle XLM-RoBERTa cross-encoder reranker
 #     (issue #215). Opt-in build (heavy candle compile + ~GB model at boot);
@@ -121,7 +127,9 @@ escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }
-escurel-storage = { path = "../escurel-storage" }
+# `graph-store-mock`: the wiring of `ESCUREL_MIRROR_REMOTE=graph` is tested
+# against the mock Graph server (with `--features graph-store`).
+escurel-storage = { path = "../escurel-storage", features = ["graph-store-mock"] }
 # Key material held until it is parsed (the Okta service app's private key).
 secrecy = "0.10"
 escurel-test-support = { path = "../escurel-test-support" }

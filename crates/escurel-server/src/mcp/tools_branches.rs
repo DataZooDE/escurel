@@ -600,13 +600,21 @@ pub(super) async fn tool_merge_branch(
                 if base_twin.is_some() && page_fork.starts_with('v') {
                     args["base_version"] = json!(page_fork);
                 } else if crate::mirror_write::mirror_for(state, &target).is_some() {
-                    // A mirrored page is written against a base: without a
-                    // version to merge on, the page as it stands now (`""`
-                    // when the merge creates it), as the merge always wrote.
-                    let head = indexer
-                        .read_page_markdown(&target)
-                        .await
-                        .map_err(|e| JsonRpcError::internal(format!("merge_branch head: {e}")))?;
+                    // A mirrored page is written against a base. The branch's
+                    // fork point is used where it records one (the
+                    // `base_version` above). A page the branch creates (no
+                    // base twin) is a create: `""`, so a page someone made
+                    // meanwhile conflicts instead of being overwritten.
+                    // Otherwise no fork point is recorded (no CRDT backend):
+                    // the merge is based on the page as it stands now, read
+                    // outside the gate, which is what a merge always wrote
+                    // (`docs/spec/storage.md` §"Store proposals").
+                    let head = match &base_twin {
+                        None => None,
+                        Some(_) => indexer.read_page_markdown(&target).await.map_err(|e| {
+                            JsonRpcError::internal(format!("merge_branch head: {e}"))
+                        })?,
+                    };
                     args["base_sha256"] = json!(
                         head.as_deref()
                             .map(escurel_index::drafts::content_hash)

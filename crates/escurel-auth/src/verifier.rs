@@ -47,6 +47,11 @@ pub struct OidcConfig {
     /// most [`SAME_PERSON_MAX`] non-empty strings, anything else is an invalid
     /// token. See [`AuthContext::verified_identities`].
     pub identities_claim: String,
+    /// The ADDITIONAL issuers ([`Self::additional_issuers`]) trusted to assert
+    /// [`Self::identities_claim`]. The primary issuer always is; any other
+    /// issuer's claim is ignored (the token stays valid, it carries no
+    /// verified identities). Empty by default.
+    pub identities_issuers: Vec<String>,
     /// TTL for the in-memory JWKS cache.
     pub jwks_refresh: Duration,
     /// Optional override for the JWKS URL. When `None`, the
@@ -101,6 +106,7 @@ impl OidcConfig {
             bridge_role_value: "escurel:bridge".to_owned(),
             groups_claim: "roles".to_owned(),
             identities_claim: IDENTITIES_CLAIM.to_owned(),
+            identities_issuers: Vec::new(),
             jwks_refresh: Duration::from_secs(300),
             jwks_uri: None,
             additional_issuers: Vec::new(),
@@ -210,6 +216,59 @@ impl OidcConfig {
     pub fn with_identities_claim(mut self, claim: impl Into<String>) -> Self {
         self.identities_claim = claim.into();
         self
+    }
+
+    /// Trust one more (additional) issuer to assert the verified-identities
+    /// claim (see [`Self::identities_issuers`]).
+    #[must_use]
+    pub fn with_identities_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.identities_issuers.push(issuer.into());
+        self
+    }
+
+    /// Why [`Self::identities_claim`] cannot be the claim's name: it must not
+    /// be a standard JWT claim or one escurel reads for something else (a
+    /// claim that already means something would be read as identities).
+    /// `None` when it is fine. Checked at start.
+    #[must_use]
+    pub fn identities_claim_problem(&self) -> Option<String> {
+        let name = self.identities_claim.trim();
+        if name.is_empty() {
+            return Some("the verified-identities claim needs a name".to_owned());
+        }
+        let reserved = [
+            "iss",
+            "sub",
+            "aud",
+            "exp",
+            "nbf",
+            "iat",
+            "jti",
+            "azp",
+            "scope",
+            "scp",
+            "roles",
+            "groups",
+            "email",
+            "name",
+            ACT_CLAIM,
+            SAME_PERSON_CLAIM,
+            crate::signer::TENANT_CLAIM,
+            crate::signer::PURPOSE_CLAIM,
+            crate::signer::RUN_ID_CLAIM,
+            crate::signer::ROOT_EVENT_ID_CLAIM,
+            crate::signer::TRACE_ID_CLAIM,
+            crate::signer::SKILL_CLAIM,
+            crate::signer::AGENT_CLAIM,
+            DELEGATION_PURPOSE_CLAIM,
+            escurel_types::bridge::CHANNEL_CLAIM,
+            self.tenant_claim.as_str(),
+            self.admin_role_claim.as_str(),
+            self.groups_claim.as_str(),
+        ];
+        reserved
+            .contains(&name)
+            .then(|| format!("`{name}` is a claim the gateway already reads for something else"))
     }
 
     fn effective_jwks_uri(&self) -> String {
@@ -429,6 +488,10 @@ struct TrustEntry {
     jwks: JwksCache,
     /// This entry is the chat bridge's ([`OidcConfig::bridge_issuer`]).
     bridge: bool,
+    /// This issuer may assert the verified-identities claim (the primary
+    /// issuer, and the additional issuers listed in
+    /// [`OidcConfig::identities_issuers`]).
+    identities: bool,
 }
 
 pub struct OidcVerifier {
@@ -468,6 +531,7 @@ impl OidcVerifier {
             issuer: config.issuer.clone(),
             jwks: JwksCache::new(config.effective_jwks_uri(), config.jwks_refresh),
             bridge: is_bridge(&config.issuer),
+            identities: true,
         });
         for (issuer, jwks_uri) in &config.additional_issuers {
             entries.push(TrustEntry {
@@ -477,6 +541,7 @@ impl OidcVerifier {
                     config.jwks_refresh,
                 ),
                 bridge: is_bridge(issuer),
+                identities: config.identities_issuers.iter().any(|i| i == issuer),
             });
         }
         Self { config, entries }
@@ -572,8 +637,13 @@ impl OidcVerifier {
         let claims = token_data.claims;
         // A malformed `same_person` is an invalid token on every path, also where the value is then dropped.
         let same_person = same_person_claim(&claims.rest)?;
-        // Likewise a malformed verified-identities claim.
-        let verified_identities = id_list_claim(&claims.rest, &self.config.identities_claim)?;
+        // Likewise a malformed verified-identities claim, from an issuer
+        // trusted to assert it; any other issuer's is ignored.
+        let verified_identities = if entry.identities {
+            id_list_claim(&claims.rest, &self.config.identities_claim)?
+        } else {
+            None
+        };
         if entry.bridge {
             return bridge_context(
                 claims,

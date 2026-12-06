@@ -70,6 +70,53 @@ CREATE TABLE IF NOT EXISTS ledger (
     open_proposal     VARCHAR,
     updated_ms        BIGINT NOT NULL
 );
+-- People who count as authors of an undecided edit without having edited the
+-- file (the people of a refused draft whose write landed late). A ledger
+-- written before the column existed has none.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS authors VARCHAR DEFAULT '[]';
+-- SHA-256 of the observed version decoded by the store's codec: what its
+-- store proposal holds. NULL until it was decoded; a ledger written before
+-- the column existed had the plain codec, whose decoding is the bytes.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS observed_decoded_sha256 VARCHAR;
+-- When the observed version was first seen (ms): a direct edit is filed once
+-- it has been unchanged for the settle time. 0: file at once.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS observed_ms BIGINT DEFAULT 0;
+-- The version the write that made the accepted version expected: the sync
+-- job checks that no other version lies between it and the accepted one.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS accepted_base VARCHAR;
+-- Why the row is a problem or missing, for the status.
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS problem VARCHAR;
+-- The remote store this ledger belongs to, and who owns its folder. One row.
+CREATE TABLE IF NOT EXISTS store (
+    one               INTEGER PRIMARY KEY,
+    target            VARCHAR NOT NULL,
+    instance_id       VARCHAR NOT NULL,
+    generation        BIGINT NOT NULL,
+    marker_id         VARCHAR,
+    marker_version    VARCHAR,
+    change_token      VARCHAR,
+    last_sync_ms      BIGINT,
+    last_report       VARCHAR,
+    paused            VARCHAR,
+    updated_ms        BIGINT NOT NULL
+);
+-- Why the store client's writes are stopped (a version slipped in), kept
+-- across restarts until an operator resumes; an adoption in progress; an
+-- operator's go-ahead for the deletions a paused sync found.
+ALTER TABLE store ADD COLUMN IF NOT EXISTS halted VARCHAR;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS adopting BOOLEAN DEFAULT false;
+ALTER TABLE store ADD COLUMN IF NOT EXISTS accept_deletions BOOLEAN DEFAULT false;
+-- New files of the store whose proposal for a new object was rejected (the
+-- file moved to `archive/`, or trashed): filed again only once it holds
+-- other bytes than the version rejected.
+CREATE TABLE IF NOT EXISTS rejected (
+    remote_id         VARCHAR PRIMARY KEY,
+    page_id           VARCHAR NOT NULL,
+    remote_path       VARCHAR NOT NULL,
+    version           VARCHAR NOT NULL,
+    sha256            VARCHAR NOT NULL,
+    rejected_ms       BIGINT NOT NULL
+);
 ";
 
 /// What a journalled write does. The design's full list; this release writes
@@ -137,7 +184,18 @@ pub enum JournalKind {
     /// No remote write: accepting a store proposal unchanged, the working copy
     /// takes over the observed version the remote store already holds. The
     /// entry is born at [`Stage::RemoteDone`] with that version as its result.
+    /// For a page whose file is gone (an archive proposal) the result is the
+    /// empty version, and finalising drops the ledger row.
     Adopt,
+    /// A write of the accepted version back over a file that is a problem
+    /// (unreadable, a changed header), conditional on its observed version,
+    /// or a new file when the file is gone. No draft.
+    Restore,
+    /// Rejecting a proposal for a new object (a file that appeared in the
+    /// remote store): the file is moved to `archive/` by id (trashed where
+    /// the store cannot move it), conditional on the observed version the
+    /// reviewer saw. Nothing is written to the working copy.
+    Dismiss,
 }
 
 impl JournalKind {
@@ -147,6 +205,8 @@ impl JournalKind {
             Self::Write => "write",
             Self::Proposal => "proposal",
             Self::Adopt => "adopt",
+            Self::Restore => "restore",
+            Self::Dismiss => "dismiss",
         }
     }
 
@@ -154,8 +214,10 @@ impl JournalKind {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "write" => Self::Write,
+            "dismiss" => Self::Dismiss,
             "proposal" => Self::Proposal,
             "adopt" => Self::Adopt,
+            "restore" => Self::Restore,
             _ => return None,
         })
     }
@@ -173,6 +235,10 @@ pub enum Stage {
     /// a day, so that a late write of these bytes can still be recognised;
     /// see [`JournalEntry::result_version`].
     Abandoned,
+    /// Finished (the working copy, the draft decision and the ledger hold
+    /// the write; the page is free), except that announcing the decision
+    /// failed: recovery announces it again and then deletes the entry.
+    Decided,
 }
 
 impl Stage {
@@ -182,6 +248,7 @@ impl Stage {
             Self::Reserved => "reserved",
             Self::RemoteDone => "remote_done",
             Self::Abandoned => "abandoned",
+            Self::Decided => "decided",
         }
     }
 
@@ -191,6 +258,7 @@ impl Stage {
             "reserved" => Self::Reserved,
             "remote_done" => Self::RemoteDone,
             "abandoned" => Self::Abandoned,
+            "decided" => Self::Decided,
             _ => return None,
         })
     }
@@ -240,6 +308,9 @@ pub enum FileState {
     Problem,
     /// The remote file is gone.
     Missing,
+    /// A new file found in the remote store, proposed as a new object: the
+    /// working copy holds no page for it yet (no accepted version).
+    New,
 }
 
 impl FileState {
@@ -250,6 +321,7 @@ impl FileState {
             Self::Edited => "edited",
             Self::Problem => "problem",
             Self::Missing => "missing",
+            Self::New => "new",
         }
     }
 
@@ -262,6 +334,7 @@ impl FileState {
             "edited" => Self::Edited,
             "problem" => Self::Problem,
             "missing" => Self::Missing,
+            "new" => Self::New,
             other => {
                 tracing::warn!(
                     state = other,
@@ -288,13 +361,56 @@ pub struct LedgerEntry {
     pub observed_version: String,
     /// SHA-256 of the observed remote bytes.
     pub observed_sha256: String,
+    /// SHA-256 of the observed version decoded by the store's codec (what
+    /// its store proposal holds); `None` until it was decoded.
+    pub observed_decoded_sha256: Option<String>,
     /// Editors of the versions after the accepted one.
     pub editors: Vec<String>,
     /// `true` only if every one of those versions was read with an author.
     pub editors_complete: bool,
+    /// People who count as authors of the undecided edit for separation of
+    /// duties without having edited the file (the people of a refused draft
+    /// whose write landed late). Kept while the row stays `edited`.
+    pub authors: Vec<String>,
     pub state: FileState,
     pub open_proposal: Option<String>,
     pub updated_ms: i64,
+    /// When the observed version was first seen (ms since the epoch). The
+    /// sync job files a direct edit once it has been unchanged for the
+    /// settle time; `0` files it at once (an edit a write ran into).
+    pub observed_ms: i64,
+    /// The version the write that made the accepted version expected, when
+    /// one did: no other version may lie between the two (a store that did
+    /// not honour the precondition). The sync job checks it again.
+    pub accepted_base: Option<String>,
+    /// Why the row is `problem` or `missing`, for the status.
+    pub problem: Option<String>,
+}
+
+impl LedgerEntry {
+    /// The hash a store proposal of the observed version holds: the decoded
+    /// version's, or the observed bytes' before it was decoded (the plain
+    /// codec's decoding).
+    #[must_use]
+    pub fn proposal_sha256(&self) -> &str {
+        self.observed_decoded_sha256
+            .as_deref()
+            .unwrap_or(&self.observed_sha256)
+    }
+}
+
+/// A new file whose proposal for a new object was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedFile {
+    pub remote_id: String,
+    /// The page it was proposed as.
+    pub page_id: String,
+    /// Where it was when it was proposed.
+    pub remote_path: String,
+    /// The version rejected, and its hash.
+    pub version: String,
+    pub sha256: String,
+    pub rejected_ms: i64,
 }
 
 pub(crate) struct MirrorDb {
@@ -381,13 +497,17 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
 const RECOVERABLE: &str = "j.stage <> 'abandoned' \
      OR (j.updated_ms >= ? AND j.result_version IS NULL \
          AND ((j.expected_version IS NULL AND l.page_id IS NULL) \
+              OR (j.expected_version IS NULL AND l.state = 'missing' \
+                  AND j.kind IN ('proposal', 'restore')) \
               OR (l.remote_id = j.remote_id \
                   AND ((COALESCE(j.kind, 'write') = 'write' AND l.write_base = j.expected_version) \
-                       OR (j.kind = 'proposal' AND l.observed_version = j.expected_version)))))";
+                       OR (j.kind IN ('proposal', 'restore') \
+                           AND l.observed_version = j.expected_version)))))";
 
 const LEDGER_COLUMNS: &str = "page_id, remote_id, remote_path, accepted_sha256, accepted_version, \
      write_base, observed_version, observed_sha256, editors, editors_complete, state, \
-     open_proposal, updated_ms";
+     open_proposal, updated_ms, authors, observed_decoded_sha256, observed_ms, accepted_base, \
+     problem";
 
 fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
     Ok(LedgerEntry {
@@ -404,7 +524,44 @@ fn ledger_row(row: &duckdb::Row<'_>) -> duckdb::Result<LedgerEntry> {
         state: FileState::parse(&row.get::<_, String>(10)?),
         open_proposal: row.get(11)?,
         updated_ms: row.get(12)?,
+        authors: match row.get::<_, Option<String>>(13)? {
+            None => Vec::new(),
+            Some(raw) => editors_parse(13, &raw)?,
+        },
+        observed_decoded_sha256: row.get(14)?,
+        observed_ms: row.get::<_, Option<i64>>(15)?.unwrap_or(0),
+        accepted_base: row.get(16)?,
+        problem: row.get(17)?,
     })
+}
+
+/// The store row: what the ledger belongs to and who owns the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoreRow {
+    /// [`escurel_storage::RemoteStore::target`] the ledger was written for.
+    pub target: String,
+    /// The deployment that owns the folder, and the generation of its claim.
+    pub instance_id: String,
+    pub generation: i64,
+    /// The ownership marker's file id and version as last claimed or read.
+    pub marker_id: Option<String>,
+    pub marker_version: Option<String>,
+    /// Where the change feed continues; `None`: list the folder in full.
+    pub change_token: Option<String>,
+    pub last_sync_ms: Option<i64>,
+    /// The last sync run's report (JSON).
+    pub last_report: Option<String>,
+    /// Why the sync job is paused until an operator resumes it.
+    pub paused: Option<String>,
+    /// Why the store client's writes are stopped until an operator resumes
+    /// them (restored into the client at start).
+    pub halted: Option<String>,
+    /// An adoption started and did not finish: the mirror stays unclaimed
+    /// until `adopt` runs again.
+    pub adopting: bool,
+    /// The operator accepted the deletions a paused sync found: the next run
+    /// files them once.
+    pub accept_deletions: bool,
 }
 
 impl MirrorDb {
@@ -619,7 +776,7 @@ impl MirrorDb {
             .execute(
                 &format!(
                     "INSERT OR REPLACE INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 params![
                     e.page_id,
@@ -635,6 +792,139 @@ impl MirrorDb {
                     e.state.as_str(),
                     e.open_proposal,
                     e.updated_ms,
+                    editors_json(&e.authors),
+                    e.observed_decoded_sha256,
+                    e.observed_ms,
+                    e.accepted_base,
+                    e.problem,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn ledger_delete(&self, page_id: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute("DELETE FROM ledger WHERE page_id = ?", params![page_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Drop every ledger row, every journal entry, the rejected new files
+    /// and the store row: the mirror is detached from its folder.
+    pub(crate) fn clear_all(&self) -> Result<(), MirrorError> {
+        self.conn()
+            .execute_batch(
+                "DELETE FROM ledger; DELETE FROM journal; DELETE FROM rejected; DELETE FROM store;",
+            )
+            .map_err(db_err)
+    }
+
+    /// Drop the page's ledger row and record its file as a rejected new
+    /// file, in one transaction.
+    pub(crate) fn reject_new(&self, r: &RejectedFile) -> Result<(), MirrorError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute("DELETE FROM ledger WHERE page_id = ?", params![r.page_id])
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO rejected (remote_id, page_id, remote_path, version, sha256, \
+             rejected_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                r.remote_id,
+                r.page_id,
+                r.remote_path,
+                r.version,
+                r.sha256,
+                r.rejected_ms
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    pub(crate) fn rejected_all(&self) -> Result<Vec<RejectedFile>, MirrorError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT remote_id, page_id, remote_path, version, sha256, rejected_ms \
+                 FROM rejected ORDER BY remote_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RejectedFile {
+                    remote_id: r.get(0)?,
+                    page_id: r.get(1)?,
+                    remote_path: r.get(2)?,
+                    version: r.get(3)?,
+                    sha256: r.get(4)?,
+                    rejected_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    pub(crate) fn rejected_delete(&self, remote_id: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                "DELETE FROM rejected WHERE remote_id = ?",
+                params![remote_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn store_get(&self) -> Result<Option<StoreRow>, MirrorError> {
+        self.conn()
+            .query_row(
+                "SELECT target, instance_id, generation, marker_id, marker_version, \
+                 change_token, last_sync_ms, last_report, paused, halted, adopting, \
+                 accept_deletions FROM store WHERE one = 1",
+                [],
+                |r| {
+                    Ok(StoreRow {
+                        target: r.get(0)?,
+                        instance_id: r.get(1)?,
+                        generation: r.get(2)?,
+                        marker_id: r.get(3)?,
+                        marker_version: r.get(4)?,
+                        change_token: r.get(5)?,
+                        last_sync_ms: r.get(6)?,
+                        last_report: r.get(7)?,
+                        paused: r.get(8)?,
+                        halted: r.get(9)?,
+                        adopting: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
+                        accept_deletions: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub(crate) fn store_put(&self, row: &StoreRow) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                "INSERT OR REPLACE INTO store (one, target, instance_id, generation, marker_id, \
+                 marker_version, change_token, last_sync_ms, last_report, paused, updated_ms, \
+                 halted, adopting, accept_deletions) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    row.target,
+                    row.instance_id,
+                    row.generation,
+                    row.marker_id,
+                    row.marker_version,
+                    row.change_token,
+                    row.last_sync_ms,
+                    row.last_report,
+                    row.paused,
+                    now_ms(),
+                    row.halted,
+                    row.adopting,
+                    row.accept_deletions,
                 ],
             )
             .map_err(db_err)?;
@@ -657,7 +947,8 @@ mod tests {
             .execute(
                 &format!(
                     "INSERT INTO ledger ({LEDGER_COLUMNS}) \
-                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0)"
+                     VALUES (?, 'f', 'k/p.md', 'h', '1', '1', '1', 'h', ?, true, ?, NULL, 0, '[]', NULL, \
+                     0, NULL, NULL)"
                 ),
                 params![page, editors, state],
             )

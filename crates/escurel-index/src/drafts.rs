@@ -120,10 +120,20 @@ pub struct DraftInfo {
     pub editors: Vec<String>,
     /// Every one of those versions was read with an author.
     pub editors_complete: bool,
-    /// The member who filed a store proposal under their own name (needed when
-    /// its editors are not complete). Separation of duties treats them as an
-    /// author.
-    pub filed_by: Option<String>,
+    /// Every member who filed this store proposal under their own name
+    /// (needed when its editors are not complete), in order; it only grows.
+    /// Separation of duties treats each as an author.
+    pub filed_by: Vec<String>,
+    /// People separation of duties treats as authors of a store proposal
+    /// although they did not edit the file and did not file this proposal:
+    /// the people of a refused draft whose write landed late, and whoever
+    /// filed a proposal this one replaced. Set by the gateway only.
+    pub authors: Vec<String>,
+    /// What decoding the observed version did that a reviewer should know
+    /// (a changed or damaged field block replaced by the accepted fields, a
+    /// file deleted in the store). Set by the gateway on a store proposal
+    /// only; empty on a member draft.
+    pub notices: Vec<String>,
 }
 
 impl DraftInfo {
@@ -131,6 +141,14 @@ impl DraftInfo {
     #[must_use]
     pub fn is_store_proposal(&self) -> bool {
         self.origin == ORIGIN_STORE
+    }
+
+    /// A store proposal for a NEW object: a file found in the remote store
+    /// that no page here corresponds to (`base_sha256` is the create
+    /// sentinel `""`). Who may see and decide it is judged from its kind.
+    #[must_use]
+    pub fn is_new_object_proposal(&self) -> bool {
+        self.is_store_proposal() && self.base_sha256.as_deref() == Some("")
     }
 }
 
@@ -187,6 +205,13 @@ pub struct NewDraft {
     pub editors: Vec<String>,
     /// Whether every editor is known; server-set.
     pub editors_complete: bool,
+    /// Members who filed it (carried from a replaced proposal only when the
+    /// bytes did not change); server-set.
+    pub filed_by: Vec<String>,
+    /// Further authors for separation of duties; server-set.
+    pub authors: Vec<String>,
+    /// A store proposal's notices for the reviewer; server-set.
+    pub notices: Vec<String>,
 }
 
 /// Hex sha256 of a draft's bytes. Free function so the server can compute the
@@ -234,13 +259,47 @@ fn row_to_draft(row: &duckdb::Row<'_>) -> duckdb::Result<DraftInfo> {
         origin: row
             .get::<_, Option<String>>(17)?
             .unwrap_or_else(|| ORIGIN_MEMBER.to_owned()),
-        editors: row
-            .get::<_, Option<String>>(18)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default(),
+        editors: id_list_column(18, row.get(18)?)?,
         editors_complete: row.get::<_, Option<bool>>(19)?.unwrap_or(false),
-        filed_by: row.get(20)?,
+        filed_by: filed_by_column(20, row.get(20)?)?,
+        authors: id_list_column(21, row.get(21)?)?,
+        notices: id_list_column(22, row.get(22)?)?,
     })
+}
+
+/// A JSON list column (`editors`, `authors`): `NULL` is empty; anything that
+/// is not a JSON array of strings is a read error, never an empty list (an
+/// empty `editors` list would let every reviewer through).
+fn id_list_column(column: usize, raw: Option<String>) -> duckdb::Result<Vec<String>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) => parse_id_list(&raw).ok_or_else(|| {
+            duckdb::Error::FromSqlConversionFailure(
+                column,
+                duckdb::types::Type::Text,
+                format!("not a JSON list of ids: {raw:?}").into(),
+            )
+        }),
+    }
+}
+
+/// `filed_by`: a JSON list; a plain value (written before it became a list)
+/// is a list of one.
+fn filed_by_column(column: usize, raw: Option<String>) -> duckdb::Result<Vec<String>> {
+    match raw {
+        Some(raw) if !raw.trim_start().starts_with('[') => Ok(if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![raw]
+        }),
+        other => id_list_column(column, other),
+    }
+}
+
+/// A JSON array of strings, or `None`.
+#[must_use]
+pub fn parse_id_list(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str(raw).ok()
 }
 
 /// The editors list as stored: a JSON array, `NULL` for a member's draft.
@@ -254,7 +313,7 @@ fn select_cols(table: &str) -> String {
          author, event_id, status, reason, decided_by, \
          strftime(created_at, '%Y-%m-%dT%H:%M:%SZ'), changeset_id, base_version, \
          run_id, root_event_id, minted_by, requested_by, \
-         origin, editors, editors_complete, filed_by \
+         origin, editors, editors_complete, filed_by, authors, notices \
          FROM {table}"
     )
 }
@@ -309,6 +368,9 @@ impl Indexer {
         let hash = content_hash(&draft.content);
         let editors = editors_column(draft.origin.as_deref(), &draft.editors);
         let editors_complete = draft.origin.as_ref().map(|_| draft.editors_complete);
+        let filed_by = editors_column(draft.origin.as_deref(), &draft.filed_by);
+        let authors = editors_column(draft.origin.as_deref(), &draft.authors);
+        let notices = editors_column(draft.origin.as_deref(), &draft.notices);
         let table = self.drafts_table();
         let tenant = self.drafts_tenant_scope().map(str::to_owned);
         let conn = self.conn.lock().await;
@@ -319,9 +381,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (tenant, draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
-                      origin, editors, editors_complete, \
+                      origin, editors, editors_complete, filed_by, authors, notices, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     t,
@@ -341,6 +403,9 @@ impl Indexer {
                     &draft.origin,
                     &editors,
                     &editors_complete,
+                    &filed_by,
+                    &authors,
+                    &notices,
                 ],
             )?;
         } else {
@@ -349,9 +414,9 @@ impl Indexer {
                     "INSERT INTO {table} \
                      (draft_id, target_page_id, content, content_sha256, base_sha256, \
                       author, event_id, changeset_id, base_version, run_id, root_event_id, minted_by, requested_by, \
-                      origin, editors, editors_complete, \
+                      origin, editors, editors_complete, filed_by, authors, notices, \
                       status, reason, decided_by, created_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', '', CURRENT_TIMESTAMP)"
                 ),
                 duckdb::params![
                     &draft_id,
@@ -370,6 +435,9 @@ impl Indexer {
                     &draft.origin,
                     &editors,
                     &editors_complete,
+                    &filed_by,
+                    &authors,
+                    &notices,
                 ],
             )?;
         }
@@ -446,8 +514,49 @@ impl Indexer {
             .await
     }
 
-    /// The OPEN draft of `origin` ([`ORIGIN_MEMBER`] or [`ORIGIN_STORE`])
-    /// against `target_page_id`: there is at most one per origin and page.
+    /// Every OPEN draft of `origin` ([`ORIGIN_MEMBER`] or [`ORIGIN_STORE`])
+    /// against `target_page_id`, newest first: normally at most one per
+    /// origin and page.
+    ///
+    /// # Errors
+    /// When the query fails.
+    pub async fn open_drafts_for_page_of(
+        &self,
+        target_page_id: &str,
+        origin: &str,
+    ) -> Result<Vec<DraftInfo>, IndexerError> {
+        let table = self.drafts_table();
+        let tenant = self.drafts_tenant_scope().map(str::to_owned);
+        let conn = self.conn.lock().await;
+        let (sql, params): (String, Vec<String>) = match &tenant {
+            Some(t) => (
+                format!(
+                    "{} WHERE tenant = ? AND target_page_id = ? AND status = 'open' \
+                     AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
+                     ORDER BY created_at DESC, draft_id DESC",
+                    select_cols(&table)
+                ),
+                vec![t.clone(), target_page_id.to_owned(), origin.to_owned()],
+            ),
+            None => (
+                format!(
+                    "{} WHERE target_page_id = ? AND status = 'open' \
+                     AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
+                     ORDER BY created_at DESC, draft_id DESC",
+                    select_cols(&table)
+                ),
+                vec![target_page_id.to_owned(), origin.to_owned()],
+            ),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(duckdb::params_from_iter(params.iter()), row_to_draft)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// The newest open draft of `origin` for `target_page_id`, if any. A
+    /// store proposal is normally the only one; after a crash between filing
+    /// a replacement and closing the replaced one there can be two
+    /// ([`Self::open_drafts_for_page_of`] lists them).
     ///
     /// # Errors
     /// When the query fails.
@@ -464,7 +573,7 @@ impl Indexer {
                 format!(
                     "{} WHERE tenant = ? AND target_page_id = ? AND status = 'open' \
                      AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
-                     ORDER BY created_at DESC LIMIT 1",
+                     ORDER BY created_at DESC, draft_id DESC LIMIT 1",
                     select_cols(&table)
                 ),
                 vec![t.clone(), target_page_id.to_owned(), origin.to_owned()],
@@ -473,7 +582,7 @@ impl Indexer {
                 format!(
                     "{} WHERE target_page_id = ? AND status = 'open' \
                      AND COALESCE(origin, '{ORIGIN_MEMBER}') = ? \
-                     ORDER BY created_at DESC LIMIT 1",
+                     ORDER BY created_at DESC, draft_id DESC LIMIT 1",
                     select_cols(&table)
                 ),
                 vec![target_page_id.to_owned(), origin.to_owned()],
@@ -721,8 +830,8 @@ impl Indexer {
         self.get_draft(draft_id).await
     }
 
-    /// A member files an OPEN store proposal under their own name: `filed_by`
-    /// is set, and `add_editors` (the member's verified identities) join its
+    /// A member files an OPEN store proposal under their own name: they join
+    /// `filed_by` (nobody is removed from it), and `add_editors` (the member's verified identities) join its
     /// editors; nobody is removed. Returns the updated row, or `None` when no
     /// open store proposal with that id exists.
     ///
@@ -748,6 +857,12 @@ impl Indexer {
             }
         }
         let editors = serde_json::to_string(&editors).unwrap_or_else(|_| "[]".to_owned());
+        // Every member who filed stays: the list only grows.
+        let mut filers = current.filed_by.clone();
+        if !filers.iter().any(|f| f == filed_by) {
+            filers.push(filed_by.to_owned());
+        }
+        let filed_by = serde_json::to_string(&filers).unwrap_or_else(|_| "[]".to_owned());
         let table = self.drafts_table();
         let tenant = self.drafts_tenant_scope().map(str::to_owned);
         let n = {
@@ -759,14 +874,14 @@ impl Indexer {
                          WHERE tenant = ? AND draft_id = ? AND status = 'open' \
                          AND origin = '{ORIGIN_STORE}'"
                     ),
-                    duckdb::params![filed_by, editors, t, draft_id],
+                    duckdb::params![&filed_by, editors, t, draft_id],
                 )?,
                 None => conn.execute(
                     &format!(
                         "UPDATE {table} SET filed_by = ?, editors = ? \
                          WHERE draft_id = ? AND status = 'open' AND origin = '{ORIGIN_STORE}'"
                     ),
-                    duckdb::params![filed_by, editors, draft_id],
+                    duckdb::params![&filed_by, editors, draft_id],
                 )?,
             }
         };
@@ -845,5 +960,35 @@ mod base_moved_tests {
                 "head {head:?}, base {base:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod id_list_tests {
+    use super::{filed_by_column, id_list_column};
+
+    #[test]
+    fn a_malformed_editors_list_is_a_read_error_not_an_empty_list() {
+        assert_eq!(id_list_column(18, None).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            id_list_column(18, Some(r#"["store:a"]"#.to_owned())).unwrap(),
+            ["store:a"]
+        );
+        assert!(id_list_column(18, Some("store:a".to_owned())).is_err());
+        assert!(id_list_column(18, Some("[1, 2]".to_owned())).is_err());
+    }
+
+    #[test]
+    fn filed_by_reads_a_list_and_an_older_single_value() {
+        assert_eq!(
+            filed_by_column(20, Some(r#"["user:a","user:b"]"#.to_owned())).unwrap(),
+            ["user:a", "user:b"]
+        );
+        assert_eq!(
+            filed_by_column(20, Some("user:a".to_owned())).unwrap(),
+            ["user:a"]
+        );
+        assert!(filed_by_column(20, None).unwrap().is_empty());
+        assert!(filed_by_column(20, Some("[broken".to_owned())).is_err());
     }
 }

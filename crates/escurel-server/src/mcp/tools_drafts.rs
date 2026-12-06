@@ -282,7 +282,31 @@ pub(super) async fn may_see(
     if caller.is_admin || caller.is_same_person(&draft.author) {
         return Ok(true);
     }
-    let Ok(parsed) = escurel_md::parse(&draft.content) else {
+    // A store proposal is an edit made outside escurel: who may see it is
+    // decided from the ACCEPTED page, never from the edit, which could widen
+    // its own read ACL. A proposal for a new object has no accepted page: it
+    // is seen by whoever may review pages of its kind (author decision
+    // 2026-12-05); any other store proposal without one by an admin only.
+    let accepted;
+    let judged = if draft.is_store_proposal() {
+        accepted = indexer
+            .read_page_markdown(&draft.target_page_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))?;
+        match accepted.as_deref() {
+            Some(page) => page,
+            None if draft.is_new_object_proposal() => {
+                return indexer
+                    .may_review_new_page(caller, &draft.target_page_id, &draft.content)
+                    .await
+                    .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")));
+            }
+            None => return Ok(false),
+        }
+    } else {
+        draft.content.as_str()
+    };
+    let Ok(parsed) = escurel_md::parse(judged) else {
         return Ok(false);
     };
     let skill = parsed
@@ -304,13 +328,23 @@ fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
     if d.is_store_proposal() {
         // The reviewer is told before deciding: rejecting is not a local
         // discard, it writes to the remote store.
-        out["on_discard"] = json!(STORE_REJECT_NOTICE);
+        out["on_discard"] = json!(if d.base_sha256.as_deref() == Some("") {
+            STORE_REJECT_NEW_NOTICE
+        } else {
+            STORE_REJECT_NOTICE
+        });
     }
     out
 }
 
 /// What `discard_draft` does to a store proposal, as `list_drafts` and
 /// `get_draft` show it before the reviewer decides.
+/// What `discard_draft` does to a proposal for a new object (a store
+/// proposal based on no page: `base_sha256` is the create sentinel `""`).
+pub(super) const STORE_REJECT_NEW_NOTICE: &str = "rejects the new object: its file is moved to \
+     `archive/` in the remote store (or trashed where the store cannot move it), and the \
+     proposal is closed";
+
 pub(super) const STORE_REJECT_NOTICE: &str = "rejects the edit: the accepted version is written \
      back to the remote store over it, and the proposal is closed";
 
@@ -337,6 +371,8 @@ fn draft_json_fields(d: &escurel_index::drafts::DraftInfo) -> Value {
         "editors": d.editors,
         "editors_complete": d.editors_complete,
         "filed_by": d.filed_by,
+        "authors": d.authors,
+        "notices": d.notices,
     })
 }
 
@@ -400,11 +436,59 @@ pub(crate) async fn draft_review_event(
     .await;
 }
 
+/// [`draft_review_event`] that answers whether the event is stored, for a
+/// caller that keeps its own retry (the mirror's journal entry stays until the
+/// decision is announced).
+pub(crate) async fn try_draft_review_event(
+    events_tx: Option<&tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>>,
+    indexer: &Indexer,
+    title: &str,
+    draft: &DraftInfo,
+    decided_by: &str,
+    reason: &str,
+) -> Result<(), IndexerError> {
+    store_review_event(
+        events_tx,
+        indexer,
+        ReviewTransition {
+            title,
+            draft: Some(draft),
+            lineage: draft,
+            changeset_id: None,
+            decided_by,
+            already_decided: false,
+            reason,
+        },
+    )
+    .await
+}
+
 async fn record_review_event(
     events_tx: Option<&tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>>,
     indexer: &Indexer,
     t: ReviewTransition<'_>,
 ) {
+    let title = t.title;
+    let key = t
+        .draft
+        .map(|d| d.draft_id.clone())
+        .or(t.changeset_id.map(str::to_owned))
+        .unwrap_or_else(|| "-".to_owned());
+    if let Err(e) = store_review_event(events_tx, indexer, t).await {
+        tracing::warn!(
+            transition = title,
+            key,
+            error = %e,
+            "review event not recorded (best-effort); the decision stands"
+        );
+    }
+}
+
+async fn store_review_event(
+    events_tx: Option<&tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>>,
+    indexer: &Indexer,
+    t: ReviewTransition<'_>,
+) -> Result<(), IndexerError> {
     let key = t
         .draft
         .map(|d| d.draft_id.as_str())
@@ -435,7 +519,7 @@ async fn record_review_event(
         "decided_by": t.decided_by,
         "reason": t.reason,
     });
-    match indexer
+    let stored = indexer
         .capture_event(NewEvent {
             event_id: Some(format!("review:{key}:{}", t.title)),
             at: Some(escurel_index::now_rfc3339_micros()),
@@ -450,20 +534,11 @@ async fn record_review_event(
             root_event_id: t.lineage.root_event_id.clone(),
             run_id: t.lineage.run_id.clone(),
         })
-        .await
-    {
-        Ok(stored) => {
-            if let Some(tx) = events_tx {
-                let _ = tx.send(std::sync::Arc::new(stored));
-            }
-        }
-        Err(e) => tracing::warn!(
-            transition = t.title,
-            key,
-            error = %e,
-            "review event not recorded (best-effort); the decision stands"
-        ),
+        .await?;
+    if let Some(tx) = events_tx {
+        let _ = tx.send(std::sync::Arc::new(stored));
     }
+    Ok(())
 }
 
 /// Hold a finished write for a human.
@@ -1119,7 +1194,14 @@ pub(super) async fn tool_promote_draft(
     // not a copy of it. `base_sha256` travels as the draft recorded it — a
     // target that moved since drafting conflicts here rather than silently
     // overwriting what the reviewer never saw.
-    let subject = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    let subject = if draft.is_store_proposal() {
+        match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {
+            Ok(s) => s,
+            Err(refused) => return Ok(refused),
+        }
+    } else {
+        decided_by_or_caller(a.decided_by.as_deref(), &caller)?
+    };
     let target_page_id = draft.target_page_id.clone();
     // The approver's correction wins over the stored bytes, when there is one.
     // Validated first, with the same blocking set `create_draft` applies — an
@@ -1153,12 +1235,13 @@ pub(super) async fn tool_promote_draft(
     // that the caller may SEE the draft, and the ACL was asked later by the page write: after
     // `write_back::run` had already changed the upstream. A person who may read a row but not write it
     // must not be able to cause a change in the system behind it.
-    if let Some(refused) = crate::mcp::tools_write::write_acl_refusal(
+    if let Some(refused) = crate::mcp::tools_write::promotion_acl_refusal(
         indexer,
         &caller,
         write_acl,
         &draft.target_page_id,
         corrected.unwrap_or(draft.content.as_str()),
+        &draft,
     )
     .await?
     {
@@ -1179,21 +1262,13 @@ pub(super) async fn tool_promote_draft(
     if service_needs_human(&caller, &subject) {
         return Ok(service_needs_human_refusal(&draft.draft_id));
     }
-    if self_review(
-        &caller,
-        &subject,
-        &draft.author,
-        &[
-            draft.minted_by.as_deref(),
-            draft.requested_by.as_deref(),
-            draft.filed_by.as_deref(),
-        ],
-    ) {
+    if self_review(&caller, &subject, &draft.author, &sod_people(&draft)) {
         return Ok(self_review_refusal(&draft.draft_id));
     }
     // The one four-eyes rule of a store proposal; asked again under the gate
     // at the write (`update_page`), on the draft as it is then.
-    if let Some(refused) = store_review_refusal(&caller, &draft) {
+    if let Some(refused) = store_review_refusal(&caller, &draft, store_namespace(state).as_deref())
+    {
         return Ok(refused);
     }
     let landing = match crate::write_back::run(
@@ -1542,10 +1617,13 @@ async fn reject_store_proposal(
     if crate::mcp::tools_write::is_machine_caller(&caller) {
         return Ok(promote_requires_human(&draft.draft_id));
     }
-    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+    if !may_review_store_proposal(indexer, &caller, write_acl, draft).await? {
         return Ok(not_reviewer_refusal(&draft.draft_id));
     }
-    let decided_by = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    let decided_by = match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {
+        Ok(s) => s,
+        Err(refused) => return Ok(refused),
+    };
     if service_needs_human(&caller, &decided_by) {
         return Ok(service_needs_human_refusal(&draft.draft_id));
     }
@@ -1563,9 +1641,42 @@ async fn reject_store_proposal(
         "ok": true,
         "draft_id": draft.draft_id,
         "rejected": true,
-        "written_back": true,
+        // A proposal for a new object has nothing to write back: its file
+        // left the remote folder instead.
+        "written_back": draft.base_sha256.as_deref() != Some(""),
+        "file_archived": draft.base_sha256.as_deref() == Some(""),
         "decided_by": decided_by,
     }))
+}
+
+/// Whether `caller` may decide (reject, file) the store proposal `draft`: the
+/// review right on its page ([`may_review_page`]); for a proposal for a new
+/// object, which has no page, the review right on its kind.
+async fn may_review_store_proposal(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    draft: &DraftInfo,
+) -> Result<bool, JsonRpcError> {
+    if draft.is_new_object_proposal()
+        && indexer
+            .read_page_markdown(&draft.target_page_id)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("review acl: {e}")))?
+            .is_none()
+    {
+        return Ok(crate::mcp::tools_write::promotion_acl_refusal(
+            indexer,
+            caller,
+            write_acl,
+            &draft.target_page_id,
+            &draft.content,
+            draft,
+        )
+        .await?
+        .is_none());
+    }
+    may_review_page(indexer, caller, write_acl, &draft.target_page_id).await
 }
 
 /// Whether `caller` may review `page_id`: the write ACL on the page as it
@@ -1612,15 +1723,112 @@ fn not_reviewer_refusal(id: &str) -> Value {
     })
 }
 
+/// The people separation of duties treats as authors of `draft` besides its
+/// `author`: whoever an agent author acted for, the requester of its run,
+/// every member who filed it, and its further authors (a store proposal's).
+pub(super) fn sod_people(draft: &DraftInfo) -> Vec<Option<&str>> {
+    [draft.minted_by.as_deref(), draft.requested_by.as_deref()]
+        .into_iter()
+        .chain(draft.filed_by.iter().map(|f| Some(f.as_str())))
+        .chain(draft.authors.iter().map(|a| Some(a.as_str())))
+        .collect()
+}
+
+/// The namespace of the remote store's accounts, when a mirror is configured
+/// with one (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`).
+pub(super) fn store_namespace(state: &crate::server::AppState) -> Option<String> {
+    state.mirror.as_ref().and_then(|m| m.identity_namespace())
+}
+
+/// The caller's verified identities in the remote store's namespace. The
+/// claim was canonicalised when the token was read (`mcp.rs`), so a plain
+/// comparison is a comparison of canonical forms. Empty without a namespace.
+fn store_identities<'a>(caller: &AclCaller<'a>, namespace: Option<&str>) -> Vec<&'a str> {
+    let Some(ns) = namespace else {
+        return Vec::new();
+    };
+    caller
+        .verified_identities
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .filter(|id| id.split_once(':').is_some_and(|(n, _)| n == ns))
+        .collect()
+}
+
+fn identities_required(draft_id: &str, namespace: Option<&str>) -> Value {
+    let message = match namespace {
+        Some(ns) => format!(
+            "`{draft_id}` is a store proposal: deciding it needs your verified identity in the \
+             remote store (namespace `{ns}`), and the token carries none"
+        ),
+        None => format!(
+            "`{draft_id}` is a store proposal, and the gateway has no namespace for the remote \
+             store's accounts configured (ESCUREL_MIRROR_IDENTITY_NAMESPACE): nobody can be \
+             matched against its editors"
+        ),
+    };
+    json!({
+        "ok": false,
+        "issues": [{
+            "severity": "error",
+            "code": "identities_required",
+            "location": "draft_id",
+            "message": message,
+            "suggestion": "sign in with a token that carries the verified-identities claim",
+        }],
+    })
+}
+
+/// Who decides (or files) a store proposal: the caller itself. Only a
+/// built-in service credential may name someone else in `decided_by`, and
+/// then the token's verified identities must be that person's (the four-eyes
+/// rule compares the token's identities, so they must belong to the person
+/// credited with the decision). An admin vouching for someone else is
+/// refused (`decided_by_not_caller`): the identities checked would be the
+/// admin's, the decision credited to another person.
+pub(super) fn store_decider(
+    decided_by: Option<&str>,
+    caller: &AclCaller<'_>,
+    draft_id: &str,
+) -> Result<Result<String, Value>, JsonRpcError> {
+    let named = decided_by.map(str::trim).filter(|d| !d.is_empty());
+    if let Some(named) = named
+        && named != caller.subject
+        && caller.service.is_none()
+        && !caller.unauthenticated
+    {
+        return Ok(Err(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "decided_by_not_caller",
+                "location": "decided_by",
+                "message": format!(
+                    "`{draft_id}` is a store proposal: it is decided under the caller's own \
+                     verified identities, so `decided_by` may name only the caller (a service \
+                     credential may name the person whose identities it carries)"
+                ),
+            }],
+        })));
+    }
+    decided_by_or_caller(decided_by, caller).map(Ok)
+}
+
 /// The one four-eyes rule of a store proposal (separation of duties by
 /// verified identity): whoever edited the file in the remote store may not
-/// accept that edit. The caller must present verified identities (the
-/// signed claim `ESCUREL_AUTH_IDENTITIES_CLAIM`; a service credential carries
-/// those of the person it acts for), none of them may be one of the
-/// proposal's editors, and an edit whose editors are not all known is
-/// accepted only after a member filed it under their own name
-/// (`file_store_proposal`) — by someone else. `None` for a member's draft.
-pub(super) fn store_review_refusal(caller: &AclCaller<'_>, draft: &DraftInfo) -> Option<Value> {
+/// accept that edit. The caller must present a verified identity in the
+/// remote store's namespace (the signed claim `ESCUREL_AUTH_IDENTITIES_CLAIM`,
+/// in canonical form; a service credential carries those of the person it
+/// acts for), none of the caller's identities may be one of the proposal's
+/// editors, and an edit whose editors are not all known is accepted only
+/// after a member filed it under their own name (`file_store_proposal`) — by
+/// someone else. `None` for a member's draft.
+pub(super) fn store_review_refusal(
+    caller: &AclCaller<'_>,
+    draft: &DraftInfo,
+    namespace: Option<&str>,
+) -> Option<Value> {
     if !draft.is_store_proposal() {
         return None;
     }
@@ -1636,18 +1844,16 @@ pub(super) fn store_review_refusal(caller: &AclCaller<'_>, draft: &DraftInfo) ->
             }],
         })
     };
-    let Some(ids) = caller.verified_identities.filter(|ids| !ids.is_empty()) else {
-        return Some(refusal(
-            "identities_required",
-            format!(
-                "`{}` is a store proposal: accepting it needs your verified identities in the \
-                 remote store, and the token carries none",
-                draft.draft_id
-            ),
-            "sign in with a token that carries the verified-identities claim",
-        ));
-    };
-    if ids.iter().any(|id| draft.editors.contains(id)) {
+    if store_identities(caller, namespace).is_empty() {
+        return Some(identities_required(&draft.draft_id, namespace));
+    }
+    let ids = caller.verified_identities.unwrap_or_default();
+    if ids.iter().any(|id| {
+        draft
+            .editors
+            .iter()
+            .any(|e| e == id || e.to_lowercase() == id.to_lowercase())
+    }) {
         return Some(refusal(
             "store_editor",
             format!(
@@ -1657,7 +1863,7 @@ pub(super) fn store_review_refusal(caller: &AclCaller<'_>, draft: &DraftInfo) ->
             "ask a reviewer who did not edit the file; `discard_draft` rejects it",
         ));
     }
-    if !draft.editors_complete && draft.filed_by.is_none() {
+    if !draft.editors_complete && draft.filed_by.is_empty() {
         return Some(refusal(
             "store_editors_incomplete",
             format!(
@@ -1672,6 +1878,21 @@ pub(super) fn store_review_refusal(caller: &AclCaller<'_>, draft: &DraftInfo) ->
     None
 }
 
+/// Whether `decider` may accept the store proposal `draft` as it is now: the
+/// self-review rule over every person involved, then the one four-eyes rule.
+/// Asked again under the write gate, where filing may have added people.
+pub(crate) fn store_acceptance_refusal(
+    state: &crate::server::AppState,
+    caller: &AclCaller<'_>,
+    decider: &str,
+    draft: &DraftInfo,
+) -> Option<Value> {
+    if self_review(caller, decider, &draft.author, &sod_people(draft)) {
+        return Some(self_review_refusal(&draft.draft_id));
+    }
+    store_review_refusal(caller, draft, store_namespace(state).as_deref())
+}
+
 #[derive(Deserialize)]
 pub(super) struct FileStoreProposalArgs {
     draft_id: String,
@@ -1682,8 +1903,9 @@ pub(super) struct FileStoreProposalArgs {
 
 /// A member files an open store proposal under their own name: they take it
 /// on as their edit (their verified identities join its editors, nobody is
-/// removed, and they are recorded as `filed_by`), so that an edit whose
-/// editors are not all known can be accepted by another member.
+/// removed, and they join `filed_by`, which only grows), so that an edit
+/// whose editors are not all known can be accepted by another member. Needs a
+/// verified identity in the remote store's namespace (`identities_required`).
 pub(super) async fn tool_file_store_proposal(
     state: &crate::server::AppState,
     indexer: &Indexer,
@@ -1716,12 +1938,22 @@ pub(super) async fn tool_file_store_proposal(
     if crate::mcp::tools_write::is_machine_caller(&caller) {
         return Ok(promote_requires_human(&draft.draft_id));
     }
-    if !may_review_page(indexer, &caller, write_acl, &draft.target_page_id).await? {
+    if !may_review_store_proposal(indexer, &caller, write_acl, &draft).await? {
         return Ok(not_reviewer_refusal(&draft.draft_id));
     }
-    let filed_by = decided_by_or_caller(a.decided_by.as_deref(), &caller)?;
+    let filed_by = match store_decider(a.decided_by.as_deref(), &caller, &draft.draft_id)? {
+        Ok(s) => s,
+        Err(refused) => return Ok(refused),
+    };
     if service_needs_human(&caller, &filed_by) {
         return Ok(service_needs_human_refusal(&draft.draft_id));
+    }
+    // Filing takes the edit on as one's own: it needs the verified identities
+    // that then join the editors, or the filer could accept it under another
+    // subject.
+    let namespace = store_namespace(state);
+    if store_identities(&caller, namespace.as_deref()).is_empty() {
+        return Ok(identities_required(&draft.draft_id, namespace.as_deref()));
     }
     // Under the write gate, like the decisions it enables: an acceptance in
     // flight holds the draft.
@@ -2264,16 +2496,7 @@ pub(super) async fn tool_promote_changeset(
         return Ok(service_needs_human_refusal(&a.changeset_id));
     }
     for m in &open {
-        if self_review(
-            &caller,
-            &subject,
-            &m.author,
-            &[
-                m.minted_by.as_deref(),
-                m.requested_by.as_deref(),
-                m.filed_by.as_deref(),
-            ],
-        ) {
+        if self_review(&caller, &subject, &m.author, &sod_people(m)) {
             return Ok(self_review_refusal(&a.changeset_id));
         }
     }

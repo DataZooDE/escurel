@@ -117,6 +117,7 @@ mod mint_agent_token;
 mod mint_user_token;
 mod mirror_sigkill;
 mod mirror_store_proposals;
+mod mirror_sync;
 mod mirror_write;
 mod multi_issuer_groups;
 mod mysql_refused;

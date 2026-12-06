@@ -668,6 +668,59 @@ pub(super) async fn write_acl_refusal(
     })))
 }
 
+/// The write ACL of a promotion: [`write_acl_refusal`] on the page, except for
+/// a store proposal for a NEW object, which is judged by the review right on
+/// its kind ([`Indexer::may_review_new_page`], author decision 2026-12-05):
+/// there is no accepted page, and the proposed bytes (an edit made outside
+/// escurel) must not grant their own write through an owner field or an `acl:`
+/// block. Follows `ESCUREL_WRITE_ACL` like the page check.
+pub(super) async fn promotion_acl_refusal(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
+    page_id: &str,
+    content: &str,
+    draft: &escurel_index::drafts::DraftInfo,
+) -> Result<Option<Value>, JsonRpcError> {
+    if !draft.is_new_object_proposal() {
+        return write_acl_refusal(indexer, caller, write_acl, page_id, content).await;
+    }
+    if caller.agent_write_denied(page_id) {
+        return write_acl_refusal(indexer, caller, write_acl, page_id, content).await;
+    }
+    let mode = write_acl.for_page(page_id, content);
+    if mode == crate::server::WriteAclMode::Off {
+        return Ok(None);
+    }
+    let allowed = indexer
+        .may_review_new_page(caller, page_id, content)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("new object review acl: {e}")))?;
+    if allowed {
+        return Ok(None);
+    }
+    if mode == crate::server::WriteAclMode::Log {
+        tracing::warn!(
+            subject = %caller.subject,
+            page_id = %page_id,
+            "write-ACL would deny accepting this new object (log mode) — allowing"
+        );
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "ok": false,
+        "issues": [{
+            "severity": "error",
+            "code": "forbidden",
+            "location": "page_id",
+            "message": format!(
+                "write denied: caller `{}` may not review pages of the kind of `{}`",
+                caller.subject, page_id
+            ),
+        }],
+    })))
+}
+
 /// `update_page` as a caller reaches it: the autonomy gate first, then the write.
 pub(super) async fn tool_update_page(
     state: &crate::server::AppState,
@@ -984,9 +1037,14 @@ async fn update_page_checked(
     // only the resolved owner (or admin) may mutate an owner-private
     // instance; public/no-owner instances are admin-write-only. `Off`
     // skips; `Log` records a would-be denial but allows; `Enforce` rejects.
-    if let Some(refused) =
-        write_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content).await?
-    {
+    let refused = match promoting_draft {
+        Some((draft, _)) if draft.is_new_object_proposal() => {
+            promotion_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content, draft)
+                .await?
+        }
+        _ => write_acl_refusal(indexer, &caller, write_acl, &a.page_id, &a.content).await?,
+    };
+    if let Some(refused) = refused {
         return Ok(refused);
     }
 
@@ -1011,8 +1069,9 @@ async fn update_page_checked(
     let cas_gate = state.update_page_gate.lock().await;
 
     // A store proposal's one four-eyes rule, again under the gate, on the
-    // draft as it is now (filing adds editors; a newer version replaces it).
-    if let Some((draft, _)) = promoting_draft
+    // draft as it is now (filing adds editors and filers; a newer version
+    // replaces it).
+    if let Some((draft, reviewer)) = promoting_draft
         && draft.is_store_proposal()
     {
         let current = indexer
@@ -1034,7 +1093,11 @@ async fn update_page_checked(
                 )),
             ));
         };
-        if let Some(refused) = super::tools_drafts::store_review_refusal(&caller, &current) {
+        // Every person involved, as the draft is now: a member who filed it
+        // meanwhile is one of them.
+        if let Some(refused) =
+            super::tools_drafts::store_acceptance_refusal(state, &caller, reviewer, &current)
+        {
             return Ok(refused);
         }
     }
@@ -1285,7 +1348,7 @@ async fn update_page_checked(
     )
     .await;
     match written {
-        Ok(()) => {
+        Ok(written) => {
             // #558: the write above is only durable in the local DuckDB,
             // which `SingleFileStore::Always` wipes on every writer
             // boot. Publish this page's rows into the lake NOW, still
@@ -1362,12 +1425,20 @@ async fn update_page_checked(
             // Announce the confirmed write as an inbox event, so a consumer
             // can be woken by a write instead of polling for it.
             emit_page_event(indexer, state.webhook.as_ref(), &a, &new_version);
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "issues": [],
                 "new_version": new_version,
                 "auto_merged": auto_merged,
-            }))
+            });
+            // The page and the decision landed, but the decision's review
+            // event or inbox assignment could not be stored yet: not an
+            // error (nothing to retry for the caller), and recovery
+            // announces it from the mirror's journal.
+            if !written.announced {
+                out["announced"] = json!(false);
+            }
+            Ok(out)
         }
         // The protected meta-skill rejects the write as an
         // error-severity issue rather than an opaque server error.
@@ -3906,7 +3977,9 @@ pub(super) fn unsequenced(state: &crate::server::AppState, tool: &str, path: &st
 /// `data`): `store_changed` (`-32000`, not retryable: the stored value moved
 /// under a conditional write, so read again and decide again) and
 /// `store_unavailable` (`-32000`, retryable: the store could not be reached;
-/// the same call may succeed later). Everything else stays `-32603`.
+/// the same call may succeed later) and `store_codec` (`-32000`, not
+/// retryable: the page cannot be held in the remote store's form, e.g. it
+/// has no front matter). Everything else stays `-32603`.
 pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
     let (code, retryable) = match e {
         IndexerError::Store(
@@ -3918,6 +3991,7 @@ pub(crate) fn write_error(tool: &str, e: &IndexerError) -> JsonRpcError {
         IndexerError::Store(escurel_storage::StoreError::Unavailable(_)) => {
             ("store_unavailable", true)
         }
+        IndexerError::Store(escurel_storage::StoreError::Codec(_)) => ("store_codec", false),
         _ => return JsonRpcError::internal(format!("{tool}: {e}")),
     };
     JsonRpcError {

@@ -274,16 +274,98 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   client implements. `stat(path)`, `create(path, body)` (refuses an existing
   path), `replace(file, body, expected_version)` (conditional), `read(file)`,
   `versions(file)` (oldest first, each with its SHA-256 and editor),
-  `read_version(file, version)`, `delete(file, expected_version)`. Files are
-  addressed by path when created and by the store's file id afterwards.
-  Errors: `StoreError::Changed` (the precondition failed, nothing written),
-  `StoreError::NotFound` (gone), `StoreError::Unavailable` (unreachable,
-  throttled or timed out — **ambiguous for a write**: it may have landed).
+  `read_version(file, version)`, `delete(file, expected_version)`, and for
+  the sync job `change_token()`, `changes(token)` (or `Expired`),
+  `list_folder()`, `lookup(id)` (gone, outside the folder, or its path),
+  `rename(file, to)` (by id, refused as *changed* onto a taken name),
+  `target()` (what the client is attached to, for the start check) and
+  `halted()` / `halt(why)` / `clear_halt()`. Files are addressed by path when
+  created and by the store's file id afterwards. A version's `sha256` is the
+  hex SHA-256 of its bytes, or the **empty string** (or another marker that
+  is no hex digest) when the client did not hash it (above its read limit,
+  of unknown size): it equals no real hash, so such a version never counts
+  as matching any bytes. Errors: `StoreError::Changed` (the precondition
+  failed, nothing written), `StoreError::NotFound` (gone),
+  `StoreError::Unavailable` (unreachable, throttled or timed out —
+  **ambiguous for a write**: it may have landed), `StoreError::Slipped`
+  (our replace landed, but other versions lie between the expected one and
+  ours: the store did not honour the precondition; the call names ours and
+  the slipped versions, and the client refuses every further write until
+  `clear_halt`).
   `remote::fake::FakeRemoteStore` is the in-process implementation for tests:
   versions, direct edits, injected `Changed`/`Unavailable`/throttling, lost
   replies, late commits (the caller is told *unavailable*, the write commits
   afterwards), hanging reads, held writes, and a directory mode that outlives
   the process.
+- **Graph client** (`escurel_storage::remote::graph`, feature `graph-store`;
+  `ESCUREL_MIRROR_REMOTE=graph` with `ESCUREL_MIRROR_GRAPH_*`): a document
+  library reached through Microsoft Graph, one drive and folder (`{tenant}`
+  in the folder is the tenant), signed in as an app with a certificate
+  (recommended for production) or a client secret
+  (`ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE`, exactly one of the two; the
+  key or secret file, mode 600, is read at each sign-in and never logged;
+  the token is cached).
+  A version is Graph's version id; a metadata edit in the library adds one
+  with the same bytes. `replace` checks the newest version id, then commits
+  through an upload session opened with `If-Match: <cTag>` (a plain
+  conditional `PUT` is not atomic under contention and is never used); a
+  commit refused because the file changed answers 404, read as *changed*
+  unless the item is gone. `create` is an upload session with conflict
+  behaviour `fail`. The SHA-256 of a version is computed from its bytes
+  (cached per version; above `ESCUREL_MIRROR_MAX_FILE_BYTES` it is not
+  downloaded and carries a marker that equals no hash); `size` is the
+  version's, absent stays `None`. The editor is the version's user object id
+  as `<ESCUREL_MIRROR_IDENTITY_NAMESPACE>:<tenant id>:<object id>`; app-only
+  writes, the gateway's own included, carry no user id and have no editor,
+  so they are nobody's edit without `ESCUREL_MIRROR_SERVICE_EDITOR`. 429 and
+  503 are retried after `Retry-After` within about 8 s, then *unavailable*;
+  the request that commits a write is never repeated after an unclear answer.
+  `remote::graph::mock` is an HTTP mock with the same behaviour; the mirror's
+  scenarios run against it in `crates/escurel-mirror/tests/graph_sequence.rs`.
+  A live test (`crates/escurel-storage/tests/remote_graph_live.rs`, ignored;
+  its module documentation names the settings) runs against a real library.
+- **`DriveStore`** (`escurel_storage::remote::drive`, cargo feature
+  `drive-store`; `ESCUREL_MIRROR_REMOTE=drive`): a folder of a shared drive
+  through the Google Drive API, signed in as a service account (JWT
+  assertion, token cached; the key file is never logged). Versions are
+  revisions; a replace or delete is conditional through the API's previous
+  version (`If-Match` with the file's `etag`), and the revisions are read
+  again after a replace: a version found between the expected one and ours
+  answers `Slipped` (the mirror saves its bytes and files it as a direct
+  edit) and stops every further write until an operator clears it
+  (`store_resume`). The change feed is `changes` with `driveId`. Editors are the canonical
+  identity `<namespace>:<address>`, the address taken from the drive's member
+  list by `permissionId`; a revision without a known author has none. Sizes
+  come from the metadata (absent: `None`). Native documents of the store are
+  not mirrored files. Delete moves to the trash. The module documentation has
+  the full mapping; `remote::drive::mock` (feature `drive-mock`) is a local
+  server speaking the same API subset, for tests.
+- **Codec** (`escurel_mirror::Codec`, `MirrorOptions::codec`): how a page is
+  held in the remote store. The journal's `encoded` bytes and hash are the
+  codec's encoding of the canonical bytes; every observed version is decoded
+  (against the accepted page, `WorkingCopy::accepted`) before it becomes a
+  store proposal, and the proposal carries the decoding's notices. A page the
+  codec cannot hold is refused before anything is reserved
+  (`MirrorError::Codec`); bytes it cannot decode make the page a problem.
+  `PlainCodec` (the default) is the identity. `FencedFieldsCodec` (the drive)
+  holds the fields in a fenced `yaml` block at the top instead of front
+  matter, because the drive's web editor flattens front matter but keeps a
+  code block; a direct edit there changes the text only. Decoding undoes what
+  that editor rewrites without the person meaning it (escaped `[[links]]`,
+  list markers and indentation, table spacing and alignment marks, `&nbsp;`
+  lines, trailing blanks), outside code only, block by block: a block equal
+  to an accepted one in that normal form keeps the accepted bytes. A changed,
+  damaged or missing field block keeps the accepted fields, with a notice
+  (the notices are stored on the store proposal, `notices`, and returned with
+  it). A version that decodes to the accepted page (reformatted, a metadata
+  edit with the same bytes, or an edit undone before anyone decided it)
+  while no store proposal of the page is open moves the ledger's write base
+  to it, and nothing is proposed. Accepting a store proposal
+  unchanged writes nothing unless the proposal's remote form differs from the
+  observed bytes; then the clean form is written back, conditional on the
+  observed version (the entry becomes a `proposal` entry). The ledger keeps
+  the decoded hash of the observed version (`observed_decoded_sha256`): a
+  decision on a store proposal is admitted only for a draft holding it.
 - **Scope** (`MirrorScope`): only `markdown/instances/<kind>/<id>.md` of the
   kinds listed in `ESCUREL_MIRROR_KINDS` is mirrored, at `<kind>/<id>.md` in
   the remote store. Skill pages, system pages, branch overlays
@@ -321,9 +403,13 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
 
 Errors of the mirror crate are `MirrorError`: `Store` carries the answers a
 caller acts on (`Changed`, `NotFound`, `Unavailable`, and `Reserved` while
-another write of the page is in flight); `NotMirrored`, `Ledger`, `Io` and
-`WorkingCopy` are the mirror's own failures, which the gateway answers as
-internal errors (`-32603`).
+another write of the page is in flight); `Codec` (a page the store's codec
+cannot hold, such as one without front matter for the fenced-fields codec)
+is answered as `store_codec` (`-32000`, not retryable); `StartRefused` (the
+start check, adopt, take over or detach refused) as `store_refused` from the
+operator tools; `NotMirrored`, `Ledger`, `Io` and `WorkingCopy` are the
+mirror's own failures, which the gateway answers as internal errors
+(`-32603`).
 
 ### The write sequence
 
@@ -397,6 +483,16 @@ without any base is refused (`update_page` answers `base_required`; a
 promotion of a draft without a base is the same write): the writer must name
 the page it read (`""` to create one).
 
+`merge_branch` writes each mirrored page against the branch's fork point
+where the branch recorded one (the page's CRDT version at the fork, sent as
+`base_version`). A page the branch creates (no base twin) is written as a
+create (`base_sha256: ""`), so a page someone made meanwhile conflicts instead
+of being overwritten. Without a recorded fork point (a gateway without a CRDT
+backend) the merge is based on the page as it stands when the merge runs,
+read before the gate: what a merge always wrote, a blind write with a base
+attached. If the page moves before the gate is taken, that member is refused
+as changed (half-way through the merge, like any other member failing).
+
 **Relation targets are not reserved yet.** The design reserves the page and
 the pages its relations need. Only the written page is reserved today: while
 a write of page A that links to B is in its remote step, a write of B (which
@@ -427,9 +523,16 @@ paths: the journal entry stays with its reviewer and reason, the page stays
 reserved for recovery, and the next recovery records the decision. The
 finalise step that records a decision also announces it: the review event
 (`draft-promoted`, `draft-discarded`) and, for an acceptance, the assignment of
-the draft's inbox event to the page. Both are idempotent, so a decision that
-recovery finished is announced like one `promote_draft` answered, and the
-online path announcing again changes nothing.
+the draft's inbox event to the page (`WorkingCopy::announce`, called after
+`decide` answered recorded). Both are idempotent, so a decision that recovery
+finished is announced like one `promote_draft` answered, and the online path
+announcing again changes nothing. A decision recorded before a crash and not
+yet announced is announced by recovery (the draft already holds it). A failure
+to store the review event or the assignment does not fail the write: the page
+and the decision stand, the write answers `announced: false`, and the journal
+entry stays as `decided` (holding no page) until recovery has announced it
+(an inbox event that is gone, or assigned to another page, is only logged:
+trying again cannot change it).
 
 **Journal entry** (one row per write in flight): `entry_id`, `page_id`,
 `operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
@@ -444,7 +547,9 @@ written before the column existed reads as `write`), `canonical` (the full bytes
 form until the store codecs exist), `remote_path`, `remote_id` and
 `expected_version` (both null for a create), `draft_id`, `draft_sha256`,
 `reviewer`, `reason`, `editors`, `principal`, `stage` (`reserved`,
-`remote_done`, `abandoned`), `result_id` and `result_version` (for an
+`remote_done`, `abandoned`, `decided`: finished except that announcing its
+draft decision failed, holds no page, recovery announces and deletes it),
+`result_id` and `result_version` (for an
 abandoned entry: the version that overtook it, both empty when the file is
 gone, null while the write may still land late), timestamps. A finished
 entry is deleted; an abandoned one is kept for a day.
@@ -453,13 +558,26 @@ entry is deleted; an abandoned one is kept for a day.
 `remote_path`, `accepted_sha256` and `accepted_version`, `write_base` (the
 version the next write expects), `observed_version` and `observed_sha256`,
 `editors` of the versions after the accepted one and `editors_complete`
-(every one of them was read with an author), `state` (`in_step`, `edited`,
+(every one of them was read with an author), `authors` (people who count as
+authors of the undecided edit without having edited the file: the people of a
+refused draft whose write landed late), `state` (`in_step`, `edited`,
 `problem`, `missing`), `open_proposal` (the draft id of the page's store
 proposal). A file that is `edited` (an undecided direct edit) refuses every
 write of its page with `store_changed`. While a row stays `edited`, the
 editors of every further version are added to its list (nobody is dropped)
 and `editors_complete` stays false once one version had no author. Bytes that
 are not text, or that cannot be a page, make the row `problem`.
+
+**Editors are identities.** An editor is recorded in the canonical identity
+form `<namespace>:<value>` (`escurel_mirror::Identity`): the namespace is 1 to
+64 ASCII letters, digits, `.`, `_` or `-` and is lowercased; the value has no
+whitespace or control characters and is lowercased unless its namespace is
+listed in `ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE` (lowercasing an id that is
+in fact case-sensitive can only make two accounts compare equal, which refuses
+a reviewer, never lets an editor through); at most 256 bytes. A version whose
+editor is not an identity, or is the gateway's own account in the remote store
+(`ESCUREL_MIRROR_SERVICE_EDITOR`; the fake's own account by default), counts
+as a version with no author: the gateway's own writes are nobody's edit.
 
 ### Store proposals
 
@@ -468,17 +586,49 @@ proposal** is a draft of `origin` `store` (a member's draft has `origin`
 `member`; at most one draft per origin and page is open, so a colleague's
 draft does not prevent a store proposal). Its `content` is the observed
 bytes, its author `escurel:remote-store`, its base the accepted page, its
-`editors` and `editors_complete` the ledger's (set by the gateway only), and
-the ledger's `open_proposal` names it.
+`editors` and `editors_complete` the ledger's (set by the gateway only), its
+`authors` (people separation of duties treats as authors although they did not
+edit the file) and `filed_by` (every member who filed it, a list that only
+grows), and the ledger's `open_proposal` names it.
+
+**Who may see it.** A store proposal is shown to whoever may read the
+ACCEPTED page, judged from the accepted page's frontmatter, never from the
+edit: an edit that widens its own `acl.read` exposes nothing. A proposal for
+a new object has no accepted page: it is shown to whoever may review pages of
+its kind (author decision, 2026-12-05): the kind's write grant by group
+(`acl.update` and `acl.create` on the skill page of the kind its path names;
+the per-page `owner` group never counts), judged without any page, so
+the proposed bytes' owner field and `acl:` block grant nothing; an admin
+always. Any other store proposal without an accepted page only an admin sees.
+
+**Authority-bearing fields** (author decision, 2026-12-05). A direct edit that
+changes `acl` or `owner` is an ordinary store proposal: it is decided like any
+other, under the one four-eyes rule, by a reviewer who may write the page. It
+is not put on the problem list and does not need an admin. The reviewer sees
+the change in the proposal's diff; the visibility rule above keeps the edit
+from exposing itself.
 
 **Filing.** `Mirror::file_proposal` (the internal entry point the sync job
 will call; the online paths call it whenever they record a direct edit: a
 write refused as *changed*, a write that finds later versions on top of its
 own, recovery that finds the head moved) reads the saved observation of the
 `edited` row and files it through `WorkingCopy::file_proposal`, under the
-gate and never while a write holds the page. An open store proposal of the
-same bytes is answered again (idempotent); one of an older version is closed
-`discarded` ("superseded") and its editors are carried into the new one.
+gate and never while a write holds the page. Everyone involved is carried
+forward and nobody is dropped: the editors, `authors` and `filed_by` of every
+open store proposal of the page, and the ledger's editors and authors. An open
+proposal that already holds the same bytes, these editors and authors and the
+same completeness is answered again (idempotent); otherwise a new proposal is
+filed: the same bytes saved again by someone new (an edit and its revert) or
+by a version with no author replace it as well. The new proposal is created
+FIRST and the open ones are closed `discarded` ("superseded") after it, so a
+crash in between leaves two open proposals (the next filing settles them into
+one), never none with the people only in memory. Whoever filed a replaced
+proposal stays in `filed_by` when the bytes did not change and moves to
+`authors` when they did (they took on other bytes): the new bytes need a new
+filing. The recovery sweep also files every `edited` row whose store proposal
+is missing or no longer open (a filing that failed, a process that died after
+the row became `edited`), so a page never stays locked with nothing to
+decide.
 Bytes whose header cannot be read, whose `id` or `skill` changed, or that
 have a blocking validation issue (a required field deleted) are not filed:
 the row becomes `problem` and the page stays locked. A version that is not
@@ -508,19 +658,52 @@ proposal (it has no changeset).
 **Who may decide** (the one four-eyes rule). Whoever edited may not accept
 the edit: the caller's verified identities come in a signed claim of the
 token (`ESCUREL_AUTH_IDENTITIES_CLAIM`, default `verified_identities`, an
-array of account ids in the form the remote store names its editors by; a
-service credential carries those of the person it acts for), and none of
-them may be one of the proposal's `editors`. Without the claim a store
-proposal cannot be accepted. An edit whose editors are not all known
-(`editors_complete` false) cannot be accepted directly: a member who may
-review the page files it under their own name (`file_store_proposal`: their
-verified identities join `editors`, nobody is removed, and they are
-`filed_by`, an author for separation of duties), and another member accepts
-it. The rule is checked when `promote_draft` starts and again under the gate
-at the write. The existing rules stay (an author, minter or requester never
-accepts their own draft). Rejecting is not an acceptance: anyone who may
-review the page (its write ACL as it stands) may restore its accepted
-version, an editor too. A draft session on a store proposal is refused.
+array of identities), and none of them may be one of the proposal's
+`editors`.
+
+- **The claim.** The primary issuer may assert it; an additional issuer
+  (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS` (any other issuer's claim is ignored, the
+  token stays valid). The claim may not be named after a claim the gateway
+  reads for something else (`sub`, `roles`, `same_person`, the tenant, admin
+  or groups claim, the run and agent claims): refused at start. A malformed
+  claim is an invalid token; an entry that is not an identity drops the whole
+  claim (the caller then has none, never a shorter list). The entries are
+  compared in canonical form (above), so a difference only in case or in the
+  namespace's spelling does not hide an editor.
+- **The store's namespace.** Accepting and filing need at least one verified
+  identity in the remote store's namespace (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`),
+  otherwise `identities_required`; without a configured namespace no store
+  proposal can be accepted or filed. An identity in another namespace cannot
+  be matched against the store's editors, so it proves nothing.
+- **Who is credited.** A store proposal is decided (accepted, rejected,
+  filed) under the caller's own subject: `decided_by` may name only the
+  caller (`decided_by_not_caller`), except for a built-in service credential,
+  which names the person it acts for. Such a credential's verified identities
+  must then be those of the person in `decided_by`: the identities compared
+  are the token's, so they must belong to the person credited with the
+  decision. An admin vouching for someone else is refused, because the
+  identities checked would be the admin's.
+- **Incomplete editors.** An edit whose editors are not all known
+  (`editors_complete` false) cannot be accepted directly: a member who may
+  review the page files it under their own name (`file_store_proposal`, which
+  needs a verified identity in the store's namespace: their identities join
+  `editors`, they join `filed_by`, nobody is removed from either), and
+  another member accepts it.
+- **Everyone involved.** Separation of duties treats the draft's author, the
+  minter and requester, every member in `filed_by` and every person in
+  `authors` as authors. A member's draft that a reviewer refused after its
+  promotion's write went unclear, and whose write then lands late, becomes a
+  store proposal (below, §Recovery): the refused draft's people (author,
+  minter, requester, filers) and the write's principal are its `authors`,
+  the gateway's own write is nobody's edit, and its editors are never
+  complete, so a member has to file it and another member accept it.
+
+The rule (self-review over everyone involved, then the identities) is checked
+when `promote_draft` starts and again under the gate at the write, on the
+draft as it is then. Rejecting is not an acceptance: anyone who may review the
+page (its write ACL as it stands) may restore its accepted version, an editor
+too. A draft session on a store proposal is refused.
 
 ### Recovery
 
@@ -579,7 +762,11 @@ move then updates no row, and the late landing releases the page and stops
 instead of holding it for a row that is gone. A late landing of an entry whose
 draft was rejected or discarded meanwhile is **not** finalised: the landed
 version (and any on top) is recorded as a direct edit and filed as a store
-proposal, and the entry is abandoned as overtaken. A late landing of a
+proposal, and the entry is abandoned as overtaken. Whether the draft is still
+open is asked under the gate, after the landed bytes were saved as an
+observation, so a discard that holds the gate meanwhile wins over the late
+landing. The refused draft's people become the proposal's `authors` and its
+editors are not complete (§"Who may decide"). A late landing of a
 `proposal` entry (accept with changes, reject) is watched while the row is
 still observed at the version it expected. Once the page moved on,
 the version after the expected one is someone else's, and the entry is no
@@ -587,8 +774,9 @@ longer looked at. Such an entry costs one versions read per sweep while it is
 watched.
 
 The sweep counts the entries recovery has to look at with a count query (no
-bytes read) and runs recovery in a task of its own, one at a time, so a slow
-remote store does not hold up the other work of the 30 s tick.
+bytes read), and the `edited` ledger rows that have no store proposal, and
+runs recovery in a task of its own, one at a time, so a slow remote store does
+not hold up the other work of the 30 s tick.
 
 An `adopt` entry (accepting a store proposal unchanged) is finished without a
 remote read while the ledger still stands at that proposal (or already at its
@@ -597,7 +785,7 @@ result), and abandoned as overtaken otherwise.
 The `kill -9` tests (`crates/escurel-server/tests/suite/mirror_sigkill.rs`)
 stop the real server at each step — after the reserve, before and after the
 remote store applies the write, after the remote step, after the working
-copy — for `update_page`, for `promote_draft` and for a `close_session` commit, and for
+copy, after the draft decision is recorded (`after-decide`) — for `update_page`, for `promote_draft` and for a `close_session` commit, and for
 accepting (unchanged, with changes) and rejecting a store proposal, and check the restarted
 gateway against this table, the draft's decision, its review event and its inbox event.
 
@@ -623,10 +811,252 @@ lane other than `fs`, the DuckLake index, `ESCUREL_REBUILD_INDEX_ON_BOOT=always`
 without a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`), or with
 `ESCUREL_WRITE_ACL` other than `enforce`.
 
-Also not built yet: the store clients and their codecs, the sync job that
-finds direct edits (it will save observations without the gate and file them
-through `Mirror::file_proposal`), deletion checks, the problem list and
-restoring a page on it, the ownership marker and the start check.
+### The sync job
+
+`Mirror::sync` runs every `ESCUREL_MIRROR_SYNC_SECS` (default 60; `0` turns
+the timer off) on a task of its own, one run at a time, and on request
+(`store_sync`). Remote reads happen without the gate; every ledger change
+takes it, and a page a write holds is left for the next run.
+
+1. **The marker** (below) is read again. Not readable: the store is
+   *unavailable*, not empty, and the run stops (the breaker opens). Not ours:
+   every change is refused (`not_owner`).
+2. **The feed.** From the store row's token: `changes` with `driveId` on a
+   shared drive, `delta` on the folder for Graph. Without a token, or with an
+   expired one, the folder is listed in full; the new token is taken before
+   the listing, so nothing changed during it is missed. The token advances
+   only when every changed file was settled.
+3. **Changed files** of ledger rows, by file id:
+   - A new version is saved as an observation at once and recorded: the row
+     becomes `edited` (the page is locked from the first sight), its editors
+     accumulate over every version since the accepted one (a gap in the
+     history makes them incomplete), and `observed_ms` notes when it was
+     first seen. It is filed as a store proposal
+     (`WorkingCopy::file_proposal`) once it has stood still for
+     `ESCUREL_MIRROR_SETTLE_SECS` (default 300), because editors save while
+     people type; a newer version before that replaces it silently.
+   - Versions with the bytes the file was in step with (a metadata edit, a
+     Graph version that only changed a column), and a version whose decoded
+     content is the accepted page (a reformatting, an edit undone before
+     anyone decided it), are no edit: the write base advances, nothing is
+     filed. The same rule holds when a write meets such versions.
+   - A version that is not UTF-8, cannot be decoded, has an unreadable
+     header, a changed `id` or `skill`, or a blocking validation issue, or is
+     larger than the read limit: the row is `problem` with its reason; the
+     page stays locked until the file is corrected (a later version is looked
+     at like any other) or an operator restores the accepted version
+     (`store_restore_page`: written back conditional on the observed
+     version, the page's open store proposal closed).
+   - Renamed or moved inside the folder: the same page (by file id); its name
+     is put back (`rename` by id) with a notice.
+   - A version that slipped in between the version our accepted write
+     expected and our write (`accepted_base`, checked while the row is in
+     step): saved, filed as a direct edit, and the client is halted. A halt
+     is kept in the store row and restored at start, and every change is
+     refused before it is reserved until `store_resume`.
+   - The decoded hash of the observed version is recorded only together
+     with the proposal that holds it, so a supersede that failed or was
+     killed half-way is filed again by the next run.
+4. **Gone files.** A file the feed reports deleted, trashed or moved out
+   counts as gone only when a full listing and a lookup by id agree. When at
+   least `mass_deletion_min` (5) files and more than a quarter of the
+   mirrored files are gone in one run, or every one of at least two, the
+   sync **pauses** (status `paused`, an error in the log) and files nothing
+   until an operator resumes it (`store_resume`; with
+   `accept_deletions: true` the next run files those archive proposals,
+   once). A folder this account can no longer see (no file and no marker)
+   is *unavailable*, never empty: revoked access files nothing. Otherwise each gone page is `missing` and gets a store
+   proposal to archive it (the accepted page with `archived: true`, editors
+   never complete, a notice). Accepting it archives the page and writes
+   nothing to the store (the ledger row is dropped); rejecting it writes the
+   accepted page back as a new file (a deleted file gets a new id).
+5. **New files** at a page path (`<kind>/<name>.md` of a mirrored kind)
+   that no ledger row knows become **proposals for a new object** (author
+   decision, 2026-12-05), described below.
+6. **Other files** are ignored and counted: documents in the store's own
+   formats, files that are not markdown, `archive/`, `originals/` (a change
+   there is a notice only; the copy here stays). A page of a kind that is
+   not mirrored and a second file at a mirrored page's path are on the
+   problem list of the run.
+
+### Proposals for a new object
+
+A file that appears in the remote folder at a page path and that no ledger
+row knows is proposed as a new object:
+
+- **Found.** Its newest version is saved as an observation and a ledger row
+  of state `new` is recorded (no accepted version; the page is locked from
+  the first sight, so nobody creates the page here meanwhile). Its editors
+  are those of every version of the file (`editors_complete` only when each
+  names its author). It is filed once it stood still for the settle time,
+  like a direct edit; a newer version before or after that supersedes the
+  proposal with every editor kept.
+- **Filed.** The version is decoded without an accepted page and filed
+  through `WorkingCopy::file_proposal` with `new_object: true`: a store
+  proposal (`origin` `store`, author `escurel:remote-store`) whose
+  `base_sha256` is the create sentinel `""`. The gateway's validation of a
+  page applies as for any store proposal.
+- **Collisions** are on the problem list of the run with their reason, and
+  nothing is filed (no ledger row is kept): a page already at that path
+  here, a header whose `id` is not the file's name (as for every page here,
+  `<kind>/<id>.md`: so two files cannot claim one id, and an id that exists
+  here is a page at that path), a header whose kind (`skill`) is not mirrored
+  or is not the kind of its folder, no header or no `id`, a file that cannot
+  be decoded, or a file above the read limit. The header is read with the
+  page parser the gateway validates with. A later version is looked at
+  again. A newer version of a file already proposed that has such a problem
+  keeps the open proposal (it can be rejected, not accepted) and shows the
+  reason in the status.
+- **Who decides.** The one four-eyes rule (§"Who may decide") holds
+  unchanged: none of the editors may accept. Whoever may review pages of
+  its kind (the kind's write grant, §"Who may see it"; author decision
+  2026-12-05) sees the proposal and may decide it, not only an admin:
+  accepting and rejecting are judged by that grant, not by the create rule
+  of a page (whose owner field would come from the edit). The grant needs
+  both `acl.update` and `acl.create`, so accepting never makes a page the
+  reviewer could not create on a group grant.
+- **Accept** (`promote_draft`) creates the page in the working copy and the
+  ledger row **adopts the existing remote file** (same file id, its observed
+  version becomes the accepted one): no second file, and no remote write
+  unless the codec's canonical form differs from the observed bytes (then
+  the canonical form is written over it, conditional on the observed
+  version).
+- **Reject** (`discard_draft`, a `dismiss` journal entry, operation
+  `reject`) moves the file by id to `archive/<its path>` (to
+  `archive/<stem> (<id>).md` when that name is taken), conditional on the
+  observed version the reviewer saw: the proposal must still hold the
+  observed version (a newer version, also one still settling, answers
+  `store_changed`; the sync job files it), unless that newer version has a
+  problem (it can only be rejected, and is archived with it). The stores'
+  move has no precondition, so an edit that lands between the version check
+  and the move is archived too; the rejection records the version the
+  reviewer saw, so the next run proposes that edit again (below). Where the store cannot move files,
+  the file is deleted (into the store's trash), conditional on that version.
+  The decision is recorded on the draft (`discarded` with the reason), the
+  ledger row dropped and the file recorded as a **rejected new file**. Its
+  `on_discard` says so before the reviewer decides.
+- **A later edit** of a rejected new file (in `archive/` or moved back) with
+  other bytes than the version rejected is proposed again: it is moved back
+  to its page path (a problem if that path is taken) and filed like a new
+  file. Moving it back unchanged proposes nothing. A rejected file that is
+  deleted or moved out is forgotten. The record of a rejected file is kept
+  until it is back at its page path, so a run that cannot move it back
+  tries again next run.
+- **Gone before a decision.** A new file confirmed gone (a full listing and a
+  lookup agree) withdraws its proposal (`WorkingCopy::withdraw_proposal`,
+  closed `discarded`) and drops its ledger row. It never counts towards a
+  mass deletion.
+- **Recovery** of a dismissal looks the file up by id: in `archive/`,
+  outside the folder or gone means the move (or the delete) landed, and the
+  decision is finished; still in the folder's live part means it did not,
+  and the entry is abandoned (the proposal stays open). A move that lands
+  after that is put back by the next sync run like any rename inside the
+  folder; it is not watched for a late landing. Accepting is an `adopt`
+  entry, finished by recovery from the reservation on.
+
+After an index rebuild, recovery and every sync run re-file each `edited`
+row without an open store proposal from its saved observation.
+
+**Status** (`Mirror::status`, the admin tool `store_status`): access
+(`writable`, `unavailable`, `not_owner`, `unclaimed`, `detached`) and why,
+whether the store answered, the generation of the claim, the last sync, a
+pause, a halted client, the direct edits and new objects waiting (page,
+proposal, editors, `new_object`),
+the problem list (problem and missing pages with their reason), and the
+last run's ignored counts, notices and folder problems. In English; the
+product translates.
+
+### Store down
+
+Reading and searching never depend on the remote store. After
+`MirrorOptions::breaker_after` (3) writes in a row found it unreachable, the
+**breaker** opens: every change of a mirrored page is refused at once with
+`store_unavailable`, workshop entries and decisions included, until a sync
+run reaches the store (the marker is read) and closes it.
+
+### Ownership, start check, adopt, take over, detach
+
+Each deployment has a random **instance id** in
+`ESCUREL_MIRROR_INSTANCE_FILE` (`<data dir>/mirror-instance-id` by default,
+mode 600), outside every tenant directory and so outside the backup bundle.
+The folder holds an **ownership marker** (`escurel-owner.json`: instance id,
+generation), claimed with a conditional write before recovery, probes or
+sync, read again on each sync run and before a write when it was last found
+ours more than a minute ago. Every claim takes a new generation, so of two
+processes with the same instance id (a copy restored with its instance
+file) only the later one stays owner. A marker above 4 KiB is not read and
+counts as foreign. When the marker is gone and the folder shows files,
+someone removed it (`not_owner`); when it shows nothing, the account lost
+access (`unavailable`). A marker that names another instance, a higher
+generation, or is gone makes the mirror read only (`not_owner`). A restored
+copy of a system therefore finds a foreign owner and writes nothing.
+
+The **start check** (`Mirror::start`, at boot before recovery): the remote
+store's `target()` is the one the ledger was written for; the marker is ours
+(claimed again), or, at a first start, the folder is empty and the marker is
+created; then a **probe** in `escurel-probe/` creates a test file, reads it
+back, replaces it if unchanged, is refused when replacing an old version,
+moves it by id and deletes it (leftovers of a probe a killed process left are
+removed first). Wrong credentials, a different target, or a store that
+applies a write conditional on an old version **stop the start**
+(`ESCUREL_MIRROR_REMOTE` refused). A store that is only unreachable starts
+**read only** when a ledger exists (and not at all at a first start); the
+sync job runs the whole start check again once it answers. A first start
+with files in the folder starts read only (`unclaimed`) until an operator
+adopts it. Recovery runs only once the folder is ours.
+
+- **Adopt** (`store_adopt`, only without a ledger, or to finish an
+  adoption that stopped part-way: the mirror stays `unclaimed` until it is
+  done, and files already taken in are skipped): claim, probe, take the
+  token, list the folder, and take every file of a mirrored page into the
+  ledger: equal to the working copy (after decoding) → in step; different →
+  a store proposal (nothing is accepted silently); a page the working copy
+  does not have, or an unreadable file → problem.
+- **Take over** (`store_take_over`, `confirm_stopped: true`): the marker gets
+  this instance and the next generation, conditional on the version read;
+  the probe runs. The other deployment's next sync or write finds the marker
+  changed and stops. Its process must be stopped: an upload session it
+  issued before may still commit (not tested).
+- **Detach** (`store_detach`, `confirm: "detach"`): only when no page is
+  edited, a problem or missing and no write is unfinished. From the check
+  on every change is refused and no sync run starts; a failure puts the
+  access back. The marker is
+  deleted, the ledger, journal and store row are cleared, and every change
+  of a mirrored page is refused until the gateway restarts without the
+  mirror. The files stay in the folder.
+
+The store row (`store` table of the ledger database) holds the target, the
+instance id and generation, the marker's id and version, the change token,
+the last sync and its report, and a pause.
+
+**Clients.** A URL that carries tokens, assertions or document bytes (the
+drive API base, the key file's `token_uri`, the Graph and login URLs, a
+Graph upload URL) must be `https` (plain `http` only to a loopback test
+server), and a private key file readable by other users is refused (mode
+600). Graph `delta` replies may leave `parentReference.path` out (a live
+library measured on 2026-12-05 did carry it): a changed file without one is
+read by id for its path, and the folder is listed by `children`; a folder
+that does not exist yet lists as empty (Graph answers 404). The shared-drive
+client sends `Content-Length: 0` on its body-less `trash` call (the service
+answers 411 otherwise).
+The fenced-fields codec compares an indented code block byte for byte.
+
+**Tests.** `crates/escurel-mirror/tests/sync.rs` runs these rules against
+the fake (with dropped futures at `sync-observed`, `sync-noted`,
+`marker-claimed` and `probe-created`), and the edit, metadata, deletion,
+reformatting, rename and new-object cases against both store clients and
+their local test servers. `mirror_sigkill.rs` kills the real server with
+`kill -9` inside the sync job (`sync-observed`, `sync-noted`), during
+`store_restore_page`, accepting and rejecting an archive proposal,
+accepting and rejecting a proposal for a new object, after a write whose
+version slipped (recovery finds our bytes above the slipped version,
+finalises ours, files the slipped one and keeps the halt), and in the start
+probe (`marker-claimed`, `probe-created`; the next start serves writes and
+leaves no probe file). The live tests of both clients
+(`crates/escurel-storage/tests/remote_{graph,drive}_live.rs`, run together by
+`scripts/remote-store-live.sh`) stay ignored without credentials; they cover
+conditional writes, versions, the change feed, a rename by id and the start
+probe.
 
 ## Instance backends — storage & indexing
 

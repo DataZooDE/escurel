@@ -4,6 +4,41 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.49.0 — proposals for a new object
+
+- A new file in the remote folder at a page path is a store proposal for a new object (`base_sha256: ""`, the
+  editors of every version, the same four-eyes rule; only an admin sees it). Accepting creates the page and adopts
+  the remote file; rejecting (`discard_draft`) moves the file to `archive/` and answers `file_archived: true`
+  (`written_back: false`); a later edit of the rejected file is proposed again. An id that already exists, a kind
+  that is not mirrored or no readable header is on the `store_status` problem list instead. `store_status`
+  `waiting` entries carry `new_object` (references/02).
+
+## 0.48.0 — remote store sync, status and ownership
+
+- Store proposals carry `notices` (what decoding the remote file did that a reviewer should know); every draft
+  answers `notices` (empty on a member draft) (references/02).
+- A file deleted or moved out of the remote folder becomes a store proposal to archive the page (`archived: true`):
+  accept archives it without a remote write, reject writes the accepted page back as a new file. Edits the sync job
+  finds are filed once they stood still; the page is locked from the first sight.
+- New error codes `store_codec` (the page cannot be held in the remote store's form, e.g. no front matter),
+  `store_refused` and `store_not_configured` (operator tools). While the remote store is down or the folder is owned
+  by another deployment, changes of mirrored pages answer `store_unavailable` at once.
+- New admin tools: `store_status`, `store_sync`, `store_resume`, `store_restore_page`, `store_adopt`,
+  `store_take_over`, `store_detach`.
+
+## 0.47.0 — store proposals: canonical identities, filers, authors
+
+- Verified identities are `<namespace>:<value>` and compared in canonical form (namespace lowercased, value
+  lowercased unless its namespace is case-sensitive); `whoami` answers the canonical form. An entry that is not an
+  identity drops the whole claim. The primary issuer asserts the claim; an additional issuer only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS` (references/08).
+- Accepting or filing a store proposal needs a verified identity in the remote store's namespace
+  (`identities_required`); `file_store_proposal` without one is refused.
+- `filed_by` is now a list (every member who filed; it only grows) and store proposals carry `authors`; nobody in
+  either may accept (`self_review`). `decided_by` on a store proposal may name only the caller, except for a
+  service credential (`decided_by_not_caller`) (references/02).
+- A store proposal is visible to whoever may read the accepted page, not judged from the edit.
+
 ## 0.46.0 — store proposals
 
 - On a gateway that mirrors pages to a remote store, an edit made directly in the remote store is a draft with

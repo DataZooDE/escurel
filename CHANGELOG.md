@@ -10,6 +10,88 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 ## Unreleased
 
 Added:
+- **Remote store sync, status and ownership** (`docs/spec/storage.md` §"The sync job", §"Ownership, start
+  check, adopt, take over, detach"). A sync job (`ESCUREL_MIRROR_SYNC_SECS`, default 60) reads the remote
+  store's change feed (shared drive: `changes` with `driveId`; Graph: `delta` on the folder; a full listing
+  without or with an expired token), saves each new version as an observation, records it in the ledger (the
+  page locked, editors accumulating) and files it as a store proposal once it stood still
+  (`ESCUREL_MIRROR_SETTLE_SECS`, default 300). A version with the in-step bytes (a metadata edit) or with the
+  accepted page's content only advances the write base. Deleted or moved-out files, once a full listing and a
+  lookup by id agree, become store proposals to archive the page (accept: no remote write; reject: written
+  back as a new file); an unusual share gone at once pauses the sync. Renamed files keep their page and get
+  their name back. Unreadable files are on the problem list until `store_restore_page`. Other files are
+  ignored and counted; a change of an original is a notice. An ownership marker in the folder (instance id
+  from `ESCUREL_MIRROR_INSTANCE_FILE`, outside the backup bundle, and a generation) is claimed at start and
+  read again on each sync run and before writes, so a restored copy stays read only. The start check probes
+  the store (write, read, conditional replace, refused stale replace, move, delete); wrong credentials, a
+  different target or ignored preconditions stop the start, a store that is only down starts read only when a
+  ledger exists. A store-down breaker refuses every change at once (`store_unavailable`) until a sync run
+  reaches the store. New admin tools `store_status`, `store_sync`, `store_resume`, `store_restore_page`,
+  `store_adopt`, `store_take_over`, `store_detach`. `RemoteStore` gains the change feed, the listing, a
+  lookup and a rename by id, `target` and the halt; both clients and their test servers implement them.
+- **Slipped versions** (`StoreError::Slipped`): the shared-drive client's post-write check now answers our
+  version and the slipped ones; the mirror finalises ours, saves the newest slipped version and files it as a
+  direct edit, and the client stays halted until `store_resume`. The sync job checks the version set of an
+  accepted write again.
+- **Store proposal notices**: drafts carry `notices` (migration 0030), returned by the draft reads.
+- **`store_codec`**: a page the remote store's codec cannot hold (no front matter) answers a typed caller error
+  instead of an internal one.
+- The container image and the release binaries are built with `graph-store,drive-store`.
+- Remote store clients: URLs that carry tokens or document bytes must be https (http only to loopback), and
+  private key files must be mode 600 (both clients refuse otherwise); Graph paths of changed files are read by
+  id (delta replies carry none) and the folder is listed by `children`.
+- **Proposals for a new object** (`docs/spec/storage.md` §"Proposals for a new object"). A new file in the
+  remote folder at a page path is no longer a problem: the sync job saves it, records a ledger row of state
+  `new` (the page locked) and files a store proposal with `base_sha256: ""`, the editors of every version and
+  the usual completeness and four-eyes rules. Accepting creates the page and adopts the existing remote file;
+  rejecting (`discard_draft`, a new `dismiss` journal entry) moves the file to `archive/` (trashed where the
+  store cannot move files), conditional on the version the reviewer saw, and records it as a rejected new file
+  that is proposed again once someone edits it (an edit that lands just before the move is archived with it and
+  proposed again by the next run; a rejected file that cannot be moved back is tried again). A header whose id is
+  not the file's name, whose kind is not mirrored or not its folder's, or no readable header (read with the
+  gateway's page parser), is a problem with its reason. A new file removed before
+  a decision withdraws its proposal (`WorkingCopy::withdraw_proposal`). `store_status` marks waiting new
+  objects (`new_object`); a rejection answers `file_archived`. Such a proposal is seen and decided by whoever
+  may review pages of its kind (the kind's `acl.update` and `acl.create` grants by group, never the proposed bytes' owner field or `acl:`
+  block) and by an admin; the four-eyes rule is unchanged (author decision 2026-12-05).
+- **Recovery of a slipped write**: a write killed after the store applied it with another version slipped in
+  before it is finalised by recovery (our bytes found above the slipped version), the slipped version is filed
+  as a direct edit and remote writes stay halted until `store_resume`. Before, recovery took the slipped
+  version for someone else's edit and abandoned our landed write.
+- **Graph client**: `GraphStore::delta_path_counts` counts change-feed items with and without a parent path.
+- **Measured against the live stores (2026-12-05)**: the shared drive answers `411 Length Required` to the v2
+  `trash` POST without a body, so every delete (and the start probe) failed; it now sends `Content-Length: 0`
+  (the mock refuses a length-less POST, PUT or PATCH). Graph answers `404 itemNotFound` when listing a folder
+  that does not exist yet; the client now lists it as empty, so a first start in a fresh folder works. Graph
+  `delta` on a folder did carry `parentReference.path` in this library; reading by id stays the fallback.
+- **Graph client secret sign-in**: `ESCUREL_MIRROR_GRAPH_CLIENT_SECRET_FILE` (mode 600, read at each sign-in,
+  never logged) instead of the certificate and key; exactly one of the two must be configured. A certificate is
+  recommended for production.
+- **Live tests** of both clients cover the change feed, the listing, a lookup and a rename by id; a live start-check
+  test (`crates/escurel-mirror/tests/live_start.rs`) claims, probes and claims again on both stores;
+  `scripts/remote-store-live.sh` runs all of them from `ESCUREL_GRAPH_LIVE_*` / `ESCUREL_DRIVE_LIVE_*` (file
+  paths only, mode 600 checked, nothing echoed; `REMOTE_STORE_LIVE_ENV` is parsed, never sourced, and takes only
+  those settings). `DriveStore::ensure_folder` makes a scratch folder by path.
+- **Tests**: real `kill -9` rounds for `store_restore_page`, accepting and rejecting an archive proposal,
+  accepting and rejecting a proposal for a new object, a slipped write and the start probe
+  (`ESCUREL_MIRROR_FAKE_HOLD` also accepts `marker-claimed` and `probe-created`).
+- **Graph remote store client** (feature `graph-store`, `ESCUREL_MIRROR_REMOTE=graph`, `ESCUREL_MIRROR_GRAPH_*`):
+  the mirror's `RemoteStore` for a document library reached through Microsoft Graph. Certificate sign-in (key read
+  from a file at each sign-in, never logged), conditional writes by upload session with `If-Match: <cTag>`, creates
+  with conflict behaviour `fail`, versions with SHA-256, size and the editor as `<namespace>:<tenant id>:<object id>`,
+  `Retry-After` honoured within a short budget. Tested against an in-process HTTP mock (`remote::graph::mock`,
+  feature `graph-store-mock`), including the mirror's write sequence; a live test is ignored unless
+  `ESCUREL_GRAPH_LIVE_*` is set.
+- **Remote store on a shared drive.** `ESCUREL_MIRROR_REMOTE=drive` (build feature `drive-store`) mirrors the
+  pages to a folder of a shared drive through the Google Drive API, signed in as a service account
+  (`ESCUREL_MIRROR_DRIVE_ID`, `_FOLDER_ID`, `_KEY_FILE`, `_API_BASE`; `ESCUREL_MIRROR_IDENTITY_NAMESPACE` is
+  required). Writes are conditional (`If-Match` on the API's previous version) and checked afterwards: a version
+  that slipped in is recorded as a direct edit and stops remote writes until an operator clears it. Editors are
+  `<namespace>:<address>` from the drive's member list. New: the mirror's **codec**: the drive holds a page with
+  its fields in a fenced `yaml` block, and an edit made in the drive's web editor is decoded back (escaped links,
+  list and table layout undone; changed fields kept with a notice) before it becomes a store proposal; a file
+  that was only reformatted moves the write base and proposes nothing. Ledger rows gain
+  `observed_decoded_sha256`; store proposals carry `notices`; `WorkingCopy::accepted` is new.
 - **Store proposals.** A direct edit of a mirrored page in the remote store is a draft of `origin: store` (every
   draft now answers `origin`, `member` or `store`; at most one open draft per origin and page), with the edit's
   `editors` (the remote store's account ids of every version since the accepted one) and `editors_complete`.
@@ -101,6 +183,26 @@ Added:
   `MirrorStep::LateLandingTaken`.
 
 Changed:
+- **Store proposals: identities in one canonical form.** Verified identities and the editors a remote store
+  reports are compared as `<namespace>:<value>` (`escurel_mirror::Identity`: namespace lowercased, value lowercased
+  unless the namespace is listed in `ESCUREL_MIRROR_IDENTITY_CASE_SENSITIVE`, no whitespace or control characters,
+  at most 256 bytes). A claim entry that is not an identity drops the whole claim; an editor that is not one, or
+  is the gateway's own account (`ESCUREL_MIRROR_SERVICE_EDITOR`, the fake's own by default), counts as a version
+  with no author. Accepting or filing a store proposal needs a verified identity in the store's namespace
+  (`ESCUREL_MIRROR_IDENTITY_NAMESPACE`), otherwise `identities_required`. `whoami` answers the canonical form.
+- **Who may assert verified identities.** The primary issuer, and an additional issuer only when listed in
+  `ESCUREL_AUTH_IDENTITIES_ISSUERS`; any other issuer's claim is ignored. `ESCUREL_AUTH_IDENTITIES_CLAIM` naming a
+  claim the gateway reads for something else (`sub`, `roles`, `same_person`, the tenant or groups claim, ...) is
+  refused at start.
+- **A store proposal is decided under the caller's own subject.** `promote_draft`, `discard_draft` and
+  `file_store_proposal` of a store proposal refuse a `decided_by` other than the caller (`decided_by_not_caller`),
+  except for a service credential, whose verified identities must then be the named person's.
+- **`filed_by` is a list, and store proposals carry `authors`.** Every member who filed a store proposal stays in
+  `filed_by` (it only grows; each counts as an author), and `authors` lists further people separation of duties
+  treats as authors (a refused draft's people, filers of a proposal whose bytes were replaced). Drafts gain the
+  column `authors` (migration 0029), the mirror ledger the column `authors`.
+- **A direct edit that changes `acl` or `owner`** is an ordinary store proposal (author decision); who may see a
+  store proposal is now judged from the accepted page, never from the edit.
 - **A write of a mirrored page needs a base.** `update_page` of a page mirrored to a remote store without
   `base_sha256` (`""` to create) or `base_version` answers `ok: false` with `base_required`; a promotion of a
   draft without a base is the same write.
@@ -122,6 +224,18 @@ Changed:
   mirrored page) instead of an unclassified `-32603`.
 
 Fixed:
+- **Store proposal four-eyes gaps (review of the store proposal change).** Filing without verified identities is
+  refused (`identities_required`), and a second filing no longer erases the first filer. A late landing of a
+  refused draft is no longer acceptable by that draft's author: its people become the proposal's `authors` and its
+  editors are never complete. The same bytes saved again by a new editor, or by a version without an author, now
+  replace the proposal with every editor and the right completeness. A replacement proposal is created before the
+  replaced one is closed, and a filing settles every open store proposal of the page into one. Recovery asks
+  whether a late landing's draft is still open under the gate, announces a decision recorded before a crash (new
+  hold step `after-decide`), and when the review event or inbox assignment cannot be stored after the page and
+  decision landed, answers success with `announced: false` and keeps the journal entry (stage `decided`) for
+  recovery to announce; it also files every
+  `edited` row that has no open store proposal. A malformed `editors` list on a draft is a read error, not an
+  empty list. `merge_branch` writes a page the branch creates as a create (`""`), not against the head.
 - **A page write embeds before it touches the lane.** `update_page` (and every path through it) wrote the
   markdown first and embedded after, so an embedder failure left the lane at the new text and the index at the
   old one; the retry then met its own bytes and no step re-indexed the page until a rebuild. Parse, validation

@@ -30,8 +30,9 @@ step_clippy() {
 
 # The SHIPPED feature set: s3.rs / gcs.rs are otherwise never compiled.
 # No --all-targets: those backends' tests need containers (live.yml).
+# graph-store, drive-store: the server's wiring of the remote store clients.
 step_clippy_features() {
-  cargo clippy -p escurel-server -p escurel-storage --features s3,gcs -- -D warnings
+  cargo clippy -p escurel-server -p escurel-storage --features s3,gcs,graph-store,drive-store -- -D warnings
 }
 
 step_test() {

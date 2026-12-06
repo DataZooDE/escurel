@@ -91,11 +91,16 @@ branch merges (`merge_branch`) are not covered, and an admin token without the c
 the claim is ignored there. Tests: `resign_token_with_claim(&token, "same_person", json!([..]))`.
 
 **Verified identities in a remote store** (`verified_identities` claim, renamed by
-`ESCUREL_AUTH_IDENTITIES_CLAIM`). On a gateway that mirrors pages to a remote store, the person's account ids in that
-store (in the form the store names its editors) come in a signed claim of their own: an array of at most 32 non-empty
-strings; anything else is an invalid token, and a machine token never carries it. Accepting a store proposal needs it,
-and none of the ids may be one of the proposal's editors. A service credential that acts for a person carries that
-person's ids. Tests: `resign_token_with_claim(&token, "verified_identities", json!([..]))`.
+`ESCUREL_AUTH_IDENTITIES_CLAIM`). On a gateway that mirrors pages to a remote store, the person's accounts in that
+store come in a signed claim of their own: an array of at most 32 identities `<namespace>:<value>`; anything but an
+array of non-empty strings is an invalid token, an entry that is not an identity drops the whole claim, and a machine
+token never carries it. They are compared in canonical form (namespace lowercased, value lowercased unless the
+namespace is declared case-sensitive), and `whoami` answers that form. The primary issuer may assert the claim; an
+additional issuer only when listed in `ESCUREL_AUTH_IDENTITIES_ISSUERS` (any other issuer's claim is ignored).
+Accepting or filing a store proposal needs one identity in the store's namespace
+(`ESCUREL_MIRROR_IDENTITY_NAMESPACE`), and none of the ids may be one of the proposal's editors. A store proposal is
+decided under the caller's own subject: only a service credential may name another person in `decided_by`, and its
+ids must then be that person's. Tests: `resign_token_with_claim(&token, "verified_identities", json!([..]))`.
 
 **Service roles** (`ESCUREL_AUTH_ROLE_TOOLS="app:worker=list_inbox,list_events,expand,create_draft,...;<role>=..."`).
 A token whose groups carry a listed role value may call only that role's tools; every other tool is refused with
