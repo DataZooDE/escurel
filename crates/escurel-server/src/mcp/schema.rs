@@ -1940,7 +1940,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             "Write the accepted version of a mirrored page on the problem list back to the \
                  remote store (over its unreadable file, conditional on the version found; as a new \
                  file when it is gone) and close the page's open store proposal. For an admin and \
-                 for whoever may review the page (its write ACL as it stands); others are refused \
+                 for a person who may review the page (its write ACL as it stands); a machine \
+                 caller (an agent or service token) needs the admin role; others are refused \
                  (`forbidden`).",
             json!({
                 "type": "object",

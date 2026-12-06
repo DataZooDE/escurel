@@ -47,7 +47,7 @@ pub struct ConfigOverrides {
     pub mirror: Option<Arc<escurel_mirror::Mirror>>,
     /// The identity directory asked before a store proposal nobody filed is
     /// accepted (`ESCUREL_MIRROR_DIRECTORY_*`). `None`: not asked.
-    pub mirror_directory: Option<Arc<escurel_server::store_directory::StoreDirectory>>,
+    pub mirror_directory: Option<Arc<dyn escurel_server::store_directory::MembershipDirectory>>,
     /// Per-instance write-ACL enforcement mode. `None` → `Off` (the
     /// production default); write-ACL tests set `Enforce`.
     pub write_acl: Option<WriteAclMode>,

@@ -50,7 +50,7 @@ async fn start(codec: Option<Arc<dyn Codec>>) -> Harness {
 
 async fn start_with(
     codec: Option<Arc<dyn Codec>>,
-    directory: Option<Arc<escurel_server::store_directory::StoreDirectory>>,
+    directory: Option<Arc<dyn escurel_server::store_directory::MembershipDirectory>>,
 ) -> Harness {
     let store_dir = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
@@ -718,7 +718,7 @@ async fn the_identity_directory_keeps_edits_of_non_members_from_direct_acceptanc
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let directory =
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
         Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
     let h = start_with(None, Some(directory)).await;
     h.write_one().await;

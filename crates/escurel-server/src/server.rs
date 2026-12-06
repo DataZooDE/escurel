@@ -292,7 +292,7 @@ pub struct ServerConfig {
     pub mirror_sync: Option<std::time::Duration>,
     /// The identity directory asked before a store proposal nobody filed is
     /// accepted (`ESCUREL_MIRROR_DIRECTORY_*`); `None`: not asked.
-    pub mirror_directory: Option<Arc<crate::store_directory::StoreDirectory>>,
+    pub mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// OIDC verifier. When `Some`, `/mcp` requires a valid
     /// `Authorization: Bearer <jwt>` header; `None` runs the
     /// gateway unauthenticated (dev / on-host use).
@@ -580,7 +580,7 @@ pub(crate) struct AppState {
     pub(crate) served_tenant: Option<String>,
     pub(crate) indexer: Option<IndexerHandle>,
     pub(crate) mirror: Option<Arc<escurel_mirror::Mirror>>,
-    pub(crate) mirror_directory: Option<Arc<crate::store_directory::StoreDirectory>>,
+    pub(crate) mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// `true` while the sweep's mirror recovery task runs (one at a time).
     pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,

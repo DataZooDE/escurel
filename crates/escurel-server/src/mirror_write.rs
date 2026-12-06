@@ -704,19 +704,20 @@ const RESTORED: &str = "superseded: the accepted version was restored in the rem
 /// unreadable file, a changed header) back over its file, conditional on its
 /// observed version, or as a new file when it is gone; then close any store
 /// proposal of the page that is still open (it held the problem's bytes).
-/// The caller has checked that `principal` may do this.
-pub(crate) async fn restore_page(
-    state: &crate::server::AppState,
+/// The caller holds `guard` (`update_page_gate`) and has checked under it
+/// that `principal` may do this.
+pub(crate) async fn restore_page<'g>(
+    state: &'g crate::server::AppState,
     indexer: &Indexer,
     page_id: &str,
     principal: Option<&str>,
+    guard: tokio::sync::MutexGuard<'g, ()>,
 ) -> Result<(), IndexerError> {
     let mirror = mirror_for(state, page_id).ok_or_else(|| {
         IndexerError::Store(StoreError::Io(std::io::Error::other(format!(
             "{page_id} is not a mirrored page"
         ))))
     })?;
-    let guard = state.update_page_gate.lock().await;
     let Some(accepted) = indexer.read_page_markdown(page_id).await? else {
         let key = mirror
             .remote_key_of(page_id)

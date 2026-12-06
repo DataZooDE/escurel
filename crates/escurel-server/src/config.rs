@@ -2753,12 +2753,12 @@ fn mirror_directory(env: &dyn EnvSource) -> Result<Option<MirrorDirectory>, Conf
 /// not empty, mode 600).
 fn build_directory(
     cfg: &MirrorConfig,
-) -> Result<Option<Arc<crate::store_directory::StoreDirectory>>, ConfigError> {
+) -> Result<Option<Arc<dyn crate::store_directory::MembershipDirectory>>, ConfigError> {
     let Some(d) = cfg.directory.as_ref() else {
         return Ok(None);
     };
     crate::store_directory::StoreDirectory::new(&d.url, &d.token_file)
-        .map(|dir| Some(Arc::new(dir)))
+        .map(|dir| Some(Arc::new(dir) as Arc<dyn crate::store_directory::MembershipDirectory>))
         .map_err(|why| {
             tracing::error!(target: "escurel", reason = %why, "the identity directory cannot be set up");
             ConfigError::InvalidValue {

@@ -26,6 +26,20 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many bytes of an answer are read.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
 
+/// Who is a member of the deployment, by canonical identity: asked before a
+/// store proposal nobody filed is accepted. [`StoreDirectory`] asks one over
+/// HTTP; tests may answer from a table.
+#[async_trait::async_trait]
+pub trait MembershipDirectory: Send + Sync + std::fmt::Debug {
+    /// Whether each of `identities` is a member, by identity.
+    ///
+    /// # Errors
+    ///
+    /// The directory could not answer for every identity (why, for the log
+    /// and the refusal; never a secret).
+    async fn members(&self, identities: &[String]) -> Result<HashMap<String, bool>, String>;
+}
+
 /// See the module documentation.
 #[derive(Debug, Clone)]
 pub struct StoreDirectory {
@@ -103,14 +117,11 @@ impl StoreDirectory {
             client,
         })
     }
+}
 
-    /// Whether each of `identities` is a member, by identity.
-    ///
-    /// # Errors
-    ///
-    /// The directory could not answer for every identity (why, for the log
-    /// and the refusal; never the token).
-    pub async fn members(&self, identities: &[String]) -> Result<HashMap<String, bool>, String> {
+#[async_trait::async_trait]
+impl MembershipDirectory for StoreDirectory {
+    async fn members(&self, identities: &[String]) -> Result<HashMap<String, bool>, String> {
         let token = read_token(&self.token_file)?;
         let call = async {
             let mut resp = self

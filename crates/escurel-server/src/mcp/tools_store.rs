@@ -113,6 +113,9 @@ pub(super) async fn tool_store_restore_page(
 ) -> Result<Value, JsonRpcError> {
     let a: RestoreArgs = parse_args(args, "store_restore_page")?;
     mirror(state, "store_restore_page")?;
+    // Checked under the gate the restore holds, so an ACL change cannot slip
+    // in between the check and the write.
+    let gate = state.update_page_gate.lock().await;
     let may = caller.is_admin
         || (!caller.is_machine()
             && super::tools_drafts::may_review_page(indexer, caller, write_acl, &a.page_id)
@@ -124,7 +127,7 @@ pub(super) async fn tool_store_restore_page(
             a.page_id
         )));
     }
-    crate::mirror_write::restore_page(state, indexer, &a.page_id, Some(caller.subject))
+    crate::mirror_write::restore_page(state, indexer, &a.page_id, Some(caller.subject), gate)
         .await
         .map_err(|e| super::tools_write::write_error("store_restore_page", &e))?;
     Ok(json!({ "page_id": a.page_id, "restored": true }))
