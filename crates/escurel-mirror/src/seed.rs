@@ -23,12 +23,20 @@
 //! 4. When every page has a ledger row, `seeding` is cleared and the mirror
 //!    becomes writable. The next sync run lists the folder in full.
 //!
+//! A resumed copy first lists the folder: files this deployment did not
+//! write (a folder taken over from a deployment that used it meanwhile) stop
+//! it with a pointer to adopting. A page the working copy lists but cannot
+//! read is named in the stop reason.
+//!
 //! A stopped copy keeps its reason in the store row and is resumed by every
-//! sync run while `seeding` is set, and on request (`store_seed`). On request
-//! a copy is also started for a folder this deployment claimed while it was
-//! empty before first copies existed: no ledger row, and nothing in the
-//! folder but the mirror's own files. Only pages are copied: original files
-//! are not mirrored yet.
+//! sync run while `seeding` is set, and on request (`store_seed`). Once a
+//! copy finished, the folder was adopted, or it was claimed empty while the
+//! working copy held no page, no copy is owed any more (`seed_settled`). On
+//! request a copy is also started for a folder claimed before first copies
+//! existed (not settled): it copies the mirrored pages without a ledger
+//! row, when the folder holds only the mirror's own files and files the
+//! ledger records. Only pages are copied: original files are not mirrored
+//! yet.
 
 use bytes::Bytes;
 use escurel_storage::remote::sha256_hex;
@@ -206,55 +214,97 @@ impl Mirror {
         self.seed_locked(wc, gate).await
     }
 
-    /// A folder claimed while it was empty, before first copies existed: no
-    /// ledger row, nothing in the folder but the mirror's own files, and
-    /// mirrored pages in the working copy. Records the intent of a copy
-    /// (which [`Self::seed_locked`] then runs) and makes the access
-    /// [`Access::Seeding`], together and under `gate`, and only while no
-    /// write is in flight. `Some(why)`: no copy is owed or none could start
-    /// (nothing is changed then); `None`: a copy is owed (also one that was
-    /// owed already).
+    /// The files in `listing` this deployment did not write: not the
+    /// mirror's own, not recorded in the ledger (by id or path), and not at
+    /// one of the `expected` remote paths (a file a copy created before it
+    /// could record it; [`Self::seed_page`] checks its bytes).
+    fn unrecorded_files(
+        &self,
+        listing: &[escurel_storage::remote::RemoteEntry],
+        expected: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>, MirrorError> {
+        let ledger = self.db.ledger_all()?;
+        let ids: std::collections::BTreeSet<&str> =
+            ledger.iter().map(|r| r.remote_id.as_str()).collect();
+        let paths: std::collections::BTreeSet<&str> =
+            ledger.iter().map(|r| r.remote_path.as_str()).collect();
+        Ok(listing
+            .iter()
+            .filter_map(|e| e.path.as_deref().map(|p| (e, p)))
+            .filter(|(e, p)| {
+                !own_path(p)
+                    && !ids.contains(e.id.as_str())
+                    && !paths.contains(p)
+                    && !expected.contains(*p)
+            })
+            .map(|(_, p)| p.to_owned())
+            .collect())
+    }
+
+    /// The mirrored pages of the working copy that have no ledger row.
+    fn without_row(&self, pages: &[String]) -> Result<Vec<String>, MirrorError> {
+        let mut missing = Vec::new();
+        for page_id in pages {
+            if self.db.ledger_get(page_id)?.is_none() {
+                missing.push(page_id.clone());
+            }
+        }
+        Ok(missing)
+    }
+
+    /// A folder claimed before first copies existed (no copy settled):
+    /// mirrored pages without a ledger row, in a folder that holds only the
+    /// mirror's own files and files recorded in the ledger. Records the
+    /// intent of a copy of the missing pages (which [`Self::seed_locked`]
+    /// then runs) and makes the access [`Access::Seeding`], together and
+    /// under `gate`, and only while no write is in flight. `Some(why)`: no
+    /// copy is owed or none could start (nothing is changed then); `None`: a
+    /// copy is owed (also one that was owed already).
     async fn start_late_seed(
         &self,
         wc: &dyn WorkingCopy,
         gate: &tokio::sync::Mutex<()>,
     ) -> Result<Option<String>, MirrorError> {
-        let eligible = |row: Option<&crate::db::StoreRow>| -> Result<Option<String>, MirrorError> {
+        let eligible = |row: Option<&crate::db::StoreRow>| -> Option<String> {
             let Some(row) = row else {
-                return Ok(Some("the folder is not claimed".to_owned()));
+                return Some("the folder is not claimed".to_owned());
             };
             if row.adopting || row.marker_id.is_none() || !self.claimed() {
-                return Ok(Some("the folder is not claimed".to_owned()));
+                return Some("the folder is not claimed".to_owned());
             }
             if self.access() != Access::Writable {
-                return Ok(Some(self.access().reason().unwrap_or_default()));
+                return Some(self.access().reason().unwrap_or_default());
             }
-            if !self.db.ledger_all()?.is_empty() {
-                return Ok(Some(format!(
-                    "{NOTHING_OWED}: the ledger records files already"
-                )));
+            if row.seed_settled {
+                return Some(format!(
+                    "{NOTHING_OWED}: the folder's first copy is done (a page without a file gets \
+                     one with its next write)"
+                ));
             }
-            Ok(None)
+            None
         };
         let row = self.db.store_get()?;
         if row.as_ref().is_some_and(|r| r.seeding) {
             return Ok(None);
         }
-        if let Some(why) = eligible(row.as_ref())? {
+        if let Some(why) = eligible(row.as_ref()) {
             return Ok(Some(why));
         }
         let pages = self.seed_pages(wc).await?;
-        if pages.is_empty() {
-            return Ok(Some(format!("{NOTHING_OWED}: no page to copy")));
+        if self.without_row(&pages)?.is_empty() {
+            self.settle_seed()?;
+            return Ok(Some(format!(
+                "{NOTHING_OWED}: every page of the working copy has its file"
+            )));
         }
         let listing = self.bounded(self.remote.list_folder()).await?;
-        let foreign = listing
-            .iter()
-            .filter(|e| e.path.as_deref().is_some_and(|p| !own_path(p)))
-            .count();
-        if foreign > 0 {
+        let foreign = self.unrecorded_files(&listing, &std::collections::BTreeSet::new())?;
+        if !foreign.is_empty() {
             return Ok(Some(format!(
-                "no first copy into a folder that holds {foreign} file(s)"
+                "no copy into a folder that holds {} file(s) this deployment did not write \
+                 (such as {}); detach and adopt the folder, or empty it",
+                foreign.len(),
+                foreign[0]
             )));
         }
         // Under the gate: nothing changed meanwhile, no write in flight; the
@@ -262,7 +312,7 @@ impl Mirror {
         // between.
         let _guard = gate.lock().await;
         let row = self.db.store_get()?;
-        if let Some(why) = eligible(row.as_ref())? {
+        if let Some(why) = eligible(row.as_ref()) {
             return Ok(Some(why));
         }
         if self.db.journal_recoverable_count(self.keep_cutoff())? > 0
@@ -272,15 +322,22 @@ impl Mirror {
                 "a write is still unfinished; run the copy again shortly".to_owned(),
             ));
         }
+        let missing = self.without_row(&pages)?;
+        if missing.is_empty() {
+            return Ok(Some(format!(
+                "{NOTHING_OWED}: every page of the working copy has its file"
+            )));
+        }
         let mut row = row.unwrap_or_default();
         row.seeding = true;
         row.seed_total = i64::try_from(pages.len()).unwrap_or(i64::MAX);
         row.seed_stopped = None;
         self.db.store_put(&row)?;
-        self.set_access(seed_progress(&row, 0).into());
+        self.set_access(seed_progress(&row, self.db.ledger_all()?.len()).into());
         tracing::info!(
-            pages = pages.len(),
-            "mirror: copying the pages into the folder claimed while it was empty"
+            pages = missing.len(),
+            "mirror: copying the pages without a file into the folder claimed before first \
+             copies existed"
         );
         Ok(None)
     }
@@ -319,7 +376,17 @@ impl Mirror {
             self.note_seed_stop(&e.to_string())?;
             return Ok(report);
         }
+        // Never next to files this deployment did not write (a folder taken
+        // over from a deployment that used it meanwhile): adopt it instead.
+        if let Some(why) = self.foreign_files_stop(wc).await? {
+            tracing::error!(reason = %why, "mirror: the copy of the pages to the remote store stopped");
+            self.note_seed_stop(&why)?;
+            report.stopped = Some(why);
+            return Ok(report);
+        }
         let mut copied_before = Vec::new();
+        // Pages the working copy lists but cannot read in this run.
+        let mut gone = std::collections::BTreeSet::new();
         for _round in 0..SEED_ROUNDS {
             let pages = self.seed_pages(wc).await?;
             report.total = pages.len();
@@ -328,6 +395,9 @@ impl Mirror {
             for page_id in &pages {
                 if self.db.ledger_get(page_id)?.is_some() {
                     report.done += 1;
+                    continue;
+                }
+                if gone.contains(page_id) {
                     continue;
                 }
                 // Before anything is written: the folder is still ours.
@@ -346,7 +416,9 @@ impl Mirror {
                         report.done += 1;
                         report.recorded.push(page_id.clone());
                     }
-                    Ok(Seeded::Gone) => {}
+                    Ok(Seeded::Gone) => {
+                        gone.insert(page_id.clone());
+                    }
                     Err(Stop(why)) => {
                         tracing::error!(page_id = %page_id, reason = %why, "mirror: the copy of the pages to the remote store stopped");
                         self.note_seed_stop(&why)?;
@@ -363,21 +435,25 @@ impl Mirror {
                 self.note_seed_stop(&e.to_string())?;
                 return Ok(report);
             }
-            // Under the gate, the working copy once more: a page that came in
-            // meanwhile by a path the mirror does not refuse is copied in the
-            // next round, never left without a file.
-            let guard = gate.lock().await;
+            // The working copy once more, listed outside the gate. While the
+            // copy runs, a mirrored page changes only through the mirror's
+            // own write sequence (the lane guard refuses every other write,
+            // and the mirror refuses new writes while `seeding`), and that
+            // sequence records a ledger row: so, under the gate, the ledger
+            // rows of the listed pages and no write in flight show that no
+            // page is left without a file.
             let now = self.seed_pages(wc).await?;
-            let mut missing = Vec::new();
-            for page_id in &now {
-                if self.db.ledger_get(page_id)?.is_none() {
-                    missing.push(page_id.clone());
-                }
-            }
-            if missing.is_empty() {
+            let guard = gate.lock().await;
+            let in_flight = self.db.journal_recoverable_count(self.keep_cutoff())? > 0
+                || !self.owners().pages.is_empty();
+            let unrecorded = self.without_row(&now)?;
+            let (stuck, missing): (Vec<String>, Vec<String>) =
+                unrecorded.into_iter().partition(|p| gone.contains(p));
+            if missing.is_empty() && stuck.is_empty() && !in_flight {
                 let mut finished = self.db.store_get()?.unwrap_or_default();
                 finished.seeding = false;
                 finished.seed_stopped = None;
+                finished.seed_settled = true;
                 finished.seed_total = i64::try_from(now.len()).unwrap_or(i64::MAX);
                 // The next sync run lists the folder in full.
                 finished.change_token = None;
@@ -395,20 +471,61 @@ impl Mirror {
                 return Ok(report);
             }
             drop(guard);
+            if missing.is_empty() && !in_flight {
+                let why = format!(
+                    "{} page(s) of the working copy are listed but cannot be read: {}; the copy \
+                     is resumed by the next sync run",
+                    stuck.len(),
+                    stuck.join(", ")
+                );
+                tracing::error!(reason = %why, "mirror: the copy of the pages to the remote store stopped");
+                self.note_seed_stop(&why)?;
+                report.stopped = Some(why);
+                return Ok(report);
+            }
             tracing::info!(
                 pages = missing.len(),
                 "mirror: pages came in during the copy; copying them too"
             );
-            if missing == copied_before {
+            if missing == copied_before && !in_flight {
                 break;
             }
             copied_before = missing;
         }
-        let why = "pages keep coming in while the copy runs; it is resumed by the next sync run"
-            .to_owned();
+        let why = format!(
+            "pages keep coming in while the copy runs ({}); it is resumed by the next sync run",
+            copied_before.join(", ")
+        );
         self.note_seed_stop(&why)?;
         report.stopped = Some(why);
         Ok(report)
+    }
+
+    /// `Some(why)` when the folder holds files this deployment did not
+    /// write; the copy does not write next to them.
+    async fn foreign_files_stop(
+        &self,
+        wc: &dyn WorkingCopy,
+    ) -> Result<Option<String>, MirrorError> {
+        let listing = match self.bounded(self.remote.list_folder()).await {
+            Ok(l) => l,
+            Err(e) => return Ok(Some(format!("the remote folder cannot be listed: {e}"))),
+        };
+        let pages = self.seed_pages(wc).await?;
+        let expected = self
+            .without_row(&pages)?
+            .iter()
+            .filter_map(|p| self.scope.remote_path(p))
+            .collect();
+        let foreign = self.unrecorded_files(&listing, &expected)?;
+        Ok((!foreign.is_empty()).then(|| {
+            format!(
+                "the folder holds {} file(s) this deployment did not write (such as {}); the \
+                 copy does not write next to them: detach and adopt the folder, or empty it",
+                foreign.len(),
+                foreign[0]
+            )
+        }))
     }
 
     /// Keep `seed_total` in step with the pages the copy covers.

@@ -58,6 +58,8 @@ struct Lane {
     closed: std::sync::Mutex<Vec<String>>,
     /// While set, filing fails (the draft table is not reachable).
     fail_filing: std::sync::atomic::AtomicBool,
+    /// Pages listed but answered as not there (`accepted` is `None`).
+    unreadable: std::sync::Mutex<Vec<String>>,
 }
 
 impl Lane {
@@ -70,6 +72,7 @@ impl Lane {
             proposals: std::sync::Mutex::new(Vec::new()),
             closed: std::sync::Mutex::new(Vec::new()),
             fail_filing: std::sync::atomic::AtomicBool::new(false),
+            unreadable: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -109,6 +112,9 @@ impl WorkingCopy for Lane {
     }
 
     async fn accepted(&self, page_id: &str) -> Result<Option<String>, WorkingCopyError> {
+        if self.unreadable.lock().unwrap().iter().any(|p| p == page_id) {
+            return Ok(None);
+        }
         Ok(self.read(page_id).await)
     }
 
@@ -1581,6 +1587,15 @@ async fn a_copy_in_progress_is_not_run_twice() {
     let r = m.sync(f.lane.as_ref(), &f.gate).await.unwrap();
     assert!(r.notices.iter().any(|n| n.contains("in progress")), "{r:?}");
     assert!(m.take_over().await.is_err());
+    let adopt = tokio::time::timeout(Duration::from_secs(5), m.adopt(f.lane.as_ref(), &f.gate))
+        .await
+        .expect("adopt answers at once");
+    assert!(
+        adopt
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("in progress")),
+        "{adopt:?}"
+    );
 }
 
 /// The store was down when the deployment started during a copy: the next
@@ -1694,17 +1709,83 @@ async fn a_late_copy_waits_for_writes_in_flight() {
     assert!(why.contains("unfinished"), "{why}");
     assert_eq!(m.access(), Access::Writable);
     assert!(m.status().unwrap().seeding.is_none());
-    // The write is done: the copy has a ledger row to find now, so no first
-    // copy is owed any more (the page without a row is copied by its next
-    // write).
+    // The write is done: the copy starts now and copies the page that has
+    // no file, next to the one the write created.
+    let report = f.seed(&m).await;
+    assert!(report.finished && report.skipped.is_none(), "{report:?}");
+    assert_eq!(report.copied, [PAGE], "{report:?}");
+    assert_eq!(f.fake.paths(), [REMOTE, OTHER_REMOTE, MARKER_PATH]);
+    // Settled: nothing is owed any more.
     let report = f.seed(&m).await;
     assert!(
-        report
-            .skipped
-            .as_ref()
-            .is_some_and(|w| w.contains("ledger")),
+        report.finished
+            && report
+                .skipped
+                .as_ref()
+                .is_some_and(|w| w.contains("first copy is done")),
         "{report:?}"
     );
+}
+
+/// A copy resumed after a take-over of a folder the other deployment wrote
+/// to: it stops and points to adopting, and creates nothing.
+#[tokio::test]
+async fn a_copy_resumed_after_a_take_over_never_writes_next_to_foreign_files() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    {
+        let m = f.open(options("inst-a"));
+        let r = m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+        assert!(matches!(r.access, Access::Seeding { .. }), "{r:?}");
+    }
+    let marker = serde_json::json!({ "instance_id": "inst-b", "generation": 7, "claimed_ms": 1 });
+    f.fake
+        .edit(&key(MARKER_PATH), marker.to_string(), Some("store:other"));
+    f.fake.edit(
+        &key("customer/gamma.md"),
+        page("gamma", "theirs"),
+        Some("store:other"),
+    );
+    let m = f.open(options("inst-a"));
+    assert!(matches!(
+        m.start().await.unwrap().access,
+        Access::NotOwner(_)
+    ));
+    m.take_over().await.unwrap();
+    let writes = f.fake.write_calls();
+    let report = f.seed(&m).await;
+    let why = report.stopped.clone().expect("stopped");
+    assert!(
+        why.contains("adopt") && why.contains("customer/gamma.md"),
+        "{why}"
+    );
+    let r = f.sync(&m).await;
+    assert!(r.notices.iter().any(|n| n.contains("adopt")), "{r:?}");
+    assert_eq!(f.fake.write_calls(), writes, "nothing created");
+    assert!(f.fake.head_body(&key(REMOTE)).is_none());
+}
+
+/// A page the working copy lists but cannot read: the copy does not end,
+/// and says which page holds it up.
+#[tokio::test]
+async fn an_unreadable_page_is_named_when_the_copy_cannot_end() {
+    let f = Fx::new();
+    f.hold(PAGE, &page("acme", "one")).await;
+    f.hold(OTHER, &page("beta", "two")).await;
+    f.lane.unreadable.lock().unwrap().push(OTHER.to_owned());
+    let m = f.open(options("inst-a"));
+    m.start_with_working_copy(f.lane.as_ref()).await.unwrap();
+    let report = f.seed(&m).await;
+    let why = report.stopped.clone().expect("stopped");
+    assert!(
+        why.contains("cannot be read") && why.contains(OTHER),
+        "{why}"
+    );
+    assert_eq!(report.copied, [PAGE], "{report:?}");
+    f.lane.unreadable.lock().unwrap().clear();
+    let report = f.seed(&m).await;
+    assert!(report.finished, "{report:?}");
+    assert_eq!(m.access(), Access::Writable);
 }
 
 /// Detaching while a copy is unfinished is allowed: the folder keeps the

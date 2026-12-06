@@ -291,6 +291,11 @@ impl Mirror {
                     Ok(meta) => {
                         self.step(MirrorStep::MarkerCreated).await;
                         self.record_claim(row, &instance_id, 1, &meta)?;
+                        if pages == 0 && wc.is_some() {
+                            // Claimed empty with nothing to copy: no copy is
+                            // owed later either.
+                            self.settle_seed()?;
+                        }
                         self.step(MirrorStep::MarkerClaimed).await;
                         if pages > 0 {
                             notices.push(format!(
@@ -398,6 +403,15 @@ impl Mirror {
             }
             Err(e) => Err(refused(format!("the start probe failed: {e}"))),
         }
+    }
+
+    /// Record that no first copy is owed any more.
+    pub(crate) fn settle_seed(&self) -> Result<(), MirrorError> {
+        if let Some(mut r) = self.db.store_get()?.filter(|r| !r.seed_settled) {
+            r.seed_settled = true;
+            self.db.store_put(&r)?;
+        }
+        Ok(())
     }
 
     /// Forget the intent of a first copy that no claim was recorded for (a
@@ -643,16 +657,6 @@ impl Mirror {
                 "this mirror has a ledger already; adopting is for a first start",
             ));
         }
-        // An adopted folder is taken in, not copied into.
-        let row = row.map(|mut r| {
-            r.seeding = false;
-            r.seed_total = 0;
-            r.seed_stopped = None;
-            r
-        });
-        if let Some(r) = &row {
-            self.db.store_put(r)?;
-        }
         match self.read_marker().await? {
             Some((_, m)) if m.instance_id != instance_id => {
                 return Err(refused(format!(
@@ -680,6 +684,12 @@ impl Mirror {
         // the mirror read only, and `adopt` runs again.
         let mut started = self.db.store_get()?.unwrap_or_default();
         started.adopting = true;
+        // An adopted folder is taken in, not copied into: the intent of a
+        // first copy ends with the claim the adoption records, not before
+        // (a refused adoption keeps it).
+        started.seeding = false;
+        started.seed_total = 0;
+        started.seed_stopped = None;
         self.db.store_put(&started)?;
         self.set_access(Access::Unclaimed("the folder is being adopted".to_owned()));
         let mut notices = Vec::new();
@@ -802,6 +812,7 @@ impl Mirror {
         }
         let mut row = self.db.store_get()?.unwrap_or_default();
         row.adopting = false;
+        row.seed_settled = true;
         row.change_token = Some(token);
         row.last_sync_ms = Some(now_ms());
         row.last_report = serde_json::to_string(&report).ok();
