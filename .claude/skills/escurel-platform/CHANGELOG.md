@@ -17,7 +17,8 @@ pin (see `SKILL.md` → "How this skill is installed").
   answers `store_editors_incomplete`.
 - `store_seed` answers `skipped` (why nothing was copied) and `in_progress`; detaching during a copy leaves the folder
   partly copied (empty or adopt it before the next attach).
-- A changeset holding a store proposal is refused (`store_proposal_in_changeset`): decide store proposals one by one.
+- A changeset holding an open store proposal is refused (`store_proposal_in_changeset`): decide that proposal alone
+  first, then the changeset.
 
 ## 0.49.0 — proposals for a new object
 

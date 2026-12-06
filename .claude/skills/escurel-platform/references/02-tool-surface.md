@@ -214,8 +214,8 @@ a member: otherwise `store_editor_not_member` (not retryable; a member files it,
 another accepts), or `store_directory_unavailable` (`retryable: true`) when the
 directory could not answer; an edit that names no editor at all answers
 `store_editors_incomplete`. A store proposal is decided on its own:
-`promote_changeset` / `discard_changeset` refuse a changeset holding one
-(`store_proposal_in_changeset`). `decided_by` may name only the
+`promote_changeset` / `discard_changeset` refuse a changeset holding an open
+one (`store_proposal_in_changeset`); decide it alone, then the changeset. `decided_by` may name only the
 caller, except for a service credential (`decided_by_not_caller`). Who may see
 a store proposal follows the accepted page. Rejecting and filing need the right
 to write the page (`not_reviewer`). A store proposal cannot be opened in a

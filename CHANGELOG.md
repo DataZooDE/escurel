@@ -19,10 +19,12 @@ Added:
   copy is recorded when it holds the same bytes; anything else at a page's path stops the copy with the reason.
   New access value `seeding` (`store_status` also answers `seeding: {done, total, stopped?}`). Every sync run
   resumes an unfinished copy (after the start check again when the store was down at start); new admin tool
-  `store_seed` resumes it at once, or starts it for a folder claimed empty before (under the write gate, only
-  while no write is in flight), and answers `skipped` with the reason when it copied nothing and `in_progress`
-  when a copy or sync run holds it; adopt and take-over wait for one. The copy ends only when the pages listed
-  again under the write gate all have a ledger row (pages added meanwhile are copied too). A first start that
+  `store_seed` resumes it at once, or, for a folder claimed before first copies existed, copies the pages
+  without a ledger row once (under the write gate, only while no write is in flight; afterwards no copy is
+  owed, `seed_settled`), and answers `skipped` with the reason when it copied nothing and `in_progress` when a
+  copy or sync run holds it; adopt and take-over wait for one. The copy ends only when every page listed again
+  has a ledger row (pages added meanwhile are copied too; an unreadable page is named). A resumed copy stops,
+  pointing to adopt, when the folder holds files this deployment did not write. A first start that
   is refused or finds files forgets the copy's intent; `store_adopt` takes over an intent-only row as a first
   start. A file saved by somebody else at a page path stops the copy with a reason of its own. Detaching during
   a copy is allowed and leaves the folder partly copied (empty or adopt it before the next attach). New fake
@@ -36,8 +38,8 @@ Added:
   store proposal nobody filed asks whether every editor is a member (`POST {"identities": [...]}` →
   `{"members": {...}}`, bearer from a mode-600 file, 5 s). A non-member editor refuses it
   (`store_editor_not_member`), no clear answer (also a redirect) refuses it as `store_directory_unavailable`
-  (retryable), a proposal naming no editor as `store_editors_incomplete`. A changeset holding a store proposal is
-  refused (`store_proposal_in_changeset`). `https`,
+  (retryable), a proposal naming no editor as `store_editors_incomplete`. A changeset holding an open store
+  proposal is refused (`store_proposal_in_changeset`) until that proposal is decided alone. `https`,
   or plain `http` to a loopback or private IP address. Unset, nothing changes.
 
 Changed:

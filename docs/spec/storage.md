@@ -1053,10 +1053,18 @@ in the store row and shown in the access and in `store_status`), until it is
 removed. The reason says whether the file looks like a leftover of an earlier
 copy or was saved by somebody else (the folder may be in use: choose an empty
 folder, or detach and adopt this one, rather than removing their file). The
-copy ends only when, under the write gate, the pages listed again from the
-working copy all have a ledger row: pages that came in during the copy are
-copied in a further round (at most five; then the copy stops and the next
-sync run resumes it), and `seed_total` follows the list. Then `seeding` is
+copy ends only when the pages listed again from the working copy (outside
+the write gate) all have a ledger row, checked under the gate with no write
+in flight: while the copy runs a mirrored page changes only through the
+mirror's own write sequence, which records a ledger row, so the ledger is the
+change signal. Pages that came in during the copy are copied in a further
+round (at most five; then the copy stops, naming them, and the next sync run
+resumes it), and `seed_total` follows the list. A page the working copy lists
+but cannot read stops the copy with its name. A resumed copy lists the folder
+first: files this deployment did not write (not its own, not in the ledger,
+not at the path of a page still to copy), as after a take-over of a folder
+another deployment used meanwhile, stop it with a pointer to detaching and
+adopting; nothing is written next to them. Then `seeding` is
 cleared, the change token dropped (the next sync run lists in full) and the
 mirror becomes writable. The copy covers exactly what the mirror scope covers
 for normal writes: every page at `<kind>/<id>.md` of a mirrored kind,
@@ -1066,13 +1074,17 @@ The copy and the sync job never run at the same time: while `seeding` is set,
 every sync run resumes the copy instead of syncing (after the start check
 again, when the remote store was not reachable at start), and `store_seed`
 resumes it at once; a second copy or a sync run during one answers that a
-copy is in progress, and adopt and take-over wait for it. `store_seed` also
-starts a copy for a deployment that claimed an empty folder before first
-copies existed: a claimed store row without `seeding`, no ledger row,
-nothing in the folder but the mirror's own files, and mirrored pages in the
-working copy. It records the intent and switches the access to `seeding`
-together, under the write gate, and only while no write is in flight
-(otherwise it changes nothing and says to try again). Its answer carries
+copy is in progress, and adopt and take-over wait for it. Once a copy finished,
+the folder was adopted, or it was claimed empty while the working copy held
+no page, no first copy is owed any more (`seed_settled` in the store row): a
+page without a ledger row then has no file on purpose (a deletion accepted
+from the store) or gets one with its next write. `store_seed` starts a copy
+for a deployment that claimed its folder before first copies existed (not
+settled): it copies the mirrored pages without a ledger row, when the folder
+holds only the mirror's own files and files the ledger records. It records
+the intent and switches the access to `seeding` together, under the write
+gate, and only while no write is in flight (otherwise it changes nothing and
+says to try again; the retry copies what is still missing). Its answer carries
 `skipped` with the reason when it copied nothing: no copy owed (`finished`
 true), or none possible (not ours, unclaimed, unavailable, a write in
 flight). Only pages are copied; original files are not mirrored yet.

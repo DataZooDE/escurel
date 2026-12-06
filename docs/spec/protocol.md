@@ -1213,7 +1213,9 @@ write of its page answers `store_changed`.
   `store_editors_incomplete` (nobody can be confirmed). The rule is checked
   again under the write gate. A store proposal is decided on its own:
   `promote_changeset` and `discard_changeset` refuse a changeset that holds
-  one (`store_proposal_in_changeset`). On a mirrored
+  an open one (`store_proposal_in_changeset`); once it is decided alone, the
+  changeset goes through. (No tool files a store proposal into a changeset;
+  the refusal guards the draft table.) On a mirrored
   page, a promotion whose page and decision landed but whose review event or
   inbox assignment could not be stored yet answers `ok: true` with
   `announced: false`; the gateway announces it later. Accepted unchanged, the working copy
