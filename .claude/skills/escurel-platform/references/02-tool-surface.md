@@ -208,7 +208,14 @@ needs a verified identity of the reviewer in the store's namespace
 identities may be an editor (`store_editor`), and nobody in `filed_by` or
 `authors` may accept it (`self_review`); an edit with unknown editors is first
 taken on by a member with `file_store_proposal {draft_id}` and then accepted by
-another (`store_editors_incomplete` until then). `decided_by` may name only the
+another (`store_editors_incomplete` until then). When the deployment asks an
+identity directory, accepting an edit nobody filed also needs every editor to be
+a member: otherwise `store_editor_not_member` (not retryable; a member files it,
+another accepts), or `store_directory_unavailable` (`retryable: true`) when the
+directory could not answer; an edit that names no editor at all answers
+`store_editors_incomplete`. A store proposal is decided on its own:
+`promote_changeset` / `discard_changeset` refuse a changeset holding an open
+one (`store_proposal_in_changeset`); decide it alone, then the changeset. `decided_by` may name only the
 caller, except for a service credential (`decided_by_not_caller`). Who may see
 a store proposal follows the accepted page. Rejecting and filing need the right
 to write the page (`not_reviewer`). A store proposal cannot be opened in a
@@ -228,11 +235,23 @@ remote store's form cannot hold (no front matter, on a store that keeps the
 fields in a block) answers `store_codec` (not retryable). While the remote
 store is down, or the deployment does not own the remote folder (a restored
 copy), every change of a mirrored page answers `store_unavailable` at once;
-reading goes on. The operator tools are admin-only: `store_status` (access,
-last sync, direct edits waiting, problem list, ignored files), `store_sync`,
-`store_resume`, `store_restore_page` (`{page_id}`), `store_adopt`,
-`store_take_over` (`{confirm_stopped: true}`), `store_detach`
-(`{confirm: "detach"}`); refusals `store_refused`, `store_not_configured`.
+reading goes on; the same holds while the deployment's first copy of its pages
+into an empty remote folder runs (`store_status` → `access: "seeding"` and
+`seeding: {done, total, stopped?}`; the operator action is `store_seed`, not
+`store_adopt`, which is for `access: "unclaimed"`; `store_detach` is allowed
+during the copy and leaves the folder partly copied, to be emptied or adopted
+before the next attach). `store_restore_page`
+(`{page_id}`) writes the accepted version of a page on the problem list back;
+an admin or a person who may review the page may call it (a machine token needs
+the admin role; others: `forbidden`). The other operator tools are admin-only:
+`store_status` (access, last sync, direct edits waiting, problem list, the first
+copy's progress, ignored files), `store_sync`, `store_seed` (resume the first
+copy now, or start it for a folder claimed empty before; it answers
+`{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}`,
+`skipped` saying why nothing was copied — no copy owed, or not possible now,
+e.g. a write still in flight: try again), `store_resume`, `store_adopt`, `store_take_over`
+(`{confirm_stopped: true}`), `store_detach` (`{confirm: "detach"}`); refusals
+`store_refused`, `store_not_configured`.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the
@@ -343,7 +362,7 @@ an `escurel:review` system event on the target page (`draft-created`,
 decided_by, already_decided}` — see *Review events* in `references/11`. A
 review queue subscribes instead of polling.
 
-Note this list is **curated, not exhaustive** — the server exposes 108 tools
+Note this list is **curated, not exhaustive** — the server exposes 109 tools
 (the count is pinned by `skill_doc_parity.rs`; update it here when the
 surface changes), most of them operator/admin surface (tenant CRUD,
 credential and endpoint registries, pack import/export, lane inspection,

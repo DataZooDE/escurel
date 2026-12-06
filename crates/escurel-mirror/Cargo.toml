@@ -26,6 +26,8 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 tracing = "0.1"
+# The probe's test file names (never one another process may be using).
+rand = "0.8"
 
 [dev-dependencies]
 # Both remote store clients and their local test servers, for

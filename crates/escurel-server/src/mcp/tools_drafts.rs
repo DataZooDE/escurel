@@ -1271,6 +1271,12 @@ pub(super) async fn tool_promote_draft(
     {
         return Ok(refused);
     }
+    // The identity directory, when configured: an edit nobody filed is
+    // accepted only when every editor is a member. Asked once, here, not
+    // under the gate (a filing meanwhile only adds people who vouch for it).
+    if let Some(refused) = store_directory_refusal(state, &draft).await {
+        return Ok(refused);
+    }
     let landing = match crate::write_back::run(
         state,
         indexer,
@@ -1682,7 +1688,7 @@ async fn may_review_store_proposal(
 /// Whether `caller` may review `page_id`: the write ACL on the page as it
 /// stands (an admin, or whoever may write it). A page that is gone or whose
 /// ACL cannot be read answers no. Follows `ESCUREL_WRITE_ACL`.
-async fn may_review_page(
+pub(super) async fn may_review_page(
     indexer: &Indexer,
     caller: &AclCaller<'_>,
     write_acl: crate::server::WriteAclMode,
@@ -1876,6 +1882,94 @@ pub(super) fn store_review_refusal(
         ));
     }
     None
+}
+
+/// The identity directory's rule (`ESCUREL_MIRROR_DIRECTORY_*`, see
+/// [`crate::store_directory`]): a store proposal nobody filed (`filed_by`
+/// empty) is accepted only when the directory says every editor is a
+/// member (`store_editor_not_member` otherwise), and not at all while it
+/// cannot say (`store_directory_unavailable`, retryable). `None` without a
+/// directory, for a member's draft, and for a filed proposal.
+pub(super) async fn store_directory_refusal(
+    state: &crate::server::AppState,
+    draft: &DraftInfo,
+) -> Option<Value> {
+    let directory = state.mirror_directory.as_ref()?;
+    if !draft.is_store_proposal() || !draft.filed_by.is_empty() {
+        return None;
+    }
+    let issue = |code: &str, message: String, suggestion: &str, retryable: bool| {
+        json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": code,
+                "location": "draft_id",
+                "message": message,
+                "suggestion": suggestion,
+                "retryable": retryable,
+            }],
+        })
+    };
+    // Nobody named as an editor: the directory cannot vouch for anyone, so
+    // the edit is not accepted directly (fail closed).
+    if draft.editors.is_empty() {
+        return Some(issue(
+            "store_editors_incomplete",
+            format!(
+                "`{}` names nobody who edited it in the remote store, so the directory of \
+                 members cannot confirm its editors; it cannot be accepted directly",
+                draft.draft_id
+            ),
+            "a member files it under their own name (`file_store_proposal`), then another \
+             member accepts it",
+            false,
+        ));
+    }
+    match directory.members(&draft.editors).await {
+        Ok(members) => {
+            let outside: Vec<&str> = draft
+                .editors
+                .iter()
+                .filter(|e| !members.get(*e).copied().unwrap_or(false))
+                .map(String::as_str)
+                .collect();
+            if outside.is_empty() {
+                return None;
+            }
+            tracing::info!(draft_id = %draft.draft_id, editors = ?outside, "a store proposal edited by non-members is refused until a member files it");
+            Some(issue(
+                "store_editor_not_member",
+                format!(
+                    "`{}` was edited in the remote store by {} who {} not a member here, so it \
+                     cannot be accepted directly",
+                    draft.draft_id,
+                    if outside.len() == 1 {
+                        "someone"
+                    } else {
+                        "people"
+                    },
+                    if outside.len() == 1 { "is" } else { "are" },
+                ),
+                "a member files it under their own name (`file_store_proposal`), then another \
+                 member accepts it",
+                false,
+            ))
+        }
+        Err(why) => {
+            tracing::warn!(draft_id = %draft.draft_id, reason = %why, "the identity directory could not tell whether the editors are members; the acceptance is refused");
+            Some(issue(
+                "store_directory_unavailable",
+                format!(
+                    "`{}`: the directory of members cannot be asked whether the people who \
+                     edited it are members ({why}); try again shortly",
+                    draft.draft_id
+                ),
+                "try again shortly; if it persists, an operator checks the identity directory",
+                true,
+            ))
+        }
+    }
 }
 
 /// Whether `decider` may accept the store proposal `draft` as it is now: the
@@ -2300,6 +2394,29 @@ async fn changeset_members(
         if !may_see(indexer, caller, m).await? {
             return Ok(Err(not_found_changeset(changeset_id)));
         }
+    }
+    // An open store proposal is decided on its own (`promote_draft` /
+    // `discard_draft`): the four-eyes rule, the identity directory and the
+    // write-back on rejection apply there, not to a changeset's members.
+    // Once decided, it no longer holds the changeset up.
+    if let Some(store) = members
+        .iter()
+        .find(|m| m.is_store_proposal() && m.status == "open")
+    {
+        return Ok(Err(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "store_proposal_in_changeset",
+                "location": "changeset_id",
+                "message": format!(
+                    "changeset `{changeset_id}` holds the store proposal `{}`, which is decided \
+                     on its own",
+                    store.draft_id
+                ),
+                "suggestion": "decide it with promote_draft or discard_draft",
+            }],
+        })));
     }
     Ok(Ok(members))
 }

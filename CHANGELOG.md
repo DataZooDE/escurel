@@ -9,6 +9,47 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+Added:
+- **First copy into an empty folder** (`docs/spec/storage.md` §"Ownership, start check, adopt, take over,
+  detach"). A first start that finds an empty remote folder and mirrored pages in the working copy records the
+  intent of a copy before it creates the ownership marker (a crash or lost reply in between still copies) and
+  copies every page in the background (encode, create, read back and compare the SHA-256, record the ledger row
+  in step), looking at the marker before each page and stopping at once when the folder is no longer ours;
+  `/readyz` does not wait, changes of mirrored pages are refused until the copy is done. A file left by a killed
+  copy is recorded when it holds the same bytes; anything else at a page's path stops the copy with the reason.
+  New access value `seeding` (`store_status` also answers `seeding: {done, total, stopped?}`). Every sync run
+  resumes an unfinished copy (after the start check again when the store was down at start); new admin tool
+  `store_seed` resumes it at once, or, for a folder claimed before first copies existed, copies the pages
+  without a ledger row once (under the write gate, only while no write is in flight; afterwards no copy is
+  owed, `seed_settled`), and answers `skipped` with the reason when it copied nothing and `in_progress` when a
+  copy or sync run holds it; adopt and take-over wait for one. The copy ends only when every page listed again
+  has a ledger row (pages added meanwhile are copied too; an unreadable page is named). A resumed copy stops,
+  pointing to adopt, when the folder holds files this deployment did not write. A first start that
+  is refused or finds files forgets the copy's intent; `store_adopt` takes over an intent-only row as a first
+  start. A file saved by somebody else at a page path stops the copy with a reason of its own. Detaching during
+  a copy is allowed and leaves the folder partly copied (empty or adopt it before the next attach). New fake
+  hold steps `marker-created` and `seed-created`. Only pages are copied (originals are not mirrored yet).
+- **`escurel-server store-check`**: checks the remote folder the `ESCUREL_MIRROR_*` settings name before a
+  deployment switches to it, without a data directory, ledger or claim: whose it is (`empty`, `ours`,
+  `other_owner`, `foreign_files`) and the start probe (cleaned up; skipped in another deployment's folder and in
+  one with foreign files). One JSON line `{ok, target, folder, foreign_files, probe, code, message}`; exit 0
+  usable, 1 not, 2 usage or configuration error.
+- **Identity directory** (`ESCUREL_MIRROR_DIRECTORY_URL`, `ESCUREL_MIRROR_DIRECTORY_TOKEN_FILE`): accepting a
+  store proposal nobody filed asks whether every editor is a member (`POST {"identities": [...]}` →
+  `{"members": {...}}`, bearer from a mode-600 file, 5 s). A non-member editor refuses it
+  (`store_editor_not_member`), no clear answer (also a redirect) refuses it as `store_directory_unavailable`
+  (retryable), a proposal naming no editor as `store_editors_incomplete`. A changeset holding an open store
+  proposal is refused (`store_proposal_in_changeset`) until that proposal is decided alone. `https`,
+  or plain `http` to a loopback or private IP address. Unset, nothing changes.
+
+Changed:
+- `store_restore_page` is an agent tool: an administrator or a person who may review the page may restore it (the
+  check runs under the write gate, up to the page's reservation; the remote write of the accepted version runs
+  without it, as every mirrored write does); a machine token needs the admin role; anyone else is refused
+  `forbidden`.
+- The start probe's test file has a random name; a probe that fails part-way in `store-check` removes only the
+  file it created.
+
 ## v2026.12.06
 
 Added:

@@ -1203,7 +1203,19 @@ write of its page answers `store_changed`.
   filed it, nobody may accept it (`store_editors_incomplete`). `decided_by`
   may name only the caller (`decided_by_not_caller`), except for a service
   credential, whose verified identities must then be those of the person it
-  names. The rule is checked again under the write gate. On a mirrored
+  names. With an identity directory configured
+  (`ESCUREL_MIRROR_DIRECTORY_URL`), a proposal nobody filed is accepted only
+  when the directory answers that every editor is a member: an editor who is
+  not refuses it (`store_editor_not_member`; a member files it, another
+  accepts), a directory that cannot answer for every editor refuses it as
+  `store_directory_unavailable` (retryable, also for a redirect, which is
+  never followed), and a proposal that names no editor at all refuses it as
+  `store_editors_incomplete` (nobody can be confirmed). The rule is checked
+  again under the write gate. A store proposal is decided on its own:
+  `promote_changeset` and `discard_changeset` refuse a changeset that holds
+  an open one (`store_proposal_in_changeset`); once it is decided alone, the
+  changeset goes through. (No tool files a store proposal into a changeset;
+  the refusal guards the draft table.) On a mirrored
   page, a promotion whose page and decision landed but whose review event or
   inbox assignment could not be stored yet answers `ok: true` with
   `announced: false`; the gateway announces it later. Accepted unchanged, the working copy
@@ -1718,10 +1730,10 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `compact_lanes` | `{tenant_id}` | `{ops_compacted, bytes_reclaimed}` | compact CRDT op lanes (`CHECKPOINT` + `VACUUM` + `PRAGMA hnsw_compact_index`, blocking) |
 | `admin_quota` | `{tenant_id}` | `{queries_remaining, writes_remaining, embeds_remaining, concurrent_sessions}` | inspect the per-tenant quota snapshot |
 | `admin_delete_chat_history` | `{chat_group_id?, before_ts?, author?}` | `{deleted}` | destructive purge of the conversation log |
-| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
+| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], seeding?: {done, total, stopped?}, ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
 | `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred}` | run the mirror's sync job once now |
 | `store_resume` | `{accept_deletions?}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again (with `accept_deletions: true` it files the archive proposals it paused on, once) and a halted store client write again |
-| `store_restore_page` | `{page_id}` | `{page_id, restored}` | write the accepted version of a page on the problem list back to the remote store; its open store proposal is closed |
+| `store_seed` | `{}` | `{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}` | resume the first copy of the pages into an empty folder now, or start one owed to a folder claimed empty before (`finished: true` when none is unfinished; `skipped` says why nothing was copied; `in_progress` when a copy or sync run holds it) |
 | `store_adopt` | `{}` | the sync report | attach a folder that already holds files at a first start |
 | `store_take_over` | `{confirm_stopped: true}` | `{access, notices}` | claim a folder another deployment owns (that deployment must be stopped) |
 | `store_detach` | `{confirm: "detach"}` | `{detached}` | release the folder once nothing is undecided; changes of mirrored pages are refused until a restart without the mirror |
@@ -1730,8 +1742,13 @@ require an operator (`-32001`, `data.code: operator_required`). See
 store did not answer: changes are refused at once until a sync run reaches
 it), `not_owner` (the folder's ownership marker names another deployment, or
 is gone: a restored copy stays read only until `store_take_over`),
-`unclaimed` (a first start found files in the folder: `store_adopt`) or
-`detached`; `reason` says why. `paused`: the sync job stopped filing because
+`unclaimed` (a first start found files in the folder: `store_adopt`),
+`seeding` (the first copy of the pages into an empty folder runs or stopped:
+the `seeding` object shows how far, `stopped` why; every sync run or
+`store_seed` resumes it, `store_adopt` does not apply; `store_detach` is
+allowed and leaves the folder partly copied, to be emptied or adopted before
+the next attach) or `detached`; `reason`
+says why. `paused`: the sync job stopped filing because
 an unusual share of files is gone at once (access revoked, or a mass
 deletion). `halted`: the store client stopped writing after a version slipped
 in before one of its writes. `waiting` are the direct edits awaiting a
@@ -1740,6 +1757,15 @@ gone. These tools answer `store_not_configured` without a mirror and
 `store_refused` when a start condition does not hold (another target, a
 ledger that exists already, something undecided). See `docs/spec/storage.md`
 §"The sync job" and §"Ownership, start check, adopt, take over, detach".
+
+`store_restore_page` (`{page_id}` → `{page_id, restored}`) is an **agent**
+tool: it writes the accepted version of a page on the problem list back to
+the remote store and closes its open store proposal. An administrator may
+call it, and so may anyone who may review the page (its write ACL as it
+stands, as for rejecting a store proposal); anyone else is refused
+`forbidden`. Before a deployment switches to a remote folder, `escurel-server
+store-check` checks it without claiming it (`docs/spec/storage.md`
+§"Checking a folder before switching to it").
 
 `write_instance` (`{ref, payload}` → the re-projected instance) is an
 **agent** tool, not admin-gated — it is authorised by the target

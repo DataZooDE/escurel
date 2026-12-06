@@ -45,6 +45,9 @@ pub struct ConfigOverrides {
     /// that sets it also hands in an `indexer` whose lane store is wrapped in
     /// `SequencedLaneStore` with the mirror's scope.
     pub mirror: Option<Arc<escurel_mirror::Mirror>>,
+    /// The identity directory asked before a store proposal nobody filed is
+    /// accepted (`ESCUREL_MIRROR_DIRECTORY_*`). `None`: not asked.
+    pub mirror_directory: Option<Arc<dyn escurel_server::store_directory::MembershipDirectory>>,
     /// Per-instance write-ACL enforcement mode. `None` → `Off` (the
     /// production default); write-ACL tests set `Enforce`.
     pub write_acl: Option<WriteAclMode>,
@@ -568,6 +571,7 @@ impl EscurelProcess {
             // as a fixed (never-swapped) handle.
             indexer: indexer.clone().map(IndexerHandle::fixed),
             mirror: overrides.mirror.clone(),
+            mirror_directory: overrides.mirror_directory.clone(),
             mirror_sync: None,
             verifier,
             quota: overrides.quota.clone(),
