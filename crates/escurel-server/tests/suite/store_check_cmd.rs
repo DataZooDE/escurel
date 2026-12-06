@@ -18,14 +18,28 @@ use serde_json::Value;
 fn store_check(env: &[(&str, &str)], args: &[&str]) -> (i32, Value) {
     use assert_cmd::cargo::CommandCargoExt as _;
     let mut cmd = Command::cargo_bin("escurel-server").unwrap();
-    cmd.env_clear().arg("store-check").args(args);
+    // Only the server's own settings are cleared: the rest of the
+    // environment stays (a build linked against a downloaded shared
+    // library finds it through `LD_LIBRARY_PATH`).
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("ESCUREL_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("store-check").args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "exactly one line, got {stdout:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "exactly one line, got {stdout:?} (exit {:?}, stderr {:?})",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json: Value = serde_json::from_str(lines[0]).unwrap();
     for key in [
         "ok",
