@@ -1608,6 +1608,9 @@ async fn dispatch_tools_call(
         "file_store_proposal" => {
             tool_file_store_proposal(state, indexer, caller, write_acl, params.arguments).await
         }
+        "store_restore_page" => {
+            tool_store_restore_page(state, indexer, &caller, write_acl, params.arguments).await
+        }
         "update_page" => {
             tool_update_page(state, indexer, caller, write_acl, params.arguments).await
         }
@@ -1787,9 +1790,6 @@ async fn dispatch_tools_call(
         "store_status" => tool_store_status(state),
         "store_sync" => tool_store_sync(state).await,
         "store_seed" => tool_store_seed(state).await,
-        "store_restore_page" => {
-            tool_store_restore_page(state, indexer, subject, params.arguments).await
-        }
         "store_resume" => tool_store_resume(state, params.arguments),
         "store_adopt" => tool_store_adopt(state, indexer).await,
         "store_take_over" => tool_store_take_over(state, params.arguments).await,

@@ -1682,7 +1682,7 @@ async fn may_review_store_proposal(
 /// Whether `caller` may review `page_id`: the write ACL on the page as it
 /// stands (an admin, or whoever may write it). A page that is gone or whose
 /// ACL cannot be read answers no. Follows `ESCUREL_WRITE_ACL`.
-async fn may_review_page(
+pub(super) async fn may_review_page(
     indexer: &Indexer,
     caller: &AclCaller<'_>,
     write_acl: crate::server::WriteAclMode,

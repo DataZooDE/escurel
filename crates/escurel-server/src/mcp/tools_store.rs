@@ -1,7 +1,8 @@
 //! The remote store mirror's operator tools (admin scope): `store_status`,
-//! `store_sync`, `store_seed`, `store_resume`, `store_restore_page`, `store_adopt`,
-//! `store_take_over` and `store_detach`. See `docs/spec/storage.md`
-//! §"Remote store mirror" (sync job, ownership, start check).
+//! `store_sync`, `store_seed`, `store_resume`, `store_adopt`,
+//! `store_take_over` and `store_detach`; and `store_restore_page` (an admin,
+//! or whoever may review the page). See `docs/spec/storage.md` §"Remote store
+//! mirror" (sync job, ownership, start check, the first copy).
 
 use super::*;
 use escurel_mirror::{Mirror, MirrorError};
@@ -100,16 +101,30 @@ pub(super) struct RestoreArgs {
 }
 
 /// `store_restore_page`: the accepted version of a page on the problem list
-/// written back over its file (or as a new file when it is gone).
+/// written back over its file (or as a new file when it is gone). Whoever
+/// may review the page may restore it (its write ACL as it stands; an admin
+/// always); a machine caller only with the admin role.
 pub(super) async fn tool_store_restore_page(
     state: &crate::server::AppState,
     indexer: &Indexer,
-    subject: &str,
+    caller: &AclCaller<'_>,
+    write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: RestoreArgs = parse_args(args, "store_restore_page")?;
     mirror(state, "store_restore_page")?;
-    crate::mirror_write::restore_page(state, indexer, &a.page_id, Some(subject))
+    let may = caller.is_admin
+        || (!caller.is_machine()
+            && super::tools_drafts::may_review_page(indexer, caller, write_acl, &a.page_id)
+                .await?);
+    if !may {
+        return Err(JsonRpcError::forbidden(format!(
+            "store_restore_page: restoring `{}` needs review authority on the page (the right to \
+             write it) or the admin role",
+            a.page_id
+        )));
+    }
+    crate::mirror_write::restore_page(state, indexer, &a.page_id, Some(caller.subject))
         .await
         .map_err(|e| super::tools_write::write_error("store_restore_page", &e))?;
     Ok(json!({ "page_id": a.page_id, "restored": true }))

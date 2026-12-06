@@ -1933,11 +1933,13 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         tool_entry(
             "store_restore_page",
             Execution::Deterministic,
-            Scope::Admin,
+            Scope::Agent,
             Touches::INDEX,
-            "Admin: write the accepted version of a mirrored page on the problem list back to the \
+            "Write the accepted version of a mirrored page on the problem list back to the \
                  remote store (over its unreadable file, conditional on the version found; as a new \
-                 file when it is gone) and close the page's open store proposal.",
+                 file when it is gone) and close the page's open store proposal. For an admin and \
+                 for whoever may review the page (its write ACL as it stands); others are refused \
+                 (`forbidden`).",
             json!({
                 "type": "object",
                 "required": ["page_id"],

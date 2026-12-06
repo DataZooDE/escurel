@@ -592,3 +592,43 @@ async fn a_reviewer_of_the_kind_rejects_a_new_object() {
     assert_eq!(out["file_archived"], json!(true), "{out}");
     assert!(h.mirror.ledger_entry(NEW).unwrap().is_none());
 }
+
+/// Whoever may review a page may restore it (author decision): a member who
+/// may write the page restores it without the admin role; somebody who may
+/// not write it is refused (`forbidden`) and nothing is written.
+#[tokio::test]
+async fn a_reviewer_of_the_page_restores_it_and_nobody_else_does() {
+    let h = start(None).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote.edit(&remote_key(), "no header\n", Some(ALICE));
+    h.call(&admin, "store_sync", json!({})).await;
+
+    let outsider = h.member_of("user:outsider", &["staff"], &[]);
+    let out = h
+        .rpc(&outsider, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["error"]["data"]["code"], json!("forbidden"), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from_static(b"no header\n"),
+        "nothing written"
+    );
+
+    // The person who broke the file may restore it too: restoring is not an
+    // acceptance.
+    let auditor = h.member_of("user:auditor", &["auditors"], &[ALICE]);
+    let out = h
+        .call(&auditor, "store_restore_page", json!({ "page_id": ACME }))
+        .await;
+    assert_eq!(out["restored"], json!(true), "{out}");
+    assert_eq!(
+        h.remote.head_body(&remote_key()).unwrap(),
+        bytes::Bytes::from(customer("one"))
+    );
+    let status = h.call(&admin, "store_status", json!({})).await;
+    assert_eq!(status["problems"], json!([]), "{status}");
+}
+
+// ---- the identity directory ---------------------------------------------------
