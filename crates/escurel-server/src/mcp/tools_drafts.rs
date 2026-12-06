@@ -2395,10 +2395,14 @@ async fn changeset_members(
             return Ok(Err(not_found_changeset(changeset_id)));
         }
     }
-    // A store proposal is decided on its own (`promote_draft` /
+    // An open store proposal is decided on its own (`promote_draft` /
     // `discard_draft`): the four-eyes rule, the identity directory and the
     // write-back on rejection apply there, not to a changeset's members.
-    if let Some(store) = members.iter().find(|m| m.is_store_proposal()) {
+    // Once decided, it no longer holds the changeset up.
+    if let Some(store) = members
+        .iter()
+        .find(|m| m.is_store_proposal() && m.status == "open")
+    {
         return Ok(Err(json!({
             "ok": false,
             "issues": [{

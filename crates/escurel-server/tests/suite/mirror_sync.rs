@@ -890,13 +890,26 @@ async fn a_store_proposal_naming_no_editor_is_refused_with_a_directory() {
     );
 }
 
-/// A store proposal is decided on its own: a changeset that holds one is
-/// neither promoted nor discarded as a whole.
+/// An open store proposal is decided on its own: a changeset that holds one
+/// is neither promoted nor discarded as a whole. Decided alone, it no longer
+/// holds the changeset up, and a retry answers `already_decided`.
 #[tokio::test]
-async fn a_changeset_holding_a_store_proposal_is_refused() {
+async fn a_changeset_holding_a_store_proposal_is_refused_until_it_is_decided() {
     let h = start(None).await;
     h.write_one().await;
-    store_draft(&h, &[ALICE], Some("cs-store")).await;
+    let store = store_draft(&h, &[ALICE], Some("cs-store")).await;
+    let member = h
+        .indexer
+        .create_draft(escurel_index::drafts::NewDraft {
+            target_page_id: NEW.to_owned(),
+            content: newco("from a run"),
+            base_sha256: Some(String::new()),
+            author: "user:writer".to_owned(),
+            changeset_id: Some("cs-store".to_owned()),
+            ..escurel_index::drafts::NewDraft::default()
+        })
+        .await
+        .unwrap();
     let bob = h.member_of("user:bob", &["editors"], &[BOB]);
     for tool in ["promote_changeset", "discard_changeset"] {
         let out = h
@@ -916,6 +929,49 @@ async fn a_changeset_holding_a_store_proposal_is_refused() {
         h.indexer.read_page_markdown(ACME).await.unwrap(),
         Some(customer("one"))
     );
+
+    // Decided alone, as the refusal suggests (recorded straight in the
+    // draft table: no store edit backs this proposal, and no tool puts a
+    // store proposal into a changeset): the changeset goes through.
+    assert!(
+        h.indexer
+            .close_draft(&store, "discarded", "user:bob", "not now")
+            .await
+            .unwrap()
+    );
+    let out = h
+        .call(
+            &bob,
+            "promote_changeset",
+            json!({ "changeset_id": "cs-store" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(
+        h.indexer.read_page_markdown(NEW).await.unwrap(),
+        Some(newco("from a run")),
+        "{}",
+        member.draft_id
+    );
+    // A retry answers as for any decided changeset.
+    let out = h
+        .call(
+            &bob,
+            "promote_changeset",
+            json!({ "changeset_id": "cs-store" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["already_decided"], json!(true), "{out}");
+    let out = h
+        .call(
+            &bob,
+            "discard_changeset",
+            json!({ "changeset_id": "cs-store", "reason": "again" }),
+        )
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(out["discarded"], json!(0), "{out}");
 }
 
 /// `store_seed` is an admin tool. Its answer says what was copied, and why
@@ -973,5 +1029,58 @@ async fn a_machine_token_that_may_write_the_page_may_not_restore_it() {
         h.remote.head_body(&remote_key()).unwrap(),
         bytes::Bytes::from_static(b"no header\n"),
         "nothing written"
+    );
+}
+
+/// The recovery the refusal of a store proposal with no known editor
+/// names: a member files it under their own name, another member accepts
+/// it, and the directory is not asked.
+#[tokio::test]
+async fn an_editorless_store_proposal_is_accepted_once_a_member_files_it() {
+    let dir = Directory::default();
+    let url = dir.serve().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("directory-token");
+    std::fs::write(&token_file, "directory-bearer\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let directory: Arc<dyn escurel_server::store_directory::MembershipDirectory> =
+        Arc::new(escurel_server::store_directory::StoreDirectory::new(&url, &token_file).unwrap());
+    let h = start_with(None, Some(directory)).await;
+    h.write_one().await;
+    let admin = h.admin();
+    h.call(&admin, "store_sync", json!({})).await;
+    h.remote
+        .edit(&remote_key(), customer("edited by nobody known"), None);
+    h.call(&admin, "store_sync", json!({})).await;
+    let proposal = h.store_proposals().await[0].clone();
+    assert_eq!(proposal["editors"], json!([]), "{proposal}");
+    let id = proposal["draft_id"].as_str().unwrap().to_owned();
+    let bob = h.member_of("user:bob", &["editors"], &[BOB]);
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(
+        out["issues"][0]["code"],
+        json!("store_editors_incomplete"),
+        "{out}"
+    );
+    let carol = h.member_of("user:carol", &["editors"], &["store:t1:carol"]);
+    let filed = h
+        .call(&carol, "file_store_proposal", json!({ "draft_id": id }))
+        .await;
+    assert_eq!(filed["ok"], json!(true), "{filed}");
+    let filed_id = filed["draft"]["draft_id"].as_str().unwrap().to_owned();
+    let out = h
+        .call(&bob, "promote_draft", json!({ "draft_id": filed_id }))
+        .await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert!(dir.asked.lock().unwrap().is_empty(), "nobody to ask about");
+    assert_eq!(
+        h.indexer.read_page_markdown(ACME).await.unwrap(),
+        Some(customer("edited by nobody known"))
     );
 }
