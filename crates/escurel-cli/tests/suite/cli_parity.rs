@@ -193,6 +193,10 @@ const COVERAGE: &[(&str, Coverage)] = &[
         Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
     ),
     (
+        "store_original_ack",
+        Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
+    ),
+    (
         "store_restore_page",
         Excluded("remote store mirror operations, driven by the product backend; MCP-only"),
     ),

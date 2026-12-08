@@ -9,6 +9,23 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+Added:
+- **Original files in the remote store** (`docs/spec/storage.md` §"Original files"). New setting
+  `ESCUREL_MIRROR_ORIGINAL_KINDS` (comma list of document skills, default empty: nothing changes). For those kinds,
+  `/ingest/upload` and `ingest_upload` write the uploaded file to `originals/<name>` in the remote store before the
+  document is kept, as a journalled `original` operation that recovery settles after a crash at any step (no second
+  copy, no lost file, our own write never taken for a person's). A name taken by another file moves the original to
+  `<stem> (<8 hex digits>).<ext>`; the same bytes uploaded again write nothing; the originals table records page,
+  blob, remote id, path, version and size. Refusals before anything is kept: `store_file_too_large` (413, above
+  `ESCUREL_MIRROR_MAX_FILE_BYTES`), `store_unavailable` (503: unreachable, seeding, detached, not the owner),
+  `store_changed` (409), `store_original_failed` (500). An edit, deletion, rename or move of such a file in the
+  store is a notice in `store_status.originals` (counts and the first 50), never a proposal; nothing is written
+  back. New admin tool `store_original_ack`. Unknown files under `originals/` are ignored and counted. Documents
+  uploaded before the switch stay local (the first copy copies pages only); detaching clears the originals table
+  and deletes nothing; archiving or deleting the page leaves its original in the folder. Both store clients create
+  binary files with their media type (Drive in the `originals` sub-folder, made when missing). New hold step
+  `original-recorded` for `ESCUREL_MIRROR_FAKE_HOLD`.
+
 ## v2026.12.06.1
 
 Added:

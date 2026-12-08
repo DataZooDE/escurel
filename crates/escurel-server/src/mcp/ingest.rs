@@ -215,8 +215,10 @@ async fn ingest_inner(
         &indexer,
         &state.events_tx,
         state.lake.as_ref(),
+        Originals::of(state),
         IngestJob {
             caller_event_id: req.event_id,
+            size: None,
             blob_id: &req.blob_id,
             content_type: &req.content_type,
             title: req.title,
@@ -349,6 +351,30 @@ async fn deposit_and_ingest(
                 .into_response();
         }
     }
+    let size = bytes.len() as u64;
+    // An original the remote store would refuse (unreachable, not writable, above its size limit)
+    // is refused before anything is deposited.
+    if let Some(originals) = Originals::of(state) {
+        let handler = match req.skill.as_deref() {
+            Some(sk) => Some(sk.to_owned()),
+            None => indexer
+                .document_skill_for_mime(&req.content_type)
+                .await
+                .ok()
+                .flatten(),
+        };
+        let blob_id = escurel_storage::BlobId::of(&bytes);
+        if let Some(page_id) = handler
+            .as_deref()
+            .and_then(|sk| document_page_id(sk, blob_id.as_str()))
+            && originals.mirror.writes_original(&page_id)
+            && let Err(response) = originals
+                .precheck(indexer, &page_id, blob_id.as_str(), Some(size))
+                .await
+        {
+            return response;
+        }
+    }
     // Deposit into the inbox before processing (the canonical-before-process
     // step; an upload is never lost).
     let blob = match indexer
@@ -369,8 +395,10 @@ async fn deposit_and_ingest(
         indexer,
         &state.events_tx,
         state.lake.as_ref(),
+        Originals::of(state),
         IngestJob {
             caller_event_id: req.event_id,
+            size: Some(size),
             blob_id: blob.as_str(),
             content_type: &req.content_type,
             title: req.title,
@@ -386,6 +414,8 @@ async fn deposit_and_ingest(
 struct IngestJob<'a> {
     /// Caller-supplied idempotency key (escurel#382); `None` = mint.
     caller_event_id: Option<String>,
+    /// The upload's size when the caller knows it (an inline upload).
+    size: Option<u64>,
     blob_id: &'a str,
     content_type: &'a str,
     title: Option<String>,
@@ -398,11 +428,13 @@ async fn record_and_dispatch_ingest(
     indexer: &std::sync::Arc<Indexer>,
     events_tx: &tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>,
     lake: Option<&escurel_index::snapshot::LakeConfig>,
+    originals: Option<Originals<'_>>,
     job: IngestJob<'_>,
     caller: &IngestCaller,
 ) -> axum::response::Response {
     let IngestJob {
         caller_event_id,
+        size,
         blob_id,
         content_type,
         title,
@@ -543,6 +575,15 @@ async fn record_and_dispatch_ingest(
                 .into_response();
         }
     }
+    // An original that goes to the remote store: refused before anything is recorded when the store
+    // would refuse it (unreachable, not writable, above its size limit).
+    if let (Some(sk), Some(originals)) = (handler.as_deref(), originals.as_ref())
+        && let Some(page_id) = document_page_id(sk, blob_id)
+        && originals.mirror.writes_original(&page_id)
+        && let Err(response) = originals.precheck(indexer, &page_id, blob_id, size).await
+    {
+        return response;
+    }
     // What the handler skill declares about the intake event (`backend.event_kind`).
     let event_kind = match handler.as_deref() {
         Some(sk) => match indexer.skill_backend(sk).await {
@@ -569,6 +610,7 @@ async fn record_and_dispatch_ingest(
                 return existing_upload_response(
                     indexer,
                     lake,
+                    originals,
                     &existing,
                     blob_id,
                     content_type,
@@ -676,6 +718,7 @@ async fn record_and_dispatch_ingest(
         return existing_upload_response(
             indexer,
             lake,
+            originals,
             &event,
             blob_id,
             content_type,
@@ -694,6 +737,7 @@ async fn record_and_dispatch_ingest(
             let result = run_document_ingest(
                 indexer,
                 lake,
+                originals,
                 &skill,
                 blob_id,
                 content_type,
@@ -732,6 +776,7 @@ async fn record_and_dispatch_ingest(
 async fn existing_upload_response(
     indexer: &std::sync::Arc<Indexer>,
     lake: Option<&escurel_index::snapshot::LakeConfig>,
+    originals: Option<Originals<'_>>,
     existing: &escurel_index::EventInfo,
     blob_id: &str,
     content_type: &str,
@@ -768,6 +813,7 @@ async fn existing_upload_response(
         let recovered = run_document_ingest(
             indexer,
             lake,
+            originals,
             skill,
             blob_id,
             content_type,
@@ -835,6 +881,125 @@ async fn settle_ingest_event(
     })
 }
 
+/// The remote store mirror's share of an upload: the original file of a document instance of a kind
+/// listed in `ESCUREL_MIRROR_ORIGINAL_KINDS` is written to the remote store before the working copy
+/// keeps it (`docs/spec/storage.md` §"Original files").
+#[derive(Clone, Copy)]
+pub(crate) struct Originals<'a> {
+    mirror: &'a escurel_mirror::Mirror,
+    gate: &'a tokio::sync::Mutex<()>,
+}
+
+impl<'a> Originals<'a> {
+    fn of(state: &'a crate::server::AppState) -> Option<Self> {
+        state.mirror.as_deref().map(|mirror| Self {
+            mirror,
+            gate: &state.update_page_gate,
+        })
+    }
+
+    /// Refuse an upload the remote store would refuse, before the ingest event is recorded. An
+    /// original the mirror wrote before (the same bytes uploaded again) passes: nothing is written.
+    async fn precheck(
+        &self,
+        indexer: &Indexer,
+        page_id: &str,
+        blob_id: &str,
+        size: Option<u64>,
+    ) -> Result<(), axum::response::Response> {
+        match self.mirror.original(page_id) {
+            Ok(Some(row)) if row.blob_id == blob_id => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(original_refusal(e)),
+        }
+        let size = match size {
+            Some(n) => n,
+            None => match escurel_storage::BlobId::parse(blob_id) {
+                Some(id) => match indexer.read_inbox_blob(&id).await {
+                    Ok(bytes) => bytes.len() as u64,
+                    // The ingest itself answers a blob it cannot read.
+                    Err(_) => return Ok(()),
+                },
+                None => return Ok(()),
+            },
+        };
+        self.mirror.check_original(size).map_err(original_refusal)
+    }
+
+    /// Write the original of `page_id` (the inbox blob `blob_id`) to the remote store.
+    async fn write(
+        &self,
+        indexer: &Indexer,
+        page_id: &str,
+        blob_id: &escurel_storage::BlobId,
+        name: &str,
+        content_type: &str,
+    ) -> Result<(), axum::response::Response> {
+        let blob = blob_id.as_str();
+        match self.mirror.original(page_id) {
+            Ok(Some(row)) if row.blob_id == blob => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(original_refusal(e)),
+        }
+        let body = match indexer.read_inbox_blob(blob_id).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": "document_inbox_unavailable", "message": error.to_string()})),
+                )
+                    .into_response());
+            }
+        };
+        let upload = escurel_mirror::OriginalUpload {
+            page_id,
+            blob_id: blob,
+            name,
+            content_type,
+            body,
+            principal: None,
+        };
+        self.mirror
+            .write_original(self.gate, &upload)
+            .await
+            .map(|_| ())
+            .map_err(original_refusal)
+    }
+}
+
+/// The answer to an upload the remote store refused: the store's codes, as for a page write.
+fn original_refusal(e: escurel_mirror::MirrorError) -> axum::response::Response {
+    use escurel_mirror::MirrorError;
+    let (status, code, retryable) = match &e {
+        MirrorError::TooLarge { .. } => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "store_file_too_large", false)
+        }
+        MirrorError::Store(StoreError::Unavailable(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable", true)
+        }
+        MirrorError::Store(StoreError::Changed(_) | StoreError::Reserved { .. }) => {
+            (StatusCode::CONFLICT, "store_changed", false)
+        }
+        _ => {
+            tracing::error!(error = %e, "mirror: an original file could not be written");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_original_failed",
+                true,
+            )
+        }
+    };
+    let mut body = json!({
+        "error": code,
+        "message": format!("the original file was not written to the remote store: {e}"),
+        "retryable": retryable,
+    });
+    if let MirrorError::TooLarge { limit, .. } = &e {
+        body["max_bytes"] = json!(limit);
+    }
+    (status, Json(body)).into_response()
+}
+
 /// Media types that name one representation: a replay of the same bytes under
 /// either spelling is the same document. JSON is only aliased with plain text
 /// when the bytes really parse as JSON.
@@ -866,6 +1031,7 @@ fn document_page_id(skill: &str, blob_id_str: &str) -> Option<String> {
 async fn run_document_ingest(
     indexer: &std::sync::Arc<Indexer>,
     lake: Option<&escurel_index::snapshot::LakeConfig>,
+    originals: Option<Originals<'_>>,
     skill: &str,
     blob_id_str: &str,
     content_type: &str,
@@ -1179,6 +1345,21 @@ async fn run_document_ingest(
         serde_json::Value::Object(extra_map)
     };
 
+    // The remote store holds the original before the working copy keeps it.
+    if let Some(originals) = originals.as_ref()
+        && originals.mirror.writes_original(&page_id)
+        && let Err(response) = originals
+            .write(
+                indexer,
+                &page_id,
+                &blob_id,
+                title.unwrap_or(&instance_id),
+                content_type,
+            )
+            .await
+    {
+        return response;
+    }
     match worker
         .ingest(&blob_id, content_type, skill, &instance_id, &cfg, &extra)
         .await

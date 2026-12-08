@@ -145,6 +145,15 @@ pub trait RemoteStore: Send + Sync + 'static {
     /// already exists there; never replaces one.
     async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta>;
 
+    /// [`Self::create`] of a file of media type `content_type` (an original
+    /// file: a PDF, a document, a picture), with the same answers. A client
+    /// whose store takes the type from the file's name (a document library)
+    /// may leave it to the name; the default does exactly that.
+    async fn create_file(&self, path: &Key, body: Bytes, content_type: &str) -> Result<RemoteMeta> {
+        let _ = content_type;
+        self.create(path, body).await
+    }
+
     /// Replace the file's content, only if its newest version is still
     /// `expected`. Fails with [`StoreError::Changed`] otherwise and with
     /// [`StoreError::NotFound`] when the file is gone.

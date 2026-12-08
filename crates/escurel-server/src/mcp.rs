@@ -1794,6 +1794,7 @@ async fn dispatch_tools_call(
         "store_adopt" => tool_store_adopt(state, indexer).await,
         "store_take_over" => tool_store_take_over(state, params.arguments).await,
         "store_detach" => tool_store_detach(state, params.arguments).await,
+        "store_original_ack" => tool_store_original_ack(state, params.arguments).await,
         "admin_audit" => tool_admin_audit(indexer, params.arguments).await,
         "admin_index_query" => tool_admin_index_query(indexer, params.arguments).await,
         "admin_delete_chat_history" => {

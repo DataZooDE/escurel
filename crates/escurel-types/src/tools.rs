@@ -8,7 +8,7 @@
 //! tool added there and not here fails the build's tests.
 
 /// Every tool the gateway declares, in registry order.
-pub const TOOL_NAMES: [&str; 109] = [
+pub const TOOL_NAMES: [&str; 110] = [
     "whoami",
     "list_skills",
     "list_instances",
@@ -98,6 +98,7 @@ pub const TOOL_NAMES: [&str; 109] = [
     "tenant_delete",
     "store_adopt",
     "store_detach",
+    "store_original_ack",
     "store_restore_page",
     "store_resume",
     "store_seed",

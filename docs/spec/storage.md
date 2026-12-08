@@ -370,9 +370,9 @@ The pieces (crates `escurel-storage` and `escurel-mirror`):
   kinds listed in `ESCUREL_MIRROR_KINDS` is mirrored, at `<kind>/<id>.md` in
   the remote store. Skill pages, system pages, branch overlays
   (`<id>@<branch>.md`), pack layers, operation boards, transcripts and every
-  other file stay local. Original files will go to `originals/<name>` with
-  the upload step, keyed by page and blob in a table of their own; nothing
-  writes them yet.
+  other file stay local. The original files of document instances of the
+  kinds listed in `ESCUREL_MIRROR_ORIGINAL_KINDS` (default none) go to
+  `originals/<name>` when they are uploaded (§Original files).
 - **Sequencing guard** (`SequencedLaneStore`): wraps the working copy's
   `LaneStore` when a mirror is configured and refuses `write`,
   `create_if_absent` and `delete` of a mirrored key with
@@ -537,7 +537,7 @@ trying again cannot change it).
 **Journal entry** (one row per write in flight): `entry_id`, `page_id`,
 `operation` (`create`, `update`, `accept`, `accept_with_changes`, `reject`,
 `restore`, `archive`, `move`, `original`; this release writes `create`,
-`update`, `accept`, `accept_with_changes` and `reject`), `kind` (`write`: the
+`update`, `accept`, `accept_with_changes`, `reject` and `original`), `kind` (`write`: the
 remote write expects the ledger's write base; `proposal`: a decision on a
 store proposal, the remote write expects the observed version the reviewer
 saw; `adopt`: accepting a store proposal unchanged, no remote write, the entry
@@ -892,8 +892,9 @@ takes it, and a page a write holds is left for the next run.
    that no ledger row knows become **proposals for a new object** (author
    decision, 2026-12-05), described below.
 6. **Other files** are ignored and counted: documents in the store's own
-   formats, files that are not markdown, `archive/`, `originals/` (a change
-   there is a notice only; the copy here stays). A page of a kind that is
+   formats, files that are not markdown, `archive/`, and files under
+   `originals/` that no originals row knows. A change to a recorded original
+   is a notice only; the copy here stays (§Original files). A page of a kind that is
    not mirrored and a second file at a mirrored page's path are on the
    problem list of the run.
 
@@ -983,8 +984,74 @@ pause, a halted client, the direct edits and new objects waiting (page,
 proposal, editors, `new_object`),
 the problem list (problem and missing pages with their reason), the first
 copy's progress while it runs (`seeding: {done, total, stopped?}`), and the
-last run's ignored counts, notices and folder problems. In English; the
-product translates.
+last run's ignored counts, notices and folder problems, and the originals
+(`originals: {files, changed, deleted, moved, notices}`, §Original files). In
+English; the product translates.
+
+### Original files
+
+A document instance (`backend: document`) keeps the uploaded file as its
+retained blob. For the kinds listed in `ESCUREL_MIRROR_ORIGINAL_KINDS`
+(comma list, default empty: no originals, behaviour as before) the mirror
+writes that file to the remote store too, so the customer's folder holds the
+document people uploaded next to the pages. The page itself
+(`markdown/instances/<kind>/doc-<hash>.md`) stays local unless its kind is
+also in `ESCUREL_MIRROR_KINDS` (then materialising it is a mirrored write and
+is refused outside the write sequence, as for any mirrored page; listing a
+document kind there is not supported).
+
+- **Store first.** `/ingest/upload` and `ingest_upload` write the original
+  before the working copy keeps the document: an upload the store cannot
+  take keeps nothing. Refusals, checked before the bytes are deposited:
+  above `ESCUREL_MIRROR_MAX_FILE_BYTES` → 413 `store_file_too_large` (with
+  `max_bytes`); unreachable, breaker open, not the owner, unclaimed, seeding
+  or detached → 503 `store_unavailable` (`retryable: true`); the name and its
+  second name taken by other files, or a write of the page in flight → 409
+  `store_changed`; any other failure → 500 `store_original_failed`. The MCP
+  tool returns the same codes in `issues[].code`. An upload by `/ingest`
+  (a blob already in the inbox) is checked the same way before processing.
+- **Path.** `originals/<name>`: the upload's title, else the instance id,
+  with `/`, `\`, control characters and the store's forbidden characters
+  replaced, trailing dots trimmed, at most 120 characters (the extension
+  kept), and the extension of its media type added when it has none (a
+  Graph library derives the type from it). A different file at that path
+  moves the original to `originals/<stem> (<first 8 hex digits of its
+  SHA-256>).<ext>`; a file with exactly these bytes is taken as the
+  original, so nothing is copied twice. Both names taken by other files:
+  refused as above.
+- **Journalled.** One journal entry (`operation` `original`) per write:
+  reserved under the write gate, created without a lock (Drive: in the
+  `originals` sub-folder, made when missing, with the media type; Graph: a
+  simple upload or an upload session), finalised under the gate into the
+  **originals table** (`page_id`, `blob_id`, `remote_id`, `remote_path`,
+  `version`, `sha256`, `size`, `content_type`, `created_ms`, and the notice
+  columns). The entry carries no bytes; the blob is in the working copy's
+  inbox until the document is kept. Recovery looks at the entry's path: our
+  bytes there are recorded (also when the write landed after it was given
+  up, within the day an abandoned entry is kept), no file abandons the
+  entry, someone else's file abandons it for good. So a crash at any step
+  leaves no file or one recorded file. A crash after the row is recorded
+  and before the document is kept leaves the file recorded and no page:
+  the repeated upload finds the row and keeps the document without a second
+  file; without one the file stays in the folder. The same bytes uploaded
+  again for the same page write nothing.
+- **Changes in the store** are **notices**, never proposals, and nothing is
+  written back: the working copy's original stays in force. Each sync run
+  checks the recorded originals in the change feed (all of them on a full
+  listing): another version → `changed`; gone or trashed → `deleted`;
+  another path, inside the folder or out of it → `moved` (with the new path
+  when it is inside). `store_status.originals` has the counts and the first
+  50 notices (`page_id`, `remote_path`, `notice`, `path`, `since_ms`); a
+  run's report lists the pages it noted (`originals`). A notice clears by
+  itself when the file is back to the recorded bytes at the recorded path,
+  or with the admin tool `store_original_ack { page_id }`: a deleted or
+  moved-out original is then no longer tracked, a moved one is tracked at its
+  new path, a changed one at its new version. Unknown files under
+  `originals/` are ignored and counted (`ignored.originals`).
+- **Not done.** Archiving or deleting the document page leaves its original
+  in the folder; the mirror never deletes a file in the store. The first
+  copy copies pages only (below). `store-check` and the start probe do
+  not look at `originals/`.
 
 ### Store down
 
@@ -1087,7 +1154,10 @@ gate, and only while no write is in flight (otherwise it changes nothing and
 says to try again; the retry copies what is still missing). Its answer carries
 `skipped` with the reason when it copied nothing: no copy owed (`finished`
 true), or none possible (not ours, unclaimed, unavailable, a write in
-flight). Only pages are copied; original files are not mirrored yet.
+flight). Only pages are copied: original files kept before the mirror was
+attached stay local, and only originals uploaded after the switch are in the
+store. Files the originals table records count as recorded, so they never
+keep a first copy from starting.
 
 **Checking a folder before switching to it** (`escurel-server store-check`).
 A deployment tool asks the binary, with the same `ESCUREL_MIRROR_*`
@@ -1128,7 +1198,8 @@ for a usage or configuration error.
   access back. The marker is
   deleted, the ledger, journal and store row are cleared, and every change
   of a mirrored page is refused until the gateway restarts without the
-  mirror. The files stay in the folder. Detaching is allowed while a first
+  mirror. The files stay in the folder, the original files too; the originals
+  table is cleared and nothing is deleted in the store. Detaching is allowed while a first
   copy is unfinished (stopped or stuck), so the owner can go back to
   hosted: the folder then holds the pages copied so far and no marker, and
   must be emptied or adopted before the next attach (a start finds files
@@ -1175,7 +1246,17 @@ identity directory. The live tests of both clients
 (`crates/escurel-storage/tests/remote_{graph,drive}_live.rs`, run together by
 `scripts/remote-store-live.sh`) stay ignored without credentials; they cover
 conditional writes, versions, the change feed, a rename by id and the start
-probe.
+probe, and a binary original above 5 MB written into `originals/`.
+`crates/escurel-mirror/tests/originals.rs` runs the original files against the
+fake (a repeated upload, a taken name, refusals, a lost reply, a late commit,
+dropped futures at `after-reserve`, `after-remote` and `original-recorded`,
+edits, deletions and renames as notices, acknowledging, detach) and against
+both clients' local test servers; `mirror_originals.rs` runs them through
+the gateway (`/ingest/upload` and `ingest_upload` refusals, `store_status`,
+`store_original_ack`, originals kept before the switch, no listed kinds);
+`mirror_sigkill.rs` kills an upload at `after-reserve`, `remote-before-apply`,
+`remote-after-apply`, `after-remote` and `original-recorded` (one file,
+recorded, the repeated upload keeps the document).
 
 ## Instance backends — storage & indexing
 

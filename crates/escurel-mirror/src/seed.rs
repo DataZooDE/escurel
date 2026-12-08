@@ -35,8 +35,9 @@
 //! request a copy is also started for a folder claimed before first copies
 //! existed (not settled): it copies the mirrored pages without a ledger
 //! row, when the folder holds only the mirror's own files and files the
-//! ledger records. Only pages are copied: original files are not mirrored
-//! yet.
+//! ledger records. Only pages are copied: original files that existed
+//! before the switch stay local (only originals uploaded afterwards are
+//! written to the store, by the upload step).
 
 use bytes::Bytes;
 use escurel_storage::remote::sha256_hex;
@@ -215,7 +216,8 @@ impl Mirror {
     }
 
     /// The files in `listing` this deployment did not write: not the
-    /// mirror's own, not recorded in the ledger (by id or path), and not at
+    /// mirror's own, not recorded in the ledger or as an original (by id or
+    /// path), and not at
     /// one of the `expected` remote paths (a file a copy created before it
     /// could record it; [`Self::seed_page`] checks its bytes).
     fn unrecorded_files(
@@ -228,6 +230,16 @@ impl Mirror {
             ledger.iter().map(|r| r.remote_id.as_str()).collect();
         let paths: std::collections::BTreeSet<&str> =
             ledger.iter().map(|r| r.remote_path.as_str()).collect();
+        // Original files the mirror wrote are its own too.
+        let originals = self.db.original_all()?;
+        let ids: std::collections::BTreeSet<&str> = ids
+            .into_iter()
+            .chain(originals.iter().map(|r| r.remote_id.as_str()))
+            .collect();
+        let paths: std::collections::BTreeSet<&str> = paths
+            .into_iter()
+            .chain(originals.iter().map(|r| r.remote_path.as_str()))
+            .collect();
         Ok(listing
             .iter()
             .filter_map(|e| e.path.as_deref().map(|p| (e, p)))

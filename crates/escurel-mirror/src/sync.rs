@@ -23,10 +23,13 @@
 //!    an alert instead of filing anything. Otherwise each gone page gets a
 //!    store proposal to archive it (accepting archives it, no remote write;
 //!    rejecting writes it back as a new file).
-//! 5. Files that are not mirrored pages are ignored and counted: native
-//!    documents, other file types, originals (a change there is a notice
-//!    only; the copy here stays), the archive; a page of a kind that is not
-//!    mirrored, or a new file at a page path, is on the problem list.
+//! 5. Original files the mirror wrote (`originals/`) are compared with what
+//!    it knows: a change, a deletion, a rename or a move is a notice per
+//!    original (nothing is proposed or written back; the copy here stays the
+//!    one in force). Files that are not mirrored pages are ignored and
+//!    counted: native documents, other file types, other files below
+//!    `originals/`, the archive; a page of a kind that is not mirrored, or a
+//!    new file at a page path, is on the problem list.
 //!
 //! The token advances only when every changed file was settled, so a file
 //! skipped (a write held its page, a read failed) is seen again next run.
@@ -55,7 +58,7 @@ pub struct Ignored {
     pub other_types: usize,
     /// Pages of kinds that are not mirrored (also on the problem list).
     pub unlisted: usize,
-    /// Files below `originals/`.
+    /// Files below `originals/` that are not originals the mirror wrote.
     pub originals: usize,
     /// Files below `archive/`.
     pub archive: usize,
@@ -89,6 +92,10 @@ pub struct SyncReport {
     pub paused: Option<String>,
     /// Files left for the next run.
     pub deferred: usize,
+    /// Originals (their page ids) with a new notice: changed, deleted or
+    /// moved in the remote store.
+    #[serde(default)]
+    pub originals: Vec<String>,
 }
 
 /// A direct edit waiting for a decision.
@@ -149,6 +156,10 @@ pub struct StoreStatus {
     /// it has not finished.
     #[serde(default)]
     pub seeding: Option<crate::SeedProgress>,
+    /// Original files the mirror wrote, and the changes found to them in
+    /// the remote store that nobody acknowledged yet.
+    #[serde(default)]
+    pub originals: crate::OriginalsStatus,
 }
 
 /// The newest entry per file id, in first-seen order.
@@ -520,6 +531,28 @@ impl Mirror {
         let mut present: BTreeMap<String, RemoteEntry> = BTreeMap::new();
         let mut gone: Vec<String> = Vec::new();
         let listed: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        // Original files the mirror wrote: looked at below, by file id.
+        let originals = self.db.original_all()?;
+        let mut originals_reported: Vec<(crate::OriginalRow, Option<RemoteEntry>)> = Vec::new();
+        {
+            let by_original: HashMap<&str, &crate::OriginalRow> = originals
+                .iter()
+                .map(|r| (r.remote_id.as_str(), r))
+                .collect();
+            for e in &entries {
+                if let Some(r) = by_original.get(e.id.as_str()) {
+                    originals_reported.push(((*r).clone(), Some(e.clone())));
+                }
+            }
+            if report.full_listing {
+                for r in &originals {
+                    if !listed.contains(r.remote_id.as_str()) {
+                        originals_reported.push((r.clone(), None));
+                    }
+                }
+            }
+        }
+        let original_ids: HashSet<&str> = originals.iter().map(|r| r.remote_id.as_str()).collect();
         let rejected: HashMap<String, crate::RejectedFile> = self
             .db
             .rejected_all()?
@@ -530,6 +563,9 @@ impl Mirror {
         let mut new_files: Vec<(String, RemoteEntry)> = Vec::new();
         let mut rejected_seen: Vec<(crate::RejectedFile, RemoteEntry)> = Vec::new();
         for e in &entries {
+            if original_ids.contains(e.id.as_str()) {
+                continue;
+            }
             if !by_id.contains_key(e.id.as_str())
                 && let Some(r) = rejected.get(&e.id)
             {
@@ -660,6 +696,13 @@ impl Mirror {
                     report.deferred += 1;
                 }
             }
+        }
+        // 5b. Original files: notices only.
+        if let Err(e) = self
+            .sync_originals(originals_reported, gate, &mut report)
+            .await
+        {
+            return Ok(self.unreachable_run(report, &e));
         }
         // 6. Gone files.
         for row in confirmed {
@@ -1125,6 +1168,7 @@ impl Mirror {
                 .as_ref()
                 .filter(|s| s.seeding)
                 .map(|s| crate::seed::seed_progress(s, ledger.len())),
+            originals: self.originals_status()?,
         })
     }
 

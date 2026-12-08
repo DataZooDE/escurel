@@ -50,6 +50,7 @@ mod dismiss;
 mod error;
 mod identity;
 mod observations;
+mod original;
 mod owner;
 mod scope;
 mod seed;
@@ -61,13 +62,17 @@ pub use codec::{
     NOTICE_FIELDS_MISSING, PlainCodec,
 };
 pub use db::{
-    FileState, JournalEntry, JournalKind, LedgerEntry, Operation, RejectedFile, Stage, StoreRow,
+    FileState, JournalEntry, JournalKind, LedgerEntry, Operation, OriginalNotice, OriginalRow,
+    RejectedFile, Stage, StoreRow,
 };
 pub use error::MirrorError;
 pub use identity::{
     IDENTITY_MAX_BYTES, Identity, IdentityError, IdentityRules, canonical_identities, namespace_ok,
 };
 pub use observations::{Observation, Observations};
+pub use original::{
+    ORIGINAL_NOTICES_LISTED, OriginalNoticeItem, OriginalUpload, OriginalWritten, OriginalsStatus,
+};
 pub use owner::{MARKER_PATH, Marker, PROBE_FOLDER, StartReport};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
 pub use seed::{SeedProgress, SeedReport};
@@ -271,6 +276,9 @@ pub enum MirrorStep {
     /// The first copy into an empty folder created a page's file; it is not
     /// read back and the ledger does not know it yet.
     SeedCreated,
+    /// An original file is in the remote store and recorded; the working
+    /// copy does not keep the upload yet.
+    OriginalRecorded,
 }
 
 impl MirrorStep {
@@ -288,6 +296,7 @@ impl MirrorStep {
             Self::ProbeCreated => "probe-created",
             Self::MarkerCreated => "marker-created",
             Self::SeedCreated => "seed-created",
+            Self::OriginalRecorded => "original-recorded",
         }
     }
 
@@ -306,6 +315,7 @@ impl MirrorStep {
             Self::ProbeCreated,
             Self::MarkerCreated,
             Self::SeedCreated,
+            Self::OriginalRecorded,
         ]
         .into_iter()
         .find(|step| step.as_str() == s)
@@ -1279,6 +1289,10 @@ impl Mirror {
             ) => {
                 return Err(changed(&key).into());
             }
+            // An original is written by `write_original`, never as a page.
+            (_, JournalKind::Original) => {
+                return Err(MirrorError::NotMirrored(req.page_id.to_owned()));
+            }
             // Restoring the accepted version over a problem file, or as a new
             // file where the file is gone without a proposal.
             (Some(row), JournalKind::Restore) => {
@@ -1809,6 +1823,8 @@ impl Mirror {
             | JournalKind::Dismiss => {
                 entry.expected_version.as_deref() == Some(row.observed_version.as_str())
             }
+            // An original is never a page's file.
+            JournalKind::Original => false,
         };
         match self.db.ledger_get(&entry.page_id)? {
             Some(mut row)
@@ -2470,6 +2486,9 @@ impl Mirror {
         gate: &tokio::sync::Mutex<()>,
         summary: &mut RecoverySummary,
     ) -> Result<(), MirrorError> {
+        if entry.kind == JournalKind::Original {
+            return self.recover_original(entry, gate, summary).await;
+        }
         if entry.stage == Stage::Decided {
             return self.recover_announce(entry, wc, summary).await;
         }

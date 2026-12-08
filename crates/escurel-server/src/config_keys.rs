@@ -120,10 +120,16 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE`",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_ORIGINAL_KINDS",
+        component: "Server",
+        default: "—",
+        doc: "comma-separated document kinds (skill ids) whose uploaded original files are written to the remote store's `originals/` folder before the gateway keeps them (`ESCUREL_MIRROR_REMOTE`); empty writes no original. Only originals uploaded after the switch go to the store; changes to them in the store are notices in `store_status`, never proposals",
+    },
+    ConfigKey {
         name: "ESCUREL_MIRROR_MAX_FILE_BYTES",
         component: "Server",
         default: "8388608",
-        doc: "a remote file version larger than this many bytes is not read; its page is recorded as a problem (`ESCUREL_MIRROR_REMOTE`)",
+        doc: "a remote file version larger than this many bytes is not read; its page is recorded as a problem; an upload of an original larger than this is refused (`store_file_too_large`) (`ESCUREL_MIRROR_REMOTE`)",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_SYNC_SECS",
@@ -165,7 +171,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_FAKE_HOLD",
         component: "Server",
         default: "—",
-        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, the start check's `marker-created`, `marker-claimed`, `probe-created`, or the first copy's `seed-created`) after writing `held-<step>` into the fake's directory",
+        doc: "test hook of the fake remote store: stop every mirrored write at this step for good (`after-reserve`, `remote-before-apply`, `remote-after-apply`, `after-remote`, `after-working-copy`, `after-decide`, the sync job's `sync-observed`, `sync-noted`, the start check's `marker-created`, `marker-claimed`, `probe-created`, the first copy's `seed-created`, or an original file's `original-recorded`) after writing `held-<step>` into the fake's directory",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_DRIVE_ID",

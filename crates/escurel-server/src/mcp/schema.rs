@@ -1889,8 +1889,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                  edits with their store proposal and editors), `problems` (pages whose file is \
                  unreadable or gone), `ignored` counts, `notices` and `folder_problems` of the last \
                  sync run, `pending_writes`, `seeding` (`{done, total, stopped?}` while the first \
-                 copy of the pages into an empty folder has not finished). `{mirrored: false}` \
-                 without a mirror.",
+                 copy of the pages into an empty folder has not finished), `originals` (`{files, \
+                 changed, deleted, moved, notices: [{page_id, remote_path, notice, path, \
+                 since_ms}]}`: the original files written to the store and the changes found to \
+                 them there, at most 50 listed). `{mirrored: false}` without a mirror.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_entry(
@@ -1972,6 +1974,24 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "required": ["confirm_stopped"],
                 "properties": { "confirm_stopped": { "type": "boolean" } }
+            }),
+        ),
+        tool_entry(
+            "store_original_ack",
+            Execution::Deterministic,
+            Scope::Admin,
+            Touches::INDEX,
+            "Admin: acknowledge a change found in the remote store to an original file (its \
+                 `store_status` notice: `changed`, `deleted` or `moved`). The store's state of the \
+                 file becomes the one the mirror knows (a changed file: the version found; a moved \
+                 file: its new path; a deleted file, or one moved out of the folder, is no longer \
+                 tracked) and the notice is cleared. Nothing is written to the store or the working \
+                 copy; the original here stays the one in force. Returns `{page_id, acknowledged, \
+                 notice?}` (`acknowledged: false` when the page has no original with a notice).",
+            json!({
+                "type": "object",
+                "required": ["page_id"],
+                "properties": { "page_id": { "type": "string" } }
             }),
         ),
         tool_entry(
