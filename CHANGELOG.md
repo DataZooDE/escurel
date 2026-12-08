@@ -9,6 +9,8 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+## v2026.12.08
+
 Added:
 - **Original files in the remote store** (`docs/spec/storage.md` §"Original files"). New setting
   `ESCUREL_MIRROR_ORIGINAL_KINDS` (comma list of document skills, default empty: nothing changes). For those kinds,
