@@ -54,6 +54,12 @@ use crate::{
     Owner, RecoverySummary, Stage, SyncReport, changed, same_entry,
 };
 
+/// Whether `s` is a SHA-256 in lower-case hex: a client's marker for a
+/// version it did not hash is not, and never counts as equal content.
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// How many notices [`Mirror::status`] lists (the counts cover all).
 pub const ORIGINAL_NOTICES_LISTED: usize = 50;
 
@@ -298,9 +304,9 @@ impl Mirror {
                 remote_id: None,
                 expected_version: None,
                 draft_id: None,
-                draft_sha256: Some(up.blob_id.to_owned()),
+                draft_sha256: None,
                 reviewer: None,
-                reason: Some(up.content_type.to_owned()),
+                reason: None,
                 editors: Vec::new(),
                 principal: up.principal.map(str::to_owned),
                 stage: Stage::Reserved,
@@ -309,6 +315,9 @@ impl Mirror {
                 created_ms: now,
                 updated_ms: now,
                 kind: JournalKind::Original,
+                blob_id: Some(up.blob_id.to_owned()),
+                content_type: Some(up.content_type.to_owned()),
+                size: i64::try_from(up.body.len()).ok(),
             };
             entry.entry_id = self.db.journal_insert(&entry)?;
             owners.pages.insert(
@@ -440,7 +449,12 @@ impl Mirror {
             match (there, unclear) {
                 // Exactly these bytes: ours (a reply lost), or the same file
                 // someone put there; either way no second copy.
-                (Some(m), _) if m.sha256 == entry.encoded_sha256 => return Placed::Written(m),
+                (Some(m), _)
+                    if m.sha256 == entry.encoded_sha256
+                        && !self.original_of_another(&m.file.id, &entry.page_id) =>
+                {
+                    return Placed::Written(m);
+                }
                 // Unclear and nothing there: it may still land.
                 (None, Some(e)) => {
                     return Placed::NotWritten {
@@ -472,6 +486,26 @@ impl Mirror {
         }
     }
 
+    /// Whether remote file `remote_id` is recorded as the original of a page
+    /// other than `page_id`: one file is the original of one page only, so
+    /// a page's notices are never another's. A ledger that cannot be read
+    /// counts as yes (the file is not taken).
+    fn original_of_another(&self, remote_id: &str, page_id: &str) -> bool {
+        self.db.original_all().map_or(true, |rows| {
+            rows.iter()
+                .any(|r| r.remote_id == remote_id && r.page_id != page_id)
+        })
+    }
+
+    /// Whether `path` (as the store reports a moved file) names a place in
+    /// the mirrored folder.
+    fn inside_folder(path: &str) -> bool {
+        !path.starts_with('/')
+            && !path
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+    }
+
     /// Record the original `meta` for `entry` and close the entry. Under the
     /// gate.
     fn finalise_original(
@@ -482,13 +516,13 @@ impl Mirror {
     ) -> Result<OriginalRow, MirrorError> {
         let row = OriginalRow {
             page_id: entry.page_id.clone(),
-            blob_id: entry.draft_sha256.clone().unwrap_or_default(),
+            blob_id: entry.blob_id.clone().unwrap_or_default(),
             remote_id: meta.file.id.clone(),
             remote_path: meta.file.key.path().to_owned(),
             version: meta.version.clone(),
             sha256: entry.encoded_sha256.clone(),
             size: meta.size.unwrap_or(size),
-            content_type: entry.reason.clone().unwrap_or_default(),
+            content_type: entry.content_type.clone().unwrap_or_default(),
             created_ms: now_ms(),
             notice: None,
             notice_path: None,
@@ -587,7 +621,10 @@ impl Mirror {
                 }
                 return Ok(());
             }
-            Ok(Some(m)) if m.sha256 != entry.encoded_sha256 => {
+            Ok(Some(m))
+                if m.sha256 != entry.encoded_sha256
+                    || self.original_of_another(&m.file.id, &entry.page_id) =>
+            {
                 // Someone else's file holds the path: ours cannot land there.
                 self.abandon_entry(entry, Some(("", "")))?;
                 summary.abandoned.push(entry.page_id.clone());
@@ -595,8 +632,30 @@ impl Mirror {
             }
             Ok(Some(m)) => m,
         };
-        if abandoned && !self.take_for_late_landing(entry) {
-            return Ok(()); // another write holds the page: next time
+        if abandoned {
+            if !self.take_for_late_landing(entry) {
+                return Ok(()); // another write holds the page: next time
+            }
+            // Durably out of `Abandoned` before anything else can fail: an
+            // entry that holds its page never expires (the expiry does not
+            // take the gate). Gone meanwhile: nothing is left to record.
+            let moved = self.db.journal_set_stage(
+                entry.entry_id,
+                Stage::RemoteDone,
+                Some((&meta.file.id, &meta.version)),
+            );
+            match moved {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(page_id = %entry.page_id, entry_id = entry.entry_id, "mirror recovery: an abandoned original entry expired before its late landing was recorded; the page is let go");
+                    self.release(entry);
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.release(entry);
+                    return Err(e);
+                }
+            }
         }
         if let Some(row) = self.db.original_get(&entry.page_id)? {
             // Recorded already (another upload of the page finished first).
@@ -607,7 +666,11 @@ impl Mirror {
             summary.abandoned.push(entry.page_id.clone());
             return Ok(());
         }
-        match self.finalise_original(entry, &meta, 0) {
+        let size = entry
+            .size
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or_default();
+        match self.finalise_original(entry, &meta, size) {
             Ok(_) => summary.finalised.push(entry.page_id.clone()),
             Err(e) => {
                 tracing::warn!(page_id = %entry.page_id, error = %e, "mirror recovery could not record an original");
@@ -644,6 +707,9 @@ impl Mirror {
             (OriginalNotice::Deleted, _) | (OriginalNotice::Moved, None) => {
                 self.db.original_delete(page_id)?;
             }
+            (OriginalNotice::Moved, Some(path)) if !Self::inside_folder(&path) => {
+                self.db.original_delete(page_id)?;
+            }
             (OriginalNotice::Moved, Some(path)) => {
                 row.remote_path = path;
                 clear_notice(&mut row);
@@ -654,7 +720,9 @@ impl Mirror {
                     (row.notice_version.clone(), row.notice_sha256.clone())
                 {
                     row.version = v;
-                    row.sha256 = sha;
+                    // A client's marker for an unread version is no hash:
+                    // never compared as content later.
+                    row.sha256 = if is_sha256(&sha) { sha } else { String::new() };
                 }
                 clear_notice(&mut row);
                 self.db.original_upsert(&row)?;
@@ -701,7 +769,7 @@ impl Mirror {
         let Some(head) = versions.last() else {
             return Ok(Found::Deleted);
         };
-        if head.version == row.version || (!head.sha256.is_empty() && head.sha256 == row.sha256) {
+        if head.version == row.version || (is_sha256(&head.sha256) && head.sha256 == row.sha256) {
             Ok(Found::Known {
                 version: head.version.clone(),
                 sha256: head.sha256.clone(),
@@ -743,8 +811,15 @@ impl Mirror {
                 }
             };
             let _guard = gate.lock().await;
-            let Some(mut now) = self.db.original_get(&row.page_id).ok().flatten() else {
-                continue;
+            let mut now = match self.db.original_get(&row.page_id) {
+                Ok(Some(now)) => now,
+                // Acknowledged as gone meanwhile.
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(page_id = %row.page_id, error = %e, "mirror sync: an original's row could not be read; tried again next run");
+                    report.deferred += 1;
+                    continue;
+                }
             };
             if now != row {
                 report.deferred += 1; // acknowledged or changed meanwhile

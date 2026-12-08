@@ -1495,7 +1495,7 @@ With a remote store mirror and the skill listed in
 `ESCUREL_MIRROR_ORIGINAL_KINDS`, the uploaded file is written to the remote
 store's `originals/` folder before the document is kept
 (`docs/spec/storage.md` §"Original files"). An upload the store cannot take is
-refused before anything is deposited: 413 `store_file_too_large` (plus
+refused before its ingest event is recorded and no document is kept: 413 `store_file_too_large` (plus
 `max_bytes`, the store's limit `ESCUREL_MIRROR_MAX_FILE_BYTES`), 503
 `store_unavailable` (`retryable: true`; the store is unreachable, or the
 mirror is not writable: seeding, detached, not the owner), 409 `store_changed`

@@ -995,14 +995,20 @@ retained blob. For the kinds listed in `ESCUREL_MIRROR_ORIGINAL_KINDS`
 (comma list, default empty: no originals, behaviour as before) the mirror
 writes that file to the remote store too, so the customer's folder holds the
 document people uploaded next to the pages. The page itself
-(`markdown/instances/<kind>/doc-<hash>.md`) stays local unless its kind is
-also in `ESCUREL_MIRROR_KINDS` (then materialising it is a mirrored write and
-is refused outside the write sequence, as for any mirrored page; listing a
-document kind there is not supported).
+(`markdown/instances/<kind>/doc-<hash>.md`) stays local: a kind listed in
+both `ESCUREL_MIRROR_KINDS` and `ESCUREL_MIRROR_ORIGINAL_KINDS` is refused at
+start.
 
 - **Store first.** `/ingest/upload` and `ingest_upload` write the original
-  before the working copy keeps the document: an upload the store cannot
-  take keeps nothing. Refusals, checked before the bytes are deposited:
+  after the caller's rights are checked and before the ingest event is
+  recorded: an upload the store refuses records no event and keeps no
+  document. What the mirror can tell without asking the store (the size, a
+  store known to be down, not writable) is refused before the bytes are
+  deposited; a refusal found while writing (the names taken, the store not
+  answering) leaves the deposited inbox blob behind, unreferenced (inbox
+  blobs are content-addressed and shared, so it is not removed; the repeated
+  upload reuses it). A document that exists already (kept before the switch,
+  or a retried failed extraction) is not written early. Refusals:
   above `ESCUREL_MIRROR_MAX_FILE_BYTES` → 413 `store_file_too_large` (with
   `max_bytes`); unreachable, breaker open, not the owner, unclaimed, seeding
   or detached → 503 `store_unavailable` (`retryable: true`); the name and its
@@ -1017,7 +1023,9 @@ document kind there is not supported).
   Graph library derives the type from it). A different file at that path
   moves the original to `originals/<stem> (<first 8 hex digits of its
   SHA-256>).<ext>`; a file with exactly these bytes is taken as the
-  original, so nothing is copied twice. Both names taken by other files:
+  original, so nothing is copied twice, unless it is recorded as the
+  original of another page (one file is the original of one page only, so a
+  notice always belongs to one page). Both names taken by other files:
   refused as above.
 - **Journalled.** One journal entry (`operation` `original`) per write:
   reserved under the write gate, created without a lock (Drive: in the
@@ -1033,8 +1041,9 @@ document kind there is not supported).
   leaves no file or one recorded file. A crash after the row is recorded
   and before the document is kept leaves the file recorded and no page:
   the repeated upload finds the row and keeps the document without a second
-  file; without one the file stays in the folder. The same bytes uploaded
-  again for the same page write nothing.
+  file; without one the file stays in the folder. The same holds when the
+  extraction itself fails with an error after the original was written. The
+  same bytes uploaded again for the same page write nothing.
 - **Changes in the store** are **notices**, never proposals, and nothing is
   written back: the working copy's original stays in force. Each sync run
   checks the recorded originals in the change feed (all of them on a full

@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS journal (
 );
 -- A journal written before store proposals has no `kind`: every entry was a write.
 ALTER TABLE journal ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'write';
+-- An `original` entry: the blob it writes, its media type and size.
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS blob_id VARCHAR;
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS content_type VARCHAR;
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS size BIGINT;
 -- The highest journal entry id ever handed out. Ids are never reused: a
 -- finished entry is deleted, and a recovery that listed it must not find a
 -- different entry under the same id.
@@ -337,6 +341,12 @@ pub struct JournalEntry {
     pub updated_ms: i64,
     /// What the remote step expects and does.
     pub kind: JournalKind,
+    /// An `original` entry: the blob id (`sha256:<hex>`) it writes.
+    pub blob_id: Option<String>,
+    /// An `original` entry: the blob's media type.
+    pub content_type: Option<String>,
+    /// An `original` entry: the blob's size in bytes.
+    pub size: Option<i64>,
 }
 
 /// The state of a mirrored file.
@@ -574,7 +584,8 @@ fn editors_parse(column: usize, raw: &str) -> duckdb::Result<Vec<String>> {
 
 const JOURNAL_COLUMNS: &str = "entry_id, page_id, operation, canonical, encoded, encoded_sha256, \
      remote_path, remote_id, expected_version, draft_id, draft_sha256, reviewer, reason, editors, \
-     principal, stage, result_id, result_version, created_ms, updated_ms, kind";
+     principal, stage, result_id, result_version, created_ms, updated_ms, kind, blob_id, content_type, \
+     size";
 
 fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
     Ok(JournalEntry {
@@ -608,6 +619,9 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
             None => JournalKind::Write,
             Some(raw) => JournalKind::parse(&raw).ok_or_else(|| unreadable(20, "kind", &raw))?,
         },
+        blob_id: row.get(21)?,
+        content_type: row.get(22)?,
+        size: row.get(23)?,
     })
 }
 
@@ -747,7 +761,7 @@ impl MirrorDb {
         tx.execute(
             &format!(
                 "INSERT INTO journal ({JOURNAL_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             params![
                 next,
@@ -771,6 +785,9 @@ impl MirrorDb {
                 e.created_ms,
                 e.updated_ms,
                 e.kind.as_str(),
+                e.blob_id,
+                e.content_type,
+                e.size,
             ],
         )
         .map_err(db_err)?;
@@ -1187,7 +1204,7 @@ mod tests {
                 &format!(
                     "INSERT INTO journal ({JOURNAL_COLUMNS}) VALUES (?, 'p.md', ?, ''::BLOB, \
                      ''::BLOB, 'h', 'k/p.md', NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, \
-                     NULL, NULL, 0, 0, NULL)"
+                     NULL, NULL, 0, 0, NULL, NULL, NULL, NULL)"
                 ),
                 params![id, operation, editors, stage],
             )

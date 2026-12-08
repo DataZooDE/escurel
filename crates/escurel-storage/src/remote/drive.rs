@@ -101,6 +101,8 @@ pub const DEFAULT_API_BASE: &str = "https://www.googleapis.com";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const NATIVE_MIME_PREFIX: &str = "application/vnd.google-apps.";
 const FILE_MIME: &str = "text/markdown";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,trashed,headRevisionId,sha256Checksum,size,createdTime,lastModifyingUser(permissionId,emailAddress)";
+const REVISION_FIELDS: &str = "id,size,lastModifyingUser(permissionId,emailAddress)";
 
 /// The media type of `content_type` without parameters (`; charset=...`),
 /// lower case; `application/octet-stream` when it is empty or carries
@@ -125,8 +127,6 @@ fn media_type(content_type: &str) -> String {
         "application/octet-stream".to_owned()
     }
 }
-const FILE_FIELDS: &str = "id,name,mimeType,parents,trashed,headRevisionId,sha256Checksum,size,createdTime,lastModifyingUser(permissionId,emailAddress)";
-const REVISION_FIELDS: &str = "id,size,lastModifyingUser(permissionId,emailAddress)";
 
 /// Where the store is and how the client behaves.
 #[derive(Debug, Clone)]
@@ -770,15 +770,6 @@ impl DriveStore {
         Ok(meta)
     }
 
-    /// The id of the folder at `dirs` below the mirrored folder; created
-    /// when `create` (else `None` when missing).
-    /// The id of the folder at `path` (`/`-separated) below the configured
-    /// folder, made when missing. For an operator or a test that needs a
-    /// fresh folder to mirror into.
-    ///
-    /// # Errors
-    ///
-    /// The drive cannot be read or written.
     /// Create a file of media type `mime` at `path` (a multipart upload with
     /// a file id generated first, so a repeated request is recognised).
     async fn create_typed(&self, path: &Key, body: Bytes, mime: &str) -> Result<RemoteMeta> {
@@ -872,6 +863,13 @@ impl DriveStore {
         })
     }
 
+    /// The id of the folder at `path` (`/`-separated) below the configured
+    /// folder, made when missing. For an operator or a test that needs a
+    /// fresh folder to mirror into.
+    ///
+    /// # Errors
+    ///
+    /// The drive cannot be read or written.
     pub async fn ensure_folder(&self, path: &str) -> Result<String> {
         let dirs: Vec<&str> = path.split('/').filter(|d| !d.is_empty()).collect();
         self.folder(&dirs, true)
@@ -879,6 +877,8 @@ impl DriveStore {
             .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))
     }
 
+    /// The id of the folder at `dirs` below the mirrored folder; created
+    /// when `create` (else `None` when missing).
     async fn folder(&self, dirs: &[&str], create: bool) -> Result<Option<String>> {
         let mut parent = self.cfg.folder_id.clone();
         let mut path = String::new();

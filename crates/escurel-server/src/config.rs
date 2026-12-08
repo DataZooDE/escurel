@@ -2589,6 +2589,16 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
             reason: "expected skill ids (no `/`, `\\`, `@` or blanks), comma-separated",
         });
     }
+    // A kind is mirrored as pages or has its originals written, not both: a
+    // document page of a mirrored kind could not be kept outside the write
+    // sequence, and the two journal operations would share its page.
+    if let Some(both) = original_kinds.iter().find(|k| kinds.contains(k)) {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_ORIGINAL_KINDS",
+            value: both.clone(),
+            reason: "a kind listed in ESCUREL_MIRROR_KINDS cannot also have its originals written",
+        });
+    }
     let remote = match remote {
         "fake" => {
             let dir = env
@@ -6138,7 +6148,7 @@ mod mirror_config_tests {
         .mirror
         .unwrap();
         assert_eq!(m.original_kinds, ["contract", "offer"]);
-        for bad in ["a/b", "x@y", "two words"] {
+        for bad in ["a/b", "x@y", "two words", "contract,customer"] {
             assert_eq!(
                 refused_var(&with(&[("ESCUREL_MIRROR_ORIGINAL_KINDS", bad)])),
                 "ESCUREL_MIRROR_ORIGINAL_KINDS",

@@ -575,14 +575,32 @@ async fn record_and_dispatch_ingest(
                 .into_response();
         }
     }
-    // An original that goes to the remote store: refused before anything is recorded when the store
-    // would refuse it (unreachable, not writable, above its size limit).
+    // An original that goes to the remote store is written there before anything is recorded: an
+    // upload the store refuses (unreachable, not writable, too large, its name taken) records no
+    // event and keeps no document. A document that exists already (kept before the switch) stays
+    // local.
     if let (Some(sk), Some(originals)) = (handler.as_deref(), originals.as_ref())
         && let Some(page_id) = document_page_id(sk, blob_id)
         && originals.mirror.writes_original(&page_id)
-        && let Err(response) = originals.precheck(indexer, &page_id, blob_id, size).await
+        && let Some(id) = escurel_storage::BlobId::parse(blob_id)
     {
-        return response;
+        if let Err(response) = originals.precheck(indexer, &page_id, blob_id, size).await {
+            return response;
+        }
+        let name = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map_or_else(
+                || format!("doc-{}", &id.hex()[..12.min(id.hex().len())]),
+                str::to_owned,
+            );
+        if let Err(response) = originals
+            .write_new(indexer, &page_id, &id, &name, content_type, subject)
+            .await
+        {
+            return response;
+        }
     }
     // What the handler skill declares about the intake event (`backend.event_kind`).
     let event_kind = match handler.as_deref() {
@@ -912,6 +930,9 @@ impl<'a> Originals<'a> {
             Ok(_) => {}
             Err(e) => return Err(original_refusal(e)),
         }
+        if Self::kept_already(indexer, page_id).await {
+            return Ok(());
+        }
         let size = match size {
             Some(n) => n,
             None => match escurel_storage::BlobId::parse(blob_id) {
@@ -926,6 +947,30 @@ impl<'a> Originals<'a> {
         self.mirror.check_original(size).map_err(original_refusal)
     }
 
+    /// Whether the document page exists already (kept before the mirror wrote originals, or a
+    /// retry of a failed extraction): its original is not written by the early step.
+    async fn kept_already(indexer: &Indexer, page_id: &str) -> bool {
+        matches!(indexer.read_page_markdown(page_id).await, Ok(Some(_)))
+    }
+
+    /// The early write, before the ingest event is recorded: the original of a document that does
+    /// not exist yet.
+    async fn write_new(
+        &self,
+        indexer: &Indexer,
+        page_id: &str,
+        blob_id: &escurel_storage::BlobId,
+        name: &str,
+        content_type: &str,
+        principal: &str,
+    ) -> Result<(), axum::response::Response> {
+        if Self::kept_already(indexer, page_id).await {
+            return Ok(());
+        }
+        self.write(indexer, page_id, blob_id, name, content_type, principal)
+            .await
+    }
+
     /// Write the original of `page_id` (the inbox blob `blob_id`) to the remote store.
     async fn write(
         &self,
@@ -934,6 +979,7 @@ impl<'a> Originals<'a> {
         blob_id: &escurel_storage::BlobId,
         name: &str,
         content_type: &str,
+        principal: &str,
     ) -> Result<(), axum::response::Response> {
         let blob = blob_id.as_str();
         match self.mirror.original(page_id) {
@@ -957,7 +1003,7 @@ impl<'a> Originals<'a> {
             name,
             content_type,
             body,
-            principal: None,
+            principal: (!principal.is_empty()).then_some(principal),
         };
         self.mirror
             .write_original(self.gate, &upload)
@@ -1355,6 +1401,7 @@ async fn run_document_ingest(
                 &blob_id,
                 title.unwrap_or(&instance_id),
                 content_type,
+                subject,
             )
             .await
     {

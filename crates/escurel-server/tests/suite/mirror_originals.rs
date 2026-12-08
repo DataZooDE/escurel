@@ -173,6 +173,28 @@ impl Harness {
             .unwrap()
     }
 
+    /// How many events the tenant holds.
+    async fn events(&self) -> usize {
+        let out = self
+            .rpc(
+                &self.admin(),
+                "list_events",
+                json!({"label_skill": "contract", "include_system": true, "limit": 500}),
+            )
+            .await;
+        out["result"]["structuredContent"]["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("list_events: {out}"))
+            .len()
+    }
+
+    async fn page_exists(&self, body: &[u8]) -> bool {
+        let page = self
+            .rpc(&self.admin(), "expand", json!({"page_id": page_of(body)}))
+            .await;
+        !page["result"]["structuredContent"]["content_sha256"].is_null()
+    }
+
     async fn status(&self) -> Value {
         let out = self.rpc(&self.admin(), "store_status", json!({})).await;
         out["result"]["structuredContent"].clone()
@@ -385,4 +407,55 @@ async fn without_listed_kinds_no_original_leaves_the_gateway() {
     assert_eq!(status, StatusCode::ACCEPTED, "{out}");
     let status = h.status().await;
     assert_eq!(status["originals"]["files"], 0, "{status}");
+}
+
+#[tokio::test]
+async fn a_refusal_found_while_writing_records_no_event_and_keeps_no_document() {
+    let h = start(&["contract"], escurel_mirror::DEFAULT_MAX_REMOTE_BYTES, &[]).await;
+    let before = h.events().await;
+    // Both names taken by other files: 409 `store_changed`.
+    let body = b"%PDF-1.7 names taken";
+    let short = &BlobId::of(body).hex()[..8].to_owned();
+    for path in [
+        "originals/Taken.pdf".to_owned(),
+        format!("originals/Taken ({short}).pdf"),
+    ] {
+        h.remote.edit(
+            &Key::new(TENANT, &path).unwrap(),
+            Bytes::from_static(b"someone else's"),
+            Some("store:alice"),
+        );
+    }
+    let (status, out) = h.upload(body, "Taken").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["error"], "store_changed", "{out}");
+    assert_eq!(h.events().await, before, "no ingest event");
+    assert!(!h.page_exists(body).await, "no document page");
+    assert!(!h.kept_locally(body).await);
+    // The store stops answering after the check passed: 503, nothing kept.
+    let other = b"%PDF-1.7 store gone while writing";
+    h.remote.set_reachable(false);
+    let (status, out) = h.upload(other, "Gone").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{out}");
+    assert_eq!(out["error"], "store_unavailable", "{out}");
+    assert_eq!(h.events().await, before, "no ingest event");
+    assert!(!h.page_exists(other).await, "no document page");
+    // Back: the repeat lands once.
+    h.remote.set_reachable(true);
+    let (status, out) = h.upload(other, "Gone").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+    assert!(h.page_exists(other).await);
+    assert_eq!(h.events().await, before + 1, "the landed upload's event");
+    assert_eq!(
+        h.originals(),
+        [
+            format!("originals/Taken ({short}).pdf"),
+            "originals/Gone.pdf".to_owned(),
+            "originals/Taken.pdf".to_owned(),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
 }

@@ -1389,6 +1389,9 @@ impl Mirror {
             created_ms: now,
             updated_ms: now,
             kind,
+            blob_id: None,
+            content_type: None,
+            size: None,
         };
         entry.entry_id = self.db.journal_insert(&entry)?;
         owners.pages.insert(

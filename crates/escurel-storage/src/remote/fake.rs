@@ -547,6 +547,37 @@ impl FakeRemoteStore {
         self.edit_sized(path, body, editor, false)
     }
 
+    /// Someone saves `body` at `path`, and the store reports `marker`
+    /// instead of the version's SHA-256, as a client does for a version
+    /// above its read limit (never a real hash).
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn edit_unhashed(
+        &self,
+        path: &Key,
+        body: impl Into<Bytes>,
+        editor: Option<&str>,
+        marker: &str,
+    ) -> RemoteMeta {
+        let body = body.into();
+        let mut st = self.state.lock().unwrap();
+        let id = match find_by_path(&st, path) {
+            Some(id) => id,
+            None => new_file(&mut st, path),
+        };
+        let mut meta = append_version(&mut st, &id, &body, editor.map(str::to_owned));
+        st.bodies.insert(marker.to_owned(), body.clone());
+        let f = st.files.get_mut(&id).expect("file exists");
+        if let Some(v) = f.versions.last_mut() {
+            marker.clone_into(&mut v.sha256);
+        }
+        marker.clone_into(&mut meta.sha256);
+        self.persist(&st, Some((&meta.sha256, &body))).unwrap();
+        meta
+    }
+
     fn edit_sized(
         &self,
         path: &Key,

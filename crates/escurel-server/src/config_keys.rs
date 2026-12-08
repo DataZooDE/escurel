@@ -123,7 +123,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_MIRROR_ORIGINAL_KINDS",
         component: "Server",
         default: "—",
-        doc: "comma-separated document kinds (skill ids) whose uploaded original files are written to the remote store's `originals/` folder before the gateway keeps them (`ESCUREL_MIRROR_REMOTE`); empty writes no original. Only originals uploaded after the switch go to the store; changes to them in the store are notices in `store_status`, never proposals",
+        doc: "comma-separated document kinds (skill ids) whose uploaded original files are written to the remote store's `originals/` folder before the gateway keeps them (`ESCUREL_MIRROR_REMOTE`); empty writes no original; a kind may not also be in `ESCUREL_MIRROR_KINDS`. Only originals uploaded after the switch go to the store; changes to them in the store are notices in `store_status`, never proposals",
     },
     ConfigKey {
         name: "ESCUREL_MIRROR_MAX_FILE_BYTES",

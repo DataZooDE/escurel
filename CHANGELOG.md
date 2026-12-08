@@ -16,7 +16,7 @@ Added:
   document is kept, as a journalled `original` operation that recovery settles after a crash at any step (no second
   copy, no lost file, our own write never taken for a person's). A name taken by another file moves the original to
   `<stem> (<8 hex digits>).<ext>`; the same bytes uploaded again write nothing; the originals table records page,
-  blob, remote id, path, version and size. Refusals before anything is kept: `store_file_too_large` (413, above
+  blob, remote id, path, version and size. Refusals before the event or the document is kept: `store_file_too_large` (413, above
   `ESCUREL_MIRROR_MAX_FILE_BYTES`), `store_unavailable` (503: unreachable, seeding, detached, not the owner),
   `store_changed` (409), `store_original_failed` (500). An edit, deletion, rename or move of such a file in the
   store is a notice in `store_status.originals` (counts and the first 50), never a proposal; nothing is written
