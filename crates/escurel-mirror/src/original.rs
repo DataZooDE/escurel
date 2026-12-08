@@ -17,13 +17,16 @@
 //!    inbox holds them).
 //! 2. **Remote**, without a lock: the file is created at
 //!    `originals/<name>` ([`crate::MirrorScope::original_path`]). A file
-//!    already there with exactly these bytes is taken as the original (no
-//!    second copy); another file there moves the write to the second name,
+//!    already there with exactly these bytes is taken as the original only
+//!    when the journal shows our own write to that path (a lost reply, an
+//!    earlier attempt landed late) and no other page records it; any other
+//!    file there moves the write to the second name,
 //!    `originals/<stem> (<first 8 hex digits>).<ext>` (the journal entry
 //!    names it before the write is tried); when both are taken by other
 //!    files, the upload is refused as *changed*. An answer that leaves the
 //!    outcome open is resolved by looking at the path.
-//! 3. **Finalise**, under the gate: the originals row is recorded, the
+//! 3. **Finalise**, under the gate: checked again that no other page
+//!    recorded the file meanwhile, the originals row is recorded, the
 //!    journal entry deleted, the page released. Then the caller lets the
 //!    working copy keep the blob.
 //!
@@ -41,7 +44,7 @@
 //! proposed and nothing is written back; the working copy's original stays
 //! the one in force. A notice clears when the file is back to the version the
 //! mirror knows (the same bytes at the same path), or when an operator
-//! acknowledges it ([`Mirror::ack_original`]).
+//! acknowledges it ([`Mirror::ack_original`], which reads the file again).
 
 use bytes::Bytes;
 use escurel_storage::remote::sha256_hex;
@@ -356,6 +359,21 @@ impl Mirror {
                 }
                 self.step(MirrorStep::RemoteDone).await;
                 let _guard = gate.lock().await;
+                // Checked again under the gate: a concurrent upload of
+                // another page may have recorded this very file meanwhile.
+                if self.original_of_another(&meta.file.id, &entry.page_id) {
+                    return match self.abandon_entry(&entry, Some(("", ""))) {
+                        Ok(()) => {
+                            live.settled = true;
+                            Err(StoreError::Changed(key.clone()).into())
+                        }
+                        Err(e) => {
+                            self.hold_for_recovery(&entry);
+                            live.settled = true;
+                            Err(e)
+                        }
+                    };
+                }
                 match self.finalise_original(&entry, &meta, size) {
                     Ok(row) => Ok(OriginalWritten::Written(row)),
                     Err(e) => {
@@ -446,11 +464,16 @@ impl Mirror {
                     };
                 }
             };
+            let was_unclear = unclear.is_some();
             match (there, unclear) {
-                // Exactly these bytes: ours (a reply lost), or the same file
-                // someone put there; either way no second copy.
+                // Exactly these bytes, and the journal shows our own write to
+                // this path (this call's reply lost, or an earlier attempt of
+                // this original that landed late): ours, no second copy. The
+                // same bytes put there by someone else are not taken: the
+                // second name is used.
                 (Some(m), _)
                     if m.sha256 == entry.encoded_sha256
+                        && (was_unclear || self.journal_wrote(entry, &path))
                         && !self.original_of_another(&m.file.id, &entry.page_id) =>
                 {
                     return Placed::Written(m);
@@ -494,6 +517,20 @@ impl Mirror {
         self.db.original_all().map_or(true, |rows| {
             rows.iter()
                 .any(|r| r.remote_id == remote_id && r.page_id != page_id)
+        })
+    }
+
+    /// Whether the journal holds another attempt of `entry`'s original (the
+    /// same page) at `path`: a file there with its bytes is that attempt's
+    /// write, landed late.
+    fn journal_wrote(&self, entry: &JournalEntry, path: &str) -> bool {
+        self.db.journal_all().is_ok_and(|all| {
+            all.iter().any(|e| {
+                e.entry_id != entry.entry_id
+                    && e.kind == JournalKind::Original
+                    && e.page_id == entry.page_id
+                    && e.remote_path == path
+            })
         })
     }
 
@@ -621,6 +658,23 @@ impl Mirror {
                 }
                 return Ok(());
             }
+            // The file our finished write made, edited since: ours all the
+            // same, recorded at the version we wrote, so the next sync run
+            // raises the change as a notice.
+            Ok(Some(m))
+                if entry.stage == Stage::RemoteDone
+                    && entry.result_id.as_deref() == Some(m.file.id.as_str())
+                    && m.sha256 != entry.encoded_sha256
+                    && !self.original_of_another(&m.file.id, &entry.page_id) =>
+            {
+                RemoteMeta {
+                    file: m.file,
+                    version: entry.result_version.clone().unwrap_or_default(),
+                    sha256: entry.encoded_sha256.clone(),
+                    size: entry.size.and_then(|n| u64::try_from(n).ok()),
+                    editor: None,
+                }
+            }
             Ok(Some(m))
                 if m.sha256 != entry.encoded_sha256
                     || self.original_of_another(&m.file.id, &entry.page_id) =>
@@ -696,36 +750,42 @@ impl Mirror {
         gate: &tokio::sync::Mutex<()>,
         page_id: &str,
     ) -> Result<Option<OriginalNotice>, MirrorError> {
-        let _guard = gate.lock().await;
-        let Some(mut row) = self.db.original_get(page_id)? else {
+        let Some(row) = self.db.original_get(page_id)? else {
             return Ok(None);
         };
         let Some(notice) = row.notice else {
             return Ok(None);
         };
-        match (notice, row.notice_path.clone()) {
-            (OriginalNotice::Deleted, _) | (OriginalNotice::Moved, None) => {
+        // What the store holds now, not what the last run found: the file
+        // may have changed again, or be back, since.
+        let found = self.look_at_original(&row, None).await?;
+        let _guard = gate.lock().await;
+        let Some(mut now) = self.db.original_get(page_id)? else {
+            return Ok(None);
+        };
+        if now != row {
+            return Err(StoreError::Changed(self.remote_key(&row.remote_path)?).into());
+        }
+        match found {
+            Found::Known { version, sha256 } | Found::Changed { version, sha256 } => {
+                now.version = version;
+                // A client's marker for an unread version is never kept as
+                // the hash: it would match every later unread version.
+                now.sha256 = if is_sha256(&sha256) {
+                    sha256
+                } else {
+                    String::new()
+                };
+                clear_notice(&mut now);
+                self.db.original_upsert(&now)?;
+            }
+            Found::Moved(Some(path)) if Self::inside_folder(&path) => {
+                now.remote_path = path;
+                clear_notice(&mut now);
+                self.db.original_upsert(&now)?;
+            }
+            Found::Deleted | Found::Moved(_) => {
                 self.db.original_delete(page_id)?;
-            }
-            (OriginalNotice::Moved, Some(path)) if !Self::inside_folder(&path) => {
-                self.db.original_delete(page_id)?;
-            }
-            (OriginalNotice::Moved, Some(path)) => {
-                row.remote_path = path;
-                clear_notice(&mut row);
-                self.db.original_upsert(&row)?;
-            }
-            (OriginalNotice::Changed, _) => {
-                if let (Some(v), Some(sha)) =
-                    (row.notice_version.clone(), row.notice_sha256.clone())
-                {
-                    row.version = v;
-                    // A client's marker for an unread version is no hash:
-                    // never compared as content later.
-                    row.sha256 = if is_sha256(&sha) { sha } else { String::new() };
-                }
-                clear_notice(&mut row);
-                self.db.original_upsert(&row)?;
             }
         }
         tracing::info!(
@@ -835,7 +895,11 @@ impl Mirror {
                             ));
                         }
                         now.version = version;
-                        now.sha256 = sha256;
+                        // A client's marker for an unread version is no
+                        // hash: the bytes known stay the ones recorded.
+                        if is_sha256(&sha256) {
+                            now.sha256 = sha256;
+                        }
                         clear_notice(&mut now);
                         if let Err(e) = self.db.original_upsert(&now) {
                             tracing::warn!(page_id = %now.page_id, error = %e, "mirror sync: an original's row could not be updated");

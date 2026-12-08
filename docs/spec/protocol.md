@@ -1501,7 +1501,9 @@ refused before its ingest event is recorded and no document is kept: 413 `store_
 mirror is not writable: seeding, detached, not the owner), 409 `store_changed`
 (the name and its second name are taken by other files, or a write of the
 page is in flight), 500 `store_original_failed`. The same bytes uploaded again
-for the same page write no second file.
+for the same page write no second file. A reused `event_id` is checked before
+the original is written, so a refused reuse writes nothing; a document that
+already exists (uploaded before the switch) gets no original.
 
 An `accepts:` entry is an exact MIME or a **type wildcard** (`audio/*`),
 claiming every subtype of that type. `*/*` is not a wildcard — an unhandled
@@ -1749,7 +1751,7 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `store_adopt` | `{}` | the sync report | attach a folder that already holds files at a first start |
 | `store_take_over` | `{confirm_stopped: true}` | `{access, notices}` | claim a folder another deployment owns (that deployment must be stopped) |
 | `store_detach` | `{confirm: "detach"}` | `{detached}` | release the folder once nothing is undecided; changes of mirrored pages are refused until a restart without the mirror |
-| `store_original_ack` | `{page_id}` | `{page_id, acknowledged, notice?}` | acknowledge the notice on a document's original file in the remote store (`changed`, `deleted`, `moved`): a deleted or moved-out original is no longer tracked, a moved one is tracked at its new path, a changed one at its new version; `acknowledged: false` when there was no notice |
+| `store_original_ack` | `{page_id}` | `{page_id, acknowledged, notice?}` | acknowledge the notice on a document's original file in the remote store (`changed`, `deleted`, `moved`): a deleted or moved-out original is no longer tracked, a moved one is tracked at its new path, a changed one at its newest version, read again from the store (`store_unavailable` when it cannot be read); `acknowledged: false` when there was no notice |
 
 **Remote store mirror status.** `access` is `writable`, `unavailable` (the
 store did not answer: changes are refused at once until a sync run reaches

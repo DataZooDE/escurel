@@ -146,6 +146,9 @@ CREATE TABLE IF NOT EXISTS originals (
     notice_sha256     VARCHAR,
     notice_ms         BIGINT
 );
+-- One remote file is the original of one page only (checked when a row is
+-- recorded, under the write gate); the index serves that check.
+CREATE INDEX IF NOT EXISTS originals_remote_id ON originals (remote_id);
 CREATE TABLE IF NOT EXISTS rejected (
     remote_id         VARCHAR PRIMARY KEY,
     page_id           VARCHAR NOT NULL,
@@ -235,10 +238,11 @@ pub enum JournalKind {
     Dismiss,
     /// An original file (operation `original`): the retained blob of a
     /// document instance created under `originals/` before the working copy
-    /// keeps it. `encoded_sha256` is the blob's SHA-256, `reason` its media
-    /// type and `draft_sha256` its blob id; no bytes are journalled (the
-    /// working copy's inbox holds them). Recovery records the file when it is
-    /// at the entry's path with those bytes.
+    /// keeps it. `encoded_sha256` is the blob's SHA-256; `blob_id`,
+    /// `content_type` and `size` describe the blob; no bytes are journalled
+    /// (the working copy's inbox holds them). Recovery records the file when
+    /// it is at the entry's path with those bytes, or when it is the file
+    /// the entry's finished write made (`result_id`).
     Original,
 }
 

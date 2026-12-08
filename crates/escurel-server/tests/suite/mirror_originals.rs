@@ -35,12 +35,16 @@ id: contract
 description: Signed contracts, kept as uploaded.
 backend:
   kind: document
-  accepts: [application/pdf, text/plain]
+  accepts: [application/pdf, text/plain, application/json]
   retain: [application/pdf]
 ---
 # contract
 ";
 const PDF: &str = "application/pdf";
+const JSON: &str = "application/json";
+/// Bytes a JSON extraction fails on: the document keeps its original and
+/// reports `extraction_failed`.
+const BAD_JSON: &[u8] = b"{ not json";
 const BODY: &[u8] = b"%PDF-1.7 a signed contract \x00\x01\xff";
 
 struct Harness {
@@ -82,7 +86,9 @@ async fn start(original_kinds: &[&str], max_bytes: u64, before: &[&[u8]]) -> Har
         .await;
         let token = plain.mint_token(TENANT, Role::Admin);
         for body in before {
-            let (status, out) = post_upload(&plain, &token, body, Some("Before")).await;
+            let ct = if body.starts_with(b"{") { JSON } else { PDF };
+            let (status, out) =
+                post_upload_as(&plain, &token, body, Some("Before"), ct, None).await;
             assert!(status.is_success(), "{status} {out}");
         }
         drop(plain);
@@ -132,14 +138,26 @@ async fn post_upload(
     body: &[u8],
     title: Option<&str>,
 ) -> (StatusCode, Value) {
+    post_upload_as(p, token, body, title, PDF, None).await
+}
+
+async fn post_upload_as(
+    p: &EscurelProcess,
+    token: &str,
+    body: &[u8],
+    title: Option<&str>,
+    content_type: &str,
+    event_id: Option<&str>,
+) -> (StatusCode, Value) {
     let resp = reqwest::Client::new()
         .post(format!("{}/ingest/upload", p.base_url()))
         .header("authorization", format!("Bearer {token}"))
         .json(&json!({
-            "content_type": PDF,
+            "content_type": content_type,
             "bytes_b64": B64.encode(body),
             "skill": "contract",
             "title": title,
+            "event_id": event_id,
         }))
         .send()
         .await
@@ -458,4 +476,43 @@ async fn a_refusal_found_while_writing_records_no_event_and_keeps_no_document() 
         .into_iter()
         .collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn a_reused_event_id_with_other_bytes_writes_no_original() {
+    let h = start(&["contract"], escurel_mirror::DEFAULT_MAX_REMOTE_BYTES, &[]).await;
+    let token = h.admin();
+    let (status, out) =
+        post_upload_as(&h.process, &token, BODY, Some("First"), PDF, Some("evt-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+    let other = b"%PDF-1.7 other bytes under the same key";
+    let (status, out) =
+        post_upload_as(&h.process, &token, other, Some("Other"), PDF, Some("evt-1")).await;
+    assert!(!status.is_success(), "{status} {out}");
+    assert_eq!(h.originals(), ["originals/First.pdf"], "nothing written");
+    assert!(h.mirror.original(&page_of(other)).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_retried_failed_extraction_of_a_document_kept_before_stays_local() {
+    let h = start(
+        &["contract"],
+        escurel_mirror::DEFAULT_MAX_REMOTE_BYTES,
+        &[BAD_JSON],
+    )
+    .await;
+    assert!(h.page_exists(BAD_JSON).await, "kept before the switch");
+    let token = h.admin();
+    // Store up: the retry writes no original.
+    let (status, out) =
+        post_upload_as(&h.process, &token, BAD_JSON, Some("Before"), JSON, None).await;
+    assert!(status.is_success(), "{status} {out}");
+    assert!(h.originals().is_empty(), "{:?}", h.remote.paths());
+    // Store down: the retry does not depend on it.
+    h.remote.set_reachable(false);
+    let (status, out) =
+        post_upload_as(&h.process, &token, BAD_JSON, Some("Before"), JSON, None).await;
+    assert!(status.is_success(), "{status} {out}");
+    assert!(h.originals().is_empty());
+    assert_eq!(h.status().await["originals"]["files"], 0);
 }

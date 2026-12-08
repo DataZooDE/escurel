@@ -716,6 +716,16 @@ impl Mirror {
         remote: Arc<dyn RemoteStore>,
         options: MirrorOptions,
     ) -> Result<Self, MirrorError> {
+        // A kind is mirrored as pages or has its originals written, not both:
+        // the two journal operations would share a document's page.
+        if let Some(both) = scope
+            .original_kinds()
+            .find(|k| scope.kinds().any(|m| m == *k))
+        {
+            return Err(MirrorError::StartRefused(format!(
+                "kind `{both}` is listed both as mirrored and for original files"
+            )));
+        }
         let dir = tenant_dir.join(MIRROR_DIR);
         let db = MirrorDb::open(&dir.join("mirror.duckdb"))?;
         Ok(Self {

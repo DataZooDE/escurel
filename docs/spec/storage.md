@@ -997,18 +997,21 @@ writes that file to the remote store too, so the customer's folder holds the
 document people uploaded next to the pages. The page itself
 (`markdown/instances/<kind>/doc-<hash>.md`) stays local: a kind listed in
 both `ESCUREL_MIRROR_KINDS` and `ESCUREL_MIRROR_ORIGINAL_KINDS` is refused at
-start.
+start (by the configuration, and by `Mirror::open` for any embedder).
 
 - **Store first.** `/ingest/upload` and `ingest_upload` write the original
-  after the caller's rights are checked and before the ingest event is
-  recorded: an upload the store refuses records no event and keeps no
-  document. What the mirror can tell without asking the store (the size, a
+  after the caller's rights are checked and a reused idempotency key
+  (`event_id`) was checked, and before the ingest event is recorded: an
+  upload the store refuses records no event and keeps no document, and a
+  refused reuse of a key writes nothing. This is the only place an original
+  is written. What the mirror can tell without asking the store (the size, a
   store known to be down, not writable) is refused before the bytes are
   deposited; a refusal found while writing (the names taken, the store not
   answering) leaves the deposited inbox blob behind, unreferenced (inbox
   blobs are content-addressed and shared, so it is not removed; the repeated
   upload reuses it). A document that exists already (kept before the switch,
-  or a retried failed extraction) is not written early. Refusals:
+  or a retried failed extraction of one) gets no original, so its retry
+  does not depend on the store. Refusals:
   above `ESCUREL_MIRROR_MAX_FILE_BYTES` → 413 `store_file_too_large` (with
   `max_bytes`); unreachable, breaker open, not the owner, unclaimed, seeding
   or detached → 503 `store_unavailable` (`retryable: true`); the name and its
@@ -1022,11 +1025,15 @@ start.
   kept), and the extension of its media type added when it has none (a
   Graph library derives the type from it). A different file at that path
   moves the original to `originals/<stem> (<first 8 hex digits of its
-  SHA-256>).<ext>`; a file with exactly these bytes is taken as the
-  original, so nothing is copied twice, unless it is recorded as the
-  original of another page (one file is the original of one page only, so a
-  notice always belongs to one page). Both names taken by other files:
-  refused as above.
+  SHA-256>).<ext>`. A file with exactly these bytes is taken as the
+  original only when the journal shows our own write to that path (this
+  write's reply was lost, or an earlier attempt of the same page's original
+  landed late), so nothing of ours is copied twice; the same bytes put
+  there by someone else are not taken, and the second name is used. A file
+  recorded as the original of another page is never taken: one file is the
+  original of one page only, checked again under the write gate when the
+  row is recorded, so a notice always belongs to one page. Both names taken
+  by other files: refused as above.
 - **Journalled.** One journal entry (`operation` `original`) per write:
   reserved under the write gate, created without a lock (Drive: in the
   `originals` sub-folder, made when missing, with the media type; Graph: a
@@ -1036,7 +1043,9 @@ start.
   columns). The entry carries no bytes; the blob is in the working copy's
   inbox until the document is kept. Recovery looks at the entry's path: our
   bytes there are recorded (also when the write landed after it was given
-  up, within the day an abandoned entry is kept), no file abandons the
+  up, within the day an abandoned entry is kept); the file a finished write
+  made (`result_id`), edited since, is recorded at the version we wrote, so
+  the next sync run raises the edit as a notice; no file abandons the
   entry, someone else's file abandons it for good. So a crash at any step
   leaves no file or one recorded file. A crash after the row is recorded
   and before the document is kept leaves the file recorded and no page:
@@ -1053,9 +1062,13 @@ start.
   50 notices (`page_id`, `remote_path`, `notice`, `path`, `since_ms`); a
   run's report lists the pages it noted (`originals`). A notice clears by
   itself when the file is back to the recorded bytes at the recorded path,
-  or with the admin tool `store_original_ack { page_id }`: a deleted or
-  moved-out original is then no longer tracked, a moved one is tracked at its
-  new path, a changed one at its new version. Unknown files under
+  or with the admin tool `store_original_ack { page_id }`. Acknowledging
+  reads the file again and takes the store's state at that moment: a file
+  that is gone or outside the folder is no longer tracked, a moved one is
+  tracked at its new path, a changed one at its newest version (a client's
+  marker for a version it did not hash is never kept as the hash). It
+  answers `store_unavailable` when the store cannot be read and
+  `store_changed` when the row changed meanwhile; the notice then stays. Unknown files under
   `originals/` are ignored and counted (`ignored.originals`).
 - **Not done.** Archiving or deleting the document page leaves its original
   in the folder; the mirror never deletes a file in the store. The first

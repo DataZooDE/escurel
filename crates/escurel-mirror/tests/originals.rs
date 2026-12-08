@@ -227,7 +227,7 @@ async fn a_name_taken_by_another_file_moves_the_original_to_its_second_name() {
 }
 
 #[tokio::test]
-async fn the_same_bytes_already_at_the_name_are_taken_as_the_original() {
+async fn the_same_bytes_put_there_by_someone_else_are_not_taken() {
     let f = Fx::new();
     let m = f.started().await;
     f.fake.edit(
@@ -235,12 +235,17 @@ async fn the_same_bytes_already_at_the_name_are_taken_as_the_original() {
         Bytes::from_static(b"%PDF same"),
         Some("store:alice"),
     );
+    // The journal shows no write of ours to that path: the second name.
     let row = f.upload(&m, DOC, "Same.pdf", b"%PDF same").await.unwrap();
-    assert_eq!(row.row().remote_path, "originals/Same.pdf");
+    let short = &sha256_hex(b"%PDF same")[..8];
     assert_eq!(
-        f.originals_paths(),
-        ["originals/Same.pdf"],
-        "no second copy"
+        row.row().remote_path,
+        format!("originals/Same ({short}).pdf")
+    );
+    assert_eq!(
+        f.fake.head_body(&key("originals/Same.pdf")).unwrap(),
+        Bytes::from_static(b"%PDF same"),
+        "the person's file is untouched"
     );
 }
 
@@ -731,6 +736,11 @@ async fn a_version_the_store_did_not_hash_never_counts_as_the_known_bytes() {
     );
     let row = m.original(DOC).unwrap().unwrap();
     assert_ne!(row.sha256, MARKER, "a marker is never kept as the hash");
+    // A full listing of the same version: the marker is not taken as the
+    // hash on the known path either.
+    f.fake.expire_changes();
+    assert!(f.sync(&m).await.originals.is_empty());
+    assert_ne!(m.original(DOC).unwrap().unwrap().sha256, MARKER);
     // Replaced again, also unhashed: a notice again.
     f.fake.edit_unhashed(
         &key("originals/Large.pdf"),
@@ -739,4 +749,166 @@ async fn a_version_the_store_did_not_hash_never_counts_as_the_known_bytes() {
         MARKER,
     );
     assert_eq!(f.sync(&m).await.originals, [DOC]);
+}
+
+/// A hook that stops the first write to reach `step` until `go` is
+/// notified, and says so on `reached`; later writes pass.
+fn hold_at(
+    step: MirrorStep,
+    reached: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Notify>,
+) -> StepHook {
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    Arc::new(move |s| {
+        let (reached, go, first) = (Arc::clone(&reached), Arc::clone(&go), Arc::clone(&first));
+        Box::pin(async move {
+            if s == step && first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                reached.notify_one();
+                go.notified().await;
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_file_another_page_recorded_meanwhile_is_not_recorded_twice() {
+    let f = Fx::new();
+    let scope = MirrorScope::new(["customer"]).with_original_kinds(["contract", "offer"]);
+    let (reached, go) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let m = Mirror::open(
+        f.dir.path(),
+        TENANT,
+        scope,
+        Arc::clone(&f.fake) as _,
+        options(),
+    )
+    .unwrap()
+    .with_hook(hold_at(
+        MirrorStep::RemoteDone,
+        Arc::clone(&reached),
+        Arc::clone(&go),
+    ));
+    assert_eq!(m.start().await.unwrap().access, Access::Writable);
+    let offer = "markdown/instances/offer/doc-0123456789ab.md";
+    let body = b"%PDF the same bytes";
+    // The offer's first attempt fails unclear with nothing written: its
+    // entry is watched for a late landing at `originals/Same.pdf`.
+    f.fake.push_fault(FakeFault::Unavailable);
+    assert!(f.upload(&m, offer, "Same", body).await.is_err());
+    // The contract's write creates `originals/Same.pdf` and stops before it
+    // is recorded; meanwhile the offer's repeat finds its bytes at the path
+    // its journal names and takes the file. The contract, recorded after,
+    // must not record the same file.
+    let contract = f.upload(&m, DOC, "Same", body);
+    let other = async {
+        reached.notified().await;
+        let taken = f.upload(&m, offer, "Same", body).await;
+        go.notify_one();
+        taken
+    };
+    let (contract, taken) = tokio::join!(contract, other);
+    let taken = taken.unwrap();
+    assert_eq!(taken.row().remote_path, "originals/Same.pdf");
+    assert!(
+        matches!(contract, Err(MirrorError::Store(StoreError::Changed(_)))),
+        "{contract:?}"
+    );
+    let rows = m.originals().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(m.pending_count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn recovery_records_a_finished_write_whose_file_was_edited_since() {
+    let f = Fx::new();
+    {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let m = f
+            .started()
+            .await
+            .with_hook(park_at(MirrorStep::RemoteDone, Arc::clone(&reached)));
+        let up = f.upload(&m, DOC, "Edited.pdf", b"%PDF ours");
+        tokio::select! {
+            out = up => panic!("the write must stop: {out:?}"),
+            () = reached.notified() => {}
+        }
+    }
+    // Someone edits the file before the gateway comes back.
+    f.fake.edit(
+        &key("originals/Edited.pdf"),
+        Bytes::from_static(b"%PDF someone's edit"),
+        Some("store:alice"),
+    );
+    let m = f.started().await;
+    let summary = m.recover(&NoPages, &f.gate).await.unwrap();
+    assert_eq!(summary.finalised, [DOC], "{summary:?}");
+    let row = m.original(DOC).unwrap().expect("recorded");
+    assert_eq!(
+        row.sha256,
+        sha256_hex(b"%PDF ours"),
+        "at the version we wrote"
+    );
+    // The edit is a notice at the next full run.
+    f.fake.expire_changes();
+    assert_eq!(f.sync(&m).await.originals, [DOC]);
+    assert_eq!(
+        m.original(DOC).unwrap().unwrap().notice,
+        Some(OriginalNotice::Changed)
+    );
+}
+
+#[tokio::test]
+async fn acknowledging_reads_the_file_again() {
+    let f = Fx::new();
+    let m = f.started().await;
+    f.upload(&m, DOC, "Kept.pdf", b"%PDF kept").await.unwrap();
+    f.sync(&m).await;
+    f.fake.edit(
+        &key("originals/Kept.pdf"),
+        Bytes::from_static(b"%PDF v2"),
+        None,
+    );
+    assert_eq!(f.sync(&m).await.originals, [DOC]);
+    // Edited again after the notice: acknowledging takes the newest version.
+    let v3 = f.fake.edit(
+        &key("originals/Kept.pdf"),
+        Bytes::from_static(b"%PDF v3"),
+        None,
+    );
+    assert_eq!(
+        m.ack_original(&f.gate, DOC).await.unwrap(),
+        Some(OriginalNotice::Changed)
+    );
+    let row = m.original(DOC).unwrap().unwrap();
+    assert_eq!(row.version, v3.version);
+    assert!(row.notice.is_none());
+    assert!(
+        f.sync(&m).await.originals.is_empty(),
+        "nothing raised again"
+    );
+    // Unreachable: the acknowledgement is refused and the notice stays.
+    f.fake.remove(&key("originals/Kept.pdf"));
+    f.sync(&m).await;
+    f.fake.set_reachable(false);
+    assert!(matches!(
+        m.ack_original(&f.gate, DOC).await,
+        Err(MirrorError::Store(StoreError::Unavailable(_)))
+    ));
+    assert!(m.original(DOC).unwrap().unwrap().notice.is_some());
+}
+
+#[test]
+fn a_kind_cannot_be_mirrored_and_have_its_originals_written() {
+    let f = Fx::new();
+    let refused = Mirror::open(
+        f.dir.path(),
+        TENANT,
+        MirrorScope::new(["customer"]).with_original_kinds(["customer"]),
+        Arc::clone(&f.fake) as _,
+        options(),
+    );
+    assert!(matches!(refused, Err(MirrorError::StartRefused(_))));
 }

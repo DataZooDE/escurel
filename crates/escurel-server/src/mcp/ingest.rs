@@ -355,14 +355,11 @@ async fn deposit_and_ingest(
     // An original the remote store would refuse (unreachable, not writable, above its size limit)
     // is refused before anything is deposited.
     if let Some(originals) = Originals::of(state) {
-        let handler = match req.skill.as_deref() {
-            Some(sk) => Some(sk.to_owned()),
-            None => indexer
-                .document_skill_for_mime(&req.content_type)
-                .await
-                .ok()
-                .flatten(),
-        };
+        // A handler that cannot be resolved is answered by the ingest itself.
+        let handler = resolve_handler(indexer, req.skill.as_deref(), &req.content_type)
+            .await
+            .ok()
+            .flatten();
         let blob_id = escurel_storage::BlobId::of(&bytes);
         if let Some(page_id) = handler
             .as_deref()
@@ -407,6 +404,59 @@ async fn deposit_and_ingest(
         caller,
     )
     .await
+}
+
+/// The handler skill of an upload: an explicit `target_skill` (validated to be a document-backend
+/// skill that accepts the MIME) wins; otherwise the upload is routed by MIME (REQ-DOC-06). An
+/// explicit skill that is missing, not a document backend, or does not accept the MIME is a 422
+/// (never silently re-routed: that would land an upload in the wrong, possibly wider-visible skill).
+async fn resolve_handler(
+    indexer: &Indexer,
+    target_skill: Option<&str>,
+    content_type: &str,
+) -> Result<Option<String>, axum::response::Response> {
+    Ok(match target_skill {
+        Some(sk) => {
+            let accepts = match indexer.skill_backend(sk).await {
+                Ok(b) => {
+                    b.kind == escurel_index::backend::BackendKind::Document
+                        && b.document.as_ref().is_some_and(|d| {
+                            escurel_index::backend::mime_claim(&d.accepts, content_type).is_some()
+                        })
+                }
+                Err(e) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("skill backend: {e}") })),
+                    )
+                        .into_response());
+                }
+            };
+            if !accepts {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": "invalid_target_skill",
+                        "message": format!(
+                            "skill `{sk}` is not a document skill that accepts `{content_type}`"
+                        ),
+                    })),
+                )
+                    .into_response());
+            }
+            Some(sk.to_owned())
+        }
+        None => match indexer.document_skill_for_mime(content_type).await {
+            Ok(h) => h,
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("mime resolution: {e}") })),
+                )
+                    .into_response());
+            }
+        },
+    })
 }
 
 /// One ingest's inputs, bundled — the shared tail takes them as a unit
@@ -471,52 +521,10 @@ async fn record_and_dispatch_ingest(
         )
             .into_response();
     }
-    // Resolve the handler skill: an explicit `target_skill` (validated to be a
-    // document-backend skill that accepts the MIME) wins; otherwise route by
-    // MIME (REQ-DOC-06). An explicit skill that is missing, not a document
-    // backend, or does not accept the MIME is a 422 (never silently re-routed
-    // — that would land an upload in the wrong, possibly wider-visible skill).
-    let handler = match target_skill {
-        Some(sk) => {
-            let accepts = match indexer.skill_backend(sk).await {
-                Ok(b) => {
-                    b.kind == escurel_index::backend::BackendKind::Document
-                        && b.document.as_ref().is_some_and(|d| {
-                            escurel_index::backend::mime_claim(&d.accepts, content_type).is_some()
-                        })
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": format!("skill backend: {e}") })),
-                    )
-                        .into_response();
-                }
-            };
-            if !accepts {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({
-                        "error": "invalid_target_skill",
-                        "message": format!(
-                            "skill `{sk}` is not a document skill that accepts `{content_type}`"
-                        ),
-                    })),
-                )
-                    .into_response();
-            }
-            Some(sk.to_owned())
-        }
-        None => match indexer.document_skill_for_mime(content_type).await {
-            Ok(h) => h,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("mime resolution: {e}") })),
-                )
-                    .into_response();
-            }
-        },
+    // The handler skill (`resolve_handler`).
+    let handler = match resolve_handler(indexer, target_skill, content_type).await {
+        Ok(h) => h,
+        Err(response) => return response,
     };
     if let Some(sk) = handler.as_deref() {
         // AUTHORIZATION: the document path reaches this skill (named or MIME-routed), and the document
@@ -575,33 +583,6 @@ async fn record_and_dispatch_ingest(
                 .into_response();
         }
     }
-    // An original that goes to the remote store is written there before anything is recorded: an
-    // upload the store refuses (unreachable, not writable, too large, its name taken) records no
-    // event and keeps no document. A document that exists already (kept before the switch) stays
-    // local.
-    if let (Some(sk), Some(originals)) = (handler.as_deref(), originals.as_ref())
-        && let Some(page_id) = document_page_id(sk, blob_id)
-        && originals.mirror.writes_original(&page_id)
-        && let Some(id) = escurel_storage::BlobId::parse(blob_id)
-    {
-        if let Err(response) = originals.precheck(indexer, &page_id, blob_id, size).await {
-            return response;
-        }
-        let name = title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map_or_else(
-                || format!("doc-{}", &id.hex()[..12.min(id.hex().len())]),
-                str::to_owned,
-            );
-        if let Err(response) = originals
-            .write_new(indexer, &page_id, &id, &name, content_type, subject)
-            .await
-        {
-            return response;
-        }
-    }
     // What the handler skill declares about the intake event (`backend.event_kind`).
     let event_kind = match handler.as_deref() {
         Some(sk) => match indexer.skill_backend(sk).await {
@@ -628,7 +609,6 @@ async fn record_and_dispatch_ingest(
                 return existing_upload_response(
                     indexer,
                     lake,
-                    originals,
                     &existing,
                     blob_id,
                     content_type,
@@ -647,6 +627,27 @@ async fn record_and_dispatch_ingest(
                 )
                     .into_response();
             }
+        }
+    }
+    // An original that goes to the remote store is written there before the event is recorded (and
+    // after a reused key was checked, so a refused reuse writes nothing): an upload the store
+    // refuses (unreachable, not writable, too large, its name taken) records no event and keeps no
+    // document. This is the only place an original is written; a document that exists already
+    // (kept before the switch, or a retry of a failed extraction) stays local.
+    if let (Some(sk), Some(originals)) = (handler.as_deref(), originals.as_ref())
+        && let Some(page_id) = document_page_id(sk, blob_id)
+        && originals.mirror.writes_original(&page_id)
+        && let Some(id) = escurel_storage::BlobId::parse(blob_id)
+    {
+        if let Err(response) = originals.precheck(indexer, &page_id, blob_id, size).await {
+            return response;
+        }
+        let name = original_name(title.as_deref(), &id);
+        if let Err(response) = originals
+            .write_new(indexer, &page_id, &id, &name, content_type, subject)
+            .await
+        {
+            return response;
         }
     }
     let label_skill = handler.clone().unwrap_or_else(|| "ingest".to_owned());
@@ -736,7 +737,6 @@ async fn record_and_dispatch_ingest(
         return existing_upload_response(
             indexer,
             lake,
-            originals,
             &event,
             blob_id,
             content_type,
@@ -755,7 +755,6 @@ async fn record_and_dispatch_ingest(
             let result = run_document_ingest(
                 indexer,
                 lake,
-                originals,
                 &skill,
                 blob_id,
                 content_type,
@@ -794,7 +793,6 @@ async fn record_and_dispatch_ingest(
 async fn existing_upload_response(
     indexer: &std::sync::Arc<Indexer>,
     lake: Option<&escurel_index::snapshot::LakeConfig>,
-    originals: Option<Originals<'_>>,
     existing: &escurel_index::EventInfo,
     blob_id: &str,
     content_type: &str,
@@ -831,7 +829,6 @@ async fn existing_upload_response(
         let recovered = run_document_ingest(
             indexer,
             lake,
-            originals,
             skill,
             blob_id,
             content_type,
@@ -897,6 +894,15 @@ async fn settle_ingest_event(
         )
             .into_response()
     })
+}
+
+/// The name an upload's original is filed under in the remote store: its title, else the document
+/// instance's id (`doc-<12 hex digits>`).
+fn original_name(title: Option<&str>, blob_id: &escurel_storage::BlobId) -> String {
+    title.map(str::trim).filter(|t| !t.is_empty()).map_or_else(
+        || format!("doc-{}", &blob_id.hex()[..12.min(blob_id.hex().len())]),
+        str::to_owned,
+    )
 }
 
 /// The remote store mirror's share of an upload: the original file of a document instance of a kind
@@ -1077,7 +1083,6 @@ fn document_page_id(skill: &str, blob_id_str: &str) -> Option<String> {
 async fn run_document_ingest(
     indexer: &std::sync::Arc<Indexer>,
     lake: Option<&escurel_index::snapshot::LakeConfig>,
-    originals: Option<Originals<'_>>,
     skill: &str,
     blob_id_str: &str,
     content_type: &str,
@@ -1391,22 +1396,6 @@ async fn run_document_ingest(
         serde_json::Value::Object(extra_map)
     };
 
-    // The remote store holds the original before the working copy keeps it.
-    if let Some(originals) = originals.as_ref()
-        && originals.mirror.writes_original(&page_id)
-        && let Err(response) = originals
-            .write(
-                indexer,
-                &page_id,
-                &blob_id,
-                title.unwrap_or(&instance_id),
-                content_type,
-                subject,
-            )
-            .await
-    {
-        return response;
-    }
     match worker
         .ingest(&blob_id, content_type, skill, &instance_id, &cfg, &extra)
         .await
