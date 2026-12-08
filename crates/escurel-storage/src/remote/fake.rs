@@ -116,6 +116,7 @@ enum LateWrite {
     Create {
         path: Key,
         body: Bytes,
+        content_type: Option<String>,
     },
     Replace {
         file: RemoteRef,
@@ -154,6 +155,9 @@ struct FakeFile {
     /// A document in the store's own format (its type): not a mirrored file.
     #[serde(default)]
     native: Option<String>,
+    /// The media type a file was created with ([`RemoteStore::create_file`]).
+    #[serde(default)]
+    content_type: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -439,11 +443,18 @@ impl FakeRemoteStore {
         for write in late {
             let mut st = self.state.lock().unwrap();
             let applied = match write {
-                LateWrite::Create { path, body } => {
+                LateWrite::Create {
+                    path,
+                    body,
+                    content_type,
+                } => {
                     if find_by_path(&st, &path).is_some() {
                         None
                     } else {
                         let id = new_file(&mut st, &path);
+                        if let Some(f) = st.files.get_mut(&id) {
+                            f.content_type = content_type;
+                        }
                         Some((
                             append_version(&mut st, &id, &body, Some(self.service_editor.clone())),
                             body,
@@ -536,6 +547,37 @@ impl FakeRemoteStore {
         self.edit_sized(path, body, editor, false)
     }
 
+    /// Someone saves `body` at `path`, and the store reports `marker`
+    /// instead of the version's SHA-256, as a client does for a version
+    /// above its read limit (never a real hash).
+    ///
+    /// # Panics
+    ///
+    /// When the state cannot be persisted (dir mode).
+    pub fn edit_unhashed(
+        &self,
+        path: &Key,
+        body: impl Into<Bytes>,
+        editor: Option<&str>,
+        marker: &str,
+    ) -> RemoteMeta {
+        let body = body.into();
+        let mut st = self.state.lock().unwrap();
+        let id = match find_by_path(&st, path) {
+            Some(id) => id,
+            None => new_file(&mut st, path),
+        };
+        let mut meta = append_version(&mut st, &id, &body, editor.map(str::to_owned));
+        st.bodies.insert(marker.to_owned(), body.clone());
+        let f = st.files.get_mut(&id).expect("file exists");
+        if let Some(v) = f.versions.last_mut() {
+            marker.clone_into(&mut v.sha256);
+        }
+        marker.clone_into(&mut meta.sha256);
+        self.persist(&st, Some((&meta.sha256, &body))).unwrap();
+        meta
+    }
+
     fn edit_sized(
         &self,
         path: &Key,
@@ -570,6 +612,14 @@ impl FakeRemoteStore {
         st.bodies.get(&v.sha256).cloned()
     }
 
+    /// The media type the file at `path` was created with, if any.
+    #[must_use]
+    pub fn content_type(&self, path: &Key) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let id = find_by_path(&st, path)?;
+        st.files[&id].content_type.clone()
+    }
+
     /// How many versions the file at `path` has (0 when there is none).
     #[must_use]
     pub fn version_count(&self, path: &Key) -> usize {
@@ -589,6 +639,38 @@ impl FakeRemoteStore {
             .collect();
         out.sort();
         out
+    }
+
+    async fn create_typed(
+        &self,
+        path: &Key,
+        body: Bytes,
+        content_type: Option<String>,
+    ) -> Result<RemoteMeta> {
+        let mode = self.begin_write(path).await?;
+        if matches!(mode, WriteMode::Late) {
+            return self.defer(LateWrite::Create {
+                path: path.clone(),
+                body,
+                content_type,
+            });
+        }
+        let refused = matches!(mode, WriteMode::RefusePrecondition);
+        let lose_reply = matches!(mode, WriteMode::LoseReply);
+        let meta = {
+            let mut st = self.state.lock().unwrap();
+            if refused || find_by_path(&st, path).is_some() {
+                return Err(StoreError::Changed(path.clone()));
+            }
+            let id = new_file(&mut st, path);
+            if let Some(f) = st.files.get_mut(&id) {
+                f.content_type = content_type;
+            }
+            let meta = append_version(&mut st, &id, &body, Some(self.service_editor.clone()));
+            self.persist(&st, Some((&meta.sha256, &body)))?;
+            meta
+        };
+        self.end_write(meta, lose_reply).await
     }
 
     fn check_reachable(&self) -> Result<()> {
@@ -751,6 +833,7 @@ fn new_file(st: &mut FakeState, path: &Key) -> String {
             deleted: false,
             outside: false,
             native: None,
+            content_type: None,
         },
     );
     id
@@ -823,26 +906,12 @@ impl RemoteStore for FakeRemoteStore {
     }
 
     async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta> {
-        let mode = self.begin_write(path).await?;
-        if matches!(mode, WriteMode::Late) {
-            return self.defer(LateWrite::Create {
-                path: path.clone(),
-                body,
-            });
-        }
-        let refused = matches!(mode, WriteMode::RefusePrecondition);
-        let lose_reply = matches!(mode, WriteMode::LoseReply);
-        let meta = {
-            let mut st = self.state.lock().unwrap();
-            if refused || find_by_path(&st, path).is_some() {
-                return Err(StoreError::Changed(path.clone()));
-            }
-            let id = new_file(&mut st, path);
-            let meta = append_version(&mut st, &id, &body, Some(self.service_editor.clone()));
-            self.persist(&st, Some((&meta.sha256, &body)))?;
-            meta
-        };
-        self.end_write(meta, lose_reply).await
+        self.create_typed(path, body, None).await
+    }
+
+    async fn create_file(&self, path: &Key, body: Bytes, content_type: &str) -> Result<RemoteMeta> {
+        self.create_typed(path, body, Some(content_type.to_owned()))
+            .await
     }
 
     async fn replace(

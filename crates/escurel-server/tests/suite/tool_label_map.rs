@@ -121,6 +121,7 @@ const EXPECTED: &[&str] = &[
     "tenant_delete:orchestration",
     "store_adopt:deterministic",
     "store_detach:deterministic",
+    "store_original_ack:deterministic",
     "store_restore_page:deterministic",
     "store_resume:deterministic",
     "store_seed:deterministic",

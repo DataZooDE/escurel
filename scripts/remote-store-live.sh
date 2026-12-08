@@ -5,6 +5,7 @@
 #   crates/escurel-storage/tests/remote_graph_live.rs   (Graph document library)
 #   crates/escurel-storage/tests/remote_drive_live.rs   (shared drive)
 #   crates/escurel-mirror/tests/live_start.rs           (start check, both)
+#   crates/escurel-mirror/tests/live_originals.rs       (original files, both)
 #
 # Settings come from the environment (see the test files). Secrets are never
 # passed as values: only paths to files that hold them, which must be mode
@@ -118,6 +119,8 @@ if [[ "$which" == graph || "$which" == all ]]; then
 			--test remote_graph_live -- "${opts[@]}"
 		run "graph start check" cargo test -p escurel-mirror --test live_start -- \
 			graph_ "${opts[@]}"
+		run "graph originals" cargo test -p escurel-mirror --test live_originals -- \
+			graph_ "${opts[@]}"
 	else
 		echo "== graph: skipped (ESCUREL_GRAPH_LIVE_* incomplete)"
 	fi
@@ -127,6 +130,8 @@ if [[ "$which" == drive || "$which" == all ]]; then
 		run "drive client" cargo test -p escurel-storage --features drive-store \
 			--test remote_drive_live -- "${opts[@]}"
 		run "drive start check" cargo test -p escurel-mirror --test live_start -- \
+			drive_ "${opts[@]}"
+		run "drive originals" cargo test -p escurel-mirror --test live_originals -- \
 			drive_ "${opts[@]}"
 	else
 		echo "== drive: skipped (ESCUREL_DRIVE_LIVE_* incomplete)"

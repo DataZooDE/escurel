@@ -443,6 +443,17 @@ impl MockDrive {
             .map(|f| (f.parent.clone(), f.name.clone()))
     }
 
+    /// The media type file `id` was made with.
+    #[must_use]
+    pub fn mime(&self, id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .get(id)
+            .map(|f| f.mime.clone())
+    }
+
     /// Whether file `id` is in the trash.
     #[must_use]
     pub fn trashed(&self, id: &str) -> bool {

@@ -1,6 +1,7 @@
 //! The remote store mirror's operator tools (admin scope): `store_status`,
 //! `store_sync`, `store_seed`, `store_resume`, `store_adopt`,
-//! `store_take_over` and `store_detach`; and `store_restore_page` (an admin,
+//! `store_take_over`, `store_detach` and `store_original_ack`; and
+//! `store_restore_page` (an admin,
 //! or whoever may review the page). See `docs/spec/storage.md` §"Remote store
 //! mirror" (sync job, ownership, start check, the first copy).
 
@@ -200,4 +201,27 @@ pub(super) async fn tool_store_detach(
         .await
         .map_err(|e| store_error("store_detach", e))?;
     Ok(json!({ "detached": true }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct OriginalAckArgs {
+    page_id: String,
+}
+
+/// `store_original_ack`: a change found in the remote store to an original
+/// file is acknowledged; its notice is cleared. Nothing is written.
+pub(super) async fn tool_store_original_ack(
+    state: &crate::server::AppState,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    let a: OriginalAckArgs = parse_args(args, "store_original_ack")?;
+    let notice = mirror(state, "store_original_ack")?
+        .ack_original(&state.update_page_gate, &a.page_id)
+        .await
+        .map_err(|e| store_error("store_original_ack", e))?;
+    let mut out = json!({ "page_id": a.page_id, "acknowledged": notice.is_some() });
+    if let Some(n) = notice {
+        out["notice"] = json!(n.as_str());
+    }
+    Ok(out)
 }

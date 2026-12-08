@@ -1491,6 +1491,20 @@ JSON, is the same document; any other MIME difference is `document_mime_conflict
 `POST /ingest/upload`; refusals come back as `ok: false` with an issue that
 carries `http_status`.
 
+With a remote store mirror and the skill listed in
+`ESCUREL_MIRROR_ORIGINAL_KINDS`, the uploaded file is written to the remote
+store's `originals/` folder before the document is kept
+(`docs/spec/storage.md` §"Original files"). An upload the store cannot take is
+refused before its ingest event is recorded and no document is kept: 413 `store_file_too_large` (plus
+`max_bytes`, the store's limit `ESCUREL_MIRROR_MAX_FILE_BYTES`), 503
+`store_unavailable` (`retryable: true`; the store is unreachable, or the
+mirror is not writable: seeding, detached, not the owner), 409 `store_changed`
+(the name and its second name are taken by other files, or a write of the
+page is in flight), 500 `store_original_failed`. The same bytes uploaded again
+for the same page write no second file. A reused `event_id` is checked before
+the original is written, so a refused reuse writes nothing; a document that
+already exists (uploaded before the switch) gets no original.
+
 An `accepts:` entry is an exact MIME or a **type wildcard** (`audio/*`),
 claiming every subtype of that type. `*/*` is not a wildcard — an unhandled
 MIME must still park rather than be swallowed. An exact claim always beats a
@@ -1730,13 +1744,14 @@ require an operator (`-32001`, `data.code: operator_required`). See
 | `compact_lanes` | `{tenant_id}` | `{ops_compacted, bytes_reclaimed}` | compact CRDT op lanes (`CHECKPOINT` + `VACUUM` + `PRAGMA hnsw_compact_index`, blocking) |
 | `admin_quota` | `{tenant_id}` | `{queries_remaining, writes_remaining, embeds_remaining, concurrent_sessions}` | inspect the per-tenant quota snapshot |
 | `admin_delete_chat_history` | `{chat_group_id?, before_ts?, author?}` | `{deleted}` | destructive purge of the conversation log |
-| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], seeding?: {done, total, stopped?}, ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
-| `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred}` | run the mirror's sync job once now |
+| `store_status` | `{}` | `{mirrored, backend, target, access, reason?, reachable, claimed, generation?, last_sync_ms?, paused?, halted?, waiting: [{page_id, proposal?, editors, editors_complete, since_ms, new_object}], problems: [{page_id, state, reason?, proposal?}], seeding?: {done, total, stopped?}, ignored: {native, other_types, unlisted, originals, archive}, notices, folder_problems, pending_writes, in_step, originals: {files, changed, deleted, moved, notices: [{page_id, remote_path, notice, path?, since_ms}]}}` (`{mirrored: false}` without a mirror) | the remote store mirror's status (see below) |
+| `store_sync` | `{}` | `{full_listing, checked, observed, filed, in_step, missing, renamed, problems, ignored, notices, paused?, deferred, originals}` | run the mirror's sync job once now (`originals`: the document pages whose original got a notice in this run) |
 | `store_resume` | `{accept_deletions?}` | `{resumed_sync, resumed_writes}` | after looking: let a paused sync run again (with `accept_deletions: true` it files the archive proposals it paused on, once) and a halted store client write again |
 | `store_seed` | `{}` | `{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}` | resume the first copy of the pages into an empty folder now, or start one owed to a folder claimed empty before (`finished: true` when none is unfinished; `skipped` says why nothing was copied; `in_progress` when a copy or sync run holds it) |
 | `store_adopt` | `{}` | the sync report | attach a folder that already holds files at a first start |
 | `store_take_over` | `{confirm_stopped: true}` | `{access, notices}` | claim a folder another deployment owns (that deployment must be stopped) |
 | `store_detach` | `{confirm: "detach"}` | `{detached}` | release the folder once nothing is undecided; changes of mirrored pages are refused until a restart without the mirror |
+| `store_original_ack` | `{page_id}` | `{page_id, acknowledged, notice?}` | acknowledge the notice on a document's original file in the remote store (`changed`, `deleted`, `moved`): a deleted or moved-out original is no longer tracked, a moved one is tracked at its new path, a changed one at its newest version, read again from the store (`store_unavailable` when it cannot be read); `acknowledged: false` when there was no notice |
 
 **Remote store mirror status.** `access` is `writable`, `unavailable` (the
 store did not answer: changes are refused at once until a sync run reaches
@@ -1753,7 +1768,13 @@ an unusual share of files is gone at once (access revoked, or a mass
 deletion). `halted`: the store client stopped writing after a version slipped
 in before one of its writes. `waiting` are the direct edits awaiting a
 decision, `problems` the pages whose file cannot be read as a page or is
-gone. These tools answer `store_not_configured` without a mirror and
+gone. `originals` counts the original files of document instances the mirror
+wrote (`ESCUREL_MIRROR_ORIGINAL_KINDS`) and the notices on them: a file
+edited, deleted, renamed or moved in the store (`notice` `changed`,
+`deleted`, `moved`; `path` the new path of a moved file still in the folder),
+at most 50 listed. A notice never becomes a proposal and nothing is written
+back; it clears when the file is back to the recorded bytes, or with
+`store_original_ack`. These tools answer `store_not_configured` without a mirror and
 `store_refused` when a start condition does not hold (another target, a
 ledger that exists already, something undecided). See `docs/spec/storage.md`
 §"The sync job" and §"Ownership, start check, adopt, take over, detach".
@@ -1883,6 +1904,8 @@ succeed. Codes in use:
 | `store_unsequenced` | `-32000` | no | the page is mirrored to a remote store and this operation does not yet write through the mirror's write sequence; nothing was written |
 | `store_codec` | `-32000` | no | the page cannot be held in the remote store's form (for a store that keeps a page's fields in a field block: the page has no front matter); nothing was reserved or written. Fix the bytes |
 | `store_refused` | `-32000` | no | a remote store mirror operator tool refused: a start condition does not hold (another target than the ledger's, a ledger that exists already, something still undecided, another deployment owns the folder) |
+| `store_file_too_large` | `-32000` | no | an upload's original is larger than the remote store mirror accepts (`ESCUREL_MIRROR_MAX_FILE_BYTES`, in `max_bytes`); nothing was deposited or written |
+| `store_original_failed` | `-32000` | no | writing an upload's original to the remote store failed for a reason other than the store being unreachable or changed; the document was not kept |
 | `store_not_configured` | `-32000` | no | a remote store mirror operator tool on a gateway that mirrors nothing |
 | `store_unavailable` | `-32000` | **yes** | a page write's lane store (or the remote store a mirrored page is written to) could not be reached (a transient failure outlasted the retry budget); the working copy and the index were not written. For a page mirrored to a remote store the write **may still land**: the remote store may have applied it without answering, or apply it late, and the gateway then finishes it (the page shows the new bytes). Read the page again before retrying: if it already holds your bytes, the write landed; a retry on the old base then answers `store_changed` |
 

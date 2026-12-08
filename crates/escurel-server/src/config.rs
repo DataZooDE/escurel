@@ -718,6 +718,11 @@ pub struct MirrorConfig {
     /// The instance kinds (skill ids) whose pages are mirrored
     /// (`ESCUREL_MIRROR_KINDS`, comma-separated). Everything else stays local.
     pub kinds: Vec<String>,
+    /// The document kinds (skill ids) whose uploaded original files are
+    /// written to the remote store's `originals/` folder
+    /// (`ESCUREL_MIRROR_ORIGINAL_KINDS`, comma-separated; empty by default:
+    /// no original leaves the gateway).
+    pub original_kinds: Vec<String>,
     /// A remote version larger than this is not read; its page is recorded
     /// as a problem (`ESCUREL_MIRROR_MAX_FILE_BYTES`, default 8 MiB).
     pub max_file_bytes: u64,
@@ -820,7 +825,7 @@ pub struct GraphRemote {
 }
 
 /// The step names `ESCUREL_MIRROR_FAKE_HOLD` accepts.
-pub const MIRROR_HOLD_STEPS: [&str; 12] = [
+pub const MIRROR_HOLD_STEPS: [&str; 13] = [
     "after-reserve",
     "remote-before-apply",
     "remote-after-apply",
@@ -833,6 +838,7 @@ pub const MIRROR_HOLD_STEPS: [&str; 12] = [
     "probe-created",
     "marker-created",
     "seed-created",
+    "original-recorded",
 ];
 
 /// Resolved, validated configuration for the server binary.
@@ -2096,7 +2102,8 @@ fn build_mirror(
         value: "fake".to_owned(),
         reason,
     };
-    let scope = MirrorScope::new(cfg.kinds.iter().cloned());
+    let scope = MirrorScope::new(cfg.kinds.iter().cloned())
+        .with_original_kinds(cfg.original_kinds.iter().cloned());
     match &cfg.remote {
         MirrorRemote::Drive { .. } => build_drive_mirror(cfg, tenant_dir, tenant, scope),
         MirrorRemote::Fake { dir, hold } => {
@@ -2563,6 +2570,35 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
             reason: "name the mirrored instance kinds (comma-separated skill ids)",
         });
     }
+    let original_kinds: Vec<String> = env
+        .get("ESCUREL_MIRROR_ORIGINAL_KINDS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    // Parsed like `ESCUREL_MIRROR_KINDS`; a name that cannot be a skill id
+    // would never match a page, so it is refused rather than ignored.
+    if let Some(bad) = original_kinds
+        .iter()
+        .find(|k| k.contains(['/', '\\', '@']) || k.chars().any(char::is_whitespace))
+    {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_ORIGINAL_KINDS",
+            value: bad.clone(),
+            reason: "expected skill ids (no `/`, `\\`, `@` or blanks), comma-separated",
+        });
+    }
+    // A kind is mirrored as pages or has its originals written, not both: a
+    // document page of a mirrored kind could not be kept outside the write
+    // sequence, and the two journal operations would share its page.
+    if let Some(both) = original_kinds.iter().find(|k| kinds.contains(k)) {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_ORIGINAL_KINDS",
+            value: both.clone(),
+            reason: "a kind listed in ESCUREL_MIRROR_KINDS cannot also have its originals written",
+        });
+    }
     let remote = match remote {
         "fake" => {
             let dir = env
@@ -2697,6 +2733,7 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
     Ok(MirrorConfig {
         remote,
         kinds,
+        original_kinds,
         max_file_bytes,
         service_editor,
         identity_namespace,
@@ -5879,6 +5916,7 @@ mod mirror_config_tests {
                 login_url: Some(client.login_url.clone()),
             }),
             kinds: vec!["customer".to_owned()],
+            original_kinds: Vec::new(),
             max_file_bytes: escurel_mirror::DEFAULT_MAX_REMOTE_BYTES,
             service_editor: None,
             identity_namespace: Some(mock::NAMESPACE.to_owned()),
@@ -6096,6 +6134,34 @@ mod mirror_config_tests {
             Err(ConfigError::InvalidValue { var, reason, .. }) => format!("{var}: {reason}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn original_kinds_are_empty_by_default_and_read_like_the_kinds() {
+        let m = cfg_from(&FAKE).unwrap().mirror.unwrap();
+        assert!(m.original_kinds.is_empty());
+        let m = cfg_from(&with(&[(
+            "ESCUREL_MIRROR_ORIGINAL_KINDS",
+            " contract, ,offer ",
+        )]))
+        .unwrap()
+        .mirror
+        .unwrap();
+        assert_eq!(m.original_kinds, ["contract", "offer"]);
+        for bad in ["a/b", "x@y", "two words", "contract,customer"] {
+            assert_eq!(
+                refused_var(&with(&[("ESCUREL_MIRROR_ORIGINAL_KINDS", bad)])),
+                "ESCUREL_MIRROR_ORIGINAL_KINDS",
+                "{bad}"
+            );
+        }
+        let m = cfg_from(&with(&[("ESCUREL_MIRROR_FAKE_HOLD", "original-recorded")]))
+            .unwrap()
+            .mirror
+            .unwrap();
+        assert!(
+            matches!(m.remote, MirrorRemote::Fake { hold: Some(ref h), .. } if h == "original-recorded")
+        );
     }
 
     #[test]

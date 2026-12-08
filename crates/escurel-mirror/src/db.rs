@@ -14,6 +14,10 @@
 //!   expects), the observed version and hash, the editors since the accepted
 //!   version and whether that list is complete, the state, and the open store
 //!   proposal.
+//! * **Originals**: one row per original file the mirror wrote (the retained
+//!   blob of a document instance): page id, blob id, remote id and path, the
+//!   version and hash it knows, the size, and the notice of a change in the
+//!   remote store nobody acknowledged yet.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -49,6 +53,10 @@ CREATE TABLE IF NOT EXISTS journal (
 );
 -- A journal written before store proposals has no `kind`: every entry was a write.
 ALTER TABLE journal ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'write';
+-- An `original` entry: the blob it writes, its media type and size.
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS blob_id VARCHAR;
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS content_type VARCHAR;
+ALTER TABLE journal ADD COLUMN IF NOT EXISTS size BIGINT;
 -- The highest journal entry id ever handed out. Ids are never reused: a
 -- finished entry is deleted, and a recovery that listed it must not find a
 -- different entry under the same id.
@@ -117,6 +125,30 @@ ALTER TABLE store ADD COLUMN IF NOT EXISTS seed_settled BOOLEAN DEFAULT false;
 -- New files of the store whose proposal for a new object was rejected (the
 -- file moved to `archive/`, or trashed): filed again only once it holds
 -- other bytes than the version rejected.
+-- Original files written to `originals/` (the retained blobs of document
+-- instances). `version` and `sha256` are what the mirror knows the file as
+-- (its own write, or a change an operator acknowledged); `notice` is a change
+-- found in the remote store (`changed`, `deleted`, `moved`) not acknowledged
+-- yet, with what was found (`notice_path`: NULL when outside the folder).
+CREATE TABLE IF NOT EXISTS originals (
+    page_id           VARCHAR PRIMARY KEY,
+    blob_id           VARCHAR NOT NULL,
+    remote_id         VARCHAR NOT NULL,
+    remote_path       VARCHAR NOT NULL,
+    version           VARCHAR NOT NULL,
+    sha256            VARCHAR NOT NULL,
+    size              BIGINT NOT NULL,
+    content_type      VARCHAR NOT NULL,
+    created_ms        BIGINT NOT NULL,
+    notice            VARCHAR,
+    notice_path       VARCHAR,
+    notice_version    VARCHAR,
+    notice_sha256     VARCHAR,
+    notice_ms         BIGINT
+);
+-- One remote file is the original of one page only (checked when a row is
+-- recorded, under the write gate); the index serves that check.
+CREATE INDEX IF NOT EXISTS originals_remote_id ON originals (remote_id);
 CREATE TABLE IF NOT EXISTS rejected (
     remote_id         VARCHAR PRIMARY KEY,
     page_id           VARCHAR NOT NULL,
@@ -204,6 +236,14 @@ pub enum JournalKind {
     /// the store cannot move it), conditional on the observed version the
     /// reviewer saw. Nothing is written to the working copy.
     Dismiss,
+    /// An original file (operation `original`): the retained blob of a
+    /// document instance created under `originals/` before the working copy
+    /// keeps it. `encoded_sha256` is the blob's SHA-256; `blob_id`,
+    /// `content_type` and `size` describe the blob; no bytes are journalled
+    /// (the working copy's inbox holds them). Recovery records the file when
+    /// it is at the entry's path with those bytes, or when it is the file
+    /// the entry's finished write made (`result_id`).
+    Original,
 }
 
 impl JournalKind {
@@ -215,6 +255,7 @@ impl JournalKind {
             Self::Adopt => "adopt",
             Self::Restore => "restore",
             Self::Dismiss => "dismiss",
+            Self::Original => "original",
         }
     }
 
@@ -226,6 +267,7 @@ impl JournalKind {
             "proposal" => Self::Proposal,
             "adopt" => Self::Adopt,
             "restore" => Self::Restore,
+            "original" => Self::Original,
             _ => return None,
         })
     }
@@ -303,6 +345,12 @@ pub struct JournalEntry {
     pub updated_ms: i64,
     /// What the remote step expects and does.
     pub kind: JournalKind,
+    /// An `original` entry: the blob id (`sha256:<hex>`) it writes.
+    pub blob_id: Option<String>,
+    /// An `original` entry: the blob's media type.
+    pub content_type: Option<String>,
+    /// An `original` entry: the blob's size in bytes.
+    pub size: Option<i64>,
 }
 
 /// The state of a mirrored file.
@@ -407,6 +455,65 @@ impl LedgerEntry {
     }
 }
 
+/// A change found in the remote store to an original file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalNotice {
+    /// Its newest version holds other bytes.
+    Changed,
+    /// It is gone (deleted, in the trash).
+    Deleted,
+    /// It was renamed, moved inside the folder, or moved out of it.
+    Moved,
+}
+
+impl OriginalNotice {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Deleted => "deleted",
+            Self::Moved => "moved",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "changed" => Self::Changed,
+            "deleted" => Self::Deleted,
+            "moved" => Self::Moved,
+            _ => return None,
+        })
+    }
+}
+
+/// One original file the mirror wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalRow {
+    /// The document instance's page.
+    pub page_id: String,
+    /// `sha256:<hex>`.
+    pub blob_id: String,
+    pub remote_id: String,
+    pub remote_path: String,
+    /// The version the mirror knows the file at (its own write, or a change
+    /// acknowledged since).
+    pub version: String,
+    /// SHA-256 of those bytes.
+    pub sha256: String,
+    pub size: u64,
+    pub content_type: String,
+    pub created_ms: i64,
+    /// A change found in the remote store, not acknowledged yet.
+    pub notice: Option<OriginalNotice>,
+    /// Where the file was found (`None`: gone, or outside the folder).
+    pub notice_path: Option<String>,
+    pub notice_version: Option<String>,
+    pub notice_sha256: Option<String>,
+    /// When the change was first found.
+    pub notice_ms: Option<i64>,
+}
+
 /// A new file whose proposal for a new object was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedFile {
@@ -419,6 +526,33 @@ pub struct RejectedFile {
     pub version: String,
     pub sha256: String,
     pub rejected_ms: i64,
+}
+
+const ORIGINAL_COLUMNS: &str = "page_id, blob_id, remote_id, remote_path, version, sha256, size, \
+     content_type, created_ms, notice, notice_path, notice_version, notice_sha256, notice_ms";
+
+fn original_row(row: &duckdb::Row<'_>) -> duckdb::Result<OriginalRow> {
+    Ok(OriginalRow {
+        page_id: row.get(0)?,
+        blob_id: row.get(1)?,
+        remote_id: row.get(2)?,
+        remote_path: row.get(3)?,
+        version: row.get(4)?,
+        sha256: row.get(5)?,
+        size: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+        content_type: row.get(7)?,
+        created_ms: row.get(8)?,
+        notice: match row.get::<_, Option<String>>(9)? {
+            None => None,
+            Some(raw) => {
+                Some(OriginalNotice::parse(&raw).ok_or_else(|| unreadable(9, "notice", &raw))?)
+            }
+        },
+        notice_path: row.get(10)?,
+        notice_version: row.get(11)?,
+        notice_sha256: row.get(12)?,
+        notice_ms: row.get(13)?,
+    })
 }
 
 pub(crate) struct MirrorDb {
@@ -454,7 +588,8 @@ fn editors_parse(column: usize, raw: &str) -> duckdb::Result<Vec<String>> {
 
 const JOURNAL_COLUMNS: &str = "entry_id, page_id, operation, canonical, encoded, encoded_sha256, \
      remote_path, remote_id, expected_version, draft_id, draft_sha256, reviewer, reason, editors, \
-     principal, stage, result_id, result_version, created_ms, updated_ms, kind";
+     principal, stage, result_id, result_version, created_ms, updated_ms, kind, blob_id, content_type, \
+     size";
 
 fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
     Ok(JournalEntry {
@@ -488,6 +623,9 @@ fn journal_row(row: &duckdb::Row<'_>) -> duckdb::Result<JournalEntry> {
             None => JournalKind::Write,
             Some(raw) => JournalKind::parse(&raw).ok_or_else(|| unreadable(20, "kind", &raw))?,
         },
+        blob_id: row.get(21)?,
+        content_type: row.get(22)?,
+        size: row.get(23)?,
     })
 }
 
@@ -627,7 +765,7 @@ impl MirrorDb {
         tx.execute(
             &format!(
                 "INSERT INTO journal ({JOURNAL_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             params![
                 next,
@@ -651,6 +789,9 @@ impl MirrorDb {
                 e.created_ms,
                 e.updated_ms,
                 e.kind.as_str(),
+                e.blob_id,
+                e.content_type,
+                e.size,
             ],
         )
         .map_err(db_err)?;
@@ -833,12 +974,14 @@ impl MirrorDb {
         Ok(())
     }
 
-    /// Drop every ledger row, every journal entry, the rejected new files
-    /// and the store row: the mirror is detached from its folder.
+    /// Drop every ledger row, every journal entry, the rejected new files,
+    /// the originals and the store row: the mirror is detached from its
+    /// folder.
     pub(crate) fn clear_all(&self) -> Result<(), MirrorError> {
         self.conn()
             .execute_batch(
-                "DELETE FROM ledger; DELETE FROM journal; DELETE FROM rejected; DELETE FROM store;",
+                "DELETE FROM ledger; DELETE FROM journal; DELETE FROM rejected; \
+                 DELETE FROM originals; DELETE FROM store;",
             )
             .map_err(db_err)
     }
@@ -894,6 +1037,77 @@ impl MirrorDb {
             .execute(
                 "DELETE FROM rejected WHERE remote_id = ?",
                 params![remote_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The original of `page_id`, if the mirror wrote one.
+    pub(crate) fn original_get(&self, page_id: &str) -> Result<Option<OriginalRow>, MirrorError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {ORIGINAL_COLUMNS} FROM originals WHERE page_id = ?"),
+                params![page_id],
+                original_row,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Every original, by page id.
+    pub(crate) fn original_all(&self) -> Result<Vec<OriginalRow>, MirrorError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {ORIGINAL_COLUMNS} FROM originals ORDER BY page_id"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], original_row).map_err(db_err)?;
+        rows.collect::<duckdb::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    pub(crate) fn original_upsert(&self, r: &OriginalRow) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO originals ({ORIGINAL_COLUMNS}) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                params![
+                    r.page_id,
+                    r.blob_id,
+                    r.remote_id,
+                    r.remote_path,
+                    r.version,
+                    r.sha256,
+                    i64::try_from(r.size).unwrap_or(i64::MAX),
+                    r.content_type,
+                    r.created_ms,
+                    r.notice.map(OriginalNotice::as_str),
+                    r.notice_path,
+                    r.notice_version,
+                    r.notice_sha256,
+                    r.notice_ms,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn original_delete(&self, page_id: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute("DELETE FROM originals WHERE page_id = ?", params![page_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Point entry `entry_id` at another remote path (an original whose
+    /// first name was taken), before the write to it is tried.
+    pub(crate) fn journal_set_path(&self, entry_id: i64, path: &str) -> Result<(), MirrorError> {
+        self.conn()
+            .execute(
+                "UPDATE journal SET remote_path = ?, updated_ms = ? WHERE entry_id = ?",
+                params![path, now_ms(), entry_id],
             )
             .map_err(db_err)?;
         Ok(())
@@ -994,7 +1208,7 @@ mod tests {
                 &format!(
                     "INSERT INTO journal ({JOURNAL_COLUMNS}) VALUES (?, 'p.md', ?, ''::BLOB, \
                      ''::BLOB, 'h', 'k/p.md', NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, \
-                     NULL, NULL, 0, 0, NULL)"
+                     NULL, NULL, 0, 0, NULL, NULL, NULL, NULL)"
                 ),
                 params![id, operation, editors, stage],
             )

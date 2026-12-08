@@ -104,6 +104,30 @@ const FILE_MIME: &str = "text/markdown";
 const FILE_FIELDS: &str = "id,name,mimeType,parents,trashed,headRevisionId,sha256Checksum,size,createdTime,lastModifyingUser(permissionId,emailAddress)";
 const REVISION_FIELDS: &str = "id,size,lastModifyingUser(permissionId,emailAddress)";
 
+/// The media type of `content_type` without parameters (`; charset=...`),
+/// lower case; `application/octet-stream` when it is empty or carries
+/// characters a header must not hold.
+fn media_type(content_type: &str) -> String {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let ok = !media.is_empty()
+        && media.contains('/')
+        && media
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/+-.!#$&^_".contains(&b));
+    // The store's own document types would make the upload a converted
+    // document, not the file.
+    if ok && !is_native(&media) {
+        media
+    } else {
+        "application/octet-stream".to_owned()
+    }
+}
+
 /// Where the store is and how the client behaves.
 #[derive(Debug, Clone)]
 pub struct DriveConfig {
@@ -746,8 +770,99 @@ impl DriveStore {
         Ok(meta)
     }
 
-    /// The id of the folder at `dirs` below the mirrored folder; created
-    /// when `create` (else `None` when missing).
+    /// Create a file of media type `mime` at `path` (a multipart upload with
+    /// a file id generated first, so a repeated request is recognised).
+    async fn create_typed(&self, path: &Key, body: Bytes, mime: &str) -> Result<RemoteMeta> {
+        self.check_halt()?;
+        let (dirs, name) = split_path(path.path());
+        if name.is_empty() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an empty remote path",
+            )));
+        }
+        let parent = self
+            .folder(&dirs, true)
+            .await?
+            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))?;
+        if !self.files_named(&parent, name).await?.is_empty() {
+            return Err(StoreError::Changed(path.clone()));
+        }
+        let ids_url = self.v3("files/generateIds");
+        let reply = self
+            .call(Repeat::Read, |c| {
+                c.get(&ids_url)
+                    .query(&[("count", "1"), ("space", "drive"), ("type", "files")])
+            })
+            .await?;
+        let ids: Value = self.ok_or_map(reply, None)?.json()?;
+        let id = ids
+            .pointer("/ids/0")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StoreError::Unavailable("remote store: no file id generated".to_owned())
+            })?
+            .to_owned();
+        let boundary = format!("escurel-{}", &sha256_hex(id.as_bytes())[..16]);
+        let metadata = json!({"id": id, "name": name, "parents": [parent], "mimeType": mime});
+        let mut multipart = Vec::with_capacity(body.len() + 512);
+        multipart.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        multipart.extend_from_slice(&body);
+        multipart.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
+        let multipart = Bytes::from(multipart);
+        let url = self.upload("v3", "files");
+        let reply = self
+            .call(Repeat::Write, |c| {
+                c.post(&url)
+                    .query(&[
+                        ("uploadType", "multipart"),
+                        ("supportsAllDrives", "true"),
+                        ("fields", FILE_FIELDS),
+                    ])
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        format!("multipart/related; boundary={boundary}"),
+                    )
+                    .body(multipart.clone())
+            })
+            .await?;
+        let sha256 = sha256_hex(&body);
+        let made: FileMeta = if reply.status == StatusCode::CONFLICT {
+            // The id is taken: an earlier attempt of this very call landed.
+            let found = self
+                .file_meta(&id)
+                .await?
+                .ok_or_else(|| StoreError::Changed(path.clone()))?;
+            if found.sha256_checksum.as_deref() != Some(sha256.as_str()) {
+                return Err(StoreError::Changed(path.clone()));
+            }
+            found
+        } else {
+            self.ok_or_map(reply, Some(path))?.json()?
+        };
+        let file = RemoteRef {
+            key: path.clone(),
+            id: made.id.clone(),
+        };
+        let version = made.head_revision_id.clone().ok_or_else(|| {
+            StoreError::Unavailable("remote store: no version in the reply".to_owned())
+        })?;
+        self.remember_hash(&file.id, &version, &sha256);
+        self.settle_duplicate(path, &parent, &made.id).await?;
+        Ok(RemoteMeta {
+            file,
+            version,
+            sha256,
+            size: parse_size(made.size.as_deref()),
+            editor: Some(self.service_editor.clone()),
+        })
+    }
+
     /// The id of the folder at `path` (`/`-separated) below the configured
     /// folder, made when missing. For an operator or a test that needs a
     /// fresh folder to mirror into.
@@ -762,6 +877,8 @@ impl DriveStore {
             .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))
     }
 
+    /// The id of the folder at `dirs` below the mirrored folder; created
+    /// when `create` (else `None` when missing).
     async fn folder(&self, dirs: &[&str], create: bool) -> Result<Option<String>> {
         let mut parent = self.cfg.folder_id.clone();
         let mut path = String::new();
@@ -1206,94 +1323,12 @@ impl RemoteStore for DriveStore {
     }
 
     async fn create(&self, path: &Key, body: Bytes) -> Result<RemoteMeta> {
-        self.check_halt()?;
-        let (dirs, name) = split_path(path.path());
-        if name.is_empty() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "an empty remote path",
-            )));
-        }
-        let parent = self
-            .folder(&dirs, true)
-            .await?
-            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))?;
-        if !self.files_named(&parent, name).await?.is_empty() {
-            return Err(StoreError::Changed(path.clone()));
-        }
-        let ids_url = self.v3("files/generateIds");
-        let reply = self
-            .call(Repeat::Read, |c| {
-                c.get(&ids_url)
-                    .query(&[("count", "1"), ("space", "drive"), ("type", "files")])
-            })
-            .await?;
-        let ids: Value = self.ok_or_map(reply, None)?.json()?;
-        let id = ids
-            .pointer("/ids/0")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                StoreError::Unavailable("remote store: no file id generated".to_owned())
-            })?
-            .to_owned();
-        let boundary = format!("escurel-{}", &sha256_hex(id.as_bytes())[..16]);
-        let metadata = json!({"id": id, "name": name, "parents": [parent], "mimeType": FILE_MIME});
-        let mut multipart = Vec::with_capacity(body.len() + 512);
-        multipart.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {FILE_MIME}\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        multipart.extend_from_slice(&body);
-        multipart.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
-        let multipart = Bytes::from(multipart);
-        let url = self.upload("v3", "files");
-        let reply = self
-            .call(Repeat::Write, |c| {
-                c.post(&url)
-                    .query(&[
-                        ("uploadType", "multipart"),
-                        ("supportsAllDrives", "true"),
-                        ("fields", FILE_FIELDS),
-                    ])
-                    .header(
-                        reqwest::header::CONTENT_TYPE,
-                        format!("multipart/related; boundary={boundary}"),
-                    )
-                    .body(multipart.clone())
-            })
-            .await?;
-        let sha256 = sha256_hex(&body);
-        let made: FileMeta = if reply.status == StatusCode::CONFLICT {
-            // The id is taken: an earlier attempt of this very call landed.
-            let found = self
-                .file_meta(&id)
-                .await?
-                .ok_or_else(|| StoreError::Changed(path.clone()))?;
-            if found.sha256_checksum.as_deref() != Some(sha256.as_str()) {
-                return Err(StoreError::Changed(path.clone()));
-            }
-            found
-        } else {
-            self.ok_or_map(reply, Some(path))?.json()?
-        };
-        let file = RemoteRef {
-            key: path.clone(),
-            id: made.id.clone(),
-        };
-        let version = made.head_revision_id.clone().ok_or_else(|| {
-            StoreError::Unavailable("remote store: no version in the reply".to_owned())
-        })?;
-        self.remember_hash(&file.id, &version, &sha256);
-        self.settle_duplicate(path, &parent, &made.id).await?;
-        Ok(RemoteMeta {
-            file,
-            version,
-            sha256,
-            size: parse_size(made.size.as_deref()),
-            editor: Some(self.service_editor.clone()),
-        })
+        self.create_typed(path, body, FILE_MIME).await
+    }
+
+    async fn create_file(&self, path: &Key, body: Bytes, content_type: &str) -> Result<RemoteMeta> {
+        self.create_typed(path, body, &media_type(content_type))
+            .await
     }
 
     async fn replace(
@@ -1610,5 +1645,12 @@ mod tests {
         assert!(is_native("application/vnd.google-apps.document"));
         assert!(!is_native(FOLDER_MIME));
         assert!(!is_native("text/markdown"));
+        assert_eq!(media_type("application/PDF; x=y"), "application/pdf");
+        assert_eq!(media_type("bad\r\ntype"), "application/octet-stream");
+        assert_eq!(media_type(""), "application/octet-stream");
+        assert_eq!(
+            media_type("application/vnd.google-apps.document"),
+            "application/octet-stream"
+        );
     }
 }

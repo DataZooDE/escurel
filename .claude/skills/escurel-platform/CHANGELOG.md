@@ -4,6 +4,14 @@ The skill version tracks the consumer-facing contract, not the Escurel
 binary version. The Escurel repo's checked-out git ref is the true version
 pin (see `SKILL.md` → "How this skill is installed").
 
+## 0.51.0 — original files in the remote store
+
+- For document skills listed in `ESCUREL_MIRROR_ORIGINAL_KINDS`, an upload writes the file to the remote store's
+  `originals/` folder before the document is kept; refusals `store_file_too_large` (413, `max_bytes`),
+  `store_unavailable` (503), `store_changed` (409), `store_original_failed` (500). Changes to those files in the
+  store are notices in `store_status.originals`, acknowledged with the new admin tool `store_original_ack`
+  (references/02).
+
 ## 0.50.0 — first copy, reviewers restore, identity directory
 
 - A deployment that starts on an empty remote folder copies its pages there first; until the copy is done, changes

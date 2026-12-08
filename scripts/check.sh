@@ -45,7 +45,7 @@ step_test() {
 # it in the shipped-features job.
 step_test_store_features() {
   cargo test -p escurel-server --features graph-store,drive-store --test suite -- \
-    store_check mirror_sync:: mirror_sigkill::
+    store_check mirror_sync:: mirror_sigkill:: mirror_originals::
 }
 
 step_release() {

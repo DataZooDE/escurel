@@ -34,6 +34,10 @@ pub enum MirrorError {
     /// must not write to this folder as things are.
     #[error("the remote store mirror refused: {0}")]
     StartRefused(String),
+    /// An original file larger than the remote store's read limit
+    /// (`ESCUREL_MIRROR_MAX_FILE_BYTES`): refused before anything is written.
+    #[error("the file is {size} bytes; the remote store takes files up to {limit} bytes")]
+    TooLarge { size: u64, limit: u64 },
 }
 
 impl MirrorError {

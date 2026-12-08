@@ -250,8 +250,22 @@ copy now, or start it for a folder claimed empty before; it answers
 `{finished, in_progress, done, total, copied, recorded, stopped?, skipped?}`,
 `skipped` saying why nothing was copied — no copy owed, or not possible now,
 e.g. a write still in flight: try again), `store_resume`, `store_adopt`, `store_take_over`
-(`{confirm_stopped: true}`), `store_detach` (`{confirm: "detach"}`); refusals
+(`{confirm_stopped: true}`), `store_detach` (`{confirm: "detach"}`),
+`store_original_ack` (`{page_id}` → `{page_id, acknowledged, notice?}`); refusals
 `store_refused`, `store_not_configured`.
+
+**Original files in the remote store.** For document skills listed in the
+deployment's `ESCUREL_MIRROR_ORIGINAL_KINDS` (default none), an upload
+(`/ingest/upload`, `ingest_upload`) writes the uploaded file to the remote
+store's `originals/` folder before the document is kept. Refusals, before
+anything is kept: `store_file_too_large` (413, `max_bytes`),
+`store_unavailable` (503, retryable: unreachable, seeding, detached),
+`store_changed` (409), `store_original_failed` (500). The same bytes again
+write nothing. A person editing, deleting or moving such a file in the store
+is a notice in `store_status.originals` (`{files, changed, deleted, moved,
+notices: [{page_id, remote_path, notice, path?, since_ms}]}`), never a
+proposal; the gateway's copy stays in force. Documents uploaded before the
+switch stay local; archiving or deleting the page never deletes the file.
 
 **A commit is conditioned on the page it started from.** `open_session`
 records the hash of the page's stored bytes; if anything outside the
@@ -362,7 +376,7 @@ an `escurel:review` system event on the target page (`draft-created`,
 decided_by, already_decided}` — see *Review events* in `references/11`. A
 review queue subscribes instead of polling.
 
-Note this list is **curated, not exhaustive** — the server exposes 109 tools
+Note this list is **curated, not exhaustive** — the server exposes 110 tools
 (the count is pinned by `skill_doc_parity.rs`; update it here when the
 surface changes), most of them operator/admin surface (tenant CRUD,
 credential and endpoint registries, pack import/export, lane inspection,

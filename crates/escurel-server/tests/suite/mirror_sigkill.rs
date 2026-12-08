@@ -1625,3 +1625,117 @@ async fn a_sigkill_between_creating_the_marker_and_recording_the_claim_still_cop
         two.as_bytes()
     );
 }
+
+// ---- original files -------------------------------------------------------
+
+const CONTRACT_SKILL: &str = "---\nkind: skill\nid: contract\ndescription: Contracts kept as uploaded.\n\
+    visibility: public\nbackend:\n  kind: document\n  accepts: [text/plain]\n---\n# contract\n";
+const ORIGINAL: &[u8] = b"A signed contract, kept as uploaded.\n";
+const ORIGINAL_ENV: &[(&str, &str)] = &[("ESCUREL_MIRROR_ORIGINAL_KINDS", "contract")];
+
+/// `POST /ingest/upload` of [`ORIGINAL`]; `Ok` with the answer on a 2xx.
+async fn upload_original(base: &Gw) -> Result<Value, String> {
+    let resp = reqwest::Client::new()
+        .post(format!("{}/ingest/upload", base.url))
+        .bearer_auth(&base.token)
+        .json(&json!({
+            "content_type": "text/plain",
+            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(ORIGINAL),
+            "skill": "contract",
+            "title": "Contract",
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| format!("transport: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| format!("body: {e}"))?;
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!("{status} {body}"))
+    }
+}
+
+async fn original_round(step: &str, expect: Expect) {
+    let started = Instant::now();
+    let dirs = Dirs::new().await;
+    std::fs::write(
+        dirs.tenant().join("markdown/skills/contract.md"),
+        CONTRACT_SKILL,
+    )
+    .unwrap();
+    let tag = format!("[original {step}]");
+
+    // The upload that dies.
+    let (server, base) = spawn_server_with(&dirs, Some(step), ORIGINAL_ENV);
+    let call = tokio::spawn(async move { upload_original(&base).await });
+    let marker = dirs.marker(step);
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{tag} never reached the hold"
+        );
+        if call.is_finished() {
+            panic!("{tag} answered before the hold: {:?}", call.await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sigkill(server);
+    assert!(call.await.unwrap().is_err(), "{tag} answered ok");
+    std::fs::remove_file(&marker).unwrap();
+
+    // The restarted gateway settles the write: recorded when the file is in
+    // the remote store, nothing when it never got there.
+    let (server, base) = spawn_server_with(&dirs, None, ORIGINAL_ENV);
+    let want = match expect {
+        Expect::Previous => 0,
+        Expect::New => 1,
+    };
+    poll(&format!("{tag} recovery"), || {
+        let base = base.clone();
+        async move {
+            let status = store_status(&base).await;
+            (status["originals"]["files"] == json!(want)).then_some(())
+        }
+    })
+    .await;
+
+    // The upload repeated: the document is kept, with exactly one original.
+    let out = upload_original(&base).await.expect("the repeated upload");
+    assert_eq!(out["status"], "materialised", "{tag} {out}");
+    let page_id = out["page_id"].as_str().unwrap().to_owned();
+    let status = store_status(&base).await;
+    assert_eq!(status["originals"]["files"], 1, "{tag} {status}");
+    sigterm(server);
+
+    let paths: Vec<String> = dirs
+        .remote_store()
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with("originals/"))
+        .collect();
+    assert_eq!(paths, ["originals/Contract.txt"], "{tag} one file, no copy");
+    let mirror = dirs.mirror();
+    let row = mirror.original(&page_id).unwrap().expect("recorded");
+    assert_eq!(row.remote_path, "originals/Contract.txt", "{tag}");
+    no_unfinished_entry(&mirror, &tag);
+    assert!(
+        dirs.tenant().join(&page_id).exists(),
+        "{tag} the document page is kept"
+    );
+    eprintln!("{tag} {:.1}s", started.elapsed().as_secs_f32());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigkill_at_each_step_of_an_original_write_is_recovered_on_restart() {
+    for (step, expect) in [
+        ("after-reserve", Expect::Previous),
+        ("remote-before-apply", Expect::Previous),
+        ("remote-after-apply", Expect::New),
+        ("after-remote", Expect::New),
+        ("original-recorded", Expect::New),
+    ] {
+        original_round(step, expect).await;
+    }
+}
