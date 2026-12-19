@@ -8,7 +8,52 @@
 //! up — see `docs/spec/platform.md §Health endpoints`).
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// One sync conflict copy detected inside a locally watched workspace folder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchConflict {
+    /// Relative path of the conflict copy inside the watched folder.
+    pub path: String,
+    /// Relative path of the base file it conflicts with, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    /// Conflict classification (`"onedrive"`, `"google_drive"`, `"dropbox"`, `"escurel_conflict"`).
+    pub kind: String,
+    /// Escurel `page_id` indexed for the conflict copy, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    /// RFC-3339 timestamp when the conflict was detected.
+    pub detected_at: String,
+}
+
+/// One error encountered while watching or ingesting from a local folder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchError {
+    /// Relative file path (or `"watcher"` for watcher-level errors).
+    pub path: String,
+    /// Human-readable error detail.
+    pub message: String,
+    /// RFC-3339 timestamp when the error occurred.
+    pub at: String,
+}
+
+/// Readiness / health summary for a workspace's local folder watcher
+/// (surfaced in `/w/<name>/readyz` under `watch` in `ESCUREL_MODE=local`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchStatus {
+    /// Watched local folder path.
+    pub path: String,
+    /// Number of tracked & indexed files in the watched folder.
+    pub indexed_files: usize,
+    /// RFC-3339 timestamp of the latest completed scan/sync pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    /// Active OS sync-client or escurel conflict copies detected in the folder.
+    pub conflicts: Vec<WatchConflict>,
+    /// Recent watcher / ingest errors.
+    pub errors: Vec<WatchError>,
+}
 
 /// Per-component up/down status, surfaced verbatim in the
 /// `/readyz` JSON body when one or more dependencies are down.

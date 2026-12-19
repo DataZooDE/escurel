@@ -298,6 +298,8 @@ pub struct WorkspaceConfig {
     pub seed_dir: Option<PathBuf>,
     pub sync_kind: Option<String>,
     pub sync_path: Option<PathBuf>,
+    pub sync_debounce_ms: u64,
+    pub sync_ignore: Vec<String>,
 }
 
 /// Local shared bearer token loaded from a `0600` file (auto-generated if
@@ -525,6 +527,7 @@ pub(crate) struct LocalServeConfig {
     pub version: String,
     pub default_workspace: String,
     pub workspaces: BTreeMap<String, ServerConfig>,
+    pub watch_configs: Vec<crate::local_watch::LocalWatchConfig>,
     pub local_token: Option<Arc<LocalBearerToken>>,
     pub fts_refresh: Option<Duration>,
     pub shutdown_drain: Duration,
@@ -537,6 +540,7 @@ pub(crate) struct LocalServeConfig {
 #[derive(Clone)]
 struct LocalRouterState {
     workspaces: Arc<BTreeMap<String, AppState>>,
+    watch_statuses: Arc<BTreeMap<String, crate::local_watch::SharedWatchStatus>>,
     default_workspace: String,
     version: String,
 }
@@ -580,8 +584,26 @@ pub(crate) async fn serve_local(
         built_states.insert(name.clone(), state);
     }
 
+    let mut watch_statuses = BTreeMap::new();
+    let mut watch_handles = Vec::new();
+    for watch_cfg in config.watch_configs {
+        if let Some(st) = built_states.get(&watch_cfg.workspace)
+            && let Some(indexer) = st.indexer.clone()
+        {
+            let ws_name = watch_cfg.workspace.clone();
+            let (status, handle) = crate::local_watch::spawn_workspace_watcher(
+                watch_cfg,
+                indexer,
+                st.events_tx.clone(),
+            );
+            watch_statuses.insert(ws_name, status);
+            watch_handles.push(handle);
+        }
+    }
+
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
+        watch_statuses: Arc::new(watch_statuses),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
     };
@@ -712,7 +734,7 @@ pub(crate) async fn serve_local(
         None => (None, None, None),
     };
 
-    Ok(ServerHandle::new(
+    let mut handle = ServerHandle::new(
         local_addr,
         metrics_addr,
         tx,
@@ -723,7 +745,9 @@ pub(crate) async fn serve_local(
         metrics_join,
         evict_join,
         telemetry_guard,
-    ))
+    );
+    handle.set_watch_handles(watch_handles);
+    Ok(handle)
 }
 
 async fn local_version(State(local): State<LocalRouterState>) -> impl IntoResponse {
@@ -744,15 +768,28 @@ async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl I
         if !ws_up {
             all_up = false;
         }
-        let notices = report.notices();
-        workspaces.insert(
-            name.clone(),
-            json!({
-                "ready": ws_up,
-                "notices": notices,
-                "components": report,
-            }),
-        );
+        let mut notices = report.notices();
+        let watch = match local.watch_statuses.get(name) {
+            Some(w) => {
+                let snapshot = w.read().await.clone();
+                if !snapshot.conflicts.is_empty() {
+                    notices.push("watch_conflicts");
+                }
+                if !snapshot.errors.is_empty() {
+                    notices.push("watch_errors");
+                }
+                Some(snapshot)
+            }
+            None => None,
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert("ready".to_owned(), json!(ws_up));
+        entry.insert("notices".to_owned(), json!(notices));
+        entry.insert("components".to_owned(), json!(report));
+        if let Some(w) = watch {
+            entry.insert("watch".to_owned(), json!(w));
+        }
+        workspaces.insert(name.clone(), Value::Object(entry));
     }
     let status = if all_up {
         StatusCode::OK
@@ -789,22 +826,34 @@ async fn workspace_readyz(
     };
     let report: ReadinessReport = st.readiness.probe().await;
     let up = report.all_up();
-    let notices = report.notices();
+    let mut notices = report.notices();
+    let watch = match local.watch_statuses.get(&workspace) {
+        Some(w) => {
+            let snapshot = w.read().await.clone();
+            if !snapshot.conflicts.is_empty() {
+                notices.push("watch_conflicts");
+            }
+            if !snapshot.errors.is_empty() {
+                notices.push("watch_errors");
+            }
+            Some(snapshot)
+        }
+        None => None,
+    };
     let status = if up {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        axum::Json(json!({
-            "ready": up,
-            "workspace": workspace,
-            "notices": notices,
-            "components": report,
-        })),
-    )
-        .into_response()
+    let mut body = serde_json::Map::new();
+    body.insert("ready".to_owned(), json!(up));
+    body.insert("workspace".to_owned(), json!(workspace));
+    body.insert("notices".to_owned(), json!(notices));
+    body.insert("components".to_owned(), json!(report));
+    if let Some(w) = watch {
+        body.insert("watch".to_owned(), json!(w));
+    }
+    (status, axum::Json(Value::Object(body))).into_response()
 }
 
 async fn default_mcp(

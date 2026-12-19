@@ -488,6 +488,7 @@ pub struct ServerHandle {
     shutdown_drain: std::time::Duration,
     metrics_join: Option<JoinHandle<()>>,
     evict_join: Option<JoinHandle<()>>,
+    watch_handles: Vec<crate::local_watch::WatcherHandle>,
     /// Telemetry guard. `Some` when this `serve()` call was the
     /// one that installed the global subscriber; `None` when a
     /// pre-existing subscriber (e.g. a test's) was already
@@ -528,14 +529,22 @@ impl ServerHandle {
             shutdown_drain,
             metrics_join,
             evict_join: Some(evict_join),
+            watch_handles: Vec::new(),
             _telemetry: telemetry,
         }
+    }
+
+    pub(crate) fn set_watch_handles(&mut self, handles: Vec<crate::local_watch::WatcherHandle>) {
+        self.watch_handles = handles;
     }
 
     /// Signal graceful shutdown on both listeners and await the
     /// server tasks. `Ok(())` on clean stop; cancelled join is
     /// silenced (tests often abort).
     pub async fn shutdown(mut self) {
+        for watcher in std::mem::take(&mut self.watch_handles) {
+            watcher.shutdown().await;
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -1045,6 +1054,7 @@ pub async fn serve(
         shutdown_drain: config.shutdown_drain,
         metrics_join,
         evict_join: Some(evict_join),
+        watch_handles: Vec::new(),
         _telemetry: telemetry_guard,
     })
 }

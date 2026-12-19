@@ -50,6 +50,7 @@ pub mod group_directory;
 mod health;
 mod live_dispatch;
 pub mod local_mode;
+pub mod local_watch;
 mod mcp;
 mod mirror_write;
 pub mod pack;
@@ -75,7 +76,9 @@ mod write_back_sql;
 mod ws;
 
 pub use config::{BootedServer, ConfigError, EscurelConfig};
-pub use health::{AlwaysReady, ReadinessProbe, ReadinessReport};
+pub use health::{
+    AlwaysReady, ReadinessProbe, ReadinessReport, WatchConflict, WatchError, WatchStatus,
+};
 pub use mcp::ToolProfile;
 pub use server::{
     AutonomyLintMode, DEFAULT_EVENT_CLAIM_BOOT_GRACE, DEFAULT_MAX_BODY_BYTES,

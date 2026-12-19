@@ -90,7 +90,9 @@ pub(crate) use tools_write::announce_captured;
 mod skill_improvement;
 mod tools_read;
 mod tools_write;
-pub(crate) use ingest::{IngestRequest, IngestUploadRequest, blob_get, ingest, ingest_upload};
+pub(crate) use ingest::{
+    IngestRequest, IngestUploadRequest, blob_get, ingest, ingest_local_bytes, ingest_upload,
+};
 pub use schema::ToolProfile;
 pub(crate) use schema::openapi_document;
 use schema::page_kind_str;
