@@ -1132,6 +1132,8 @@ impl std::fmt::Debug for EscurelConfig {
             mode,
             log_format,
             local_token_file,
+            local_config_path,
+            local_confirm_reembed,
             default_workspace,
             workspaces,
             fts_refresh,
@@ -1205,6 +1207,8 @@ impl std::fmt::Debug for EscurelConfig {
             .field("mode", mode)
             .field("log_format", log_format)
             .field("local_token_file", local_token_file)
+            .field("local_config_path", local_config_path)
+            .field("local_confirm_reembed", local_confirm_reembed)
             .field("default_workspace", default_workspace)
             .field("workspaces", workspaces)
             .field("fts_refresh", fts_refresh)
