@@ -34,7 +34,7 @@ escurel-server: the escurel knowledge-base gateway (single binary, 12-factor).
 
 USAGE
     escurel-server                  run the gateway (configured ONLY through the environment)
-    escurel-server --local [--config <path>]  run in local multi-workspace mode (`ESCUREL_MODE=local`)
+    escurel-server --local [--config <path>] [--confirm-reembed]  run in local multi-workspace mode (`ESCUREL_MODE=local`)
     escurel-server pack|info|unpack  self-packaging: fold a markdown corpus into a copy of this binary
     escurel-server --help | --version
     escurel-server --print-config-keys   print the generated environment table (docs/deploy/env.md)
@@ -95,6 +95,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut local_flag = false;
+    let mut confirm_reembed = false;
     let mut config_flag: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
@@ -116,6 +117,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--local" => {
                 local_flag = true;
+                i += 1;
+            }
+            "--confirm-reembed" => {
+                confirm_reembed = true;
                 i += 1;
             }
             "--config" => {
@@ -179,6 +184,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut config = EscurelConfig::from_source(&env_overlay)?;
+    // Local-mode resilience preflight (self-healing corrupted DuckDB +
+    // re-embed cost guard) strictly when `ESCUREL_MODE=local`.
+    let resolved_config_path =
+        escurel_server::config::EnvSource::get(&env_overlay, "ESCUREL_CONFIG")
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+    escurel_server::local_mode::preflight_local_workspaces(
+        &config,
+        resolved_config_path.as_deref(),
+        confirm_reembed,
+    )?;
     // Self-packaging seed (ADR-0011): if this binary carries an embedded
     // corpus and no explicit `ESCUREL_SEED_DIR` was given, extract it and
     // seed the tenant from it at boot (the existing, idempotent seed path).

@@ -17,8 +17,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
@@ -36,7 +36,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::config::{ConfigError, EnvSource};
+use crate::config::{ConfigError, EmbeddingProvider, EnvSource, EscurelConfig, RebuildIndexOnBoot};
 use crate::health::ReadinessReport;
 use crate::mcp::{IngestRequest, IngestUploadRequest, JsonRpcRequest};
 use crate::server::{
@@ -50,6 +50,390 @@ pub const DEFAULT_LOCAL_LISTEN_HTTP: &str = "127.0.0.1:8080";
 
 /// Default BM25 FTS refresh cadence (seconds) when `ESCUREL_MODE=local`.
 pub const DEFAULT_LOCAL_FTS_REFRESH_SECS: u64 = 2;
+
+/// Default chunk count threshold above which switching embedding models in
+/// `ESCUREL_MODE=local` requires `--confirm-reembed` (or `confirm_reembed = true`).
+pub const DEFAULT_REEMBED_CONFIRM_THRESHOLD: u64 = 100;
+
+/// Notice recorded when a corrupted local `escurel.duckdb` is automatically
+/// quarantined and rebuilt from canonical `markdown/` + `blobs/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorruptionRecoveryNotice {
+    pub notice: String,
+    pub quarantined_db: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantined_wal: Option<String>,
+    pub recovered_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmedReembedNotice {
+    workspace: String,
+    old_model: String,
+    new_model: String,
+    chunk_count: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LocalResilienceToml {
+    #[serde(default)]
+    embedding: LocalResilienceEmbeddingToml,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LocalResilienceEmbeddingToml {
+    reembed_confirm_threshold: Option<u64>,
+    confirm_reembed: Option<bool>,
+}
+
+static RECOVERY_NOTICES: OnceLock<Mutex<BTreeMap<String, CorruptionRecoveryNotice>>> =
+    OnceLock::new();
+static REEMBED_NOTICES: OnceLock<Mutex<Vec<ConfirmedReembedNotice>>> = OnceLock::new();
+
+fn recovery_notices_map() -> &'static Mutex<BTreeMap<String, CorruptionRecoveryNotice>> {
+    RECOVERY_NOTICES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn reembed_notices_list() -> &'static Mutex<Vec<ConfirmedReembedNotice>> {
+    REEMBED_NOTICES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_recovery_notice(workspace: &str, notice: CorruptionRecoveryNotice) {
+    if let Ok(mut map) = recovery_notices_map().lock() {
+        map.insert(workspace.to_owned(), notice);
+    }
+}
+
+fn take_recovery_notices() -> BTreeMap<String, CorruptionRecoveryNotice> {
+    recovery_notices_map()
+        .lock()
+        .map(|mut m| std::mem::take(&mut *m))
+        .unwrap_or_default()
+}
+
+fn record_reembed_notice(notice: ConfirmedReembedNotice) {
+    if let Ok(mut list) = reembed_notices_list().lock() {
+        list.push(notice);
+    }
+}
+
+fn take_reembed_notices() -> Vec<ConfirmedReembedNotice> {
+    reembed_notices_list()
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default()
+}
+
+fn is_server_lock_held(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join("server.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+fn is_duckdb_lock_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("conflicting lock is held") || lower.contains("could not set lock on file")
+}
+
+#[derive(Debug)]
+enum DuckdbInspection {
+    Healthy {
+        stored_model: Option<String>,
+        chunk_count: u64,
+    },
+    Corrupt(String),
+}
+
+fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigError> {
+    let meta = std::fs::metadata(db_path).map_err(|source| ConfigError::ReadFile {
+        path: db_path.display().to_string(),
+        source,
+    })?;
+    if meta.len() == 0 {
+        return Ok(DuckdbInspection::Corrupt(
+            "escurel.duckdb is 0 bytes (truncated)".to_owned(),
+        ));
+    }
+    let flags = escurel_index::Migrator::connection_config()?;
+    let conn = match duckdb::Connection::open_with_flags(db_path, flags) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_duckdb_lock_error(&msg) {
+                return Err(ConfigError::LocalLockHeld {
+                    path: db_path.display().to_string(),
+                    detail: msg,
+                });
+            }
+            return Ok(DuckdbInspection::Corrupt(msg));
+        }
+    };
+
+    if let Err(e) = escurel_index::Migrator::load_extensions(&conn) {
+        return Ok(DuckdbInspection::Corrupt(e.to_string()));
+    }
+
+    if let Err(e) = conn.query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0)) {
+        let msg = e.to_string();
+        if is_duckdb_lock_error(&msg) {
+            return Err(ConfigError::LocalLockHeld {
+                path: db_path.display().to_string(),
+                detail: msg,
+            });
+        }
+        return Ok(DuckdbInspection::Corrupt(msg));
+    }
+
+    let chunk_count: i64 = match conn.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0)) {
+        Ok(n) => n,
+        Err(e) => return Ok(DuckdbInspection::Corrupt(e.to_string())),
+    };
+
+    let stored_model: Option<String> = conn
+        .query_row("SELECT model_id FROM embedding_space LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .ok();
+
+    drop(conn);
+    Ok(DuckdbInspection::Healthy {
+        stored_model,
+        chunk_count: u64::try_from(chunk_count).unwrap_or(0),
+    })
+}
+
+fn unique_corrupt_stem(ws_dir: &Path, unix_ts: u64) -> PathBuf {
+    let base = ws_dir.join(format!("escurel.duckdb.corrupt.{unix_ts}"));
+    if !base.exists()
+        && !ws_dir
+            .join(format!("escurel.duckdb.corrupt.{unix_ts}.wal"))
+            .exists()
+    {
+        return base;
+    }
+    for seq in 1..10_000 {
+        let cand = ws_dir.join(format!("escurel.duckdb.corrupt.{unix_ts}.{seq}"));
+        let cand_wal = ws_dir.join(format!("escurel.duckdb.corrupt.{unix_ts}.{seq}.wal"));
+        if !cand.exists() && !cand_wal.exists() {
+            return cand;
+        }
+    }
+    base
+}
+
+fn quarantine_corrupt_duckdb(
+    ws_name: &str,
+    ws_dir: &Path,
+    db_path: &Path,
+    wal_path: &Path,
+    reason: &str,
+) -> Result<(), ConfigError> {
+    let unix_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let quarantine_db = unique_corrupt_stem(ws_dir, unix_ts);
+    std::fs::rename(db_path, &quarantine_db).map_err(|source| ConfigError::ReadFile {
+        path: db_path.display().to_string(),
+        source,
+    })?;
+
+    let quarantined_wal = if wal_path.exists() {
+        let wal_target = PathBuf::from(format!("{}.wal", quarantine_db.display()));
+        std::fs::rename(wal_path, &wal_target).map_err(|source| ConfigError::ReadFile {
+            path: wal_path.display().to_string(),
+            source,
+        })?;
+        Some(wal_target.display().to_string())
+    } else {
+        None
+    };
+
+    eprintln!(
+        "escurel-server: rebuilt_from_corruption: workspace `{ws_name}` DuckDB was corrupt ({reason}); \
+         quarantined to {} and rebuilding cleanly from canonical markdown/ and blobs/",
+        quarantine_db.display()
+    );
+
+    record_recovery_notice(
+        ws_name,
+        CorruptionRecoveryNotice {
+            notice: "rebuilt_from_corruption".to_owned(),
+            quarantined_db: quarantine_db.display().to_string(),
+            quarantined_wal,
+            recovered_at: chrono::Utc::now().to_rfc3339(),
+        },
+    );
+    Ok(())
+}
+
+fn configured_nonzero_model_id(config: &EscurelConfig) -> Option<String> {
+    let custom = config
+        .embedding_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    match config.embedding_provider {
+        EmbeddingProvider::Zero => None,
+        EmbeddingProvider::Gemini => {
+            let has_key = config
+                .gemini_api_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty());
+            has_key.then(|| custom.unwrap_or("gemini-embedding-001").to_owned())
+        }
+        EmbeddingProvider::OpenAi => Some(format!(
+            "openai:{}",
+            custom.unwrap_or("text-embedding-3-small")
+        )),
+        EmbeddingProvider::OpenRouter => Some(format!(
+            "openrouter:{}",
+            custom.unwrap_or("openai/text-embedding-3-small")
+        )),
+        EmbeddingProvider::Alibaba => {
+            Some(format!("alibaba:{}", custom.unwrap_or("text-embedding-v4")))
+        }
+        EmbeddingProvider::OpenAiCompatible => custom.map(|model| {
+            let host = config
+                .embedding_openai_base_url
+                .as_deref()
+                .and_then(|u| reqwest::Url::parse(u.trim()).ok())
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("openai-compatible@{host}:{model}")
+        }),
+        EmbeddingProvider::EmbeddingGemma => {
+            Some(custom.unwrap_or("BAAI/bge-base-en-v1.5").to_owned())
+        }
+    }
+}
+
+/// Preflight check executed strictly in `ESCUREL_MODE=local` before opening
+/// workspace DuckDB indexes:
+/// 1. Self-healing: if an existing `<workspace>/escurel.duckdb` fails to open
+///    due to corruption, quarantines it (and any `.wal`) to
+///    `escurel.duckdb.corrupt.<unix_ts>` so `SingleFileStore` rebuilds cleanly
+///    from canonical `markdown/` and `blobs/` and records `rebuilt_from_corruption`
+///    for `/w/<ws>/readyz`.
+/// 2. Re-embed cost guard: if an existing healthy DuckDB's stored embedding model
+///    differs from the configured non-zero provider/model AND its chunk count
+///    exceeds `[embedding] reembed_confirm_threshold` (default `100`), refuses
+///    boot unless `--confirm-reembed` (or `[embedding] confirm_reembed = true`)
+///    is set.
+pub fn preflight_local_workspaces(
+    config: &EscurelConfig,
+    config_path: Option<&Path>,
+    cli_confirm_reembed: bool,
+) -> Result<(), ConfigError> {
+    if config.mode != ServerMode::Local {
+        return Ok(());
+    }
+    if is_server_lock_held(&config.data_dir) {
+        // Another live instance holds server.lock; let `config.build()` emit `LocalLockHeld`
+        // without touching the running instance's DuckDB files.
+        return Ok(());
+    }
+
+    let resilience_toml = match config_path {
+        Some(path) if path.exists() => {
+            let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+                path: path.display().to_string(),
+                source,
+            })?;
+            toml::from_str::<LocalResilienceToml>(&raw).map_err(|source| {
+                ConfigError::ParseToml {
+                    path: path.display().to_string(),
+                    source,
+                }
+            })?
+        }
+        _ => LocalResilienceToml::default(),
+    };
+    let threshold = resilience_toml
+        .embedding
+        .reembed_confirm_threshold
+        .unwrap_or(DEFAULT_REEMBED_CONFIRM_THRESHOLD);
+    let confirm_reembed =
+        cli_confirm_reembed || resilience_toml.embedding.confirm_reembed.unwrap_or(false);
+    let target_model = configured_nonzero_model_id(config);
+
+    // Clear stale notices from any earlier in-process boot.
+    let _ = take_recovery_notices();
+    let _ = take_reembed_notices();
+
+    for ws in &config.workspaces {
+        let ws_dir = config.data_dir.join("workspaces").join(&ws.name);
+        let db_path = ws_dir.join("escurel.duckdb");
+        let wal_path = ws_dir.join("escurel.duckdb.wal");
+        if config.rebuild_index_on_boot == RebuildIndexOnBoot::Always {
+            continue;
+        }
+        if !db_path.exists() {
+            if wal_path.exists() {
+                let unix_ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let stem = unique_corrupt_stem(&ws_dir, unix_ts);
+                let wal_target = PathBuf::from(format!("{}.wal", stem.display()));
+                let _ = std::fs::rename(&wal_path, &wal_target);
+            }
+            continue;
+        }
+
+        match inspect_workspace_duckdb(&db_path)? {
+            DuckdbInspection::Corrupt(reason) => {
+                quarantine_corrupt_duckdb(&ws.name, &ws_dir, &db_path, &wal_path, &reason)?;
+            }
+            DuckdbInspection::Healthy {
+                stored_model,
+                chunk_count,
+            } => {
+                let Some(new_model) = target_model.as_deref() else {
+                    continue;
+                };
+                let old_model = stored_model.as_deref().unwrap_or("unknown");
+                if old_model == new_model || chunk_count <= threshold {
+                    continue;
+                }
+                if !confirm_reembed {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_MODEL",
+                        value: format!(
+                            "workspace `{}` stored model `{old_model}` differs from configured `{new_model}` across {chunk_count} chunks (threshold {threshold})",
+                            ws.name
+                        ),
+                        reason: "paid re-embedding blocked by cost guard; run `escurel up --confirm-reembed` (or `escurel-server --local --confirm-reembed`), or set `confirm_reembed = true` under `[embedding]` in config.toml",
+                    });
+                }
+                eprintln!(
+                    "escurel-server: re-embedding workspace `{}` from `{old_model}` to `{new_model}` ({chunk_count} chunks; confirmed)",
+                    ws.name
+                );
+                record_reembed_notice(ConfirmedReembedNotice {
+                    workspace: ws.name.clone(),
+                    old_model: old_model.to_owned(),
+                    new_model: new_model.to_owned(),
+                    chunk_count,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// Server execution mode (`ESCUREL_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -541,6 +925,7 @@ pub(crate) struct LocalServeConfig {
 struct LocalRouterState {
     workspaces: Arc<BTreeMap<String, AppState>>,
     watch_statuses: Arc<BTreeMap<String, crate::local_watch::SharedWatchStatus>>,
+    recovery_notices: Arc<BTreeMap<String, CorruptionRecoveryNotice>>,
     default_workspace: String,
     version: String,
 }
@@ -601,9 +986,31 @@ pub(crate) async fn serve_local(
         }
     }
 
+    let recovery_notices = take_recovery_notices();
+    for (ws_name, rec) in &recovery_notices {
+        tracing::warn!(
+            target: "escurel",
+            workspace = %ws_name,
+            quarantined_db = %rec.quarantined_db,
+            quarantined_wal = ?rec.quarantined_wal,
+            "rebuilt_from_corruption: quarantined corrupted local DuckDB and rebuilt cleanly from canonical markdown/ and blobs/"
+        );
+    }
+    for reembed in take_reembed_notices() {
+        tracing::info!(
+            target: "escurel",
+            workspace = %reembed.workspace,
+            old_model = %reembed.old_model,
+            new_model = %reembed.new_model,
+            chunk_count = reembed.chunk_count,
+            "confirmed re-embedding completed for workspace"
+        );
+    }
+
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
+        recovery_notices: Arc::new(recovery_notices),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
     };
@@ -784,6 +1191,10 @@ async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl I
         };
         let mut entry = serde_json::Map::new();
         entry.insert("ready".to_owned(), json!(ws_up));
+        if let Some(recovery) = local.recovery_notices.get(name) {
+            notices.push("rebuilt_from_corruption");
+            entry.insert("recovery".to_owned(), json!(recovery));
+        }
         entry.insert("notices".to_owned(), json!(notices));
         entry.insert("components".to_owned(), json!(report));
         if let Some(w) = watch {
@@ -848,6 +1259,10 @@ async fn workspace_readyz(
     let mut body = serde_json::Map::new();
     body.insert("ready".to_owned(), json!(up));
     body.insert("workspace".to_owned(), json!(workspace));
+    if let Some(recovery) = local.recovery_notices.get(&workspace) {
+        notices.push("rebuilt_from_corruption");
+        body.insert("recovery".to_owned(), json!(recovery));
+    }
     body.insert("notices".to_owned(), json!(notices));
     body.insert("components".to_owned(), json!(report));
     if let Some(w) = watch {

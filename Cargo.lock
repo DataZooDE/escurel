@@ -2611,6 +2611,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "duckdb",
  "escurel-admin",
@@ -2623,14 +2624,17 @@ dependencies = [
  "escurel-test-support",
  "escurel-tui",
  "escurel-types",
+ "flate2",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.8.23",
  "ulid",
+ "walkdir",
 ]
 
 [[package]]

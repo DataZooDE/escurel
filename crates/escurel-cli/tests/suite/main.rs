@@ -16,6 +16,7 @@
 //! `tests/suite.rs`. A test target's root file resolves `mod x;` against
 //! its *own* directory, so `tests/suite.rs` would look for `tests/x.rs`.
 
+mod backup_restore;
 mod cli_admin_e2e;
 mod cli_agent_token_e2e;
 mod cli_e2e;

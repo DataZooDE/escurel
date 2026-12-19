@@ -15,7 +15,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+tar = "0.4"
+walkdir = "2"
 # Single typed gateway abstraction. The CLI is pure presentation on top
 # of it — no hand-rolled transport, just the typed escurel-client.
 escurel-client = { path = "../escurel-client" }

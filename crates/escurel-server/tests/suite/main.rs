@@ -102,6 +102,7 @@ mod lineage_replies;
 mod list_lineage;
 mod list_skills_acl;
 mod local_mode;
+mod local_resilience;
 mod local_watch;
 mod mcp;
 mod mcp_admin_tools;

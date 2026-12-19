@@ -775,7 +775,10 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         | Command::Up(_)
         | Command::Down(_)
         | Command::Status
-        | Command::Doctor(_) => unreachable!("local lifecycle commands handled in main"),
+        | Command::Doctor(_)
+        | Command::Backup(_)
+        | Command::Restore(_)
+        | Command::Mirror(_) => unreachable!("local lifecycle commands handled in main"),
         Command::Admin(_) => unreachable!("admin handled by admin::run"),
         Command::Workflow(_) => unreachable!("workflow handled by workflow::run"),
         Command::Ui => unreachable!("ui handled by escurel_tui::run"),

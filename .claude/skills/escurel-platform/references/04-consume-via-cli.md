@@ -82,10 +82,13 @@ escurel workspace list
 escurel workspace add acme-team --pack project-memory [--sync-dir <path>]
 escurel workspace use acme-team
 escurel workspace remove acme-team [--purge]
-escurel up [--foreground]
+escurel up [--foreground] [--confirm-reembed]
 escurel status
 escurel doctor
 escurel down [--force]
+escurel backup [--workspace personal] [--out <dir>] [--keep 7]
+escurel restore <archive> [--workspace personal] [--force]
+escurel mirror login <onedrive|gdrive> [--workspace personal] [--folder <path>] [--client-id <id>] [--dry-run]
 
 # stdio MCP bridge & one-command client integration (`ESCUREL_MODE=local`)
 escurel mcp [--workspace personal] [--profile personal] [--autostart]   # JSON-RPC 2.0 MCP over stdin/stdout (auto-starts local server)
