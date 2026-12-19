@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: document
+summary: Uploaded PDF, Office, Markdown, or text file extracted and chunked for search.
 description: An uploaded PDF, Word, PowerPoint, Excel, Markdown, or plain-text file extracted and chunked for search.
 acl:
   read: [public]
@@ -18,6 +19,13 @@ backend:
     max_chars: 800
     overlap: 80
 optional_frontmatter: [title, source, project, about, author, tags]
+fields:
+  - {name: title, kind: string}
+  - {name: source, kind: string}
+  - {name: project, kind: link, to: project}
+  - {name: about, kind: link, to: [person, decision, note, project]}
+  - {name: author, kind: string}
+  - {name: tags, kind: string}
 ---
 
 # document

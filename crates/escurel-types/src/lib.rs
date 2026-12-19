@@ -60,6 +60,7 @@ pub mod service_role;
 mod session;
 // Namespaced: `escurel_types::skill_authority::AUTHORITY_KEYS` says whose keys they are.
 pub mod skill_authority;
+pub mod tool_profile;
 // Namespaced: `escurel_types::tools::is_known_tool` reads better than a flat helper.
 pub mod tools;
 // Namespaced: `escurel_types::webhook_signature::verify` names the scheme.
@@ -74,6 +75,7 @@ pub use drafts::*;
 pub use events::*;
 pub use pack::*;
 pub use session::*;
+pub use tool_profile::ToolProfile;
 pub use workflow::*;
 
 pub mod skill_improvement;

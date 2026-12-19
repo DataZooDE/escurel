@@ -6,10 +6,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use escurel_types::ToolProfile;
 use serde_json::{Map, Value, json};
 
 use crate::local::{self, non_empty_env};
-use crate::mcp_stdio::ProfileArg;
+use crate::mcp_stdio::profile_value_parser;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_vsix.rs"));
 
@@ -44,8 +45,8 @@ pub struct ClaudeCodeArgs {
     #[arg(long, value_enum, default_value_t = ClaudeScope::User)]
     pub scope: ClaudeScope,
     /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
-    #[arg(long, value_enum, default_value_t = ProfileArg::Personal)]
-    pub profile: ProfileArg,
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
     /// Preview changes without modifying any files.
     #[arg(long)]
     pub dry_run: bool,
@@ -66,8 +67,8 @@ pub struct ClaudeCodeArgs {
 #[derive(Args, Debug)]
 pub struct ClaudeDesktopArgs {
     /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
-    #[arg(long, value_enum, default_value_t = ProfileArg::Personal)]
-    pub profile: ProfileArg,
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
     /// Override path to `claude_desktop_config.json`.
     #[arg(long)]
     pub config_path: Option<PathBuf>,

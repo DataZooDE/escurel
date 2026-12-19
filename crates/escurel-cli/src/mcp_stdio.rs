@@ -14,37 +14,25 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, ValueEnum};
+use clap::Args;
+use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use escurel_types::ToolProfile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::local::{self, UpArgs};
 
-/// MCP tool-surface profile (`ESCUREL_MCP_TOOL_PROFILE` / `?profile=`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ProfileArg {
-    Personal,
-    Knowledge,
-    Agent,
-    Full,
-}
-
-impl ProfileArg {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Personal => "personal",
-            Self::Knowledge => "knowledge",
-            Self::Agent => "agent",
-            Self::Full => "full",
-        }
-    }
+/// Clap value parser for [`ToolProfile`], keeping exact `possible_values` help/validation
+/// without duplicating the enum in `escurel-cli`.
+pub(crate) fn profile_value_parser() -> impl clap::builder::TypedValueParser<Value = ToolProfile> {
+    PossibleValuesParser::new(ToolProfile::ALL_NAMES).try_map(|s| ToolProfile::parse(&s))
 }
 
 #[derive(Args, Debug)]
 pub struct McpArgs {
     /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
-    #[arg(long, value_enum, default_value_t = ProfileArg::Personal)]
-    pub profile: ProfileArg,
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
     /// Automatically start `escurel-server --local` if not already running.
     #[arg(
         long,
@@ -71,7 +59,7 @@ impl McpArgs {
 pub fn build_mcp_endpoint_url(
     base_url: &str,
     workspace: Option<&str>,
-    profile: ProfileArg,
+    profile: ToolProfile,
 ) -> String {
     let base = base_url.trim_end_matches('/');
     match workspace {
@@ -355,7 +343,7 @@ mod tests {
         assert_eq!(bare.workspace.as_deref(), Some("personal"));
         let TestSub::Mcp(a) = bare.cmd;
         assert!(a.should_autostart());
-        assert_eq!(a.profile, ProfileArg::Personal);
+        assert_eq!(a.profile, ToolProfile::Personal);
 
         let disabled = TestCli::try_parse_from(["escurel", "mcp", "--autostart=false"]).unwrap();
         let TestSub::Mcp(b) = disabled.cmd;
@@ -372,12 +360,12 @@ mod tests {
             build_mcp_endpoint_url(
                 "http://127.0.0.1:8080/",
                 Some("acme-team"),
-                ProfileArg::Personal
+                ToolProfile::Personal
             ),
             "http://127.0.0.1:8080/w/acme-team/mcp?profile=personal"
         );
         assert_eq!(
-            build_mcp_endpoint_url("http://127.0.0.1:8080", None, ProfileArg::Knowledge),
+            build_mcp_endpoint_url("http://127.0.0.1:8080", None, ToolProfile::Knowledge),
             "http://127.0.0.1:8080/mcp?profile=knowledge"
         );
     }

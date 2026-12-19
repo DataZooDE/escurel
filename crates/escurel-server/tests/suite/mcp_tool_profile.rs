@@ -4,10 +4,12 @@
 //! DOCX/PDF bytes via `ingest_upload` — no mocks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use escurel_quota::{QuotaConfig, QuotaManager};
 use escurel_server::config::ConfigError;
 use escurel_server::{EscurelConfig, ToolProfile};
 use escurel_test_support::{AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role};
@@ -161,7 +163,9 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
         "X-Escurel-Profile: personal tools/list JSON must be < 8192 bytes, got {h_bytes} bytes"
     );
 
-    // Each personal tool keeps valid MCP metadata + inputSchema.
+    // Each personal tool keeps valid MCP metadata + inputSchema, AND retains
+    // call-critical parameter descriptions while staying strictly < 8192 bytes.
+    let mut by_name: HashMap<String, Value> = HashMap::new();
     for t in personal_q["result"]["tools"].as_array().unwrap() {
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
         assert!(t["inputSchema"].is_object());
@@ -173,7 +177,69 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
             ),
             "missing execution label on {t}"
         );
+        by_name.insert(t["name"].as_str().unwrap().to_owned(), t.clone());
     }
+    for (tool, param) in [
+        ("update_page", "page_id"),
+        ("update_page", "base_sha256"),
+        ("search", "q"),
+        ("search", "queries"),
+        ("list_instances", "cursor"),
+        ("list_instances", "skill_id"),
+        ("expand", "page_id"),
+        ("expand", "full"),
+        ("ingest_upload", "content_type"),
+        ("ingest_upload", "bytes_b64"),
+        ("ingest_upload", "event_id"),
+        ("resolve", "wikilink"),
+        ("neighbours", "page_id"),
+        ("neighbours", "direction"),
+        ("delete_page", "page_id"),
+        ("provenance_ancestry", "page_id"),
+    ] {
+        let desc = by_name[tool]["inputSchema"]["properties"][param]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !desc.is_empty(),
+            "personal profile must retain call-critical description for `{tool}.{param}`"
+        );
+    }
+    assert!(
+        by_name["update_page"]["inputSchema"]["properties"]["page_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("markdown/instances/"),
+        "update_page.page_id description must document path format"
+    );
+    // Compact descriptions stay ontology-neutral (`search`) and surface write/review hints (`update_page`),
+    // while schema structural constraints (`required`, `enum`, `minimum`/`maximum`) survive compaction.
+    let search_desc = by_name["search"]["description"].as_str().unwrap();
+    assert!(
+        !search_desc.contains("notes, projects, decisions"),
+        "compact search description must stay ontology-neutral: {search_desc}"
+    );
+    let update_desc = by_name["update_page"]["description"].as_str().unwrap();
+    assert!(
+        update_desc.contains("held_for_review") && update_desc.contains("kind: instance"),
+        "compact update_page description must mention frontmatter + held_for_review: {update_desc}"
+    );
+    assert_eq!(
+        by_name["update_page"]["inputSchema"]["required"],
+        json!(["page_id", "content"])
+    );
+    assert_eq!(
+        by_name["neighbours"]["inputSchema"]["properties"]["direction"]["enum"],
+        json!(["in", "out", "both"])
+    );
+    assert_eq!(
+        by_name["search"]["inputSchema"]["properties"]["k"]["maximum"],
+        json!(1000)
+    );
+    assert_eq!(
+        by_name["list_instances"]["inputSchema"]["properties"]["limit"]["minimum"],
+        json!(1)
+    );
 
     p.shutdown().await;
 }
@@ -441,7 +507,7 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
         "{w_person}"
     );
 
-    let project_md = "---\nkind: instance\nskill: project\nid: atlas-kb\ntitle: Atlas Knowledge Base\nstatus: active\nowner: [[person::anna-schmidt]]\n---\n# Atlas Knowledge Base\n\nKonsolidierung technischer Notizen, Architekturentscheidungen und Quartalsberichte.\n";
+    let project_md = "---\nkind: instance\nskill: project\nid: atlas-kb\ntitle: Atlas Knowledge Base\nstatus: active\nowner: \"[[person::anna-schmidt]]\"\n---\n# Atlas Knowledge Base\n\nKonsolidierung technischer Notizen, Architekturentscheidungen und Quartalsberichte.\n";
     let w_proj = tools_call(
         &personal_url,
         Some(&agent),
@@ -524,7 +590,7 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
 
     // 4. Author a bilingual note initially, then search -> expand -> update_page -> neighbours under profile=personal.
     let note_page_id = "markdown/instances/note/architektur-notiz.md";
-    let note_v1 = "---\nkind: instance\nskill: note\nid: architektur-notiz\ntitle: Architektur-Notiz zur Wissenssuche\nproject: [[project::atlas-kb]]\n---\n# Architektur-Notiz\n\nWir verwenden das Schluesselwort klangfarbenmelodie als eindeutigen Anker fuer unsere mehrsprachige Notizsuche.\n";
+    let note_v1 = "---\nkind: instance\nskill: note\nid: architektur-notiz\ntitle: Architektur-Notiz zur Wissenssuche\nproject: \"[[project::atlas-kb]]\"\n---\n# Architektur-Notiz\n\nWir verwenden die Begriffe Geschäftsführung, Prüfung und Maßnahme für unsere mehrsprachige Notizsuche.\n";
     let w_note1 = tools_call(
         &personal_url,
         Some(&agent),
@@ -547,7 +613,7 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
             Some(&agent),
             None,
             "search",
-            json!({ "q": "klangfarbenmelodie", "k": 5 }),
+            json!({ "q": "Geschäftsführung Maßnahme", "k": 5 }),
         )
         .await;
         let hits = s["result"]["structuredContent"]["hits"]
@@ -626,7 +692,7 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
         .strip_suffix(".md")
         .unwrap();
     let note_v2 = format!(
-        "---\nkind: instance\nskill: note\nid: architektur-notiz\ntitle: Architektur-Notiz zur Wissenssuche\nproject: [[project::atlas-kb]]\nabout: [[person::anna-schmidt]]\n---\n# Architektur-Notiz\n\nAktualisierte Notiz mit Verweisen auf [[document::{docx_slug}]] und [[document::{pdf_slug}]].\n"
+        "---\nkind: instance\nskill: note\nid: architektur-notiz\ntitle: Architektur-Notiz zur Wissenssuche\nproject: \"[[project::atlas-kb]]\"\nabout: \"[[person::anna-schmidt]]\"\n---\n# Architektur-Notiz\n\nAktualisierte Notiz mit Verweisen auf [[document::{docx_slug}]] und [[document::{pdf_slug}]].\n"
     );
     let w_note2 = tools_call(
         &personal_url,
@@ -700,7 +766,7 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
     );
 
     let decision_page_id = "markdown/instances/decision/use-personal-profile.md";
-    let decision_md = "---\nkind: instance\nskill: decision\nid: use-personal-profile\nat: 2026-12-19\ntitle: Use personal MCP profile by default\nstatus: active\ndecided_by: [[person::anna-schmidt]]\nproject: [[project::atlas-kb]]\njustified_by: [[note::architektur-notiz]]\n---\n# Decision\n\nAdopt the 10-tool personal profile to reduce per-turn schema overhead.\n";
+    let decision_md = "---\nkind: instance\nskill: decision\nid: use-personal-profile\nat: 2026-12-19\ntitle: Use personal MCP profile by default\nstatus: active\ndecided_by: \"[[person::anna-schmidt]]\"\nproject: \"[[project::atlas-kb]]\"\njustified_by: \"[[note::architektur-notiz]]\"\n---\n# Decision\n\nAdopt the 10-tool personal profile to reduce per-turn schema overhead.\n";
     let w_dec = tools_call(
         &personal_url,
         Some(&agent),
@@ -771,4 +837,416 @@ async fn personal_kb_starter_pack_end_to_end_under_personal_profile() {
     );
 
     p.shutdown().await;
+}
+
+#[tokio::test]
+async fn search_schema_and_handler_reject_invalid_k_and_simultaneous_q_queries() {
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
+        ..Default::default()
+    })
+    .await;
+    let agent = p.mint_token(TENANT, Role::Agent);
+
+    let list = tools_list(
+        &format!("{}?profile=personal", p.mcp_url()),
+        Some(&agent),
+        None,
+    )
+    .await;
+    let search_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search")
+        .expect("search in personal profile");
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["queries"]["maxItems"],
+        json!(8),
+        "search.queries schema must declare maxItems: 8: {search_tool}"
+    );
+
+    // k: 1001 exceeds schema maximum: 1000 and must be refused cleanly.
+    let too_big_k = tools_call(
+        &p.mcp_url(),
+        Some(&agent),
+        None,
+        "search",
+        json!({ "q": "test", "k": 1001 }),
+    )
+    .await;
+    assert!(
+        too_big_k.get("error").is_some() || too_big_k["result"]["isError"] == json!(true),
+        "search with k=1001 must be rejected: {too_big_k}"
+    );
+
+    // Simultaneous non-empty q and queries must be rejected instead of silently picking queries.
+    let both = tools_call(
+        &p.mcp_url(),
+        Some(&agent),
+        None,
+        "search",
+        json!({ "q": "alpha", "queries": ["beta"] }),
+    )
+    .await;
+    assert_eq!(
+        both["error"]["code"].as_i64(),
+        Some(-32602),
+        "search with both q and queries must reject with -32602: {both}"
+    );
+
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn out_of_profile_call_does_not_burn_tenant_quota() {
+    let quota = Arc::new(QuotaManager::new(QuotaConfig {
+        queries_per_minute: 1,
+        writes_per_minute: 1,
+        embeds_per_minute: 10,
+        concurrent_sessions: 16,
+        max_blob_bytes: 1024 * 1024,
+    }));
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
+        config_overrides: ConfigOverrides {
+            quota: Some(quota),
+            ..Default::default()
+        },
+    })
+    .await;
+    let agent = p.mint_token(TENANT, Role::Agent);
+    let personal_url = format!("{}?profile=personal", p.mcp_url());
+
+    // Blocked agent-scope tools (that would otherwise debit queries/writes) must be
+    // rejected at the profile gate BEFORE quota consumption.
+    for (tool, args) in [
+        (
+            "validate",
+            json!({ "content": "---\nkind: skill\nid: x\ndescription: x\n---\n" }),
+        ),
+        ("list_events", json!({})),
+        ("run_stored_query", json!({ "query_id": "missing" })),
+        ("capture_event", json!({ "kind": "note", "payload": {} })),
+    ] {
+        let resp = tools_call(&personal_url, Some(&agent), None, tool, args).await;
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32001),
+            "`{tool}` must be blocked under ?profile=personal: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["data"]["code"], "profile_restricted",
+            "{resp}"
+        );
+    }
+
+    // The 1-query/min budget must still be completely untouched for list_skills.
+    let ok = tools_call(&personal_url, Some(&agent), None, "list_skills", json!({})).await;
+    assert!(
+        ok.get("error").is_none() && ok["result"]["isError"] == json!(false),
+        "allowed list_skills must succeed after blocked out-of-profile calls: {ok}"
+    );
+
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
+        ..Default::default()
+    })
+    .await;
+    let admin = p.mint_token(TENANT, Role::Admin);
+
+    // Aliases under ?profile=personal: both run_stored_query (-> query_instance) and
+    // list_tenants (-> tenant_list) are refused with profile_restricted.
+    let personal_url = format!("{}?profile=personal", p.mcp_url());
+    for (alias, args) in [
+        ("run_stored_query", json!({ "query_id": "x" })),
+        ("list_tenants", json!({})),
+    ] {
+        let resp = tools_call(&personal_url, Some(&admin), None, alias, args).await;
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32001),
+            "alias `{alias}` under ?profile=personal must be refused: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["data"]["code"], "profile_restricted",
+            "{resp}"
+        );
+    }
+
+    // Aliases under ?profile=knowledge: run_stored_query (-> query_instance) is allowed by
+    // profile (may fail downstream as missing query, never profile_restricted), whereas
+    // list_tenants (-> tenant_list) is refused by profile.
+    let knowledge_url = format!("{}?profile=knowledge", p.mcp_url());
+    let rq = tools_call(
+        &knowledge_url,
+        Some(&admin),
+        None,
+        "run_stored_query",
+        json!({ "query_id": "missing" }),
+    )
+    .await;
+    assert_ne!(
+        rq["error"]["data"]["code"], "profile_restricted",
+        "run_stored_query alias must pass profile=knowledge gate: {rq}"
+    );
+    let lt = tools_call(
+        &knowledge_url,
+        Some(&admin),
+        None,
+        "list_tenants",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        lt["error"]["data"]["code"], "profile_restricted",
+        "list_tenants alias must be refused under ?profile=knowledge: {lt}"
+    );
+
+    // Mixed-case & padded/URL-encoded whitespace parse cleanly; empty/whitespace-only fail closed with -32602.
+    let mixed = tools_list(
+        &format!("{}?profile=%20PeRsOnAl%20", p.mcp_url()),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(tool_names(&mixed).len(), 10);
+    let header_ws = tools_list(
+        &p.mcp_url(),
+        Some(&admin),
+        Some(("X-Escurel-Profile", "  KnOwLeDgE  ")),
+    )
+    .await;
+    assert_eq!(tool_names(&header_ws).len(), 15);
+
+    for bad_url in [
+        format!("{}?profile=", p.mcp_url()),
+        format!("{}?profile=%20%20", p.mcp_url()),
+        format!("{}?profile", p.mcp_url()),
+    ] {
+        let resp = tools_list(&bad_url, Some(&admin), None).await;
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32602),
+            "empty/whitespace `{bad_url}` must fail closed with -32602: {resp}"
+        );
+    }
+    let bad_hdr = tools_list(
+        &p.mcp_url(),
+        Some(&admin),
+        Some(("X-Escurel-Profile", "   ")),
+    )
+    .await;
+    assert_eq!(
+        bad_hdr["error"]["code"].as_i64(),
+        Some(-32602),
+        "empty X-Escurel-Profile header must fail closed with -32602: {bad_hdr}"
+    );
+    p.shutdown().await;
+
+    // Server baseline = Knowledge cannot be widened via ?profile=full or agent.
+    let pk = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
+        config_overrides: ConfigOverrides {
+            mcp_tool_profile: Some(ToolProfile::Knowledge),
+            ..Default::default()
+        },
+    })
+    .await;
+    let admin_k = pk.mint_token(TENANT, Role::Admin);
+    let k_list = tools_list(
+        &format!("{}?profile=full", pk.mcp_url()),
+        Some(&admin_k),
+        Some(("X-Escurel-Profile", "agent")),
+    )
+    .await;
+    assert_eq!(tool_names(&k_list).len(), 15);
+    let k_refused = tools_call(
+        &format!("{}?profile=full", pk.mcp_url()),
+        Some(&admin_k),
+        None,
+        "create_draft",
+        json!({}),
+    )
+    .await;
+    assert_eq!(k_refused["error"]["data"]["code"], "profile_restricted");
+    pk.shutdown().await;
+
+    // Server baseline = Agent cannot be widened via ?profile=full.
+    let pa = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(FixtureBuilder::new().tenant(TENANT).done()),
+        config_overrides: ConfigOverrides {
+            mcp_tool_profile: Some(ToolProfile::Agent),
+            ..Default::default()
+        },
+    })
+    .await;
+    let admin_a = pa.mint_token(TENANT, Role::Admin);
+    let a_list = tools_list(
+        &format!("{}?profile=full", pa.mcp_url()),
+        Some(&admin_a),
+        None,
+    )
+    .await;
+    for t in a_list["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["scope"], "agent", "agent baseline must omit admin: {t}");
+    }
+    let a_refused = tools_call(
+        &format!("{}?profile=full", pa.mcp_url()),
+        Some(&admin_a),
+        None,
+        "tenant_list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(a_refused["error"]["data"]["code"], "profile_restricted");
+    pa.shutdown().await;
+}
+
+#[tokio::test]
+async fn personal_kb_skills_declare_structured_fields_and_validate_cleanly_bilingual() {
+    let mut fx = FixtureBuilder::new().tenant(TENANT);
+    for (id, md) in KB_SKILLS {
+        fx = fx.skill(id, *md);
+    }
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(fx.done()),
+        ..Default::default()
+    })
+    .await;
+    let admin = p.mint_token(TENANT, Role::Admin);
+
+    // 1. All 5 skills expose non-empty structured `fields` via `list_skills`.
+    let skills_resp = tools_call(&p.mcp_url(), Some(&admin), None, "list_skills", json!({})).await;
+    let skills = skills_resp["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("skills array");
+    for id in ["note", "project", "decision", "person", "document"] {
+        let skill = skills
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap_or_else(|| panic!("missing skill {id}"));
+        let fields = skill["fields"]
+            .as_array()
+            .unwrap_or_else(|| panic!("skill {id} missing fields array: {skill}"));
+        assert!(
+            !fields.is_empty(),
+            "skill `{id}` must declare structured `fields:` block: {skill}"
+        );
+    }
+
+    // 2. Seed realistic person + project, then validate all 5 skills + German (äöüß) & English
+    //    instances with 0 errors and 0 warnings (specifically 0 frontmatter_wikilink_unquoted).
+    let person_md = "---\nkind: instance\nskill: person\nid: dr-mueller\nname: Dr. Clara Müller\nrole: Geschäftsführung\norg: Prüfungsbüro Süd\n---\n# Dr. Clara Müller\n\nVerantwortlich für Qualitätssicherung und Maßnahmenplanung.\n";
+    let w_person = tools_call(
+        &p.mcp_url(),
+        Some(&admin),
+        None,
+        "update_page",
+        json!({ "page_id": "markdown/instances/person/dr-mueller.md", "content": person_md }),
+    )
+    .await;
+    assert_eq!(
+        w_person["result"]["structuredContent"]["ok"], true,
+        "{w_person}"
+    );
+
+    let project_md = "---\nkind: instance\nskill: project\nid: pruefung-2026\ntitle: Prüfung der Maßnahme 2026\nstatus: active\nat: 2026-12-01\nowner: \"[[person::dr-mueller]]\"\n---\n# Prüfung der Maßnahme 2026\n\nDokumentation für die Geschäftsführung.\n";
+    let w_proj = tools_call(
+        &p.mcp_url(),
+        Some(&admin),
+        None,
+        "update_page",
+        json!({ "page_id": "markdown/instances/project/pruefung-2026.md", "content": project_md }),
+    )
+    .await;
+    assert_eq!(
+        w_proj["result"]["structuredContent"]["ok"], true,
+        "{w_proj}"
+    );
+
+    let note_md = "---\nkind: instance\nskill: note\nid: massnahme-protokoll\ntitle: Maßnahmen-Protokoll Straße & Bürogebäude\nat: 2026-12-19\nproject: \"[[project::pruefung-2026]]\"\nabout: \"[[person::dr-mueller]]\"\n---\n# Maßnahmen-Protokoll\n\nAbstimmung mit der Geschäftsführung über die Prüfung.\n";
+    let decision_md = "---\nkind: instance\nskill: decision\nid: pruefstandard-uebernehmen\nat: 2026-12-19\ntitle: Adopt unified Prüfkatalog\nstatus: active\ndecided_by: \"[[person::dr-mueller]]\"\nproject: \"[[project::pruefung-2026]]\"\n---\n# Decision\n\nUse one bilingual review standard.\n";
+    let document_md = "---\nkind: instance\nskill: document\nid: quartalsbericht-de\ntitle: Quartalsbericht Geschäftsführung\nproject: \"[[project::pruefung-2026]]\"\n---\n# Quartalsbericht\n\nZusammenfassung der Prüfung.\n";
+
+    for (label, content) in [
+        ("skill:note", kb_skill_md!("note.md")),
+        ("skill:project", kb_skill_md!("project.md")),
+        ("skill:decision", kb_skill_md!("decision.md")),
+        ("skill:person", kb_skill_md!("person.md")),
+        ("skill:document", kb_skill_md!("document.md")),
+        ("instance:person", person_md),
+        ("instance:project", project_md),
+        ("instance:note", note_md),
+        ("instance:decision", decision_md),
+        ("instance:document", document_md),
+    ] {
+        let val = tools_call(
+            &p.mcp_url(),
+            Some(&admin),
+            None,
+            "validate",
+            json!({ "content": content }),
+        )
+        .await;
+        let sc = &val["result"]["structuredContent"];
+        assert_eq!(sc["ok"], true, "{label} validate ok=false: {val}");
+        let issues = sc["issues"].as_array().expect("issues array");
+        assert!(
+            issues.is_empty(),
+            "{label} validate must emit 0 errors and 0 warnings, got: {issues:?}"
+        );
+    }
+
+    // 3. Check README quickstart coverage & quoted frontmatter examples in project/decision skills.
+    let readme = include_str!("../../../../examples/personal-kb/README.md");
+    for needle in [
+        "escurel init --pack personal-kb",
+        "escurel up",
+        "escurel connect",
+        "escurel ingest",
+        "autonomy: review",
+        "acl:",
+    ] {
+        assert!(
+            readme.contains(needle),
+            "examples/personal-kb/README.md must document `{needle}`"
+        );
+    }
+    assert!(
+        kb_skill_md!("project.md").contains("\"[[project::<id>]]\""),
+        "examples/personal-kb/skills/project.md must quote frontmatter wikilink example"
+    );
+    assert!(
+        kb_skill_md!("decision.md").contains("\"[[decision::*]]\""),
+        "examples/personal-kb/skills/decision.md must quote frontmatter wikilink example"
+    );
+
+    p.shutdown().await;
+}
+
+#[test]
+fn tool_profile_ord_and_parsing_invariants() {
+    assert!(ToolProfile::Personal < ToolProfile::Knowledge);
+    assert!(ToolProfile::Knowledge < ToolProfile::Agent);
+    assert!(ToolProfile::Agent < ToolProfile::Full);
+    assert_eq!(ToolProfile::parse("PERSONAL"), Ok(ToolProfile::Personal));
+    assert_eq!(
+        ToolProfile::parse("  knowledge "),
+        Ok(ToolProfile::Knowledge)
+    );
+    assert!(ToolProfile::parse("").is_err());
+    assert!(ToolProfile::parse("   ").is_err());
+    assert!(ToolProfile::parse("unknown").is_err());
 }
