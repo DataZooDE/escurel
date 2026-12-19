@@ -638,3 +638,161 @@ fn mirror_login_writes_peer_sync_config_and_supports_dry_run() {
     let status = cli.run_json(&["status"]);
     assert_eq!(status["default_workspace"], "personal");
 }
+
+#[test]
+fn backup_manifest_checks_workspace_and_restore_preserves_healthy_duckdb_drafts_and_secrets_md() {
+    let cli = IsolatedCli::new();
+    let backup_dir = cli._root.path().join("backups");
+
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    cli.run_json(&["up"]);
+    cli.run_with_stdin(
+        &[
+            "--workspace",
+            "personal",
+            "page",
+            "update",
+            "markdown/skills/note.md",
+        ],
+        "---\nkind: skill\nid: note\ndescription: Note.\nrequired_frontmatter: [id, title]\n---\n# note\n",
+    );
+    cli.run_with_stdin(
+        &[
+            "--workspace",
+            "personal",
+            "page",
+            "update",
+            "markdown/instances/note/secrets-management.md",
+        ],
+        "---\nkind: instance\nskill: note\nid: secrets-management\ntitle: Secrets Management\n---\n# Secrets Management\n\nRotate bearer tokens regularly.\n",
+    );
+    cli.run_json(&["down"]);
+
+    let backup_out = cli.run_json(&[
+        "backup",
+        "--workspace",
+        "personal",
+        "--out",
+        backup_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(backup_out["scope"], "canonical_corpus");
+    let archive = PathBuf::from(backup_out["archive"].as_str().unwrap());
+    let entries = list_tar_gz_entries(&archive);
+    assert!(
+        entries.contains("manifest.json"),
+        "backup archive must include manifest.json: {entries:?}"
+    );
+    assert!(
+        entries.contains("markdown/instances/note/secrets-management.md"),
+        "secrets-management.md must be archived: {entries:?}"
+    );
+
+    // Mismatched target workspace without --force must refuse.
+    let mismatch = cli.cmd(&["restore", archive.to_str().unwrap(), "--workspace", "work"]);
+    assert!(
+        !mismatch.status.success(),
+        "restore into mismatched workspace without --force must be refused"
+    );
+    let mismatch_err = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_err.contains("personal") && mismatch_err.contains("work"),
+        "expected workspace mismatch message, got: {mismatch_err}"
+    );
+
+    // Insert non-derived canonical rows into the healthy `escurel.duckdb` (`drafts` + `external_credentials`),
+    // and wipe the restored page from markdown/ to verify scoped rebuild restores it while keeping DB rows.
+    let db_path = cli.workspace_dir("personal").join("escurel.duckdb");
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO drafts (draft_id, target_page_id, content, content_sha256) \
+             VALUES ('draft-keep-1', 'markdown/instances/note/secrets-management.md', 'draft body', 'sha-abc'); \
+             INSERT INTO external_credentials (name, connector, secret) \
+             VALUES ('cred-keep-1', 'postgres', 'postgres://user:pass@localhost/db');",
+        )
+        .unwrap();
+    }
+    let notes_md = cli
+        .workspace_dir("personal")
+        .join("tenants/personal/markdown/instances/note/secrets-management.md");
+    std::fs::remove_file(&notes_md).unwrap();
+
+    let restore_out = cli.run_json(&[
+        "restore",
+        archive.to_str().unwrap(),
+        "--workspace",
+        "personal",
+        "--force",
+    ]);
+    assert_eq!(restore_out["scope"], "canonical_corpus");
+    assert_eq!(restore_out["preserved_db"], true);
+    assert_eq!(restore_out["rebuild_corpus_marker"], true);
+    assert_eq!(restore_out["dropped_stale_db"], false);
+    assert!(db_path.exists(), "healthy escurel.duckdb must be preserved");
+    assert!(
+        cli.workspace_dir("personal")
+            .join(".rebuild-corpus-on-boot")
+            .exists(),
+        ".rebuild-corpus-on-boot marker must be written"
+    );
+    assert!(notes_md.exists(), "secrets-management.md must be restored");
+
+    // Reboot `escurel up`: scoped rebuild must make restored page searchable while preserving drafts & credentials!
+    cli.run_json(&["up"]);
+    let mut found = false;
+    for _ in 0..30 {
+        let res = cli.run_json(&[
+            "--workspace",
+            "personal",
+            "search",
+            "Rotate bearer tokens",
+            "--k",
+            "10",
+        ]);
+        if res["hits"].as_array().is_some_and(|hits| {
+            hits.iter().any(|h| {
+                h["page_id"].as_str() == Some("markdown/instances/note/secrets-management.md")
+            })
+        }) {
+            found = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        found,
+        "restored secrets-management.md must be searchable after scoped rebuild"
+    );
+    cli.run_json(&["down"]);
+
+    let conn = duckdb::Connection::open(&db_path).unwrap();
+    let draft_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM drafts WHERE draft_id = 'draft-keep-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cred_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM external_credentials WHERE name = 'cred-keep-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(draft_count, 1, "drafts row must survive restore + reboot");
+    assert_eq!(
+        cred_count, 1,
+        "external_credentials row must survive restore + reboot"
+    );
+}

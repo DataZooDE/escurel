@@ -80,6 +80,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("unpack") => return cmd_unpack(&args[2..]),
         Some("lake-upgrade") => return cmd_lake_upgrade(&args[2..]).await,
         Some("events-copy") => return cmd_events_copy(&args[2..]).await,
+        Some("inspect-db") => return cmd_inspect_db(&args[2..]),
         Some("store-check") => {
             let (code, line) =
                 escurel_server::store_check::run(&args[2..], &escurel_server::config::OsEnv).await;
@@ -184,17 +185,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut config = EscurelConfig::from_source(&env_overlay)?;
-    // Local-mode resilience preflight (self-healing corrupted DuckDB +
-    // re-embed cost guard) strictly when `ESCUREL_MODE=local`.
-    let resolved_config_path =
-        escurel_server::config::EnvSource::get(&env_overlay, "ESCUREL_CONFIG")
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from);
-    escurel_server::local_mode::preflight_local_workspaces(
-        &config,
-        resolved_config_path.as_deref(),
-        confirm_reembed,
-    )?;
+    config.local_confirm_reembed = confirm_reembed;
     // Self-packaging seed (ADR-0011): if this binary carries an embedded
     // corpus and no explicit `ESCUREL_SEED_DIR` was given, extract it and
     // seed the tenant from it at boot (the existing, idempotent seed path).
@@ -213,7 +204,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // structured log line is emitted from there. Surface the bound
     // addresses for operator visibility once we're up.
     let booted = config.build().await?;
-    let handle = booted.handle;
+    let mut handle = booted.handle;
     let refresh_handle = booted.refresh_handle;
     let publish_handle = booted.publish_handle;
     // The single-writer lease (#371) and local server.lock must outlive
@@ -235,7 +226,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // a tracing subscriber configured for the caller.
     println!("escurel-server listening http={}", handle.local_addr);
 
-    wait_for_shutdown().await;
+    tokio::select! {
+        _ = wait_for_shutdown() => {}
+        _ = handle.wait_for_shutdown_request() => {}
+    }
 
     tracing::info!("escurel-server received shutdown signal; draining");
     // A ducklake reader's RefreshTask must stop alongside the HTTP/metrics
@@ -332,6 +326,31 @@ async fn wait_for_shutdown() {
 #[cfg(not(unix))]
 async fn wait_for_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// `escurel-server inspect-db <path>` — read-only inspection of local ephemeral
+/// table counts (`drafts`, `chat_messages`, `external_credentials`) for `escurel restore`.
+fn cmd_inspect_db(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let db_path = args
+        .first()
+        .ok_or("inspect-db: <db_path> argument is required")?;
+    let cfg = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+    let conn = duckdb::Connection::open_with_flags(db_path, cfg)?;
+    let count_table = |table: &str| -> u64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .ok()
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(0)
+    };
+    let report = serde_json::json!({
+        "drafts": count_table("drafts"),
+        "chat_messages": count_table("chat_messages"),
+        "external_credentials": count_table("external_credentials"),
+    });
+    println!("{report}");
+    Ok(())
 }
 
 /// `escurel-server events-copy [--apply] [--tables events,drafts,chat]`: copy the configured tenant's append

@@ -257,4 +257,12 @@ fn local_cli_full_lifecycle_init_up_status_doctor_workspaces_down() {
 
     let after = cli.run_json(&["status"]);
     assert_eq!(after["running"], false);
+
+    // 9. Also verify `escurel down --force` shuts down cleanly via `/shutdown` first.
+    let up2 = cli.run_json(&["up"]);
+    assert_eq!(up2["status"], "running");
+    let down_force = cli.run_json(&["down", "--force"]);
+    assert_eq!(down_force["status"], "stopped");
+    let after2 = cli.run_json(&["status"]);
+    assert_eq!(after2["running"], false);
 }
