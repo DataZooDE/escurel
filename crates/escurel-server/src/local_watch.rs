@@ -20,6 +20,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use escurel_index::{EventInfo, IndexerHandle};
 use escurel_md::PageKind;
+use escurel_mirror::conflict::classify_conflict;
 use notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,19 @@ use crate::health::{WatchConflict, WatchError, WatchStatus};
 pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
 
 /// Default glob patterns ignored in watched folders (Office locks, OS metadata,
-/// temp files, and `.git`).
-pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &["~$*", ".DS_Store", "Thumbs.db", "*.tmp", ".git"];
+/// temp files, Syncthing metadata/backups, and `.git`).
+pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
+    "~$*",
+    ".DS_Store",
+    "Thumbs.db",
+    "*.tmp",
+    ".git",
+    ".stversions",
+    ".stfolder",
+];
+
+/// Maximum size of a single watched file read into memory (32 MiB).
+const MAX_WATCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 const MAX_WATCH_ERRORS: usize = 32;
 
@@ -84,10 +96,47 @@ struct TrackedFileState {
     page_id: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedWatchState {
     version: u32,
     files: BTreeMap<String, TrackedFileState>,
+}
+
+impl Default for PersistedWatchState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+struct WalkScanResult {
+    files: Vec<(PathBuf, String)>,
+    errors: Vec<(String, String)>,
+    scan_incomplete: bool,
+}
+
+enum ReadFileOutcome {
+    NotEligible,
+    MtimeSkipped,
+    HashUnchanged {
+        mtime_ns: u128,
+        size: u64,
+    },
+    Changed {
+        mtime_ns: u128,
+        size: u64,
+        sha256: String,
+        bytes: Vec<u8>,
+    },
+    Error(String),
+}
+
+enum EventProbe {
+    File(PathBuf, String),
+    Dir(PathBuf),
+    Removed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,22 +344,36 @@ fn first_markdown_heading(body: &str) -> Option<String> {
 
 /// Convert a watched `.md` file's raw UTF-8 text into `(page_id, indexed_markdown)`
 /// in memory without modifying the user's file on disk.
-fn prepare_markdown_page(rel_path: &str, raw: &str) -> (String, String) {
+///
+/// When `is_conflict` is `true`, assigns a path-derived conflict `page_id` and
+/// rewrites any explicit frontmatter `id` in memory so conflict copies NEVER
+/// overwrite canonical pages sharing the same frontmatter `id`.
+fn prepare_markdown_page(rel_path: &str, raw: &str, is_conflict: bool) -> (String, String) {
     if let Ok(parsed) = escurel_md::parse(raw) {
-        let explicit_id = parsed
-            .frontmatter
-            .fields
-            .get("id")
-            .and_then(escurel_md::YamlValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let explicit_id = if is_conflict {
+            None
+        } else {
+            parsed
+                .frontmatter
+                .fields
+                .get("id")
+                .and_then(escurel_md::YamlValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
 
         match parsed.frontmatter.page_kind {
             PageKind::Skill => {
                 let id = explicit_id
                     .map(str::to_owned)
                     .unwrap_or_else(|| stable_note_id(rel_path));
-                return (format!("markdown/skills/{id}.md"), raw.to_owned());
+                let page_id = format!("markdown/skills/{id}.md");
+                if explicit_id.is_some() {
+                    return (page_id, raw.to_owned());
+                }
+                let rebuilt = escurel_md::set_frontmatter_str(raw, "id", Some(&id))
+                    .unwrap_or_else(|_| raw.to_owned());
+                return (page_id, rebuilt);
             }
             PageKind::Instance => {
                 let skill = parsed
@@ -367,104 +430,6 @@ fn prepare_markdown_page(rel_path: &str, raw: &str) -> (String, String) {
     (format!("markdown/instances/note/{id}.md"), wrapped)
 }
 
-fn split_dir_stem_ext(rel_path: &str) -> (&str, &str, &str) {
-    let (dir, file) = match rel_path.rsplit_once('/') {
-        Some((d, f)) => (d, f),
-        None => ("", rel_path),
-    };
-    let (stem, ext) = match file.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, e),
-        _ => (file, ""),
-    };
-    (dir, stem, ext)
-}
-
-fn join_dir_file(dir: &str, stem: &str, ext: &str) -> String {
-    let file = if ext.is_empty() {
-        stem.to_owned()
-    } else {
-        format!("{stem}.{ext}")
-    };
-    if dir.is_empty() {
-        file
-    } else {
-        format!("{dir}/{file}")
-    }
-}
-
-fn is_onedrive_hostname_suffix(suffix: &str) -> bool {
-    if suffix.is_empty() {
-        return false;
-    }
-    let has_alpha = suffix.chars().any(|c| c.is_ascii_alphabetic());
-    if !has_alpha {
-        return false;
-    }
-    // Skip pure short version tags like `v1`..`v99` when paired with `doc.md` + `doc-v2.md`.
-    let lower = suffix.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix('v')
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-    true
-}
-
-fn classify_conflict(
-    rel_path: &str,
-    all_paths: &BTreeSet<String>,
-) -> Option<(String, Option<String>)> {
-    let (dir, stem, ext) = split_dir_stem_ext(rel_path);
-
-    // 1. Escurel peer/local conflict pattern: `<stem>.conflict-<device>-<ts>.<ext>`
-    if let Some((base_stem, rest)) = stem.split_once(".conflict-")
-        && !base_stem.is_empty()
-        && !rest.is_empty()
-    {
-        let candidate = join_dir_file(dir, base_stem, ext);
-        let base_path = all_paths.contains(&candidate).then_some(candidate);
-        return Some(("escurel_conflict".to_owned(), base_path));
-    }
-
-    // 2. Dropbox conflicted copy: `<stem> (... conflicted copy ...).<ext>`
-    if stem.ends_with(')')
-        && let Some(open_idx) = stem.rfind(" (")
-    {
-        let inner = &stem[open_idx + 2..stem.len() - 1];
-        if inner.to_ascii_lowercase().contains("conflicted copy") {
-            let base_stem = stem[..open_idx].trim_end();
-            let candidate = join_dir_file(dir, base_stem, ext);
-            let base_path = all_paths.contains(&candidate).then_some(candidate);
-            return Some(("dropbox".to_owned(), base_path));
-        }
-        // 3. Google Drive / OS duplicate pattern: `<stem> (<digits>).<ext>` alongside `<stem>.<ext>`
-        if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
-            let base_stem = &stem[..open_idx];
-            let candidate = join_dir_file(dir, base_stem, ext);
-            if all_paths.contains(&candidate) {
-                return Some(("google_drive".to_owned(), Some(candidate)));
-            }
-        }
-    }
-
-    // 4. OneDrive conflict pattern: `<stem>-<hostname>.<ext>` alongside `<stem>.<ext>`
-    for (idx, ch) in stem.rmatch_indices('-') {
-        let _ = ch;
-        let prefix = &stem[..idx];
-        let suffix = &stem[idx + 1..];
-        if prefix.is_empty() || !is_onedrive_hostname_suffix(suffix) {
-            continue;
-        }
-        let candidate = join_dir_file(dir, prefix, ext);
-        if all_paths.contains(&candidate) {
-            return Some(("onedrive".to_owned(), Some(candidate)));
-        }
-    }
-
-    None
-}
-
 fn compute_conflicts(
     files: &BTreeMap<String, TrackedFileState>,
     previous: &[WatchConflict],
@@ -477,15 +442,15 @@ fn compute_conflicts(
     let now = chrono::Utc::now().to_rfc3339();
     let mut out = Vec::new();
     for (rel_path, state) in files {
-        if let Some((kind, base_path)) = classify_conflict(rel_path, &all_paths) {
+        if let Some(m) = classify_conflict(rel_path, &all_paths) {
             let detected_at = prev_times
                 .get(rel_path)
                 .cloned()
                 .unwrap_or_else(|| now.clone());
             out.push(WatchConflict {
                 path: rel_path.clone(),
-                base_path,
-                kind,
+                base_path: m.base_path,
+                kind: m.kind.as_str().to_owned(),
                 page_id: state.page_id.clone(),
                 detected_at,
             });
@@ -595,48 +560,85 @@ impl WatchWorker {
         abs_path: &Path,
         rel_path: &str,
         allow_mtime_skip: bool,
+        is_conflict: bool,
     ) -> bool {
         let Some(kind) = classify_watched_file(abs_path) else {
             return false;
         };
-        let meta = match std::fs::metadata(abs_path) {
-            Ok(m) if m.is_file() => m,
-            _ => return false,
-        };
-        let size = meta.len();
-        let mtime_ns = modified_ns(&meta);
-
-        if allow_mtime_skip
-            && let Some(prev) = self.state.files.get(rel_path)
-            && prev.mtime_ns == mtime_ns
-            && prev.size == size
-            && prev.page_id.is_some()
+        let prev_snapshot = self
+            .state
+            .files
+            .get(rel_path)
+            .map(|p| (p.mtime_ns, p.size, p.sha256.clone(), p.page_id.is_some()));
+        let abs_owned = abs_path.to_path_buf();
+        let read_outcome = match tokio::task::spawn_blocking(move || {
+            let meta = match std::fs::metadata(&abs_owned) {
+                Ok(m) if m.is_file() => m,
+                _ => return ReadFileOutcome::NotEligible,
+            };
+            let size = meta.len();
+            if size > MAX_WATCH_FILE_BYTES {
+                return ReadFileOutcome::Error(format!(
+                    "file size ({size} bytes) exceeds watcher limit ({MAX_WATCH_FILE_BYTES} bytes)"
+                ));
+            }
+            let mtime_ns = modified_ns(&meta);
+            if allow_mtime_skip
+                && let Some((prev_mtime, prev_size, _, true)) = prev_snapshot
+                && prev_mtime == mtime_ns
+                && prev_size == size
+            {
+                return ReadFileOutcome::MtimeSkipped;
+            }
+            let bytes = match std::fs::read(&abs_owned) {
+                Ok(b) => b,
+                Err(e) => return ReadFileOutcome::Error(format!("read file: {e}")),
+            };
+            let sha256 = sha256_hex(&bytes);
+            if let Some((_, _, ref prev_sha, true)) = prev_snapshot
+                && prev_sha == &sha256
+            {
+                return ReadFileOutcome::HashUnchanged { mtime_ns, size };
+            }
+            ReadFileOutcome::Changed {
+                mtime_ns,
+                size,
+                sha256,
+                bytes,
+            }
+        })
+        .await
         {
-            return false;
-        }
-
-        let bytes = match std::fs::read(abs_path) {
-            Ok(b) => b,
+            Ok(outcome) => outcome,
             Err(e) => {
-                self.record_error(rel_path, format!("read file: {e}"));
+                self.record_error(rel_path, format!("read task failed: {e}"));
                 return false;
             }
         };
-        let sha256 = sha256_hex(&bytes);
 
-        if let Some(prev) = self.state.files.get(rel_path)
-            && prev.sha256 == sha256
-            && prev.page_id.is_some()
-        {
-            if prev.mtime_ns != mtime_ns || prev.size != size {
-                let mut updated = prev.clone();
-                updated.mtime_ns = mtime_ns;
-                updated.size = size;
-                self.state.files.insert(rel_path.to_owned(), updated);
+        let (mtime_ns, size, sha256, bytes) = match read_outcome {
+            ReadFileOutcome::NotEligible | ReadFileOutcome::MtimeSkipped => return false,
+            ReadFileOutcome::HashUnchanged { mtime_ns, size } => {
+                if let Some(prev) = self.state.files.get_mut(rel_path)
+                    && (prev.mtime_ns != mtime_ns || prev.size != size)
+                {
+                    prev.mtime_ns = mtime_ns;
+                    prev.size = size;
+                }
+                self.clear_error_for(rel_path);
+                return false;
             }
-            self.clear_error_for(rel_path);
-            return false;
-        }
+            ReadFileOutcome::Error(msg) => {
+                self.record_error(rel_path, msg);
+                return false;
+            }
+            ReadFileOutcome::Changed {
+                mtime_ns,
+                size,
+                sha256,
+                bytes,
+            } => (mtime_ns, size, sha256, bytes),
+        };
 
         let old_page_id = self
             .state
@@ -654,7 +656,7 @@ impl WatchWorker {
                         return false;
                     }
                 };
-                let (page_id, content) = prepare_markdown_page(rel_path, &raw);
+                let (page_id, content) = prepare_markdown_page(rel_path, &raw, is_conflict);
                 match indexer.update_page(&page_id, &content).await {
                     Ok(()) => Some(page_id),
                     Err(e) => {
@@ -722,8 +724,19 @@ impl WatchWorker {
                 self.record_error("fts", format!("refresh FTS after watch batch: {e}"));
             }
         }
-        if let Err(e) = save_watch_state(&self.state_path, &self.state) {
-            self.record_error("watch-state", format!("persist watch-state.json: {e}"));
+        let state_path = self.state_path.clone();
+        let state_snapshot = PersistedWatchState {
+            version: self.state.version,
+            files: self.state.files.clone(),
+        };
+        match tokio::task::spawn_blocking(move || save_watch_state(&state_path, &state_snapshot))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.record_error("watch-state", format!("persist watch-state.json: {e}"))
+            }
+            Err(e) => self.record_error("watch-state", format!("persist task failed: {e}")),
         }
         let prev_conflicts = {
             let guard = self.status.read().await;
@@ -743,35 +756,81 @@ impl WatchWorker {
         guard.errors = self.errors.clone();
     }
 
-    fn collect_non_ignored_files(&self, root: &Path) -> Vec<(PathBuf, String)> {
+    fn collect_non_ignored_files_blocking(
+        root: PathBuf,
+        sync_path: PathBuf,
+        canonical_sync: PathBuf,
+        ignore: IgnoreRules,
+    ) -> WalkScanResult {
         let mut files = Vec::new();
-        for entry in WalkDir::new(root)
+        let mut errors = Vec::new();
+        let mut scan_incomplete = false;
+        for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
-                if e.depth() == 0 && root == self.sync_path {
+                if e.depth() == 0 && root == sync_path {
                     return true;
                 }
-                strip_sync_prefix(e.path(), &self.sync_path, &self.canonical_sync)
-                    .is_none_or(|r| !self.ignore.is_ignored_rel(&r))
+                strip_sync_prefix(e.path(), &sync_path, &canonical_sync)
+                    .is_none_or(|r| !ignore.is_ignored_rel(&r))
             })
         {
-            let Ok(entry) = entry else { continue };
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    scan_incomplete = true;
+                    let err_path = err
+                        .path()
+                        .and_then(|p| strip_sync_prefix(p, &sync_path, &canonical_sync))
+                        .unwrap_or_else(|| {
+                            err.path()
+                                .map_or_else(|| "watcher".to_owned(), |p| p.display().to_string())
+                        });
+                    errors.push((err_path, format!("walk directory: {err}")));
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
-            if let Some(rel) =
-                strip_sync_prefix(entry.path(), &self.sync_path, &self.canonical_sync)
-                && !self.ignore.is_ignored_rel(&rel)
+            if let Some(rel) = strip_sync_prefix(entry.path(), &sync_path, &canonical_sync)
+                && !ignore.is_ignored_rel(&rel)
             {
                 files.push((entry.into_path(), rel));
             }
         }
-        files
+        WalkScanResult {
+            files,
+            errors,
+            scan_incomplete,
+        }
+    }
+
+    async fn scan_tree(&self, root: PathBuf) -> WalkScanResult {
+        let sync_path = self.sync_path.clone();
+        let canonical_sync = self.canonical_sync.clone();
+        let ignore = self.ignore.clone();
+        match tokio::task::spawn_blocking(move || {
+            Self::collect_non_ignored_files_blocking(root, sync_path, canonical_sync, ignore)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => WalkScanResult {
+                files: Vec::new(),
+                errors: vec![("watcher".to_owned(), format!("scan task failed: {e}"))],
+                scan_incomplete: true,
+            },
+        }
     }
 
     async fn run_startup_scan(&mut self) {
-        if !self.sync_path.is_dir() {
+        let sync_path = self.sync_path.clone();
+        let is_dir = tokio::task::spawn_blocking(move || sync_path.is_dir())
+            .await
+            .unwrap_or(false);
+        if !is_dir {
             self.record_error(
                 "watcher",
                 format!(
@@ -783,28 +842,48 @@ impl WatchWorker {
             return;
         }
 
+        self.errors
+            .retain(|e| !e.message.starts_with("walk directory: "));
+
+        let scan = self.scan_tree(self.sync_path.clone()).await;
+        for (err_path, msg) in scan.errors {
+            self.record_error(&err_path, msg);
+        }
+
+        // Classify conflicts BEFORE indexing any file so conflict copies carrying
+        // explicit frontmatter `id: foo` receive a path-derived conflict page_id
+        // regardless of traversal order.
+        let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
+        for (_, rel) in &scan.files {
+            known_paths.insert(rel.clone());
+        }
+
         let mut seen = BTreeSet::new();
         let mut mutated = false;
 
-        let candidate_files = self.collect_non_ignored_files(&self.sync_path);
-
-        for (abs, rel) in candidate_files {
+        for (abs, rel) in scan.files {
             seen.insert(rel.clone());
-            if self.process_existing_file(&abs, &rel, true).await {
+            let is_conflict = classify_conflict(&rel, &known_paths).is_some();
+            if self
+                .process_existing_file(&abs, &rel, true, is_conflict)
+                .await
+            {
                 mutated = true;
             }
         }
 
-        let stale_paths: Vec<String> = self
-            .state
-            .files
-            .keys()
-            .filter(|k| !seen.contains(*k))
-            .cloned()
-            .collect();
-        for rel in stale_paths {
-            if self.remove_tracked_file(&rel).await {
-                mutated = true;
+        if !scan.scan_incomplete {
+            let stale_paths: Vec<String> = self
+                .state
+                .files
+                .keys()
+                .filter(|k| !seen.contains(*k))
+                .cloned()
+                .collect();
+            for rel in stale_paths {
+                if self.remove_tracked_file(&rel).await {
+                    mutated = true;
+                }
             }
         }
 
@@ -831,49 +910,105 @@ impl WatchWorker {
             unique_paths.insert(ev.path);
         }
 
-        let mut mutated = false;
-        for abs in unique_paths {
-            let Some(rel) = strip_sync_prefix(&abs, &self.sync_path, &self.canonical_sync) else {
-                continue;
-            };
-            if self.ignore.is_ignored_rel(&rel) {
-                continue;
+        let sync_path = self.sync_path.clone();
+        let canonical_sync = self.canonical_sync.clone();
+        let ignore = self.ignore.clone();
+        let probes = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for abs in unique_paths {
+                let Some(rel) = strip_sync_prefix(&abs, &sync_path, &canonical_sync) else {
+                    continue;
+                };
+                if ignore.is_ignored_rel(&rel) {
+                    continue;
+                }
+                if abs.is_file() {
+                    out.push(EventProbe::File(abs, rel));
+                } else if abs.is_dir() {
+                    out.push(EventProbe::Dir(abs));
+                } else {
+                    out.push(EventProbe::Removed(rel));
+                }
             }
+            out
+        })
+        .await
+        .unwrap_or_default();
 
-            if abs.is_file() {
-                if self.process_existing_file(&abs, &rel, false).await {
-                    mutated = true;
-                }
-            } else if abs.is_dir() {
-                for (sub_abs, sub_rel) in self.collect_non_ignored_files(&abs) {
-                    if self.process_existing_file(&sub_abs, &sub_rel, false).await {
-                        mutated = true;
+        let mut to_index: Vec<(PathBuf, String)> = Vec::new();
+        let mut to_remove: Vec<String> = Vec::new();
+        for probe in probes {
+            match probe {
+                EventProbe::File(abs, rel) => to_index.push((abs, rel)),
+                EventProbe::Dir(abs) => {
+                    let scan = self.scan_tree(abs).await;
+                    for (err_path, msg) in scan.errors {
+                        self.record_error(&err_path, msg);
                     }
+                    to_index.extend(scan.files);
                 }
-            } else {
-                // File or directory was removed or moved out.
-                if self.remove_tracked_file(&rel).await {
+                EventProbe::Removed(rel) => to_remove.push(rel),
+            }
+        }
+
+        let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
+        for (_, rel) in &to_index {
+            known_paths.insert(rel.clone());
+        }
+
+        let mut mutated = false;
+        for (abs, rel) in to_index {
+            let is_conflict = classify_conflict(&rel, &known_paths).is_some();
+            if self
+                .process_existing_file(&abs, &rel, false, is_conflict)
+                .await
+            {
+                mutated = true;
+            }
+        }
+
+        for rel in to_remove {
+            if self.remove_tracked_file(&rel).await {
+                mutated = true;
+            }
+            let prefix = format!("{rel}/");
+            let children: Vec<String> = self
+                .state
+                .files
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let sync_root = self.sync_path.clone();
+            let missing_children = tokio::task::spawn_blocking(move || {
+                children
+                    .into_iter()
+                    .filter(|c| !sync_root.join(c).exists())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for child in missing_children {
+                if self.remove_tracked_file(&child).await {
                     mutated = true;
-                }
-                let prefix = format!("{rel}/");
-                let children: Vec<String> = self
-                    .state
-                    .files
-                    .keys()
-                    .filter(|k| k.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                for child in children {
-                    let child_abs = self.sync_path.join(&child);
-                    if !child_abs.exists() && self.remove_tracked_file(&child).await {
-                        mutated = true;
-                    }
                 }
             }
         }
 
         self.commit_batch(mutated).await;
     }
+}
+
+fn resolve_abs_sync_path(sync_path: &Path) -> PathBuf {
+    std::fs::canonicalize(sync_path).unwrap_or_else(|_| {
+        if sync_path.is_absolute() {
+            sync_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(sync_path))
+                .unwrap_or_else(|_| sync_path.to_path_buf())
+        }
+    })
 }
 
 /// Spawn the debounced local folder watcher for a workspace in `ESCUREL_MODE=local`.
@@ -888,21 +1023,10 @@ pub(crate) fn spawn_workspace_watcher(
 ) -> (SharedWatchStatus, WatcherHandle) {
     let state_path = cfg.ws_dir.join("watch-state.json");
     let persisted = load_watch_state(&state_path);
-    let initial_status = WatchStatus {
-        path: cfg.sync_path.display().to_string(),
-        indexed_files: persisted
-            .files
-            .values()
-            .filter(|f| f.page_id.is_some())
-            .count(),
-        last_sync_at: None,
-        conflicts: compute_conflicts(&persisted.files, &[]),
-        errors: Vec::new(),
-    };
-    let status = Arc::new(RwLock::new(initial_status));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<DebounceEventResult>();
 
+    let mut init_errors = Vec::new();
     let debounce_dur = Duration::from_millis(cfg.debounce_ms.max(10));
     let mut debouncer = match new_debouncer(debounce_dur, move |res: DebounceEventResult| {
         let _ = fs_tx.send(res);
@@ -915,11 +1039,18 @@ pub(crate) fn spawn_workspace_watcher(
                 error = %e,
                 "failed to create local folder debouncer"
             );
+            init_errors.push(WatchError {
+                path: "watcher".to_owned(),
+                message: format!(
+                    "create filesystem watcher for `{}`: {e}",
+                    cfg.sync_path.display()
+                ),
+                at: chrono::Utc::now().to_rfc3339(),
+            });
             None
         }
     };
 
-    let mut init_errors = Vec::new();
     if cfg.sync_path.is_dir()
         && let Some(deb) = debouncer.as_mut()
         && let Err(e) = deb
@@ -933,8 +1064,22 @@ pub(crate) fn spawn_workspace_watcher(
         });
     }
 
-    let canonical_sync =
-        std::fs::canonicalize(&cfg.sync_path).unwrap_or_else(|_| cfg.sync_path.clone());
+    let abs_sync_path = resolve_abs_sync_path(&cfg.sync_path);
+
+    let initial_status = WatchStatus {
+        path: abs_sync_path.display().to_string(),
+        indexed_files: persisted
+            .files
+            .values()
+            .filter(|f| f.page_id.is_some())
+            .count(),
+        last_sync_at: None,
+        conflicts: compute_conflicts(&persisted.files, &[]),
+        errors: init_errors.clone(),
+    };
+    let status = Arc::new(RwLock::new(initial_status));
+
+    let canonical_sync = abs_sync_path;
     let mut worker = WatchWorker {
         workspace: cfg.workspace.clone(),
         state_path,
@@ -991,6 +1136,8 @@ mod tests {
         assert!(rules.is_ignored_rel(".git/HEAD"));
         assert!(rules.is_ignored_rel("keys.secret"));
         assert!(rules.is_ignored_rel("private/roadmap.md"));
+        assert!(rules.is_ignored_rel(".stversions/roadmap~20261219.md"));
+        assert!(rules.is_ignored_rel(".stfolder/marker"));
         assert!(!rules.is_ignored_rel("projektplan.md"));
         assert!(!rules.is_ignored_rel("docs/vertrag_entwurf.docx"));
     }
@@ -1002,10 +1149,14 @@ mod tests {
             "projektplan.md",
             "projektplan-MacBook-Pro.md",
             "kaesespaetzle-rezept.md",
+            "roadmap.md",
+            "roadmap-draft.md",
             "notizen.txt",
             "notizen (1).txt",
             "architektur-notiz.conflict-workstation-20261219.md",
             "budget (Bob's conflicted copy 2026-12-19).xlsx",
+            "notes.md",
+            "notes.sync-conflict-20261219-120000-ABCDEFG.md",
             "spec.md",
             "spec-v2.md",
         ] {
@@ -1043,14 +1194,22 @@ mod tests {
             by_path.get("budget (Bob's conflicted copy 2026-12-19).xlsx"),
             Some(&("dropbox", None))
         );
+        assert_eq!(
+            by_path.get("notes.sync-conflict-20261219-120000-ABCDEFG.md"),
+            Some(&("syncthing", Some("notes.md")))
+        );
         assert!(!by_path.contains_key("kaesespaetzle-rezept.md"));
+        assert!(!by_path.contains_key("roadmap-draft.md"));
         assert!(!by_path.contains_key("spec-v2.md"));
     }
 
     #[test]
     fn plain_and_obsidian_markdown_wrap_cleanly_while_escurel_frontmatter_preserved() {
-        let (pid1, md1) =
-            prepare_markdown_page("notes/Projekt Plan.md", "# Überschrift\n\nHallo Welt\n");
+        let (pid1, md1) = prepare_markdown_page(
+            "notes/Projekt Plan.md",
+            "# Überschrift\n\nHallo Welt\n",
+            false,
+        );
         assert!(pid1.starts_with("markdown/instances/note/projekt-plan-"));
         let parsed1 = escurel_md::parse(&md1).expect("wrapped plain md parses");
         assert_eq!(parsed1.frontmatter.page_kind, PageKind::Instance);
@@ -1064,7 +1223,7 @@ mod tests {
         );
 
         let obsidian = "---\ntags: [work, meeting]\ntitle: Daily Standup\n---\nBody text\n";
-        let (pid2, md2) = prepare_markdown_page("daily.md", obsidian);
+        let (pid2, md2) = prepare_markdown_page("daily.md", obsidian, false);
         assert!(pid2.starts_with("markdown/instances/note/daily-"));
         let parsed2 = escurel_md::parse(&md2).expect("wrapped obsidian md parses");
         assert_eq!(
@@ -1078,8 +1237,30 @@ mod tests {
         assert_eq!(parsed2.body, "Body text\n");
 
         let escurel = "---\nkind: instance\nskill: note\nid: custom-id\ntitle: Custom\n---\nHi\n";
-        let (pid3, md3) = prepare_markdown_page("anything.md", escurel);
+        let (pid3, md3) = prepare_markdown_page("anything.md", escurel, false);
         assert_eq!(pid3, "markdown/instances/note/custom-id.md");
         assert_eq!(md3, escurel);
+
+        // Conflict copy with explicit `id: custom-id` gets a path-derived page_id and rewritten id.
+        let (pid_conflict, md_conflict) =
+            prepare_markdown_page("anything.conflict-dev-1.md", escurel, true);
+        assert_ne!(pid_conflict, "markdown/instances/note/custom-id.md");
+        assert!(pid_conflict.starts_with("markdown/instances/note/anything-conflict-dev-1-"));
+        let parsed_conflict = escurel_md::parse(&md_conflict).expect("conflict md parses");
+        assert_ne!(
+            parsed_conflict
+                .frontmatter
+                .fields
+                .get("id")
+                .and_then(|v| v.as_str()),
+            Some("custom-id")
+        );
+    }
+
+    #[test]
+    fn resolve_abs_sync_path_turns_relative_path_into_absolute() {
+        let rel = Path::new("relative-sync-folder");
+        let abs = resolve_abs_sync_path(rel);
+        assert!(abs.is_absolute(), "expected absolute path, got {abs:?}");
     }
 }

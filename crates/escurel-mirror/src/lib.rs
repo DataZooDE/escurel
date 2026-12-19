@@ -45,6 +45,7 @@ use tokio::sync::MutexGuard;
 
 mod check;
 mod codec;
+pub mod conflict;
 mod db;
 mod dismiss;
 mod error;
@@ -76,8 +77,8 @@ pub use original::{
 };
 pub use owner::{MARKER_PATH, Marker, PROBE_FOLDER, StartReport};
 pub use peer::{
-    PEER_STATE_FILE, PeerConflict, PeerMirror, PeerOptions, PeerPageState, PeerStatus, PullReport,
-    PushOutcome,
+    DeleteOutcome, PEER_STATE_FILE, PeerConflict, PeerMirror, PeerOptions, PeerPageState,
+    PeerStatus, PullReport, PushOutcome, paths_overlap,
 };
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
 pub use seed::{SeedProgress, SeedReport};

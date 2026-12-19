@@ -943,6 +943,48 @@ impl DriveStore {
         })
     }
 
+    fn base_folder_id(&self) -> &str {
+        let trimmed = self.cfg.folder_id.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else if self.is_my_drive() {
+            "root"
+        } else {
+            &self.cfg.drive_id
+        }
+    }
+
+    /// Resolve or create a `/`-separated folder path under My Drive `"root"` or
+    /// the configured base folder (`DriveConfig::folder_id`), returning the leaf
+    /// folder's opaque Drive ID.
+    ///
+    /// Note on `drive.file` scope: when authenticated with the narrow
+    /// `https://www.googleapis.com/auth/drive.file` scope, Google Drive only
+    /// makes folders created by (or explicitly opened with) this app visible to
+    /// `files.list`. Existing segments created by this app are reused; missing
+    /// or non-visible segments are created as app-owned folders (whereas full
+    /// `drive` scope can resolve pre-existing user-created folders).
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if `path` contains `.` or `..` segments, or a
+    /// store error if Google Drive cannot be read or written.
+    pub async fn resolve_or_create_folder_path(&self, path: &str) -> Result<String> {
+        let mut dirs = Vec::new();
+        for seg in path.split('/').filter(|d| !d.is_empty()) {
+            if seg == "." || seg == ".." || seg.contains('\0') {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid Drive folder path segment {seg:?}"),
+                )));
+            }
+            dirs.push(seg);
+        }
+        self.folder(&dirs, true)
+            .await?
+            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))
+    }
+
     /// The id of the folder at `path` (`/`-separated) below the configured
     /// folder, made when missing. For an operator or a test that needs a
     /// fresh folder to mirror into.
@@ -951,16 +993,13 @@ impl DriveStore {
     ///
     /// The drive cannot be read or written.
     pub async fn ensure_folder(&self, path: &str) -> Result<String> {
-        let dirs: Vec<&str> = path.split('/').filter(|d| !d.is_empty()).collect();
-        self.folder(&dirs, true)
-            .await?
-            .ok_or_else(|| StoreError::Unavailable("remote store: folder not made".to_owned()))
+        self.resolve_or_create_folder_path(path).await
     }
 
     /// The id of the folder at `dirs` below the mirrored folder; created
     /// when `create` (else `None` when missing).
     async fn folder(&self, dirs: &[&str], create: bool) -> Result<Option<String>> {
-        let mut parent = self.cfg.folder_id.clone();
+        let mut parent = self.base_folder_id().to_owned();
         let mut path = String::new();
         for dir in dirs {
             if !path.is_empty() {

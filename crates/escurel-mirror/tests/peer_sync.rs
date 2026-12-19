@@ -10,9 +10,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use escurel_mirror::peer::{PEER_STATE_FILE, PeerMirror, PeerOptions, PushOutcome};
-use escurel_mirror::{Decided, JournalEntry, MirrorScope, WorkingCopy, WorkingCopyError};
+use escurel_mirror::peer::{DeleteOutcome, PEER_STATE_FILE, PeerMirror, PeerOptions, PushOutcome};
+use escurel_mirror::{
+    Decided, JournalEntry, MirrorError, MirrorScope, WorkingCopy, WorkingCopyError,
+};
 use escurel_storage::remote::fake::FakeRemoteStore;
+use escurel_storage::sequenced::sequenced;
 use escurel_storage::{FsStore, Key, LaneStore, RemoteStore, SequencedLaneStore};
 use tempfile::TempDir;
 
@@ -73,6 +76,10 @@ impl WorkingCopy for LocalLane {
 
     async fn accepted(&self, page_id: &str) -> Result<Option<String>, WorkingCopyError> {
         Ok(self.read_str(page_id).await)
+    }
+
+    async fn archived(&self, content: &str) -> Result<Option<String>, WorkingCopyError> {
+        Ok(escurel_md::set_frontmatter_bool(content, "archived", true).ok())
     }
 }
 
@@ -428,4 +435,429 @@ async fn remote_deletion_identical_edit_convergence_and_ignored_files() {
     assert_eq!(macbook.status().synced_pages, 0);
 
     assert_remote_folder_clean(remote_dir.path(), &remote);
+}
+
+#[tokio::test]
+async fn dirty_local_edit_preserved_as_conflict_copy_on_remote_edit() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let win_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+    let win_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let windows = PeerMirror::open(
+        win_state_dir.path(),
+        TENANT,
+        "device-windows",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+    let win_lane = LocalLane::open(win_wc_dir.path());
+
+    let v1 = "---\nkind: instance\nskill: notes\nid: roadmap\n---\n# Roadmap\nV1.\n";
+    let page_id = "markdown/instances/notes/roadmap.md";
+    macbook
+        .push_page(&mac_lane, page_id, v1, Some("alice@example.com"))
+        .await
+        .unwrap();
+    windows.pull_changes(&win_lane).await.unwrap();
+
+    // Windows pushes v2 remotely.
+    let v2_remote = "---\nkind: instance\nskill: notes\nid: roadmap\n---\n# Roadmap\nWindows V2.\n";
+    windows
+        .push_page(&win_lane, page_id, v2_remote, Some("bob@example.com"))
+        .await
+        .unwrap();
+
+    // MacBook has an unsynced local edit in its working copy before pulling!
+    let v2_local_dirty = "---\nkind: instance\nskill: notes\nid: roadmap\n---\n# Roadmap\nMacBook Unsynced Local Edit.\n";
+    sequenced(page_id, mac_lane.apply(page_id, v2_local_dirty, None))
+        .await
+        .unwrap();
+
+    let pull = macbook.pull_changes(&mac_lane).await.unwrap();
+    assert!(
+        !pull.conflicts_discovered.is_empty(),
+        "dirty local edit vs remote edit must surface a conflict copy: {pull:?}"
+    );
+    let conflict_page_id = &pull.conflicts_discovered[0];
+
+    // Canonical page got remote v2, and unsynced local edit is preserved in conflict copy locally & remotely!
+    assert_eq!(mac_lane.read_str(page_id).await.as_deref(), Some(v2_remote));
+    assert_eq!(
+        mac_lane.read_str(conflict_page_id).await.as_deref(),
+        Some(v2_local_dirty)
+    );
+    assert_eq!(macbook.status().conflicts.len(), 1);
+
+    // Windows pulls and also receives MacBook's preserved conflict copy.
+    let win_pull = windows.pull_changes(&win_lane).await.unwrap();
+    assert!(win_pull.pulled.contains(conflict_page_id));
+    assert_eq!(
+        win_lane.read_str(conflict_page_id).await.as_deref(),
+        Some(v2_local_dirty)
+    );
+}
+
+#[tokio::test]
+async fn dirty_local_edit_preserved_as_conflict_copy_on_remote_delete() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let win_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+    let win_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let windows = PeerMirror::open(
+        win_state_dir.path(),
+        TENANT,
+        "device-windows",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+    let win_lane = LocalLane::open(win_wc_dir.path());
+
+    let v1 = "---\nkind: instance\nskill: notes\nid: specs\n---\n# Specs\nV1.\n";
+    let page_id = "markdown/instances/notes/specs.md";
+    macbook
+        .push_page(&mac_lane, page_id, v1, Some("alice@example.com"))
+        .await
+        .unwrap();
+    windows.pull_changes(&win_lane).await.unwrap();
+
+    // MacBook modifies locally without pushing.
+    let dirty_local =
+        "---\nkind: instance\nskill: notes\nid: specs\n---\n# Specs\nUnsynced local work!\n";
+    sequenced(page_id, mac_lane.apply(page_id, dirty_local, None))
+        .await
+        .unwrap();
+
+    // Windows deletes the page remotely.
+    assert!(remote.remove(&key("notes/specs.md")));
+
+    // MacBook pulls: canonical page is archived/removed, but unsynced local edit is preserved as conflict copy!
+    let pull = macbook.pull_changes(&mac_lane).await.unwrap();
+    assert!(pull.removed.contains(&page_id.to_owned()));
+    assert_eq!(
+        pull.conflicts_discovered.len(),
+        1,
+        "dirty local edit vs remote delete must preserve conflict copy: {pull:?}"
+    );
+    let conflict_page_id = &pull.conflicts_discovered[0];
+    assert_eq!(
+        mac_lane.read_str(conflict_page_id).await.as_deref(),
+        Some(dirty_local)
+    );
+    assert!(
+        mac_lane
+            .read_str(page_id)
+            .await
+            .is_some_and(|s| s.contains("archived: true"))
+    );
+
+    // Windows pulls and receives MacBook's preserved conflict copy.
+    let win_pull = windows.pull_changes(&win_lane).await.unwrap();
+    assert!(win_pull.pulled.contains(conflict_page_id));
+    assert_eq!(
+        win_lane.read_str(conflict_page_id).await.as_deref(),
+        Some(dirty_local)
+    );
+}
+
+#[tokio::test]
+async fn local_delete_propagates_a_to_b_and_handles_concurrent_remote_edit() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let win_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+    let win_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let windows = PeerMirror::open(
+        win_state_dir.path(),
+        TENANT,
+        "device-windows",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+    let win_lane = LocalLane::open(win_wc_dir.path());
+
+    let p_temp = "markdown/instances/notes/temp.md";
+    let p_contested = "markdown/instances/notes/contested.md";
+    let temp_v1 = "---\nkind: instance\nskill: notes\nid: temp\n---\n# Temp\nDelete me.\n";
+    let contested_v1 = "---\nkind: instance\nskill: notes\nid: contested\n---\n# Contested\nV1.\n";
+
+    macbook
+        .push_page(&mac_lane, p_temp, temp_v1, Some("alice@example.com"))
+        .await
+        .unwrap();
+    macbook
+        .push_page(
+            &mac_lane,
+            p_contested,
+            contested_v1,
+            Some("alice@example.com"),
+        )
+        .await
+        .unwrap();
+    windows.pull_changes(&win_lane).await.unwrap();
+    assert_eq!(windows.status().synced_pages, 2);
+
+    // 1. Clean delete propagation A -> B.
+    let del_res = macbook.push_delete(&mac_lane, p_temp).await.unwrap();
+    assert!(
+        matches!(del_res, DeleteOutcome::Deleted { .. }),
+        "{del_res:?}"
+    );
+    assert!(remote.stat(&key("notes/temp.md")).await.unwrap().is_none());
+
+    let win_pull = windows.pull_changes(&win_lane).await.unwrap();
+    assert_eq!(win_pull.removed, vec![p_temp.to_owned()]);
+    assert!(
+        win_lane
+            .read_str(p_temp)
+            .await
+            .is_some_and(|s| s.contains("archived: true"))
+    );
+
+    // 2. Concurrent remote edit vs local delete -> Conflict (remote edit preserved!).
+    let contested_v2 =
+        "---\nkind: instance\nskill: notes\nid: contested\n---\n# Contested\nWindows V2 edit.\n";
+    windows
+        .push_page(
+            &win_lane,
+            p_contested,
+            contested_v2,
+            Some("bob@example.com"),
+        )
+        .await
+        .unwrap();
+
+    let contested_del = macbook.push_delete(&mac_lane, p_contested).await.unwrap();
+    assert!(
+        matches!(contested_del, DeleteOutcome::Conflict { .. }),
+        "concurrent remote edit must block blind delete: {contested_del:?}"
+    );
+    assert!(
+        remote
+            .stat(&key("notes/contested.md"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        mac_lane.read_str(p_contested).await.as_deref(),
+        Some(contested_v2)
+    );
+}
+
+#[tokio::test]
+async fn remote_rename_to_non_md_removes_tracked_page_on_incremental_pull() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+
+    let page_id = "markdown/instances/notes/doc.md";
+    let body = "---\nkind: instance\nskill: notes\nid: doc\n---\n# Doc\nContent.\n";
+    let meta = remote.edit(&key("notes/doc.md"), body, Some("alice@example.com"));
+    let first = macbook.pull_changes(&mac_lane).await.unwrap();
+    assert_eq!(first.pulled, vec![page_id.to_owned()]);
+    assert!(macbook.status().last_change_token.is_some());
+
+    // Rename remote file to non-`.md` (`notes/doc.txt`), keeping the same remote_id.
+    remote
+        .rename(&meta.file, &key("notes/doc.txt"))
+        .await
+        .unwrap();
+
+    let second = macbook.pull_changes(&mac_lane).await.unwrap();
+    assert!(!second.full_listing, "expected incremental change feed");
+    assert_eq!(second.removed, vec![page_id.to_owned()]);
+    assert_eq!(macbook.status().synced_pages, 0);
+}
+
+#[test]
+fn peer_mirror_refuses_overlapping_sync_path() {
+    let root = TempDir::new().unwrap();
+    let sync_dir = root.path().join("OneDrive");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let remote = Arc::new(FakeRemoteStore::new());
+
+    for bad_state_dir in [
+        sync_dir.clone(),
+        sync_dir.join(".escurel-state"),
+        root.path().to_path_buf(),
+    ] {
+        let err = PeerMirror::open(
+            &bad_state_dir,
+            TENANT,
+            "device-macbook",
+            scope(),
+            Arc::clone(&remote) as Arc<dyn RemoteStore>,
+            PeerOptions {
+                sync_path: Some(sync_dir.clone()),
+                ..PeerOptions::default()
+            },
+        )
+        .err()
+        .expect("overlapping sync_path must be refused");
+        assert!(matches!(err, MirrorError::StartRefused(_)), "{err:?}");
+    }
+    assert!(
+        !sync_dir.join(".escurel-state").exists(),
+        "refused PeerMirror::open must not create state dir inside sync_path"
+    );
+}
+
+#[tokio::test]
+async fn push_conflict_recovers_cleanly_when_remote_deleted_before_stat() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+
+    let page_id = "markdown/instances/notes/race.md";
+    let v1 = "---\nkind: instance\nskill: notes\nid: race\n---\n# Race\nV1.\n";
+    macbook
+        .push_page(&mac_lane, page_id, v1, Some("alice@example.com"))
+        .await
+        .unwrap();
+
+    // Remote file was edited then deleted before MacBook pushes v2 (so replace sees Changed or NotFound).
+    // Even if `stat` returns None after `Changed`, push_page must recreate cleanly instead of crashing with NotFound.
+    remote.edit(&key("notes/race.md"), "intermediate", None);
+    assert!(remote.remove(&key("notes/race.md")));
+
+    let v2 = "---\nkind: instance\nskill: notes\nid: race\n---\n# Race\nV2.\n";
+    let outcome = macbook
+        .push_page(&mac_lane, page_id, v2, Some("alice@example.com"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, PushOutcome::Created { .. }),
+        "expected recreate when remote vanished: {outcome:?}"
+    );
+    assert_eq!(mac_lane.read_str(page_id).await.as_deref(), Some(v2));
+}
+
+#[tokio::test]
+async fn deleting_canonical_base_cleans_up_base_conflict_entries() {
+    let remote_dir = TempDir::new().unwrap();
+    let mac_state_dir = TempDir::new().unwrap();
+    let win_state_dir = TempDir::new().unwrap();
+    let mac_wc_dir = TempDir::new().unwrap();
+    let win_wc_dir = TempDir::new().unwrap();
+
+    let remote = Arc::new(FakeRemoteStore::open_dir(remote_dir.path()).unwrap());
+    let macbook = PeerMirror::open(
+        mac_state_dir.path(),
+        TENANT,
+        "device-macbook",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let windows = PeerMirror::open(
+        win_state_dir.path(),
+        TENANT,
+        "device-windows",
+        scope(),
+        Arc::clone(&remote) as Arc<dyn RemoteStore>,
+        PeerOptions::default(),
+    )
+    .unwrap();
+    let mac_lane = LocalLane::open(mac_wc_dir.path());
+    let win_lane = LocalLane::open(win_wc_dir.path());
+
+    let page_id = "markdown/instances/notes/base.md";
+    let v1 = "---\nkind: instance\nskill: notes\nid: base\n---\n# Base\nV1.\n";
+    macbook
+        .push_page(&mac_lane, page_id, v1, Some("alice@example.com"))
+        .await
+        .unwrap();
+    windows.pull_changes(&win_lane).await.unwrap();
+
+    // Create a conflict on `base.md`.
+    let mac_v2 = "---\nkind: instance\nskill: notes\nid: base\n---\n# Base\nMac V2.\n";
+    let win_v2 = "---\nkind: instance\nskill: notes\nid: base\n---\n# Base\nWin V2.\n";
+    macbook
+        .push_page(&mac_lane, page_id, mac_v2, Some("alice@example.com"))
+        .await
+        .unwrap();
+    let win_res = windows
+        .push_page(&win_lane, page_id, win_v2, Some("bob@example.com"))
+        .await
+        .unwrap();
+    assert!(matches!(win_res, PushOutcome::Conflict { .. }));
+    assert_eq!(windows.status().conflicts.len(), 1);
+
+    // Deleting the canonical base page clears the conflict entries tied to that base.
+    let del = windows.push_delete(&win_lane, page_id).await.unwrap();
+    assert!(matches!(del, DeleteOutcome::Deleted { .. }));
+    assert!(
+        windows.status().conflicts.is_empty(),
+        "deleting canonical base must clear its conflict entries: {:?}",
+        windows.status().conflicts
+    );
 }

@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -32,6 +32,9 @@ use escurel_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::conflict::{
+    make_conflict_remote_path, parse_conflict_remote_path, sanitize_device_segment,
+};
 use crate::db::now_ms;
 use crate::owner::own_path;
 use crate::{
@@ -53,6 +56,9 @@ pub struct PeerOptions {
     pub codec: Arc<dyn Codec>,
     pub max_remote_bytes: u64,
     pub remote_timeout: Duration,
+    /// Optional local synced folder path that `local_state_dir` must never
+    /// overlap (enforced by [`PeerMirror::open`] via [`paths_overlap`]).
+    pub sync_path: Option<PathBuf>,
 }
 
 impl Default for PeerOptions {
@@ -61,6 +67,7 @@ impl Default for PeerOptions {
             codec: Arc::new(PlainCodec),
             max_remote_bytes: DEFAULT_MAX_REMOTE_BYTES,
             remote_timeout: Duration::from_secs(10),
+            sync_path: None,
         }
     }
 }
@@ -71,6 +78,9 @@ pub struct PeerPageState {
     pub remote_id: String,
     pub remote_version: String,
     pub sha256: String,
+    /// SHA-256 of the decoded local working-copy Markdown at last sync.
+    #[serde(default)]
+    pub local_sha256: String,
     pub remote_path: String,
 }
 
@@ -136,6 +146,23 @@ pub enum PushOutcome {
     },
 }
 
+/// Result of [`PeerMirror::push_delete`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeleteOutcome {
+    Deleted {
+        page_id: String,
+        remote_path: String,
+    },
+    AlreadyAbsent {
+        page_id: String,
+    },
+    Conflict {
+        page_id: String,
+        remote_path: String,
+        remote_version: String,
+    },
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedPeerState {
     version: u32,
@@ -144,6 +171,8 @@ struct PersistedPeerState {
     last_sync_at: Option<i64>,
     pages: BTreeMap<String, PeerPageState>,
     conflicts: Vec<PeerConflict>,
+    #[serde(default)]
+    tombstones: BTreeMap<String, i64>,
 }
 
 /// Ownerless multi-peer mirror client.
@@ -188,6 +217,15 @@ impl PeerMirror {
             return Err(MirrorError::StartRefused(
                 "peer mirror device_id must not be empty".to_owned(),
             ));
+        }
+        if let Some(sync_path) = options.sync_path.as_deref()
+            && paths_overlap(local_state_dir, sync_path)
+        {
+            return Err(MirrorError::StartRefused(format!(
+                "peer state directory {} must not overlap synced folder {}",
+                local_state_dir.display(),
+                sync_path.display()
+            )));
         }
 
         std::fs::create_dir_all(local_state_dir)?;
@@ -289,6 +327,7 @@ impl PeerMirror {
                 Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
                 Err(e) => return Err(MirrorError::Store(e)),
             };
+            let pre_existing_pages: Vec<String> = working.pages.keys().cloned().collect();
             let entries = self.bounded(self.remote.list_folder()).await?;
             let mut seen_pages = HashSet::new();
 
@@ -301,11 +340,9 @@ impl PeerMirror {
                 }
             }
 
-            let gone_pages: Vec<String> = working
-                .pages
-                .keys()
-                .filter(|p| !seen_pages.contains(*p))
-                .cloned()
+            let gone_pages: Vec<String> = pre_existing_pages
+                .into_iter()
+                .filter(|p| !seen_pages.contains(p))
                 .collect();
             for page_id in gone_pages {
                 self.remove_tracked_page(wc, &page_id, &mut working, &mut report)
@@ -349,6 +386,7 @@ impl PeerMirror {
         let encoded = self.options.codec.encode(content)?;
         let encoded_bytes = Bytes::from(encoded);
         let encoded_sha = sha256_hex(&encoded_bytes);
+        let local_sha = sha256_hex(content.as_bytes());
         let key = self.remote_key(&remote_path)?;
 
         let _op = self.op_lock.lock().await;
@@ -390,12 +428,14 @@ impl PeerMirror {
                 {
                     Ok(meta) => {
                         apply_working_copy(wc, page_id, content, principal).await?;
+                        working.tombstones.remove(page_id);
                         working.pages.insert(
                             page_id.to_owned(),
                             PeerPageState {
                                 remote_id: meta.file.id,
                                 remote_version: meta.version.clone(),
                                 sha256: encoded_sha,
+                                local_sha256: local_sha,
                                 remote_path: remote_path.clone(),
                             },
                         );
@@ -406,22 +446,37 @@ impl PeerMirror {
                         }
                     }
                     Err(StoreError::Changed(_)) => {
-                        let head_ref = match self.bounded(self.remote.stat(&key)).await? {
-                            Some(meta) => meta.file,
-                            None => remote_ref,
-                        };
-                        self.resolve_conflict(
-                            wc,
-                            page_id,
-                            &remote_path,
-                            content,
-                            &encoded_bytes,
-                            &encoded_sha,
-                            principal,
-                            &head_ref,
-                            &mut working,
-                        )
-                        .await?
+                        if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
+                            self.resolve_conflict(
+                                wc,
+                                page_id,
+                                &remote_path,
+                                &key,
+                                content,
+                                &encoded_bytes,
+                                &encoded_sha,
+                                &local_sha,
+                                principal,
+                                &meta.file,
+                                &mut working,
+                            )
+                            .await?
+                        } else {
+                            self.recover_missing_stat_on_conflict(
+                                wc,
+                                page_id,
+                                &remote_path,
+                                &key,
+                                content,
+                                &encoded_bytes,
+                                &encoded_sha,
+                                &local_sha,
+                                principal,
+                                &remote_ref,
+                                &mut working,
+                            )
+                            .await?
+                        }
                     }
                     Err(StoreError::NotFound(_)) => {
                         if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
@@ -429,9 +484,11 @@ impl PeerMirror {
                                 wc,
                                 page_id,
                                 &remote_path,
+                                &key,
                                 content,
                                 &encoded_bytes,
                                 &encoded_sha,
+                                &local_sha,
                                 principal,
                                 &meta.file,
                                 &mut working,
@@ -446,6 +503,7 @@ impl PeerMirror {
                                 content,
                                 &encoded_bytes,
                                 &encoded_sha,
+                                &local_sha,
                                 principal,
                                 &mut working,
                             )
@@ -464,6 +522,7 @@ impl PeerMirror {
                     content,
                     &encoded_bytes,
                     &encoded_sha,
+                    &local_sha,
                     principal,
                     &mut working,
                 )
@@ -480,6 +539,312 @@ impl PeerMirror {
         Ok(outcome)
     }
 
+    /// Propagate a local deletion of `page_id` conditionally to the remote
+    /// store.
+    ///
+    /// Uses optimistic CAS on the tracked `remote_version`. If a peer modified
+    /// the file concurrently (`StoreError::Changed`), refuses to delete and
+    /// instead pulls the remote head back into `wc` returning
+    /// [`DeleteOutcome::Conflict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MirrorError::NotMirrored`] if `page_id` is outside `scope`,
+    /// [`MirrorError::Codec`] if decoding a concurrent remote head fails, or
+    /// [`MirrorError::Store`] on remote transport failure.
+    pub async fn push_delete(
+        &self,
+        wc: &dyn WorkingCopy,
+        page_id: &str,
+    ) -> Result<DeleteOutcome, MirrorError> {
+        let Some(remote_path) = self.scope.remote_path(page_id) else {
+            return Err(MirrorError::NotMirrored(page_id.to_owned()));
+        };
+        let key = self.remote_key(&remote_path)?;
+
+        let _op = self.op_lock.lock().await;
+        let mut working = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let outcome = match working.pages.get(page_id).cloned() {
+            None => {
+                if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
+                    let version = self
+                        .adopt_remote_head_on_delete_conflict(
+                            wc,
+                            page_id,
+                            &remote_path,
+                            &meta.file,
+                            &mut working,
+                        )
+                        .await?;
+                    DeleteOutcome::Conflict {
+                        page_id: page_id.to_owned(),
+                        remote_path,
+                        remote_version: version,
+                    }
+                } else {
+                    working.tombstones.insert(page_id.to_owned(), now_ms());
+                    DeleteOutcome::AlreadyAbsent {
+                        page_id: page_id.to_owned(),
+                    }
+                }
+            }
+            Some(prev) => {
+                let remote_ref = RemoteRef {
+                    key: key.clone(),
+                    id: prev.remote_id.clone(),
+                };
+                match self
+                    .bounded(self.remote.delete(&remote_ref, &prev.remote_version))
+                    .await
+                {
+                    Ok(()) => {
+                        working.pages.remove(page_id);
+                        working.conflicts.retain(|c| {
+                            c.conflict_remote_path != prev.remote_path
+                                && c.remote_path != prev.remote_path
+                        });
+                        working.tombstones.insert(page_id.to_owned(), now_ms());
+                        DeleteOutcome::Deleted {
+                            page_id: page_id.to_owned(),
+                            remote_path,
+                        }
+                    }
+                    Err(StoreError::NotFound(_)) => {
+                        if let Some(meta) = self.bounded(self.remote.stat(&key)).await? {
+                            let version = self
+                                .adopt_remote_head_on_delete_conflict(
+                                    wc,
+                                    page_id,
+                                    &remote_path,
+                                    &meta.file,
+                                    &mut working,
+                                )
+                                .await?;
+                            DeleteOutcome::Conflict {
+                                page_id: page_id.to_owned(),
+                                remote_path,
+                                remote_version: version,
+                            }
+                        } else {
+                            working.pages.remove(page_id);
+                            working.conflicts.retain(|c| {
+                                c.conflict_remote_path != prev.remote_path
+                                    && c.remote_path != prev.remote_path
+                            });
+                            working.tombstones.insert(page_id.to_owned(), now_ms());
+                            DeleteOutcome::Deleted {
+                                page_id: page_id.to_owned(),
+                                remote_path,
+                            }
+                        }
+                    }
+                    Err(StoreError::Changed(_)) => {
+                        let head_meta = self.bounded(self.remote.stat(&key)).await?;
+                        if let Some(meta) = head_meta {
+                            let version = self
+                                .adopt_remote_head_on_delete_conflict(
+                                    wc,
+                                    page_id,
+                                    &remote_path,
+                                    &meta.file,
+                                    &mut working,
+                                )
+                                .await?;
+                            DeleteOutcome::Conflict {
+                                page_id: page_id.to_owned(),
+                                remote_path,
+                                remote_version: version,
+                            }
+                        } else {
+                            match self
+                                .adopt_remote_head_on_delete_conflict(
+                                    wc,
+                                    page_id,
+                                    &remote_path,
+                                    &remote_ref,
+                                    &mut working,
+                                )
+                                .await
+                            {
+                                Ok(version) => DeleteOutcome::Conflict {
+                                    page_id: page_id.to_owned(),
+                                    remote_path,
+                                    remote_version: version,
+                                },
+                                Err(MirrorError::Store(StoreError::NotFound(_))) => {
+                                    working.pages.remove(page_id);
+                                    working.conflicts.retain(|c| {
+                                        c.conflict_remote_path != prev.remote_path
+                                            && c.remote_path != prev.remote_path
+                                    });
+                                    working.tombstones.insert(page_id.to_owned(), now_ms());
+                                    DeleteOutcome::Deleted {
+                                        page_id: page_id.to_owned(),
+                                        remote_path,
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => return Err(MirrorError::Store(e)),
+                }
+            }
+        };
+
+        working.last_sync_at = Some(now_ms());
+        save_state_atomic(&self.state_path, &working)?;
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = working;
+        Ok(outcome)
+    }
+
+    async fn adopt_remote_head_on_delete_conflict(
+        &self,
+        wc: &dyn WorkingCopy,
+        page_id: &str,
+        remote_path: &str,
+        head_ref: &RemoteRef,
+        working: &mut PersistedPeerState,
+    ) -> Result<String, MirrorError> {
+        let head = self.bounded(self.remote.read(head_ref)).await?;
+        let head_sha = sha256_hex(&head.body);
+        let accepted = wc
+            .accepted(page_id)
+            .await
+            .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
+        let decoded = self.options.codec.decode(&head.body, accepted.as_deref())?;
+        let local_sha = sha256_hex(decoded.content.as_bytes());
+        apply_working_copy(wc, page_id, &decoded.content, head.meta.editor.as_deref()).await?;
+        working.tombstones.remove(page_id);
+        working.pages.insert(
+            page_id.to_owned(),
+            PeerPageState {
+                remote_id: head.meta.file.id,
+                remote_version: head.meta.version.clone(),
+                sha256: head_sha,
+                local_sha256: local_sha,
+                remote_path: remote_path.to_owned(),
+            },
+        );
+        Ok(head.meta.version)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_missing_stat_on_conflict(
+        &self,
+        wc: &dyn WorkingCopy,
+        page_id: &str,
+        remote_path: &str,
+        key: &Key,
+        content: &str,
+        encoded_bytes: &Bytes,
+        encoded_sha: &str,
+        local_sha: &str,
+        principal: Option<&str>,
+        stale_ref: &RemoteRef,
+        working: &mut PersistedPeerState,
+    ) -> Result<PushOutcome, MirrorError> {
+        match self.bounded(self.remote.lookup(&stale_ref.id)).await {
+            Ok(Some(entry)) if entry.path.as_deref() == Some(remote_path) => {
+                let live_ref = RemoteRef {
+                    key: key.clone(),
+                    id: entry.id,
+                };
+                self.resolve_conflict(
+                    wc,
+                    page_id,
+                    remote_path,
+                    key,
+                    content,
+                    encoded_bytes,
+                    encoded_sha,
+                    local_sha,
+                    principal,
+                    &live_ref,
+                    working,
+                )
+                .await
+            }
+            Ok(Some(_)) | Ok(None) => {
+                // Remote file was deleted or moved to a different path; `key` is vacant.
+                self.create_or_conflict(
+                    wc,
+                    page_id,
+                    remote_path,
+                    key,
+                    content,
+                    encoded_bytes,
+                    encoded_sha,
+                    local_sha,
+                    principal,
+                    working,
+                )
+                .await
+            }
+            Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                self.resolve_conflict(
+                    wc,
+                    page_id,
+                    remote_path,
+                    key,
+                    content,
+                    encoded_bytes,
+                    encoded_sha,
+                    local_sha,
+                    principal,
+                    stale_ref,
+                    working,
+                )
+                .await
+            }
+            Err(e) => Err(MirrorError::Store(e)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_remote_page(
+        &self,
+        wc: &dyn WorkingCopy,
+        page_id: &str,
+        remote_path: &str,
+        key: &Key,
+        content: &str,
+        encoded_bytes: &Bytes,
+        encoded_sha: &str,
+        local_sha: &str,
+        principal: Option<&str>,
+        working: &mut PersistedPeerState,
+    ) -> Result<PushOutcome, MirrorError> {
+        let meta = self
+            .bounded(self.remote.create(key, encoded_bytes.clone()))
+            .await?;
+        apply_working_copy(wc, page_id, content, principal).await?;
+        working.tombstones.remove(page_id);
+        working.pages.insert(
+            page_id.to_owned(),
+            PeerPageState {
+                remote_id: meta.file.id,
+                remote_version: meta.version.clone(),
+                sha256: encoded_sha.to_owned(),
+                local_sha256: local_sha.to_owned(),
+                remote_path: remote_path.to_owned(),
+            },
+        );
+        Ok(PushOutcome::Created {
+            page_id: page_id.to_owned(),
+            remote_path: remote_path.to_owned(),
+            version: meta.version,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_or_conflict(
         &self,
@@ -490,49 +855,59 @@ impl PeerMirror {
         content: &str,
         encoded_bytes: &Bytes,
         encoded_sha: &str,
+        local_sha: &str,
         principal: Option<&str>,
         working: &mut PersistedPeerState,
     ) -> Result<PushOutcome, MirrorError> {
         match self
-            .bounded(self.remote.create(key, encoded_bytes.clone()))
+            .create_remote_page(
+                wc,
+                page_id,
+                remote_path,
+                key,
+                content,
+                encoded_bytes,
+                encoded_sha,
+                local_sha,
+                principal,
+                working,
+            )
             .await
         {
-            Ok(meta) => {
-                apply_working_copy(wc, page_id, content, principal).await?;
-                working.pages.insert(
-                    page_id.to_owned(),
-                    PeerPageState {
-                        remote_id: meta.file.id,
-                        remote_version: meta.version.clone(),
-                        sha256: encoded_sha.to_owned(),
-                        remote_path: remote_path.to_owned(),
-                    },
-                );
-                Ok(PushOutcome::Created {
-                    page_id: page_id.to_owned(),
-                    remote_path: remote_path.to_owned(),
-                    version: meta.version,
-                })
+            Ok(outcome) => Ok(outcome),
+            Err(MirrorError::Store(StoreError::Changed(_))) => {
+                if let Some(head_meta) = self.bounded(self.remote.stat(key)).await? {
+                    self.resolve_conflict(
+                        wc,
+                        page_id,
+                        remote_path,
+                        key,
+                        content,
+                        encoded_bytes,
+                        encoded_sha,
+                        local_sha,
+                        principal,
+                        &head_meta.file,
+                        working,
+                    )
+                    .await
+                } else {
+                    self.create_remote_page(
+                        wc,
+                        page_id,
+                        remote_path,
+                        key,
+                        content,
+                        encoded_bytes,
+                        encoded_sha,
+                        local_sha,
+                        principal,
+                        working,
+                    )
+                    .await
+                }
             }
-            Err(StoreError::Changed(_)) => {
-                let head_meta = self
-                    .bounded(self.remote.stat(key))
-                    .await?
-                    .ok_or_else(|| MirrorError::Store(StoreError::NotFound(key.clone())))?;
-                self.resolve_conflict(
-                    wc,
-                    page_id,
-                    remote_path,
-                    content,
-                    encoded_bytes,
-                    encoded_sha,
-                    principal,
-                    &head_meta.file,
-                    working,
-                )
-                .await
-            }
-            Err(e) => Err(MirrorError::Store(e)),
+            Err(e) => Err(e),
         }
     }
 
@@ -542,30 +917,55 @@ impl PeerMirror {
         wc: &dyn WorkingCopy,
         page_id: &str,
         remote_path: &str,
+        key: &Key,
         content: &str,
         encoded_bytes: &Bytes,
         encoded_sha: &str,
+        local_sha: &str,
         principal: Option<&str>,
         head_ref: &RemoteRef,
         working: &mut PersistedPeerState,
     ) -> Result<PushOutcome, MirrorError> {
-        let head = self.bounded(self.remote.read(head_ref)).await?;
+        let head = match self.bounded(self.remote.read(head_ref)).await {
+            Ok(h) if h.meta.file.key == *key => h,
+            Ok(_) | Err(StoreError::NotFound(_)) => {
+                // Stale ref either disappeared or now lives at a different path.
+                return self
+                    .create_remote_page(
+                        wc,
+                        page_id,
+                        remote_path,
+                        key,
+                        content,
+                        encoded_bytes,
+                        encoded_sha,
+                        local_sha,
+                        principal,
+                        working,
+                    )
+                    .await;
+            }
+            Err(e) => return Err(MirrorError::Store(e)),
+        };
         let head_sha = sha256_hex(&head.body);
         let accepted = wc
             .accepted(page_id)
             .await
             .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?;
         let decoded = self.options.codec.decode(&head.body, accepted.as_deref())?;
+        let decoded_local_sha = sha256_hex(decoded.content.as_bytes());
 
         // Converged identically on both peers — no conflict copy needed.
         if head_sha == encoded_sha {
             apply_working_copy(wc, page_id, &decoded.content, head.meta.editor.as_deref()).await?;
+            working.tombstones.remove(page_id);
             working.pages.insert(
                 page_id.to_owned(),
                 PeerPageState {
                     remote_id: head.meta.file.id,
                     remote_version: head.meta.version.clone(),
                     sha256: head_sha,
+                    local_sha256: decoded_local_sha,
                     remote_path: remote_path.to_owned(),
                 },
             );
@@ -588,12 +988,14 @@ impl PeerMirror {
         // 2. Conflicting local edit is preserved in the surfaced conflict copy.
         apply_working_copy(wc, &conflict_page_id, content, principal).await?;
 
+        working.tombstones.remove(page_id);
         working.pages.insert(
             page_id.to_owned(),
             PeerPageState {
                 remote_id: head.meta.file.id,
                 remote_version: head.meta.version.clone(),
                 sha256: head_sha,
+                local_sha256: decoded_local_sha,
                 remote_path: remote_path.to_owned(),
             },
         );
@@ -603,6 +1005,7 @@ impl PeerMirror {
                 remote_id: conflict_meta.file.id,
                 remote_version: conflict_meta.version,
                 sha256: encoded_sha.to_owned(),
+                local_sha256: local_sha.to_owned(),
                 remote_path: conflict_remote_path.clone(),
             },
         );
@@ -692,37 +1095,41 @@ impl PeerMirror {
         if own_path(path) {
             return Ok(None);
         }
-        match entry.kind {
-            EntryKind::Folder => return Ok(None),
-            EntryKind::Native(_) => {
-                report.skipped_ignored += 1;
-                return Ok(None);
-            }
-            EntryKind::File => {}
-        }
-        if path.starts_with(&format!("{ORIGINALS_FOLDER}/"))
-            || path.starts_with("archive/")
-            || !path.ends_with(".md")
-        {
-            report.skipped_ignored += 1;
-            return Ok(None);
-        }
-        let page_id = format!("markdown/instances/{path}");
-        if !self.scope.is_mirrored(&page_id) {
-            report.skipped_ignored += 1;
-            return Ok(None);
-        }
 
-        // If this remote file id was previously tracked at another path, drop the stale entry.
+        let candidate_page_id = match entry.kind {
+            EntryKind::Folder => return Ok(None),
+            EntryKind::Native(_) => None,
+            EntryKind::File => {
+                if path.starts_with(&format!("{ORIGINALS_FOLDER}/"))
+                    || path.starts_with("archive/")
+                    || !path.ends_with(".md")
+                {
+                    None
+                } else {
+                    let page_id = format!("markdown/instances/{path}");
+                    self.scope.is_mirrored(&page_id).then_some(page_id)
+                }
+            }
+        };
+
+        // Check stale `remote_id` BEFORE filtering out-of-scope / non-`.md` paths
+        // so remote renames out of scope are tracked and removed cleanly.
         let old_page: Option<String> = working
             .pages
             .iter()
-            .find(|(k, v)| v.remote_id == entry.id && k.as_str() != page_id)
+            .find(|(k, v)| {
+                v.remote_id == entry.id && candidate_page_id.as_deref() != Some(k.as_str())
+            })
             .map(|(k, _)| k.clone());
         if let Some(stale) = old_page {
             self.remove_tracked_page(wc, &stale, working, report)
                 .await?;
         }
+
+        let Some(page_id) = candidate_page_id else {
+            report.skipped_ignored += 1;
+            return Ok(None);
+        };
 
         report.checked += 1;
         let key = self.remote_key(path)?;
@@ -782,6 +1189,35 @@ impl PeerMirror {
                 return Ok(Some(page_id));
             }
         };
+        let remote_local_sha = sha256_hex(decoded.content.as_bytes());
+
+        // Preserve dirty local edits as a conflict copy before applying remote edit.
+        if let Some(local_content) = accepted.as_deref() {
+            let cur_local_sha = sha256_hex(local_content.as_bytes());
+            let dirty = match working.pages.get(&page_id) {
+                Some(prev) => {
+                    let baseline = if prev.local_sha256.is_empty() {
+                        &prev.sha256
+                    } else {
+                        &prev.local_sha256
+                    };
+                    cur_local_sha != *baseline && cur_local_sha != remote_local_sha
+                }
+                None => cur_local_sha != remote_local_sha && !is_archived_markdown(local_content),
+            };
+            if dirty {
+                let _ = self
+                    .preserve_dirty_local_as_conflict(
+                        wc,
+                        &page_id,
+                        path,
+                        local_content,
+                        working,
+                        report,
+                    )
+                    .await?;
+            }
+        }
 
         apply_working_copy(
             wc,
@@ -791,12 +1227,14 @@ impl PeerMirror {
         )
         .await?;
 
+        working.tombstones.remove(&page_id);
         working.pages.insert(
             page_id.clone(),
             PeerPageState {
                 remote_id: remote_file.meta.file.id,
                 remote_version: remote_file.meta.version,
                 sha256: actual_sha,
+                local_sha256: remote_local_sha,
                 remote_path: path.to_owned(),
             },
         );
@@ -823,6 +1261,55 @@ impl PeerMirror {
         Ok(Some(page_id))
     }
 
+    async fn preserve_dirty_local_as_conflict(
+        &self,
+        wc: &dyn WorkingCopy,
+        base_page_id: &str,
+        base_remote_path: &str,
+        local_content: &str,
+        working: &mut PersistedPeerState,
+        report: &mut PullReport,
+    ) -> Result<String, MirrorError> {
+        let encoded = self.options.codec.encode(local_content)?;
+        let encoded_bytes = Bytes::from(encoded);
+        let encoded_sha = sha256_hex(&encoded_bytes);
+        let local_sha = sha256_hex(local_content.as_bytes());
+        let ts_ms = now_ms();
+        let device_seg = sanitize_device_segment(&self.device_id);
+
+        let (conflict_remote_path, conflict_meta) = self
+            .create_conflict_remote(base_remote_path, &device_seg, ts_ms, &encoded_bytes)
+            .await?;
+        let conflict_page_id = format!("markdown/instances/{conflict_remote_path}");
+        apply_working_copy(wc, &conflict_page_id, local_content, None).await?;
+
+        working.pages.insert(
+            conflict_page_id.clone(),
+            PeerPageState {
+                remote_id: conflict_meta.file.id,
+                remote_version: conflict_meta.version,
+                sha256: encoded_sha,
+                local_sha256: local_sha,
+                remote_path: conflict_remote_path.clone(),
+            },
+        );
+        let inserted = record_conflict(
+            &mut working.conflicts,
+            PeerConflict {
+                page_id: base_page_id.to_owned(),
+                remote_path: base_remote_path.to_owned(),
+                conflict_page_id: conflict_page_id.clone(),
+                conflict_remote_path: conflict_remote_path.clone(),
+                device_id: self.device_id.clone(),
+                detected_at_ms: ts_ms,
+            },
+        );
+        if inserted {
+            report.conflicts_discovered.push(conflict_page_id);
+        }
+        Ok(conflict_remote_path)
+    }
+
     async fn remove_tracked_page(
         &self,
         wc: &dyn WorkingCopy,
@@ -830,23 +1317,52 @@ impl PeerMirror {
         working: &mut PersistedPeerState,
         report: &mut PullReport,
     ) -> Result<(), MirrorError> {
-        if let Some(removed) = working.pages.remove(page_id) {
-            working
-                .conflicts
-                .retain(|c| c.conflict_remote_path != removed.remote_path);
-            if let Some(existing_content) = wc
-                .accepted(page_id)
+        let Some(existing) = working.pages.get(page_id).cloned() else {
+            return Ok(());
+        };
+        let mut newly_created_conflict: Option<String> = None;
+        if let Some(existing_content) = wc
+            .accepted(page_id)
+            .await
+            .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?
+        {
+            let cur_local_sha = sha256_hex(existing_content.as_bytes());
+            let baseline = if existing.local_sha256.is_empty() {
+                &existing.sha256
+            } else {
+                &existing.local_sha256
+            };
+            if cur_local_sha != *baseline && !is_archived_markdown(&existing_content) {
+                newly_created_conflict = Some(
+                    self.preserve_dirty_local_as_conflict(
+                        wc,
+                        page_id,
+                        &existing.remote_path,
+                        &existing_content,
+                        working,
+                        report,
+                    )
+                    .await?,
+                );
+            }
+            if let Some(archived_content) = wc
+                .archived(&existing_content)
                 .await
                 .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?
-                && let Some(archived_content) = wc
-                    .archived(&existing_content)
-                    .await
-                    .map_err(|e| MirrorError::WorkingCopy(e.to_string()))?
             {
                 apply_working_copy(wc, page_id, &archived_content, None).await?;
             }
-            report.removed.push(page_id.to_owned());
         }
+        working.pages.remove(page_id);
+        working.conflicts.retain(|c| {
+            let keep_new = newly_created_conflict
+                .as_deref()
+                .is_some_and(|p| c.conflict_remote_path == p);
+            keep_new
+                || (c.conflict_remote_path != existing.remote_path
+                    && c.remote_path != existing.remote_path)
+        });
+        report.removed.push(page_id.to_owned());
         Ok(())
     }
 
@@ -896,60 +1412,56 @@ fn dedupe_entries(entries: Vec<RemoteEntry>) -> Vec<RemoteEntry> {
         .collect()
 }
 
-fn sanitize_device_segment(device_id: &str) -> String {
-    let mut out = String::with_capacity(device_id.len());
-    let mut prev_dash = false;
-    for ch in device_id.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() || lower == '_' {
-            out.push(lower);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
+fn normalize_for_overlap(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut probe = abs.as_path();
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    while !probe.exists() {
+        let Some(name) = probe.components().next_back() else {
+            break;
+        };
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        tail.push(name);
+        probe = parent;
+    }
+    let mut base = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for comp in tail.into_iter().rev() {
+        match comp {
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => base.push(seg),
+            Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    let trimmed = out.trim_end_matches('-');
-    if trimmed.is_empty() {
-        "device".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    base
 }
 
-fn make_conflict_remote_path(
-    remote_path: &str,
-    device_seg: &str,
-    ts_ms: i64,
-    attempt: usize,
-) -> Option<String> {
-    let base = remote_path.strip_suffix(".md")?;
-    if attempt == 0 {
-        Some(format!("{base}.conflict-{device_seg}-{ts_ms}.md"))
-    } else {
-        Some(format!("{base}.conflict-{device_seg}-{ts_ms}-{attempt}.md"))
-    }
+/// Return `true` if `a` and `b` are identical or one is an ancestor of the other.
+#[must_use]
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    na.starts_with(&nb) || nb.starts_with(&na)
 }
 
-fn parse_conflict_remote_path(remote_path: &str) -> Option<(String, String)> {
-    let without_ext = remote_path.strip_suffix(".md")?;
-    let (dir, stem) = match without_ext.rsplit_once('/') {
-        Some((d, s)) => (Some(d), s),
-        None => (None, without_ext),
-    };
-    let (base_stem, rest) = stem.split_once(".conflict-")?;
-    if base_stem.is_empty() || rest.is_empty() {
-        return None;
-    }
-    let base_remote_path = match dir {
-        Some(d) => format!("{d}/{base_stem}.md"),
-        None => format!("{base_stem}.md"),
-    };
-    let device = rest
-        .rsplit_once('-')
-        .map_or(rest, |(dev, _ts)| dev)
-        .to_owned();
-    Some((base_remote_path, device))
+fn is_archived_markdown(raw: &str) -> bool {
+    escurel_md::parse(raw).is_ok_and(|p| {
+        p.frontmatter
+            .fields
+            .get("archived")
+            .and_then(escurel_md::YamlValue::as_bool)
+            == Some(true)
+    })
 }
 
 fn record_conflict(conflicts: &mut Vec<PeerConflict>, conflict: PeerConflict) -> bool {

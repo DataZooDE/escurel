@@ -1570,3 +1570,408 @@ async fn drive_my_drive_roundtrip_omits_shared_drive_params_and_uses_device_oaut
 
     server.abort();
 }
+
+#[tokio::test]
+async fn drive_resolve_or_create_folder_path_walks_and_creates_segments_under_my_drive_root() {
+    #[derive(Clone)]
+    struct Item {
+        id: String,
+        name: String,
+        parent: String,
+        mime: String,
+        revs: Vec<(String, Bytes)>,
+    }
+
+    struct DriveState {
+        next_id: u64,
+        next_rev: u64,
+        folder_creates: usize,
+        items: BTreeMap<String, Item>,
+    }
+
+    let mut items = BTreeMap::new();
+    items.insert(
+        "root".to_owned(),
+        Item {
+            id: "root".to_owned(),
+            name: "My Drive".to_owned(),
+            parent: String::new(),
+            mime: "application/vnd.google-apps.folder".to_owned(),
+            revs: Vec::new(),
+        },
+    );
+
+    let state = Arc::new(Mutex::new(DriveState {
+        next_id: 0,
+        next_rev: 0,
+        folder_creates: 0,
+        items,
+    }));
+
+    let st = Arc::clone(&state);
+    let (addr, server) = spawn_http_server(move |req| {
+        for forbidden_param in [
+            "supportsAllDrives",
+            "includeItemsFromAllDrives",
+            "driveId",
+            "corpora",
+        ] {
+            assert!(
+                !req.query.contains_key(forbidden_param),
+                "My Drive must omit {forbidden_param}"
+            );
+        }
+        let mut s = st.lock().unwrap();
+        if req.method == "GET" && req.path == "/drive/v3/files/generateIds" {
+            s.next_id += 1;
+            return HttpResponse::json(
+                200,
+                serde_json::json!({ "ids": [format!("gd-file-{}", s.next_id)] }),
+            );
+        }
+        if req.method == "POST" && req.path == "/upload/drive/v3/files" {
+            let ct = req.headers.get("content-type").cloned().unwrap_or_default();
+            let boundary = ct.split("boundary=").nth(1).unwrap().trim();
+            let marker = format!("--{boundary}\r\n").into_bytes();
+            let raw = &req.body;
+            let first = raw
+                .windows(marker.len())
+                .position(|w| w == marker.as_slice())
+                .unwrap()
+                + marker.len();
+            let second_rel = raw[first..]
+                .windows(marker.len())
+                .position(|w| w == marker.as_slice())
+                .unwrap();
+            let part1 = std::str::from_utf8(&raw[first..first + second_rel]).unwrap();
+            let json_str = part1.split("\r\n\r\n").nth(1).unwrap().trim();
+            let meta: serde_json::Value = serde_json::from_str(json_str).unwrap();
+            let rest = &raw[first + second_rel + marker.len()..];
+            let body_start = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let end_marker = format!("\r\n--{boundary}--").into_bytes();
+            let body_end = rest[body_start..]
+                .windows(end_marker.len())
+                .position(|w| w == end_marker.as_slice())
+                .unwrap();
+            let file_bytes = Bytes::copy_from_slice(&rest[body_start..body_start + body_end]);
+
+            let id = meta["id"].as_str().unwrap().to_owned();
+            s.next_rev += 1;
+            let rev_id = format!("r-{}", s.next_rev);
+            let item = Item {
+                id: id.clone(),
+                name: meta["name"].as_str().unwrap().to_owned(),
+                parent: meta["parents"][0].as_str().unwrap().to_owned(),
+                mime: meta["mimeType"].as_str().unwrap().to_owned(),
+                revs: vec![(rev_id.clone(), file_bytes.clone())],
+            };
+            s.items.insert(id.clone(), item.clone());
+            return HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "id": item.id,
+                    "name": item.name,
+                    "mimeType": item.mime,
+                    "parents": [item.parent],
+                    "trashed": false,
+                    "headRevisionId": rev_id,
+                    "sha256Checksum": sha256_hex(&file_bytes),
+                    "size": file_bytes.len().to_string(),
+                    "createdTime": "2026-12-19T00:00:00Z"
+                }),
+            );
+        }
+        if req.path == "/drive/v3/files" {
+            if req.method == "POST" {
+                let meta: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                s.next_id += 1;
+                s.folder_creates += 1;
+                let id = format!("gd-folder-{}", s.next_id);
+                let item = Item {
+                    id: id.clone(),
+                    name: meta["name"].as_str().unwrap().to_owned(),
+                    parent: meta["parents"][0].as_str().unwrap().to_owned(),
+                    mime: meta["mimeType"].as_str().unwrap().to_owned(),
+                    revs: Vec::new(),
+                };
+                s.items.insert(id.clone(), item);
+                return HttpResponse::json(200, serde_json::json!({ "id": id }));
+            }
+            if req.method == "GET" {
+                let q = req.query.get("q").cloned().unwrap_or_default();
+                let mut matched = Vec::new();
+                for it in s.items.values() {
+                    if !q.contains(&format!("'{}' in parents", it.parent)) {
+                        continue;
+                    }
+                    if q.contains("mimeType = 'application/vnd.google-apps.folder'")
+                        && it.mime != "application/vnd.google-apps.folder"
+                    {
+                        continue;
+                    }
+                    if let Some((_, rest)) = q.split_once("name = '")
+                        && let Some((wanted, _)) = rest.split_once('\'')
+                        && it.name != wanted
+                    {
+                        continue;
+                    }
+                    let head = it.revs.last();
+                    matched.push(serde_json::json!({
+                        "id": it.id,
+                        "name": it.name,
+                        "mimeType": it.mime,
+                        "parents": [it.parent],
+                        "trashed": false,
+                        "headRevisionId": head.map(|(r, _)| r.clone()),
+                        "sha256Checksum": head.map(|(_, b)| sha256_hex(b)),
+                        "size": head.map(|(_, b)| b.len().to_string()),
+                        "createdTime": "2026-12-19T00:00:00Z"
+                    }));
+                }
+                return HttpResponse::json(200, serde_json::json!({ "files": matched }));
+            }
+        }
+        if let Some(id) = req.path.strip_prefix("/drive/v3/files/")
+            && !id.contains('/')
+            && req.method == "GET"
+            && let Some(it) = s.items.get(id)
+        {
+            let head = it.revs.last();
+            return HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "id": it.id,
+                    "name": it.name,
+                    "mimeType": it.mime,
+                    "parents": [it.parent],
+                    "trashed": false,
+                    "headRevisionId": head.map(|(r, _)| r.clone()),
+                    "sha256Checksum": head.map(|(_, b)| sha256_hex(b)),
+                    "size": head.map(|(_, b)| b.len().to_string()),
+                    "createdTime": "2026-12-19T00:00:00Z"
+                }),
+            );
+        }
+        HttpResponse::json(404, serde_json::json!({}))
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("gd_token.json");
+    let seeded = StoredToken {
+        access_token: SecretString::new("gd-tok-1"),
+        refresh_token: Some(SecretString::new("gd-ref-1")),
+        expires_at_unix: now_unix() + 3600,
+        token_type: Some("Bearer".to_owned()),
+        scope: Some(GOOGLE_DRIVE_SCOPE.to_owned()),
+    };
+    std::fs::write(&token_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let oauth_cfg = DeviceOAuthConfig::new(
+        format!("http://{addr}/device/code"),
+        format!("http://{addr}/token"),
+        "cid-gd",
+        vec![GOOGLE_DRIVE_SCOPE.to_owned()],
+        &token_path,
+    );
+    let provider = Arc::new(DeviceOAuthTokenProvider::new(oauth_cfg).unwrap());
+
+    let mut root_cfg = DriveConfig::my_drive("root", Arc::clone(&provider), "drive");
+    root_cfg.api_base = format!("http://{addr}");
+    let root_store = DriveStore::open(root_cfg.clone()).unwrap();
+
+    // Traversal segment must be refused.
+    let bad = root_store
+        .resolve_or_create_folder_path("Escurel/../evil")
+        .await;
+    assert!(bad.is_err(), "expected traversal path to be rejected");
+
+    // First call creates Escurel -> personal under root.
+    let folder_id = root_store
+        .resolve_or_create_folder_path("/Escurel/personal/")
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().folder_creates, 2);
+
+    // Second call on a fresh DriveStore (empty cache) reuses existing folders.
+    let fresh_store = DriveStore::open(root_cfg).unwrap();
+    let resolved_again = fresh_store
+        .resolve_or_create_folder_path("Escurel/personal")
+        .await
+        .unwrap();
+    assert_eq!(resolved_again, folder_id);
+    assert_eq!(state.lock().unwrap().folder_creates, 2);
+
+    // Store opened directly against the resolved folder_id probes & writes inside it.
+    let mut target_cfg = DriveConfig::my_drive(&folder_id, provider, "drive");
+    target_cfg.api_base = format!("http://{addr}");
+    let target_store = DriveStore::open(target_cfg).unwrap();
+    target_store.probe().await.unwrap();
+    target_store
+        .create(&key("notes/welcome.md"), Bytes::from_static(b"# Welcome"))
+        .await
+        .unwrap();
+    let listed = target_store.list_folder().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path.as_deref(), Some("notes/welcome.md"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn oauth_persist_creates_0700_dirs_and_preserves_error_description() {
+    let (addr, server) =
+        spawn_http_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/device/ok") => HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "device_code": "dc-1",
+                    "user_code": "UC-1",
+                    "verification_uri": "https://example.com/device",
+                    "expires_in": 60,
+                    "interval": 0
+                }),
+            ),
+            ("POST", "/device/fail") => HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "invalid_client",
+                    "error_description": "Client registration could not be verified"
+                }),
+            ),
+            ("POST", "/token/ok") => HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "tok-ok",
+                    "refresh_token": "ref-ok",
+                    "expires_in": 3600
+                }),
+            ),
+            ("POST", "/token/fail") => HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "The refresh token was revoked by user"
+                }),
+            ),
+            _ => HttpResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+
+    // 1. start_device_flow preserves error_description.
+    let dir = tempfile::tempdir().unwrap();
+    let fail_cfg = DeviceOAuthConfig::new(
+        format!("http://{addr}/device/fail"),
+        format!("http://{addr}/token/ok"),
+        "cid",
+        vec![],
+        dir.path().join("unused.json"),
+    );
+    let fail_provider = DeviceOAuthTokenProvider::new(fail_cfg).unwrap();
+    let err = fail_provider
+        .start_device_flow()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid_client") && err.contains("Client registration could not be verified"),
+        "missing error_description in start_device_flow error: {err}"
+    );
+
+    // 2. poll_for_token creates nested parent directories with 0700 on Unix.
+    let nested_token_path = dir.path().join("deep/secret-dir/token.json");
+    let ok_cfg = DeviceOAuthConfig::new(
+        format!("http://{addr}/device/ok"),
+        format!("http://{addr}/token/ok"),
+        "cid",
+        vec![],
+        &nested_token_path,
+    );
+    let ok_provider = DeviceOAuthTokenProvider::new(ok_cfg).unwrap();
+    let flow = ok_provider.start_device_flow().await.unwrap();
+    ok_provider.poll_for_token(&flow).await.unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let deep_mode = std::fs::metadata(dir.path().join("deep"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let parent_mode = std::fs::metadata(nested_token_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            deep_mode, 0o700,
+            "parent dir must be 0700, got {deep_mode:o}"
+        );
+        assert_eq!(
+            parent_mode, 0o700,
+            "leaf dir must be 0700, got {parent_mode:o}"
+        );
+    }
+
+    // 3. Refresh failure preserves error_description.
+    let refresh_token_path = dir.path().join("refresh.json");
+    let expired = StoredToken {
+        access_token: SecretString::new("old-tok"),
+        refresh_token: Some(SecretString::new("revoked-ref")),
+        expires_at_unix: 1,
+        token_type: None,
+        scope: None,
+    };
+    std::fs::write(&refresh_token_path, serde_json::to_vec(&expired).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&refresh_token_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let refresh_cfg = DeviceOAuthConfig::new(
+        format!("http://{addr}/device/ok"),
+        format!("http://{addr}/token/fail"),
+        "cid",
+        vec![],
+        &refresh_token_path,
+    );
+    let refresh_provider = DeviceOAuthTokenProvider::new(refresh_cfg).unwrap();
+    let refresh_err = refresh_provider
+        .access_token()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refresh_err.contains("invalid_grant")
+            && refresh_err.contains("The refresh token was revoked by user"),
+        "missing error_description in refresh error: {refresh_err}"
+    );
+    assert!(!refresh_err.contains("revoked-ref"), "{refresh_err}");
+
+    // 4. Non-regular file (directory) at token_path is refused cleanly on open-once check.
+    let dir_as_token = dir.path().join("dir-as-token.json");
+    std::fs::create_dir_all(&dir_as_token).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir_as_token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_cfg = DeviceOAuthConfig::new(
+        format!("http://{addr}/device/ok"),
+        format!("http://{addr}/token/ok"),
+        "cid",
+        vec![],
+        &dir_as_token,
+    );
+    let bad_provider = DeviceOAuthTokenProvider::new(bad_cfg).unwrap();
+    assert!(bad_provider.access_token().await.is_err());
+
+    server.abort();
+}
