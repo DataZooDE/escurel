@@ -526,6 +526,47 @@ pub fn resolve_client_target(
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<(String, SecretString)> {
+    let (url, token) =
+        resolve_client_target_parts(cli_server, cli_token, cli_workspace, cli_config)?;
+    Ok((url, SecretString::from(token)))
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    match host {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => {
+            let unbracketed = h.trim_start_matches('[').trim_end_matches(']');
+            unbracketed
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
+fn is_local_daemon_url(explicit: &str, daemon_url: Option<&str>) -> bool {
+    let Some(daemon) = daemon_url else {
+        return false;
+    };
+    let Ok(exp_u) = reqwest::Url::parse(explicit.trim_end_matches('/')) else {
+        return false;
+    };
+    let Ok(dae_u) = reqwest::Url::parse(daemon.trim_end_matches('/')) else {
+        return false;
+    };
+    exp_u.scheme() == "http"
+        && dae_u.scheme() == "http"
+        && is_loopback_host(exp_u.host_str())
+        && is_loopback_host(dae_u.host_str())
+        && exp_u.port_or_known_default() == dae_u.port_or_known_default()
+}
+
+fn resolve_client_target_parts(
+    cli_server: Option<&str>,
+    cli_token: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<(String, String)> {
     let config_path = resolve_config_path(cli_config).ok();
     let cfg = config_path
         .as_deref()
@@ -533,19 +574,30 @@ pub fn resolve_client_target(
         .and_then(|p| load_config(p).ok());
     let data_dir = resolve_data_dir(cfg.as_ref()).ok();
 
-    let mut base = if let Some(s) = cli_server {
-        s.trim_end_matches('/').to_owned()
-    } else if let Some(c) = cfg.as_ref()
+    let local_daemon_url = if let Some(c) = cfg.as_ref()
         && c.server.mode.as_deref() == Some("local")
     {
         if let Some(dd) = data_dir.as_deref()
             && let Ok(LockState::Running(info)) = inspect_lock(dd)
         {
-            info.url.trim_end_matches('/').to_owned()
+            Some(info.url.trim_end_matches('/').to_owned())
         } else {
             let listen = c.server.listen_http.as_deref().unwrap_or("127.0.0.1:8080");
-            format!("http://{listen}")
+            Some(format!("http://{listen}"))
         }
+    } else {
+        None
+    };
+
+    let targeting_local = match cli_server {
+        None => true,
+        Some(s) => is_local_daemon_url(s, local_daemon_url.as_deref()),
+    };
+
+    let mut base = if let Some(s) = cli_server {
+        s.trim_end_matches('/').to_owned()
+    } else if let Some(url) = local_daemon_url {
+        url
     } else {
         "http://127.0.0.1:8080".to_owned()
     };
@@ -564,13 +616,13 @@ pub fn resolve_client_target(
 
     let token_str = if let Some(t) = cli_token {
         t.to_owned()
-    } else if let Some(dd) = data_dir.as_deref() {
+    } else if targeting_local && let Some(dd) = data_dir.as_deref() {
         read_local_token(cfg.as_ref(), dd).unwrap_or_default()
     } else {
         String::new()
     };
 
-    Ok((base, SecretString::from(token_str)))
+    Ok((base, token_str))
 }
 
 fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
@@ -874,6 +926,51 @@ fn stop_pid(pid: u32, force: bool) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_unlock_bounded<F>(
+    data_dir: &Path,
+    pid: u32,
+    force: bool,
+    graceful_wait: Duration,
+    force_wait: Duration,
+    mut force_kill: F,
+) -> Result<()>
+where
+    F: FnMut(u32) -> Result<()>,
+{
+    let graceful_deadline = Instant::now() + graceful_wait;
+    loop {
+        match inspect_lock(data_dir)? {
+            LockState::NotRunning | LockState::Stale => return Ok(()),
+            LockState::Running(_) => {
+                if Instant::now() >= graceful_deadline {
+                    if !force {
+                        bail!(
+                            "escurel-server (pid={pid}) did not exit within {}s; retry with `--force`",
+                            graceful_wait.as_secs()
+                        );
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    force_kill(pid)?;
+    let force_deadline = Instant::now() + force_wait;
+    loop {
+        match inspect_lock(data_dir)? {
+            LockState::NotRunning | LockState::Stale => return Ok(()),
+            LockState::Running(_) => {
+                if Instant::now() >= force_deadline {
+                    bail!("escurel-server (pid={pid}) still holds server.lock after --force kill");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value> {
     let config_path = resolve_config_path(cli_config)?;
     let cfg = config_path
@@ -893,31 +990,22 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
     };
 
     stop_pid(info.pid, args.force)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match inspect_lock(&data_dir)? {
-            LockState::NotRunning | LockState::Stale => {
-                return Ok(json!({
-                    "status": "stopped",
-                    "was_running": true,
-                    "pid": info.pid,
-                    "url": info.url,
-                }));
-            }
-            LockState::Running(_) => {
-                if Instant::now() >= deadline {
-                    if !args.force {
-                        bail!(
-                            "escurel-server (pid={}) did not exit within 10s; retry with `--force`",
-                            info.pid
-                        );
-                    }
-                    stop_pid(info.pid, true)?;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
+    wait_for_unlock_bounded(
+        &data_dir,
+        info.pid,
+        args.force,
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        |pid| stop_pid(pid, true),
+    )
+    .await?;
+
+    Ok(json!({
+        "status": "stopped",
+        "was_running": true,
+        "pid": info.pid,
+        "url": info.url,
+    }))
 }
 
 pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
@@ -1231,4 +1319,126 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
         "ok": all_ok,
         "checks": checks,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_server_never_receives_local_bearer_token() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let token_path = data_dir.join("token");
+        std::fs::write(&token_path, "local-secret-bearer-token\n").unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen_http = "127.0.0.1:8080"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Explicit remote --server must NEVER receive the local bearer token.
+        let (url, tok) = resolve_client_target_parts(
+            Some("https://escurel.example.com"),
+            None,
+            None,
+            Some(&cfg_path),
+        )
+        .unwrap();
+        assert_eq!(url, "https://escurel.example.com");
+        assert_eq!(tok, "", "remote server must not receive local token");
+
+        // Non-loopback HTTP URL must also never receive the local token.
+        let (_, tok_lan) =
+            resolve_client_target_parts(Some("http://10.0.0.5:8080"), None, None, Some(&cfg_path))
+                .unwrap();
+        assert_eq!(tok_lan, "", "LAN server must not receive local token");
+
+        // Different loopback port not matching the local daemon must not receive it either.
+        let (_, tok_other_port) =
+            resolve_client_target_parts(Some("http://127.0.0.1:9999"), None, None, Some(&cfg_path))
+                .unwrap();
+        assert_eq!(
+            tok_other_port, "",
+            "unrelated loopback port must not receive local token"
+        );
+
+        // Default (cli_server = None) targeting local daemon DOES auto-load local token.
+        let (local_url, local_tok) =
+            resolve_client_target_parts(None, None, Some("personal"), Some(&cfg_path)).unwrap();
+        assert_eq!(local_url, "http://127.0.0.1:8080/w/personal");
+        assert_eq!(local_tok, "local-secret-bearer-token");
+
+        // Explicit --server matching the local daemon URL also loads it.
+        let (matched_url, matched_tok) = resolve_client_target_parts(
+            Some("http://127.0.0.1:8080"),
+            None,
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        assert_eq!(matched_url, "http://127.0.0.1:8080/w/personal");
+        assert_eq!(matched_tok, "local-secret-bearer-token");
+    }
+
+    #[tokio::test]
+    async fn wait_for_unlock_bounded_bails_instead_of_looping_on_force() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = dir.path().join("server.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock().unwrap();
+        std::fs::write(
+            &lock_path,
+            serde_json::to_string(&ServerLockInfo {
+                pid: 99999,
+                url: "http://127.0.0.1:8080".to_owned(),
+                workspaces: vec!["personal".to_owned()],
+                started_at: "2026-12-19T00:00:00Z".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut kills = 0usize;
+        let err = wait_for_unlock_bounded(
+            dir.path(),
+            99999,
+            true,
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            |_| {
+                kills += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(kills, 1, "force kill must fire once, not loop forever");
+        assert!(
+            err.to_string().contains("still holds server.lock"),
+            "unexpected error: {err}"
+        );
+        let _ = file.unlock();
+    }
 }

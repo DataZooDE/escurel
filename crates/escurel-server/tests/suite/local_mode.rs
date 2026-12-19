@@ -371,6 +371,25 @@ sync = {{ kind = "local_folder", path = "{sync_t}" }}
             .unwrap();
         assert_eq!(ok_auth.status(), 200);
 
+        // Per-workspace `/w/<name>/mcp?profile=personal` forwards RawQuery and narrows tools/list.
+        let personal_profile_resp = http
+            .post(format!("{base}/w/personal/mcp?profile=personal"))
+            .bearer_auth(token_value)
+            .json(&list_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(personal_profile_resp.status(), 200);
+        let profile_body: Value = personal_profile_resp.json().await.unwrap();
+        let profile_tools = profile_body["result"]["tools"]
+            .as_array()
+            .expect("profile tools array");
+        assert!(
+            !profile_tools.is_empty() && profile_tools.len() <= 10,
+            "expected <= 10 tools under ?profile=personal, got {}",
+            profile_tools.len()
+        );
+
         // 5. Strict cross-workspace isolation with realistic German + English data.
         let personal_mcp = format!("{base}/w/personal/mcp");
         let team_mcp = format!("{base}/w/acme-team/mcp");
