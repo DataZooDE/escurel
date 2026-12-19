@@ -72,7 +72,8 @@ export class LiveViewSocket implements vscode.Disposable {
 
     this.socket = new EventSocket({
       gatewayUrl: this.services.gatewayUrl,
-      tokens: this.services.auth.refresher,
+      workspace: this.services.workspace,
+      tokens: this.services.tokens ?? this.services.auth.refresher,
       filters: this.filters as EventFilters,
       ...(this.lastEventId ? { sinceEventId: this.lastEventId } : {}),
       onEvent: (event) => {

@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { AdminStateProvider } from './auth/adminProvider';
+import { createLocalAwareTokenSource } from './auth/localToken';
 import { EscurelAuthProvider } from './auth/provider';
+import type { TokenSource } from './auth/tokenSource';
 import { EscurelClient } from './client';
 import { onConfigChange, readConfig } from './config';
 import { log } from './log';
@@ -11,16 +13,34 @@ import { log } from './log';
  */
 export class Services implements vscode.Disposable {
   readonly auth: EscurelAuthProvider;
+  /** The shared token source: OIDC session, static test token, or local bearer token file. */
+  readonly tokens: TokenSource;
   /** Whether the signed-in token is an admin's; forgotten whenever the token or gateway changes. */
   readonly admin = new AdminStateProvider(() => this.client.listTools());
   private _client: EscurelClient;
   private readonly changed = new vscode.EventEmitter<void>();
-  /** Fires when the client was rebuilt (gateway or auth settings changed): views refetch. */
+  /** Fires when the client was rebuilt (gateway, workspace, or auth settings changed): views refetch. */
   readonly onDidChange = this.changed.event;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(context: vscode.ExtensionContext) {
     this.auth = new EscurelAuthProvider(context.secrets);
+    this.tokens = createLocalAwareTokenSource({
+      refresher: this.auth.refresher,
+      hasIssuer: () => readConfig().auth.issuer.trim() !== '',
+      localTokenFile: () => readConfig().auth.localTokenFile,
+      onErrorNotice: (message) => {
+        log().warn(`escurel: ${message}`);
+        void vscode.window.showErrorMessage(message, 'Open Settings').then((pick) => {
+          if (pick === 'Open Settings') {
+            void vscode.commands.executeCommand(
+              'workbench.action.openSettings',
+              'escurel.auth.localTokenFile',
+            );
+          }
+        });
+      },
+    });
     this._client = this.build();
     this.disposables.push(
       this.auth,
@@ -50,9 +70,13 @@ export class Services implements vscode.Disposable {
     return readConfig().gatewayUrl;
   }
 
+  get workspace(): string {
+    return readConfig().workspace;
+  }
+
   /** The signed-in subject, or `undefined` with no verifier configured. */
   subject(): Promise<string | undefined> {
-    return this.auth.refresher.subject();
+    return this.tokens.subject?.() ?? this.auth.refresher.subject();
   }
 
   /** `escurel.refresh`: every view refetches. */
@@ -62,10 +86,18 @@ export class Services implements vscode.Disposable {
 
   private build(): EscurelClient {
     const cfg = readConfig();
-    log().info(
-      `escurel: gateway ${cfg.gatewayUrl}${cfg.auth.issuer ? ` (issuer ${cfg.auth.issuer})` : ' (no issuer configured: no token is sent)'}`,
-    );
-    return new EscurelClient({ gatewayUrl: cfg.gatewayUrl, tokens: this.auth.refresher });
+    const wsNote = cfg.workspace ? ` workspace=${cfg.workspace}` : '';
+    const authNote = cfg.auth.issuer
+      ? ` (issuer ${cfg.auth.issuer})`
+      : cfg.auth.localTokenFile
+        ? ` (local token file: ${cfg.auth.localTokenFile})`
+        : ' (no issuer configured: no token is sent)';
+    log().info(`escurel: gateway ${cfg.gatewayUrl}${wsNote}${authNote}`);
+    return new EscurelClient({
+      gatewayUrl: cfg.gatewayUrl,
+      workspace: cfg.workspace,
+      tokens: this.tokens,
+    });
   }
 
   dispose(): void {

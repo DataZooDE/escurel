@@ -193,7 +193,8 @@ export class LiveCoordinator implements vscode.Disposable {
 
     this.socket = new EventSocket({
       gatewayUrl: this.services.gatewayUrl,
-      tokens: this.services.auth.refresher,
+      workspace: this.services.workspace,
+      tokens: this.services.tokens ?? this.services.auth.refresher,
       onEvent: (event) => {
         this.handleEvent(event);
       },

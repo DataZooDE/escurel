@@ -3,8 +3,38 @@ import type { TokenSource } from '../auth/tokenSource';
 import { EscurelError } from './errors';
 
 /**
- * The SDK's streamable-HTTP transport pointed at `<gateway>/mcp`. The
- * gateway is POST-only (its GET answers 405, which the SDK treats as "no
+ * Validate and normalize an optional workspace name (`escurel.workspace`),
+ * rejecting path-traversal characters (`..`, `/`, `\`, `?`, `#`).
+ */
+export function validateWorkspaceName(workspace?: string): string | undefined {
+  const trimmed = workspace?.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    throw new Error(`Invalid escurel.workspace "${trimmed}": must be a single workspace segment.`);
+  }
+  return trimmed;
+}
+
+/** Path prefix for a named workspace (`/w/<name>`), or empty string for the default workspace. */
+export function workspacePrefix(workspace?: string): string {
+  const valid = validateWorkspaceName(workspace);
+  return valid ? `/w/${encodeURIComponent(valid)}` : '';
+}
+
+function baseGatewayUrl(gatewayUrl: string): string {
+  return gatewayUrl.replace(/\/+$/, '') + '/';
+}
+
+/**
+ * The SDK's streamable-HTTP transport pointed at `<gateway>/mcp` (or `<gateway>/w/<workspace>/mcp`).
+ * The gateway is POST-only (its GET answers 405, which the SDK treats as "no
  * SSE stream" by spec), so this is plain JSON-RPC per call in practice.
  *
  * The bearer is injected per request from the shared token source, so a
@@ -30,16 +60,27 @@ export function authedFetch(tokens: TokenSource) {
   };
 }
 
-export function mcpUrl(gatewayUrl: string): URL {
-  return new URL('/mcp', gatewayUrl.replace(/\/+$/, '') + '/');
+export function mcpUrl(gatewayUrl: string, workspace?: string): URL {
+  return new URL(`${workspacePrefix(workspace)}/mcp`, baseGatewayUrl(gatewayUrl));
+}
+
+export function wsUrl(gatewayUrl: string, workspace?: string): URL {
+  const url = new URL(`${workspacePrefix(workspace)}/ws`, baseGatewayUrl(gatewayUrl));
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url;
+}
+
+export function readyzUrl(gatewayUrl: string, workspace?: string): URL {
+  return new URL(`${workspacePrefix(workspace)}/readyz`, baseGatewayUrl(gatewayUrl));
 }
 
 export function createTransport(
   gatewayUrl: string,
   tokens: TokenSource,
+  workspace?: string,
 ): StreamableHTTPClientTransport {
   const fetchWithAuth = authedFetch(tokens);
-  return new StreamableHTTPClientTransport(mcpUrl(gatewayUrl), {
+  return new StreamableHTTPClientTransport(mcpUrl(gatewayUrl, workspace), {
     fetch: fetchWithAuth as unknown as typeof fetch,
   });
 }

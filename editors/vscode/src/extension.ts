@@ -11,6 +11,8 @@ import { WikilinkProvider } from './skills/links';
 import { KnowledgeTree } from './views/knowledge';
 import { InboxTree } from './views/inbox';
 import { AwaitingTree } from './views/awaiting';
+import { loadGatewayConflicts, openConflictCommand } from './views/syncConflicts';
+import { WorkspaceSwitcher } from './workspace/switcher';
 import { readConfig } from './config';
 import { PageAsUiEditor } from './editors/pageAsUi';
 import { cachingChartFetcher, fetchChart } from './evolve/chartImage';
@@ -107,7 +109,7 @@ export function activate(
       context,
       (req) => services.client.mintAgentToken(req),
       () => services.gatewayUrl,
-      async () => (await services.auth.refresher.get()) !== undefined,
+      async () => (await services.tokens.get().catch(() => undefined)) !== undefined,
     ),
   };
   const contributions = createContributions(apiDeps);
@@ -128,9 +130,25 @@ export function activate(
   registerExportSkillMd(context, services);
   registerSkillDiagnostics(context, () => services.client);
   WikilinkProvider.register(context);
-  const knowledge = KnowledgeTree.register(context, () => services.client);
+  const workspaceSwitcher = WorkspaceSwitcher.register(context, {
+    gatewayUrl: () => services.gatewayUrl,
+    workspace: () => services.workspace,
+    tokens: services.tokens,
+    onDidChange: services.onDidChange,
+  });
+  const loadConflicts = async () => {
+    const conflicts = await loadGatewayConflicts(
+      services.client,
+      services.gatewayUrl,
+      services.tokens,
+      services.workspace,
+    );
+    workspaceSwitcher.setConflictCount(conflicts.length);
+    return conflicts;
+  };
+  const knowledge = KnowledgeTree.register(context, () => services.client, loadConflicts);
   const inbox = InboxTree.register(context, () => services.client, contributions.inboxDecorators);
-  const awaiting = AwaitingTree.register(context, () => services.client);
+  const awaiting = AwaitingTree.register(context, () => services.client, loadConflicts);
   const runner = registerRunnerView(context, services);
   const usage = registerUsageView(context, services);
   const agents = registerAgentsView(context, services);
@@ -291,8 +309,11 @@ export function activate(
   context.subscriptions.push(
     vscode.commands.registerCommand('escurel.signIn', async () => {
       if (!EscurelAuthProvider.configured()) {
+        const hasLocal = readConfig().auth.localTokenFile.trim() !== '';
         void vscode.window.showInformationMessage(
-          'No OIDC issuer is configured (escurel.auth.issuer), so this gateway is used without a token.',
+          hasLocal
+            ? 'Using local bearer token file (escurel.auth.localTokenFile); OIDC sign-in is not needed.'
+            : 'No OIDC issuer is configured (escurel.auth.issuer), so this gateway is used without a token.',
         );
         return;
       }
@@ -320,6 +341,9 @@ export function activate(
       resolveCommand(() => services.client, link),
     ),
     vscode.commands.registerCommand('escurel.openPage', (pageId: string) => openPage(pageId)),
+    vscode.commands.registerCommand('escurel.openConflict', (arg?: unknown) =>
+      openConflictCommand(arg),
+    ),
     vscode.commands.registerCommand('escurel.openInstance', (arg: string | { pageId: string }) =>
       openPage(typeof arg === 'string' ? arg : arg.pageId),
     ),

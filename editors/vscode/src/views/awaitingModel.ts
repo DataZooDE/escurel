@@ -3,8 +3,9 @@ import { pageSlug } from '../shared/pageId';
 import { cleanText } from '../shared/untrustedText';
 import { pluralise } from '../shared/text';
 import { planRows, type PlanRow } from './planRows';
+import type { SyncConflict } from './syncConflictsModel';
 
-export type AwaitingKind = 'changeset' | 'draft' | 'confirm_gate';
+export type AwaitingKind = 'changeset' | 'draft' | 'confirm_gate' | 'sync_conflict';
 
 export interface ChangesetRow {
   kind: 'changeset';
@@ -33,7 +34,16 @@ export interface ConfirmGateRow {
   event: Event;
 }
 
-export type AwaitingRow = ChangesetRow | DraftRow | ConfirmGateRow | PlanRow;
+export interface SyncConflictRow {
+  kind: 'sync_conflict';
+  id: string;
+  label: string;
+  description: string;
+  timestamp: string;
+  conflict: SyncConflict;
+}
+
+export type AwaitingRow = ChangesetRow | DraftRow | ConfirmGateRow | PlanRow | SyncConflictRow;
 
 /**
  * What a reviewer recognises a changeset by: the page it changes (and how many more), not its
@@ -111,6 +121,20 @@ export function sortAwaitingNewestFirst(rows: AwaitingRow[]): AwaitingRow[] {
   });
 }
 
+export function syncConflictRow(conflict: SyncConflict): SyncConflictRow {
+  return {
+    kind: 'sync_conflict',
+    id: conflict.id,
+    label: conflict.label,
+    description: cleanText(
+      conflict.reason || (conflict.source === 'watch' ? 'sync conflict' : 'conflict file'),
+      120,
+    ),
+    timestamp: conflict.detectedAt ?? '',
+    conflict,
+  };
+}
+
 export interface AwaitingInputs {
   changesets: Changeset[];
   drafts: Draft[];
@@ -120,6 +144,8 @@ export interface AwaitingInputs {
   runEvents?: Event[];
   /** User-kind events of any status (the triggers and the approvals of plans). */
   userEvents?: Event[];
+  /** Surfaced file sync conflicts from `/readyz` `watch.conflicts` or `.conflict-` pages. */
+  conflicts?: SyncConflict[];
 }
 
 /**
@@ -155,6 +181,10 @@ export function buildAwaitingRows(inputs: AwaitingInputs): AwaitingRow[] {
   // A plan that ended `planned` and that nobody approved waits on a human too.
   rows.push(...planRows(inputs.runEvents ?? [], inputs.userEvents ?? []));
 
+  for (const conflict of inputs.conflicts ?? []) {
+    rows.push(syncConflictRow(conflict));
+  }
+
   // Human live drafts arrive with PR-1 (BACKEND_GAPS.md) — personal drafts will be merged here.
 
   return sortAwaitingNewestFirst(rows);
@@ -175,5 +205,7 @@ export function accessibleLabel(row: AwaitingRow): string {
       return `Waiting for you: ${row.label}, ${row.description}`;
     case 'plan':
       return `${row.label}. Waiting for you to approve it.`;
+    case 'sync_conflict':
+      return `Sync conflict: ${row.label}, ${row.description}`;
   }
 }

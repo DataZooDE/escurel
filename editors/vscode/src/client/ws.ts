@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import type { TokenSource } from '../auth/tokenSource';
 import { EscurelError } from './errors';
+import { wsUrl } from './transport';
 import type { ChatMessage, Event } from './types';
 
 /** `event_subscribe.filters` (crates/escurel-server/src/ws.rs). All strings. */
@@ -22,6 +23,7 @@ export type WarningKind = 'lagged' | 'session_cap_reached';
 
 export interface EventSocketOptions {
   gatewayUrl: string;
+  workspace?: string;
   tokens: TokenSource;
   filters?: EventFilters;
   /** Resume point for the first subscribe (the last `event_id` the view saw). */
@@ -115,10 +117,22 @@ export class EventSocket {
     if (this.closedByUs) return;
     this._state = 'connecting';
     const headers: Record<string, string> = {};
-    const token = await this.opts.tokens.get();
+    let token: string | undefined;
+    let url: URL;
+    try {
+      token = await this.opts.tokens.get();
+      url = wsUrl(this.opts.gatewayUrl, this.opts.workspace);
+    } catch (e) {
+      this._state = 'closed';
+      this.opts.onError(
+        e instanceof EscurelError
+          ? e
+          : new EscurelError('unauthorized', e instanceof Error ? e.message : String(e)),
+      );
+      return;
+    }
+    if (this.closedByUs) return;
     if (token) headers.authorization = `Bearer ${token}`;
-    const url = new URL('/ws', this.opts.gatewayUrl.replace(/\/+$/, '') + '/');
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url, { headers });
     this.ws = ws;
 

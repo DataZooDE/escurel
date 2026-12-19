@@ -46,6 +46,12 @@
           "default": "http://127.0.0.1:8080",
           "description": "The one escurel gateway this window talks to (its /mcp and /ws live under this origin)."
         },
+        "escurel.workspace": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional workspace name on a local multi-workspace escurel gateway (e.g. \"personal\" or \"acme-team\"). Leave empty to use the gateway's default /mcp endpoint."
+        },
         "escurel.evolveEndpoint": {
           "type": "string",
           "scope": "application",
@@ -57,6 +63,12 @@
           "scope": "application",
           "default": "",
           "description": "OIDC issuer URL for signing in (the gateway trusts it). Leave empty for a gateway that runs without a verifier (dev / on-host): no token is sent."
+        },
+        "escurel.auth.localTokenFile": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Path to a local bearer token file (supports ~/ expansion) used when escurel.auth.issuer is empty (for local mode)."
         },
         "escurel.auth.clientId": {
           "type": "string",
@@ -125,6 +137,18 @@
       {
         "command": "escurel.signOut",
         "title": "Sign out",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.switchWorkspace",
+        "title": "Switch workspace…",
+        "icon": "$(layers)",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.openConflict",
+        "title": "Open sync conflict",
+        "icon": "$(warning)",
         "category": "Escurel"
       },
       {
@@ -830,6 +854,10 @@
           "when": "false"
         },
         {
+          "command": "escurel.openConflict",
+          "when": "false"
+        },
+        {
           "command": "escurel.viewSkill",
           "when": "false"
         },
@@ -1000,6 +1028,11 @@
           "group": "navigation@4"
         },
         {
+          "command": "escurel.switchWorkspace",
+          "when": "view == escurel.knowledge",
+          "group": "navigation@6"
+        },
+        {
           "command": "escurel.clearKnowledgeFilter",
           "when": "view == escurel.knowledge && escurel.knowledgeFiltered",
           "group": "navigation@5"
@@ -1145,6 +1178,16 @@
           "command": "escurel.openInstance",
           "when": "view == escurel.knowledge && viewItem == instance",
           "group": "inline"
+        },
+        {
+          "command": "escurel.openConflict",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "inline"
+        },
+        {
+          "command": "escurel.openConflict",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "inline@1"
         },
         {
           "command": "escurel.chat.addToFocus",
@@ -1589,8 +1632,10 @@
       "description": "The extension only talks to the configured escurel gateway. In a Restricted Mode window the gateway and sign-in settings come from your user settings, never from the folder.",
       "restrictedConfigurations": [
         "escurel.gatewayUrl",
+        "escurel.workspace",
         "escurel.evolveEndpoint",
         "escurel.auth.issuer",
+        "escurel.auth.localTokenFile",
         "escurel.auth.clientId",
         "escurel.auth.scopes",
         "escurel.shellHarness",
