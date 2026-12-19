@@ -84,7 +84,7 @@ dashmap = "6"
 # through feature unification — which is precisely why they are named here:
 # an upstream dropping them would otherwise break this crate's build.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-admin = { path = "../escurel-admin" }
 escurel-auth = { path = "../escurel-auth" }
 escurel-crdt = { path = "../escurel-crdt" }
@@ -124,7 +124,7 @@ assert_cmd = "2"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-admin = { path = "../escurel-admin" }
 escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }

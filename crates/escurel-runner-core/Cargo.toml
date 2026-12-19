@@ -24,7 +24,7 @@ jsonwebtoken = "9"
 escurel-runner-workflow = { path = "../escurel-runner-workflow" }
 escurel-types = { path = "../escurel-types", features = ["schedule", "redact"] }
 rsa = { version = "0.9", features = ["pem"] }
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.

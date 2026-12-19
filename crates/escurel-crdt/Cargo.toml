@@ -18,7 +18,7 @@ loro = "1.12"
 # Connection across the indexer and the CRDT backend is the
 # production pattern (see
 # `docs/notes/discovered/2026-05-24-duckdb-second-connection-stale.md`).
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 async-trait = "0.1"
 anyhow = "1"
 # `escurel-storage::LaneStore` is the boundary the reconciler reads

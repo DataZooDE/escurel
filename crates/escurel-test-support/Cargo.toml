@@ -28,7 +28,7 @@ escurel-server = { path = "../escurel-server", default-features = false, feature
 escurel-storage = { path = "../escurel-storage" }
 base64 = "0.22"
 bytes = "1"
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 jsonwebtoken = "9"
 # Mint real Loro op blobs for consumer-side live-session (CRDT) tests.
 loro = "1.12"

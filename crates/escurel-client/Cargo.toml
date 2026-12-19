@@ -32,7 +32,7 @@ tracing = "0.1"
 # gateway and to give `live_session` a CRDT doc to attach to. These are
 # dev-only — the shipped `escurel-client` stays a leaf crate (see the
 # crate docs): it does not depend on the server/indexer/storage tree.
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-admin = { path = "../escurel-admin" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }

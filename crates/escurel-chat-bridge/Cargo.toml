@@ -18,7 +18,7 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 # The state store: DuckDB, like the runner's ledger (never SQLite).
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-auth = { path = "../escurel-auth" }
 escurel-client = { path = "../escurel-client" }
 escurel-obs = { path = "../escurel-obs" }
