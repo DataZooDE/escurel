@@ -126,6 +126,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "`fs`, `s3`, `gcs` or `duckvfs`",
     },
     ConfigKey {
+        name: "ESCUREL_MIRROR_MODE",
+        component: "Server",
+        default: "four-eyes",
+        doc: "mirror concurrency and approval mode: `four-eyes` (enterprise single-owner marker + store proposals, default) or `peer` (ownerless multi-peer sync with optimistic CAS and surfaced conflict files; permitted ONLY when `ESCUREL_MODE=local`, refused at boot when `ESCUREL_MODE=server`)",
+    },
+    ConfigKey {
         name: "ESCUREL_MIRROR_REMOTE",
         component: "Server",
         default: "—",

@@ -52,6 +52,7 @@ mod identity;
 mod observations;
 mod original;
 mod owner;
+pub mod peer;
 mod scope;
 mod seed;
 mod sync;
@@ -74,6 +75,10 @@ pub use original::{
     ORIGINAL_NOTICES_LISTED, OriginalNoticeItem, OriginalUpload, OriginalWritten, OriginalsStatus,
 };
 pub use owner::{MARKER_PATH, Marker, PROBE_FOLDER, StartReport};
+pub use peer::{
+    PEER_STATE_FILE, PeerConflict, PeerMirror, PeerOptions, PeerPageState, PeerStatus, PullReport,
+    PushOutcome,
+};
 pub use scope::{MirrorScope, ORIGINALS_FOLDER};
 pub use seed::{SeedProgress, SeedReport};
 pub use sync::{Ignored, ProblemPage, StoreStatus, SyncReport, WaitingEdit};

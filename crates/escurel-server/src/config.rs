@@ -499,7 +499,14 @@ struct TomlConfig {
     #[serde(default)]
     ingest: TomlIngest,
     #[serde(default)]
+    mirror: TomlMirror,
+    #[serde(default)]
     workspaces: std::collections::BTreeMap<String, TomlWorkspace>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlMirror {
+    mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -741,10 +748,36 @@ pub struct DuckVfsConfig {
     pub sharepoint: Option<escurel_storage::SharepointCredentials>,
 }
 
+/// Concurrency and approval mode for the remote store mirror
+/// (`ESCUREL_MIRROR_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MirrorMode {
+    /// Enterprise single-owner mode with store proposals and four-eyes approval
+    /// (default, 100% backwards-compatible).
+    #[default]
+    FourEyes,
+    /// Ownerless multi-peer sync with optimistic CAS and surfaced conflict files.
+    /// Permitted ONLY when `ESCUREL_MODE=local`.
+    Peer,
+}
+
+impl MirrorMode {
+    /// Parse `ESCUREL_MIRROR_MODE` (`four-eyes` | `peer`).
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "four-eyes" | "four_eyes" => Ok(Self::FourEyes),
+            "peer" => Ok(Self::Peer),
+            _ => Err("expected `four-eyes` or `peer`"),
+        }
+    }
+}
+
 /// The remote store mirror (`ESCUREL_MIRROR_*`). Absent: the gateway keeps
 /// every page in its own lane only, exactly as before.
 #[derive(Debug, Clone)]
 pub struct MirrorConfig {
+    /// Mirror concurrency and approval mode (`ESCUREL_MIRROR_MODE`).
+    pub mode: MirrorMode,
     /// The remote store client.
     pub remote: MirrorRemote,
     /// The instance kinds (skill ids) whose pages are mirrored
@@ -1034,6 +1067,8 @@ pub struct EscurelConfig {
     pub index_backend: IndexBackend,
     /// This instance's role (`ESCUREL_ROLE`, default `writer`).
     pub role: ServerRole,
+    /// Mirror concurrency and approval mode (`ESCUREL_MIRROR_MODE`, default `four-eyes`).
+    pub mirror_mode: MirrorMode,
     /// The remote store mirror; `None` (the default) mirrors nothing.
     pub mirror: Option<MirrorConfig>,
     /// The DuckLake this instance attaches to/adopts from. `Some` iff
@@ -1306,6 +1341,20 @@ impl EscurelConfig {
                 reason,
             }
         })?;
+        let mirror_mode_raw = pick("ESCUREL_MIRROR_MODE", toml_cfg.mirror.mode, "four-eyes");
+        let mirror_mode =
+            MirrorMode::parse(&mirror_mode_raw).map_err(|reason| ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_MODE",
+                value: mirror_mode_raw.clone(),
+                reason,
+            })?;
+        if mirror_mode == MirrorMode::Peer && mode == crate::local_mode::ServerMode::Server {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_MODE",
+                value: "peer".to_owned(),
+                reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+            });
+        }
         let log_format_raw = pick("ESCUREL_LOG_FORMAT", toml_cfg.server.log_format, "auto");
         let log_format =
             crate::local_mode::LogFormat::parse(&log_format_raw).map_err(|reason| {
@@ -2164,6 +2213,8 @@ impl EscurelConfig {
         let mirror = mirror_config(
             env,
             MirrorPreconditions {
+                server_mode: mode,
+                mirror_mode,
                 storage_backend,
                 index_backend,
                 rebuild_index_on_boot,
@@ -2309,6 +2360,7 @@ impl EscurelConfig {
             rebuild_index_on_boot,
             index_backend,
             role,
+            mirror_mode,
             mirror,
             lake,
             crdt_pg_dsn,
@@ -2700,6 +2752,8 @@ fn build_drive_mirror(
 
 /// The rest of the configuration a remote store mirror depends on.
 struct MirrorPreconditions {
+    server_mode: crate::local_mode::ServerMode,
+    mirror_mode: MirrorMode,
     storage_backend: StorageBackend,
     index_backend: IndexBackend,
     rebuild_index_on_boot: RebuildIndexOnBoot,
@@ -2711,20 +2765,29 @@ struct MirrorPreconditions {
 /// `ESCUREL_MIRROR_*`, with the combinations the mirror cannot work with
 /// refused: a lane that is not the local filesystem (the older remote lanes
 /// write unconditionally), the DuckLake index, dropping the index on every
-/// boot, and a gateway that does not verify tokens or does not enforce the
-/// write ACL (pages written by anyone would land in a store other people
-/// read and edit).
+/// boot, and (in `four-eyes` mode) a gateway that does not verify tokens or
+/// does not enforce the write ACL (pages written by anyone would land in a
+/// store other people read and edit).
 fn mirror_config(
     env: &dyn EnvSource,
     pre: MirrorPreconditions,
 ) -> Result<Option<MirrorConfig>, ConfigError> {
     let MirrorPreconditions {
+        server_mode,
+        mirror_mode,
         storage_backend,
         index_backend,
         rebuild_index_on_boot,
         verifier,
         write_acl,
     } = pre;
+    if mirror_mode == MirrorMode::Peer && server_mode == crate::local_mode::ServerMode::Server {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: "peer".to_owned(),
+            reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+        });
+    }
     let Some(remote) = env
         .get("ESCUREL_MIRROR_REMOTE")
         .map(|v| v.trim().to_ascii_lowercase())
@@ -2752,17 +2815,19 @@ fn mirror_config(
             "a remote store mirror cannot run with ESCUREL_REBUILD_INDEX_ON_BOOT=always",
         ));
     }
-    if !verifier {
-        return Err(refuse(
-            "a remote store mirror needs a token verifier (ESCUREL_AUTH_OIDC_ISSUER)",
-        ));
+    if mirror_mode == MirrorMode::FourEyes {
+        if !verifier {
+            return Err(refuse(
+                "a remote store mirror needs a token verifier (ESCUREL_AUTH_OIDC_ISSUER)",
+            ));
+        }
+        if write_acl != crate::WriteAclMode::Enforce {
+            return Err(refuse(
+                "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
+            ));
+        }
     }
-    if write_acl != crate::WriteAclMode::Enforce {
-        return Err(refuse(
-            "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
-        ));
-    }
-    mirror_settings(env, &remote).map(Some)
+    mirror_settings(env, &remote, mirror_mode).map(Some)
 }
 
 /// `ESCUREL_MIRROR_*` alone, without the rest of the gateway's configuration
@@ -2773,18 +2838,48 @@ fn mirror_config(
 ///
 /// A `ESCUREL_MIRROR_*` value is refused.
 pub fn mirror_config_alone(env: &dyn EnvSource) -> Result<Option<MirrorConfig>, ConfigError> {
+    let server_mode_raw = env
+        .get("ESCUREL_MODE")
+        .unwrap_or_else(|| "server".to_owned());
+    let server_mode = crate::local_mode::ServerMode::parse(&server_mode_raw).map_err(|reason| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_MODE",
+            value: server_mode_raw,
+            reason,
+        }
+    })?;
+    let mirror_mode_raw = env
+        .get("ESCUREL_MIRROR_MODE")
+        .unwrap_or_else(|| "four-eyes".to_owned());
+    let mirror_mode =
+        MirrorMode::parse(&mirror_mode_raw).map_err(|reason| ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: mirror_mode_raw,
+            reason,
+        })?;
+    if mirror_mode == MirrorMode::Peer && server_mode == crate::local_mode::ServerMode::Server {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: "peer".to_owned(),
+            reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+        });
+    }
     match env
         .get("ESCUREL_MIRROR_REMOTE")
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty() && v != "none")
     {
-        Some(remote) => mirror_settings(env, &remote).map(Some),
+        Some(remote) => mirror_settings(env, &remote, mirror_mode).map(Some),
         None => Ok(None),
     }
 }
 
 /// The `ESCUREL_MIRROR_*` settings of the remote store `remote`.
-fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, ConfigError> {
+fn mirror_settings(
+    env: &dyn EnvSource,
+    remote: &str,
+    mode: MirrorMode,
+) -> Result<MirrorConfig, ConfigError> {
     let refuse = |reason: &'static str| ConfigError::InvalidValue {
         var: "ESCUREL_MIRROR_REMOTE",
         value: remote.to_owned(),
@@ -2926,7 +3021,8 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
         }
         other => other,
     };
-    if identity_namespace.is_none()
+    if mode == MirrorMode::FourEyes
+        && identity_namespace.is_none()
         && matches!(remote, MirrorRemote::Graph(_) | MirrorRemote::Drive { .. })
     {
         // Every editor would be nameless: no direct edit could be accepted.
@@ -2965,6 +3061,7 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
         .map(PathBuf::from);
     let directory = mirror_directory(env)?;
     Ok(MirrorConfig {
+        mode,
         remote,
         kinds,
         original_kinds,
@@ -6491,6 +6588,7 @@ mod mirror_config_tests {
         let dir = tempfile::tempdir().unwrap();
         let client = graph.config(dir.path());
         let cfg = MirrorConfig {
+            mode: MirrorMode::FourEyes,
             remote: MirrorRemote::Graph(GraphRemote {
                 tenant_id: mock::TENANT_ID.to_owned(),
                 client_id: mock::CLIENT_ID.to_owned(),
