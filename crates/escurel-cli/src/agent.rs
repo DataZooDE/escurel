@@ -173,12 +173,18 @@ pub struct SessionApplyArgs {
 
 #[derive(Args, Debug)]
 pub struct IngestArgs {
-    /// Path to the file to ingest; its bytes are uploaded verbatim.
-    pub file: std::path::PathBuf,
-    /// MIME type of the file, e.g. `text/plain` or `application/pdf`.
+    /// One or more file or directory paths to ingest.
+    #[arg(required = true)]
+    pub paths: Vec<std::path::PathBuf>,
+    /// MIME type override (e.g. `text/plain` or `application/pdf`). When
+    /// omitted, inferred from each file's extension.
     #[arg(long)]
-    pub content_type: String,
-    /// Optional display title for the resulting document instance.
+    pub content_type: Option<String>,
+    /// Recursively walk directories passed as input paths.
+    #[arg(long, short = 'r')]
+    pub recursive: bool,
+    /// Optional display title for the resulting document instance (in
+    /// multi-file mode, defaults to each file's name).
     #[arg(long)]
     pub title: Option<String>,
     /// Pin the handling `document`-backend skill. Omit to resolve it
@@ -1145,11 +1151,275 @@ async fn session_cmd(client: &Client, cmd: SessionCmd) -> Result<Value> {
     Ok(client.call_raw(tool, args).await?)
 }
 
+/// Infer a standard MIME type from a file extension.
+fn infer_mime_from_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => Some("application/pdf"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "md" | "markdown" => Some("text/markdown"),
+        "txt" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "json" => Some("application/json"),
+        _ => None,
+    }
+}
+
+/// Resolve the content type for `path` using the explicit override when
+/// provided, or falling back to extension inference.
+fn resolve_mime<'a>(path: &std::path::Path, explicit: Option<&'a str>) -> Result<&'a str> {
+    if let Some(mime) = explicit.map(str::trim).filter(|m| !m.is_empty()) {
+        return Ok(mime);
+    }
+    infer_mime_from_path(path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot infer content type for `{}` (unknown or missing extension); \
+             pass `--content-type <mime>` explicitly \
+             (supported extensions: .pdf, .docx, .pptx, .xlsx, .md, .markdown, .txt, .csv, .json)",
+            path.display()
+        )
+    })
+}
+
+/// Return true for OS metadata and Office lock/temp files skipped by default.
+fn is_ignored_temp_file(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    name.starts_with("~$") || name == ".DS_Store" || lower == "thumbs.db" || lower.ends_with(".tmp")
+}
+
+/// Collect candidate files from `paths`, walking directories deterministically.
+fn collect_ingest_entries(
+    paths: &[std::path::PathBuf],
+    recursive: bool,
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for path in paths {
+        if !path.exists() {
+            bail!("path does not exist: {}", path.display());
+        }
+        if path.is_dir() {
+            walk_dir_entries(path, recursive, &mut out)?;
+        } else {
+            out.push(path.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn walk_dir_entries(
+    dir: &std::path::Path,
+    recursive: bool,
+    out: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
+    let mut children: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read directory {}", dir.display()))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("list directory {}", dir.display()))?;
+    children.sort();
+    for child in children {
+        if child.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            continue;
+        }
+        if child.is_dir() {
+            if recursive {
+                walk_dir_entries(&child, true, out)?;
+            }
+        } else {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// Check if bytes with `sha256` (`sha256:<hex>`) are already indexed with `status == "ok"`
+/// on the server so we can skip uploading identical file bytes.
+async fn check_already_indexed(
+    client: &Client,
+    sha256: &str,
+    skill: Option<&str>,
+) -> Option<String> {
+    let hex = sha256.strip_prefix("sha256:")?;
+    let slug = format!("doc-{}", &hex[..12.min(hex.len())]);
+    let wikilink = match skill {
+        Some(sk) => format!("[[{sk}::{slug}]]"),
+        None => format!("[[{slug}]]"),
+    };
+    let resolved = client
+        .resolve(ResolveRequest {
+            wikilink,
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    if !resolved.exists {
+        return None;
+    }
+    let page_id = resolved.page?.page_id;
+    let expanded = client
+        .expand(ExpandRequest {
+            page_id: page_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    let backend = expanded.frontmatter.get("backend_ref")?;
+    let matches_blob = backend.get("blob_id").and_then(Value::as_str) == Some(sha256);
+    let status_ok = backend.get("status").and_then(Value::as_str) == Some("ok");
+    (matches_blob && status_ok).then_some(page_id)
+}
+
 async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
-    let bytes = std::fs::read(&a.file).with_context(|| format!("read {}", a.file.display()))?;
-    Ok(client
-        .ingest_upload(&a.content_type, &bytes, a.title, a.skill)
-        .await?)
+    let batch_mode =
+        a.recursive || a.paths.len() > 1 || a.paths.first().is_some_and(|p| p.is_dir());
+
+    if !batch_mode {
+        let file = &a.paths[0];
+        let mime = resolve_mime(file, a.content_type.as_deref())?;
+        let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+        return Ok(client.ingest_upload(mime, &bytes, a.title, a.skill).await?);
+    }
+
+    let entries = collect_ingest_entries(&a.paths, a.recursive)?;
+    let mut indexed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut files = Vec::with_capacity(entries.len());
+
+    for path in entries {
+        let path_str = path.display().to_string();
+        if is_ignored_temp_file(&path) {
+            skipped += 1;
+            files.push(json!({
+                "path": path_str,
+                "status": "skipped",
+                "reason": "ignored_temp_file",
+            }));
+            continue;
+        }
+        let mime = match resolve_mime(&path, a.content_type.as_deref()) {
+            Ok(m) => m,
+            Err(e) => {
+                failed += 1;
+                files.push(json!({
+                    "path": path_str,
+                    "status": "failed",
+                    "reason": e.to_string(),
+                }));
+                continue;
+            }
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                failed += 1;
+                files.push(json!({
+                    "path": path_str,
+                    "status": "failed",
+                    "content_type": mime,
+                    "reason": format!("read failed: {e}"),
+                }));
+                continue;
+            }
+        };
+        let sha256 = escurel_types::pack::content_hash(&bytes);
+        if let Some(existing_page_id) =
+            check_already_indexed(client, &sha256, a.skill.as_deref()).await
+        {
+            skipped += 1;
+            files.push(json!({
+                "path": path_str,
+                "status": "skipped",
+                "reason": "unchanged",
+                "content_type": mime,
+                "sha256": sha256,
+                "page_id": existing_page_id,
+            }));
+            continue;
+        }
+
+        let title = a
+            .title
+            .clone()
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+        match client
+            .ingest_upload(mime, &bytes, title, a.skill.clone())
+            .await
+        {
+            Ok(resp) => match resp.get("status").and_then(Value::as_str) {
+                Some("existing_document" | "duplicate") => {
+                    skipped += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "skipped",
+                        "reason": "already_indexed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "page_id": resp.get("page_id").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("materialised") => {
+                    indexed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "indexed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "page_id": resp.get("page_id").cloned().unwrap_or(Value::Null),
+                        "chunk_count": resp.get("chunk_count").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some(other) => {
+                    failed += 1;
+                    let reason = resp
+                        .get("issue")
+                        .and_then(|i| i.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(other);
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "reason": reason,
+                    }));
+                }
+                None => {
+                    failed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "reason": "unexpected response from server",
+                    }));
+                }
+            },
+            Err(e) => {
+                failed += 1;
+                files.push(json!({
+                    "path": path_str,
+                    "status": "failed",
+                    "content_type": mime,
+                    "sha256": sha256,
+                    "reason": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "indexed": indexed,
+        "skipped": skipped,
+        "failed": failed,
+        "files": files,
+    }))
 }
 
 async fn neighbours(client: &Client, a: NeighboursArgs) -> Result<Value> {
@@ -1649,4 +1919,69 @@ async fn chat_list(client: &Client, a: ChatListArgs) -> Result<Value> {
         })).collect::<Vec<_>>(),
         "next_cursor": opt(resp.next_cursor.as_deref().unwrap_or("")),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{infer_mime_from_path, is_ignored_temp_file, resolve_mime};
+
+    #[test]
+    fn infer_mime_covers_standard_extensions_case_insensitively() {
+        let cases = [
+            ("report.pdf", "application/pdf"),
+            (
+                "MEMO.DOCX",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "deck.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+            (
+                "budget.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("readme.md", "text/markdown"),
+            ("notes.markdown", "text/markdown"),
+            ("plain.txt", "text/plain"),
+            ("data.csv", "text/csv"),
+            ("config.json", "application/json"),
+        ];
+        for (file, expected) in cases {
+            assert_eq!(
+                infer_mime_from_path(Path::new(file)),
+                Some(expected),
+                "extension mismatch for {file}"
+            );
+        }
+        assert_eq!(infer_mime_from_path(Path::new("archive.bin")), None);
+        assert_eq!(infer_mime_from_path(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn resolve_mime_prefers_explicit_override() {
+        assert_eq!(
+            resolve_mime(Path::new("unknown.xyz"), Some("text/plain")).unwrap(),
+            "text/plain"
+        );
+        assert_eq!(
+            resolve_mime(Path::new("notes.md"), Some("text/plain")).unwrap(),
+            "text/plain"
+        );
+        assert!(resolve_mime(Path::new("unknown.xyz"), None).is_err());
+    }
+
+    #[test]
+    fn ignored_temp_file_patterns() {
+        assert!(is_ignored_temp_file(Path::new("docs/~$draft.docx")));
+        assert!(is_ignored_temp_file(Path::new(".DS_Store")));
+        assert!(is_ignored_temp_file(Path::new("folder/Thumbs.db")));
+        assert!(is_ignored_temp_file(Path::new("folder/thumbs.db")));
+        assert!(is_ignored_temp_file(Path::new("scratch.tmp")));
+        assert!(is_ignored_temp_file(Path::new("SCRATCH.TMP")));
+        assert!(!is_ignored_temp_file(Path::new("draft.docx")));
+        assert!(!is_ignored_temp_file(Path::new("notes.md")));
+    }
 }

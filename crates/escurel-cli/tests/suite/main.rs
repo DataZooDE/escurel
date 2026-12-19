@@ -25,6 +25,7 @@ mod cli_parity;
 mod cli_session_e2e;
 mod cli_workflow_e2e;
 mod connect_targets;
+mod ingest_smart;
 mod local_lifecycle;
 mod mcp_stdio;
 mod skill_md_roundtrip;

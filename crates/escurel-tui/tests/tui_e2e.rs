@@ -6,9 +6,12 @@
 //! after each step, and asserts the rendered text. Mirrors the spawn/seed
 //! pattern in `crates/escurel-cli/tests/cli_e2e.rs`.
 
-use escurel_client::{AssignEventRequest, CaptureEventRequest, SecretString};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent};
+use escurel_client::{AssignEventRequest, CaptureEventRequest, SecretString, UpdatePageRequest};
 use escurel_test_support::{AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role};
-use escurel_tui::{App, DataRequest, DataSource, Screen};
+use escurel_tui::{App, DataRequest, DataSource, Screen, WorkspaceTarget};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -201,4 +204,223 @@ async fn inbox_then_assign_renders_event_in_events() {
     );
 
     process.shutdown().await;
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::from(code)
+}
+
+async fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        assert!(app.on_key(key(KeyCode::Char(ch))).is_none());
+    }
+}
+
+async fn spawn_with_fts(tenant: &str, skill_id: &str, skill_md: &str) -> EscurelProcess {
+    EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(tenant)
+                .skill(skill_id, skill_md)
+                .done(),
+        ),
+        config_overrides: ConfigOverrides {
+            fts_refresh: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_header_search_s_and_conflicts_c_against_real_gateway() {
+    let process = spawn_with_fts(TENANT, "customer", CUSTOMER_SKILL).await;
+    let token = SecretString::from(process.mint_token(TENANT, Role::Agent));
+    let source = DataSource::connect(process.base_url(), token)
+        .await
+        .expect("connect data source");
+
+    // Seed normal instances and a surfaced `.conflict-` page via real update_page RPC.
+    source
+        .client()
+        .update_page(UpdatePageRequest {
+            page_id: "markdown/instances/customer/acme.md".into(),
+            content: ACME_INSTANCE.into(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed acme");
+    source
+        .client()
+        .update_page(UpdatePageRequest {
+            page_id: "markdown/instances/customer/acme.conflict-macbook-20261219.md".into(),
+            content: "---\nkind: instance\nskill: customer\nid: acme.conflict-macbook-20261219\nname: Acme Conflict Copy\n---\n# Acme Conflict Copy\n\nConcurrent edit requiring review.\n".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed conflict page");
+
+    let mut app = App::new();
+    let health = source.refresh_health().await.expect("refresh health");
+    app.set_health(health);
+    let init_req = app.current_request();
+    load(&source, &mut app, init_req).await;
+    app.set_health(source.health().await);
+
+    // 1. Live health header shows server/mode (from /readyz) and conflict count badge.
+    let header_view = render_to_string(&app);
+    assert!(
+        header_view.contains("mode:hybrid"),
+        "health header must show retrieval mode from /readyz:\n{header_view}"
+    );
+    assert!(
+        header_view.contains("conflicts:1"),
+        "health header must show conflict count badge:\n{header_view}"
+    );
+
+    // 2. Press `c` -> opens Conflicts view listing `.conflict-` pages; Enter opens entity.
+    let conflict_req = app
+        .on_key(key(KeyCode::Char('c')))
+        .expect("c should request Conflicts");
+    assert_eq!(conflict_req, DataRequest::Conflicts);
+    load(&source, &mut app, conflict_req).await;
+    let conflicts_view = render_to_string(&app);
+    assert!(
+        conflicts_view.contains("acme.conflict-macbook-20261219"),
+        "conflicts view should list conflict page:\n{conflicts_view}"
+    );
+
+    let entity_req = app
+        .on_key(enter())
+        .expect("Enter on conflict row should open Entity");
+    load(&source, &mut app, entity_req).await;
+    let conflict_entity = render_to_string(&app);
+    assert!(
+        conflict_entity.contains("Acme Conflict Copy"),
+        "entity view should render conflict page body:\n{conflict_entity}"
+    );
+
+    // Go back twice to Skills.
+    let back1 = app.on_key(key(KeyCode::Esc)).expect("back to conflicts");
+    load(&source, &mut app, back1).await;
+    let back2 = app.on_key(key(KeyCode::Esc)).expect("back to skills");
+    load(&source, &mut app, back2).await;
+
+    // 3. Wait for FTS refresh, then press `s` -> type query -> Enter -> real search hits!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(app.on_key(key(KeyCode::Char('s'))).is_none());
+        type_text(&mut app, "Initech").await;
+        // Wait: Acme Corp mentions [[customer::initech]], search for "Key account"
+        assert!(app.on_key(key(KeyCode::Esc)).is_none());
+        assert!(app.on_key(key(KeyCode::Char('s'))).is_none());
+        type_text(&mut app, "Key account").await;
+        let search_req = app
+            .on_key(enter())
+            .expect("Enter in search mode should emit Search DataRequest");
+        assert_eq!(search_req, DataRequest::Search("Key account".to_string()));
+        load(&source, &mut app, search_req).await;
+        let search_view = render_to_string(&app);
+        if search_view.contains("customer/acme.md") {
+            // Drill into search hit!
+            let hit_req = app
+                .on_key(enter())
+                .expect("Enter on search hit should open Entity");
+            load(&source, &mut app, hit_req).await;
+            let hit_entity = render_to_string(&app);
+            assert!(
+                hit_entity.contains("Acme Corp"),
+                "drilling into search hit should render Acme Corp:\n{hit_entity}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hybrid search via `s` did not find acme within timeout:\n{search_view}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_switcher_w_switches_between_real_workspaces() {
+    const PERSONAL_SKILL: &str =
+        "---\nkind: skill\nid: journal\ndescription: Personal journal entries.\n---\n# journal\n";
+    const TEAM_SKILL: &str =
+        "---\nkind: skill\nid: roadmap\ndescription: Acme team roadmap.\n---\n# roadmap\n";
+
+    let personal = spawn_with_fts("personal", "journal", PERSONAL_SKILL).await;
+    let team = spawn_with_fts("acme-team", "roadmap", TEAM_SKILL).await;
+
+    let personal_tok = SecretString::from(personal.mint_token("personal", Role::Agent));
+    let team_tok = SecretString::from(team.mint_token("acme-team", Role::Agent));
+
+    let source = DataSource::connect_workspaces(
+        vec![
+            WorkspaceTarget {
+                name: "personal".to_string(),
+                endpoint: personal.base_url().to_string(),
+                token: personal_tok,
+            },
+            WorkspaceTarget {
+                name: "acme-team".to_string(),
+                endpoint: team.base_url().to_string(),
+                token: team_tok,
+            },
+        ],
+        "personal",
+    )
+    .await
+    .expect("connect workspaces");
+
+    let mut app = App::new();
+    app.set_health(source.refresh_health().await.expect("refresh health"));
+    let req = app.current_request();
+    load(&source, &mut app, req).await;
+    app.set_health(source.health().await);
+
+    let initial_view = render_to_string(&app);
+    assert!(
+        initial_view.contains("ws:personal"),
+        "initial header should show active workspace personal:\n{initial_view}"
+    );
+    assert!(
+        initial_view.contains("journal"),
+        "initial skills view should show personal skill `journal`:\n{initial_view}"
+    );
+
+    // Press `w` to open workspace switcher modal, move down to `acme-team`, press Enter.
+    assert!(app.on_key(key(KeyCode::Char('w'))).is_none());
+    let picker_view = render_to_string(&app);
+    assert!(
+        picker_view.contains("acme-team"),
+        "workspace switcher modal should list acme-team:\n{picker_view}"
+    );
+
+    assert!(app.on_key(key(KeyCode::Down)).is_none());
+    let switch_req = app
+        .on_key(enter())
+        .expect("Enter in workspace picker should emit SwitchWorkspace");
+    assert_eq!(
+        switch_req,
+        DataRequest::SwitchWorkspace("acme-team".to_string())
+    );
+    load(&source, &mut app, switch_req).await;
+    app.set_health(source.health().await);
+
+    let switched_view = render_to_string(&app);
+    assert!(
+        switched_view.contains("ws:acme-team"),
+        "header after switch should show ws:acme-team:\n{switched_view}"
+    );
+    assert!(
+        switched_view.contains("roadmap"),
+        "skills view after switch should show team skill `roadmap`:\n{switched_view}"
+    );
+
+    personal.shutdown().await;
+    team.shutdown().await;
 }
