@@ -1858,6 +1858,7 @@ pub(super) const MAX_QUERY_VARIANTS: usize = 8;
 /// when neither yields a non-empty string. Capped at
 /// [`MAX_QUERY_VARIANTS`].
 pub(super) fn effective_queries(a: &SearchArgs) -> Result<Vec<String>, JsonRpcError> {
+    let q = a.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut variants: Vec<String> = a
         .queries
         .clone()
@@ -1866,8 +1867,13 @@ pub(super) fn effective_queries(a: &SearchArgs) -> Result<Vec<String>, JsonRpcEr
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    if q.is_some() && !variants.is_empty() {
+        return Err(JsonRpcError::invalid_params(
+            "search: provide either `q` or `queries`, not both",
+        ));
+    }
     if variants.is_empty()
-        && let Some(q) = a.q.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(q) = q
     {
         variants.push(q.to_owned());
     }
@@ -1897,6 +1903,12 @@ pub(crate) async fn tool_search(
         ));
     }
     let a: SearchArgs = parse_args(args, "search")?;
+    if a.k > 1000 {
+        return Err(JsonRpcError::invalid_params(format!(
+            "search: `k` must be an integer from 0 to 1000; got {}",
+            a.k
+        )));
+    }
     let pt = match a.page_kind.as_deref() {
         // Searching WITHIN a skill means its instances: the skill's own page matches its name and
         // fields and used to come back as a hit (`any` still asks for both).

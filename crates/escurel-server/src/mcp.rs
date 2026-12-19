@@ -64,6 +64,7 @@ use tracing::Instrument;
 
 mod backend_view;
 mod ingest;
+mod profile;
 mod schema;
 mod tools_admin;
 mod tools_branches;
@@ -93,7 +94,7 @@ mod tools_write;
 pub(crate) use ingest::{
     IngestRequest, IngestUploadRequest, blob_get, ingest, ingest_local_bytes, ingest_upload,
 };
-pub use schema::ToolProfile;
+pub use profile::ToolProfile;
 pub(crate) use schema::openapi_document;
 use schema::page_kind_str;
 use tools_admin::*;
@@ -266,6 +267,45 @@ pub async fn mcp(
         .await
 }
 
+fn decode_query_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(
+                        "truncated percent-encoding in `profile` query parameter".to_owned()
+                    );
+                }
+                let hi = char::from(bytes[i + 1]).to_digit(16);
+                let lo = char::from(bytes[i + 2]).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push(((h << 4) | l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(
+                            "invalid percent-encoding in `profile` query parameter".to_owned()
+                        );
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in `profile` query parameter".to_owned())
+}
+
 /// Resolve the effective MCP [`ToolProfile`] for a request.
 ///
 /// Query (`?profile=<name>`) and header (`X-Escurel-Profile: <name>`) overrides
@@ -280,12 +320,18 @@ fn resolve_request_profile(
     let mut effective = base;
     if let Some(q) = raw_query {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "profile"
-                && !v.trim().is_empty()
-            {
-                let requested = ToolProfile::parse(v).map_err(JsonRpcError::invalid_params)?;
-                effective = effective.min(requested);
+            if let Some((k, v)) = pair.split_once('=') {
+                if decode_query_component(k).map_err(JsonRpcError::invalid_params)? == "profile" {
+                    let decoded =
+                        decode_query_component(v).map_err(JsonRpcError::invalid_params)?;
+                    let requested =
+                        ToolProfile::parse(&decoded).map_err(JsonRpcError::invalid_params)?;
+                    effective = effective.min(requested);
+                }
+            } else if pair == "profile" {
+                return Err(JsonRpcError::invalid_params(
+                    "unknown MCP tool profile ``; expected `full`, `agent`, `knowledge`, or `personal`",
+                ));
             }
         }
     }
@@ -293,10 +339,8 @@ fn resolve_request_profile(
         let s = hv
             .to_str()
             .map_err(|_| JsonRpcError::invalid_params("X-Escurel-Profile must be valid ASCII"))?;
-        if !s.trim().is_empty() {
-            let requested = ToolProfile::parse(s).map_err(JsonRpcError::invalid_params)?;
-            effective = effective.min(requested);
-        }
+        let requested = ToolProfile::parse(s).map_err(JsonRpcError::invalid_params)?;
+        effective = effective.min(requested);
     }
     Ok(effective)
 }
@@ -373,6 +417,25 @@ async fn mcp_inner(
         && let Some(canonical) = schema::canonical_tool_name(name)
     {
         req.params["name"] = json!(canonical);
+    }
+
+    // Profile gate BEFORE quota gate: out-of-profile calls (checked against the
+    // canonical tool name) must never debit tenant rate-limit quota.
+    if req.method == "tools/call"
+        && profile != ToolProfile::Full
+        && let Some(name) = req.params.get("name").and_then(Value::as_str)
+        && !profile::profile_allows_tool_by_name(profile, name)
+    {
+        return JsonRpcError {
+            code: -32001,
+            message: format!(
+                "tool `{name}` is not permitted under MCP profile `{}`",
+                profile.as_str()
+            ),
+            data: None,
+        }
+        .with_code("profile_restricted", false)
+        .into_response(req.id);
     }
 
     // Quota gate — only enforced when a quota manager is
@@ -500,7 +563,7 @@ async fn mcp_inner(
                     .await
                     .map(|agent| {
                         filter_tools_list(
-                            schema::tools_list_payload_for(role, service, profile),
+                            profile::tools_list_payload_for(role, service, profile),
                             |name| {
                                 restriction.as_ref().is_none_or(|r| r.contains(name))
                                     && agent.allows_tool(name)
@@ -509,7 +572,7 @@ async fn mcp_inner(
                     })
             }
             None => Ok(filter_tools_list(
-                schema::tools_list_payload_for(role, service, profile),
+                profile::tools_list_payload_for(role, service, profile),
                 |name| {
                     restriction.as_ref().is_none_or(|r| r.contains(name))
                         && (!bridge || crate::bridge_gate::BRIDGE_TOOLS.contains(&name))
@@ -570,7 +633,6 @@ async fn mcp_inner(
                 issued_at,
                 same_person.as_deref(),
                 verified_identities.as_deref(),
-                profile,
                 req.params,
             ))
             .catch_unwind()
@@ -1285,7 +1347,6 @@ async fn dispatch_tools_call(
     issued_at: Option<u64>,
     same_person: Option<&[String]>,
     verified_identities: Option<&[String]>,
-    profile: ToolProfile,
     params: Value,
 ) -> Result<Value, JsonRpcError> {
     let params: ToolsCallParams = serde_json::from_value(params)
@@ -1424,18 +1485,6 @@ async fn dispatch_tools_call(
             data: None,
         }
         .with_code("agent_scope_denied", false));
-    }
-    if profile != ToolProfile::Full && !schema::profile_allows_tool_by_name(profile, &params.name) {
-        return Err(JsonRpcError {
-            code: -32001,
-            message: format!(
-                "tool `{}` is not permitted under MCP profile `{}`",
-                params.name,
-                profile.as_str()
-            ),
-            data: None,
-        }
-        .with_code("profile_restricted", false));
     }
     if schema::admin_scope_tools().contains(params.name.as_str())
         && !schema::service_grants(caller.service, params.name.as_str())
@@ -3101,6 +3150,11 @@ mod search_fusion_tests {
     fn effective_queries_errors_when_nothing_supplied() {
         assert!(effective_queries(&args(None, None)).is_err());
         assert!(effective_queries(&args(Some("  "), Some(vec![" "]))).is_err());
+    }
+
+    #[test]
+    fn effective_queries_rejects_simultaneous_non_empty_q_and_queries() {
+        assert!(effective_queries(&args(Some("alpha"), Some(vec!["beta"]))).is_err());
     }
 
     fn hit(page_id: &str) -> escurel_index::SearchHit {

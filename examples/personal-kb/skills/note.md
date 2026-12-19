@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: note
+summary: Freeform or topical note with optional project, person, and document links.
 description: A freeform or topical note capturing ideas, meeting takeaways, or reference material.
 acl:
   read: [public]
@@ -9,6 +10,15 @@ acl:
   delete: [public]
 required_frontmatter: [title]
 optional_frontmatter: [at, tags, project, about, related, source, author]
+fields:
+  - {name: title, kind: string, required: true, non_blank: true}
+  - {name: at, kind: datetime}
+  - {name: tags, kind: string}
+  - {name: project, kind: link, to: project}
+  - {name: about, kind: link, to: [person, document, project, decision, note]}
+  - {name: related, kind: link, to: [note, decision]}
+  - {name: source, kind: string}
+  - {name: author, kind: string}
 ---
 
 # note

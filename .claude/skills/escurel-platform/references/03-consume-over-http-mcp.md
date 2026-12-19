@@ -47,7 +47,10 @@ summary for text-only clients. A refusal answers `isError: true` with `structure
   with compact descriptions in < 8 KB; `knowledge` = 15; `agent` = all
   `scope: "agent"` tools). Per-request overrides may only **narrow**, never
   widen, the server baseline or caller role; out-of-profile `tools/call`
-  requests fail closed with `-32001` (`profile_restricted`).
+  requests fail closed with `-32001` (`profile_restricted`). Note that `?profile=`
+  (and `X-Escurel-Profile`) scopes only the `/mcp` JSON-RPC tool surface, whereas
+  REST endpoints (`/ingest`, `/ingest/upload`, `/blob/{page_id}`, `/openapi.json`)
+  are governed by bearer auth and per-instance ACLs.
 - **Errors:** JSON-RPC error envelope
   (`error: {code, message, data?}`). Branch on `error.data.code`
   (stable strings: `admin_required`, `unknown_session`,
