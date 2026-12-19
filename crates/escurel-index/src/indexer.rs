@@ -1872,7 +1872,8 @@ impl Indexer {
     /// See [`Migrator::ensure_vector_index`].
     pub async fn reindex_vectors(&self) -> Result<(), IndexerError> {
         let conn = self.conn.lock().await;
-        conn.execute_batch(Migrator::vector_index_ddl())?;
+        Migrator::ensure_vector_index(&conn)
+            .map_err(|crate::schema::MigrationError::Duckdb(e)| IndexerError::Duckdb(e))?;
         Ok(())
     }
 
@@ -1986,11 +1987,12 @@ impl Indexer {
 
         // Rebuild the vector index if this deployment asks for one (#431: by
         // default it does not), then drop the lock before refreshing FTS
-        // (which re-locks the connection).
+        // (which re-locks the connection). Bump mutation_epoch BEFORE
+        // refresh_fts so FTS records the post-merge epoch and is not stale.
         conn.execute_batch(Migrator::vector_index_ddl())?;
         drop(conn);
-        self.refresh_fts().await?;
         self.bump_mutation_epoch();
+        self.refresh_fts().await?;
 
         Ok(MergeReport {
             source_pages: source_pages as usize,
@@ -2555,6 +2557,7 @@ impl Indexer {
         // the counter is monotone, only equality vs. last-published
         // matters, so over-counting is harmless).
         self.bump_mutation_epoch();
+        self.refresh_fts().await?;
         self.rebuild_incomplete
             .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())

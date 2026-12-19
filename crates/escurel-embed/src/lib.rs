@@ -44,7 +44,7 @@ pub use cross_encoder::CrossEncoderReranker;
 pub use gemini::GeminiEmbedder;
 pub use hash::HashEmbedder;
 #[cfg(feature = "openai")]
-pub use openai::OpenAiEmbedder;
+pub use openai::{OpenAiEmbedder, OpenAiPreset, OpenAiPresetMeta};
 pub use reloadable::ReloadableEmbedder;
 pub use reranker::{Candidate, NoopReranker, Ranked, Reranker};
 pub use zero::ZeroEmbedder;
@@ -90,6 +90,13 @@ pub trait Embedder: Send + Sync + 'static {
     /// Owned (not `&str`) so wrappers like `ReloadableEmbedder` can delegate
     /// through their swap guard. Called rarely (manifest write / validation).
     fn model_id(&self) -> String;
+
+    /// Whether this embedder produces semantic vectors (as opposed to a
+    /// degraded zero-vector placeholder). Defaults to `self.model_id() != "zero"`;
+    /// [`ZeroEmbedder`] overrides this to `false`.
+    fn is_semantic(&self) -> bool {
+        self.model_id() != "zero"
+    }
 
     /// Embed a batch of texts. The returned `Vec<Vec<f32>>` has
     /// exactly `texts.len()` rows, each of length [`Self::dim`].

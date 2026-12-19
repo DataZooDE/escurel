@@ -8,7 +8,7 @@
 
 use escurel_embed::{EmbedError, Embedder, GeminiEmbedder};
 use serde_json::json;
-use wiremock::matchers::{header_exists, method, path};
+use wiremock::matchers::{header, header_exists, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn fake_embedding(dim: usize, seed: f32) -> Vec<f32> {
@@ -320,4 +320,107 @@ async fn request_body_carries_output_dimensionality_and_model() {
         "request must pin outputDimensionality to the configured dim",
     );
     assert_eq!(first["content"]["parts"][0]["text"].as_str(), Some("hello"),);
+}
+
+#[tokio::test]
+async fn gemini_sends_api_key_in_header_not_query_string() {
+    let server = MockServer::start().await;
+    let sentinel = "SENTINEL_HEADER_KEY_98765";
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/v1beta/models/gemini-embedding-001:batchEmbedContents",
+        ))
+        .and(header("x-goog-api-key", sentinel))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "embeddings": [{ "values": vec![0.0_f32; 8] }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let e = GeminiEmbedder::new(sentinel)
+        .with_base_url(server.uri())
+        .with_dim(8);
+    e.embed(&["hello"]).await.unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let url = &received[0].url;
+    assert!(
+        url.query().is_none() && !url.as_str().contains("key="),
+        "API key must never appear in the request URI query string: {url}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_dead_port_error_does_not_leak_api_key() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let sentinel = "SENTINEL_DEAD_PORT_SECRET_12345";
+    let e = GeminiEmbedder::new(sentinel)
+        .with_base_url(format!("http://{addr}"))
+        .with_dim(8);
+    let err = e
+        .embed(&["hello"])
+        .await
+        .expect_err("dead port must return connection error");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains(sentinel),
+        "error message must never contain the API key: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_debug_and_http_error_body_redact_api_key() {
+    let sentinel = "SENTINEL_GEMINI_BODY_SECRET_67890";
+    let e = GeminiEmbedder::new(sentinel);
+    let dbg = format!("{e:?}");
+    assert!(
+        !dbg.contains(sentinel),
+        "GeminiEmbedder Debug must redact api_key: {dbg}"
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string(format!("echoed invalid key: {sentinel}")),
+        )
+        .mount(&server)
+        .await;
+
+    let e = e.with_base_url(server.uri()).with_dim(8);
+    let err = e.embed(&["hello"]).await.expect_err("400 must fail");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains(sentinel),
+        "HTTP error body must redact api_key: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_rejects_mismatched_embedding_cardinality() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "embeddings": [{ "values": vec![0.0_f32; 8] }]
+        })))
+        .mount(&server)
+        .await;
+
+    let e = GeminiEmbedder::new("test-key")
+        .with_base_url(server.uri())
+        .with_dim(8);
+    let err = e
+        .embed(&["one", "two"])
+        .await
+        .expect_err("1 embedding for 2 texts must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains('1') && msg.contains('2'),
+        "cardinality error must report returned vs requested count: {msg}"
+    );
 }

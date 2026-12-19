@@ -1,12 +1,10 @@
 -- Stage 1 of the v1 schema migration: enable auto-install for
--- known DuckDB extensions and force-install + force-load
--- `duckir` + `fts`.
+-- known DuckDB extensions and force-install + force-load `fts`.
+-- (`duckir` lives in `0001_a_duckir.sql` and is loaded only when
+-- `ESCUREL_INDEX_VECTOR` enables vector indexes.)
 --
 -- Why explicit INSTALL + LOAD if autoload + autoinstall are on?
 --
--- - `autoload_known_extensions` triggers on core function/type
---   references in queries, not on `USING DUCKIR_VSS` DDL tokens or
---   community extensions.
 -- - `autoinstall_known_extensions` does not fire on `LOAD` alone
 --   against a host that has never installed the extension.
 --
@@ -17,9 +15,6 @@
 -- touch the network.
 SET autoinstall_known_extensions = true;
 SET autoload_known_extensions    = true;
-
-INSTALL duckir FROM community;
-LOAD duckir;
 
 INSTALL fts;
 LOAD fts;

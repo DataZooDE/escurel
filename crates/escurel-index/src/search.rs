@@ -491,14 +491,14 @@ impl Indexer {
     }
 
     /// Active retrieval mode for this indexer's current embedder:
-    /// [`RetrievalMode::FtsOnly`] when [`Embedder::model_id`] is `"zero"`,
+    /// [`RetrievalMode::FtsOnly`] when [`Embedder::is_semantic`] is `false`,
     /// [`RetrievalMode::Hybrid`] otherwise.
     #[must_use]
     pub fn retrieval_mode(&self) -> RetrievalMode {
-        if self.embedder.model_id() == "zero" {
-            RetrievalMode::FtsOnly
-        } else {
+        if self.embedder.is_semantic() {
             RetrievalMode::Hybrid
+        } else {
+            RetrievalMode::FtsOnly
         }
     }
 
@@ -565,7 +565,7 @@ impl Indexer {
         page_id: Option<&str>,
         hidden_skills: &[&str],
     ) -> Result<SearchResult, IndexerError> {
-        let retrieval_mode = self.retrieval_mode();
+        let mut retrieval_mode = self.retrieval_mode();
         if k == 0 {
             return Ok(SearchResult {
                 hits: Vec::new(),
@@ -575,20 +575,34 @@ impl Indexer {
 
         // 1. Embed query only when semantic retrieval is active (outside the
         // mutex — read-only, no ordering hazard like the write path had).
+        // If query embedding fails (rate limit, outage), warn and degrade to
+        // FTS-only so lexical retrieval stays available.
         let q_vec = if retrieval_mode == RetrievalMode::Hybrid {
-            let q_embeddings = self.embedder.embed(&[q]).await?;
-            let q_vec = q_embeddings.into_iter().next().ok_or_else(|| {
-                IndexerError::Embed(escurel_embed::EmbedError::Backend(
-                    "embedder returned no vectors for the query".to_owned(),
-                ))
-            })?;
-            if q_vec.len() != BLOCKS_DENSE_VEC_DIM {
-                return Err(IndexerError::EmbedderDimMismatch {
-                    expected: BLOCKS_DENSE_VEC_DIM,
-                    got: q_vec.len(),
-                });
+            match self.embedder.embed(&[q]).await {
+                Ok(q_embeddings) => {
+                    let q_vec = q_embeddings.into_iter().next().ok_or_else(|| {
+                        IndexerError::Embed(escurel_embed::EmbedError::Backend(
+                            "embedder returned no vectors for the query".to_owned(),
+                        ))
+                    })?;
+                    if q_vec.len() != BLOCKS_DENSE_VEC_DIM {
+                        return Err(IndexerError::EmbedderDimMismatch {
+                            expected: BLOCKS_DENSE_VEC_DIM,
+                            got: q_vec.len(),
+                        });
+                    }
+                    Some(q_vec)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        model_id = %self.embedder.model_id(),
+                        "query embedding failed; degrading search to FTS-only"
+                    );
+                    retrieval_mode = RetrievalMode::FtsOnly;
+                    None
+                }
             }
-            Some(q_vec)
         } else {
             None
         };
@@ -806,10 +820,10 @@ fn run_vec_ranking(
     filter_params: &[String],
 ) -> Result<Vec<(String, f64)>, IndexerError> {
     let mut stmt = conn.prepare(sql)?;
-    Ok(collect(stmt.query_map(
-        duckdb::params_from_iter(filter_params.iter()),
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-    )?))
+    let rows = stmt.query_map(duckdb::params_from_iter(filter_params.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Matryoshka two-pass vector ranking (issue #218, truncate-on-read variant).
@@ -889,17 +903,8 @@ fn run_fts_ranking(
     binds.extend_from_slice(filter_params);
     binds.push(q.to_owned());
     let mut stmt = conn.prepare(sql)?;
-    Ok(collect(stmt.query_map(
-        duckdb::params_from_iter(binds.iter()),
-        |r| r.get(0),
-    )?))
-}
-
-fn collect<I, T>(rows: I) -> Vec<T>
-where
-    I: Iterator<Item = duckdb::Result<T>>,
-{
-    rows.filter_map(std::result::Result::ok).collect()
+    let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |r| r.get(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn accumulate_rrf(scores: &mut HashMap<String, f64>, ranked: &[String]) {
@@ -1027,5 +1032,26 @@ mod tests {
     #[test]
     fn snippet_short_body_returned_verbatim() {
         assert_eq!(snippet_from_body("  hi there  "), "hi there");
+    }
+
+    #[test]
+    fn run_vec_ranking_propagates_row_type_mismatch_error() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let err = super::run_vec_ranking(&conn, "SELECT 'b1', 'not-a-float'", &[])
+            .expect_err("type mismatch row error must propagate, not be swallowed");
+        assert!(matches!(err, crate::IndexerError::Duckdb(_)), "{err:?}");
+    }
+
+    #[test]
+    fn run_fts_ranking_propagates_row_type_mismatch_error() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let err = super::run_fts_ranking(
+            &conn,
+            "SELECT NULL::VARCHAR WHERE ? IS NOT NULL AND ? IS NOT NULL",
+            "q",
+            &[],
+        )
+        .expect_err("NULL non-null string row error must propagate, not be swallowed");
+        assert!(matches!(err, crate::IndexerError::Duckdb(_)), "{err:?}");
     }
 }

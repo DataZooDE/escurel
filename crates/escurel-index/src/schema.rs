@@ -60,7 +60,19 @@ impl Migrator {
     /// table. `INSTALL` is idempotent (a no-op once the binary is on disk /
     /// baked in the image).
     pub fn load_extensions(conn: &Connection) -> Result<(), MigrationError> {
+        Self::load_extensions_with_vector(conn, vector_index_enabled())
+    }
+
+    /// [`Migrator::load_extensions`] with explicit control over whether `duckir`
+    /// is installed and loaded (testable without mutating `ESCUREL_INDEX_VECTOR`).
+    pub fn load_extensions_with_vector(
+        conn: &Connection,
+        vector_enabled: bool,
+    ) -> Result<(), MigrationError> {
         conn.execute_batch(STAGE_1_AUTOLOAD)?;
+        if vector_enabled {
+            conn.execute_batch(STAGE_1_DUCKIR)?;
+        }
         Ok(())
     }
 
@@ -162,7 +174,11 @@ impl Migrator {
     ///
     /// When the DDL fails. See [`Migrator::ensure_vector_index`].
     pub fn set_vector_index(conn: &Connection, enabled: bool) -> Result<(), MigrationError> {
-        conn.execute_batch(if enabled { DUCKIR_CREATE } else { DUCKIR_DROP })?;
+        if enabled {
+            conn.execute_batch(DUCKIR_CREATE)?;
+        } else if has_duckir_indexes(conn)? {
+            conn.execute_batch(DUCKIR_DROP)?;
+        }
         Ok(())
     }
 
@@ -615,6 +631,35 @@ impl Migrator {
 
     /// Apply the v1 schema. Connection should be a fresh DuckDB.
     pub fn up(conn: &Connection) -> Result<(), MigrationError> {
+        Self::up_with_vector(conn, vector_index_enabled())
+    }
+
+    /// Ensure every table/column added after the initial v1 DDL exists
+    /// (idempotent). Shared between [`SingleFileStore::open`](crate::snapshot::SingleFileStore)
+    /// and [`adopt_lake`](crate::snapshot::adopt_lake) so reopened and adopted
+    /// databases never drift in schema.
+    pub fn ensure_reopen_tables(conn: &Connection) -> Result<(), MigrationError> {
+        Self::ensure_group_members(conn)?;
+        Self::ensure_external_credentials(conn)?;
+        Self::ensure_external_endpoints(conn)?;
+        Self::ensure_sql_view_search_text(conn)?;
+        Self::ensure_pack_subscriptions(conn)?;
+        Self::ensure_embedding_space(conn)?;
+        Self::ensure_block_context(conn)?;
+        Self::ensure_write_attribution(conn)?;
+        Self::ensure_events_lineage(conn)?;
+        Self::ensure_events_seq(conn)?;
+        Self::ensure_run_tool_calls(conn)?;
+        Self::ensure_run_transcripts(conn)?;
+        Self::ensure_drafts(conn)?;
+        Self::ensure_branches(conn)?;
+        Self::ensure_provenance_graph(conn)?;
+        Ok(())
+    }
+
+    /// [`Migrator::up`] with explicit control over whether `duckir` is
+    /// installed, loaded, and indexed (testable without mutating `ESCUREL_INDEX_VECTOR`).
+    pub fn up_with_vector(conn: &Connection, vector_enabled: bool) -> Result<(), MigrationError> {
         // The migration is split into staged batches because the
         // `fts` extension's `PRAGMA create_fts_index` resolves the
         // target table in a fresh context — it cannot see DDL from
@@ -628,16 +673,17 @@ impl Migrator {
         // (DataZooDE/escurel#63). Lives in its own batch so future
         // chat-only schema bumps can be added without disturbing
         // the core tables.
-        conn.execute_batch(STAGE_1_AUTOLOAD)?;
+        Self::load_extensions_with_vector(conn, vector_enabled)?;
         conn.execute_batch(STAGE_2_TABLES_AND_INDEXES)?;
         // `blocks.context` (GH #216) must exist BEFORE stage 3 builds the
         // FTS index over ('body', 'context').
         conn.execute_batch(STAGE_9_BLOCK_CONTEXT)?;
         conn.execute_batch(STAGE_3_FTS)?;
         conn.execute_batch(STAGE_4_CHAT_MESSAGES)?;
-        Self::ensure_vector_index(conn)?;
+        Self::set_vector_index(conn, vector_enabled)?;
         conn.execute_batch(STAGE_5_SCENARIOS)?;
         conn.execute_batch(STAGE_6_EVENTS)?;
+        Self::ensure_embedding_space(conn)?;
         Self::ensure_sql_view_search_text(conn)?;
         // `events.kind` + lineage columns: a no-op here (0004 declares them)
         // — called so `up` and the reopen chain cannot disagree.
@@ -704,6 +750,16 @@ pub(crate) const DUCKIR_CREATE: &str = "\
 pub(crate) const DUCKIR_DROP: &str = "\
     DROP INDEX IF EXISTS duckir_blocks_vec; \
     DROP INDEX IF EXISTS duckir_chat_vec;";
+
+fn has_duckir_indexes(conn: &Connection) -> Result<bool, MigrationError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_indexes() \
+         WHERE index_name IN ('duckir_blocks_vec', 'duckir_chat_vec')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
 
 /// Whether to build the DuckIR (`DUCKIR_VSS`) vector indexes.
 /// Default **on** (`ESCUREL_INDEX_VECTOR=duckir`). Set `ESCUREL_INDEX_VECTOR=none`
@@ -777,6 +833,7 @@ mod extension_path_tests {
 }
 
 const STAGE_1_AUTOLOAD: &str = include_str!("../sql/0001_a_autoload.sql");
+const STAGE_1_DUCKIR: &str = include_str!("../sql/0001_a_duckir.sql");
 const STAGE_2_TABLES_AND_INDEXES: &str = include_str!("../sql/0001_b_tables.sql");
 const STAGE_3_FTS: &str = include_str!("../sql/0001_c_fts.sql");
 const STAGE_4_CHAT_MESSAGES: &str = include_str!("../sql/0002_chat_messages.sql");

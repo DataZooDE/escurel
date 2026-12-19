@@ -907,7 +907,7 @@ pub const MIRROR_HOLD_STEPS: [&str; 13] = [
 ];
 
 /// Resolved, validated configuration for the server binary.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EscurelConfig {
     pub mode: crate::local_mode::ServerMode,
     pub log_format: crate::local_mode::LogFormat,
@@ -1121,6 +1121,162 @@ pub struct EscurelConfig {
     /// acknowledged writes (#371). Ignored by readers, the single-file
     /// backend, and non-Postgres (dev/test) catalogs.
     pub writer_lease: bool,
+}
+
+impl std::fmt::Debug for EscurelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            mode,
+            log_format,
+            local_token_file,
+            default_workspace,
+            workspaces,
+            fts_refresh,
+            version,
+            env,
+            data_dir,
+            listen_http,
+            tenant,
+            storage_backend,
+            s3,
+            gcs,
+            duckvfs,
+            auth,
+            signing,
+            bridge_mint,
+            embedding_provider,
+            embedding_model,
+            embedding_device,
+            embedding_dim,
+            embedder_required,
+            gemini_api_key,
+            embedding_openai_base_url,
+            embedding_openai_api_key_file,
+            embedding_openai_api_key,
+            embedding_openrouter_api_key,
+            embedding_openai_batch,
+            embedding_openai_send_dimensions,
+            rerank_mode,
+            rerank_candidates,
+            rerank_model,
+            rerank_device,
+            two_pass,
+            coarse_dim,
+            coarse_candidates,
+            query_timeout_ms,
+            mcp_max_body_bytes,
+            mcp_tool_profile,
+            ingest_max_body_bytes,
+            demo_dir,
+            seed_dir,
+            webhook_url,
+            webhook_secret,
+            schedule_webhook_secret,
+            pack_secret,
+            operation_slug_secret,
+            metrics_listen,
+            ingest_contextualize,
+            write_acl,
+            skill_write_policy,
+            egress,
+            rows_query_timeout,
+            sql_connect_timeout,
+            sql_view_capture_timeout,
+            rebuild_index_on_boot,
+            index_backend,
+            role,
+            mirror_mode,
+            mirror,
+            lake,
+            crdt_pg_dsn,
+            chat_backend,
+            events_backend,
+            snapshot_refresh_secs,
+            snapshot_publish_secs,
+            snapshot_keep,
+            append_compact_min_files,
+            writer_lease,
+        } = self;
+        let redacted_gemini = gemini_api_key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("EscurelConfig")
+            .field("mode", mode)
+            .field("log_format", log_format)
+            .field("local_token_file", local_token_file)
+            .field("default_workspace", default_workspace)
+            .field("workspaces", workspaces)
+            .field("fts_refresh", fts_refresh)
+            .field("version", version)
+            .field("env", env)
+            .field("data_dir", data_dir)
+            .field("listen_http", listen_http)
+            .field("tenant", tenant)
+            .field("storage_backend", storage_backend)
+            .field("s3", s3)
+            .field("gcs", gcs)
+            .field("duckvfs", duckvfs)
+            .field("auth", auth)
+            .field("signing", signing)
+            .field("bridge_mint", bridge_mint)
+            .field("embedding_provider", embedding_provider)
+            .field("embedding_model", embedding_model)
+            .field("embedding_device", embedding_device)
+            .field("embedding_dim", embedding_dim)
+            .field("embedder_required", embedder_required)
+            .field("gemini_api_key", &redacted_gemini)
+            .field("embedding_openai_base_url", embedding_openai_base_url)
+            .field(
+                "embedding_openai_api_key_file",
+                embedding_openai_api_key_file,
+            )
+            .field("embedding_openai_api_key", embedding_openai_api_key)
+            .field("embedding_openrouter_api_key", embedding_openrouter_api_key)
+            .field("embedding_openai_batch", embedding_openai_batch)
+            .field(
+                "embedding_openai_send_dimensions",
+                embedding_openai_send_dimensions,
+            )
+            .field("rerank_mode", rerank_mode)
+            .field("rerank_candidates", rerank_candidates)
+            .field("rerank_model", rerank_model)
+            .field("rerank_device", rerank_device)
+            .field("two_pass", two_pass)
+            .field("coarse_dim", coarse_dim)
+            .field("coarse_candidates", coarse_candidates)
+            .field("query_timeout_ms", query_timeout_ms)
+            .field("mcp_max_body_bytes", mcp_max_body_bytes)
+            .field("mcp_tool_profile", mcp_tool_profile)
+            .field("ingest_max_body_bytes", ingest_max_body_bytes)
+            .field("demo_dir", demo_dir)
+            .field("seed_dir", seed_dir)
+            .field("webhook_url", webhook_url)
+            .field("webhook_secret", webhook_secret)
+            .field("schedule_webhook_secret", schedule_webhook_secret)
+            .field("pack_secret", pack_secret)
+            .field("operation_slug_secret", operation_slug_secret)
+            .field("metrics_listen", metrics_listen)
+            .field("ingest_contextualize", ingest_contextualize)
+            .field("write_acl", write_acl)
+            .field("skill_write_policy", skill_write_policy)
+            .field("egress", egress)
+            .field("rows_query_timeout", rows_query_timeout)
+            .field("sql_connect_timeout", sql_connect_timeout)
+            .field("sql_view_capture_timeout", sql_view_capture_timeout)
+            .field("rebuild_index_on_boot", rebuild_index_on_boot)
+            .field("index_backend", index_backend)
+            .field("role", role)
+            .field("mirror_mode", mirror_mode)
+            .field("mirror", mirror)
+            .field("lake", lake)
+            .field("crdt_pg_dsn", crdt_pg_dsn)
+            .field("chat_backend", chat_backend)
+            .field("events_backend", events_backend)
+            .field("snapshot_refresh_secs", snapshot_refresh_secs)
+            .field("snapshot_publish_secs", snapshot_publish_secs)
+            .field("snapshot_keep", snapshot_keep)
+            .field("append_compact_min_files", append_compact_min_files)
+            .field("writer_lease", writer_lease)
+            .finish()
+    }
 }
 
 /// Source of an environment lookup — abstracted so `from_env` is
@@ -1956,13 +2112,23 @@ impl EscurelConfig {
             .or(toml_cfg.embedding.model);
         let embedding_device = pick("ESCUREL_EMBEDDING_DEVICE", toml_cfg.embedding.device, "cpu");
         let embedding_dim = match env.get("ESCUREL_EMBEDDING_DIM") {
-            Some(raw) => raw
-                .parse::<usize>()
-                .map_err(|_| ConfigError::InvalidValue {
-                    var: "ESCUREL_EMBEDDING_DIM",
-                    value: raw,
-                    reason: "expected a positive integer",
-                })?,
+            Some(raw) => {
+                let dim = raw
+                    .parse::<usize>()
+                    .map_err(|_| ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_DIM",
+                        value: raw.clone(),
+                        reason: "expected a positive integer",
+                    })?;
+                if dim == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_DIM",
+                        value: raw,
+                        reason: "expected a positive integer",
+                    });
+                }
+                dim
+            }
             None => toml_cfg.embedding.dim.unwrap_or(DEFAULT_DIM),
         };
         let non_empty = |var: &str| env.get(var).filter(|v| !v.trim().is_empty());
@@ -4147,15 +4313,6 @@ impl EscurelConfig {
         // 7. Readiness probe over the live dependencies.
         // Zero-vector embeddings (explicit `zero`, or `gemini` without a key) leave lexical search
         // working and semantic search inert: say so on /readyz and /metrics instead of only in a
-        // boot log line.
-        let semantic_search = match embed_cfg.embedding_provider {
-            EmbeddingProvider::Zero => false,
-            EmbeddingProvider::Gemini => embed_cfg
-                .gemini_api_key
-                .as_deref()
-                .is_some_and(|k| !k.is_empty()),
-            _ => true,
-        };
         let unauthenticated_exposed =
             self.auth.is_none() && !listener_is_loopback(&self.listen_http);
         if unauthenticated_exposed {
@@ -4174,7 +4331,6 @@ impl EscurelConfig {
                 self.tenant.clone(),
             )
             .with_indexer(indexer_handle.clone())
-            .with_semantic_search(semantic_search)
             .with_embedding_provider(embed_cfg.embedding_provider.name())
             .with_unauthenticated_exposed(unauthenticated_exposed),
         );
@@ -4353,14 +4509,6 @@ impl EscurelConfig {
         };
 
         let embedder = Arc::new(self.build_embedder().await?);
-        let semantic_search = match self.embedding_provider {
-            EmbeddingProvider::Zero => false,
-            EmbeddingProvider::Gemini => self
-                .gemini_api_key
-                .as_deref()
-                .is_some_and(|k| !k.is_empty()),
-            _ => true,
-        };
         let verifier = self.build_verifier();
         let signer = self.build_signer()?;
         let default_ws = self
@@ -4457,7 +4605,6 @@ impl EscurelConfig {
             let readiness = Arc::new(
                 DependencyProbe::new(Arc::clone(&store), Arc::clone(&embedder), ws.name.clone())
                     .with_indexer(indexer_handle.clone())
-                    .with_semantic_search(semantic_search)
                     .with_embedding_provider(self.embedding_provider.name())
                     .with_unauthenticated_exposed(false),
             );
@@ -4839,39 +4986,56 @@ impl EscurelConfig {
     /// silently embedding zeros would hide that it is broken.
     #[cfg(feature = "openai-embeddings")]
     fn load_openai(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
-        use escurel_embed::OpenAiEmbedder;
+        use escurel_embed::{OpenAiEmbedder, OpenAiPreset};
         use secrecy::ExposeSecret as _;
 
+        if self.embedding_dim == 0 {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_EMBEDDING_DIM",
+                value: "0".to_owned(),
+                reason: "expected a positive integer",
+            });
+        }
+
         struct OpenAiPresetSpec<'a> {
-            default_base_url: Option<&'a str>,
-            default_model: Option<&'a str>,
+            default_base_url: Option<&'static str>,
+            default_model: Option<&'static str>,
             default_batch: usize,
             env_key: Option<&'a secrecy::SecretString>,
             missing_key_var: &'static str,
         }
 
+        fn from_meta<'a>(
+            preset: OpenAiPreset,
+            env_key: Option<&'a secrecy::SecretString>,
+            missing_key_var: &'static str,
+        ) -> OpenAiPresetSpec<'a> {
+            let meta = preset.meta();
+            OpenAiPresetSpec {
+                default_base_url: Some(meta.base_url),
+                default_model: Some(meta.default_model),
+                default_batch: meta.default_batch,
+                env_key,
+                missing_key_var,
+            }
+        }
+
         let spec = match self.embedding_provider {
-            EmbeddingProvider::OpenAi => OpenAiPresetSpec {
-                default_base_url: Some(OpenAiEmbedder::OPENAI_BASE_URL),
-                default_model: Some(OpenAiEmbedder::OPENAI_DEFAULT_MODEL),
-                default_batch: 16,
-                env_key: self.embedding_openai_api_key.as_ref(),
-                missing_key_var: "ESCUREL_OPENAI_API_KEY / OPENAI_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
-            },
-            EmbeddingProvider::OpenRouter => OpenAiPresetSpec {
-                default_base_url: Some(OpenAiEmbedder::OPENROUTER_BASE_URL),
-                default_model: Some(OpenAiEmbedder::OPENROUTER_DEFAULT_MODEL),
-                default_batch: 16,
-                env_key: self.embedding_openrouter_api_key.as_ref(),
-                missing_key_var: "ESCUREL_OPENROUTER_API_KEY / OPENROUTER_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
-            },
-            EmbeddingProvider::Alibaba => OpenAiPresetSpec {
-                default_base_url: Some(OpenAiEmbedder::ALIBABA_BASE_URL),
-                default_model: Some(OpenAiEmbedder::ALIBABA_DEFAULT_MODEL),
-                default_batch: 10,
-                env_key: None,
-                missing_key_var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
-            },
+            EmbeddingProvider::OpenAi => from_meta(
+                OpenAiPreset::OpenAi,
+                self.embedding_openai_api_key.as_ref(),
+                "ESCUREL_OPENAI_API_KEY / OPENAI_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
+            EmbeddingProvider::OpenRouter => from_meta(
+                OpenAiPreset::OpenRouter,
+                self.embedding_openrouter_api_key.as_ref(),
+                "ESCUREL_OPENROUTER_API_KEY / OPENROUTER_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
+            EmbeddingProvider::Alibaba => from_meta(
+                OpenAiPreset::Alibaba,
+                None,
+                "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
             EmbeddingProvider::OpenAiCompatible => OpenAiPresetSpec {
                 default_base_url: None,
                 default_model: None,
@@ -4938,11 +5102,7 @@ impl EscurelConfig {
             provider.to_owned()
         };
         let e = OpenAiEmbedder::new(label, &base_url, key, model, self.embedding_dim)
-            .map_err(|e| ConfigError::InvalidValue {
-                var: "ESCUREL_EMBEDDING_OPENAI_BASE_URL",
-                value: e.to_string(),
-                reason: "cannot build the OpenAI-compatible embedder",
-            })?
+            .map_err(|e| map_openai_embedder_error(e, key_source_var))?
             .with_max_batch(self.embedding_openai_batch.unwrap_or(spec.default_batch))
             .with_send_dimensions(self.embedding_openai_send_dimensions);
         Ok(Arc::new(e))
@@ -5235,6 +5395,30 @@ fn validate_bridge_trust(a: &AuthConfig, served_tenant: &str) -> Result<(), Stri
              a bridge serves one tenant's gateway"
         )),
         Some(_) => Ok(()),
+    }
+}
+
+#[cfg(feature = "openai-embeddings")]
+fn map_openai_embedder_error(
+    err: escurel_embed::EmbedError,
+    key_source_var: &'static str,
+) -> ConfigError {
+    let msg = err.to_string();
+    let var = if msg.contains("base URL") {
+        "ESCUREL_EMBEDDING_OPENAI_BASE_URL"
+    } else if msg.contains("dimension") {
+        "ESCUREL_EMBEDDING_DIM"
+    } else if msg.contains("API key") {
+        key_source_var
+    } else if msg.contains("model") {
+        "ESCUREL_EMBEDDING_MODEL"
+    } else {
+        "ESCUREL_EMBEDDING_PROVIDER"
+    };
+    ConfigError::InvalidValue {
+        var,
+        value: msg,
+        reason: "cannot build the OpenAI-compatible embedder",
     }
 }
 
