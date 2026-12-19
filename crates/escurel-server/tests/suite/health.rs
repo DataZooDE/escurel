@@ -28,6 +28,7 @@ fn ready_all_up() -> Arc<dyn ReadinessProbe> {
         skipped_pages: Vec::new(),
         unauthenticated_exposed: false,
         semantic_search: true,
+        embedding_provider: "test".to_owned(),
     }))
 }
 
@@ -42,6 +43,7 @@ fn ready_one_down() -> Arc<dyn ReadinessProbe> {
         skipped_pages: Vec::new(),
         unauthenticated_exposed: false,
         semantic_search: true,
+        embedding_provider: "test".to_owned(),
     }))
 }
 

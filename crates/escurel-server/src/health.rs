@@ -43,6 +43,10 @@ pub struct ReadinessReport {
     /// stand-in (`ESCUREL_EMBEDDING_PROVIDER=zero`, or `gemini` with no `ESCUREL_GEMINI_API_KEY`):
     /// lexical search still works, ranking by meaning does not. Informational.
     pub semantic_search: bool,
+    /// Active embedding provider surfaced on `/readyz` (`"zero"` when running the zero-vector
+    /// stand-in, or the active provider name such as `"gemini"`, `"openai"`, `"openrouter"`,
+    /// `"alibaba"`, `"openai-compatible"`, `"embeddinggemma"`).
+    pub embedding_provider: String,
     /// Pages the boot-time rebuild could not parse and SKIPPED (`page (reason)`); they stay
     /// untouched in the lane but are not served. Informational.
     pub skipped_pages: Vec<String>,
@@ -107,6 +111,7 @@ impl ReadinessProbe for AlwaysReady {
             quarantined: false,
             migration_pending: false,
             semantic_search: true,
+            embedding_provider: "always-ready".to_owned(),
             skipped_pages: Vec::new(),
             unauthenticated_exposed: false,
         }

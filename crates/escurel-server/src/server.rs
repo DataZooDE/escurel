@@ -1104,12 +1104,8 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let report: ReadinessReport = state.readiness.probe().await;
     if report.all_up() {
         let notices = report.notices();
-        if notices.is_empty() {
-            return (StatusCode::OK, "OK").into_response();
-        }
-        // Ready, but something an operator must know: 200 so a one-shot `migrate-kind` can still run
-        // against a quarantined tenant, with the state in the body and a header orchestrators and
-        // load-balancer rules can match on.
+        // Always return JSON so callers can inspect `components.embedding_provider`
+        // and `components.semantic_search` alongside any `notices`.
         let body = json!({ "ready": true, "notices": notices, "components": report });
         let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
         if report.quarantined {

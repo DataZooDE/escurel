@@ -66,7 +66,13 @@ Three traps worth knowing up front:
   vector is identical, so `search` ranking is meaningless and nothing is
   findable *by meaning* — pages still write, `list_instances` still works,
   and only search is dead, which is the last thing you look at. Fine for a
-  keyless first boot; set `gemini` (+ `ESCUREL_GEMINI_API_KEY`), `alibaba`
+  keyless first boot (`/readyz` reports `semantic_search_disabled` and
+  `components.embedding_provider: "zero"`); set `gemini`
+  (+ `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY`), `openai`
+  (+ `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` or `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`,
+  default `text-embedding-3-small`), `openrouter`
+  (+ `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` or `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`,
+  default `openai/text-embedding-3-small`), `alibaba`
   (+ `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`, model `text-embedding-v4`),
   `openai-compatible` (+ `ESCUREL_EMBEDDING_OPENAI_BASE_URL`, `…_API_KEY_FILE`,
   `ESCUREL_EMBEDDING_MODEL`) or `embeddinggemma` the moment you care about

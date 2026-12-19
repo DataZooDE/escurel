@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use escurel_embed::ReloadableEmbedder;
+use escurel_embed::{Embedder, ReloadableEmbedder};
 use escurel_index::IndexerHandle;
 use escurel_storage::{Key, LaneStore};
 
@@ -31,6 +31,8 @@ pub struct DependencyProbe {
     indexer: Option<IndexerHandle>,
     /// Real (non-zero-vector) embeddings configured: see [`ReadinessReport::semantic_search`].
     semantic_search: bool,
+    /// Configured real provider name when `semantic_search` is active.
+    embedding_provider: String,
     /// Auth is off while the listener is reachable beyond loopback: see
     /// [`ReadinessReport::unauthenticated_exposed`].
     unauthenticated_exposed: bool,
@@ -49,6 +51,7 @@ impl DependencyProbe {
             tenant,
             indexer: None,
             semantic_search: true,
+            embedding_provider: "unknown".to_owned(),
             unauthenticated_exposed: false,
         }
     }
@@ -73,6 +76,13 @@ impl DependencyProbe {
         self.semantic_search = enabled;
         self
     }
+
+    /// Name the configured real embedding provider (`"gemini"`, `"openai"`, `"openrouter"`, …).
+    #[must_use]
+    pub fn with_embedding_provider(mut self, provider: impl Into<String>) -> Self {
+        self.embedding_provider = provider.into();
+        self
+    }
 }
 
 #[async_trait]
@@ -86,13 +96,21 @@ impl ReadinessProbe for DependencyProbe {
             Ok(prefix) => self.store.list(&prefix).await.is_ok(),
             Err(_) => false,
         };
+        let embedder_loaded = self.embedder.is_loaded();
+        let semantic_search =
+            self.semantic_search && embedder_loaded && self.embedder.model_id() != "zero";
+        let embedding_provider = if semantic_search {
+            self.embedding_provider.clone()
+        } else {
+            "zero".to_owned()
+        };
 
         ReadinessReport {
             lane_store,
             // The indexer is constructed before this probe exists; if
             // we got here it is open + migrated.
             indexer: true,
-            embedder: self.embedder.is_loaded(),
+            embedder: embedder_loaded,
             // Single-file, ducklake-writer, and ducklake-reader all build
             // their serving index SYNCHRONOUSLY at boot (the reader's
             // `adopt_lake` runs before the HTTP listener binds — see
@@ -112,7 +130,8 @@ impl ReadinessProbe for DependencyProbe {
                 Ok(k) => self.store.read(&k).await.is_ok(),
                 Err(_) => false,
             },
-            semantic_search: self.semantic_search && self.embedder.is_loaded(),
+            semantic_search,
+            embedding_provider,
             skipped_pages: self
                 .indexer
                 .as_ref()
