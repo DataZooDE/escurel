@@ -527,6 +527,8 @@ struct TomlWorkspace {
 struct TomlWorkspaceSync {
     kind: Option<String>,
     path: Option<String>,
+    debounce_ms: Option<u64>,
+    ignore: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1468,6 +1470,23 @@ impl EscurelConfig {
                     .and_then(|s| s.path.as_deref())
                     .filter(|p| !p.trim().is_empty())
                     .map(|p| crate::local_mode::expand_tilde(p, env));
+                if sync_kind.as_deref() == Some("local_folder") && sync_path.is_none() {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_CONFIG",
+                        value: name.clone(),
+                        reason: "sync.kind = \"local_folder\" requires a non-empty sync.path",
+                    });
+                }
+                let sync_debounce_ms = ws
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.debounce_ms)
+                    .unwrap_or(crate::local_watch::DEFAULT_DEBOUNCE_MS);
+                let sync_ignore = ws
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.ignore.clone())
+                    .unwrap_or_default();
                 if let Some(sp) = sync_path.as_ref() {
                     let ws_db_dir = data_dir.join("workspaces").join(name);
                     if crate::local_mode::paths_overlap(&data_dir, sp)
@@ -1494,6 +1513,8 @@ impl EscurelConfig {
                         .map(|p| crate::local_mode::expand_tilde(p, env)),
                     sync_kind,
                     sync_path,
+                    sync_debounce_ms,
+                    sync_ignore,
                 });
             }
             if parsed.is_empty() {
@@ -1508,6 +1529,8 @@ impl EscurelConfig {
                     seed_dir: None,
                     sync_kind: None,
                     sync_path: None,
+                    sync_debounce_ms: crate::local_watch::DEFAULT_DEBOUNCE_MS,
+                    sync_ignore: Vec::new(),
                 });
                 (Some(name), parsed)
             } else {
@@ -4250,6 +4273,7 @@ impl EscurelConfig {
             .unwrap_or_else(|| self.tenant.clone());
 
         let mut ws_configs = std::collections::BTreeMap::new();
+        let mut watch_configs = Vec::new();
         for ws in &self.workspaces {
             escurel_admin::validate_tenant_id(&ws.name).map_err(|_| ConfigError::InvalidValue {
                 var: "ESCUREL_TENANT",
@@ -4397,6 +4421,17 @@ impl EscurelConfig {
                 metrics_listen: None,
             };
             ws_configs.insert(ws.name.clone(), ws_server_cfg);
+            if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                watch_configs.push(crate::local_watch::LocalWatchConfig {
+                    workspace: ws.name.clone(),
+                    ws_dir,
+                    sync_path: sync_path.clone(),
+                    debounce_ms: ws.sync_debounce_ms,
+                    ignore: ws.sync_ignore.clone(),
+                });
+            }
         }
 
         let local_serve_cfg = crate::local_mode::LocalServeConfig {
@@ -4404,6 +4439,7 @@ impl EscurelConfig {
             version: self.version.clone(),
             default_workspace: default_ws,
             workspaces: ws_configs,
+            watch_configs,
             local_token,
             fts_refresh: self.fts_refresh,
             shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
