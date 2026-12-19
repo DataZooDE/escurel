@@ -28,6 +28,7 @@
 
 mod admin;
 mod agent;
+mod backup;
 mod connect;
 mod convert;
 mod kindfix;
@@ -94,6 +95,13 @@ enum Command {
     Status,
     /// Run local environment and workspace diagnostics.
     Doctor(local::DoctorArgs),
+    /// Create a timestamped `.tar.gz` backup of canonical workspace files (`markdown/`, `blobs/`, `config.toml`).
+    Backup(backup::BackupArgs),
+    /// Restore canonical workspace files (`markdown/`, `blobs/`) from a `.tar.gz` backup archive.
+    Restore(backup::RestoreArgs),
+    /// Configure ownerless peer cloud sync (`onedrive` or `gdrive`) in `config.toml`.
+    #[command(subcommand)]
+    Mirror(local::MirrorCmd),
     /// Hybrid vector + FTS search.
     Search(agent::SearchArgs),
     /// Parse a `[[wikilink]]` and look up its target page.
@@ -230,6 +238,21 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Doctor(args) => {
             let value = local::cmd_doctor(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Backup(args) => {
+            let value = backup::cmd_backup(args, cli.workspace.as_deref(), config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Restore(args) => {
+            let value = backup::cmd_restore(args, cli.workspace.as_deref(), config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Mirror(cmd) => {
+            let value = local::cmd_mirror(cmd, cli.workspace.as_deref(), config_path)?;
             output::emit(&value, fmt)?;
             return Ok(());
         }

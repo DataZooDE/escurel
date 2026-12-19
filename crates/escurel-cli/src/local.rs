@@ -102,12 +102,52 @@ pub struct UpArgs {
     /// Run `escurel-server` in the foreground instead of detaching.
     #[arg(long)]
     pub foreground: bool,
+    /// Confirm paid re-embedding when the configured model changed above `reembed_confirm_threshold`.
+    #[arg(long)]
+    pub confirm_reembed: bool,
     /// Path to the `escurel-server` binary.
     #[arg(long, env = "ESCUREL_SERVER_BIN")]
     pub server_bin: Option<PathBuf>,
     /// Seconds to wait for the daemon to become ready.
     #[arg(long, default_value_t = 30)]
     pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MirrorProviderArg {
+    Onedrive,
+    Gdrive,
+}
+
+impl MirrorProviderArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Onedrive => "onedrive",
+            Self::Gdrive => "gdrive",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MirrorCmd {
+    /// Configure peer cloud sync (`onedrive` or `gdrive`) for a workspace in `config.toml`.
+    Login(MirrorLoginArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorLoginArgs {
+    /// Cloud provider (`onedrive` or `gdrive`).
+    #[arg(value_enum)]
+    pub provider: MirrorProviderArg,
+    /// Remote folder path in OneDrive or Google Drive.
+    #[arg(long)]
+    pub folder: Option<String>,
+    /// Optional OAuth 2.0 public client ID override.
+    #[arg(long)]
+    pub client_id: Option<String>,
+    /// Preview changes without modifying `config.toml`.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -125,70 +165,81 @@ pub struct DoctorArgs {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct LocalConfig {
+pub(crate) struct LocalConfig {
     #[serde(default)]
-    server: ServerSection,
+    pub(crate) server: ServerSection,
     #[serde(default)]
-    embedding: EmbeddingSection,
+    pub(crate) embedding: EmbeddingSection,
     #[serde(default)]
-    auth: AuthSection,
+    pub(crate) auth: AuthSection,
     #[serde(default)]
-    workspaces: BTreeMap<String, WorkspaceSection>,
+    pub(crate) workspaces: BTreeMap<String, WorkspaceSection>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct ServerSection {
+pub(crate) struct ServerSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mode: Option<String>,
+    pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    data_dir: Option<String>,
+    pub(crate) data_dir: Option<String>,
     #[serde(default, alias = "listen", skip_serializing_if = "Option::is_none")]
-    listen_http: Option<String>,
+    pub(crate) listen_http: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    default_workspace: Option<String>,
+    pub(crate) default_workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    log_format: Option<String>,
+    pub(crate) log_format: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct EmbeddingSection {
+pub(crate) struct EmbeddingSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
+    pub(crate) provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reembed_confirm_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) confirm_reembed: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct AuthSection {
+pub(crate) struct AuthSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    local_token_file: Option<String>,
+    pub(crate) local_token_file: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct WorkspaceSection {
+pub(crate) struct WorkspaceSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pack: Option<String>,
+    pub(crate) pack: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    seed_dir: Option<String>,
+    pub(crate) seed_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sync: Option<SyncSection>,
+    pub(crate) sync: Option<SyncSection>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct SyncSection {
-    kind: String,
-    path: String,
+pub(crate) struct SyncSection {
+    pub(crate) kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ServerLockInfo {
-    pid: u32,
-    url: String,
-    workspaces: Vec<String>,
-    started_at: String,
+pub(crate) struct ServerLockInfo {
+    pub(crate) pid: u32,
+    pub(crate) url: String,
+    pub(crate) workspaces: Vec<String>,
+    pub(crate) started_at: String,
 }
 
-enum LockState {
+pub(crate) enum LockState {
     NotRunning,
     Stale,
     Running(ServerLockInfo),
@@ -261,7 +312,7 @@ fn default_data_dir() -> Result<PathBuf> {
     bail!("cannot resolve XDG_DATA_HOME or HOME for escurel data dir");
 }
 
-fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
@@ -283,7 +334,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn resolve_data_dir(cfg: Option<&LocalConfig>) -> Result<PathBuf> {
+pub(crate) fn resolve_data_dir(cfg: Option<&LocalConfig>) -> Result<PathBuf> {
     if let Some(p) = non_empty_env("ESCUREL_SERVER_DATA_DIR") {
         return Ok(expand_tilde(&p));
     }
@@ -347,7 +398,7 @@ pub(crate) fn validate_workspace_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_dir_0700(path: &Path) -> Result<()> {
+pub(crate) fn create_dir_0700(path: &Path) -> Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -426,7 +477,7 @@ fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn load_config(path: &Path) -> Result<LocalConfig> {
+pub(crate) fn load_config(path: &Path) -> Result<LocalConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read {} (run `escurel init` first)", path.display()))?;
     toml::from_str::<LocalConfig>(&raw).with_context(|| format!("parse config {}", path.display()))
@@ -444,7 +495,7 @@ fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
     Ok(())
 }
 
-fn inspect_lock(data_dir: &Path) -> Result<LockState> {
+pub(crate) fn inspect_lock(data_dir: &Path) -> Result<LockState> {
     let lock_path = data_dir.join("server.lock");
     if !lock_path.exists() {
         return Ok(LockState::NotRunning);
@@ -714,7 +765,10 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
             seed_dir: None,
             sync: args.sync_dir.as_ref().map(|p| SyncSection {
                 kind: "local_folder".to_owned(),
-                path: p.display().to_string(),
+                path: Some(p.display().to_string()),
+                folder: None,
+                mode: None,
+                client_id: None,
             }),
         },
     );
@@ -730,6 +784,8 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         embedding: EmbeddingSection {
             provider: Some(args.provider.as_str().to_owned()),
             model: None,
+            reembed_confirm_threshold: None,
+            confirm_reembed: None,
         },
         auth: AuthSection::default(),
         workspaces,
@@ -796,7 +852,10 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
                     seed_dir: None,
                     sync: sync_dir.as_ref().map(|p| SyncSection {
                         kind: "local_folder".to_owned(),
-                        path: p.display().to_string(),
+                        path: Some(p.display().to_string()),
+                        folder: None,
+                        mode: None,
+                        client_id: None,
                     }),
                 },
             );
@@ -869,6 +928,9 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
         .arg(&config_path)
         .env("ESCUREL_MODE", "local")
         .env("ESCUREL_SERVER_DATA_DIR", &data_dir);
+    if args.confirm_reembed {
+        cmd.arg("--confirm-reembed");
+    }
 
     if args.foreground {
         let status = cmd
@@ -1086,7 +1148,11 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
             let ws_dir = data_dir.join("workspaces").join(name);
             let db_path = ws_dir.join("escurel.duckdb");
             let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).ok();
-            let sync_exists = ws.sync.as_ref().map(|s| expand_tilde(&s.path).exists());
+            let sync_exists = ws
+                .sync
+                .as_ref()
+                .and_then(|s| s.path.as_deref())
+                .map(|p| expand_tilde(p).exists());
 
             let (ready, retrieval_mode, notices) = if let Some(base) = url.as_deref() {
                 match http.get(format!("{base}/w/{name}/readyz")).send().await {
@@ -1294,7 +1360,8 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             let isolated = ws
                 .sync
                 .as_ref()
-                .map(|s| !paths_overlap(&ws_dir, &expand_tilde(&s.path)))
+                .and_then(|s| s.path.as_deref())
+                .map(|p| !paths_overlap(&ws_dir, &expand_tilde(p)))
                 .unwrap_or(true);
             if !isolated {
                 all_ok = false;
@@ -1302,7 +1369,8 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             let sync_ok = ws
                 .sync
                 .as_ref()
-                .map(|s| expand_tilde(&s.path).is_dir())
+                .and_then(|s| s.path.as_deref())
+                .map(|p| expand_tilde(p).is_dir())
                 .unwrap_or(true);
 
             let mut ready_ok = true;
@@ -1367,6 +1435,73 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
     Ok(json!({
         "ok": all_ok,
         "checks": checks,
+    }))
+}
+
+pub fn cmd_mirror(
+    cmd: MirrorCmd,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    match cmd {
+        MirrorCmd::Login(args) => cmd_mirror_login(args, cli_workspace, cli_config),
+    }
+}
+
+fn cmd_mirror_login(
+    args: MirrorLoginArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    let config_path = resolve_config_path(cli_config)?;
+    let mut cfg = load_config(&config_path)?;
+    let data_dir = resolve_data_dir(Some(&cfg))?;
+
+    let workspace = match cli_workspace {
+        Some(ws) => ws.to_owned(),
+        None => cfg
+            .server
+            .default_workspace
+            .clone()
+            .or_else(|| cfg.workspaces.keys().next().cloned())
+            .context("no workspace specified and no default_workspace in config.toml")?,
+    };
+    validate_workspace_name(&workspace)?;
+    let ws = cfg
+        .workspaces
+        .get_mut(&workspace)
+        .with_context(|| format!("workspace `{workspace}` is not declared in config.toml"))?;
+
+    let folder = args
+        .folder
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| format!("Escurel/{workspace}"));
+    let client_id = args
+        .client_id
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty());
+
+    let sync = SyncSection {
+        kind: args.provider.as_str().to_owned(),
+        path: None,
+        folder: Some(folder),
+        mode: Some("peer".to_owned()),
+        client_id,
+    };
+
+    let token_path = data_dir.join("oauth").join(format!("{workspace}.json"));
+    if !args.dry_run {
+        ws.sync = Some(sync.clone());
+        save_config(&config_path, &cfg)?;
+    }
+
+    Ok(json!({
+        "status": if args.dry_run { "dry_run" } else { "configured" },
+        "workspace": workspace,
+        "config_path": config_path.display().to_string(),
+        "token_path": token_path.display().to_string(),
+        "sync": sync,
     }))
 }
 

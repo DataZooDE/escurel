@@ -125,6 +125,7 @@ async fn ensure_server_ready(
         let up_res = local::cmd_up(
             UpArgs {
                 foreground: false,
+                confirm_reembed: false,
                 server_bin: args.server_bin.clone(),
                 timeout_secs: 30,
             },
