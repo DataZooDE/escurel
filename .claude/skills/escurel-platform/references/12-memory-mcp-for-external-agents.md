@@ -65,7 +65,23 @@ Pick by who the agent acts for. Never give an external agent an admin token.
 
 ## Wiring it up
 
-**Claude Code** — one command (local scope; `-s project` writes `.mcp.json`):
+**Claude Code — official marketplace plugin (local or remote):**
+
+```
+/plugin marketplace add DataZooDE/escurel
+/plugin install escurel@escurel
+```
+
+The plugin bundles `escurel mcp --profile ${ESCUREL_MCP_TOOL_PROFILE:-personal} --autostart`
+(auto-starting local mode when `ESCUREL_SERVER` is unset, or forwarding `Authorization: Bearer $ESCUREL_TOKEN`
+to a remote gateway when `ESCUREL_SERVER` is set), plus 6 skills and 6 slash commands
+(`plugins/escurel/`).
+
+For per-workspace stdio entries without the plugin, run `escurel connect claude-code` (defaults to
+the `< 8 KB` 10-tool `--profile personal`; pass `--profile knowledge`, `agent`, or `full` to narrow
+less, or `--server https://<gateway>` for remote servers).
+
+**Claude Code — direct HTTP (no `escurel` CLI required)** — one command (local scope; `-s project` writes `.mcp.json`):
 
 ```sh
 claude mcp add --transport http escurel https://<gateway>/mcp \

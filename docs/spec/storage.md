@@ -4,9 +4,10 @@ The storage layer carries three concerns:
 
 1. **Canonical markdown** — the source of truth; everything
    else is derivable from it.
-2. **The single per-tenant DuckDB store** —
+2. **The single per-tenant DuckDB 2.0.1 store** —
    relational metadata + the typed link graph + block-level
-   retrieval (HNSW via the `vss` extension, BM25 via the
+   retrieval (vector search via the `duckir` `DUCKIR_VSS`
+   extension when a semantic embedder is active, BM25 via the
    `fts` extension on the same `blocks` table) + the Loro
    CRDT op log + the frontmatter index.
 3. **External attached data** — read-only DuckLake catalogs
@@ -37,8 +38,8 @@ ${ESCUREL_SERVER_DATA_DIR}/tenants/<tenant_id>/
 │       │   └── acme-corp.md
 │       └── meeting/           # event instances live here, not in a separate "events/"
 │           └── 2026-04-12-acme-qbr.md
-├── escurel.duckdb             # single DuckDB file: pages, links, blocks
-│                              # (with vss + fts indexes), crdt_ops,
+├── escurel.duckdb             # single DuckDB 2.0.1 file: pages, links, blocks
+│                              # (with duckir + fts indexes), crdt_ops,
 │                              # crdt_snapshots,
 │                              # external_credentials (sql_view secrets)
 ├── mirror/                    # only with a remote store mirror (§Remote store mirror):
@@ -1706,43 +1707,40 @@ authoring value (meetings, key decisions, postmortems); bulk
 event streams stay where they came from. Both look identical
 to the agent — the dispatcher hides the lane.
 
-## VSS index maintenance
+## Vector index maintenance (DuckIR)
 
-The HNSW index on `blocks.dense_vec` is built with `INSTALL
-vss; LOAD vss;` plus `CREATE INDEX … USING HNSW` after the
-table is populated. The extension's current update semantics
-expect the writer to refresh the index after batched
-modifications; the indexer issues `PRAGMA hnsw_compact_index`
-at the end of every write transaction that touched `blocks`.
-Cost characterisation is the load-bearing item of
-[`../adr/0001-duckdb-only-storage.md`](../adr/0001-duckdb-only-storage.md)'s
-pre-deployment gate.
+The vector index on `blocks.dense_vec` (and `chat_messages`) is built
+on **DuckDB 2.0.1** with the **DuckIR** community extension
+(`INSTALL duckir FROM community; LOAD duckir;`, loaded offline-first
+when pre-installed) using `CREATE INDEX … USING DUCKIR_VSS` whenever
+`ESCUREL_INDEX_VECTOR=duckir` (the default) and a semantic embedder is
+active (`Embedder::is_semantic()`). DuckIR replaced DuckDB's legacy
+experimental `vss` HNSW extension (see
+`docs/notes/discovered/2026-05-24-vss-hnsw-experimental-persistence.md`):
+it supports transactional persistence across delete+insert page updates
+and restarts, plus native predicate pushdown. When running with the
+`zero` embedder or `ESCUREL_INDEX_VECTOR=none`, vector indexing is
+skipped cleanly and retrieval falls back to pure BM25 FTS
+(`retrieval_mode: "fts_only"`).
 
-### HNSW persistence model
+### DuckIR persistence model
 
-The HNSW index lives inside the DuckDB file alongside the
-`blocks` table. Opening an intact DuckDB file via
-`DuckDB.Open()` loads the existing index as-is; the index is
-**not** reconstructed per open. After a crash mid-write the
-DuckDB transaction is rolled back (no partial index state),
-so on the next open the index is consistent with the
+The DuckIR index lives inside the DuckDB file alongside the
+`blocks` table. Opening an intact DuckDB file loads the existing index
+as-is; the index is **not** reconstructed per open. After a crash
+mid-write the DuckDB transaction is rolled back (no partial index
+state), so on the next open the index is consistent with the
 committed `blocks` rows without further work.
 
-If the DuckDB file is missing but the canonical markdown is
-intact on the LaneStore — the cattle-node-loss case, where a
-host was recreated and the data Volume reattaches to a survivor
-with no local DuckDB state — the server detects the
-missing file on first tenant access and runs `rebuild(tenant)`
-automatically before serving the first request. Cost ~32 ms/page:
-a 1000-page tenant rebuilds in ~32 s, a 10 000-page
-tenant in ~5 min. Transparent to agent callers except for the
-first-request latency on that tenant.
+If the DuckDB file is missing or corrupt while the canonical markdown
+is intact on the LaneStore — the cattle-node-loss or local self-heal
+case — the server detects it on open and runs `rebuild` automatically
+from canonical `markdown/` + `blobs/` before serving requests.
 
-This recovery property is what makes the per-tenant
-`escurel.duckdb` file *cattle* rather than *pet*: canonical
-markdown on the LaneStore is the source of truth, the DuckDB
-file (including the HNSW and FTS indexes) is a rebuildable
-derivative.
+This recovery property is what makes the per-tenant / per-workspace
+`escurel.duckdb` file *cattle* rather than *pet*: canonical markdown
+is the source of truth, and the DuckDB file (including the DuckIR and
+FTS indexes) is a rebuildable derivative.
 
 ## Compaction
 

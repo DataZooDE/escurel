@@ -11,9 +11,11 @@ The agent ↔ KB contract (see
 defines the surface: skill-instance markdown, typed `[[skill::id]]`
 wikilinks, twelve MCP tools, a mandatory `escurel` meta-skill, live CRDT
 write path plus whole-page fallback. The storage shape behind the
-dispatcher is per-tenant: a single DuckDB file using the `vss` and
-`fts` extensions, with the canonical `pages/` markdown directory on
-disk as the source of truth. The architectural decision behind this
+dispatcher is per-tenant (or per-workspace in `ESCUREL_MODE=local`): a
+single DuckDB 2.0.1 file using the `duckir` (`USING DUCKIR_VSS`) and
+`fts` extensions (with clean FTS-only fallback when running with the
+zero embedder), with the canonical `markdown/` directory on disk as the
+source of truth. The architectural decision behind this
 single-store layout is in
 [`../adr/0001-duckdb-only-storage.md`](../adr/0001-duckdb-only-storage.md);
 its pre-deployment empirical gate is the load-bearing item before any
@@ -60,7 +62,7 @@ decision that needed to be locked before code can be written.
 |---|---|
 | [`README.md`](README.md) (this file) | TL;DR, locked decisions, architecture, crate layout |
 | [`protocol.md`](protocol.md) | Wire protocols (MCP/HTTP, WS); full tool schemas and admin tools |
-| [`storage.md`](storage.md) | Per-tenant FS layout, single DuckDB store (relational + `vss` + `fts` + CRDT op log), markdown source of truth, S3 driver, audit/rebuild |
+| [`storage.md`](storage.md) | Per-tenant FS layout, single DuckDB 2.0.1 store (relational + `duckir` + `fts` + CRDT op log), markdown source of truth, S3 driver, audit/rebuild |
 | [`platform.md`](platform.md) | OIDC auth, tenancy resolution, admin & lifecycle API, quotas, observability |
 | [`roadmap.md`](roadmap.md) | Milestones, v1 cut-line, deferred items, license audit recap |
 | [`dx.md`](dx.md) | Downstream-app integration contract: `EscurelProcess`, `escurel-client`, `AuthMode`, fixture seeding, the `escurel → app → triton → frontend` chaining recipe |
@@ -235,27 +237,28 @@ latency on writes acceptable.
 
 ## Crate layout
 
-Workspace at the repo's `escurel/` directory (not yet created — this
-dir is the *spec* for that). Proposed layout:
+Key crates in the Rust workspace (`Cargo.toml`):
 
 ```
 escurel/
 ├── Cargo.toml                 # workspace
 ├── crates/
-│   ├── escurel-server/        # binary, gateway, dispatcher, tenant manager
-│   ├── escurel-cli/           # binary, thin MCP client (agent + admin tools)
-│   ├── escurel-storage/       # LaneStore trait, FS impl, S3 impl; RemoteStore trait + fake
-│   ├── escurel-mirror/        # remote store mirror: write sequence, journal, ledger, observations
-│   ├── escurel-index/         # DuckDB lane logic (relational + vss + fts); indexer; audit/rebuild
+│   ├── escurel-server/        # binary, gateway, dispatcher, local & server modes
+│   ├── escurel-cli/           # binary, MCP client, stdio bridge, connect, local lifecycle
+│   ├── escurel-local/         # leaf crate: local config.toml, workspaces, 0600 tokens, locks
+│   ├── escurel-tui/           # k9s-style terminal UI (`escurel ui`)
+│   ├── escurel-storage/       # LaneStore trait, FS/S3/GCS/DuckVFS, OneDrive/Drive + device OAuth
+│   ├── escurel-mirror/        # remote store mirror (StoreMirror) + local multi-peer sync (PeerMirror)
+│   ├── escurel-index/         # DuckDB 2.0.1 lane logic (relational + duckir + fts); indexer; rebuild
 │   ├── escurel-md/            # markdown parser, wikilink parser, frontmatter
 │   ├── escurel-crdt/          # Loro adapter, LiveDoc, session manager (persistence via escurel-index crdt_ops table)
-│   ├── escurel-embed/         # candle EmbeddingGemma; Gemini API adapter;
-│   │                          # trait abstraction (Embedder, Reranker)
-│   ├── escurel-auth/          # OIDC verification, tenant resolution
+│   ├── escurel-embed/         # Gemini, OpenAI, OpenRouter, Alibaba, candle EmbeddingGemma, zero
+│   ├── escurel-auth/          # OIDC verification, tenant resolution, agent token signing
 │   ├── escurel-quota/         # token-bucket limiter
 │   └── escurel-obs/           # OTel + JSON log layer + /metrics
-├── docs/                      # operator docs (separate from this spec)
-└── examples/
+├── docs/                      # user guides, deploy guides, spec, ADRs
+├── plugins/escurel/           # Claude Code plugin (skills, commands, .mcp.json)
+└── examples/                  # personal-kb, project-memory, crm-demo, chat
 ```
 
 Why a workspace: the CLI links the same MCP client used by
@@ -266,7 +269,7 @@ without touching the gateway code.
 Crates that have non-trivial external deps:
 
 - `escurel-storage`: `object_store` (Apache-2.0)
-- `escurel-index`: `duckdb` (MIT) with the `vss` and `fts` extensions enabled
+- `escurel-index`: `duckdb` 2.0.1 (MIT) with the `duckir` (community, `USING DUCKIR_VSS`) and `fts` extensions
 - `escurel-crdt`: `loro` (MIT)
 - `escurel-embed`: `candle-core` + `candle-nn` + `candle-transformers`
   (MIT/Apache-2.0); `reqwest` for Gemini adapter

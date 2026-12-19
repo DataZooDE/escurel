@@ -143,9 +143,11 @@ the volume (stop first: DuckDB is single-writer; a restore point of the tenant i
 `tar -C /data -czf … tenants/<t>` with the server stopped). The logical `tenant_export` admin tool is
 refused while a tenant is quarantined — see [Upgrading across a BREAKING release](#upgrading-across-a-breaking-release).
 
-### Target A — single binary on a laptop (FS backend, no OTLP)
+### Target A — single binary on a laptop (local mode or manual server mode)
 
-The inner-loop / demo shape. Local filesystem LaneStore, no
+> **Personal / small-team laptop users:** use local multi-workspace mode (`escurel init --pack personal-kb && escurel up`) instead of hand-exporting server env vars — it manages `config.toml`, a `0600` local bearer token, `/w/<name>/mcp`, OneDrive/Google Drive sync, and clean FTS-only / hosted embeddings automatically. See [`../guides/getting-started.md`](../guides/getting-started.md) and Target D below.
+
+To run `escurel-server` directly in **server mode** (`ESCUREL_MODE=server`) for local operator testing: Local filesystem LaneStore, no
 observability backend, no auth issuer (use the test issuer or a local
 OIDC stub; for a no-auth smoke run, point at a dev issuer). The model
 loads from the HuggingFace cache on first start (the one target where

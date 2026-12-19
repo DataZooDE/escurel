@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "escurel": {
+      "type": "stdio",
+      "command": "escurel",
+      "args": [
+        "mcp",
+        "--profile",
+        "${ESCUREL_MCP_TOOL_PROFILE:-personal}",
+        "--autostart"
+      ]
+    }
+  }
+}

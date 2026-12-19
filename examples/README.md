@@ -26,3 +26,7 @@ Use these to:
 - [`personal-kb/`](personal-kb/) — a minimal 5-skill starter pack
   (`note`, `project`, `decision`, `person`, and `document` accepting
   PDF/DOCX/PPTX/XLSX/MD/TXT) for personal second brains and small teams.
+- [`project-memory/`](project-memory/) — a 15-skill hypothesis-centric
+  and expectation-aware provenance graph starter pack (Stakeholder, Goal,
+  Expectation, Constraint, Hypothesis, Analysis, Result, Decision, …)
+  companion to [ADR-0010](../docs/adr/0010-project-memory-provenance-graph.md).

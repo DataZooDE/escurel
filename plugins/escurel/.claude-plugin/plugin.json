@@ -1,0 +1,12 @@
+{
+  "name": "escurel",
+  "description": "Use, organize, ingest into, sync, and operate an Escurel knowledge base from Claude Code: token-efficient search/resolve/expand, typed Markdown skills & wikilinks, PDF/Office ingestion, OneDrive/Google Drive multi-device sync, backups, and diagnostics.",
+  "version": "2026.12.19",
+  "author": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "homepage": "https://github.com/DataZooDE/escurel",
+  "repository": "https://github.com/DataZooDE/escurel",
+  "license": "BUSL-1.1"
+}

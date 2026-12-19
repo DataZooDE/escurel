@@ -41,6 +41,16 @@ escurel search "acme churn" --k 5 --page-kind instance --skill customer
 escurel resolve '[[customer::acme-corp]]'
 escurel whoami                      # {subject, tenant, is_admin}
 
+# local lifecycle, stdio MCP bridge, client wiring, sync & backups
+escurel init --pack personal-kb [--provider gemini] [--sync-dir ~/OneDrive/Escurel]
+escurel workspace list | add <name> | use <name> | remove <name>
+escurel up | down | status | doctor
+escurel backup --keep 7 | restore <archive.tar.gz>
+escurel mirror login onedrive|gdrive --folder "Escurel/KB" --client-id <id>
+escurel mcp --profile personal --autostart           # JSON-RPC 2.0 stdio bridge (local or remote via ESCUREL_SERVER)
+escurel connect claude-code | claude-desktop | vscode [--dry-run]
+escurel ingest ./notes/ ./report.pdf --recursive [--fail-on-error]
+
 # skills + instances
 escurel skill list
 escurel instance list --skill customer --order-by-at desc --limit 20

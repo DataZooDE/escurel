@@ -1,0 +1,77 @@
+# Embeddings, DuckIR & Hybrid Search
+
+Escurel runs on **DuckDB 2.0.1** with **DuckIR** (`USING DUCKIR_VSS`) for vector search and DuckDB
+**FTS** (BM25) for full-text search, fused with Reciprocal Rank Fusion (RRF). Semantic embeddings
+are completely optional: out of the box, Escurel works at `$0` with zero network egress in clean
+FTS-only mode.
+
+---
+
+## 1. Choosing an Embedding Provider
+
+| Provider | `--provider` / `ESCUREL_EMBEDDING_PROVIDER` | API Key Env Var(s) | Cost & Privacy | Retrieval Mode |
+|---|---|---|---|---|
+| **Zero (default)** | `zero` | None | `$0`, 100% offline | `fts_only` (BM25) |
+| **Google Gemini** | `gemini` | `ESCUREL_GEMINI_API_KEY` or `GEMINI_API_KEY` | Hosted API (`x-goog-api-key` header) | `hybrid` (DuckIR + BM25) |
+| **OpenAI** | `openai` | `ESCUREL_OPENAI_API_KEY` or `OPENAI_API_KEY` | Hosted API | `hybrid` (DuckIR + BM25) |
+| **OpenRouter** | `openrouter` | `ESCUREL_OPENROUTER_API_KEY` or `OPENROUTER_API_KEY` | Hosted API | `hybrid` (DuckIR + BM25) |
+| **Local BERT (`embeddinggemma`)** | `embeddinggemma` | None (requires `--features embeddinggemma` build + local model) | `$0`, air-gapped | `hybrid` (DuckIR + BM25) |
+
+Set the provider when initializing a workspace:
+
+```sh
+export GEMINI_API_KEY="..."
+escurel init --pack personal-kb --provider gemini
+escurel up
+```
+
+Or edit `[embedding]` in your OS `config.toml` and restart (`escurel down && escurel up`).
+
+---
+
+## 2. Clean FTS-Only Fallback & Live Visibility
+
+If you configure `zero` — or configure a hosted provider without its API key present in the daemon's
+environment — Escurel does **not** crash or silently pretend semantic search is active:
+
+- Vector indexing is skipped cleanly (`ESCUREL_INDEX_VECTOR=duckir` loads DuckIR only when
+  `Embedder::is_semantic()` is true; setting `ESCUREL_INDEX_VECTOR=none` also forces FTS-only).
+- `GET /readyz` (and `/w/<name>/readyz`) explicitly reports:
+  - `components.embedding_provider`: `"zero"`, `"gemini"`, `"openai"`, `"openrouter"`, …
+  - `components.retrieval_mode`: `"fts_only"` or `"hybrid"`
+  - `components.semantic_search`: `false` or `true`
+  - `notices`: includes `"semantic_search_disabled"` when running in `fts_only` mode.
+- `escurel doctor --format table` and `escurel ui` display the live retrieval mode directly.
+
+In production server deployments where silent FTS fallback is undesirable, set
+`ESCUREL_EMBEDDER_REQUIRED=1` so the server refuses to boot if semantic embeddings are unavailable.
+
+---
+
+## 3. DuckDB 2.0.1 + DuckIR Vector Index
+
+Escurel replaced DuckDB's legacy experimental `vss` HNSW extension with **DuckIR** (`DUCKIR_VSS`) on
+**DuckDB 2.0.1**:
+
+- **Transactional persistence:** Survives delete+insert page updates and clean/unclean restarts
+  without index corruption or forced boot-time re-embeds.
+- **Predicate pushdown:** Respects tenant, skill, and ACL filters natively.
+- **Offline-safe loading:** Pre-installed DuckIR extensions load offline without attempting network
+  fetches during startup.
+- **Configuration:** `ESCUREL_INDEX_VECTOR=duckir` (default) or `none`. The legacy
+  `ESCUREL_INDEX_HNSW` knob is deprecated and logs a boot warning if set.
+
+---
+
+## 4. Re-Embed Cost Guard When Switching Models
+
+Switching embedding providers or models requires re-embedding existing blocks in the corpus. To
+prevent accidental API bills on large knowledge bases:
+
+- Local mode compares the configured provider/model against the workspace's stored index metadata.
+- If the change would re-embed more blocks than `reembed_confirm_threshold` (configured in
+  `config.toml`), `escurel up` pauses and explains the exact block count to re-embed.
+- When you're ready to proceed, run:
+  ```sh
+  escurel up --confirm-reembed
+  ```

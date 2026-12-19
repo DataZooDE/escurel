@@ -95,6 +95,14 @@ jobs:
       - name: Image Job scripts test
         run: bash scripts/test-image-scripts.sh
 
+      # Offline validation of the Claude Code plugin manifests, skills/commands, CLI/MCP parity, and doc links.
+      - name: Plugin and documentation tests
+        run: bash scripts/test-plugin.sh
+
+      # Offline validation of release packaging workflow, Homebrew/Scoop manifests, and starter pack staging.
+      - name: Release packaging tests
+        run: bash scripts/test-packaging.sh
+
       # rust-toolchain.toml drives the channel + components; rustup
       # honours it automatically on first invocation.
       - name: Install Rust toolchain
