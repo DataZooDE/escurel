@@ -741,13 +741,19 @@ fn local_mode_rejects_non_loopback_listen_unless_explicitly_opted_in() {
         "expected non-loopback rejection, got: {err}"
     );
 
-    let opted_in = EscurelConfig::from_source(&source(env_map(&[
-        ("ESCUREL_MODE", "local"),
-        ("HOME", dir.path().to_str().unwrap()),
-        ("XDG_DATA_HOME", dir.path().to_str().unwrap()),
-        ("ESCUREL_SERVER_LISTEN_HTTP", "0.0.0.0:8080"),
-        ("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK", "true"),
-    ])))
+    let cfg_path = dir.path().join("allow-non-loopback.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten_http = \"0.0.0.0:8080\"\nallow_non_loopback = true\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let opted_in = EscurelConfig::from_source(&source(env_map(&[(
+        "ESCUREL_CONFIG",
+        cfg_path.to_str().unwrap(),
+    )])))
     .unwrap();
     assert_eq!(opted_in.listen_http, "0.0.0.0:8080");
 }

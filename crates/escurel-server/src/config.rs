@@ -1334,12 +1334,7 @@ impl EscurelConfig {
             }
             None => TomlConfig::default(),
         };
-        let local_confirm_reembed = env.get("ESCUREL_LOCAL_CONFIRM_REEMBED").is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
+        let local_confirm_reembed = false;
 
         // Helper: env var, then TOML fallback, then literal default.
         let pick = |var: &str, toml_val: Option<String>, default: &str| -> String {
@@ -1509,7 +1504,6 @@ impl EscurelConfig {
         );
         if mode == crate::local_mode::ServerMode::Local
             && !crate::local_mode::local_listen_is_allowed(
-                env,
                 &listen_http,
                 toml_cfg.server.allow_non_loopback,
             )
@@ -1517,7 +1511,7 @@ impl EscurelConfig {
             return Err(ConfigError::InvalidValue {
                 var: "ESCUREL_SERVER_LISTEN_HTTP",
                 value: listen_http,
-                reason: "ESCUREL_MODE=local requires a loopback listen address (127.0.0.1, [::1], or localhost) unless ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true or [server] allow_non_loopback = true is explicitly set",
+                reason: "ESCUREL_MODE=local requires a loopback listen address (127.0.0.1, [::1], or localhost) unless `[server] allow_non_loopback = true` is explicitly set in config.toml",
             });
         }
         let tenant = pick("ESCUREL_TENANT", toml_cfg.server.tenant, "default");

@@ -74,6 +74,9 @@ pub struct InitArgs {
     /// HTTP loopback listen address.
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub listen: String,
+    /// Explicitly opt in to binding a non-loopback address in local mode.
+    #[arg(long)]
+    pub allow_non_loopback: bool,
     /// Overwrite an existing `config.toml`.
     #[arg(long)]
     pub force: bool,
@@ -266,11 +269,6 @@ fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
     let body = cfg.to_toml_pretty().context("serialize config.toml")?;
     write_file_atomic(path, body.as_bytes()).with_context(|| format!("save {}", path.display()))?;
     Ok(())
-}
-
-fn allow_non_loopback_env() -> bool {
-    non_empty_env("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK")
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 pub(crate) fn find_server_binary(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -484,9 +482,9 @@ fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
 
 pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     validate_workspace_name(&args.workspace)?;
-    if !is_loopback_listen(&args.listen) && !allow_non_loopback_env() {
+    if !is_loopback_listen(&args.listen) && !args.allow_non_loopback {
         bail!(
-            "refusing non-loopback `--listen {}` in local mode (use 127.0.0.1 / [::1] / localhost, or set ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true)",
+            "refusing non-loopback `--listen {}` in local mode (use 127.0.0.1 / [::1] / localhost, or pass `--allow-non-loopback`)",
             args.listen
         );
     }
@@ -529,6 +527,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
             mode: Some("local".to_owned()),
             data_dir: Some(data_dir.display().to_string()),
             listen_http: Some(args.listen.clone()),
+            allow_non_loopback: args.allow_non_loopback.then_some(true),
             default_workspace: Some(args.workspace.clone()),
             log_format: Some("auto".to_owned()),
             ..Default::default()
@@ -1056,7 +1055,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             .as_deref()
             .unwrap_or(DEFAULT_LOCAL_LISTEN_HTTP);
         let loopback = is_loopback_listen(listen);
-        let opt_in = c.server.allow_non_loopback.unwrap_or(false) || allow_non_loopback_env();
+        let opt_in = c.server.allow_non_loopback.unwrap_or(false);
         let listen_ok = loopback || opt_in;
         if !listen_ok {
             all_ok = false;

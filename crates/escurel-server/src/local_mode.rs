@@ -611,26 +611,9 @@ pub fn preflight_local_workspaces(
 }
 
 /// Return `true` when `listen_http` is allowed under `ESCUREL_MODE=local`.
-/// Non-loopback bindings require explicit `ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true`
-/// or `[server] allow_non_loopback = true`.
-pub(crate) fn local_listen_is_allowed(
-    env: &dyn EnvSource,
-    listen_http: &str,
-    toml_allow: Option<bool>,
-) -> bool {
-    if escurel_local::is_loopback_listen(listen_http) {
-        return true;
-    }
-    if toml_allow.unwrap_or(false) {
-        return true;
-    }
-    env.get("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK")
-        .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+/// Non-loopback bindings require `[server] allow_non_loopback = true` in `config.toml`.
+pub(crate) fn local_listen_is_allowed(listen_http: &str, toml_allow: Option<bool>) -> bool {
+    escurel_local::is_loopback_listen(listen_http) || toml_allow.unwrap_or(false)
 }
 
 /// Server execution mode (`ESCUREL_MODE`).

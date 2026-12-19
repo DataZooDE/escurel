@@ -163,7 +163,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     struct CliOverlayEnv {
         mode: Option<&'static str>,
         config_path: Option<String>,
-        confirm_reembed: bool,
     }
     impl escurel_server::config::EnvSource for CliOverlayEnv {
         fn get(&self, key: &str) -> Option<String> {
@@ -176,7 +175,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .config_path
                     .clone()
                     .or_else(|| escurel_server::config::OsEnv.get(key)),
-                "ESCUREL_LOCAL_CONFIRM_REEMBED" if self.confirm_reembed => Some("true".to_owned()),
                 _ => escurel_server::config::OsEnv.get(key),
             }
         }
@@ -184,10 +182,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let env_overlay = CliOverlayEnv {
         mode: local_flag.then_some("local"),
         config_path: config_flag.or(auto_local_config),
-        confirm_reembed,
     };
 
     let mut config = EscurelConfig::from_source(&env_overlay)?;
+    config.local_confirm_reembed = confirm_reembed;
     // Self-packaging seed (ADR-0011): if this binary carries an embedded
     // corpus and no explicit `ESCUREL_SEED_DIR` was given, extract it and
     // seed the tenant from it at boot (the existing, idempotent seed path).
