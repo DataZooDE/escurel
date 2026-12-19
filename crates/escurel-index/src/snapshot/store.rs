@@ -77,6 +77,15 @@ impl IndexStore for SingleFileStore {
     /// 7. optional `seed_from_dir`;
     /// 8. `ensure_system_skills`.
     async fn open(&self) -> Result<OpenedIndex, SnapshotError> {
+        self.open_with_vector(crate::schema::vector_index_enabled())
+            .await
+    }
+}
+
+impl SingleFileStore {
+    /// [`IndexStore::open`] with explicit control over whether DuckIR vector
+    /// extensions and indexes are enabled (`false` models `ESCUREL_INDEX_VECTOR=none`).
+    pub async fn open_with_vector(&self, vector_index: bool) -> Result<OpenedIndex, SnapshotError> {
         std::fs::create_dir_all(&self.tenant_dir).map_err(|source| SnapshotError::DataDir {
             path: self.tenant_dir.display().to_string(),
             source,
@@ -110,33 +119,15 @@ impl IndexStore for SingleFileStore {
         // one-time, but a restart against an existing DB still needs these on
         // this write connection, or modifying the `DUCKIR_VSS`-indexed `blocks`
         // table fails. `INSTALL` is idempotent.
-        Migrator::load_extensions(&conn)?;
+        Migrator::load_extensions_with_vector(&conn, vector_index)?;
         // Baked anofox extensions (ESCUREL_INDEX_EXTENSIONS) — per-connection
         // session state like vss/fts, so load on EVERY boot. Unset ⇒ no-op.
         Migrator::load_baked_extensions(&conn)?;
         if fresh {
-            Migrator::up(&conn)?;
+            Migrator::up_with_vector(&conn, vector_index)?;
         }
-        // Group ACL v1: ensure the `group_members` table on EVERY boot
-        // (idempotent), so a tenant DB provisioned before this table
-        // existed gains it on the next restart. `up` (fresh only) also
-        // creates it; the `IF NOT EXISTS` makes this a no-op there.
-        Migrator::ensure_group_members(&conn)?;
-        // SQL-view credential registry: ensure on EVERY boot (idempotent),
-        // like group_members. A separate canonical input, never dropped by
-        // rebuild.
-        Migrator::ensure_external_credentials(&conn)?;
-        // Remote-backend endpoint registry (openapi/mcp): ensure on EVERY boot
-        // (idempotent), like the credential registry. Separate canonical input.
-        Migrator::ensure_external_endpoints(&conn)?;
-        Migrator::ensure_sql_view_search_text(&conn)?;
-        // Skill-pack subscription pins: ensure on EVERY boot (idempotent),
-        // like the credential registry. Separate canonical input.
-        Migrator::ensure_pack_subscriptions(&conn)?;
-        // The embedding model the vectors were computed with, and a re-embed's
-        // staging area: ensure on EVERY boot (idempotent); reconciled by the
-        // server after open (`Indexer::reconcile_embedding_space`).
-        Migrator::ensure_embedding_space(&conn)?;
+        // Every-boot schema upgrades shared with `adopt_lake` (idempotent).
+        Migrator::ensure_reopen_tables(&conn)?;
         if fresh {
             // A fresh index is built by THIS embedder (the rebuild below), so
             // its space is known: recorded now, so the reconcile after open
@@ -150,39 +141,10 @@ impl IndexStore for SingleFileStore {
                 source,
             })?;
         }
-        // Contextual Retrieval (GH #216): ensure `blocks.context` on EVERY
-        // boot (idempotent), so a tenant DB provisioned before the column
-        // existed gains it before `refresh_fts` indexes it.
-        Migrator::ensure_block_context(&conn)?;
-        // Server-stamped write attribution (#357): ensure on EVERY boot
-        // (idempotent), so a tenant DB provisioned before the columns
-        // existed gains them.
-        Migrator::ensure_write_attribution(&conn)?;
-        // `events.kind` + the lineage columns: ensure on EVERY boot
-        // (presence-checked), so a tenant DB provisioned before them gains
-        // them before the first run event is captured.
-        Migrator::ensure_events_lineage(&conn)?;
-        Migrator::ensure_events_seq(&conn)?;
-        Migrator::ensure_run_tool_calls(&conn)?;
-        Migrator::ensure_run_transcripts(&conn)?;
-        // Held writes awaiting a human: ensure on EVERY boot (idempotent),
-        // like the credential registry. Drafts arrived after every deployed
-        // tenant was provisioned, so without this a tenant would serve the
-        // draft tools against a table that does not exist — and a review gate
-        // that errors is a gate that gets turned off.
-        Migrator::ensure_drafts(&conn)?;
-        // The branch registry + overlay tombstones (#512): ensure on EVERY
-        // boot, same reasoning as the drafts table — branches arrived after
-        // every deployed tenant was provisioned, and a branch surface that
-        // errors against a missing table is a surface nobody uses.
-        Migrator::ensure_branches(&conn)?;
-        // Provenance-graph VIEW (ADR-0010): ensure on EVERY boot (CREATE OR
-        // REPLACE), after pages/links exist. A derived read surface.
-        Migrator::ensure_provenance_graph(&conn)?;
         // Vector index: DuckIR (`duckir_blocks_vec`, `duckir_chat_vec`) is
         // enabled by default (`ESCUREL_INDEX_VECTOR=duckir`), and dropped when
         // `ESCUREL_INDEX_VECTOR=none` is set. Both directions on every boot.
-        Migrator::ensure_vector_index(&conn)?;
+        Migrator::set_vector_index(&conn, vector_index)?;
 
         // The CRDT backend MUST share the SAME DuckDB instance as the indexer.
         // A second `Connection::open` on the same file is a separate database
@@ -198,7 +160,7 @@ impl IndexStore for SingleFileStore {
                 path: db_path.display().to_string(),
                 source,
             })?;
-        Migrator::load_extensions(&crdt_conn)?;
+        Migrator::load_extensions_with_vector(&crdt_conn, vector_index)?;
         Migrator::load_baked_extensions(&crdt_conn)?;
 
         // Build the indexer, then attach the retrieval stages via the

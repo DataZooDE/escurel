@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use duckdb::Connection;
-use escurel_embed::{Embedder, ZeroEmbedder};
+use escurel_embed::{Embedder, HashEmbedder, ZeroEmbedder};
+use escurel_index::embedding_space::EmbeddingSpaceOutcome;
 use escurel_index::snapshot::{
     GcOptions, LakeConfig, ObjectStoreSecret, attach_sql, gc_lake_snapshots,
     gc_lake_snapshots_with, install_load_sql, publish_lake, secret_sql,
@@ -638,4 +639,74 @@ async fn publish_page_sync_adds_columns_a_stale_lake_is_missing() {
         .query_row("SELECT last_written_by FROM lake.pages", [], |r| r.get(0))
         .unwrap();
     assert_eq!(writer.as_deref(), Some("consultant:alice"));
+}
+
+#[tokio::test]
+async fn publish_lake_prefers_durable_embedding_space_model_id_over_zero_embedder() {
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let lake_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(lake_dir.path().join("data")).unwrap();
+    let db_path = db_dir.path().join("escurel.duckdb");
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+
+    // First boot with a real embedder: records `hash` in `embedding_space`.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::up(&conn).unwrap();
+        Migrator::ensure_embedding_space(&conn).unwrap();
+        let ix = Indexer::new(
+            Arc::clone(&store),
+            Arc::new(HashEmbedder::default()),
+            conn,
+            TENANT,
+        )
+        .unwrap();
+        ix.update_page("markdown/skills/customer.md", CUSTOMER_SKILL)
+            .await
+            .unwrap();
+        ix.update_page("markdown/instances/customer/acme-corp.md", ACME_INSTANCE)
+            .await
+            .unwrap();
+        ix.reconcile_embedding_space().await.unwrap();
+    }
+
+    // Second boot degraded with `ZeroEmbedder`: `embedding_space` retains `hash`.
+    let conn = Connection::open(&db_path).unwrap();
+    Migrator::load_extensions(&conn).unwrap();
+    Migrator::ensure_embedding_space(&conn).unwrap();
+    let degraded_ix =
+        Arc::new(Indexer::new(store, Arc::new(ZeroEmbedder::default()), conn, TENANT).unwrap());
+    let outcome = degraded_ix.reconcile_embedding_space().await.unwrap();
+    assert_eq!(
+        outcome,
+        EmbeddingSpaceOutcome::KeptWhileDegraded {
+            recorded: "hash".to_owned()
+        }
+    );
+
+    let cfg = LakeConfig {
+        catalog_dsn: lake_dir
+            .path()
+            .join("catalog.ducklake")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        data_path: lake_dir.path().join("data").to_str().unwrap().to_owned(),
+        object_store: ObjectStoreSecret::None,
+    };
+    publish_lake(&degraded_ix, &cfg, None)
+        .await
+        .expect("publish succeeds");
+
+    let reader = reader_conn(&cfg);
+    let model_id: String = reader
+        .query_row("SELECT model_id FROM lake.escurel_manifest", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        model_id, "hash",
+        "publish_lake must prefer durable embedding_space.model_id over ZeroEmbedder"
+    );
 }

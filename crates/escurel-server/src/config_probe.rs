@@ -29,8 +29,6 @@ pub struct DependencyProbe {
     tenant: String,
     /// Where the quarantine state lives (it changes at runtime: `migrate_kind --apply` lifts it).
     indexer: Option<IndexerHandle>,
-    /// Real (non-zero-vector) embeddings configured: see [`ReadinessReport::semantic_search`].
-    semantic_search: bool,
     /// Configured real provider name when `semantic_search` is active.
     embedding_provider: String,
     /// Auth is off while the listener is reachable beyond loopback: see
@@ -50,7 +48,6 @@ impl DependencyProbe {
             embedder,
             tenant,
             indexer: None,
-            semantic_search: true,
             embedding_provider: "unknown".to_owned(),
             unauthenticated_exposed: false,
         }
@@ -67,13 +64,6 @@ impl DependencyProbe {
     #[must_use]
     pub fn with_unauthenticated_exposed(mut self, exposed: bool) -> Self {
         self.unauthenticated_exposed = exposed;
-        self
-    }
-
-    /// Say whether real embeddings are configured (false for the zero-vector stand-in).
-    #[must_use]
-    pub fn with_semantic_search(mut self, enabled: bool) -> Self {
-        self.semantic_search = enabled;
         self
     }
 
@@ -97,8 +87,7 @@ impl ReadinessProbe for DependencyProbe {
             Err(_) => false,
         };
         let embedder_loaded = self.embedder.is_loaded();
-        let semantic_search =
-            self.semantic_search && embedder_loaded && self.embedder.model_id() != "zero";
+        let semantic_search = embedder_loaded && self.embedder.is_semantic();
         let embedding_provider = if semantic_search {
             self.embedding_provider.clone()
         } else {
@@ -145,5 +134,30 @@ impl ReadinessProbe for DependencyProbe {
                 .unwrap_or_default(),
             unauthenticated_exposed: self.unauthenticated_exposed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use escurel_embed::{HashEmbedder, ZeroEmbedder};
+    use escurel_storage::FsStore;
+
+    #[tokio::test]
+    async fn probe_semantic_search_flips_live_on_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.path().to_path_buf()));
+        let embedder = Arc::new(ReloadableEmbedder::loaded(Arc::new(ZeroEmbedder::new(768))));
+        let probe = DependencyProbe::new(store, Arc::clone(&embedder), "default".to_owned())
+            .with_embedding_provider("gemini");
+
+        let before = probe.probe().await;
+        assert!(!before.semantic_search);
+        assert_eq!(before.embedding_provider, "zero");
+
+        embedder.reload(Arc::new(HashEmbedder::new(768)));
+        let after = probe.probe().await;
+        assert!(after.semantic_search);
+        assert_eq!(after.embedding_provider, "gemini");
     }
 }

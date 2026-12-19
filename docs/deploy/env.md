@@ -411,6 +411,7 @@ the `escurel` CLI.
 | `ESCUREL_TOKEN` | — | bearer token the `escurel` CLI presents (`--token`); unset against an unauthenticated server |
 | `ESCUREL_WORKSPACE` | — | target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`) |
 | `ESCUREL_SERVER_BIN` | — | explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`) |
+| `ESCUREL_EMBED_VSIX` | — | build-time path to a packaged `.vsix` archive embedded into the `escurel` CLI binary for offline `escurel connect vscode` |
 
 ## Harness
 

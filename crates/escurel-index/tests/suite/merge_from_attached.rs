@@ -111,6 +111,13 @@ async fn merge_skip_imports_new_pages_keeps_existing_and_copies_vectors_verbatim
             .await
             .unwrap();
 
+        // `bump_mutation_epoch()` must run BEFORE `refresh_fts()` so FTS is
+        // already up to date at the current epoch and `refresh_fts_if_stale` is a no-op.
+        assert!(
+            !tgt.refresh_fts_if_stale().await.unwrap(),
+            "FTS must not be stale immediately after merge_from_attached"
+        );
+
         // Imported doc-b is FTS-searchable post-merge (proves refresh_fts ran).
         let hits = tgt
             .search("zebra", 10, None, None, None, None)

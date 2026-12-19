@@ -7,7 +7,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use duckdb::Connection;
 use escurel_embed::{Embedder, HashEmbedder, ReloadableEmbedder, ZeroEmbedder};
-use escurel_index::{Granularity, Indexer, Migrator, RetrievalMode};
+use escurel_index::backend::ContextualizeMode;
+use escurel_index::{Granularity, IndexStore, Indexer, Migrator, RetrievalMode, SingleFileStore};
 use escurel_storage::{FsStore, Key, LaneStore};
 use tempfile::TempDir;
 
@@ -191,4 +192,101 @@ async fn reloadable_embedder_switches_between_fts_only_and_hybrid() {
         .unwrap();
     assert_eq!(upgraded.retrieval_mode.as_str(), "hybrid");
     assert!(!upgraded.hits.is_empty());
+}
+
+#[tokio::test]
+async fn fresh_single_file_store_open_with_zero_embedder_returns_german_and_english_hits_without_manual_refresh()
+ {
+    let store_dir = TempDir::new().unwrap();
+    let tenant_dir = TempDir::new().unwrap();
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+
+    for (path, body) in [SKILL_NOTE, DOC_HEAT_HIGH, DOC_ENGLISH_BUDGET] {
+        let key = Key::new(TENANT, path.to_owned()).unwrap();
+        store
+            .write(&key, Bytes::from_static(body.as_bytes()))
+            .await
+            .unwrap();
+    }
+
+    let opened = SingleFileStore {
+        tenant_dir: tenant_dir.path().to_path_buf(),
+        rebuild_on_boot: false,
+        store: Arc::clone(&store),
+        embedder: Arc::new(ZeroEmbedder::default()),
+        tenant: TENANT.to_owned(),
+        contextualize: ContextualizeMode::Off,
+        attach_retrieval: None,
+        seed_dir: None,
+    }
+    .open()
+    .await
+    .expect("fresh SingleFileStore::open succeeds");
+
+    // Reopen with rebuild_on_boot=true (system skills are already in LaneStore, so
+    // ensure_system_skills is a no-op; only rebuild_inner runs).
+    drop(opened);
+    let reopened = SingleFileStore {
+        tenant_dir: tenant_dir.path().to_path_buf(),
+        rebuild_on_boot: true,
+        store,
+        embedder: Arc::new(ZeroEmbedder::default()),
+        tenant: TENANT.to_owned(),
+        contextualize: ContextualizeMode::Off,
+        attach_retrieval: None,
+        seed_dir: None,
+    }
+    .open()
+    .await
+    .expect("rebuild_on_boot SingleFileStore::open succeeds");
+
+    let de = reopened
+        .indexer
+        .search_with_mode(
+            "Wärmepumpe",
+            5,
+            None,
+            Some("note"),
+            None,
+            None,
+            Granularity::Block,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(de.retrieval_mode, RetrievalMode::FtsOnly);
+    assert!(
+        de.hits.iter().any(|h| h.page_id == DOC_HEAT_HIGH.0),
+        "German query must immediately find DOC_HEAT_HIGH without manual refresh_fts: {:?}",
+        de.hits
+    );
+
+    let en = reopened
+        .indexer
+        .search_with_mode(
+            "contractor invoices",
+            5,
+            None,
+            Some("note"),
+            None,
+            None,
+            Granularity::Block,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(en.retrieval_mode, RetrievalMode::FtsOnly);
+    assert!(
+        en.hits.iter().any(|h| h.page_id == DOC_ENGLISH_BUDGET.0),
+        "English query must immediately find DOC_ENGLISH_BUDGET without manual refresh_fts: {:?}",
+        en.hits
+    );
+    assert!(
+        !reopened.indexer.refresh_fts_if_stale().await.unwrap(),
+        "FTS must already be up to date after rebuild_inner"
+    );
 }

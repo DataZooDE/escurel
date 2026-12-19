@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use escurel_embed::Embedder;
+use escurel_embed::{Embedder, HashEmbedder};
 use escurel_server::EscurelConfig;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -544,6 +544,11 @@ async fn readyz_distinguishes_zero_and_gemini_key_fallback() {
         cfg_gemini_fallback.gemini_api_key.as_deref(),
         Some(GEMINI_KEY)
     );
+    let dbg_gemini = format!("{cfg_gemini_fallback:?}");
+    assert!(
+        !dbg_gemini.contains(GEMINI_KEY),
+        "EscurelConfig Debug must redact gemini_api_key: {dbg_gemini}"
+    );
 
     let cfg_gemini_precedence = EscurelConfig::from_source(&source(base_pairs(
         data.path(),
@@ -588,4 +593,94 @@ async fn openai_preset_retries_429_rate_limit_during_boot_and_succeeds() {
     );
     booted.handle.shutdown().await;
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_embedding_dim_zero_does_not_blame_base_url() {
+    let data = TempDir::new().unwrap();
+    // 1. Parsing ESCUREL_EMBEDDING_DIM=0 must fail on ESCUREL_EMBEDDING_DIM, not later on BASE_URL.
+    let err = match EscurelConfig::from_source(&source(base_pairs(
+        data.path(),
+        &[
+            ("ESCUREL_EMBEDDING_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", OPENAI_KEY),
+            ("ESCUREL_EMBEDDING_DIM", "0"),
+            ("ESCUREL_EMBEDDER_REQUIRED", "true"),
+        ],
+    ))) {
+        Ok(cfg) => match cfg.build().await {
+            Ok(_) => panic!("embedding_dim=0 must be rejected"),
+            Err(e) => e.to_string(),
+        },
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("ESCUREL_EMBEDDING_DIM"),
+        "error must name ESCUREL_EMBEDDING_DIM: {err}"
+    );
+    assert!(
+        !err.contains("ESCUREL_EMBEDDING_OPENAI_BASE_URL"),
+        "error must not blame ESCUREL_EMBEDDING_OPENAI_BASE_URL: {err}"
+    );
+
+    // 2. Even if embedding_dim=0 reaches build() directly (e.g. via TOML or struct override),
+    // load_openai() must not blame ESCUREL_EMBEDDING_OPENAI_BASE_URL.
+    let mut cfg = EscurelConfig::from_source(&source(base_pairs(
+        data.path(),
+        &[
+            ("ESCUREL_EMBEDDING_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", OPENAI_KEY),
+            ("ESCUREL_EMBEDDER_REQUIRED", "true"),
+        ],
+    )))
+    .unwrap();
+    cfg.embedding_dim = 0;
+    let build_err = match cfg.build().await {
+        Ok(_) => panic!("embedding_dim=0 must fail build()"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        !build_err.contains("ESCUREL_EMBEDDING_OPENAI_BASE_URL"),
+        "build error for dim=0 must not blame ESCUREL_EMBEDDING_OPENAI_BASE_URL: {build_err}"
+    );
+    assert!(
+        build_err.contains("ESCUREL_EMBEDDING_DIM"),
+        "build error for dim=0 must name ESCUREL_EMBEDDING_DIM: {build_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dependency_probe_flips_semantic_search_after_embedding_reload() {
+    let data = TempDir::new().unwrap();
+    // Keyless Gemini boot starts with ZeroEmbedder -> semantic_search: false.
+    let cfg = EscurelConfig::from_source(&source(base_pairs(
+        data.path(),
+        &[("ESCUREL_EMBEDDING_PROVIDER", "gemini")],
+    )))
+    .unwrap();
+    let booted = cfg.build().await.expect("keyless gemini boots");
+
+    let before: Value = reqwest::get(format!("http://{}/readyz", booted.handle.local_addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["components"]["semantic_search"], false, "{before}");
+
+    // Reloading a real semantic embedder must immediately flip /readyz semantic_search -> true.
+    booted.embedder.reload(Arc::new(HashEmbedder::default()));
+    let after: Value = reqwest::get(format!("http://{}/readyz", booted.handle.local_addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["components"]["semantic_search"], true, "{after}");
+    assert_eq!(
+        after["components"]["embedding_provider"], "gemini",
+        "{after}"
+    );
+
+    booted.handle.shutdown().await;
 }

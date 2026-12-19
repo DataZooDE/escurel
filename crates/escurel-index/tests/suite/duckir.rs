@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use duckdb::{Connection, params};
-use escurel_embed::{Embedder, HashEmbedder};
-use escurel_index::{Indexer, Migrator};
+use escurel_embed::{Embedder, HashEmbedder, ZeroEmbedder};
+use escurel_index::backend::ContextualizeMode;
+use escurel_index::{Granularity, Indexer, Migrator, RetrievalMode, SingleFileStore};
 use escurel_storage::{FsStore, Key, LaneStore};
 use tempfile::TempDir;
 
@@ -259,4 +260,114 @@ fn duckir_explain_plan_uses_index_scan_with_predicate_pushdown() {
         plan.contains("Duckir Vss Index"),
         "filtered vector query must use DuckIR index scan:\n{plan}"
     );
+}
+
+#[tokio::test]
+async fn offline_boot_with_vector_index_disabled_leaves_duckir_unloaded_and_fts_search_works() {
+    // 1. Fresh DB migrated with vector_enabled = false: duckir must stay unloaded while fts loads.
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("no-duckir.duckdb");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        Migrator::up_with_vector(&conn, false).unwrap();
+
+        let duckir_loaded: bool = conn
+            .query_row(
+                "SELECT coalesce(bool_or(loaded), false) FROM duckdb_extensions() WHERE extension_name = 'duckir'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !duckir_loaded,
+            "duckir must remain unloaded when vector index is disabled"
+        );
+
+        let fts_loaded: bool = conn
+            .query_row(
+                "SELECT coalesce(bool_or(loaded), false) FROM duckdb_extensions() WHERE extension_name = 'fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            fts_loaded,
+            "fts must load even when vector index is disabled"
+        );
+        assert!(!index_exists(&conn, "duckir_blocks_vec"));
+        assert!(!index_exists(&conn, "duckir_chat_vec"));
+    }
+
+    // 2. Fresh SingleFileStore::open_with_vector(false) with ZeroEmbedder over a populated LaneStore
+    // works end-to-end with FTS-only search and leaves duckir unloaded on reopen too.
+    let store_dir = TempDir::new().unwrap();
+    let tenant_dir = TempDir::new().unwrap();
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+    for (path, body) in [
+        (
+            "markdown/skills/note.md",
+            "---\nkind: skill\nid: note\ndescription: Notes.\n---\n# note\n",
+        ),
+        (
+            "markdown/instances/note/waerme.md",
+            "---\nkind: instance\nskill: note\nid: waerme\n---\n# Wärmewende\n\n\
+             Förderprogramm für Wärmepumpen im Bestand.\n",
+        ),
+    ] {
+        let key = Key::new(TENANT, path.to_owned()).unwrap();
+        store
+            .write(&key, Bytes::from_static(body.as_bytes()))
+            .await
+            .unwrap();
+    }
+
+    let opened = SingleFileStore {
+        tenant_dir: tenant_dir.path().to_path_buf(),
+        rebuild_on_boot: false,
+        store,
+        embedder: Arc::new(ZeroEmbedder::default()),
+        tenant: TENANT.to_owned(),
+        contextualize: ContextualizeMode::Off,
+        attach_retrieval: None,
+        seed_dir: None,
+    }
+    .open_with_vector(false)
+    .await
+    .expect("SingleFileStore::open_with_vector(false) succeeds");
+
+    let res = opened
+        .indexer
+        .search_with_mode(
+            "Wärmepumpen",
+            5,
+            None,
+            Some("note"),
+            None,
+            None,
+            Granularity::Block,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.retrieval_mode, RetrievalMode::FtsOnly);
+    assert_eq!(
+        res.hits.first().map(|h| h.page_id.as_str()),
+        Some("markdown/instances/note/waerme.md")
+    );
+    drop(opened);
+
+    // Reopening the DB with vector_enabled = false also keeps duckir unloaded.
+    let reopen_conn = Connection::open(tenant_dir.path().join("escurel.duckdb")).unwrap();
+    Migrator::load_extensions_with_vector(&reopen_conn, false).unwrap();
+    Migrator::set_vector_index(&reopen_conn, false).unwrap();
+    let duckir_loaded: bool = reopen_conn
+        .query_row(
+            "SELECT coalesce(bool_or(loaded), false) FROM duckdb_extensions() WHERE extension_name = 'duckir'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!duckir_loaded, "duckir must remain unloaded on reopen");
 }

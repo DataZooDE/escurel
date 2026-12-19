@@ -2136,6 +2136,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`)",
     },
     ConfigKey {
+        name: "ESCUREL_EMBED_VSIX",
+        component: "Cli",
+        default: "—",
+        doc: "build-time path to a packaged `.vsix` archive embedded into the `escurel` CLI binary for offline `escurel connect vscode`",
+    },
+    ConfigKey {
         name: "ESCUREL_MCP_BEARER",
         component: "Harness",
         default: "—",

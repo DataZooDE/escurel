@@ -57,6 +57,64 @@ impl std::fmt::Debug for OpenAiEmbedder {
     }
 }
 
+/// Metadata for a first-class OpenAI-compatible embedding provider preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAiPresetMeta {
+    /// Stable provider label used in [`Embedder::model_id`] (`"<provider>:<model>"`).
+    pub provider: &'static str,
+    /// Default `…/v1` API base URL.
+    pub base_url: &'static str,
+    /// Default embedding model identifier.
+    pub default_model: &'static str,
+    /// Default per-request batch size.
+    pub default_batch: usize,
+}
+
+/// First-class OpenAI-compatible embedding presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiPreset {
+    /// OpenAI (`api.openai.com/v1`).
+    OpenAi,
+    /// OpenRouter (`openrouter.ai/api/v1`).
+    OpenRouter,
+    /// Alibaba Cloud Model Studio (`dashscope.aliyuncs.com/compatible-mode/v1`).
+    Alibaba,
+}
+
+impl OpenAiPreset {
+    /// Canonical preset metadata table.
+    pub const ALL: &'static [OpenAiPresetMeta] = &[
+        OpenAiPresetMeta {
+            provider: "openai",
+            base_url: OpenAiEmbedder::OPENAI_BASE_URL,
+            default_model: OpenAiEmbedder::OPENAI_DEFAULT_MODEL,
+            default_batch: 16,
+        },
+        OpenAiPresetMeta {
+            provider: "openrouter",
+            base_url: OpenAiEmbedder::OPENROUTER_BASE_URL,
+            default_model: OpenAiEmbedder::OPENROUTER_DEFAULT_MODEL,
+            default_batch: 16,
+        },
+        OpenAiPresetMeta {
+            provider: "alibaba",
+            base_url: OpenAiEmbedder::ALIBABA_BASE_URL,
+            default_model: OpenAiEmbedder::ALIBABA_DEFAULT_MODEL,
+            default_batch: 10,
+        },
+    ];
+
+    /// Metadata for this preset from [`Self::ALL`].
+    #[must_use]
+    pub const fn meta(self) -> OpenAiPresetMeta {
+        match self {
+            Self::OpenAi => Self::ALL[0],
+            Self::OpenRouter => Self::ALL[1],
+            Self::Alibaba => Self::ALL[2],
+        }
+    }
+}
+
 impl OpenAiEmbedder {
     /// Default vector dimension (matches Escurel's `blocks.dense_vec` column).
     pub const DEFAULT_DIM: usize = 768;
@@ -77,8 +135,8 @@ impl OpenAiEmbedder {
     /// model identity) at `base_url` (the `…/v1` base).
     ///
     /// # Errors
-    /// [`EmbedError::Backend`] for an empty key or model, a base URL that is
-    /// not a URL, carries credentials, or is plain HTTP off the host.
+    /// [`EmbedError::Backend`] for an empty key or model, zero `dim`, a base
+    /// URL that is not a URL, carries credentials, or is plain HTTP off the host.
     pub fn new(
         provider: impl Into<String>,
         base_url: &str,
@@ -87,6 +145,11 @@ impl OpenAiEmbedder {
         dim: usize,
     ) -> Result<Self, EmbedError> {
         let base_url = parse_and_validate_base_url(base_url)?;
+        if dim == 0 {
+            return Err(EmbedError::Backend(
+                "embedding dimension must be greater than zero".to_owned(),
+            ));
+        }
         let api_key = api_key.into().trim().to_owned();
         if api_key.is_empty() {
             return Err(EmbedError::Backend("embedding API key is empty".to_owned()));
@@ -110,20 +173,32 @@ impl OpenAiEmbedder {
         })
     }
 
+    /// Build an embedder from a first-class [`OpenAiPreset`].
+    ///
+    /// # Errors
+    /// [`EmbedError::Backend`] if `api_key` is empty.
+    pub fn from_preset(
+        preset: OpenAiPreset,
+        api_key: impl Into<String>,
+    ) -> Result<Self, EmbedError> {
+        let meta = preset.meta();
+        Self::new(
+            meta.provider,
+            meta.base_url,
+            api_key,
+            meta.default_model,
+            Self::DEFAULT_DIM,
+        )
+        .map(|e| e.with_max_batch(meta.default_batch))
+    }
+
     /// Build the first-class OpenAI preset (`https://api.openai.com/v1`,
     /// `text-embedding-3-small`, dim 768, batch 16).
     ///
     /// # Errors
     /// [`EmbedError::Backend`] if `api_key` is empty.
     pub fn openai(api_key: impl Into<String>) -> Result<Self, EmbedError> {
-        Self::new(
-            "openai",
-            Self::OPENAI_BASE_URL,
-            api_key,
-            Self::OPENAI_DEFAULT_MODEL,
-            Self::DEFAULT_DIM,
-        )
-        .map(|e| e.with_max_batch(16))
+        Self::from_preset(OpenAiPreset::OpenAi, api_key)
     }
 
     /// Build the first-class OpenRouter preset (`https://openrouter.ai/api/v1`,
@@ -132,14 +207,17 @@ impl OpenAiEmbedder {
     /// # Errors
     /// [`EmbedError::Backend`] if `api_key` is empty.
     pub fn openrouter(api_key: impl Into<String>) -> Result<Self, EmbedError> {
-        Self::new(
-            "openrouter",
-            Self::OPENROUTER_BASE_URL,
-            api_key,
-            Self::OPENROUTER_DEFAULT_MODEL,
-            Self::DEFAULT_DIM,
-        )
-        .map(|e| e.with_max_batch(16))
+        Self::from_preset(OpenAiPreset::OpenRouter, api_key)
+    }
+
+    /// Build the first-class Alibaba Model Studio preset
+    /// (`https://dashscope.aliyuncs.com/compatible-mode/v1`,
+    /// `text-embedding-v4`, dim 768, batch 10).
+    ///
+    /// # Errors
+    /// [`EmbedError::Backend`] if `api_key` is empty.
+    pub fn alibaba(api_key: impl Into<String>) -> Result<Self, EmbedError> {
+        Self::from_preset(OpenAiPreset::Alibaba, api_key)
     }
 
     /// Configured `…/v1` base URL.

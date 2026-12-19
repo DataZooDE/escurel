@@ -129,7 +129,7 @@ impl Indexer {
         let _write = self.write_guard().await;
         let live = target.model_id();
         let recorded = self.recorded_embedding_space().await?.map(|(m, _)| m);
-        let outcome = if live == DEGRADED_MODEL_ID {
+        let outcome = if !target.is_semantic() {
             // A degraded target never rewrites vectors: it would replace good
             // ones with nothing. An unrecorded index is recorded as `zero`, so
             // the first real model re-embeds it.

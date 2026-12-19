@@ -91,6 +91,10 @@ fn source_files() -> Vec<PathBuf> {
     let crates = repo().join("crates");
     for c in std::fs::read_dir(crates).unwrap().flatten() {
         walk(&c.path().join("src"), &["rs"], &mut files);
+        let build_rs = c.path().join("build.rs");
+        if build_rs.is_file() {
+            files.push(build_rs);
+        }
     }
     files
 }
