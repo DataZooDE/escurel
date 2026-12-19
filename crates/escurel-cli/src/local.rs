@@ -194,7 +194,7 @@ enum LockState {
     Running(ServerLockInfo),
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_owned())
@@ -333,7 +333,7 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     na.starts_with(&nb) || nb.starts_with(&na)
 }
 
-fn validate_workspace_name(name: &str) -> Result<()> {
+pub(crate) fn validate_workspace_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 64
         && name
@@ -561,26 +561,46 @@ fn is_local_daemon_url(explicit: &str, daemon_url: Option<&str>) -> bool {
         && exp_u.port_or_known_default() == dae_u.port_or_known_default()
 }
 
-fn resolve_client_target_parts(
+/// Resolved local daemon/workspace/token metadata for `escurel mcp` and
+/// `escurel connect`.
+pub(crate) struct LocalResolvedInfo {
+    pub config_exists: bool,
+    pub base_url: String,
+    pub workspace: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub token: Option<String>,
+    pub server_running: bool,
+    pub targeting_local: bool,
+}
+
+pub(crate) fn resolve_local_info(
     cli_server: Option<&str>,
     cli_token: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
-) -> Result<(String, String)> {
+) -> Result<LocalResolvedInfo> {
     let config_path = resolve_config_path(cli_config).ok();
+    let config_exists = config_path.as_deref().is_some_and(Path::exists);
     let cfg = config_path
         .as_deref()
         .filter(|p| p.exists())
         .and_then(|p| load_config(p).ok());
     let data_dir = resolve_data_dir(cfg.as_ref()).ok();
 
+    let lock_url = data_dir
+        .as_deref()
+        .and_then(|dd| inspect_lock(dd).ok())
+        .and_then(|state| match state {
+            LockState::Running(info) => Some(info.url.trim_end_matches('/').to_owned()),
+            LockState::NotRunning | LockState::Stale => None,
+        });
+    let server_running = lock_url.is_some();
+
     let local_daemon_url = if let Some(c) = cfg.as_ref()
         && c.server.mode.as_deref() == Some("local")
     {
-        if let Some(dd) = data_dir.as_deref()
-            && let Ok(LockState::Running(info)) = inspect_lock(dd)
-        {
-            Some(info.url.trim_end_matches('/').to_owned())
+        if let Some(url) = lock_url {
+            Some(url)
         } else {
             let listen = c.server.listen_http.as_deref().unwrap_or("127.0.0.1:8080");
             Some(format!("http://{listen}"))
@@ -594,7 +614,7 @@ fn resolve_client_target_parts(
         Some(s) => is_local_daemon_url(s, local_daemon_url.as_deref()),
     };
 
-    let mut base = if let Some(s) = cli_server {
+    let base_url = if let Some(s) = cli_server {
         s.trim_end_matches('/').to_owned()
     } else if let Some(url) = local_daemon_url {
         url
@@ -602,7 +622,7 @@ fn resolve_client_target_parts(
         "http://127.0.0.1:8080".to_owned()
     };
 
-    if let Some(ws) = cli_workspace {
+    let workspace = if let Some(ws) = cli_workspace {
         validate_workspace_name(ws)?;
         if let Some(c) = cfg.as_ref()
             && c.server.mode.as_deref() == Some("local")
@@ -611,18 +631,47 @@ fn resolve_client_target_parts(
         {
             bail!("workspace `{ws}` is not declared in config.toml");
         }
-        base = format!("{base}/w/{ws}");
-    }
-
-    let token_str = if let Some(t) = cli_token {
-        t.to_owned()
-    } else if targeting_local && let Some(dd) = data_dir.as_deref() {
-        read_local_token(cfg.as_ref(), dd).unwrap_or_default()
+        Some(ws.to_owned())
     } else {
-        String::new()
+        cfg.as_ref()
+            .and_then(|c| c.server.default_workspace.clone())
     };
 
-    Ok((base, token_str))
+    let token_file = data_dir
+        .as_deref()
+        .map(|dd| local_token_path(cfg.as_ref(), dd));
+
+    let token = if let Some(t) = cli_token {
+        Some(t.to_owned())
+    } else if targeting_local && let Some(dd) = data_dir.as_deref() {
+        read_local_token(cfg.as_ref(), dd)
+    } else {
+        None
+    };
+
+    Ok(LocalResolvedInfo {
+        config_exists,
+        base_url,
+        workspace,
+        token_file,
+        token,
+        server_running,
+        targeting_local,
+    })
+}
+
+fn resolve_client_target_parts(
+    cli_server: Option<&str>,
+    cli_token: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<(String, String)> {
+    let info = resolve_local_info(cli_server, cli_token, cli_workspace, cli_config)?;
+    let url = match cli_workspace {
+        Some(ws) => format!("{}/w/{ws}", info.base_url),
+        None => info.base_url,
+    };
+    Ok((url, info.token.unwrap_or_default()))
 }
 
 fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {

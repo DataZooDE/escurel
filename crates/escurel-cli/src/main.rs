@@ -28,9 +28,11 @@
 
 mod admin;
 mod agent;
+mod connect;
 mod convert;
 mod kindfix;
 mod local;
+mod mcp_stdio;
 mod output;
 mod skill_io;
 mod workflow;
@@ -62,7 +64,19 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Format::Json, global = true)]
     format: Format,
     #[command(subcommand)]
-    cmd: Command,
+    cmd: CliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CliCommand {
+    /// Run an MCP JSON-RPC 2.0 stdio bridge over stdin/stdout (for Claude Desktop, Claude Code, etc.).
+    Mcp(mcp_stdio::McpArgs),
+    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `vscode`).
+    #[command(subcommand)]
+    Connect(connect::ConnectCmd),
+    /// Core CLI commands.
+    #[command(flatten)]
+    Core(Command),
 }
 
 #[derive(Subcommand, Debug)]
@@ -164,7 +178,31 @@ async fn run(cli: Cli) -> Result<()> {
     let fmt = cli.format;
     let config_path = cli.config.as_deref();
 
-    match cli.cmd {
+    let cmd = match cli.cmd {
+        CliCommand::Mcp(args) => {
+            return mcp_stdio::run(
+                args,
+                cli.server.as_deref(),
+                cli.token.as_deref(),
+                cli.workspace.as_deref(),
+                config_path,
+            )
+            .await;
+        }
+        CliCommand::Connect(cmd) => {
+            let value = connect::run(
+                cmd,
+                cli.server.as_deref(),
+                cli.workspace.as_deref(),
+                config_path,
+            )?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        CliCommand::Core(cmd) => cmd,
+    };
+
+    match cmd {
         Command::Init(args) => {
             let value = local::cmd_init(args, config_path)?;
             output::emit(&value, fmt)?;
@@ -223,7 +261,7 @@ async fn run(cli: Cli) -> Result<()> {
     // over the terminal (raw mode + alternate screen) and never emits
     // JSON; everything else dials the agent service and renders a value.
     // Dial lazily so a bad URL surfaces the same way for every path.
-    let value = match cli.cmd {
+    let value = match cmd {
         // `ui` returns directly: it owns the terminal and produces no value.
         Command::Ui => return escurel_tui::run(&server, token).await,
         Command::Admin(cmd) => {
