@@ -1,0 +1,36 @@
+{
+  "version": "2026.12.19",
+  "description": "Local-first Markdown + DuckDB knowledge base and MCP gateway",
+  "homepage": "https://github.com/DataZooDE/escurel",
+  "license": "BUSL-1.1",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/DataZooDE/escurel/releases/download/v2026.12.19/escurel-2026.12.19-windows-amd64.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "extract_dir": "escurel-2026.12.19-windows-amd64"
+    }
+  },
+  "bin": [
+    "escurel.exe",
+    "escurel-server.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/DataZooDE/escurel"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/DataZooDE/escurel/releases/download/v$version/escurel-$version-windows-amd64.zip",
+        "extract_dir": "escurel-$version-windows-amd64"
+      }
+    },
+    "hash": {
+      "url": "https://github.com/DataZooDE/escurel/releases/download/v$version/SHA256SUMS"
+    }
+  },
+  "notes": [
+    "Initialize your local multi-workspace config: escurel init",
+    "Start the local server: escurel up",
+    "Connect Claude or VS Code (embedded .vsix): escurel connect claude-code | claude-desktop | vscode"
+  ]
+}

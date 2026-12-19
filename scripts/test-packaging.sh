@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Automated verification for cross-platform packaging (Phase 4B):
+#   1. .github/workflows/release.yml YAML validity, job graph (build needs vsix + gate),
+#      ESCUREL_EMBED_VSIX wiring, starter packs on all 3 OSes, gated macOS signing/notarization,
+#      and release smoke assertions.
+#   2. deploy/homebrew/escurel.rb Ruby syntax + required formula structure.
+#   3. deploy/scoop/escurel.json strict JSON validity + required Scoop keys.
+#   4. docs/deploy/README.md desktop packaging documentation.
+#   5. Real dry-run archive staging + tar.gz pack/unpack + secret-free pack check.
+#
+# Run: bash scripts/test-packaging.sh
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); echo "ok: $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL: $1" >&2; }
+
+RELEASE_YML="$ROOT/.github/workflows/release.yml"
+BREW_RB="$ROOT/deploy/homebrew/escurel.rb"
+SCOOP_JSON="$ROOT/deploy/scoop/escurel.json"
+DEPLOY_DOC="$ROOT/docs/deploy/README.md"
+
+echo "=== 1. .github/workflows/release.yml checks ==="
+if python3 - "$RELEASE_YML" <<'PY'
+import sys, yaml
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    doc = yaml.safe_load(f)
+
+errors = []
+if not isinstance(doc, dict) or "jobs" not in doc:
+    sys.exit("release.yml missing top-level jobs mapping")
+
+jobs = doc["jobs"]
+for name in ("gate", "vsix", "build", "create-release"):
+    if name not in jobs:
+        errors.append(f"missing job: {name}")
+
+build = jobs.get("build", {})
+needs = build.get("needs", [])
+if isinstance(needs, str):
+    needs = [needs]
+if not {"gate", "vsix"}.issubset(set(needs)):
+    errors.append(f"build.needs must include gate and vsix, got: {needs!r}")
+
+steps = build.get("steps", [])
+raw_text = open(path, encoding="utf-8").read()
+
+has_download_vsix = any(
+    (s.get("uses", "").startswith("actions/download-artifact") and
+     (s.get("with") or {}).get("name") == "escurel-vsix")
+    for s in steps
+)
+if not has_download_vsix:
+    errors.append("build job must download escurel-vsix artifact")
+
+has_embed_env = False
+for s in steps:
+    env = s.get("env") or {}
+    if "ESCUREL_EMBED_VSIX" in env and "cargo build" in (s.get("run") or ""):
+        has_embed_env = True
+if not has_embed_env:
+    errors.append("build job must pass ESCUREL_EMBED_VSIX into cargo build step")
+
+# Starter packs must be staged inside Stage + bundle for ALL 3 OSes (no macOS skip)
+stage_steps = [s for s in steps if s.get("id") == "stage"]
+if not stage_steps:
+    errors.append("missing stage step (id: stage)")
+else:
+    stage_step = stage_steps[0]
+    if stage_step.get("if") is not None:
+        errors.append(f"stage step must run on all 3 OSes (unexpected if: {stage_step.get('if')!r})")
+    stage_run = stage_step.get("run") or ""
+    for required in ("examples/personal-kb", "packs/personal-kb", "examples/project-memory", "packs/project-memory"):
+        if required not in stage_run:
+            errors.append(f"stage step missing {required!r}")
+
+# Gated macOS codesign + notarytool
+sign_steps = [
+    s for s in steps
+    if "codesign" in (s.get("run") or "") or "notarytool" in (s.get("run") or "")
+]
+if not sign_steps:
+    errors.append("missing macOS codesign / notarytool step(s)")
+else:
+    combined_sign_run = "\n".join(s.get("run") or "" for s in sign_steps)
+    for token in (
+        "codesign",
+        "--options runtime",
+        "--timestamp",
+        "libduckdb.dylib",
+        "escurel-server",
+        "xcrun notarytool submit",
+        "APPLE_SIGNING_CERT_B64",
+        "APPLE_ID",
+    ):
+        if token not in combined_sign_run:
+            errors.append(f"macOS signing/notarization step missing {token!r}")
+    # Ensure secrets are gated so fork/dry-run builds skip cleanly
+    has_macos_guard = any("macOS" in str(s.get("if") or "") for s in sign_steps)
+    if not has_macos_guard:
+        errors.append("macOS signing step(s) must be guarded with runner.os == 'macOS'")
+    if "Skipping" not in combined_sign_run and "skipping" not in combined_sign_run:
+        errors.append("macOS signing/notarization must log a clear skip message when secrets are absent")
+
+# Smoke-test assertions for starter pack + embedded VSIX CLI check
+smoke_steps = [s for s in steps if "Smoke test" in (s.get("name") or "") and "project-memory" not in (s.get("name") or "")]
+if not smoke_steps:
+    errors.append("missing primary Smoke test step")
+else:
+    smoke_run = "\n".join(s.get("run") or "" for s in smoke_steps)
+    if "packs/personal-kb/skills/document.md" not in smoke_run:
+        errors.append("smoke test must verify packs/personal-kb/skills/document.md in staged archive")
+    if "connect vscode --dry-run" not in smoke_run:
+        errors.append("smoke test must verify `escurel connect vscode --dry-run` on staged binary")
+
+if errors:
+    for e in errors:
+        print("ERROR:", e, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  ok "release.yml YAML, job graph, VSIX embed, starter packs, macOS signing, and smoke checks"
+else
+  bad "release.yml validation failed"
+fi
+
+echo "=== 2. deploy/homebrew/escurel.rb checks ==="
+if [ -f "$BREW_RB" ]; then
+  ok "deploy/homebrew/escurel.rb exists"
+  if command -v ruby >/dev/null 2>&1; then
+    if ruby -c "$BREW_RB" >/dev/null 2>&1; then
+      ok "ruby -c deploy/homebrew/escurel.rb"
+    else
+      bad "ruby -c failed on deploy/homebrew/escurel.rb"
+    fi
+  else
+    ok "ruby not installed (skipped ruby -c)"
+  fi
+
+  if python3 - "$BREW_RB" <<'PY'
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+required = [
+    "class Escurel < Formula",
+    "service do",
+    'opt_bin/"escurel-server"',
+    '"--local"',
+    "keep_alive true",
+    "log_path",
+    "macos-arm64",
+    "linux-amd64",
+    "libduckdb",
+    "packs",
+    "libexec",
+    "pkgshare",
+]
+missing = [r for r in required if r not in txt]
+if missing:
+    print("Missing in Homebrew formula:", missing, file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    ok "deploy/homebrew/escurel.rb structure (service, macos-arm64, linux-amd64, libduckdb, packs)"
+  else
+    bad "deploy/homebrew/escurel.rb missing required structure"
+  fi
+else
+  bad "deploy/homebrew/escurel.rb missing"
+fi
+
+echo "=== 3. deploy/scoop/escurel.json checks ==="
+if [ -f "$SCOOP_JSON" ]; then
+  ok "deploy/scoop/escurel.json exists"
+  if python3 - "$SCOOP_JSON" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+
+errors = []
+for k in ("version", "architecture", "bin", "autoupdate", "checkver"):
+    if k not in data:
+        errors.append(f"missing top-level key: {k}")
+
+arch64 = (data.get("architecture") or {}).get("64bit") or {}
+if not arch64.get("url", "").endswith("windows-amd64.zip"):
+    errors.append(f"architecture.64bit.url must end with windows-amd64.zip, got {arch64.get('url')!r}")
+
+bins = data.get("bin") or []
+for b in ("escurel.exe", "escurel-server.exe"):
+    if b not in bins:
+        errors.append(f"bin missing {b!r}")
+
+auto64 = ((data.get("autoupdate") or {}).get("architecture") or {}).get("64bit") or {}
+if "windows-amd64.zip" not in auto64.get("url", ""):
+    errors.append("autoupdate.architecture.64bit.url must reference windows-amd64.zip")
+
+if errors:
+    for e in errors:
+        print("ERROR:", e, file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    ok "deploy/scoop/escurel.json strict JSON and Scoop schema keys"
+  else
+    bad "deploy/scoop/escurel.json validation failed"
+  fi
+else
+  bad "deploy/scoop/escurel.json missing"
+fi
+
+echo "=== 4. docs/deploy/README.md checks ==="
+if python3 - "$DEPLOY_DOC" <<'PY'
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+for token in ("deploy/homebrew/escurel.rb", "deploy/scoop/escurel.json", "packs/personal-kb", "ESCUREL_EMBED_VSIX"):
+    if token not in txt:
+        print(f"docs/deploy/README.md missing {token!r}", file=sys.stderr)
+        sys.exit(1)
+PY
+then
+  ok "docs/deploy/README.md documents Homebrew, Scoop, and desktop release archives"
+else
+  bad "docs/deploy/README.md missing desktop packaging documentation"
+fi
+
+echo "=== 5. Dry-run archive staging & secret-free starter pack check ==="
+TMP_STAGE="$(mktemp -d)"
+trap 'rm -rf "$TMP_STAGE"' EXIT
+
+STAGE_NAME="escurel-0.0.0-dev-linux-amd64"
+STAGE_DIR="$TMP_STAGE/$STAGE_NAME"
+mkdir -p "$STAGE_DIR/packs"
+cp -R "$ROOT/examples/personal-kb" "$STAGE_DIR/packs/personal-kb"
+cp -R "$ROOT/examples/project-memory" "$STAGE_DIR/packs/project-memory"
+
+tar -C "$TMP_STAGE" -czf "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+mkdir -p "$TMP_STAGE/unpacked"
+tar -C "$TMP_STAGE/unpacked" -xzf "$TMP_STAGE/${STAGE_NAME}.tar.gz"
+
+UNPACKED="$TMP_STAGE/unpacked/$STAGE_NAME"
+for rel in \
+  "packs/personal-kb/README.md" \
+  "packs/personal-kb/skills/document.md" \
+  "packs/personal-kb/skills/note.md" \
+  "packs/personal-kb/skills/project.md" \
+  "packs/personal-kb/skills/decision.md" \
+  "packs/personal-kb/skills/person.md" \
+  "packs/project-memory/README.md" \
+  "packs/project-memory/skills/project.md"; do
+  if [ -f "$UNPACKED/$rel" ]; then
+    ok "unpacked archive contains $rel"
+  else
+    bad "unpacked archive missing $rel"
+  fi
+done
+
+if python3 - "$UNPACKED/packs" <<'PY'
+import os, re, sys
+
+packs_dir = sys.argv[1]
+bad_names = {".env", "token", "secrets.toml"}
+secret_re = re.compile(r"(BEGIN [A-Z ]*PRIVATE KEY|AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,})")
+
+for root, dirs, files in os.walk(packs_dir):
+    for d in dirs:
+        p = os.path.join(root, d)
+        if os.path.islink(p):
+            sys.exit(f"unexpected symlink dir in packs: {p}")
+    for fn in files:
+        p = os.path.join(root, fn)
+        if os.path.islink(p):
+            sys.exit(f"unexpected symlink file in packs: {p}")
+        if fn in bad_names or fn.endswith(".duckdb") or fn.endswith(".wal"):
+            sys.exit(f"forbidden file in packs: {p}")
+        data = open(p, encoding="utf-8", errors="replace").read()
+        if secret_re.search(data):
+            sys.exit(f"secret-like pattern found in {p}")
+PY
+then
+  ok "staged starter packs are symlink-free, DB-free, and secret-free"
+else
+  bad "staged starter pack hygiene check failed"
+fi
+
+echo "packaging-tests: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

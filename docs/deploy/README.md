@@ -11,6 +11,8 @@ agnostic; the files here bind it to concrete targets.
 | [`web-workbench.md`](web-workbench.md) | VS Code in the browser (code-server) with the Escurel extension, locked down behind a password, plus a one-command demo stack. |
 | [`chat-bridge.md`](chat-bridge.md) | `escurel-chat-bridge`: answer 1:1 Microsoft Teams chats from escurel — Entra app + Azure Bot registration, the messaging endpoint, the `ESCUREL_BRIDGE_*` env. |
 | [`../../deny.toml`](../../deny.toml) | `cargo-deny` config — the machine-enforced license + advisory + source gate. See [§ License + advisory audit](#license--advisory-audit-cargo-deny). |
+| [`../../deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) | Homebrew formula for macOS (`arm64`) and Linux (`amd64`), including a `brew services` entry for `escurel-server --local`. |
+| [`../../deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) | Windows Scoop manifest pointing at the `windows-amd64.zip` GitHub Release archive. |
 
 > **Deployment is the DataZoo substrate (ADR-0013): Kamal on Hetzner cattle
 > hosts + OpenTofu + private ghcr + a GCP backplane**, two-actor PR model. The
@@ -300,6 +302,18 @@ Distinctive behaviours of this target (vs A/B):
 - **Backups** are the substrate's Volume backup (`backup-data.yml`, restic→GCS)
   with a verified `restore-dryrun`; escurel's `tenant_export` remains the
   logical per-tenant export.
+
+### Target D — Desktop / Local-Mode Releases (Homebrew, Scoop, Cross-Platform Archives)
+
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds self-contained desktop release archives for `linux-amd64` (`.tar.gz`), `windows-amd64` (`.zip`), and `macos-arm64` (`.tar.gz`):
+
+- **Embedded VS Code extension:** `vsix` runs before `build` and passes the built `escurel-<ver>.vsix` via `ESCUREL_EMBED_VSIX` on all three platforms so `escurel connect vscode` works offline without a separate download.
+- **Bundled starter packs & DuckDB:** Every platform archive (including macOS) ships `escurel`, `escurel-server`, the shared `libduckdb` (`libduckdb.so` / `libduckdb.dylib` / `duckdb.dll` with `@rpath` / `$ORIGIN` configured), and plain data directories `packs/personal-kb/` and `packs/project-memory/`.
+- **Gated macOS signing & notarization:** When `APPLE_SIGNING_CERT_B64` (and `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID`) secrets are configured, `release.yml` signs `libduckdb.dylib`, `escurel`, and `escurel-server` with hardened runtime (`codesign --options runtime --timestamp`) and submits via `xcrun notarytool submit`; fork and dry-run builds skip signing cleanly.
+- **Homebrew (`macOS arm64` / `Linux amd64`):** [`deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) installs binaries and `libduckdb` into `libexec`, starter packs into `pkgshare/packs` (symlinked into `libexec/packs`), wrapper scripts into `bin/`, and registers a `brew services` unit (`escurel-server --local`).
+- **Scoop (`Windows amd64`):** [`deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) installs `escurel.exe`, `escurel-server.exe`, `duckdb.dll`, and `packs/` from the `windows-amd64.zip` release asset with `checkver` and `autoupdate`.
+
+Validate the workflow, manifests, and dry-run starter-pack archive staging locally with `bash scripts/test-packaging.sh`.
 
 ## License + advisory audit (`cargo deny`)
 

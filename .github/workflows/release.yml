@@ -62,8 +62,8 @@ jobs:
 
   build:
     name: build ${{ matrix.target_name }}
-    needs: gate
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    needs: [gate, vsix]
+    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.vsix.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,11 +164,36 @@ jobs:
           fi
           git diff --stat -- Cargo.lock
 
+      # Embed the release VSIX produced by `vsix` into `escurel` across all 3 OSes.
+      - name: Download built VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: escurel-vsix
+          path: .vsix-dist
+
+      - name: Locate VSIX for embedding
+        id: vsix
+        shell: bash
+        run: |
+          set -euo pipefail
+          vsix_file="$(find .vsix-dist -maxdepth 2 -type f -name 'escurel-*.vsix' | head -n 1 || true)"
+          if [[ -z "$vsix_file" || ! -f "$vsix_file" ]]; then
+            echo "ERROR: downloaded escurel-vsix artifact does not contain escurel-*.vsix"
+            ls -la .vsix-dist || true
+            exit 1
+          fi
+          abs_vsix="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$vsix_file")"
+          echo "path=$abs_vsix" >> "$GITHUB_OUTPUT"
+          echo "Embedding VSIX: $abs_vsix ($(wc -c < "$abs_vsix") bytes)"
+
       # Feature set: the shipped binaries carry the same optional backends as the container image
       # (Dockerfile: `gemini,s3,gcs,duckvfs,graph-store,drive-store`); `gemini` and `kreuzberg` are
       # default features, so the explicit list adds s3, gcs, duckvfs (the DuckDB-virtual-filesystem
       # lane store, gdrive://) and the two remote store mirror clients (graph-store, drive-store).
       - name: Build release binaries
+        shell: bash
+        env:
+          ESCUREL_EMBED_VSIX: ${{ steps.vsix.outputs.path }}
         run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server
 
       # Stage both binaries, bundle the dynamic libduckdb next to the server,
@@ -220,13 +245,86 @@ jobs:
               ;;
           esac
 
+          # Bundle starter packs as plain data directories inside all 3 platform
+          # archives (keeping macOS code signatures untouched).
+          mkdir -p "$STAGE/packs"
+          cp -R examples/personal-kb "$STAGE/packs/personal-kb"
+          cp -R examples/project-memory "$STAGE/packs/project-memory"
+
           echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
           ls -l "$STAGE"
+          ls -l "$STAGE/packs"
+
+      # Gated macOS code signing + notarization: runs when Apple secrets are configured,
+      # and skips cleanly with a clear log line on forks / dry runs without secrets.
+      - name: Sign and notarize macOS binaries (gated on Apple secrets)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          STAGE="${{ steps.stage.outputs.stage }}"
+          if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
+            echo "Skipping macOS code signing and notarization (APPLE_SIGNING_CERT_B64 secret not configured)"
+            exit 0
+          fi
+
+          TMP_SIGN="$(mktemp -d)"
+          KEYCHAIN="$TMP_SIGN/escurel-signing.keychain-db"
+          KEYCHAIN_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          CERT_P12="$TMP_SIGN/cert.p12"
+          NOTARIZE_ZIP="$TMP_SIGN/escurel-notarize.zip"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            rm -rf "$TMP_SIGN"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$APPLE_SIGNING_CERT_B64" | base64 --decode > "$CERT_P12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security import "$CERT_P12" -k "$KEYCHAIN" -P "${APPLE_SIGNING_CERT_PASSWORD:-}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          fi
+          if [[ -z "$IDENTITY" ]]; then
+            echo "ERROR: could not resolve Developer ID Application signing identity"
+            security find-identity -v -p codesigning "$KEYCHAIN" || true
+            exit 1
+          fi
+
+          for bin in "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server"; do
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
+          done
+          codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server"
+
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Skipping macOS notarization (APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID secrets not configured)"
+            exit 0
+          fi
+
+          ditto -c -k --keepParent "$STAGE" "$NOTARIZE_ZIP"
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
 
       # Boot the real server over a temp DuckDB and hit /healthz — proves the
-      # bundled libduckdb actually loads on this platform (the whole point of
-      # the cross-platform packaging). Mirrors the binary_boots integration test.
-      - name: Smoke test (server boots + libduckdb loads)
+      # bundled libduckdb actually loads on this platform, starter packs are staged,
+      # and the embedded VSIX works via `escurel connect vscode --dry-run`.
+      - name: Smoke test (server boots, packs staged, embedded VSIX works)
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -236,6 +334,31 @@ jobs:
           EXE=""
           [[ "$RUNNER_OS" == "Windows" ]] && EXE=".exe"
           mkdir -p smokedata
+
+          for pack_file in \
+            "$STAGE/packs/personal-kb/skills/document.md" \
+            "$STAGE/packs/personal-kb/skills/note.md" \
+            "$STAGE/packs/personal-kb/skills/project.md" \
+            "$STAGE/packs/personal-kb/skills/decision.md" \
+            "$STAGE/packs/personal-kb/skills/person.md" \
+            "$STAGE/packs/project-memory/skills/project.md"; do
+            if [[ ! -f "$pack_file" ]]; then
+              echo "ERROR: missing staged starter pack file: $pack_file"
+              exit 1
+            fi
+          done
+          echo "starter packs OK"
+
+          if ! vsix_dry_run="$("./$STAGE/escurel${EXE}" connect vscode --dry-run --settings-path "./smokedata/vscode-settings.json")"; then
+            echo "ERROR: escurel connect vscode --dry-run failed"
+            exit 1
+          fi
+          printf '%s\n' "$vsix_dry_run"
+          if ! printf '%s' "$vsix_dry_run" | grep -q '"vsix_source": *"embedded"'; then
+            echo "ERROR: staged escurel binary did not report embedded VSIX"
+            exit 1
+          fi
+          echo "embedded VSIX dry-run OK"
           ESCUREL_SERVER_DATA_DIR="smokedata" \
           ESCUREL_SERVER_LISTEN_HTTP="127.0.0.1:18080" \
           ESCUREL_OBSERVABILITY_METRICS_LISTEN="127.0.0.1:0" \
