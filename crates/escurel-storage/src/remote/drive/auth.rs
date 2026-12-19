@@ -7,12 +7,14 @@
 //! address only.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, StoreError};
+use crate::remote::device_oauth::DeviceOAuthTokenProvider;
+use crate::{Result, SecretString, StoreError};
 
 /// The token endpoint used when the key file names none.
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -49,6 +51,37 @@ struct TokenReply {
     access_token: String,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+/// Authentication mechanism for [`super::DriveStore`].
+pub(crate) enum DriveAuth {
+    ServiceAccount(ServiceAccount),
+    DeviceOAuth(Arc<DeviceOAuthTokenProvider>),
+}
+
+impl std::fmt::Debug for DriveAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServiceAccount(sa) => sa.fmt(f),
+            Self::DeviceOAuth(p) => p.fmt(f),
+        }
+    }
+}
+
+impl DriveAuth {
+    pub(crate) async fn token(&self, http: &reqwest::Client) -> Result<SecretString> {
+        match self {
+            Self::ServiceAccount(sa) => sa.token(http).await.map(SecretString::new),
+            Self::DeviceOAuth(p) => p.access_token().await,
+        }
+    }
+
+    pub(crate) async fn invalidate(&self) {
+        match self {
+            Self::ServiceAccount(sa) => sa.invalidate().await,
+            Self::DeviceOAuth(p) => p.invalidate().await,
+        }
+    }
 }
 
 /// A service account and its cached access token.

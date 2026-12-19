@@ -9,16 +9,18 @@
 //! it, never its content.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::remote::device_oauth::DeviceOAuthTokenProvider;
 use crate::{SecretString, StoreError};
 
 /// The app registration the client signs in as.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphCredentials {
     /// Directory (tenant) id. Also the middle part of every editor identity
     /// (`<namespace>:<tenant id>:<object id>`).
@@ -85,7 +87,15 @@ struct Cached {
 
 /// The access token for the configured scope, cached until shortly before it
 /// expires. One refresh at a time; concurrent callers wait for it.
-pub(super) struct TokenSource {
+pub(super) enum TokenSource {
+    ClientCredentials(Box<ClientCredentialsSource>),
+    DeviceOAuth {
+        provider: Arc<DeviceOAuthTokenProvider>,
+        tenant_id: String,
+    },
+}
+
+pub(super) struct ClientCredentialsSource {
     http: reqwest::Client,
     token_url: String,
     scope: String,
@@ -100,21 +110,52 @@ impl TokenSource {
         scope: String,
         creds: GraphCredentials,
     ) -> Self {
-        Self {
+        Self::ClientCredentials(Box::new(ClientCredentialsSource {
             http,
             token_url,
             scope,
             creds,
             cached: Mutex::new(None),
+        }))
+    }
+
+    pub(super) fn from_device_oauth(
+        provider: Arc<DeviceOAuthTokenProvider>,
+        tenant_id: String,
+    ) -> Self {
+        Self::DeviceOAuth {
+            provider,
+            tenant_id,
         }
     }
 
-    pub(super) fn credentials(&self) -> &GraphCredentials {
-        &self.creds
+    pub(super) fn tenant_id(&self) -> &str {
+        match self {
+            Self::ClientCredentials(s) => s.creds.tenant_id.trim(),
+            Self::DeviceOAuth { tenant_id, .. } => tenant_id.trim(),
+        }
     }
 
     /// A valid access token, refreshed when needed.
     pub(super) async fn token(&self) -> crate::Result<SecretString> {
+        match self {
+            Self::ClientCredentials(s) => s.token().await,
+            Self::DeviceOAuth { provider, .. } => provider.access_token().await,
+        }
+    }
+
+    /// Drop the cached token (the API answered 401 with it).
+    pub(super) async fn invalidate(&self) {
+        match self {
+            Self::ClientCredentials(s) => s.invalidate().await,
+            Self::DeviceOAuth { provider, .. } => provider.invalidate().await,
+        }
+    }
+}
+
+impl ClientCredentialsSource {
+    /// A valid access token, refreshed when needed.
+    async fn token(&self) -> crate::Result<SecretString> {
         let mut slot = self.cached.lock().await;
         if let Some(c) = slot.as_ref()
             && Instant::now() < c.refresh_at
@@ -131,7 +172,7 @@ impl TokenSource {
     }
 
     /// Drop the cached token (the API answered 401 with it).
-    pub(super) async fn invalidate(&self) {
+    async fn invalidate(&self) {
         *self.cached.lock().await = None;
     }
 

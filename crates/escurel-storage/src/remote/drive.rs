@@ -74,8 +74,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use super::device_oauth::DeviceOAuthTokenProvider;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -93,7 +95,7 @@ mod auth;
 #[cfg(feature = "drive-mock")]
 pub mod mock;
 
-use auth::ServiceAccount;
+use auth::{DriveAuth, ServiceAccount};
 
 /// The API's own base URL.
 pub const DEFAULT_API_BASE: &str = "https://www.googleapis.com";
@@ -158,6 +160,12 @@ pub struct DriveConfig {
     pub max_hash_bytes: u64,
     /// The member list is fetched again on a miss at most this often.
     pub member_refresh: Duration,
+    /// Optional OAuth 2.0 Device Code token provider (personal My Drive or
+    /// delegated Drive sync). When set, `key_file` is ignored.
+    pub device_oauth: Option<Arc<DeviceOAuthTokenProvider>>,
+    /// Target personal Google Drive ("My Drive"), omitting shared-drive
+    /// parameters (`supportsAllDrives`, `driveId`, `corpora=drive`).
+    pub my_drive: bool,
 }
 
 impl DriveConfig {
@@ -182,6 +190,36 @@ impl DriveConfig {
             retry_backoff: Duration::from_millis(500),
             max_hash_bytes: 8 * 1024 * 1024,
             member_refresh: Duration::from_secs(30),
+            device_oauth: None,
+            my_drive: false,
+        }
+    }
+
+    /// Configure a Drive store authenticated via a [`DeviceOAuthTokenProvider`].
+    #[must_use]
+    pub fn with_device_oauth(
+        drive_id: impl Into<String>,
+        folder_id: impl Into<String>,
+        provider: Arc<DeviceOAuthTokenProvider>,
+        identity_namespace: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_oauth: Some(provider),
+            ..Self::new(drive_id, folder_id, PathBuf::new(), identity_namespace)
+        }
+    }
+
+    /// Configure a personal Google Drive ("My Drive") store authenticated via
+    /// a [`DeviceOAuthTokenProvider`].
+    #[must_use]
+    pub fn my_drive(
+        folder_id: impl Into<String>,
+        provider: Arc<DeviceOAuthTokenProvider>,
+        identity_namespace: impl Into<String>,
+    ) -> Self {
+        Self {
+            my_drive: true,
+            ..Self::with_device_oauth("me", folder_id, provider, identity_namespace)
         }
     }
 }
@@ -207,7 +245,7 @@ struct Members {
 pub struct DriveStore {
     http: reqwest::Client,
     cfg: DriveConfig,
-    account: ServiceAccount,
+    auth: DriveAuth,
     service_editor: String,
     /// Folder path (`a/b`) → folder id.
     folders: Mutex<HashMap<String, String>>,
@@ -220,6 +258,8 @@ pub struct DriveStore {
     hashes: Mutex<HashMap<(String, String), String>>,
     /// Why writes are stopped, when an unexplained version was found.
     halted: Mutex<Option<String>>,
+    /// Canonical id of `cfg.folder_id` when it is an alias like `"root"`.
+    resolved_folder_id: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for DriveStore {
@@ -227,7 +267,7 @@ impl std::fmt::Debug for DriveStore {
         f.debug_struct("DriveStore")
             .field("drive_id", &self.cfg.drive_id)
             .field("folder_id", &self.cfg.folder_id)
-            .field("account", &self.account)
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -452,26 +492,41 @@ impl DriveStore {
                 format!("the drive API base: {why}"),
             ))
         })?;
-        let account = ServiceAccount::from_key_file(&cfg.key_file)?;
         let namespace = cfg.identity_namespace.trim().to_ascii_lowercase();
-        if namespace.is_empty() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the remote store's identity namespace is empty",
-            )));
-        }
-        let service_editor = format!("{namespace}:{}", account.email().to_lowercase());
-        if let Some(configured) = cfg.service_editor.as_deref()
-            && !configured.trim().eq_ignore_ascii_case(&service_editor)
-        {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the configured service editor {configured:?} is not the service account \
-                     ({service_editor:?}): the gateway's own writes would count as a person's edits"
-                ),
-            )));
-        }
+        let (auth, service_editor) = match cfg.device_oauth.clone() {
+            Some(provider) => {
+                let editor = cfg
+                    .service_editor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                (DriveAuth::DeviceOAuth(provider), editor)
+            }
+            None => {
+                let account = ServiceAccount::from_key_file(&cfg.key_file)?;
+                if namespace.is_empty() {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "the remote store's identity namespace is empty",
+                    )));
+                }
+                let service_editor = format!("{namespace}:{}", account.email().to_lowercase());
+                if let Some(configured) = cfg.service_editor.as_deref()
+                    && !configured.trim().eq_ignore_ascii_case(&service_editor)
+                {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "the configured service editor {configured:?} is not the service account \
+                             ({service_editor:?}): the gateway's own writes would count as a person's edits"
+                        ),
+                    )));
+                }
+                (DriveAuth::ServiceAccount(account), service_editor)
+            }
+        };
         let http = reqwest::Client::builder()
             .timeout(cfg.request_timeout)
             .connect_timeout(cfg.request_timeout.min(Duration::from_secs(10)))
@@ -483,14 +538,35 @@ impl DriveStore {
                 identity_namespace: namespace,
                 ..cfg
             },
-            account,
+            auth,
             service_editor,
             folders: Mutex::new(HashMap::new()),
             members: tokio::sync::Mutex::new(Members::default()),
             hashes: Mutex::new(HashMap::new()),
             halted: Mutex::new(None),
             folder_names: Mutex::new(HashMap::new()),
+            resolved_folder_id: Mutex::new(None),
         })
+    }
+
+    fn is_my_drive(&self) -> bool {
+        self.cfg.my_drive || self.cfg.drive_id.trim().eq_ignore_ascii_case("me")
+    }
+
+    fn our_editor(&self) -> Option<String> {
+        if self.service_editor.is_empty() {
+            None
+        } else {
+            Some(self.service_editor.clone())
+        }
+    }
+
+    fn with_shared_drive_flags(&self, req: RequestBuilder) -> RequestBuilder {
+        if self.is_my_drive() {
+            req
+        } else {
+            req.query(&[("supportsAllDrives", "true")])
+        }
     }
 
     /// The service account's canonical identity: the editor of every version
@@ -519,16 +595,18 @@ impl DriveStore {
     /// The store cannot be reached, or the account cannot see the drive or
     /// the folder.
     pub async fn probe(&self) -> Result<()> {
-        let drive = self.v3(&format!("drives/{}", self.cfg.drive_id));
-        let reply = self
-            .call(Repeat::Read, |c| c.get(&drive).query(&[("fields", "id")]))
-            .await?;
-        self.ok_or_map(reply, None)?;
+        if !self.is_my_drive() {
+            let drive = self.v3(&format!("drives/{}", self.cfg.drive_id));
+            let reply = self
+                .call(Repeat::Read, |c| c.get(&drive).query(&[("fields", "id")]))
+                .await?;
+            self.ok_or_map(reply, None)?;
+        }
         let meta = self.file_meta(&self.cfg.folder_id).await?;
         let reply = meta.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "the mirrored folder is not visible to the service account",
+                "the mirrored folder is not visible",
             ))
         })?;
         if reply.mime_type != FOLDER_MIME && reply.id != self.cfg.drive_id {
@@ -537,6 +615,7 @@ impl DriveStore {
                 "the mirrored folder id is not a folder",
             )));
         }
+        *self.resolved_folder_id.lock().unwrap() = Some(reply.id);
         Ok(())
     }
 
@@ -592,8 +671,8 @@ impl DriveStore {
         let mut attempt = 0u32;
         let mut signed_in_again = false;
         loop {
-            let token = self.account.token(&self.http).await?;
-            let sent = build(&self.http).bearer_auth(&token).send().await;
+            let token = self.auth.token(&self.http).await?;
+            let sent = build(&self.http).bearer_auth(token.expose()).send().await;
             let (status, retry_after, body) = match sent {
                 Ok(r) => {
                     let status = r.status();
@@ -641,7 +720,7 @@ impl DriveStore {
             let reply = Reply { status, body };
             if status == StatusCode::UNAUTHORIZED && !signed_in_again {
                 signed_in_again = true;
-                self.account.invalidate().await;
+                self.auth.invalidate().await;
                 continue;
             }
             let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
@@ -710,14 +789,18 @@ impl DriveStore {
                 .call(Repeat::Read, |c| {
                     let mut r = c.get(&url).query(&[
                         ("q", q),
-                        ("corpora", "drive"),
-                        ("driveId", self.cfg.drive_id.as_str()),
-                        ("includeItemsFromAllDrives", "true"),
-                        ("supportsAllDrives", "true"),
                         ("orderBy", "createdTime"),
                         ("pageSize", "100"),
                         ("fields", fields.as_str()),
                     ]);
+                    if !self.is_my_drive() {
+                        r = r.query(&[
+                            ("corpora", "drive"),
+                            ("driveId", self.cfg.drive_id.as_str()),
+                            ("includeItemsFromAllDrives", "true"),
+                            ("supportsAllDrives", "true"),
+                        ]);
+                    }
                     if let Some(p) = &page {
                         r = r.query(&[("pageToken", p.as_str())]);
                     }
@@ -746,8 +829,7 @@ impl DriveStore {
         let url = self.v3(&format!("files/{id}"));
         let reply = self
             .call(Repeat::Read, |c| {
-                c.get(&url)
-                    .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)])
+                self.with_shared_drive_flags(c.get(&url).query(&[("fields", FILE_FIELDS)]))
             })
             .await?;
         if reply.status == StatusCode::NOT_FOUND {
@@ -818,17 +900,15 @@ impl DriveStore {
         let url = self.upload("v3", "files");
         let reply = self
             .call(Repeat::Write, |c| {
-                c.post(&url)
-                    .query(&[
-                        ("uploadType", "multipart"),
-                        ("supportsAllDrives", "true"),
-                        ("fields", FILE_FIELDS),
-                    ])
-                    .header(
-                        reqwest::header::CONTENT_TYPE,
-                        format!("multipart/related; boundary={boundary}"),
-                    )
-                    .body(multipart.clone())
+                self.with_shared_drive_flags(
+                    c.post(&url)
+                        .query(&[("uploadType", "multipart"), ("fields", FILE_FIELDS)])
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            format!("multipart/related; boundary={boundary}"),
+                        )
+                        .body(multipart.clone()),
+                )
             })
             .await?;
         let sha256 = sha256_hex(&body);
@@ -859,7 +939,7 @@ impl DriveStore {
             version,
             sha256,
             size: parse_size(made.size.as_deref()),
-            editor: Some(self.service_editor.clone()),
+            editor: self.our_editor(),
         })
     }
 
@@ -903,9 +983,9 @@ impl DriveStore {
                     let body = json!({"name": dir, "parents": [parent], "mimeType": FOLDER_MIME});
                     let reply = self
                         .call(Repeat::Write, |c| {
-                            c.post(&url)
-                                .query(&[("supportsAllDrives", "true"), ("fields", "id")])
-                                .json(&body)
+                            self.with_shared_drive_flags(
+                                c.post(&url).query(&[("fields", "id")]).json(&body),
+                            )
                         })
                         .await?;
                     let made: FileMeta = self.ok_or_map(reply, None)?.json()?;
@@ -963,6 +1043,9 @@ impl DriveStore {
     }
 
     async fn fetch_members(&self) -> Result<HashMap<String, String>> {
+        if self.is_my_drive() {
+            return Ok(HashMap::new());
+        }
         let url = self.v3(&format!("files/{}/permissions", self.cfg.drive_id));
         let mut out = HashMap::new();
         let mut page: Option<String> = None;
@@ -1000,6 +1083,9 @@ impl DriveStore {
     /// The canonical identity of a revision's author, if it names one the
     /// drive knows.
     async fn editor(&self, user: Option<&User>) -> Option<String> {
+        if self.cfg.identity_namespace.is_empty() {
+            return None;
+        }
         let user = user?;
         let address = match user.email_address.as_deref().filter(|a| !a.is_empty()) {
             Some(a) => a.to_owned(),
@@ -1103,10 +1189,10 @@ impl DriveStore {
         let url = self.v2(&format!("files/{}", file.id));
         let reply = self
             .call(Repeat::Read, |c| {
-                c.get(&url).query(&[
-                    ("supportsAllDrives", "true"),
-                    ("fields", "etag,headRevisionId,mimeType,labels/trashed"),
-                ])
+                self.with_shared_drive_flags(
+                    c.get(&url)
+                        .query(&[("fields", "etag,headRevisionId,mimeType,labels/trashed")]),
+                )
             })
             .await?;
         let v: V2File = self.ok_or_map(reply, Some(&file.key))?.json()?;
@@ -1205,11 +1291,12 @@ impl DriveStore {
             let Some(p) = parent else {
                 return Ok(None);
             };
-            if p == self.cfg.folder_id {
+            let resolved = self.resolved_folder_id.lock().unwrap().clone();
+            if p == self.cfg.folder_id || resolved.as_deref() == Some(p.as_str()) {
                 parts.reverse();
                 return Ok(Some(parts.join("/")));
             }
-            if p == self.cfg.drive_id {
+            if !self.is_my_drive() && p == self.cfg.drive_id {
                 return Ok(None);
             }
             let known = self.folder_names.lock().unwrap().get(&p).cloned();
@@ -1284,9 +1371,11 @@ impl DriveStore {
                 let url = self.v3(&format!("files/{made}"));
                 let reply = self
                     .call(Repeat::Write, |c| {
-                        c.patch(&url)
-                            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
-                            .json(&json!({"trashed": true}))
+                        self.with_shared_drive_flags(
+                            c.patch(&url)
+                                .query(&[("fields", "id")])
+                                .json(&json!({"trashed": true})),
+                        )
                     })
                     .await?;
                 self.ok_or_map(reply, Some(path))?;
@@ -1345,15 +1434,16 @@ impl RemoteStore for DriveStore {
             let v = self.v2_at(file, expected).await?;
             let reply = self
                 .call(Repeat::Write, |c| {
-                    c.put(&url)
-                        .query(&[
-                            ("uploadType", "media"),
-                            ("supportsAllDrives", "true"),
-                            ("fields", "etag,headRevisionId,fileSize"),
-                        ])
-                        .header(reqwest::header::IF_MATCH, v.etag.as_str())
-                        .header(reqwest::header::CONTENT_TYPE, FILE_MIME)
-                        .body(body.clone())
+                    self.with_shared_drive_flags(
+                        c.put(&url)
+                            .query(&[
+                                ("uploadType", "media"),
+                                ("fields", "etag,headRevisionId,fileSize"),
+                            ])
+                            .header(reqwest::header::IF_MATCH, v.etag.as_str())
+                            .header(reqwest::header::CONTENT_TYPE, FILE_MIME)
+                            .body(body.clone()),
+                    )
                 })
                 .await?;
             if reply.status == StatusCode::PRECONDITION_FAILED {
@@ -1369,7 +1459,7 @@ impl RemoteStore for DriveStore {
                 version: ours,
                 sha256,
                 size: parse_size(written.file_size.as_deref()),
-                editor: Some(self.service_editor.clone()),
+                editor: self.our_editor(),
             };
             return self.check_after_replace(file, expected, ours).await;
         }
@@ -1424,12 +1514,14 @@ impl RemoteStore for DriveStore {
             let v = self.v2_at(file, expected).await?;
             let reply = self
                 .call(Repeat::Write, |c| {
-                    c.post(&url)
-                        .query(&[("supportsAllDrives", "true"), ("fields", "id")])
-                        .header(reqwest::header::IF_MATCH, v.etag.as_str())
-                        // No body, but a length: the service answers
-                        // `411 Length Required` to a POST without one.
-                        .header(reqwest::header::CONTENT_LENGTH, "0")
+                    self.with_shared_drive_flags(
+                        c.post(&url)
+                            .query(&[("fields", "id")])
+                            .header(reqwest::header::IF_MATCH, v.etag.as_str())
+                            // No body, but a length: the service answers
+                            // `411 Length Required` to a POST without one.
+                            .header(reqwest::header::CONTENT_LENGTH, "0"),
+                    )
                 })
                 .await?;
             if reply.status == StatusCode::PRECONDITION_FAILED {
@@ -1442,17 +1534,26 @@ impl RemoteStore for DriveStore {
     }
 
     fn target(&self) -> String {
-        format!("drive:{}/{}", self.cfg.drive_id, self.cfg.folder_id)
+        if self.is_my_drive() {
+            format!("drive:me/{}", self.cfg.folder_id)
+        } else {
+            format!("drive:{}/{}", self.cfg.drive_id, self.cfg.folder_id)
+        }
     }
 
     async fn change_token(&self) -> Result<String> {
         let url = self.v3("changes/startPageToken");
         let reply = self
             .call(Repeat::Read, |c| {
-                c.get(&url).query(&[
-                    ("driveId", self.cfg.drive_id.as_str()),
-                    ("supportsAllDrives", "true"),
-                ])
+                let r = c.get(&url);
+                if self.is_my_drive() {
+                    r
+                } else {
+                    r.query(&[
+                        ("driveId", self.cfg.drive_id.as_str()),
+                        ("supportsAllDrives", "true"),
+                    ])
+                }
             })
             .await?;
         let v: Value = self.ok_or_map(reply, None)?.json()?;
@@ -1473,15 +1574,20 @@ impl RemoteStore for DriveStore {
         loop {
             let reply = self
                 .call(Repeat::Read, |c| {
-                    c.get(&url).query(&[
+                    let mut r = c.get(&url).query(&[
                         ("pageToken", page.as_str()),
-                        ("driveId", self.cfg.drive_id.as_str()),
-                        ("includeItemsFromAllDrives", "true"),
-                        ("supportsAllDrives", "true"),
                         ("includeRemoved", "true"),
                         ("pageSize", "1000"),
                         ("fields", fields.as_str()),
-                    ])
+                    ]);
+                    if !self.is_my_drive() {
+                        r = r.query(&[
+                            ("driveId", self.cfg.drive_id.as_str()),
+                            ("includeItemsFromAllDrives", "true"),
+                            ("supportsAllDrives", "true"),
+                        ]);
+                    }
+                    r
                 })
                 .await?;
             if matches!(reply.status.as_u16(), 400 | 404 | 410) {
@@ -1590,11 +1696,10 @@ impl RemoteStore for DriveStore {
         let remove = old.join(",");
         let reply = self
             .call(Repeat::Write, |c| {
-                let mut r = c.patch(&url).query(&[
-                    ("supportsAllDrives", "true"),
-                    ("fields", "id"),
-                    ("addParents", parent.as_str()),
-                ]);
+                let mut r = self.with_shared_drive_flags(
+                    c.patch(&url)
+                        .query(&[("fields", "id"), ("addParents", parent.as_str())]),
+                );
                 if !remove.is_empty() && old.iter().all(|p| p != &parent) {
                     r = r.query(&[("removeParents", remove.as_str())]);
                 }

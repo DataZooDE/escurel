@@ -27,6 +27,8 @@ use bytes::Bytes;
 
 use crate::{Key, Result, StoreError};
 
+#[cfg(any(feature = "graph-store", feature = "drive-store"))]
+pub mod device_oauth;
 #[cfg(feature = "drive-store")]
 pub mod drive;
 pub mod fake;
