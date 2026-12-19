@@ -106,6 +106,7 @@ mod mcp_agent_ux;
 mod mcp_ax_round2;
 mod mcp_lifecycle;
 mod mcp_session_tools;
+mod mcp_tool_profile;
 mod mcp_upstream;
 mod meta_skill;
 mod metrics_real;

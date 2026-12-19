@@ -28,7 +28,7 @@ use futures_util::FutureExt;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine as _;
@@ -91,6 +91,7 @@ mod skill_improvement;
 mod tools_read;
 mod tools_write;
 pub(crate) use ingest::{blob_get, ingest, ingest_upload};
+pub use schema::ToolProfile;
 pub(crate) use schema::openapi_document;
 use schema::page_kind_str;
 use tools_admin::*;
@@ -167,6 +168,7 @@ pub struct ToolsCallParams {
 /// body.
 pub async fn mcp(
     State(state): State<crate::server::AppState>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> axum::response::Response {
@@ -249,7 +251,46 @@ pub async fn mcp(
             escurel_obs::attach_run_trace(&span, trace, &request_id);
         }
     }
-    mcp_inner(state, req, auth).instrument(span).await
+    let profile_res =
+        resolve_request_profile(state.mcp_tool_profile, raw_query.as_deref(), &headers);
+    mcp_inner(state, req, auth, profile_res)
+        .instrument(span)
+        .await
+}
+
+/// Resolve the effective MCP [`ToolProfile`] for a request.
+///
+/// Query (`?profile=<name>`) and header (`X-Escurel-Profile: <name>`) overrides
+/// may only **narrow** the server's configured base profile (`ESCUREL_MCP_TOOL_PROFILE`),
+/// never widen it (`Personal < Knowledge < Agent < Full`). Unknown profile names
+/// fail closed with JSON-RPC `-32602 invalid_params`.
+fn resolve_request_profile(
+    base: ToolProfile,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<ToolProfile, JsonRpcError> {
+    let mut effective = base;
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "profile"
+                && !v.trim().is_empty()
+            {
+                let requested = ToolProfile::parse(v).map_err(JsonRpcError::invalid_params)?;
+                effective = effective.min(requested);
+            }
+        }
+    }
+    for hv in headers.get_all("x-escurel-profile") {
+        let s = hv
+            .to_str()
+            .map_err(|_| JsonRpcError::invalid_params("X-Escurel-Profile must be valid ASCII"))?;
+        if !s.trim().is_empty() {
+            let requested = ToolProfile::parse(s).map_err(JsonRpcError::invalid_params)?;
+            effective = effective.min(requested);
+        }
+    }
+    Ok(effective)
 }
 
 /// The run id a caller names in `x-escurel-run-id`: a plain token of at most 64 characters, else
@@ -294,6 +335,7 @@ async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
     auth: Result<Option<escurel_auth::AuthContext>, axum::response::Response>,
+    profile_res: Result<ToolProfile, JsonRpcError>,
 ) -> axum::response::Response {
     tracing::info!(msg = "mcp.request.start", "mcp.request.start");
 
@@ -306,6 +348,11 @@ async fn mcp_inner(
     let auth_ctx = match auth {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
+    };
+
+    let profile = match profile_res {
+        Ok(p) => p,
+        Err(err) => return err.into_response(req.id),
     };
 
     // Dispatch-level tool ALIASES (API review B1): the verb-first
@@ -444,14 +491,17 @@ async fn mcp_inner(
                 resolve_agent(ix.as_deref(), id, issued_at)
                     .await
                     .map(|agent| {
-                        filter_tools_list(schema::tools_list_payload_for(role, service), |name| {
-                            restriction.as_ref().is_none_or(|r| r.contains(name))
-                                && agent.allows_tool(name)
-                        })
+                        filter_tools_list(
+                            schema::tools_list_payload_for(role, service, profile),
+                            |name| {
+                                restriction.as_ref().is_none_or(|r| r.contains(name))
+                                    && agent.allows_tool(name)
+                            },
+                        )
                     })
             }
             None => Ok(filter_tools_list(
-                schema::tools_list_payload_for(role, service),
+                schema::tools_list_payload_for(role, service, profile),
                 |name| {
                     restriction.as_ref().is_none_or(|r| r.contains(name))
                         && (!bridge || crate::bridge_gate::BRIDGE_TOOLS.contains(&name))
@@ -512,6 +562,7 @@ async fn mcp_inner(
                 issued_at,
                 same_person.as_deref(),
                 verified_identities.as_deref(),
+                profile,
                 req.params,
             ))
             .catch_unwind()
@@ -1226,6 +1277,7 @@ async fn dispatch_tools_call(
     issued_at: Option<u64>,
     same_person: Option<&[String]>,
     verified_identities: Option<&[String]>,
+    profile: ToolProfile,
     params: Value,
 ) -> Result<Value, JsonRpcError> {
     let params: ToolsCallParams = serde_json::from_value(params)
@@ -1364,6 +1416,18 @@ async fn dispatch_tools_call(
             data: None,
         }
         .with_code("agent_scope_denied", false));
+    }
+    if profile != ToolProfile::Full && !schema::profile_allows_tool_by_name(profile, &params.name) {
+        return Err(JsonRpcError {
+            code: -32001,
+            message: format!(
+                "tool `{}` is not permitted under MCP profile `{}`",
+                params.name,
+                profile.as_str()
+            ),
+            data: None,
+        }
+        .with_code("profile_restricted", false));
     }
     if schema::admin_scope_tools().contains(params.name.as_str())
         && !schema::service_grants(caller.service, params.name.as_str())

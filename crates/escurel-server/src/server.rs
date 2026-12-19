@@ -375,6 +375,8 @@ pub struct ServerConfig {
     pub demo_dir: Option<std::path::PathBuf>,
     /// Request-body limit of `POST /mcp`, in bytes (`ESCUREL_MCP_MAX_BODY_BYTES`).
     pub mcp_max_body_bytes: usize,
+    /// Default MCP tool profile served on `POST /mcp` (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub mcp_tool_profile: crate::ToolProfile,
     /// Request-body limit of `POST /ingest/upload`, in bytes (`ESCUREL_INGEST_MAX_BODY_BYTES`).
     pub ingest_max_body_bytes: usize,
     /// Opt-in outbound capture webhook URL (`ESCUREL_WEBHOOK_URL`).
@@ -646,6 +648,8 @@ pub(crate) struct AppState {
     pub(crate) operation_slug_secret: Option<String>,
     /// See [`ServerConfig::reader_mode`].
     pub(crate) reader_mode: bool,
+    /// Default MCP tool profile (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub(crate) mcp_tool_profile: crate::ToolProfile,
     /// See [`ServerConfig::lake`].
     pub(crate) lake: Option<LakeConfig>,
     /// See [`ServerConfig::snapshot_keep`].
@@ -832,6 +836,7 @@ pub async fn serve(
         schedule_webhook_secret: config.schedule_webhook_secret.clone(),
         operation_slug_secret: config.operation_slug_secret.clone(),
         reader_mode: config.reader_mode,
+        mcp_tool_profile: config.mcp_tool_profile,
         lake: config.lake.clone(),
         snapshot_keep: config.snapshot_keep,
         last_published_epoch: Arc::clone(&config.last_published_epoch),

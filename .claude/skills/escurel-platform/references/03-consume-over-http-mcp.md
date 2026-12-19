@@ -40,6 +40,14 @@ summary for text-only clients. A refusal answers `isError: true` with `structure
   call), while an admin token sees the whole surface (the total is pinned
   in references/02). Calling an
   admin tool without the role is still refused at dispatch (`-32001`).
+- **Tool profiles (`ESCUREL_MCP_TOOL_PROFILE`, `?profile=`, `X-Escurel-Profile`):**
+  Set `ESCUREL_MCP_TOOL_PROFILE` (`full` \| `agent` \| `knowledge` \| `personal`,
+  default `full`) or pass `POST /mcp?profile=<name>` / `X-Escurel-Profile: <name>`
+  to narrow the advertised and callable tool surface (`personal` = 10 core tools
+  with compact descriptions in < 8 KB; `knowledge` = 15; `agent` = all
+  `scope: "agent"` tools). Per-request overrides may only **narrow**, never
+  widen, the server baseline or caller role; out-of-profile `tools/call`
+  requests fail closed with `-32001` (`profile_restricted`).
 - **Errors:** JSON-RPC error envelope
   (`error: {code, message, data?}`). Branch on `error.data.code`
   (stable strings: `admin_required`, `unknown_session`,

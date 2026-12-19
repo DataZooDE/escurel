@@ -3073,16 +3073,155 @@ fn tool_entry(
     }
 }
 
-/// [`tools_list_payload`] filtered for the caller's role: an agent-role
-/// token sees only `scope: "agent"` entries — the tools it can actually
-/// call. Admin — and verifier-less dev mode (`role: None`, treated as
-/// admin everywhere else) — sees the whole surface.
+/// [`tools_list_payload`] filtered for the caller's role and active MCP
+/// [`ToolProfile`].
+///
+/// An agent-role token sees only `scope: "agent"` entries (plus any
+/// service-role grants); admin / verifier-less dev mode starts from the full
+/// surface. The `profile` can only **narrow** that surface, never widen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ToolProfile {
+    /// Core personal / small-team KB tools (10 tools, compact descriptions, < 8 KB).
+    Personal,
+    /// Knowledge workspace tools (15 tools: Personal + blob/validate/events/query).
+    Knowledge,
+    /// Full agent-callable surface (all `scope: "agent"` tools).
+    Agent,
+    /// Entire MCP surface (all agent + admin tools; default).
+    #[default]
+    Full,
+}
+
+impl ToolProfile {
+    /// Parse a profile name (`full` | `agent` | `knowledge` | `personal`), case-insensitively.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "agent" => Ok(Self::Agent),
+            "knowledge" => Ok(Self::Knowledge),
+            "personal" => Ok(Self::Personal),
+            other => Err(format!(
+                "unknown MCP tool profile `{other}`; expected `full`, `agent`, `knowledge`, or `personal`"
+            )),
+        }
+    }
+
+    /// Canonical lowercase profile name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Knowledge => "knowledge",
+            Self::Agent => "agent",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// The 10 core tools exposed under [`ToolProfile::Personal`].
+pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
+    "list_skills",
+    "list_instances",
+    "search",
+    "resolve",
+    "expand",
+    "neighbours",
+    "update_page",
+    "delete_page",
+    "ingest_upload",
+    "provenance_ancestry",
+];
+
+/// Additional 5 tools exposed under [`ToolProfile::Knowledge`] (15 total).
+pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
+    "fetch_blob",
+    "validate",
+    "capture_event",
+    "list_events",
+    "query_instance",
+];
+
+/// Whether `name` is permitted by `profile` (independent of caller role/ACL).
+pub(crate) fn profile_allows_tool(profile: ToolProfile, name: &str, scope: &str) -> bool {
+    match profile {
+        ToolProfile::Full => true,
+        ToolProfile::Agent => scope == "agent",
+        ToolProfile::Knowledge => {
+            PERSONAL_PROFILE_TOOLS.contains(&name) || KNOWLEDGE_EXTRA_TOOLS.contains(&name)
+        }
+        ToolProfile::Personal => PERSONAL_PROFILE_TOOLS.contains(&name),
+    }
+}
+
+/// Whether `name` is permitted by `profile`, looking up the tool's declared scope.
+pub(crate) fn profile_allows_tool_by_name(profile: ToolProfile, name: &str) -> bool {
+    if profile == ToolProfile::Full {
+        return true;
+    }
+    let scope = if admin_scope_tools().contains(name) {
+        "admin"
+    } else {
+        "agent"
+    };
+    profile_allows_tool(profile, name, scope)
+}
+
+fn personal_description(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "list_skills" => "List knowledge-base types (skills) and their fields.",
+        "list_instances" => {
+            "List pages of a skill, with optional cursor pagination or frontmatter equality filter."
+        }
+        "search" => {
+            "Hybrid vector + full-text search across notes, projects, decisions, people, and documents."
+        }
+        "resolve" => "Resolve a [[skill::id]] wikilink to its target page.",
+        "expand" => "Read a page's frontmatter, body, blocks, and outbound wikilinks.",
+        "neighbours" => "Traverse inbound or outbound wikilinks around a page.",
+        "update_page" => "Create or overwrite a markdown page (pass `page_id` and full `content`).",
+        "delete_page" => "Archive (soft-delete) a markdown page.",
+        "ingest_upload" => {
+            "Upload base64 file bytes (PDF, DOCX, PPTX, XLSX, MD, TXT) to extract and index a document page."
+        }
+        "provenance_ancestry" => {
+            "Trace multi-hop provenance links up/down from a page or check reachability to `to_page`."
+        }
+        _ => return None,
+    })
+}
+
+/// Trim verbose enterprise prose from `personal`-profile entries so the 10-tool
+/// discovery payload stays well under 8 KB (~< 2,000 tokens).
+fn compact_personal_entry(mut entry: Value) -> Value {
+    let Some(name) = entry["name"].as_str().map(str::to_owned) else {
+        return entry;
+    };
+    if let Some(desc) = personal_description(&name) {
+        entry["description"] = json!(desc);
+    }
+    if let Some(props) = entry
+        .pointer_mut("/inputSchema/properties")
+        .and_then(Value::as_object_mut)
+    {
+        for prop in props.values_mut() {
+            if let Some(obj) = prop.as_object_mut() {
+                obj.remove("description");
+            }
+        }
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("outputSchema");
+    }
+    entry
+}
+
 pub(crate) fn tools_list_payload_for(
     role: Option<escurel_auth::Role>,
     service: Option<escurel_auth::ServiceRole>,
+    profile: ToolProfile,
 ) -> Value {
     let payload = tools_list_payload();
-    if !matches!(role, Some(escurel_auth::Role::Agent)) {
+    let is_agent_role = matches!(role, Some(escurel_auth::Role::Agent));
+    if !is_agent_role && profile == ToolProfile::Full {
         return payload;
     }
     let tools: Vec<Value> = payload["tools"]
@@ -3091,10 +3230,17 @@ pub(crate) fn tools_list_payload_for(
         .unwrap_or_default()
         .into_iter()
         .filter(|t| {
-            t["scope"] == json!("agent")
-                || t["name"]
-                    .as_str()
-                    .is_some_and(|n| service_grants(service, n))
+            let scope = t["scope"].as_str().unwrap_or("admin");
+            let name = t["name"].as_str().unwrap_or_default();
+            let role_ok = !is_agent_role || scope == "agent" || service_grants(service, name);
+            role_ok && profile_allows_tool(profile, name, scope)
+        })
+        .map(|t| {
+            if profile == ToolProfile::Personal {
+                compact_personal_entry(t)
+            } else {
+                t
+            }
         })
         .collect();
     json!({ "tools": tools })

@@ -1158,6 +1158,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "request-body limit of `POST /mcp` in bytes; a larger body is refused with 413",
     },
     ConfigKey {
+        name: "ESCUREL_MCP_TOOL_PROFILE",
+        component: "Server",
+        default: "full",
+        doc: "default MCP tool profile served on `POST /mcp`: `full` \\| `agent` \\| `knowledge` \\| `personal`. Per-request `?profile=` or `X-Escurel-Profile` may narrow this profile further, never widen it",
+    },
+    ConfigKey {
         name: "ESCUREL_INGEST_MAX_BODY_BYTES",
         component: "Server",
         default: "16777216 (16 MiB)",

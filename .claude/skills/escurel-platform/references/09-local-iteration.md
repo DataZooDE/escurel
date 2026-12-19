@@ -144,7 +144,9 @@ honest. Also there: `escurel_tool_calls`, `escurel_tool_latency_ms`,
   `ESCUREL_ENDPOINT`, `ESCUREL_TOKEN` (`examples/echo-app/src/lib.rs`).
 - **The server** (`docs/deploy/`, and option C above):
   `ESCUREL_SERVER_DATA_DIR`, `ESCUREL_SERVER_LISTEN_HTTP`, `ESCUREL_CONFIG`,
-  `ESCUREL_TENANT`, `ESCUREL_SEED_DIR`, `ESCUREL_AUTH_*`,
+  `ESCUREL_TENANT`, `ESCUREL_SEED_DIR` (e.g. `examples/personal-kb` or
+  `examples/crm-demo`), `ESCUREL_MCP_TOOL_PROFILE` (`full` \| `agent` \|
+  `knowledge` \| `personal`), `ESCUREL_AUTH_*`,
   `ESCUREL_EMBEDDING_*`, `ESCUREL_STORAGE_*` (`_S3_*` / `_GCS_*` /
   `_DUCKVFS_*`; a `sharepoint://` root adds `_DUCKVFS_SHAREPOINT_*`, see
   `docs/deploy/sharepoint-lanes.md`), `ESCUREL_INDEX_BACKEND` + `ESCUREL_DUCKLAKE_*`. In

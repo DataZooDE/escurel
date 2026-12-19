@@ -910,6 +910,8 @@ pub struct EscurelConfig {
     pub query_timeout_ms: u64,
     /// Request-body limit of `POST /mcp` in bytes. Source: `ESCUREL_MCP_MAX_BODY_BYTES`.
     pub mcp_max_body_bytes: usize,
+    /// Default MCP tool profile served on `POST /mcp` (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub mcp_tool_profile: crate::ToolProfile,
     /// Request-body limit of `POST /ingest/upload` in bytes (the base64 JSON body, so about a
     /// third above the file size). Source: `ESCUREL_INGEST_MAX_BODY_BYTES`.
     pub ingest_max_body_bytes: usize,
@@ -1889,6 +1891,16 @@ impl EscurelConfig {
             }
         };
         let mcp_max_body_bytes = body_limit("ESCUREL_MCP_MAX_BODY_BYTES")?;
+        let mcp_tool_profile = match env.get("ESCUREL_MCP_TOOL_PROFILE") {
+            Some(raw) if !raw.trim().is_empty() => {
+                crate::ToolProfile::parse(&raw).map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_MCP_TOOL_PROFILE",
+                    value: raw,
+                    reason: "expected `full`, `agent`, `knowledge`, or `personal`",
+                })?
+            }
+            _ => crate::ToolProfile::Full,
+        };
         let ingest_max_body_bytes = body_limit("ESCUREL_INGEST_MAX_BODY_BYTES")?;
 
         // --- DuckLake backend / role (PR 6) ---
@@ -2056,6 +2068,7 @@ impl EscurelConfig {
             coarse_candidates,
             query_timeout_ms,
             mcp_max_body_bytes,
+            mcp_tool_profile,
             ingest_max_body_bytes,
             demo_dir,
             seed_dir,
@@ -3945,6 +3958,7 @@ impl EscurelConfig {
             },
             demo_dir: self.demo_dir.clone(),
             mcp_max_body_bytes: self.mcp_max_body_bytes,
+            mcp_tool_profile: self.mcp_tool_profile,
             ingest_max_body_bytes: self.ingest_max_body_bytes,
             webhook_url: self.webhook_url.clone(),
             webhook_secret: self.webhook_secret.clone(),

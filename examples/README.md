@@ -23,3 +23,6 @@ Use these to:
   customer and contact skills. Companion to the
   [skill-based CRM UX brief](../docs/notes/) — see scenario A
   (Hoffmann) for the chain modelled here.
+- [`personal-kb/`](personal-kb/) — a minimal 5-skill starter pack
+  (`note`, `project`, `decision`, `person`, and `document` accepting
+  PDF/DOCX/PPTX/XLSX/MD/TXT) for personal second brains and small teams.

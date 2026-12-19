@@ -196,6 +196,7 @@ escurel-server.
 | `ESCUREL_SQL_VIEW_CAPTURE_TIMEOUT_SECS` | 300 | Budget of one sql_view search-projection capture (a scan of the whole source into the local search cache). Past it the scan is interrupted and rolled back, the view's previous projection stays searchable, and the boot log counts it under `failed`. The post-boot warm-up captures 3 views at once. Whole number of seconds ≥ 1 |
 | `ESCUREL_QUERY_TIMEOUT_MS` | see `escurel_index::DEFAULT_QUERY_TIMEOUT_MS` | per-query wall-clock bound on retrieval queries (#455); `0` disables the bound |
 | `ESCUREL_MCP_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /mcp` in bytes; a larger body is refused with 413 |
+| `ESCUREL_MCP_TOOL_PROFILE` | full | default MCP tool profile served on `POST /mcp`: `full` \\| `agent` \\| `knowledge` \\| `personal`. Per-request `?profile=` or `X-Escurel-Profile` may narrow this profile further, never widen it |
 | `ESCUREL_INGEST_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /ingest/upload` in bytes; the body is base64 JSON, so the file limit is about three quarters of it. The per-tenant `max_blob_bytes` quota still applies after decoding |
 | `ESCUREL_EVENT_ACL` | off | per-event ACL on the event bus: `off` \\| `log` \\| `enforce` |
 | `ESCUREL_TOOLCALL_DETAIL` | summary | what a run's recorded tool calls keep beyond sizes: `summary` (a bounded, redacted summary of each call's arguments and result, readable only by whoever may read the run) \\| `off` (sizes and timing only). An unrecognised value means `off` |
