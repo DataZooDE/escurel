@@ -7,11 +7,11 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::data::{DataRequest, EntityView, ScreenData};
+use crate::data::{DataRequest, EntityView, HealthSnapshot, ScreenData};
 
 /// A view in the navigation stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub enum Screen {
     Inbox,
     Events { instance: String },
     Search { query: String },
+    Conflicts,
 }
 
 impl Screen {
@@ -34,6 +35,7 @@ impl Screen {
             Screen::Inbox => DataRequest::Inbox,
             Screen::Events { instance } => DataRequest::Events(instance.clone()),
             Screen::Search { query } => DataRequest::Search(query.clone()),
+            Screen::Conflicts => DataRequest::Conflicts,
         }
     }
 
@@ -45,6 +47,7 @@ impl Screen {
             Screen::Inbox => "Inbox",
             Screen::Events { .. } => "Events",
             Screen::Search { .. } => "Search",
+            Screen::Conflicts => "Conflicts",
         }
     }
 }
@@ -61,8 +64,18 @@ pub struct App {
     filter: String,
     /// Whether the filter input bar is active.
     filtering: bool,
+    /// Whether the interactive hybrid search input bar is active.
+    searching: bool,
+    /// Query buffer while `searching`.
+    search_query: String,
+    /// Whether the workspace switcher overlay is shown.
+    workspace_picker: bool,
+    /// Highlighted index inside `health.workspaces`.
+    workspace_selected: usize,
     /// Whether the help overlay is shown.
     help: bool,
+    /// Live health/status bar metadata.
+    health: HealthSnapshot,
     /// Status / breadcrumb status message.
     status: String,
     /// Set once the user requests quit.
@@ -84,7 +97,15 @@ impl App {
             selected: 0,
             filter: String::new(),
             filtering: false,
+            searching: false,
+            search_query: String::new(),
+            workspace_picker: false,
+            workspace_selected: 0,
             help: false,
+            health: HealthSnapshot {
+                retrieval_mode: "unknown".to_owned(),
+                ..Default::default()
+            },
             status: String::new(),
             should_quit: false,
         }
@@ -118,6 +139,11 @@ impl App {
     pub fn set_data(&mut self, data: ScreenData) {
         self.selected = 0;
         self.data = data;
+    }
+
+    /// Update the live health/status header bar snapshot.
+    pub fn set_health(&mut self, health: HealthSnapshot) {
+        self.health = health;
     }
 
     /// Set the status / breadcrumb message.
@@ -178,7 +204,13 @@ impl App {
             ScreenData::Search(v) => v
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| matches(&r.page_id) || matches(&r.snippet))
+                .filter(|(_, r)| matches(&r.page_id) || matches(&r.snippet) || matches(&r.skill))
+                .map(|(i, _)| i)
+                .collect(),
+            ScreenData::Conflicts(v) => v
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches(&r.page_id) || matches(&r.skill) || matches(&r.source))
                 .map(|(i, _)| i)
                 .collect(),
             ScreenData::Entity(_) | ScreenData::Empty => Vec::new(),
@@ -205,13 +237,17 @@ impl App {
             ScreenData::Search(v) => v.get(row).map(|r| Screen::Entity {
                 page_id: r.page_id.clone(),
             }),
+            ScreenData::Conflicts(v) => v.get(row).map(|c| Screen::Entity {
+                page_id: c.page_id.clone(),
+            }),
             // Events rows are leaves; the entity detail has its own links.
             ScreenData::Events(_) | ScreenData::Entity(_) | ScreenData::Empty => None,
         }
     }
 
     /// Handle a key event. Returns a [`DataRequest`] when the event loop must
-    /// fetch data (after a drill-in or pop). Pure: no I/O happens here.
+    /// fetch data (after a drill-in, search, conflict view, workspace switch, or pop).
+    /// Pure: no I/O happens here.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<DataRequest> {
         // Help overlay swallows everything except its own dismissal.
         if self.help {
@@ -220,6 +256,65 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
             ) {
                 self.help = false;
+            }
+            return None;
+        }
+
+        // Workspace switcher modal.
+        if self.workspace_picker {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('w') | KeyCode::Char('q') => {
+                    self.workspace_picker = false;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let n = self.health.workspaces.len();
+                    if n > 0 {
+                        self.workspace_selected = (self.workspace_selected + 1).min(n - 1);
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.workspace_selected = self.workspace_selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    self.workspace_picker = false;
+                    if let Some(ws) = self.health.workspaces.get(self.workspace_selected).cloned() {
+                        self.stack = vec![Screen::Skills];
+                        self.selected = 0;
+                        self.filter.clear();
+                        self.data = ScreenData::Empty;
+                        return Some(DataRequest::SwitchWorkspace(ws));
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        // Interactive hybrid search input mode.
+        if self.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    self.searching = false;
+                    self.search_query.clear();
+                }
+                KeyCode::Enter => {
+                    let query = self.search_query.trim().to_owned();
+                    self.searching = false;
+                    self.search_query.clear();
+                    if !query.is_empty() {
+                        if matches!(self.current(), Screen::Search { .. }) {
+                            self.stack.pop();
+                        }
+                        return Some(self.push_and_request(Screen::Search { query }));
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.search_query.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.search_query.push(c);
+                }
+                _ => {}
             }
             return None;
         }
@@ -263,6 +358,28 @@ impl App {
                 self.filter.clear();
                 None
             }
+            KeyCode::Char('s') => {
+                self.searching = true;
+                self.search_query.clear();
+                None
+            }
+            KeyCode::Char('c') => {
+                if matches!(self.current(), Screen::Conflicts) {
+                    Some(DataRequest::Conflicts)
+                } else {
+                    Some(self.push_and_request(Screen::Conflicts))
+                }
+            }
+            KeyCode::Char('w') => {
+                self.workspace_picker = true;
+                self.workspace_selected = self
+                    .health
+                    .active_workspace
+                    .as_deref()
+                    .and_then(|active| self.health.workspaces.iter().position(|w| w == active))
+                    .unwrap_or(0);
+                None
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.move_selection(1);
                 None
@@ -303,25 +420,82 @@ impl App {
 
     // ---- rendering -------------------------------------------------------
 
-    /// Render the whole UI: breadcrumb bar, main area, key-hint bar.
+    /// Render the whole UI: live health header bar, breadcrumb bar, main area, key-hint bar.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1), // health/status header bar
                 Constraint::Length(1), // breadcrumb
                 Constraint::Min(1),    // main
                 Constraint::Length(1), // key bar
             ])
             .split(area);
 
-        self.render_breadcrumb(frame, chunks[0]);
-        self.render_main(frame, chunks[1]);
-        self.render_keybar(frame, chunks[2]);
+        self.render_health_bar(frame, chunks[0]);
+        self.render_breadcrumb(frame, chunks[1]);
+        self.render_main(frame, chunks[2]);
+        self.render_keybar(frame, chunks[3]);
 
+        if self.workspace_picker {
+            self.render_workspace_picker(frame, area);
+        }
         if self.help {
             self.render_help(frame, area);
         }
+    }
+
+    fn render_health_bar(&self, frame: &mut Frame, area: Rect) {
+        let target_label = match &self.health.active_workspace {
+            Some(ws) if !ws.is_empty() => format!("ws:{ws}"),
+            _ if !self.health.endpoint.is_empty() => format!("server:{}", self.health.endpoint),
+            _ => "server:local".to_owned(),
+        };
+        let status_label = if self.health.ready { "UP" } else { "DOWN" };
+        let status_style = if self.health.ready {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        };
+
+        let mode = if self.health.retrieval_mode.is_empty() {
+            "unknown"
+        } else {
+            self.health.retrieval_mode.as_str()
+        };
+        let mode_label = if self.health.embedding_provider.is_empty() {
+            format!("mode:{mode}")
+        } else {
+            format!("mode:{mode} ({})", self.health.embedding_provider)
+        };
+
+        let conflict_label = format!("conflicts:{}", self.health.conflict_count);
+        let conflict_style = if self.health.conflict_count > 0 {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+
+        let spans = vec![
+            Span::styled(
+                format!(" {target_label} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("| "),
+            Span::styled(status_label, status_style),
+            Span::raw(" | "),
+            Span::raw(mode_label),
+            Span::raw(" | "),
+            Span::styled(conflict_label, conflict_style),
+            Span::raw(" "),
+        ];
+        let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::DarkGray));
+        frame.render_widget(p, area);
     }
 
     fn breadcrumb(&self) -> String {
@@ -335,6 +509,7 @@ impl App {
                 Screen::Inbox => "inbox".to_string(),
                 Screen::Events { instance } => format!("events:{instance}"),
                 Screen::Search { query } => format!("search:{query}"),
+                Screen::Conflicts => "conflicts".to_string(),
             })
             .collect();
         crumbs.join(" > ")
@@ -350,12 +525,25 @@ impl App {
     }
 
     fn render_keybar(&self, frame: &mut Frame, area: Rect) {
-        let hints = if self.filtering {
-            "[type to filter]  <Enter> apply  <Esc> cancel"
+        let hints = if self.searching {
+            format!(
+                "[search: {}_]  <Enter> search  <Esc> cancel",
+                self.search_query
+            )
+        } else if self.workspace_picker {
+            "[workspace]  <jk/arrows> select  <Enter> switch  <Esc> cancel".to_owned()
+        } else if self.filtering {
+            "[type to filter]  <Enter> apply  <Esc> cancel".to_owned()
         } else {
             match self.current() {
-                Screen::Entity { .. } => "<Esc/h> back  </> filter  <?> help  <q> quit",
-                _ => "<arrows/jk> move  <Enter> open  <Esc/h> back  </> filter  <?> help  <q> quit",
+                Screen::Entity { .. } => {
+                    "<Esc/h> back  <s> search  <c> conflicts  <w> workspace  <?> help  <q> quit"
+                        .to_owned()
+                }
+                _ => {
+                    "<jk> move  <Enter> open  <Esc/h> back  <s> search  <c> conflicts  <w> workspace  </> filter  <?> help  <q> quit"
+                        .to_owned()
+                }
             }
         };
         let p = Paragraph::new(format!(" {hints} "))
@@ -405,7 +593,12 @@ impl App {
             ScreenData::Search(v) => visible
                 .iter()
                 .filter_map(|&i| v.get(i))
-                .map(|r| format!("{}  - {}", r.page_id, r.snippet))
+                .map(|r| format!("[{}] {}  - {}", r.score, r.page_id, r.snippet))
+                .collect(),
+            ScreenData::Conflicts(v) => visible
+                .iter()
+                .filter_map(|&i| v.get(i))
+                .map(|c| format!("{}  [{}] ({})", c.page_id, c.skill, c.source))
                 .collect(),
             ScreenData::Entity(_) | ScreenData::Empty => Vec::new(),
         }
@@ -509,6 +702,48 @@ impl App {
         frame.render_widget(links, cols[1]);
     }
 
+    fn render_workspace_picker(&self, frame: &mut Frame, area: Rect) {
+        let items: Vec<ListItem> = if self.health.workspaces.is_empty() {
+            vec![ListItem::new("  (no workspaces configured)")]
+        } else {
+            self.health
+                .workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, ws)| {
+                    let active = self.health.active_workspace.as_deref() == Some(ws.as_str());
+                    let marker = if i == self.workspace_selected {
+                        "> "
+                    } else {
+                        "  "
+                    };
+                    let suffix = if active { " (active)" } else { "" };
+                    let style = if i == self.workspace_selected {
+                        Style::default().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(format!("{marker}{ws}{suffix}")).style(style)
+                })
+                .collect()
+        };
+        let w = 44.min(area.width);
+        let h = (items.len() as u16 + 2).clamp(4, 12).min(area.height);
+        let rect = Rect {
+            x: area.x + (area.width.saturating_sub(w)) / 2,
+            y: area.y + (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Switch Workspace "),
+        );
+        frame.render_widget(Clear, rect);
+        frame.render_widget(list, rect);
+    }
+
     fn render_help(&self, frame: &mut Frame, area: Rect) {
         let text = vec![
             Line::from(Span::styled(
@@ -518,12 +753,13 @@ impl App {
             Line::from(""),
             Line::from("  up/k  up        down/j  down"),
             Line::from("  Enter  open     Esc/h  back"),
-            Line::from("  /  filter       ?  toggle help"),
-            Line::from("  q  quit"),
+            Line::from("  s  search       c  conflicts"),
+            Line::from("  w  workspace    /  filter"),
+            Line::from("  ?  toggle help  q  quit"),
         ];
         // Centre a small box.
-        let w = 40.min(area.width);
-        let h = 9.min(area.height);
+        let w = 42.min(area.width);
+        let h = 10.min(area.height);
         let rect = Rect {
             x: area.x + (area.width.saturating_sub(w)) / 2,
             y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -533,5 +769,43 @@ impl App {
         let p = Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" Help "));
         frame.render_widget(Clear, rect);
         frame.render_widget(p, rect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    #[test]
+    fn health_header_renders_workspace_mode_and_conflicts() {
+        let mut app = App::new();
+        app.set_health(HealthSnapshot {
+            endpoint: "http://127.0.0.1:8080/w/personal".to_owned(),
+            active_workspace: Some("personal".to_owned()),
+            ready: true,
+            retrieval_mode: "hybrid".to_owned(),
+            embedding_provider: "openai".to_owned(),
+            conflict_count: 3,
+            workspaces: vec!["personal".to_owned(), "acme-team".to_owned()],
+        });
+
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut first_row = String::new();
+        for x in 0..100 {
+            first_row.push_str(buf[(x, 0)].symbol());
+        }
+        assert!(first_row.contains("ws:personal"), "row0: {first_row}");
+        assert!(first_row.contains("UP"), "row0: {first_row}");
+        assert!(
+            first_row.contains("mode:hybrid (openai)"),
+            "row0: {first_row}"
+        );
+        assert!(first_row.contains("conflicts:3"), "row0: {first_row}");
     }
 }

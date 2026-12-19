@@ -17,7 +17,9 @@ ratatui = "0.29"
 # hand-rolled transport, no direct wire-type dependency beyond the
 # re-exported escurel-types).
 escurel-client = { path = "../escurel-client" }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "io-std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "io-std", "sync"] }
 
 [dev-dependencies]
 escurel-test-support = { path = "../escurel-test-support" }

@@ -9,10 +9,16 @@
 //! responses) so the `App` can hold them across event-loop turns without
 //! lifetime gymnastics.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
 use escurel_client::{
     Client, Edge, ExpandRequest, ListEventsRequest, ListInboxRequest, ListInstancesRequest,
-    ListSkillsRequest, NeighboursRequest, SearchRequest, WikilinkParsed,
+    ListSkillsRequest, NeighboursRequest, SearchRequest, SecretString, WikilinkParsed,
 };
+use serde_json::Value;
+use tokio::sync::RwLock;
 
 /// A request the event loop should fulfil by talking to the gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +33,32 @@ pub enum DataRequest {
     Inbox,
     /// Load the processed events for an instance page id.
     Events(String),
-    /// Run a full-text search for `query`.
+    /// Run a hybrid search for `query`.
     Search(String),
+    /// List surfaced conflict pages (`.conflict-` in slug/path or `/readyz` watch conflicts).
+    Conflicts,
+    /// Switch active workspace and reload the Skills list.
+    SwitchWorkspace(String),
+}
+
+/// Configured workspace target for multi-workspace switching.
+#[derive(Debug, Clone)]
+pub struct WorkspaceTarget {
+    pub name: String,
+    pub endpoint: String,
+    pub token: SecretString,
+}
+
+/// Live health and status snapshot shown in the TUI header bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthSnapshot {
+    pub endpoint: String,
+    pub active_workspace: Option<String>,
+    pub ready: bool,
+    pub retrieval_mode: String,
+    pub embedding_provider: String,
+    pub conflict_count: usize,
+    pub workspaces: Vec<String>,
 }
 
 /// One skill row.
@@ -88,6 +118,15 @@ pub struct SearchRow {
     pub page_id: String,
     pub skill: String,
     pub snippet: String,
+    pub score: String,
+}
+
+/// A surfaced sync conflict entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictRow {
+    pub page_id: String,
+    pub skill: String,
+    pub source: String,
 }
 
 /// The payload loaded for the focused screen.
@@ -99,6 +138,7 @@ pub enum ScreenData {
     Inbox(Vec<EventRow>),
     Events(Vec<EventRow>),
     Search(Vec<SearchRow>),
+    Conflicts(Vec<ConflictRow>),
     Empty,
 }
 
@@ -111,6 +151,7 @@ impl ScreenData {
             ScreenData::Inbox(v) => v.len(),
             ScreenData::Events(v) => v.len(),
             ScreenData::Search(v) => v.len(),
+            ScreenData::Conflicts(v) => v.len(),
             ScreenData::Entity(_) | ScreenData::Empty => 0,
         }
     }
@@ -136,31 +177,245 @@ fn wikilink_target(w: &WikilinkParsed) -> String {
     s
 }
 
+/// Split `http://host:port/w/<ws>` into `(gateway_root, Some(ws))`, or return
+/// `(trimmed_endpoint, None)` when there is no `/w/<ws>` suffix.
+fn split_workspace_endpoint(endpoint: &str) -> (String, Option<String>) {
+    let trimmed = endpoint.trim_end_matches('/');
+    if let Some((root, ws)) = trimmed.rsplit_once("/w/")
+        && !ws.is_empty()
+        && !ws.contains('/')
+    {
+        return (root.to_owned(), Some(ws.to_owned()));
+    }
+    (trimmed.to_owned(), None)
+}
+
+struct DataSourceInner {
+    client: Client,
+    endpoint: String,
+    gateway_root: String,
+    token: SecretString,
+    active_workspace: Option<String>,
+    workspace_order: Vec<String>,
+    workspace_targets: BTreeMap<String, WorkspaceTarget>,
+    http: reqwest::Client,
+    health: HealthSnapshot,
+}
+
 /// Wraps the typed gateway [`Client`] and turns [`DataRequest`]s into
 /// [`ScreenData`]. Entity expansion additionally pulls backlinks via
-/// [`Client::neighbours`].
+/// [`Client::neighbours`], and `/readyz` + conflict scans feed [`HealthSnapshot`].
 pub struct DataSource {
-    client: Client,
+    initial_client: Client,
+    inner: Arc<RwLock<DataSourceInner>>,
 }
 
 impl DataSource {
     /// Build a data source over an existing connected client.
     pub fn new(client: Client) -> Self {
-        Self { client }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let inner = DataSourceInner {
+            client: client.clone(),
+            endpoint: String::new(),
+            gateway_root: String::new(),
+            token: SecretString::from(String::new()),
+            active_workspace: None,
+            workspace_order: Vec::new(),
+            workspace_targets: BTreeMap::new(),
+            http,
+            health: HealthSnapshot {
+                retrieval_mode: "unknown".to_owned(),
+                ..Default::default()
+            },
+        };
+        Self {
+            initial_client: client,
+            inner: Arc::new(RwLock::new(inner)),
+        }
     }
 
-    /// Connect to the gateway and build a data source.
-    pub async fn connect(
-        endpoint: &str,
-        token: escurel_client::SecretString,
+    /// Connect to the gateway at `endpoint` and build a data source.
+    pub async fn connect(endpoint: &str, token: SecretString) -> anyhow::Result<Self> {
+        let client = Client::connect(endpoint, token.clone()).await?;
+        let (gateway_root, active_workspace) = split_workspace_endpoint(endpoint);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let mut workspace_targets = BTreeMap::new();
+        let mut workspace_order = Vec::new();
+        if let Some(ws) = active_workspace.as_ref() {
+            workspace_order.push(ws.clone());
+            workspace_targets.insert(
+                ws.clone(),
+                WorkspaceTarget {
+                    name: ws.clone(),
+                    endpoint: endpoint.trim_end_matches('/').to_owned(),
+                    token: token.clone(),
+                },
+            );
+        }
+        let inner = DataSourceInner {
+            client: client.clone(),
+            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            gateway_root,
+            token,
+            active_workspace: active_workspace.clone(),
+            workspace_order,
+            workspace_targets,
+            http,
+            health: HealthSnapshot {
+                endpoint: endpoint.trim_end_matches('/').to_owned(),
+                active_workspace,
+                ready: false,
+                retrieval_mode: "unknown".to_owned(),
+                embedding_provider: String::new(),
+                conflict_count: 0,
+                workspaces: Vec::new(),
+            },
+        };
+        let ds = Self {
+            initial_client: client,
+            inner: Arc::new(RwLock::new(inner)),
+        };
+        let _ = ds.refresh_health().await;
+        Ok(ds)
+    }
+
+    /// Connect with an explicit list of named workspace targets (e.g. from local
+    /// `config.toml` or multi-instance tests), activating `default_workspace`.
+    pub async fn connect_workspaces(
+        targets: Vec<WorkspaceTarget>,
+        default_workspace: &str,
     ) -> anyhow::Result<Self> {
-        let client = Client::connect(endpoint, token).await?;
-        Ok(Self::new(client))
+        let mut map = BTreeMap::new();
+        let mut workspace_order = Vec::with_capacity(targets.len());
+        for t in targets {
+            if !map.contains_key(&t.name) {
+                workspace_order.push(t.name.clone());
+            }
+            map.insert(t.name.clone(), t);
+        }
+        let active = map
+            .get(default_workspace)
+            .or_else(|| map.values().next())
+            .ok_or_else(|| anyhow::anyhow!("at least one workspace target is required"))?
+            .clone();
+        let client = Client::connect(&active.endpoint, active.token.clone()).await?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let workspaces = workspace_order.clone();
+        let inner = DataSourceInner {
+            client: client.clone(),
+            endpoint: active.endpoint.trim_end_matches('/').to_owned(),
+            gateway_root: active.endpoint.trim_end_matches('/').to_owned(),
+            token: active.token,
+            active_workspace: Some(active.name.clone()),
+            workspace_order,
+            workspace_targets: map,
+            http,
+            health: HealthSnapshot {
+                endpoint: active.endpoint.trim_end_matches('/').to_owned(),
+                active_workspace: Some(active.name),
+                ready: false,
+                retrieval_mode: "unknown".to_owned(),
+                embedding_provider: String::new(),
+                conflict_count: 0,
+                workspaces,
+            },
+        };
+        let ds = Self {
+            initial_client: client,
+            inner: Arc::new(RwLock::new(inner)),
+        };
+        let _ = ds.refresh_health().await;
+        Ok(ds)
     }
 
-    /// Borrow the underlying client (e.g. to capture events in tests).
+    /// Borrow the initial client (e.g. to capture events in tests).
     pub fn client(&self) -> &Client {
-        &self.client
+        &self.initial_client
+    }
+
+    /// Return the latest cached [`HealthSnapshot`].
+    pub async fn health(&self) -> HealthSnapshot {
+        self.inner.read().await.health.clone()
+    }
+
+    /// Probe `/readyz`, discover configured workspaces (when talking to a local
+    /// multi-workspace gateway), and recount `.conflict-` pages.
+    pub async fn refresh_health(&self) -> anyhow::Result<HealthSnapshot> {
+        let (client, endpoint, gateway_root, token, active_ws, mut order, mut targets, http) = {
+            let guard = self.inner.read().await;
+            (
+                guard.client.clone(),
+                guard.endpoint.clone(),
+                guard.gateway_root.clone(),
+                guard.token.clone(),
+                guard.active_workspace.clone(),
+                guard.workspace_order.clone(),
+                guard.workspace_targets.clone(),
+                guard.http.clone(),
+            )
+        };
+
+        if endpoint.is_empty() {
+            return Ok(self.health().await);
+        }
+
+        let readyz_body = fetch_readyz_json(&http, &endpoint).await;
+        let root_readyz_body = if gateway_root != endpoint && !gateway_root.is_empty() {
+            fetch_readyz_json(&http, &gateway_root).await
+        } else {
+            readyz_body.clone()
+        };
+
+        if let Some(root) = root_readyz_body.as_ref()
+            && let Some(ws_obj) = root.get("workspaces").and_then(Value::as_object)
+        {
+            for ws_name in ws_obj.keys() {
+                if !targets.contains_key(ws_name) {
+                    order.push(ws_name.clone());
+                    targets.insert(
+                        ws_name.clone(),
+                        WorkspaceTarget {
+                            name: ws_name.clone(),
+                            endpoint: format!("{gateway_root}/w/{ws_name}"),
+                            token: token.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let (ready, retrieval_mode, embedding_provider, inferred_ws, watch_conflicts) =
+            parse_readyz_info(readyz_body.as_ref());
+        let resolved_ws = active_ws.or(inferred_ws);
+        let conflicts = scan_conflicts(&client, &watch_conflicts)
+            .await
+            .unwrap_or_default();
+        let workspaces = order.clone();
+
+        let snapshot = HealthSnapshot {
+            endpoint,
+            active_workspace: resolved_ws,
+            ready,
+            retrieval_mode,
+            embedding_provider,
+            conflict_count: conflicts.len(),
+            workspaces,
+        };
+
+        let mut guard = self.inner.write().await;
+        guard.workspace_order = order;
+        guard.workspace_targets = targets;
+        guard.health = snapshot.clone();
+        Ok(snapshot)
     }
 
     /// Fulfil a [`DataRequest`] by calling the gateway.
@@ -172,14 +427,45 @@ impl DataSource {
             DataRequest::Inbox => self.inbox().await,
             DataRequest::Events(instance) => self.events(instance).await,
             DataRequest::Search(query) => self.search(query).await,
+            DataRequest::Conflicts => self.conflicts().await,
+            DataRequest::SwitchWorkspace(name) => self.switch_workspace(name).await,
         }
     }
 
+    async fn current_client(&self) -> Client {
+        self.inner.read().await.client.clone()
+    }
+
+    async fn switch_workspace(&self, name: &str) -> anyhow::Result<ScreenData> {
+        let target = {
+            let guard = self.inner.read().await;
+            guard
+                .workspace_targets
+                .get(name)
+                .cloned()
+                .or_else(|| {
+                    (!guard.gateway_root.is_empty()).then(|| WorkspaceTarget {
+                        name: name.to_owned(),
+                        endpoint: format!("{}/w/{name}", guard.gateway_root),
+                        token: guard.token.clone(),
+                    })
+                })
+                .ok_or_else(|| anyhow::anyhow!("unknown workspace `{name}`"))?
+        };
+        let new_client = Client::connect(&target.endpoint, target.token.clone()).await?;
+        {
+            let mut guard = self.inner.write().await;
+            guard.client = new_client;
+            guard.endpoint = target.endpoint.trim_end_matches('/').to_owned();
+            guard.active_workspace = Some(target.name);
+        }
+        let _ = self.refresh_health().await;
+        self.skills().await
+    }
+
     async fn skills(&self) -> anyhow::Result<ScreenData> {
-        let resp = self
-            .client
-            .list_skills(ListSkillsRequest::default())
-            .await?;
+        let client = self.current_client().await;
+        let resp = client.list_skills(ListSkillsRequest::default()).await?;
         let rows = resp
             .skills
             .into_iter()
@@ -193,8 +479,8 @@ impl DataSource {
     }
 
     async fn instances(&self, skill: &str) -> anyhow::Result<ScreenData> {
-        let resp = self
-            .client
+        let client = self.current_client().await;
+        let resp = client
             .list_instances(ListInstancesRequest {
                 skill: skill.to_string(),
                 ..Default::default()
@@ -213,16 +499,13 @@ impl DataSource {
     }
 
     async fn entity(&self, page_id: &str) -> anyhow::Result<ScreenData> {
-        let resp = self
-            .client
+        let client = self.current_client().await;
+        let resp = client
             .expand(ExpandRequest {
                 page_id: page_id.to_string(),
                 ..Default::default()
             })
             .await?;
-        // PageRef has no human title field; use the slug as the label and fall
-        // back to the page id. The rendered body (`# Acme Corp`) carries the
-        // display name itself.
         let (resolved_page_id, title) = match resp.page {
             Some(p) if !p.slug.is_empty() => (p.page_id, p.slug),
             Some(p) => {
@@ -238,10 +521,7 @@ impl DataSource {
                 target: wikilink_target(w),
             })
             .collect();
-        // Backlinks come from the neighbours RPC (direction "in"); tolerate
-        // failure so the entity still renders if the graph lookup errors.
-        let backlinks = match self
-            .client
+        let backlinks = match client
             .neighbours(NeighboursRequest {
                 page_id: resolved_page_id.clone(),
                 direction: "in".to_string(),
@@ -259,8 +539,6 @@ impl DataSource {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        // The wire frontmatter is a real JSON value now; render it back
-        // to a compact JSON string for the entity's frontmatter pane.
         let frontmatter_json = if resp.frontmatter.is_null() {
             String::new()
         } else {
@@ -277,15 +555,16 @@ impl DataSource {
     }
 
     async fn inbox(&self) -> anyhow::Result<ScreenData> {
-        let resp = self.client.list_inbox(ListInboxRequest::default()).await?;
+        let client = self.current_client().await;
+        let resp = client.list_inbox(ListInboxRequest::default()).await?;
         Ok(ScreenData::Inbox(
             resp.events.into_iter().map(event_row).collect(),
         ))
     }
 
     async fn events(&self, instance: &str) -> anyhow::Result<ScreenData> {
-        let resp = self
-            .client
+        let client = self.current_client().await;
+        let resp = client
             .list_events(ListEventsRequest {
                 instance_page_id: instance.to_string(),
                 ..Default::default()
@@ -297,8 +576,8 @@ impl DataSource {
     }
 
     async fn search(&self, query: &str) -> anyhow::Result<ScreenData> {
-        let resp = self
-            .client
+        let client = self.current_client().await;
+        let resp = client
             .search(SearchRequest {
                 q: query.to_string(),
                 ..Default::default()
@@ -311,10 +590,141 @@ impl DataSource {
                 page_id: h.page_id,
                 skill: h.skill,
                 snippet: h.snippet,
+                score: format!("{:.2}", h.score),
             })
             .collect();
         Ok(ScreenData::Search(rows))
     }
+
+    async fn conflicts(&self) -> anyhow::Result<ScreenData> {
+        let (client, endpoint, http) = {
+            let guard = self.inner.read().await;
+            (
+                guard.client.clone(),
+                guard.endpoint.clone(),
+                guard.http.clone(),
+            )
+        };
+        let readyz_body = if endpoint.is_empty() {
+            None
+        } else {
+            fetch_readyz_json(&http, &endpoint).await
+        };
+        let (_, _, _, _, watch_conflicts) = parse_readyz_info(readyz_body.as_ref());
+        let rows = scan_conflicts(&client, &watch_conflicts).await?;
+        self.inner.write().await.health.conflict_count = rows.len();
+        Ok(ScreenData::Conflicts(rows))
+    }
+}
+
+async fn fetch_readyz_json(http: &reqwest::Client, endpoint: &str) -> Option<Value> {
+    let url = format!("{}/readyz", endpoint.trim_end_matches('/'));
+    let resp = http.get(&url).send().await.ok()?;
+    resp.json::<Value>().await.ok()
+}
+
+/// Extract `(ready, retrieval_mode, embedding_provider, workspace, watch_conflicts)` from `/readyz`.
+fn parse_readyz_info(body: Option<&Value>) -> (bool, String, String, Option<String>, Vec<String>) {
+    let Some(b) = body else {
+        return (false, "unknown".to_owned(), String::new(), None, Vec::new());
+    };
+    let ready = b.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let components = b.get("components");
+    let semantic = components
+        .and_then(|c| c.get("semantic_search"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let retrieval_mode = if semantic {
+        "hybrid".to_owned()
+    } else {
+        "fts_only".to_owned()
+    };
+    let embedding_provider = components
+        .and_then(|c| c.get("embedding_provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let workspace = b
+        .get("workspace")
+        .and_then(Value::as_str)
+        .or_else(|| b.get("default_workspace").and_then(Value::as_str))
+        .map(str::to_owned);
+
+    let mut watch_conflicts = Vec::new();
+    let conflicts_val = b.get("watch").and_then(|w| w.get("conflicts")).or_else(|| {
+        components
+            .and_then(|c| c.get("watch"))
+            .and_then(|w| w.get("conflicts"))
+    });
+    if let Some(arr) = conflicts_val.and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                watch_conflicts.push(s.to_owned());
+            } else if let Some(s) = item
+                .get("page_id")
+                .or_else(|| item.get("path"))
+                .and_then(Value::as_str)
+            {
+                watch_conflicts.push(s.to_owned());
+            }
+        }
+    }
+
+    (
+        ready,
+        retrieval_mode,
+        embedding_provider,
+        workspace,
+        watch_conflicts,
+    )
+}
+
+async fn scan_conflicts(
+    client: &Client,
+    watch_conflicts: &[String],
+) -> anyhow::Result<Vec<ConflictRow>> {
+    let skills = client.list_skills(ListSkillsRequest::default()).await?;
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for skill in skills.skills {
+        let mut cursor = String::new();
+        loop {
+            let resp = client
+                .list_instances(ListInstancesRequest {
+                    skill: skill.id.clone(),
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            for inst in resp.instances {
+                if inst.page_id.contains(".conflict-") && seen.insert(inst.page_id.clone()) {
+                    rows.push(ConflictRow {
+                        page_id: inst.page_id,
+                        skill: inst.skill,
+                        source: "index".to_owned(),
+                    });
+                }
+            }
+            match resp.next_cursor.filter(|c| !c.is_empty()) {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+    }
+
+    for path in watch_conflicts {
+        if seen.insert(path.clone()) {
+            rows.push(ConflictRow {
+                page_id: path.clone(),
+                skill: "watch".to_owned(),
+                source: "watch".to_owned(),
+            });
+        }
+    }
+
+    rows.sort_by(|a, b| a.page_id.cmp(&b.page_id));
+    Ok(rows)
 }
 
 fn event_row(e: escurel_client::Event) -> EventRow {
@@ -324,5 +734,58 @@ fn event_row(e: escurel_client::Event) -> EventRow {
         label_skill: e.label_skill,
         instance_page_id: e.instance_page_id,
         status: e.status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn split_workspace_endpoint_handles_root_and_workspace_urls() {
+        assert_eq!(
+            split_workspace_endpoint("http://127.0.0.1:8080/w/personal/"),
+            (
+                "http://127.0.0.1:8080".to_owned(),
+                Some("personal".to_owned())
+            )
+        );
+        assert_eq!(
+            split_workspace_endpoint("http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn parse_readyz_extracts_hybrid_vs_fts_only_and_watch_conflicts() {
+        let fts_body = json!({
+            "ready": true,
+            "workspace": "personal",
+            "components": {
+                "semantic_search": false,
+                "embedding_provider": "zero"
+            },
+            "watch": {
+                "conflicts": ["notes/plan.conflict-mbp-2026.md"]
+            }
+        });
+        let (ready, mode, provider, ws, conflicts) = parse_readyz_info(Some(&fts_body));
+        assert!(ready);
+        assert_eq!(mode, "fts_only");
+        assert_eq!(provider, "zero");
+        assert_eq!(ws.as_deref(), Some("personal"));
+        assert_eq!(conflicts, vec!["notes/plan.conflict-mbp-2026.md"]);
+
+        let hybrid_body = json!({
+            "ready": true,
+            "components": {
+                "semantic_search": true,
+                "embedding_provider": "openai"
+            }
+        });
+        let (_, mode, provider, _, _) = parse_readyz_info(Some(&hybrid_body));
+        assert_eq!(mode, "hybrid");
+        assert_eq!(provider, "openai");
     }
 }
