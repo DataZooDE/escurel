@@ -293,7 +293,7 @@ async fn handle_socket(
                 }
                 search_epoch = epoch;
                 let (sub_id, args) = search_sub.as_ref().expect("arm gated");
-                match crate::mcp::ws_search(&indexer, caller.acl(), args.clone()).await {
+                match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
                         let mut frame = json!({
                             "type": "search_event",
@@ -694,7 +694,7 @@ async fn handle_socket(
                 };
                 let indexer = handle.current();
                 search_epoch = indexer.mutation_epoch();
-                match crate::mcp::ws_search(&indexer, caller.acl(), args.clone()).await {
+                match crate::mcp::ws_search(&state, &indexer, caller.acl(), args.clone()).await {
                     Ok(result) => {
                         let mut ack = json!({
                             "type": "search_event",

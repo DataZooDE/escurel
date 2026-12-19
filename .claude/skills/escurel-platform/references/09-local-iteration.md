@@ -62,12 +62,12 @@ Leaving `ESCUREL_AUTH_OIDC_ISSUER` unset runs the gateway **unauthenticated**
 
 Three traps worth knowing up front:
 
-- **`ESCUREL_EMBEDDING_PROVIDER=zero` disables retrieval, silently.** Every
-  vector is identical, so `search` ranking is meaningless and nothing is
-  findable *by meaning* — pages still write, `list_instances` still works,
-  and only search is dead, which is the last thing you look at. Fine for a
-  keyless first boot (`/readyz` reports `semantic_search_disabled` and
-  `components.embedding_provider: "zero"`); set `gemini`
+- **`ESCUREL_EMBEDDING_PROVIDER=zero` runs clean FTS-only fallback (no semantic search).**
+  The vector RRF arm is skipped completely (pure BM25 lexical ranking with
+  zero constant-vector pollution), and `search` surfaces
+  `retrieval_mode: "fts_only"` (vs `"hybrid"` when a real embedder is active).
+  Fine for a keyless first boot (`/readyz` reports `semantic_search_disabled`
+  and `components.embedding_provider: "zero"`); set `gemini`
   (+ `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY`), `openai`
   (+ `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` or `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`,
   default `text-embedding-3-small`), `openrouter`

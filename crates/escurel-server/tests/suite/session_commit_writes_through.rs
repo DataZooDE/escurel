@@ -69,6 +69,7 @@ async fn start() -> Harness {
         ),
         config_overrides: ConfigOverrides {
             crdt_backend: Some(crdt_backend),
+            fts_refresh: Some(std::time::Duration::from_secs(30)),
             ..Default::default()
         },
     })

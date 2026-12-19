@@ -2787,7 +2787,8 @@ fn output_schema_for(name: &str) -> Option<Value> {
         "validate" => obj(json!({ "issues": { "type": "array" } })),
         "search" => obj(json!({
             "hits": { "type": "array" },
-            "granularity": { "type": "string" }
+            "granularity": { "type": "string" },
+            "retrieval_mode": { "type": "string", "enum": ["hybrid", "fts_only"] }
         })),
         "list_skills" => obj(json!({ "skills": { "type": "array" } })),
         "whoami" => obj(json!({

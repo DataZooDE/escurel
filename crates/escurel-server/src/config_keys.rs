@@ -1347,7 +1347,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_INDEX_HNSW",
         component: "Server",
         default: "false",
-        doc: "build the `vss` HNSW indexes (`true`/`1`/`yes`/`on`); off by default (large, slow to rebuild)",
+        doc: "deprecated: `vss` HNSW was replaced by DuckIR (`ESCUREL_INDEX_VECTOR`); logs a boot deprecation warning if set",
+    },
+    ConfigKey {
+        name: "ESCUREL_INDEX_VECTOR",
+        component: "Server",
+        default: "`duckir`",
+        doc: "vector index backend on `blocks` and `chat_messages` (`duckir` | `none`); DuckIR (`DUCKIR_VSS`) is enabled by default with transactional persistence and predicate pushdown",
     },
     ConfigKey {
         name: "ESCUREL_INDEX_EXTENSIONS",

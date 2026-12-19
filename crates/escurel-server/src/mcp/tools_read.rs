@@ -2077,6 +2077,7 @@ pub(crate) async fn tool_search(
     let mut result = json!({
         "hits": out,
         "granularity": granularity.as_str(),
+        "retrieval_mode": indexer.retrieval_mode().as_str(),
     });
     // Skills whose rows live in a REST/MCP source are not searched (the source is not ours to scan).
     // Say so: silent emptiness reads as "no such record".

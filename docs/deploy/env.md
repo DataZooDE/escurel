@@ -226,7 +226,8 @@ escurel-server.
 | `ESCUREL_AUTH_GROUPS_CLAIM` | `roles` | JWT claim listing the caller's groups |
 | `ESCUREL_AUTH_IDENTITIES_CLAIM` | `verified_identities` | JWT claim carrying the caller's verified identities in the remote store (an array of at most 32 ids `<namespace>:<value>`, compared in canonical form; malformed is an invalid token, an entry that is not an identity drops the claim, a machine token never carries it). Asserted by the primary issuer and the issuers listed in `ESCUREL_AUTH_IDENTITIES_ISSUERS`. Accepting a store proposal needs one in `ESCUREL_MIRROR_IDENTITY_NAMESPACE`, and none may be an editor of the edit. A claim the gateway reads for something else (`sub`, `roles`, `same_person`, the tenant or groups claim, ...) is refused at start |
 | `ESCUREL_AUTH_IDENTITIES_ISSUERS` | — | comma-separated additional trusted issuers (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) that may assert the verified-identities claim; the primary issuer always may, any other issuer's claim is ignored. Naming an issuer that is not trusted is refused at start |
-| `ESCUREL_INDEX_HNSW` | false | build the `vss` HNSW indexes (`true`/`1`/`yes`/`on`); off by default (large, slow to rebuild) |
+| `ESCUREL_INDEX_HNSW` | false | deprecated: `vss` HNSW was replaced by DuckIR (`ESCUREL_INDEX_VECTOR`); logs a boot deprecation warning if set |
+| `ESCUREL_INDEX_VECTOR` | `duckir` | vector index backend on `blocks` and `chat_messages` (`duckir` \| `none`); DuckIR (`DUCKIR_VSS`) is enabled by default with transactional persistence and predicate pushdown |
 | `ESCUREL_INDEX_EXTENSIONS` | — | comma-separated absolute paths of pre-built `.duckdb_extension` files to `LOAD` (the image bakes them) |
 
 ## Server / Runner

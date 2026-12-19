@@ -633,6 +633,7 @@ pub(crate) struct AppState {
     pub(crate) emit_edit_events: bool,
     pub(crate) run_progress_keep: usize,
     pub(crate) run_transcript_retention: Option<std::time::Duration>,
+    pub(crate) fts_refresh_enabled: bool,
     pub(crate) crdt_backend: Option<Arc<dyn CrdtBackend>>,
     /// #246 follow-up: serializes the whole optimistic-concurrency
     /// section of `update_page` (head-version read → staleness check /
@@ -835,6 +836,7 @@ pub(crate) async fn build_app_state(
         emit_edit_events: config.emit_edit_events,
         run_progress_keep: config.run_progress_keep,
         run_transcript_retention: config.run_transcript_retention,
+        fts_refresh_enabled: config.fts_refresh.is_some(),
         tenant_store: config.tenant_store.clone(),
         crdt_backend: config.crdt_backend.clone(),
         update_page_gate: Arc::new(tokio::sync::Mutex::new(())),

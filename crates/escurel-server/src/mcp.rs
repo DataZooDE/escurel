@@ -108,10 +108,16 @@ pub(crate) use tools_write::{chat_message_to_json, event_to_json};
 /// ACL-fused hybrid search, errors flattened to their message (the
 /// JSON-RPC envelope is an HTTP concern).
 pub(crate) async fn ws_search(
+    state: &AppState,
     indexer: &escurel_index::Indexer,
     caller: escurel_index::acl::AclCaller<'_>,
     args: Value,
 ) -> Result<Value, String> {
+    if state.fts_refresh_enabled
+        && indexer.retrieval_mode() == escurel_index::RetrievalMode::FtsOnly
+    {
+        let _ = indexer.refresh_fts_if_stale().await;
+    }
     tools_read::tool_search(indexer, caller, args)
         .await
         .map_err(|e| e.message)
@@ -1628,7 +1634,14 @@ async fn dispatch_tools_call(
         "neighbours" => tool_neighbours(indexer, caller, params.arguments).await,
         "provenance_ancestry" => tool_provenance_ancestry(indexer, caller, params.arguments).await,
         "provenance_report" => tool_provenance_report(indexer, caller, params.arguments).await,
-        "search" => tool_search(indexer, caller, params.arguments).await,
+        "search" => {
+            if state.fts_refresh_enabled
+                && indexer.retrieval_mode() == escurel_index::RetrievalMode::FtsOnly
+            {
+                let _ = indexer.refresh_fts_if_stale().await;
+            }
+            tool_search(indexer, caller, params.arguments).await
+        }
         // A parameterized read over ONE sql_view instance's view — an
         // agent-surface tool: the per-instance ACL gates the target instance
         // (the data), so it is not admin-gated (issue #205). The legacy
