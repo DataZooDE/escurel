@@ -10,28 +10,35 @@
 //! - Single-instance advisory `server.lock` storing `{pid, url, workspaces, started_at}`;
 //! - Multi-workspace HTTP/WS router (`/w/<name>/mcp`, `/w/<name>/readyz`,
 //!   `/w/<name>/ingest/upload`, `/w/<name>/ingest`, `/w/<name>/blob/*`,
-//!   `/w/<name>/ws`, plus root default-workspace aliases).
+//!   `/w/<name>/ws`, plus root default-workspace aliases and loopback `POST /shutdown`).
 
-use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, RawQuery, State, WebSocketUpgrade};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Path as AxumPath, RawQuery, State, WebSocketUpgrade,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use escurel_index::embedding_space::EmbeddingSpaceOutcome;
+pub use escurel_local::{
+    DEFAULT_LOCAL_LISTEN_HTTP, LocalBearerToken, LocalInstanceLock, ServerLockInfo, TargetOs,
+    paths_overlap,
+};
+use escurel_local::{EnvLookup, LockError, TokenError, WorkspaceLayout};
 use escurel_obs::{Metrics, TelemetryGuard};
-use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -45,15 +52,15 @@ use crate::server::{
 };
 use crate::session::DEFAULT_IDLE_TTL;
 
-/// Default HTTP bind address when `ESCUREL_MODE=local`.
-pub const DEFAULT_LOCAL_LISTEN_HTTP: &str = "127.0.0.1:8080";
-
 /// Default BM25 FTS refresh cadence (seconds) when `ESCUREL_MODE=local`.
 pub const DEFAULT_LOCAL_FTS_REFRESH_SECS: u64 = 2;
 
 /// Default chunk count threshold above which switching embedding models in
 /// `ESCUREL_MODE=local` requires `--confirm-reembed` (or `confirm_reembed = true`).
 pub const DEFAULT_REEMBED_CONFIRM_THRESHOLD: u64 = 100;
+
+/// Maximum number of `.corrupt.*` DuckDB quarantine backups retained per workspace.
+const MAX_CORRUPT_BACKUPS_PER_WORKSPACE: usize = 3;
 
 /// Notice recorded when a corrupted local `escurel.duckdb` is automatically
 /// quarantined and rebuilt from canonical `markdown/` + `blobs/`.
@@ -66,79 +73,82 @@ pub struct CorruptionRecoveryNotice {
     pub recovered_at: String,
 }
 
-#[derive(Debug, Clone)]
-struct ConfirmedReembedNotice {
-    workspace: String,
-    old_model: String,
-    new_model: String,
-    chunk_count: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedReembedNotice {
+    pub workspace: String,
+    pub old_model: String,
+    pub new_model: String,
+    pub chunk_count: u64,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LocalResilienceToml {
-    #[serde(default)]
-    embedding: LocalResilienceEmbeddingToml,
+/// Typed summary returned by [`preflight_local_workspaces`] after `server.lock`
+/// is held by the booting local instance.
+#[derive(Debug, Clone, Default)]
+pub struct PreflightReport {
+    pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
+    pub reembed_notices: Vec<ConfirmedReembedNotice>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LocalResilienceEmbeddingToml {
-    reembed_confirm_threshold: Option<u64>,
-    confirm_reembed: Option<bool>,
-}
-
-static RECOVERY_NOTICES: OnceLock<Mutex<BTreeMap<String, CorruptionRecoveryNotice>>> =
-    OnceLock::new();
-static REEMBED_NOTICES: OnceLock<Mutex<Vec<ConfirmedReembedNotice>>> = OnceLock::new();
-
-fn recovery_notices_map() -> &'static Mutex<BTreeMap<String, CorruptionRecoveryNotice>> {
-    RECOVERY_NOTICES.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn reembed_notices_list() -> &'static Mutex<Vec<ConfirmedReembedNotice>> {
-    REEMBED_NOTICES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn record_recovery_notice(workspace: &str, notice: CorruptionRecoveryNotice) {
-    if let Ok(mut map) = recovery_notices_map().lock() {
-        map.insert(workspace.to_owned(), notice);
-    }
-}
-
-fn take_recovery_notices() -> BTreeMap<String, CorruptionRecoveryNotice> {
-    recovery_notices_map()
-        .lock()
-        .map(|mut m| std::mem::take(&mut *m))
-        .unwrap_or_default()
-}
-
-fn record_reembed_notice(notice: ConfirmedReembedNotice) {
-    if let Ok(mut list) = reembed_notices_list().lock() {
-        list.push(notice);
-    }
-}
-
-fn take_reembed_notices() -> Vec<ConfirmedReembedNotice> {
-    reembed_notices_list()
-        .lock()
-        .map(|mut v| std::mem::take(&mut *v))
-        .unwrap_or_default()
-}
-
-fn is_server_lock_held(data_dir: &Path) -> bool {
-    let lock_path = data_dir.join("server.lock");
-    if !lock_path.exists() {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-        return false;
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
+impl From<TokenError> for ConfigError {
+    fn from(err: TokenError) -> Self {
+        match err {
+            TokenError::Io { path, source } => ConfigError::ReadFile {
+                path: path.display().to_string(),
+                source,
+            },
+            TokenError::Empty { path } => ConfigError::InvalidValue {
+                var: "ESCUREL_LOCAL_TOKEN_FILE",
+                value: path.display().to_string(),
+                reason: "local bearer token file must not be empty",
+            },
+            TokenError::Symlink { path } => ConfigError::InvalidValue {
+                var: "ESCUREL_LOCAL_TOKEN_FILE",
+                value: path.display().to_string(),
+                reason: "local bearer token path must not be a symlink",
+            },
+            TokenError::InsecureFilePermissions { path, mode } => ConfigError::InvalidValue {
+                var: "ESCUREL_LOCAL_TOKEN_FILE",
+                value: format!("{} (mode {mode:04o})", path.display()),
+                reason: "local bearer token file must have 0600 permissions (no group/other access) on Unix",
+            },
+            TokenError::InsecureParentPermissions { path, mode } => ConfigError::InvalidValue {
+                var: "ESCUREL_LOCAL_TOKEN_FILE",
+                value: format!("{} (mode {mode:04o})", path.display()),
+                reason: "local bearer token parent directory must not be group/world-writable on Unix",
+            },
         }
-        Err(TryLockError::WouldBlock) => true,
-        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+impl From<LockError> for ConfigError {
+    fn from(err: LockError) -> Self {
+        match err {
+            LockError::CreateDir { path, source } => ConfigError::DataDir {
+                path: path.display().to_string(),
+                source,
+            },
+            LockError::Io { path, source } => ConfigError::ReadFile {
+                path: path.display().to_string(),
+                source,
+            },
+            LockError::Parse { path, source } => ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_DATA_DIR",
+                value: format!("{}: {source}", path.display()),
+                reason: "invalid server.lock metadata",
+            },
+            LockError::Held { path, detail } => ConfigError::LocalLockHeld {
+                path: path.display().to_string(),
+                detail,
+            },
+        }
+    }
+}
+
+struct EnvSourceLookup<'a>(&'a dyn EnvSource);
+
+impl EnvLookup for EnvSourceLookup<'_> {
+    fn get_env(&self, key: &str) -> Option<String> {
+        self.0.get(key)
     }
 }
 
@@ -147,13 +157,72 @@ fn is_duckdb_lock_error(msg: &str) -> bool {
     lower.contains("conflicting lock is held") || lower.contains("could not set lock on file")
 }
 
-#[derive(Debug)]
+fn is_non_corrupt_fatal_error(lower: &str) -> bool {
+    lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("operation not permitted")
+        || lower.contains("read-only")
+        || lower.contains("readonly")
+        || lower.contains("no space left")
+        || lower.contains("enospc")
+        || lower.contains("disk full")
+        || lower.contains("out of space")
+        || lower.contains("storage version")
+        || lower.contains("version")
+        || lower.contains("incompatible")
+        || lower.contains("newer")
+        || lower.contains("older")
+        || lower.contains("cannot read database written by")
+        || lower.contains("extension")
+}
+
+fn is_verified_open_corruption_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if is_non_corrupt_fatal_error(&lower) {
+        return false;
+    }
+    lower.contains("corrupt")
+        || lower.contains("checksum")
+        || lower.contains("malformed")
+        || lower.contains("not a valid duckdb")
+        || lower.contains("file is not a duckdb")
+        || lower.contains("invalid header")
+        || lower.contains("bad magic")
+        || lower.contains("truncated")
+        || lower.contains("unexpected end of file")
+        || lower.contains("unexpected eof")
+        || lower.contains("block id")
+        || lower.contains("out of bounds")
+        || lower.contains("database disk image is malformed")
+}
+
+fn is_verified_query_corruption_error(msg: &str) -> bool {
+    if is_verified_open_corruption_error(msg) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if is_non_corrupt_fatal_error(&lower) {
+        return false;
+    }
+    lower.contains("does not exist") || lower.contains("catalog error")
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum DuckdbInspection {
     Healthy {
         stored_model: Option<String>,
         chunk_count: u64,
     },
     Corrupt(String),
+}
+
+fn fail_closed_db_error(db_path: &Path, detail: String, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidValue {
+        var: "ESCUREL_SERVER_DATA_DIR",
+        value: format!("{}: {detail}", db_path.display()),
+        reason,
+    }
 }
 
 fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigError> {
@@ -166,7 +235,30 @@ fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigEr
             "escurel.duckdb is 0 bytes (truncated)".to_owned(),
         ));
     }
-    let flags = escurel_index::Migrator::connection_config()?;
+
+    // Open read-only BEFORE invoking DuckDB so EACCES always fails closed and
+    // inspecting a damaged DB never triggers WAL-replay mutation before quarantine.
+    let mut header_file = File::open(db_path).map_err(|source| ConfigError::ReadFile {
+        path: db_path.display().to_string(),
+        source,
+    })?;
+    let mut header = [0u8; 16];
+    let n = header_file
+        .read(&mut header)
+        .map_err(|source| ConfigError::ReadFile {
+            path: db_path.display().to_string(),
+            source,
+        })?;
+    drop(header_file);
+    if n < 12 || &header[8..12] != b"DUCK" {
+        return Ok(DuckdbInspection::Corrupt(
+            "escurel.duckdb header is missing DUCK magic bytes".to_owned(),
+        ));
+    }
+
+    let flags = escurel_index::Migrator::connection_config()?
+        .access_mode(duckdb::AccessMode::ReadOnly)
+        .map_err(escurel_index::schema::MigrationError::from)?;
     let conn = match duckdb::Connection::open_with_flags(db_path, flags) {
         Ok(c) => c,
         Err(e) => {
@@ -177,12 +269,23 @@ fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigEr
                     detail: msg,
                 });
             }
-            return Ok(DuckdbInspection::Corrupt(msg));
+            if is_verified_open_corruption_error(&msg) {
+                return Ok(DuckdbInspection::Corrupt(msg));
+            }
+            return Err(fail_closed_db_error(
+                db_path,
+                msg,
+                "failed to open local escurel.duckdb (non-corruption error; refusing auto-quarantine)",
+            ));
         }
     };
 
     if let Err(e) = escurel_index::Migrator::load_extensions(&conn) {
-        return Ok(DuckdbInspection::Corrupt(e.to_string()));
+        return Err(fail_closed_db_error(
+            db_path,
+            e.to_string(),
+            "failed to load DuckDB extensions; refusing auto-quarantine",
+        ));
     }
 
     if let Err(e) = conn.query_row("SELECT count(*) FROM pages", [], |r| r.get::<_, i64>(0)) {
@@ -193,12 +296,35 @@ fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigEr
                 detail: msg,
             });
         }
-        return Ok(DuckdbInspection::Corrupt(msg));
+        if is_verified_query_corruption_error(&msg) {
+            return Ok(DuckdbInspection::Corrupt(msg));
+        }
+        return Err(fail_closed_db_error(
+            db_path,
+            msg,
+            "failed to inspect local escurel.duckdb pages table; refusing auto-quarantine",
+        ));
     }
 
     let chunk_count: i64 = match conn.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0)) {
         Ok(n) => n,
-        Err(e) => return Ok(DuckdbInspection::Corrupt(e.to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            if is_duckdb_lock_error(&msg) {
+                return Err(ConfigError::LocalLockHeld {
+                    path: db_path.display().to_string(),
+                    detail: msg,
+                });
+            }
+            if is_verified_query_corruption_error(&msg) {
+                return Ok(DuckdbInspection::Corrupt(msg));
+            }
+            return Err(fail_closed_db_error(
+                db_path,
+                msg,
+                "failed to inspect local escurel.duckdb blocks table; refusing auto-quarantine",
+            ));
+        }
     };
 
     let stored_model: Option<String> = conn
@@ -212,6 +338,52 @@ fn inspect_workspace_duckdb(db_path: &Path) -> Result<DuckdbInspection, ConfigEr
         stored_model,
         chunk_count: u64::try_from(chunk_count).unwrap_or(0),
     })
+}
+
+fn parse_corrupt_stem_sort_key(stem_name: &str) -> (u64, u64) {
+    let rest = stem_name
+        .strip_prefix("escurel.duckdb.corrupt.")
+        .unwrap_or("");
+    let mut parts = rest.split('.');
+    let ts = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let seq = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (ts, seq)
+}
+
+fn prune_old_corrupt_backups(ws_dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(ws_dir) else {
+        return;
+    };
+    let mut stems: HashSet<String> = HashSet::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with("escurel.duckdb.corrupt.") {
+            let stem = name.strip_suffix(".wal").unwrap_or(&name).to_owned();
+            stems.insert(stem);
+        }
+    }
+    if stems.len() <= keep {
+        return;
+    }
+    let mut sorted: Vec<String> = stems.into_iter().collect();
+    sorted.sort_by(|a, b| {
+        parse_corrupt_stem_sort_key(a)
+            .cmp(&parse_corrupt_stem_sort_key(b))
+            .then_with(|| a.cmp(b))
+    });
+    let drop_count = sorted.len() - keep;
+    for old_stem in sorted.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(ws_dir.join(&old_stem));
+        let _ = std::fs::remove_file(ws_dir.join(format!("{old_stem}.wal")));
+    }
 }
 
 fn unique_corrupt_stem(ws_dir: &Path, unix_ts: u64) -> PathBuf {
@@ -239,7 +411,7 @@ fn quarantine_corrupt_duckdb(
     db_path: &Path,
     wal_path: &Path,
     reason: &str,
-) -> Result<(), ConfigError> {
+) -> Result<CorruptionRecoveryNotice, ConfigError> {
     let unix_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -261,22 +433,23 @@ fn quarantine_corrupt_duckdb(
         None
     };
 
-    eprintln!(
-        "escurel-server: rebuilt_from_corruption: workspace `{ws_name}` DuckDB was corrupt ({reason}); \
-         quarantined to {} and rebuilding cleanly from canonical markdown/ and blobs/",
-        quarantine_db.display()
+    prune_old_corrupt_backups(ws_dir, MAX_CORRUPT_BACKUPS_PER_WORKSPACE);
+
+    tracing::warn!(
+        target: "escurel",
+        workspace = %ws_name,
+        quarantined_db = %quarantine_db.display(),
+        quarantined_wal = ?quarantined_wal,
+        reason = %reason,
+        "rebuilt_from_corruption: quarantined corrupted local DuckDB and rebuilding cleanly from canonical markdown/ and blobs/"
     );
 
-    record_recovery_notice(
-        ws_name,
-        CorruptionRecoveryNotice {
-            notice: "rebuilt_from_corruption".to_owned(),
-            quarantined_db: quarantine_db.display().to_string(),
-            quarantined_wal,
-            recovered_at: chrono::Utc::now().to_rfc3339(),
-        },
-    );
-    Ok(())
+    Ok(CorruptionRecoveryNotice {
+        notice: "rebuilt_from_corruption".to_owned(),
+        quarantined_db: quarantine_db.display().to_string(),
+        quarantined_wal,
+        recovered_at: chrono::Utc::now().to_rfc3339(),
+    })
 }
 
 fn configured_nonzero_model_id(config: &EscurelConfig) -> Option<String> {
@@ -320,68 +493,61 @@ fn configured_nonzero_model_id(config: &EscurelConfig) -> Option<String> {
     }
 }
 
-/// Preflight check executed strictly in `ESCUREL_MODE=local` before opening
-/// workspace DuckDB indexes:
+/// Preflight check executed strictly in `ESCUREL_MODE=local` AFTER
+/// [`LocalInstanceLock::acquire`] and before opening workspace DuckDB indexes:
 /// 1. Self-healing: if an existing `<workspace>/escurel.duckdb` fails to open
-///    due to corruption, quarantines it (and any `.wal`) to
-///    `escurel.duckdb.corrupt.<unix_ts>` so `SingleFileStore` rebuilds cleanly
-///    from canonical `markdown/` and `blobs/` and records `rebuilt_from_corruption`
-///    for `/w/<ws>/readyz`.
+///    due to verified corruption (0-byte, bad magic header, or corrupt pages),
+///    quarantines it (and any `.wal`) to `escurel.duckdb.corrupt.<unix_ts>`
+///    (capped at 3 per workspace) so `SingleFileStore` rebuilds cleanly from
+///    canonical `markdown/` and `blobs/`. Permission, ENOSPC, extension, and
+///    version errors fail closed without modifying `escurel.duckdb`.
 /// 2. Re-embed cost guard: if an existing healthy DuckDB's stored embedding model
 ///    differs from the configured non-zero provider/model AND its chunk count
 ///    exceeds `[embedding] reembed_confirm_threshold` (default `100`), refuses
-///    boot unless `--confirm-reembed` (or `[embedding] confirm_reembed = true`)
-///    is set.
+///    boot (even under `RebuildIndexOnBoot::Always`) unless `--confirm-reembed`
+///    or `[embedding] confirm_reembed = true` is set.
 pub fn preflight_local_workspaces(
     config: &EscurelConfig,
     config_path: Option<&Path>,
     cli_confirm_reembed: bool,
-) -> Result<(), ConfigError> {
+) -> Result<PreflightReport, ConfigError> {
     if config.mode != ServerMode::Local {
-        return Ok(());
-    }
-    if is_server_lock_held(&config.data_dir) {
-        // Another live instance holds server.lock; let `config.build()` emit `LocalLockHeld`
-        // without touching the running instance's DuckDB files.
-        return Ok(());
+        return Ok(PreflightReport::default());
     }
 
-    let resilience_toml = match config_path {
+    let parsed_toml = match config_path {
         Some(path) if path.exists() => {
             let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
                 path: path.display().to_string(),
                 source,
             })?;
-            toml::from_str::<LocalResilienceToml>(&raw).map_err(|source| {
+            escurel_local::LocalConfig::from_toml_str(&raw).map_err(|source| {
                 ConfigError::ParseToml {
                     path: path.display().to_string(),
                     source,
                 }
             })?
         }
-        _ => LocalResilienceToml::default(),
+        _ => escurel_local::LocalConfig::default(),
     };
-    let threshold = resilience_toml
+    let threshold = parsed_toml
         .embedding
         .reembed_confirm_threshold
         .unwrap_or(DEFAULT_REEMBED_CONFIRM_THRESHOLD);
     let confirm_reembed =
-        cli_confirm_reembed || resilience_toml.embedding.confirm_reembed.unwrap_or(false);
+        cli_confirm_reembed || parsed_toml.embedding.confirm_reembed.unwrap_or(false);
     let target_model = configured_nonzero_model_id(config);
 
-    // Clear stale notices from any earlier in-process boot.
-    let _ = take_recovery_notices();
-    let _ = take_reembed_notices();
+    let mut report = PreflightReport::default();
 
     for ws in &config.workspaces {
-        let ws_dir = config.data_dir.join("workspaces").join(&ws.name);
-        let db_path = ws_dir.join("escurel.duckdb");
-        let wal_path = ws_dir.join("escurel.duckdb.wal");
-        if config.rebuild_index_on_boot == RebuildIndexOnBoot::Always {
-            continue;
-        }
+        let layout = WorkspaceLayout::new(&config.data_dir, &ws.name);
+        let ws_dir = layout.ws_dir();
+        let db_path = layout.db_path();
+        let wal_path = layout.wal_path();
+
         if !db_path.exists() {
-            if wal_path.exists() {
+            if config.rebuild_index_on_boot == RebuildIndexOnBoot::IfMissing && wal_path.exists() {
                 let unix_ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -389,13 +555,18 @@ pub fn preflight_local_workspaces(
                 let stem = unique_corrupt_stem(&ws_dir, unix_ts);
                 let wal_target = PathBuf::from(format!("{}.wal", stem.display()));
                 let _ = std::fs::rename(&wal_path, &wal_target);
+                prune_old_corrupt_backups(&ws_dir, MAX_CORRUPT_BACKUPS_PER_WORKSPACE);
             }
             continue;
         }
 
         match inspect_workspace_duckdb(&db_path)? {
             DuckdbInspection::Corrupt(reason) => {
-                quarantine_corrupt_duckdb(&ws.name, &ws_dir, &db_path, &wal_path, &reason)?;
+                if config.rebuild_index_on_boot == RebuildIndexOnBoot::IfMissing {
+                    let notice =
+                        quarantine_corrupt_duckdb(&ws.name, &ws_dir, &db_path, &wal_path, &reason)?;
+                    report.recovery_notices.insert(ws.name.clone(), notice);
+                }
             }
             DuckdbInspection::Healthy {
                 stored_model,
@@ -418,11 +589,15 @@ pub fn preflight_local_workspaces(
                         reason: "paid re-embedding blocked by cost guard; run `escurel up --confirm-reembed` (or `escurel-server --local --confirm-reembed`), or set `confirm_reembed = true` under `[embedding]` in config.toml",
                     });
                 }
-                eprintln!(
-                    "escurel-server: re-embedding workspace `{}` from `{old_model}` to `{new_model}` ({chunk_count} chunks; confirmed)",
-                    ws.name
+                tracing::info!(
+                    target: "escurel",
+                    workspace = %ws.name,
+                    old_model = %old_model,
+                    new_model = %new_model,
+                    chunk_count,
+                    "confirmed re-embedding permitted for workspace"
                 );
-                record_reembed_notice(ConfirmedReembedNotice {
+                report.reembed_notices.push(ConfirmedReembedNotice {
                     workspace: ws.name.clone(),
                     old_model: old_model.to_owned(),
                     new_model: new_model.to_owned(),
@@ -432,7 +607,30 @@ pub fn preflight_local_workspaces(
         }
     }
 
-    Ok(())
+    Ok(report)
+}
+
+/// Return `true` when `listen_http` is allowed under `ESCUREL_MODE=local`.
+/// Non-loopback bindings require explicit `ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true`
+/// or `[server] allow_non_loopback = true`.
+pub(crate) fn local_listen_is_allowed(
+    env: &dyn EnvSource,
+    listen_http: &str,
+    toml_allow: Option<bool>,
+) -> bool {
+    if escurel_local::is_loopback_listen(listen_http) {
+        return true;
+    }
+    if toml_allow.unwrap_or(false) {
+        return true;
+    }
+    env.get("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK")
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 /// Server execution mode (`ESCUREL_MODE`).
@@ -500,178 +698,34 @@ pub fn resolve_json_logs_from_env() -> bool {
     format.resolve_json_logs(mode)
 }
 
-/// Target operating system selector so cross-platform path defaults can be
-/// unit-tested deterministically on any host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetOs {
-    MacOs,
-    Windows,
-    Linux,
-}
-
-impl TargetOs {
-    #[must_use]
-    pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else {
-            Self::Linux
-        }
-    }
-}
-
-fn non_empty_env(env: &dyn EnvSource, key: &str) -> Option<String> {
-    env.get(key)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
 /// Default local `config.toml` path for the current OS.
 #[must_use]
 pub fn default_config_path(env: &dyn EnvSource) -> Option<PathBuf> {
-    default_config_path_for(TargetOs::current(), env)
+    escurel_local::default_config_path(&EnvSourceLookup(env))
 }
 
 /// Default local `config.toml` path for a specific [`TargetOs`].
 #[must_use]
 pub fn default_config_path_for(os: TargetOs, env: &dyn EnvSource) -> Option<PathBuf> {
-    match os {
-        TargetOs::MacOs | TargetOs::Linux => {
-            if let Some(xdg) = non_empty_env(env, "XDG_CONFIG_HOME") {
-                return Some(PathBuf::from(xdg).join("escurel").join("config.toml"));
-            }
-            non_empty_env(env, "HOME").map(|h| {
-                PathBuf::from(h)
-                    .join(".config")
-                    .join("escurel")
-                    .join("config.toml")
-            })
-        }
-        TargetOs::Windows => {
-            if let Some(appdata) = non_empty_env(env, "APPDATA") {
-                return Some(PathBuf::from(appdata).join("escurel").join("config.toml"));
-            }
-            non_empty_env(env, "USERPROFILE").map(|u| {
-                PathBuf::from(u)
-                    .join("AppData")
-                    .join("Roaming")
-                    .join("escurel")
-                    .join("config.toml")
-            })
-        }
-    }
+    escurel_local::default_config_path_for(os, &EnvSourceLookup(env))
 }
 
 /// Default OS-local data directory for `ESCUREL_MODE=local`.
 #[must_use]
 pub fn default_data_dir(env: &dyn EnvSource) -> PathBuf {
-    default_data_dir_for(TargetOs::current(), env)
+    escurel_local::default_data_dir(&EnvSourceLookup(env))
 }
 
 /// Default OS-local data directory for a specific [`TargetOs`].
 #[must_use]
 pub fn default_data_dir_for(os: TargetOs, env: &dyn EnvSource) -> PathBuf {
-    match os {
-        TargetOs::MacOs => non_empty_env(env, "HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("escurel")
-            })
-            .unwrap_or_else(|| PathBuf::from(".escurel-data")),
-        TargetOs::Windows => {
-            if let Some(local) = non_empty_env(env, "LOCALAPPDATA") {
-                return PathBuf::from(local).join("escurel");
-            }
-            non_empty_env(env, "USERPROFILE")
-                .map(|u| {
-                    PathBuf::from(u)
-                        .join("AppData")
-                        .join("Local")
-                        .join("escurel")
-                })
-                .unwrap_or_else(|| PathBuf::from(".escurel-data"))
-        }
-        TargetOs::Linux => {
-            if let Some(xdg) = non_empty_env(env, "XDG_DATA_HOME") {
-                return PathBuf::from(xdg).join("escurel");
-            }
-            non_empty_env(env, "HOME")
-                .map(|h| {
-                    PathBuf::from(h)
-                        .join(".local")
-                        .join("share")
-                        .join("escurel")
-                })
-                .unwrap_or_else(|| PathBuf::from(".escurel-data"))
-        }
-    }
+    escurel_local::default_data_dir_for(os, &EnvSourceLookup(env))
 }
 
 /// Expand a leading `~/` or `~\` using `HOME` / `USERPROFILE` when present.
 #[must_use]
 pub fn expand_tilde(raw: &str, env: &dyn EnvSource) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = non_empty_env(env, "HOME").or_else(|| non_empty_env(env, "USERPROFILE"))
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    if trimmed == "~"
-        && let Some(home) = non_empty_env(env, "HOME").or_else(|| non_empty_env(env, "USERPROFILE"))
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(trimmed)
-}
-
-/// Normalize a path lexically (plus canonicalizing the deepest existing ancestor)
-/// so overlap checks catch symlinks and non-existent subdirectories alike.
-fn normalize_for_overlap(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut probe = abs.as_path();
-    let mut tail: Vec<Component<'_>> = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.components().next_back() else {
-            break;
-        };
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        tail.push(name);
-        probe = parent;
-    }
-    let mut base = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    for comp in tail.into_iter().rev() {
-        match comp {
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(seg) => base.push(seg),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    base
-}
-
-/// Return `true` if `a` and `b` are identical or one is an ancestor of the other.
-#[must_use]
-pub fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let na = normalize_for_overlap(a);
-    let nb = normalize_for_overlap(b);
-    na.starts_with(&nb) || nb.starts_with(&na)
+    escurel_local::expand_tilde(raw, &EnvSourceLookup(env))
 }
 
 /// Declared configuration for one named workspace in `[workspaces.<name>]`.
@@ -686,225 +740,6 @@ pub struct WorkspaceConfig {
     pub sync_ignore: Vec<String>,
 }
 
-/// Local shared bearer token loaded from a `0600` file (auto-generated if
-/// using the default path and absent).
-#[derive(Clone)]
-pub struct LocalBearerToken {
-    token: String,
-}
-
-impl std::fmt::Debug for LocalBearerToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LocalBearerToken([REDACTED])")
-    }
-}
-
-impl LocalBearerToken {
-    /// Load an explicit token file (must exist and be non-empty) or load/create
-    /// the default `<data_dir>/token` file (`0600` on Unix).
-    pub fn load_or_generate(
-        explicit_path: Option<&Path>,
-        default_path: &Path,
-    ) -> Result<Self, ConfigError> {
-        if let Some(path) = explicit_path {
-            return Self::read_existing(path, "ESCUREL_LOCAL_TOKEN_FILE");
-        }
-        if default_path.exists() {
-            return Self::read_existing(default_path, "ESCUREL_LOCAL_TOKEN_FILE");
-        }
-        if let Some(parent) = default_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigError::DataDir {
-                path: parent.display().to_string(),
-                source,
-            })?;
-        }
-        let generated = generate_hex_token();
-        write_secret_file_0600(default_path, &format!("{generated}\n")).map_err(|source| {
-            ConfigError::ReadFile {
-                path: default_path.display().to_string(),
-                source,
-            }
-        })?;
-        Ok(Self { token: generated })
-    }
-
-    fn read_existing(path: &Path, var: &'static str) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ConfigError::InvalidValue {
-                var,
-                value: path.display().to_string(),
-                reason: "local bearer token file must not be empty",
-            });
-        }
-        Ok(Self {
-            token: trimmed.to_owned(),
-        })
-    }
-
-    /// Constant-time token verification.
-    #[must_use]
-    pub fn verify(&self, candidate: &str) -> bool {
-        ct_eq(candidate.as_bytes(), self.token.as_bytes())
-    }
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = u8::from(a.len() != b.len());
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn generate_hex_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn write_secret_file_0600(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
-/// Metadata written inside `<data_dir>/server.lock`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ServerLockInfo {
-    pub pid: u32,
-    pub url: String,
-    pub workspaces: Vec<String>,
-    pub started_at: String,
-}
-
-/// Cross-platform single-instance advisory lock on `<data_dir>/server.lock`.
-#[derive(Debug)]
-pub struct LocalInstanceLock {
-    file: File,
-    path: PathBuf,
-    info: ServerLockInfo,
-}
-
-impl LocalInstanceLock {
-    /// Acquire an exclusive advisory OS lock on `path` and write initial metadata.
-    /// Fails with [`ConfigError::LocalLockHeld`] if another live `escurel-server`
-    /// already holds the lock.
-    pub fn acquire(path: &Path, url: &str, workspaces: &[String]) -> Result<Self, ConfigError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigError::DataDir {
-                path: parent.display().to_string(),
-                source,
-            })?;
-        }
-        // Open WITHOUT `.truncate(true)` so a losing contender never wipes the
-        // active owner's lock metadata before `try_lock()` fails.
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(path).map_err(|source| ConfigError::ReadFile {
-            path: path.display().to_string(),
-            source,
-        })?;
-
-        match file.try_lock() {
-            Ok(()) => {
-                let info = ServerLockInfo {
-                    pid: std::process::id(),
-                    url: url.to_owned(),
-                    workspaces: workspaces.to_vec(),
-                    started_at: chrono::Utc::now().to_rfc3339(),
-                };
-                write_lock_info(&mut file, &info).map_err(|source| ConfigError::ReadFile {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-                Ok(Self {
-                    file,
-                    path: path.to_path_buf(),
-                    info,
-                })
-            }
-            Err(TryLockError::WouldBlock) => {
-                let mut raw = String::new();
-                let _ = file.read_to_string(&mut raw);
-                let detail = match serde_json::from_str::<ServerLockInfo>(&raw) {
-                    Ok(holder) => format!(
-                        "another escurel-server local instance is already running (pid={}, url={}, workspaces={:?}); run `escurel down` or `escurel status`",
-                        holder.pid, holder.url, holder.workspaces
-                    ),
-                    Err(_) => "another escurel-server local instance already holds server.lock; run `escurel down` or `escurel status`".to_owned(),
-                };
-                Err(ConfigError::LocalLockHeld {
-                    path: path.display().to_string(),
-                    detail,
-                })
-            }
-            Err(TryLockError::Error(source)) => Err(ConfigError::ReadFile {
-                path: path.display().to_string(),
-                source,
-            }),
-        }
-    }
-
-    /// Update the `url` recorded in `server.lock` once the TCP listener binds
-    /// (so ephemeral `:0` ports are published accurately).
-    pub fn update_url(&mut self, url: &str) -> Result<(), ConfigError> {
-        self.info.url = url.to_owned();
-        write_lock_info(&mut self.file, &self.info).map_err(|source| ConfigError::ReadFile {
-            path: self.path.display().to_string(),
-            source,
-        })
-    }
-}
-
-impl Drop for LocalInstanceLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn write_lock_info(file: &mut File, info: &ServerLockInfo) -> std::io::Result<()> {
-    let body = serde_json::to_string_pretty(info).map_err(std::io::Error::other)?;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(body.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()
-}
-
 /// Multi-workspace runtime configuration passed to [`serve_local`].
 pub(crate) struct LocalServeConfig {
     pub listen: String,
@@ -913,6 +748,8 @@ pub(crate) struct LocalServeConfig {
     pub workspaces: BTreeMap<String, ServerConfig>,
     pub watch_configs: Vec<crate::local_watch::LocalWatchConfig>,
     pub local_token: Option<Arc<LocalBearerToken>>,
+    pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
+    pub reembed_outcomes: BTreeMap<String, EmbeddingSpaceOutcome>,
     pub fts_refresh: Option<Duration>,
     pub shutdown_drain: Duration,
     pub mcp_max_body_bytes: usize,
@@ -928,6 +765,7 @@ struct LocalRouterState {
     recovery_notices: Arc<BTreeMap<String, CorruptionRecoveryNotice>>,
     default_workspace: String,
     version: String,
+    shutdown_req_tx: Arc<watch::Sender<bool>>,
 }
 
 impl LocalRouterState {
@@ -937,12 +775,16 @@ impl LocalRouterState {
             .cloned()
             .expect("default workspace present in local router")
     }
+
+    fn trigger_shutdown(&self) {
+        let _ = self.shutdown_req_tx.send(true);
+    }
 }
 
 fn workspace_not_found(workspace: &str) -> axum::response::Response {
     (
         StatusCode::NOT_FOUND,
-        axum::Json(json!({
+        Json(json!({
             "error": "workspace_not_found",
             "workspace": workspace,
             "message": format!("workspace `{workspace}` is not configured on this local server"),
@@ -986,33 +828,52 @@ pub(crate) async fn serve_local(
         }
     }
 
-    let recovery_notices = take_recovery_notices();
-    for (ws_name, rec) in &recovery_notices {
-        tracing::warn!(
-            target: "escurel",
-            workspace = %ws_name,
-            quarantined_db = %rec.quarantined_db,
-            quarantined_wal = ?rec.quarantined_wal,
-            "rebuilt_from_corruption: quarantined corrupted local DuckDB and rebuilt cleanly from canonical markdown/ and blobs/"
-        );
+    for (ws_name, outcome) in &config.reembed_outcomes {
+        match outcome {
+            EmbeddingSpaceOutcome::Reembedded {
+                from,
+                blocks,
+                chat_vectors_cleared,
+            } => {
+                tracing::info!(
+                    target: "escurel",
+                    workspace = %ws_name,
+                    from = from.as_deref().unwrap_or("unrecorded"),
+                    blocks,
+                    chat_vectors_cleared,
+                    "re-embedding completed for workspace"
+                );
+            }
+            EmbeddingSpaceOutcome::Repaired { blocks } => {
+                tracing::info!(
+                    target: "escurel",
+                    workspace = %ws_name,
+                    blocks,
+                    "repaired degraded blocks for workspace"
+                );
+            }
+            EmbeddingSpaceOutcome::KeptWhileDegraded { recorded } => {
+                tracing::warn!(
+                    target: "escurel",
+                    workspace = %ws_name,
+                    recorded = %recorded,
+                    "embedder degraded at boot; kept recorded vectors"
+                );
+            }
+            EmbeddingSpaceOutcome::Recorded | EmbeddingSpaceOutcome::Unchanged => {}
+        }
     }
-    for reembed in take_reembed_notices() {
-        tracing::info!(
-            target: "escurel",
-            workspace = %reembed.workspace,
-            old_model = %reembed.old_model,
-            new_model = %reembed.new_model,
-            chunk_count = reembed.chunk_count,
-            "confirmed re-embedding completed for workspace"
-        );
-    }
+
+    let (shutdown_req_tx, mut shutdown_req_rx) = watch::channel(false);
+    let shutdown_req_rx_handle = shutdown_req_rx.clone();
 
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
-        recovery_notices: Arc::new(recovery_notices),
+        recovery_notices: Arc::new(config.recovery_notices),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
+        shutdown_req_tx: Arc::new(shutdown_req_tx),
     };
 
     let mut app = Router::new()
@@ -1020,6 +881,7 @@ pub(crate) async fn serve_local(
         .route("/readyz", get(local_aggregate_readyz))
         .route("/version", get(local_version))
         .route("/openapi.json", get(local_openapi_json))
+        .route("/shutdown", post(local_shutdown))
         .route(
             "/mcp",
             post(default_mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
@@ -1067,8 +929,12 @@ pub(crate) async fn serve_local(
 
     let (tx, rx) = oneshot::channel();
     let join = tokio::spawn(async move {
-        let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
-            let _ = rx.await;
+        let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+        let serve = axum::serve(listener, svc).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = rx => {}
+                _ = shutdown_req_rx.wait_for(|v| *v) => {}
+            }
         });
         let _ = serve.await;
     });
@@ -1154,7 +1020,30 @@ pub(crate) async fn serve_local(
         telemetry_guard,
     );
     handle.set_watch_handles(watch_handles);
+    handle.set_shutdown_requested(shutdown_req_rx_handle);
     Ok(handle)
+}
+
+async fn local_shutdown(
+    State(local): State<LocalRouterState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !peer.ip().is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "POST /shutdown is only permitted from loopback",
+            })),
+        )
+            .into_response();
+    }
+    if let Err(resp) = crate::auth_gate::authenticate(&local.default_state(), &headers).await {
+        return resp;
+    }
+    local.trigger_shutdown();
+    (StatusCode::OK, Json(json!({ "status": "shutting_down" }))).into_response()
 }
 
 async fn local_version(State(local): State<LocalRouterState>) -> impl IntoResponse {
@@ -1166,39 +1055,48 @@ async fn local_openapi_json(State(local): State<LocalRouterState>) -> impl IntoR
     openapi_json(State(local.default_state())).await
 }
 
+async fn build_workspace_readyz_entry(
+    local: &LocalRouterState,
+    name: &str,
+    st: &AppState,
+) -> (bool, serde_json::Map<String, Value>) {
+    let report: ReadinessReport = st.readiness.probe().await;
+    let up = report.all_up();
+    let mut notices = report.notices();
+    let watch = match local.watch_statuses.get(name) {
+        Some(w) => {
+            let snapshot = w.read().await.clone();
+            if !snapshot.conflicts.is_empty() {
+                notices.push("watch_conflicts");
+            }
+            if !snapshot.errors.is_empty() {
+                notices.push("watch_errors");
+            }
+            Some(snapshot)
+        }
+        None => None,
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("ready".to_owned(), json!(up));
+    if let Some(recovery) = local.recovery_notices.get(name) {
+        notices.push("rebuilt_from_corruption");
+        body.insert("recovery".to_owned(), json!(recovery));
+    }
+    body.insert("notices".to_owned(), json!(notices));
+    body.insert("components".to_owned(), json!(report));
+    if let Some(w) = watch {
+        body.insert("watch".to_owned(), json!(w));
+    }
+    (up, body)
+}
+
 async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl IntoResponse {
     let mut all_up = true;
     let mut workspaces = serde_json::Map::new();
     for (name, st) in local.workspaces.iter() {
-        let report: ReadinessReport = st.readiness.probe().await;
-        let ws_up = report.all_up();
+        let (ws_up, entry) = build_workspace_readyz_entry(&local, name, st).await;
         if !ws_up {
             all_up = false;
-        }
-        let mut notices = report.notices();
-        let watch = match local.watch_statuses.get(name) {
-            Some(w) => {
-                let snapshot = w.read().await.clone();
-                if !snapshot.conflicts.is_empty() {
-                    notices.push("watch_conflicts");
-                }
-                if !snapshot.errors.is_empty() {
-                    notices.push("watch_errors");
-                }
-                Some(snapshot)
-            }
-            None => None,
-        };
-        let mut entry = serde_json::Map::new();
-        entry.insert("ready".to_owned(), json!(ws_up));
-        if let Some(recovery) = local.recovery_notices.get(name) {
-            notices.push("rebuilt_from_corruption");
-            entry.insert("recovery".to_owned(), json!(recovery));
-        }
-        entry.insert("notices".to_owned(), json!(notices));
-        entry.insert("components".to_owned(), json!(report));
-        if let Some(w) = watch {
-            entry.insert("watch".to_owned(), json!(w));
         }
         workspaces.insert(name.clone(), Value::Object(entry));
     }
@@ -1209,7 +1107,7 @@ async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl I
     };
     (
         status,
-        axum::Json(json!({
+        Json(json!({
             "ready": all_up,
             "default_workspace": local.default_workspace,
             "workspaces": Value::Object(workspaces),
@@ -1235,40 +1133,14 @@ async fn workspace_readyz(
     let Some(st) = local.workspaces.get(&workspace) else {
         return workspace_not_found(&workspace);
     };
-    let report: ReadinessReport = st.readiness.probe().await;
-    let up = report.all_up();
-    let mut notices = report.notices();
-    let watch = match local.watch_statuses.get(&workspace) {
-        Some(w) => {
-            let snapshot = w.read().await.clone();
-            if !snapshot.conflicts.is_empty() {
-                notices.push("watch_conflicts");
-            }
-            if !snapshot.errors.is_empty() {
-                notices.push("watch_errors");
-            }
-            Some(snapshot)
-        }
-        None => None,
-    };
+    let (up, mut body) = build_workspace_readyz_entry(&local, &workspace, st).await;
+    body.insert("workspace".to_owned(), json!(workspace));
     let status = if up {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let mut body = serde_json::Map::new();
-    body.insert("ready".to_owned(), json!(up));
-    body.insert("workspace".to_owned(), json!(workspace));
-    if let Some(recovery) = local.recovery_notices.get(&workspace) {
-        notices.push("rebuilt_from_corruption");
-        body.insert("recovery".to_owned(), json!(recovery));
-    }
-    body.insert("notices".to_owned(), json!(notices));
-    body.insert("components".to_owned(), json!(report));
-    if let Some(w) = watch {
-        body.insert("watch".to_owned(), json!(w));
-    }
-    (status, axum::Json(Value::Object(body))).into_response()
+    (status, Json(Value::Object(body))).into_response()
 }
 
 async fn default_mcp(
@@ -1277,7 +1149,8 @@ async fn default_mcp(
     headers: HeaderMap,
     body: Json<JsonRpcRequest>,
 ) -> axum::response::Response {
-    crate::mcp::mcp(State(local.default_state()), raw_query, headers, body).await
+    let ws = local.default_workspace.clone();
+    workspace_mcp(State(local), AxumPath(ws), raw_query, headers, body).await
 }
 
 async fn workspace_mcp(
@@ -1298,7 +1171,8 @@ async fn default_ingest(
     headers: HeaderMap,
     body: Result<Json<IngestRequest>, JsonRejection>,
 ) -> axum::response::Response {
-    crate::mcp::ingest(State(local.default_state()), headers, body).await
+    let ws = local.default_workspace.clone();
+    workspace_ingest(State(local), AxumPath(ws), headers, body).await
 }
 
 async fn workspace_ingest(
@@ -1318,7 +1192,8 @@ async fn default_ingest_upload(
     headers: HeaderMap,
     body: Json<IngestUploadRequest>,
 ) -> axum::response::Response {
-    crate::mcp::ingest_upload(State(local.default_state()), headers, body).await
+    let ws = local.default_workspace.clone();
+    workspace_ingest_upload(State(local), AxumPath(ws), headers, body).await
 }
 
 async fn workspace_ingest_upload(
@@ -1335,10 +1210,11 @@ async fn workspace_ingest_upload(
 
 async fn default_blob_get(
     State(local): State<LocalRouterState>,
-    page_id: AxumPath<String>,
+    AxumPath(page_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    crate::mcp::blob_get(State(local.default_state()), page_id, headers).await
+    let ws = local.default_workspace.clone();
+    workspace_blob_get(State(local), AxumPath((ws, page_id)), headers).await
 }
 
 async fn workspace_blob_get(
@@ -1357,7 +1233,8 @@ async fn default_ws_upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    crate::ws::ws_upgrade(State(local.default_state()), headers, ws).await
+    let ws_name = local.default_workspace.clone();
+    workspace_ws_upgrade(State(local), AxumPath(ws_name), headers, ws).await
 }
 
 async fn workspace_ws_upgrade(
@@ -1371,8 +1248,6 @@ async fn workspace_ws_upgrade(
         None => workspace_not_found(&workspace),
     }
 }
-
-use axum::Json;
 
 #[cfg(test)]
 mod tests {
@@ -1433,25 +1308,67 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_token_verify_rejects_prefix_and_mismatch() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = tmp.path().join("token");
-        let tok = LocalBearerToken::load_or_generate(None, &path).unwrap();
-        assert!(path.exists());
-        let saved = std::fs::read_to_string(&path).unwrap();
-        let trimmed = saved.trim();
-        assert_eq!(trimmed.len(), 64);
-        assert!(tok.verify(trimmed));
-        assert!(!tok.verify(&trimmed[..63]));
-        assert!(!tok.verify(&format!("{trimmed}0")));
-        assert!(!tok.verify(""));
-    }
-
-    #[test]
     fn log_format_resolves_per_mode() {
         assert!(LogFormat::Auto.resolve_json_logs(ServerMode::Server));
         assert!(!LogFormat::Auto.resolve_json_logs(ServerMode::Local));
         assert!(LogFormat::Json.resolve_json_logs(ServerMode::Local));
         assert!(!LogFormat::Pretty.resolve_json_logs(ServerMode::Server));
+    }
+
+    #[test]
+    fn duckdb_inspection_fails_closed_on_non_corruption_errors_and_readonly() {
+        // 1. Version / extension / permission / ENOSPC errors must NEVER be classified as Corrupt.
+        for non_corrupt in [
+            "IO Error: Cannot open file \"escurel.duckdb\": Permission denied",
+            "IO Error: Could not write to file: No space left on device (ENOSPC)",
+            "Serialization Error: Failed to deserialize: newer storage version 99",
+            "Extension Error: Extension \"fts\" could not be loaded",
+        ] {
+            assert!(
+                !is_verified_open_corruption_error(non_corrupt),
+                "must NOT classify `{non_corrupt}` as open corruption"
+            );
+            assert!(
+                !is_verified_query_corruption_error(non_corrupt),
+                "must NOT classify `{non_corrupt}` as query corruption"
+            );
+        }
+
+        // 2. Real DuckDB corruption messages ARE classified as Corrupt.
+        assert!(is_verified_open_corruption_error(
+            "Invalid Input Error: The file is not a valid DuckDB database file"
+        ));
+        assert!(is_verified_open_corruption_error(
+            "Fatal Error: checksum mismatch on block id 4"
+        ));
+
+        // 3. An unreadable (0o000) file fails closed on non-root users without returning Corrupt.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_path = dir.path().join("escurel.duckdb");
+            let mut fake_duck = vec![0u8; 4096];
+            fake_duck[8..12].copy_from_slice(b"DUCK");
+            std::fs::write(&db_path, &fake_duck).unwrap();
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = inspect_workspace_duckdb(&db_path);
+            if File::open(&db_path).is_err() {
+                assert!(
+                    res.is_err(),
+                    "unreadable permission error must fail closed without Corrupt"
+                );
+            }
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644));
+        }
+
+        // 4. Garbage bytes lacking DUCK magic ARE Corrupt.
+        let dir = tempfile::TempDir::new().unwrap();
+        let bad_db = dir.path().join("bad.duckdb");
+        std::fs::write(&bad_db, b"NOT-A-VALID-DUCKDB-HEADER-CORRUPT-BYTES").unwrap();
+        assert!(matches!(
+            inspect_workspace_duckdb(&bad_db).unwrap(),
+            DuckdbInspection::Corrupt(_)
+        ));
     }
 }

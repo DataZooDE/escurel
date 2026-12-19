@@ -2618,6 +2618,7 @@ dependencies = [
  "escurel-client",
  "escurel-embed",
  "escurel-index",
+ "escurel-local",
  "escurel-md",
  "escurel-quota",
  "escurel-storage",
@@ -2796,6 +2797,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "escurel-local"
+version = "1.0.0"
+dependencies = [
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "escurel-md"
 version = "1.0.0"
 dependencies = [
@@ -2955,6 +2968,7 @@ dependencies = [
  "escurel-crdt",
  "escurel-embed",
  "escurel-index",
+ "escurel-local",
  "escurel-md",
  "escurel-mirror",
  "escurel-obs",

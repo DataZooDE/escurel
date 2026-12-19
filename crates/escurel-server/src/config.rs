@@ -516,6 +516,7 @@ struct TomlServer {
     data_dir: Option<String>,
     #[serde(alias = "listen")]
     listen_http: Option<String>,
+    allow_non_loopback: Option<bool>,
     tenant: Option<String>,
     default_workspace: Option<String>,
     version: Option<String>,
@@ -912,6 +913,8 @@ pub struct EscurelConfig {
     pub mode: crate::local_mode::ServerMode,
     pub log_format: crate::local_mode::LogFormat,
     pub local_token_file: Option<PathBuf>,
+    pub local_config_path: Option<PathBuf>,
+    pub local_confirm_reembed: bool,
     pub default_workspace: Option<String>,
     pub workspaces: Vec<crate::local_mode::WorkspaceConfig>,
     pub fts_refresh: Option<std::time::Duration>,
@@ -1313,18 +1316,30 @@ impl EscurelConfig {
     ///
     /// See [`from_env`](Self::from_env).
     pub fn from_source(env: &dyn EnvSource) -> Result<Self, ConfigError> {
-        let toml_cfg = match env.get("ESCUREL_CONFIG") {
-            Some(path) if !path.is_empty() => {
+        let local_config_path = env
+            .get("ESCUREL_CONFIG")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let toml_cfg = match local_config_path.as_ref() {
+            Some(path) => {
                 let raw =
-                    std::fs::read_to_string(&path).map_err(|source| ConfigError::ReadFile {
-                        path: path.clone(),
+                    std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+                        path: path.display().to_string(),
                         source,
                     })?;
-                toml::from_str::<TomlConfig>(&raw)
-                    .map_err(|source| ConfigError::ParseToml { path, source })?
+                toml::from_str::<TomlConfig>(&raw).map_err(|source| ConfigError::ParseToml {
+                    path: path.display().to_string(),
+                    source,
+                })?
             }
-            _ => TomlConfig::default(),
+            None => TomlConfig::default(),
         };
+        let local_confirm_reembed = env.get("ESCUREL_LOCAL_CONFIRM_REEMBED").is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
 
         // Helper: env var, then TOML fallback, then literal default.
         let pick = |var: &str, toml_val: Option<String>, default: &str| -> String {
@@ -1492,6 +1507,19 @@ impl EscurelConfig {
             toml_cfg.server.listen_http,
             default_listen,
         );
+        if mode == crate::local_mode::ServerMode::Local
+            && !crate::local_mode::local_listen_is_allowed(
+                env,
+                &listen_http,
+                toml_cfg.server.allow_non_loopback,
+            )
+        {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_LISTEN_HTTP",
+                value: listen_http,
+                reason: "ESCUREL_MODE=local requires a loopback listen address (127.0.0.1, [::1], or localhost) unless ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true or [server] allow_non_loopback = true is explicitly set",
+            });
+        }
         let tenant = pick("ESCUREL_TENANT", toml_cfg.server.tenant, "default");
 
         let fts_refresh = fts_refresh_with_default(
@@ -2304,6 +2332,8 @@ impl EscurelConfig {
             mode,
             log_format,
             local_token_file,
+            local_config_path,
+            local_confirm_reembed,
             default_workspace,
             workspaces,
             fts_refresh,
@@ -4340,6 +4370,12 @@ impl EscurelConfig {
             &ws_names,
         )?;
 
+        let preflight = crate::local_mode::preflight_local_workspaces(
+            self,
+            self.local_config_path.as_deref(),
+            self.local_confirm_reembed,
+        )?;
+
         let local_token = if self.auth.is_none() {
             let default_tok = self.data_dir.join("token");
             Some(Arc::new(
@@ -4371,6 +4407,7 @@ impl EscurelConfig {
 
         let mut ws_configs = std::collections::BTreeMap::new();
         let mut watch_configs = Vec::new();
+        let mut reembed_outcomes = std::collections::BTreeMap::new();
         for ws in &self.workspaces {
             escurel_admin::validate_tenant_id(&ws.name).map_err(|_| ConfigError::InvalidValue {
                 var: "ESCUREL_TENANT",
@@ -4430,19 +4467,34 @@ impl EscurelConfig {
 
             let opened = crate::boot_progress::open_index(&single_file).await?;
             let indexer = opened.indexer;
-            if indexer.legacy_quarantine().is_none()
-                && let Err(error) = reconcile_embedding_space(&indexer).await
-            {
-                if self.embedder_required {
-                    return Err(error.into());
+            let rebuild_marker = ws_dir.join(escurel_local::REBUILD_CORPUS_MARKER);
+            if rebuild_marker.exists() {
+                indexer.rebuild().await?;
+                let _ = indexer.refresh_fts_if_stale().await;
+                std::fs::remove_file(&rebuild_marker).map_err(|source| ConfigError::ReadFile {
+                    path: rebuild_marker.display().to_string(),
+                    source,
+                })?;
+            }
+            if indexer.legacy_quarantine().is_none() {
+                match indexer.reconcile_embedding_space().await {
+                    Ok(outcome) => {
+                        log_embedding_space(&indexer, &outcome);
+                        reembed_outcomes.insert(ws.name.clone(), outcome);
+                    }
+                    Err(error) => {
+                        if self.embedder_required {
+                            return Err(error.into());
+                        }
+                        embedder.degrade(self.embedding_dim);
+                        tracing::error!(
+                            target: "escurel",
+                            workspace = %ws.name,
+                            %error,
+                            "re-embedding into the configured model failed; embedder is DEGRADED"
+                        );
+                    }
                 }
-                embedder.degrade(self.embedding_dim);
-                tracing::error!(
-                    target: "escurel",
-                    workspace = %ws.name,
-                    %error,
-                    "re-embedding into the configured model failed; embedder is DEGRADED"
-                );
             }
             let crdt_conn = opened
                 .crdt_conn
@@ -4538,6 +4590,8 @@ impl EscurelConfig {
             workspaces: ws_configs,
             watch_configs,
             local_token,
+            recovery_notices: preflight.recovery_notices,
+            reembed_outcomes,
             fts_refresh: self.fts_refresh,
             shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
             mcp_max_body_bytes: self.mcp_max_body_bytes,

@@ -7,9 +7,14 @@
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use escurel_local::{
+    LocalInstanceLock, REBUILD_CORPUS_MARKER, WorkspaceLayout, atomic_replace_file, backups_dir,
+    create_dir_0700, create_randomized_temp_file, random_hex, write_file_atomic,
+};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -18,9 +23,29 @@ use tar::{Archive, Builder, EntryType};
 use walkdir::WalkDir;
 
 use crate::local::{
-    LockState, create_dir_0700, inspect_lock, load_config, resolve_config_path, resolve_data_dir,
-    validate_workspace_name,
+    find_server_binary, load_config, resolve_config_path, resolve_data_dir, validate_workspace_name,
 };
+
+const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_ENTRIES: usize = 100_000;
+
+#[derive(Debug, Clone, Copy)]
+struct RestoreLimits {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+}
+
+impl Default for RestoreLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
+}
 
 #[derive(Args, Debug)]
 pub struct BackupArgs {
@@ -41,17 +66,63 @@ pub struct RestoreArgs {
     pub force: bool,
 }
 
+fn normal_segments(rel: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg.to_str()?.to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_excluded_name(rel: &Path) -> bool {
-    let rel_str = rel.to_string_lossy();
-    let lower = rel_str.to_ascii_lowercase();
-    if lower.starts_with("oauth/") || lower.starts_with("blobs/inbox/") {
+    let Some(segments) = normal_segments(rel) else {
+        return true;
+    };
+    let lower_segs: Vec<String> = segments.iter().map(|s| s.to_ascii_lowercase()).collect();
+    if lower_segs.first().map(String::as_str) == Some("oauth") {
         return true;
     }
-    let file_name = rel
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if lower_segs.len() >= 2 && lower_segs[0] == "blobs" && lower_segs[1] == "inbox" {
+        return true;
+    }
+    let Some(file_name) = lower_segs.last().map(String::as_str) else {
+        return false;
+    };
 
     file_name.ends_with(".duckdb")
         || file_name.ends_with(".duckdb.wal")
@@ -66,19 +137,36 @@ fn is_excluded_name(rel: &Path) -> bool {
         || file_name == "peer-state.json"
         || file_name == ".ds_store"
         || file_name == "thumbs.db"
-        || file_name.contains("secret")
+        || file_name.ends_with(".secret")
+        || file_name.ends_with(".secrets")
+        || matches!(
+            file_name,
+            "secrets.json"
+                | "secrets.toml"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "client_secret.json"
+                | "credentials.json"
+                | ".env"
+        )
+        || file_name.starts_with(".env.")
 }
 
-fn append_dir_filtered<W: std::io::Write>(
-    builder: &mut Builder<W>,
+fn format_archive_rel(rel: &Path) -> String {
+    normal_segments(rel)
+        .map(|s| s.join("/"))
+        .unwrap_or_else(|| rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn collect_dir_filtered(
     src_root: &Path,
     archive_prefix: &str,
-    files_included: &mut usize,
-) -> Result<()> {
+    excluded: &mut Vec<String>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     if !src_root.exists() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut entries: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in WalkDir::new(src_root).follow_links(false) {
         let entry = entry.with_context(|| format!("walk {}", src_root.display()))?;
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
@@ -90,21 +178,13 @@ fn append_dir_filtered<W: std::io::Write>(
             .context("strip backup source prefix")?;
         let archive_rel = Path::new(archive_prefix).join(rel);
         if is_excluded_name(&archive_rel) {
+            excluded.push(format_archive_rel(&archive_rel));
             continue;
         }
-        paths.push(entry.path().to_path_buf());
+        entries.push((entry.path().to_path_buf(), archive_rel));
     }
-    paths.sort();
-
-    for full in paths {
-        let rel = full.strip_prefix(src_root)?;
-        let archive_rel = Path::new(archive_prefix).join(rel);
-        builder
-            .append_path_with_name(&full, &archive_rel)
-            .with_context(|| format!("archive {}", full.display()))?;
-        *files_included += 1;
-    }
-    Ok(())
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
 }
 
 fn unique_backup_path(out_dir: &Path, workspace: &str) -> PathBuf {
@@ -184,56 +264,89 @@ pub fn cmd_backup(
         bail!("workspace `{workspace}` is not declared in config.toml");
     }
 
-    let out_dir = args.out.unwrap_or_else(|| data_dir.join("backups"));
+    let out_dir = args.out.unwrap_or_else(|| backups_dir(&data_dir));
     create_dir_0700(&out_dir)?;
 
     let archive_path = unique_backup_path(&out_dir, &workspace);
-    let tmp_path = out_dir.join(format!(".escurel-backup-{}.tar.gz.tmp", std::process::id()));
+    let (file, tmp_path) = create_randomized_temp_file(&archive_path, true)
+        .with_context(|| format!("create temp backup in {}", out_dir.display()))?;
 
-    let ws_dir = data_dir.join("workspaces").join(&workspace);
-    let tenant_root = ws_dir.join("tenants").join(&workspace);
-    let markdown_dir = tenant_root.join("markdown");
-    let blobs_dir = tenant_root.join("blobs");
+    let layout = WorkspaceLayout::new(&data_dir, &workspace);
+    let markdown_dir = layout.markdown_dir();
+    let blobs_dir = layout.blobs_dir();
 
-    let mut files_included = 0usize;
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("create {}", tmp_path.display()))?;
+    let mut excluded = Vec::new();
+    let md_entries = collect_dir_filtered(&markdown_dir, "markdown", &mut excluded)?;
+    let blob_entries = collect_dir_filtered(&blobs_dir, "blobs", &mut excluded)?;
+    excluded.sort();
+
+    let has_config = config_path.exists();
+    let canonical_files = md_entries.len() + blob_entries.len();
+    let files_included = canonical_files + usize::from(has_config);
+    let manifest_bytes = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "scope": "canonical_corpus",
+        "workspace": workspace,
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "canonical_files": canonical_files,
+        "files_included": files_included,
+        "excluded_count": excluded.len(),
+        "excluded": excluded,
+    }))?;
+
+    let write_res = (|| -> Result<()> {
         let encoder = GzEncoder::new(file, Compression::default());
         let mut builder = Builder::new(encoder);
 
-        if config_path.exists() {
+        // Write `manifest.json` as the first archive entry for metadata & workspace verification.
+        let mut manifest_hdr = tar::Header::new_gnu();
+        manifest_hdr.set_size(manifest_bytes.len() as u64);
+        manifest_hdr.set_mode(0o644);
+        manifest_hdr.set_cksum();
+        builder
+            .append_data(
+                &mut manifest_hdr,
+                "manifest.json",
+                manifest_bytes.as_slice(),
+            )
+            .context("archive manifest.json")?;
+
+        if has_config {
             builder
                 .append_path_with_name(&config_path, "config.toml")
                 .with_context(|| format!("archive {}", config_path.display()))?;
-            files_included += 1;
         }
-        append_dir_filtered(&mut builder, &markdown_dir, "markdown", &mut files_included)?;
-        append_dir_filtered(&mut builder, &blobs_dir, "blobs", &mut files_included)?;
+        for (full, archive_rel) in md_entries.into_iter().chain(blob_entries) {
+            builder
+                .append_path_with_name(&full, &archive_rel)
+                .with_context(|| format!("archive {}", full.display()))?;
+        }
 
         let encoder = builder.into_inner().context("finalize tar archive")?;
         let file = encoder.finish().context("finalize gzip stream")?;
         file.sync_all().context("sync backup archive")?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    std::fs::rename(&tmp_path, &archive_path)
-        .with_context(|| format!("save backup {}", archive_path.display()))?;
+    if let Err(err) = atomic_replace_file(&tmp_path, &archive_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("save backup {}", archive_path.display()));
+    }
 
     let bytes = std::fs::metadata(&archive_path)?.len();
     let pruned = prune_old_backups(&out_dir, &workspace, args.keep)?;
 
     Ok(json!({
         "status": "backed_up",
+        "scope": "canonical_corpus",
         "workspace": workspace,
         "archive": archive_path.display().to_string(),
         "files_included": files_included,
+        "excluded_count": excluded.len(),
+        "excluded": excluded,
         "bytes": bytes,
         "kept": args.keep,
         "pruned": pruned,
@@ -253,14 +366,24 @@ fn validate_archive_rel_path(raw_bytes: &[u8], parsed: &Path) -> Result<PathBuf>
         bail!("unsafe absolute archive entry path `{}`", parsed.display());
     }
     let mut clean = PathBuf::new();
+    let mut segments: Vec<String> = Vec::new();
     for comp in parsed.components() {
         match comp {
             Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
+                let Some(s) = seg.to_str() else {
+                    bail!("archive entry segment is not valid UTF-8 in `{raw_str}`");
+                };
                 if s == ".." {
                     bail!("unsafe path traversal in archive entry `{raw_str}`");
                 }
-                clean.push(seg);
+                if s.contains(':') {
+                    bail!("unsafe NTFS ADS / colon segment `{s}` in archive entry `{raw_str}`");
+                }
+                if is_windows_reserved_name(s) {
+                    bail!("unsafe Windows reserved device name `{s}` in archive entry `{raw_str}`");
+                }
+                clean.push(s);
+                segments.push(s.to_owned());
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -271,18 +394,16 @@ fn validate_archive_rel_path(raw_bytes: &[u8], parsed: &Path) -> Result<PathBuf>
             }
         }
     }
-    if clean.as_os_str().is_empty() {
+    if segments.is_empty() {
         return Ok(clean);
     }
-    let clean_str = clean.to_string_lossy();
-    let allowed = clean_str == "config.toml"
-        || clean_str == "markdown"
-        || clean_str.starts_with("markdown/")
-        || clean_str == "blobs"
-        || clean_str.starts_with("blobs/");
+    let allowed = segments == ["manifest.json"]
+        || segments == ["config.toml"]
+        || segments[0] == "markdown"
+        || segments[0] == "blobs";
     if !allowed || is_excluded_name(&clean) {
         bail!(
-            "disallowed archive entry `{clean_str}` (only canonical config.toml, markdown/, and blobs/ may be restored)"
+            "disallowed archive entry `{raw_str}` (only canonical manifest.json, config.toml, markdown/, and blobs/ may be restored)"
         );
     }
     Ok(clean)
@@ -294,38 +415,190 @@ fn dir_has_entries(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
-    if !src.exists() {
+fn count_files_recursive(path: &Path) -> Result<usize> {
+    if !path.exists() {
         return Ok(0);
     }
-    create_dir_0700(dst)?;
     let mut count = 0usize;
-    for entry in WalkDir::new(src).follow_links(false) {
+    for entry in WalkDir::new(path).follow_links(false) {
         let entry = entry?;
-        let rel = entry.path().strip_prefix(src)?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let target = dst.join(rel);
-        if entry.file_type().is_dir() {
-            create_dir_0700(&target)?;
-        } else if entry.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                create_dir_0700(parent)?;
-            }
-            std::fs::copy(entry.path(), &target).with_context(|| {
-                format!("copy {} -> {}", entry.path().display(), target.display())
-            })?;
+        if entry.file_type().is_file() {
             count += 1;
         }
     }
     Ok(count)
 }
 
-pub fn cmd_restore(
+fn swap_dir_pair<F>(
+    staged_md: Option<&Path>,
+    staged_blobs: Option<&Path>,
+    live_md: &Path,
+    live_blobs: &Path,
+    before_blobs_hook: F,
+) -> Result<usize>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let parent = live_md
+        .parent()
+        .context("live markdown directory has no parent")?;
+    let suffix = format!("restore-prev-{}-{}", std::process::id(), random_hex(4));
+    let prev_md = parent.join(format!("markdown.{suffix}"));
+    let prev_blobs = parent.join(format!("blobs.{suffix}"));
+
+    let mut moved_prev_md = false;
+    let mut moved_prev_blobs = false;
+    let mut moved_live_md = false;
+    let mut moved_live_blobs = false;
+
+    let rollback = |moved_live_md: bool,
+                    moved_live_blobs: bool,
+                    moved_prev_md: bool,
+                    moved_prev_blobs: bool| {
+        if moved_live_blobs {
+            if let Some(sb) = staged_blobs {
+                let _ = std::fs::rename(live_blobs, sb);
+            }
+            if live_blobs.exists() {
+                let _ = std::fs::remove_dir_all(live_blobs);
+            }
+        }
+        if moved_live_md {
+            if let Some(sm) = staged_md {
+                let _ = std::fs::rename(live_md, sm);
+            }
+            if live_md.exists() {
+                let _ = std::fs::remove_dir_all(live_md);
+            }
+        }
+        if moved_prev_md && prev_md.exists() && !live_md.exists() {
+            let _ = std::fs::rename(&prev_md, live_md);
+        }
+        if moved_prev_blobs && prev_blobs.exists() && !live_blobs.exists() {
+            let _ = std::fs::rename(&prev_blobs, live_blobs);
+        }
+    };
+
+    let swap_res = (|| -> Result<usize> {
+        if live_md.exists() {
+            std::fs::rename(live_md, &prev_md)
+                .with_context(|| format!("backup existing {}", live_md.display()))?;
+            moved_prev_md = true;
+        }
+        if live_blobs.exists() {
+            std::fs::rename(live_blobs, &prev_blobs)
+                .with_context(|| format!("backup existing {}", live_blobs.display()))?;
+            moved_prev_blobs = true;
+        }
+
+        let mut restored_files = 0usize;
+        if let Some(sm) = staged_md
+            && sm.exists()
+        {
+            std::fs::rename(sm, live_md)
+                .with_context(|| format!("swap staged markdown into {}", live_md.display()))?;
+            moved_live_md = true;
+            restored_files += count_files_recursive(live_md)?;
+        }
+
+        before_blobs_hook()?;
+
+        if let Some(sb) = staged_blobs
+            && sb.exists()
+        {
+            std::fs::rename(sb, live_blobs)
+                .with_context(|| format!("swap staged blobs into {}", live_blobs.display()))?;
+            moved_live_blobs = true;
+            restored_files += count_files_recursive(live_blobs)?;
+        }
+
+        Ok(restored_files)
+    })();
+
+    match swap_res {
+        Ok(n) => {
+            if moved_prev_md && prev_md.exists() {
+                let _ = std::fs::remove_dir_all(&prev_md);
+            }
+            if moved_prev_blobs && prev_blobs.exists() {
+                let _ = std::fs::remove_dir_all(&prev_blobs);
+            }
+            Ok(n)
+        }
+        Err(err) => {
+            rollback(
+                moved_live_md,
+                moved_live_blobs,
+                moved_prev_md,
+                moved_prev_blobs,
+            );
+            Err(err)
+        }
+    }
+}
+
+enum DbHealthProbe {
+    Healthy,
+    CorruptOrStale { warnings: Vec<String> },
+}
+
+fn has_duckdb_magic(db_path: &Path) -> bool {
+    let Ok(mut f) = File::open(db_path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    n >= 12 && &header[8..12] == b"DUCK"
+}
+
+fn probe_existing_duckdb(db_path: &Path) -> DbHealthProbe {
+    if !has_duckdb_magic(db_path) {
+        return DbHealthProbe::CorruptOrStale {
+            warnings: Vec::new(),
+        };
+    }
+    let Ok(server_bin) = find_server_binary(None) else {
+        return DbHealthProbe::Healthy;
+    };
+    let Ok(out) = Command::new(server_bin)
+        .arg("inspect-db")
+        .arg(db_path)
+        .output()
+    else {
+        return DbHealthProbe::Healthy;
+    };
+    if out.status.success() {
+        return DbHealthProbe::Healthy;
+    }
+    let mut warnings = Vec::new();
+    if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+        let mut non_empty = Vec::new();
+        for table in ["drafts", "chat_messages", "external_credentials"] {
+            let count = val[table].as_u64().unwrap_or(0);
+            if count > 0 {
+                non_empty.push(format!("{table}={count}"));
+            }
+        }
+        if !non_empty.is_empty() {
+            let msg = format!(
+                "dropped {} which held non-empty non-canonical table(s): {} (scope is canonical_corpus only)",
+                db_path.display(),
+                non_empty.join(", ")
+            );
+            eprintln!("escurel restore: warning: {msg}");
+            warnings.push(msg);
+        }
+    }
+    DbHealthProbe::CorruptOrStale { warnings }
+}
+
+fn restore_with_limits(
     args: RestoreArgs,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
+    limits: RestoreLimits,
 ) -> Result<Value> {
     if !args.archive.is_file() {
         bail!("backup archive does not exist: {}", args.archive.display());
@@ -337,13 +610,6 @@ pub fn cmd_restore(
         .then(|| load_config(&config_path))
         .transpose()?;
     let data_dir = resolve_data_dir(cfg.as_ref())?;
-
-    if let LockState::Running(info) = inspect_lock(&data_dir)? {
-        bail!(
-            "escurel-server is currently running (pid={}); run `escurel down` before restoring",
-            info.pid
-        );
-    }
 
     let workspace = match cli_workspace {
         Some(ws) => ws.to_owned(),
@@ -358,10 +624,19 @@ pub fn cmd_restore(
     };
     validate_workspace_name(&workspace)?;
 
-    let ws_dir = data_dir.join("workspaces").join(&workspace);
-    let tenant_root = ws_dir.join("tenants").join(&workspace);
-    let markdown_dir = tenant_root.join("markdown");
-    let blobs_dir = tenant_root.join("blobs");
+    create_dir_0700(&data_dir)?;
+    let _lock = LocalInstanceLock::acquire_maintenance(
+        &data_dir,
+        "restore",
+        std::slice::from_ref(&workspace),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let layout = WorkspaceLayout::new(&data_dir, &workspace);
+    let ws_dir = layout.ws_dir();
+    let tenant_root = layout.tenant_root();
+    let markdown_dir = layout.markdown_dir();
+    let blobs_dir = layout.blobs_dir();
 
     if !args.force && (dir_has_entries(&markdown_dir) || dir_has_entries(&blobs_dir)) {
         bail!(
@@ -370,19 +645,30 @@ pub fn cmd_restore(
         );
     }
 
-    create_dir_0700(&data_dir)?;
     let staging = tempfile::Builder::new()
         .prefix(".restore-staging-")
         .tempdir_in(&data_dir)
         .context("create restore staging directory")?;
 
-    // Pass 1: validate EVERY archive entry and unpack safely into staging.
+    // Pass 1: validate EVERY archive entry and stream safely into staging with DoS caps.
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut canonical_files = 0usize;
+    let mut archive_workspace: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
     {
         let file = File::open(&args.archive)
             .with_context(|| format!("open {}", args.archive.display()))?;
         let dec = GzDecoder::new(file);
         let mut tar = Archive::new(dec);
         for entry_res in tar.entries().context("read tar archive entries")? {
+            entry_count += 1;
+            if entry_count > limits.max_entries {
+                bail!(
+                    "backup archive exceeds maximum entry count ({})",
+                    limits.max_entries
+                );
+            }
             let mut entry = entry_res.context("decode tar entry")?;
             let entry_type = entry.header().entry_type();
             if entry_type != EntryType::Regular && entry_type != EntryType::Directory {
@@ -401,33 +687,87 @@ pub fn cmd_restore(
             if entry_type == EntryType::Directory {
                 create_dir_0700(&staged_target)?;
             } else {
+                let declared_size = entry.header().size().context("read tar entry size")?;
+                if declared_size > limits.max_file_bytes {
+                    bail!(
+                        "archive entry `{}` ({declared_size} bytes) exceeds per-file cap ({} bytes)",
+                        clean.display(),
+                        limits.max_file_bytes
+                    );
+                }
+                if total_bytes.saturating_add(declared_size) > limits.max_total_bytes {
+                    bail!(
+                        "archive exceeds cumulative restore byte cap ({} bytes)",
+                        limits.max_total_bytes
+                    );
+                }
                 if let Some(parent) = staged_target.parent() {
                     create_dir_0700(parent)?;
                 }
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                std::fs::write(&staged_target, &buf)
-                    .with_context(|| format!("stage {}", clean.display()))?;
+                let remaining = limits
+                    .max_file_bytes
+                    .min(limits.max_total_bytes.saturating_sub(total_bytes));
+                let mut out_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_target)
+                    .with_context(|| format!("create staged file {}", clean.display()))?;
+                let mut limited = (&mut entry).take(remaining.saturating_add(1));
+                let copied = std::io::copy(&mut limited, &mut out_file)
+                    .with_context(|| format!("stream {}", clean.display()))?;
+                if copied > remaining {
+                    bail!(
+                        "archive entry `{}` exceeded restore byte cap ({} bytes)",
+                        clean.display(),
+                        remaining
+                    );
+                }
+                total_bytes += copied;
+                if let Some(segs) = normal_segments(&clean) {
+                    if segs == ["manifest.json"] {
+                        let manifest_raw = std::fs::read_to_string(&staged_target)
+                            .context("read staged manifest.json")?;
+                        let manifest: Value = serde_json::from_str(&manifest_raw)
+                            .context("parse archive manifest.json")?;
+                        if let Some(src_ws) = manifest["workspace"].as_str() {
+                            archive_workspace = Some(src_ws.to_owned());
+                            if src_ws != workspace {
+                                if !args.force {
+                                    bail!(
+                                        "backup archive belongs to workspace `{src_ws}`, not target workspace `{workspace}` (pass `--force` to override)"
+                                    );
+                                }
+                                warnings.push(format!(
+                                    "restoring archive created for workspace `{src_ws}` into `{workspace}` via --force"
+                                ));
+                            }
+                        }
+                    } else if matches!(segs.first().map(String::as_str), Some("markdown" | "blobs"))
+                    {
+                        canonical_files += 1;
+                    }
+                }
             }
         }
     }
 
-    // Pass 2: apply validated canonical files into the workspace and drop any stale DuckDB.
-    create_dir_0700(&tenant_root)?;
-    if args.force {
-        if markdown_dir.exists() {
-            std::fs::remove_dir_all(&markdown_dir)
-                .with_context(|| format!("clear {}", markdown_dir.display()))?;
-        }
-        if blobs_dir.exists() {
-            std::fs::remove_dir_all(&blobs_dir)
-                .with_context(|| format!("clear {}", blobs_dir.display()))?;
-        }
+    if canonical_files == 0 {
+        bail!(
+            "backup archive contains 0 canonical files under markdown/ or blobs/; refusing restore"
+        );
     }
 
-    let mut restored_files = 0usize;
-    restored_files += copy_dir_recursive(&staging.path().join("markdown"), &markdown_dir)?;
-    restored_files += copy_dir_recursive(&staging.path().join("blobs"), &blobs_dir)?;
+    // Pass 2: move staged directories onto the same volume and swap live dirs atomically with rollback.
+    create_dir_0700(&tenant_root)?;
+    let staged_md = staging.path().join("markdown");
+    let staged_blobs = staging.path().join("blobs");
+    let restored_files = swap_dir_pair(
+        staged_md.exists().then_some(staged_md.as_path()),
+        staged_blobs.exists().then_some(staged_blobs.as_path()),
+        &markdown_dir,
+        &blobs_dir,
+        || Ok(()),
+    )?;
 
     let staged_cfg = staging.path().join("config.toml");
     let mut restored_config = false;
@@ -440,29 +780,389 @@ pub fn cmd_restore(
         restored_config = true;
     }
 
+    let db_path = layout.db_path();
+    let mut preserved_db = false;
     let mut dropped_stale_db = false;
-    for derived in ["escurel.duckdb", "escurel.duckdb.wal", "watch-state.json"] {
-        let p = ws_dir.join(derived);
-        if p.exists() {
-            std::fs::remove_file(&p)
-                .with_context(|| format!("remove stale derived {}", p.display()))?;
-            if derived == "escurel.duckdb" {
-                dropped_stale_db = true;
+    if db_path.exists() {
+        match probe_existing_duckdb(&db_path) {
+            DbHealthProbe::Healthy => {
+                // Keep healthy `escurel.duckdb` (+ `.wal`) so non-derived canonical
+                // tables (`drafts`, `external_credentials`, `chat_messages`, `branches`)
+                // survive restore; next boot runs scoped `indexer.rebuild()`.
+                let marker = ws_dir.join(REBUILD_CORPUS_MARKER);
+                write_file_atomic(&marker, b"restore\n")
+                    .with_context(|| format!("write {}", marker.display()))?;
+                preserved_db = true;
+            }
+            DbHealthProbe::CorruptOrStale {
+                warnings: mut db_warnings,
+            } => {
+                warnings.append(&mut db_warnings);
+                for derived in ["escurel.duckdb", "escurel.duckdb.wal"] {
+                    let p = ws_dir.join(derived);
+                    if p.exists() {
+                        std::fs::remove_file(&p)
+                            .with_context(|| format!("remove stale derived {}", p.display()))?;
+                        if derived == "escurel.duckdb" {
+                            dropped_stale_db = true;
+                        }
+                    }
+                }
             }
         }
+    }
+    let watch_state = ws_dir.join("watch-state.json");
+    if watch_state.exists() {
+        std::fs::remove_file(&watch_state)
+            .with_context(|| format!("remove stale derived {}", watch_state.display()))?;
     }
 
     Ok(json!({
         "status": "restored",
+        "scope": "canonical_corpus",
         "workspace": workspace,
+        "archive_workspace": archive_workspace,
         "archive": args.archive.display().to_string(),
         "workspace_dir": ws_dir.display().to_string(),
         "restored_files": restored_files,
         "restored_config": restored_config,
+        "preserved_db": preserved_db,
+        "rebuild_corpus_marker": preserved_db,
         "dropped_stale_db": dropped_stale_db,
+        "warnings": warnings,
         "next_steps": [
             "Run `escurel up` to rebuild the local DuckDB index from the restored markdown/ and blobs/",
             "Run `escurel doctor` to verify workspace readiness and index health"
         ],
     }))
+}
+
+pub fn cmd_restore(
+    args: RestoreArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    restore_with_limits(args, cli_workspace, cli_config, RestoreLimits::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_excluded_name_preserves_secrets_management_md_and_excludes_exact_secrets() {
+        assert!(!is_excluded_name(Path::new(
+            "markdown/notes/secrets-management.md"
+        )));
+        assert!(!is_excluded_name(Path::new("markdown/my-secret-plan.md")));
+        assert!(is_excluded_name(Path::new("oauth/personal.json")));
+        assert!(is_excluded_name(Path::new("blobs/inbox/pending.bin")));
+        assert!(is_excluded_name(Path::new("markdown/credentials.json")));
+        assert!(is_excluded_name(Path::new("markdown/app.secret")));
+        assert!(is_excluded_name(Path::new("markdown/.env")));
+        assert!(is_excluded_name(Path::new("escurel.duckdb")));
+        assert!(is_excluded_name(Path::new("server.lock")));
+    }
+
+    #[test]
+    fn validate_archive_rel_path_rejects_ads_and_windows_reserved_names() {
+        assert_eq!(
+            validate_archive_rel_path(
+                b"markdown/notes/secrets-management.md",
+                Path::new("markdown/notes/secrets-management.md")
+            )
+            .unwrap(),
+            PathBuf::from("markdown/notes/secrets-management.md")
+        );
+
+        for bad in [
+            "markdown/note.md:Zone.Identifier",
+            "markdown/CON.md",
+            "markdown/prn",
+            "markdown/aux.txt",
+            "markdown/NUL.md",
+            "markdown/COM1.txt",
+            "markdown/lpt9.md",
+            "markdown/../../evil.md",
+            "markdown\\evil.md",
+            "/etc/passwd",
+        ] {
+            let err = validate_archive_rel_path(bad.as_bytes(), Path::new(bad)).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_reports_scope_and_excluded_and_archives_secrets_management_md() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let tenant_root = data_dir.join("workspaces/personal/tenants/personal");
+        let md_notes = tenant_root.join("markdown/notes");
+        let inbox = tenant_root.join("blobs/inbox");
+        std::fs::create_dir_all(&md_notes).unwrap();
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(md_notes.join("secrets-management.md"), "# Vault guide\n").unwrap();
+        std::fs::write(md_notes.join("credentials.json"), "{\"api_key\":\"x\"}\n").unwrap();
+        std::fs::write(inbox.join("pending.bin"), b"inbox").unwrap();
+
+        let out = cmd_backup(
+            BackupArgs { out: None, keep: 7 },
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        assert_eq!(out["scope"], "canonical_corpus");
+        assert_eq!(out["excluded_count"], 2);
+        let excluded: Vec<&str> = out["excluded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(excluded.contains(&"markdown/notes/credentials.json"));
+        assert!(excluded.contains(&"blobs/inbox/pending.bin"));
+
+        let f = File::open(out["archive"].as_str().unwrap()).unwrap();
+        let mut tar = Archive::new(GzDecoder::new(f));
+        let names: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"markdown/notes/secrets-management.md".to_owned()));
+        assert!(!names.contains(&"markdown/notes/credentials.json".to_owned()));
+    }
+
+    #[test]
+    fn restore_refuses_empty_archive_even_with_force() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let live_md = data_dir.join("workspaces/personal/tenants/personal/markdown");
+        std::fs::create_dir_all(&live_md).unwrap();
+        std::fs::write(live_md.join("keep.md"), "# Must survive\n").unwrap();
+
+        let empty_archive = dir.path().join("empty.tar.gz");
+        {
+            let f = File::create(&empty_archive).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let builder = Builder::new(enc);
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err = cmd_restore(
+            RestoreArgs {
+                archive: empty_archive,
+                force: true,
+            },
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("0 canonical") || err.to_string().contains("empty"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(live_md.join("keep.md")).unwrap(),
+            "# Must survive\n"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_tar_bomb_before_touching_live_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let live_md = data_dir.join("workspaces/personal/tenants/personal/markdown");
+        std::fs::create_dir_all(&live_md).unwrap();
+        std::fs::write(live_md.join("keep.md"), "# Live intact\n").unwrap();
+
+        let bomb_archive = dir.path().join("bomb.tar.gz");
+        {
+            let f = File::create(&bomb_archive).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut builder = Builder::new(enc);
+            let big = vec![b'A'; 4096];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(big.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "markdown/huge.md", big.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err = restore_with_limits(
+            RestoreArgs {
+                archive: bomb_archive,
+                force: true,
+            },
+            Some("personal"),
+            Some(&cfg_path),
+            RestoreLimits {
+                max_file_bytes: 1024,
+                max_total_bytes: 2048,
+                max_entries: 100,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cap"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(live_md.join("keep.md")).unwrap(),
+            "# Live intact\n"
+        );
+    }
+
+    #[test]
+    fn restore_swap_rollback_preserves_live_markdown_and_blobs_on_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant = dir.path().join("tenant");
+        let staged = dir.path().join("staged");
+        let live_md = tenant.join("markdown");
+        let live_blobs = tenant.join("blobs");
+        let staged_md = staged.join("markdown");
+        let staged_blobs = staged.join("blobs");
+        std::fs::create_dir_all(&live_md).unwrap();
+        std::fs::create_dir_all(&live_blobs).unwrap();
+        std::fs::create_dir_all(&staged_md).unwrap();
+        std::fs::create_dir_all(&staged_blobs).unwrap();
+
+        std::fs::write(live_md.join("orig.md"), "original-md").unwrap();
+        std::fs::write(live_blobs.join("orig.bin"), "original-blob").unwrap();
+        std::fs::write(staged_md.join("new.md"), "new-md").unwrap();
+        std::fs::write(staged_blobs.join("new.bin"), "new-blob").unwrap();
+
+        let err = swap_dir_pair(
+            Some(&staged_md),
+            Some(&staged_blobs),
+            &live_md,
+            &live_blobs,
+            || bail!("injected blobs swap failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected blobs swap failure"));
+        assert_eq!(
+            std::fs::read_to_string(live_md.join("orig.md")).unwrap(),
+            "original-md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(live_blobs.join("orig.bin")).unwrap(),
+            "original-blob"
+        );
+        assert!(!live_md.join("new.md").exists());
+    }
+
+    #[test]
+    fn restore_refuses_when_server_lock_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let archive = dir.path().join("dummy.tar.gz");
+        std::fs::write(&archive, b"dummy").unwrap();
+
+        let _lock = LocalInstanceLock::acquire_maintenance(
+            &data_dir,
+            "other-restore",
+            &["personal".to_owned()],
+        )
+        .unwrap();
+
+        let err = cmd_restore(
+            RestoreArgs {
+                archive,
+                force: true,
+            },
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("holds") || err.to_string().contains("server.lock"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_workspace_mismatch_without_force() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n\n[workspaces.work]\npack = \"personal-kb\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let md_dir = data_dir.join("workspaces/personal/tenants/personal/markdown");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(md_dir.join("note.md"), "# Note\n").unwrap();
+
+        let backup_out = cmd_backup(
+            BackupArgs { out: None, keep: 7 },
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        let archive = PathBuf::from(backup_out["archive"].as_str().unwrap());
+
+        let err = cmd_restore(
+            RestoreArgs {
+                archive,
+                force: false,
+            },
+            Some("work"),
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("personal") && err.to_string().contains("work"),
+            "unexpected mismatch error: {err}"
+        );
+    }
 }

@@ -127,6 +127,11 @@ async fn corrupt_local_duckdb_is_quarantined_and_rebuilt_from_canonical_lanes() 
     let token_path = root.path().join("token");
     let token_value = "resilience-test-token-123456";
     std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cfg_path = root.path().join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -395,6 +400,11 @@ async fn reembed_cost_guard_blocks_above_threshold_and_allows_with_confirm_reemb
     let token_path = root.path().join("token");
     let token_value = "reembed-guard-token-abcdef";
     std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cfg_path = root.path().join("config.toml");
 
     let write_cfg = |model: &str, threshold: u64, confirm: Option<bool>| {
@@ -615,4 +625,186 @@ fn server_mode_does_not_auto_quarantine_corrupt_duckdb() {
         find_corrupt_files(&tenant_dir, "escurel.duckdb.corrupt.").is_empty(),
         "server mode must NEVER auto-quarantine escurel.duckdb"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corruption_quarantine_caps_corrupt_backups_at_three() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let token_path = root.path().join("token");
+    std::fs::write(&token_path, "cap-test-token-123\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let ws_dir = data_dir.join("workspaces").join("personal");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    for ts in [1000_u64, 2000, 3000, 4000] {
+        std::fs::write(ws_dir.join(format!("escurel.duckdb.corrupt.{ts}")), b"old").unwrap();
+        std::fs::write(
+            ws_dir.join(format!("escurel.duckdb.corrupt.{ts}.wal")),
+            b"old-wal",
+        )
+        .unwrap();
+    }
+    std::fs::write(ws_dir.join("escurel.duckdb"), b"").unwrap();
+    std::fs::write(ws_dir.join("escurel.duckdb.wal"), b"bad-wal").unwrap();
+
+    let mut child = cargo_bin("escurel-server")
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("boot local server with 0-byte corrupt db");
+    let _addr = read_listen_addr(&mut child);
+    terminate(child);
+
+    let corrupt_stems: Vec<String> = find_corrupt_files(&ws_dir, "escurel.duckdb.corrupt.")
+        .into_iter()
+        .filter(|n| !n.ends_with(".wal"))
+        .collect();
+    assert!(
+        corrupt_stems.len() <= 3,
+        "expected at most 3 .corrupt.* backups retained, got {}: {:?}",
+        corrupt_stems.len(),
+        corrupt_stems
+    );
+    assert!(
+        !ws_dir.join("escurel.duckdb.corrupt.1000").exists(),
+        "oldest .corrupt.1000 should have been pruned"
+    );
+    assert!(
+        !ws_dir.join("escurel.duckdb.corrupt.1000.wal").exists(),
+        "oldest .corrupt.1000.wal should have been pruned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_index_always_still_enforces_reembed_cost_guard() {
+    let (embed_addr, embed_calls, embed_server) = spawn_mock_openai_server().await;
+    let openai_base = format!("http://{embed_addr}/v1");
+
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let token_path = root.path().join("token");
+    let token_value = "always-rebuild-guard-token";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cfg_path = root.path().join("config.toml");
+
+    let write_cfg = |model: &str| {
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "openai"
+model = "{model}"
+reembed_confirm_threshold = 4
+
+[workspaces.personal]
+"#,
+                data_dir.display(),
+            ),
+        )
+        .unwrap();
+    };
+
+    write_cfg("text-embedding-3-small");
+    let mut child = cargo_bin("escurel-server")
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .env("OPENAI_API_KEY", "sk-test-local-mock")
+        .env("ESCUREL_EMBEDDING_OPENAI_BASE_URL", &openai_base)
+        .env("ESCUREL_EGRESS_ALLOW_LOOPBACK", "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("boot initial local server");
+    let addr = read_listen_addr(&mut child);
+    let mcp_url = format!("http://{addr}/w/personal/mcp");
+    let http = reqwest::Client::new();
+
+    mcp_call(
+        &http,
+        &mcp_url,
+        token_value,
+        "update_page",
+        json!({
+            "page_id": "markdown/skills/note.md",
+            "content": "---\nkind: skill\nid: note\ndescription: Note.\nrequired_frontmatter: [id, title]\n---\n# note\n"
+        }),
+    )
+    .await;
+    for idx in 1..=6 {
+        mcp_call(
+            &http,
+            &mcp_url,
+            token_value,
+            "update_page",
+            json!({
+                "page_id": format!("markdown/instances/note/doc-{idx}.md"),
+                "content": format!("---\nkind: instance\nskill: note\nid: doc-{idx}\ntitle: Doc {idx}\n---\n# Doc {idx}\n\nBody {idx}.\n"),
+            }),
+        )
+        .await;
+    }
+    terminate(child);
+
+    // Switch model AND set ESCUREL_REBUILD_INDEX_ON_BOOT=always: must STILL block without --confirm-reembed!
+    write_cfg("text-embedding-3-large");
+    let calls_before = embed_calls.load(Ordering::SeqCst);
+    let out = cargo_bin("escurel-server")
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .env("ESCUREL_REBUILD_INDEX_ON_BOOT", "always")
+        .env("OPENAI_API_KEY", "sk-test-local-mock")
+        .env("ESCUREL_EMBEDDING_OPENAI_BASE_URL", &openai_base)
+        .env("ESCUREL_EGRESS_ALLOW_LOOPBACK", "true")
+        .output()
+        .expect("run escurel-server");
+    assert!(
+        !out.status.success(),
+        "RebuildIndexOnBoot::Always must NOT bypass re-embed cost guard"
+    );
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        calls_before,
+        "cost guard must refuse before calling embedding API"
+    );
+    embed_server.abort();
 }

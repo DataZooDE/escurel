@@ -6,17 +6,21 @@
 //! synced folder.
 
 use std::collections::BTreeMap;
-use std::fs::{OpenOptions, TryLockError};
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_client::SecretString;
-use rand::RngCore as _;
-use serde::{Deserialize, Serialize};
+pub(crate) use escurel_local::{
+    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, EmbeddingSection, LocalConfig, LocalInstanceLock,
+    LockState, ProcessEnv, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout,
+    WorkspaceSection, default_token_path, generate_hex_token, inspect_lock, is_loopback_host,
+    is_loopback_listen, paths_overlap, process_non_empty_env as non_empty_env, server_log_path,
+    write_file_atomic, write_secret_0600,
+};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -164,152 +168,29 @@ pub struct DoctorArgs {
     pub server_bin: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct LocalConfig {
-    #[serde(default)]
-    pub(crate) server: ServerSection,
-    #[serde(default)]
-    pub(crate) embedding: EmbeddingSection,
-    #[serde(default)]
-    pub(crate) auth: AuthSection,
-    #[serde(default)]
-    pub(crate) workspaces: BTreeMap<String, WorkspaceSection>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct ServerSection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) data_dir: Option<String>,
-    #[serde(default, alias = "listen", skip_serializing_if = "Option::is_none")]
-    pub(crate) listen_http: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) default_workspace: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) log_format: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct EmbeddingSection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reembed_confirm_threshold: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) confirm_reembed: Option<bool>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct AuthSection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) local_token_file: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct WorkspaceSection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pack: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) seed_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sync: Option<SyncSection>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(crate) struct SyncSection {
-    pub(crate) kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) folder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) client_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ServerLockInfo {
-    pub(crate) pid: u32,
-    pub(crate) url: String,
-    pub(crate) workspaces: Vec<String>,
-    pub(crate) started_at: String,
-}
-
-pub(crate) enum LockState {
-    NotRunning,
-    Stale,
-    Running(ServerLockInfo),
-}
-
-pub(crate) fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
 fn default_config_path() -> Result<PathBuf> {
-    if cfg!(target_os = "windows") {
-        if let Some(appdata) = non_empty_env("APPDATA") {
-            return Ok(PathBuf::from(appdata).join("escurel").join("config.toml"));
-        }
-        if let Some(userprofile) = non_empty_env("USERPROFILE") {
-            return Ok(PathBuf::from(userprofile)
-                .join("AppData")
-                .join("Roaming")
-                .join("escurel")
-                .join("config.toml"));
-        }
-        bail!("cannot resolve APPDATA or USERPROFILE for escurel config.toml");
-    }
-    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(xdg).join("escurel").join("config.toml"));
-    }
-    if let Some(home) = non_empty_env("HOME") {
-        return Ok(PathBuf::from(home)
-            .join(".config")
-            .join("escurel")
-            .join("config.toml"));
-    }
-    bail!("cannot resolve XDG_CONFIG_HOME or HOME for escurel config.toml");
+    escurel_local::default_config_path(&ProcessEnv).context(
+        "cannot resolve config.toml path (set APPDATA/USERPROFILE on Windows or XDG_CONFIG_HOME/HOME on Unix)",
+    )
 }
 
 fn default_data_dir() -> Result<PathBuf> {
-    if cfg!(target_os = "macos") {
-        if let Some(home) = non_empty_env("HOME") {
-            return Ok(PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("escurel"));
-        }
+    if cfg!(target_os = "macos") && non_empty_env("HOME").is_none() {
         bail!("cannot resolve HOME for escurel data dir");
     }
-    if cfg!(target_os = "windows") {
-        if let Some(local) = non_empty_env("LOCALAPPDATA") {
-            return Ok(PathBuf::from(local).join("escurel"));
-        }
-        if let Some(userprofile) = non_empty_env("USERPROFILE") {
-            return Ok(PathBuf::from(userprofile)
-                .join("AppData")
-                .join("Local")
-                .join("escurel"));
-        }
+    if cfg!(target_os = "windows")
+        && non_empty_env("LOCALAPPDATA").is_none()
+        && non_empty_env("USERPROFILE").is_none()
+    {
         bail!("cannot resolve LOCALAPPDATA or USERPROFILE for escurel data dir");
     }
-    if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(xdg).join("escurel"));
+    if !cfg!(any(target_os = "macos", target_os = "windows"))
+        && non_empty_env("XDG_DATA_HOME").is_none()
+        && non_empty_env("HOME").is_none()
+    {
+        bail!("cannot resolve XDG_DATA_HOME or HOME for escurel data dir");
     }
-    if let Some(home) = non_empty_env("HOME") {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("escurel"));
-    }
-    bail!("cannot resolve XDG_DATA_HOME or HOME for escurel data dir");
+    Ok(escurel_local::default_data_dir(&ProcessEnv))
 }
 
 pub(crate) fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -323,15 +204,7 @@ pub(crate) fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"))
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(trimmed)
+    escurel_local::expand_tilde(raw, &ProcessEnv)
 }
 
 pub(crate) fn resolve_data_dir(cfg: Option<&LocalConfig>) -> Result<PathBuf> {
@@ -344,108 +217,13 @@ pub(crate) fn resolve_data_dir(cfg: Option<&LocalConfig>) -> Result<PathBuf> {
     default_data_dir()
 }
 
-fn normalize_for_overlap(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut probe = abs.as_path();
-    let mut tail: Vec<Component<'_>> = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.components().next_back() else {
-            break;
-        };
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        tail.push(name);
-        probe = parent;
-    }
-    let mut base = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    for comp in tail.into_iter().rev() {
-        match comp {
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(seg) => base.push(seg),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    base
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let na = normalize_for_overlap(a);
-    let nb = normalize_for_overlap(b);
-    na.starts_with(&nb) || nb.starts_with(&na)
-}
-
 pub(crate) fn validate_workspace_name(name: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-    if !valid {
-        bail!(
-            "invalid workspace name `{name}`: must be 1-64 lowercase ASCII letters, digits, `-`, or `_`"
-        );
-    }
-    Ok(())
+    escurel_local::validate_workspace_name(name).map_err(|e| anyhow::anyhow!(e))
 }
 
 pub(crate) fn create_dir_0700(path: &Path) -> Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        b.mode(0o700);
-    }
-    b.create(path)
+    escurel_local::create_dir_0700(path)
         .with_context(|| format!("create directory {}", path.display()))
-}
-
-fn write_secret_0600(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_0700(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .with_context(|| format!("open {}", tmp.display()))?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
-}
-
-fn generate_hex_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn ensure_local_token(path: &Path) -> Result<()> {
@@ -458,6 +236,7 @@ fn ensure_local_token(path: &Path) -> Result<()> {
     }
     let token = generate_hex_token();
     write_secret_0600(path, &format!("{token}\n"))
+        .with_context(|| format!("write local token {}", path.display()))
 }
 
 fn local_token_path(cfg: Option<&LocalConfig>, data_dir: &Path) -> PathBuf {
@@ -467,7 +246,7 @@ fn local_token_path(cfg: Option<&LocalConfig>, data_dir: &Path) -> PathBuf {
     if let Some(p) = cfg.and_then(|c| c.auth.local_token_file.as_deref()) {
         return expand_tilde(p);
     }
-    data_dir.join("token")
+    default_token_path(data_dir)
 }
 
 fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String> {
@@ -480,50 +259,21 @@ fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String
 pub(crate) fn load_config(path: &Path) -> Result<LocalConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read {} (run `escurel init` first)", path.display()))?;
-    toml::from_str::<LocalConfig>(&raw).with_context(|| format!("parse config {}", path.display()))
+    LocalConfig::from_toml_str(&raw).with_context(|| format!("parse config {}", path.display()))
 }
 
 fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_0700(parent)?;
-    }
-    let body = toml::to_string_pretty(cfg).context("serialize config.toml")?;
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, body.as_bytes())
-        .with_context(|| format!("write temp config {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("save {}", path.display()))?;
+    let body = cfg.to_toml_pretty().context("serialize config.toml")?;
+    write_file_atomic(path, body.as_bytes()).with_context(|| format!("save {}", path.display()))?;
     Ok(())
 }
 
-pub(crate) fn inspect_lock(data_dir: &Path) -> Result<LockState> {
-    let lock_path = data_dir.join("server.lock");
-    if !lock_path.exists() {
-        return Ok(LockState::NotRunning);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("open {}", lock_path.display()))?;
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            Ok(LockState::Stale)
-        }
-        Err(TryLockError::WouldBlock) => {
-            let raw = std::fs::read_to_string(&lock_path)
-                .with_context(|| format!("read {}", lock_path.display()))?;
-            let info: ServerLockInfo = serde_json::from_str(&raw)
-                .with_context(|| format!("parse {}", lock_path.display()))?;
-            Ok(LockState::Running(info))
-        }
-        Err(TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("probe lock {}", lock_path.display()))
-        }
-    }
+fn allow_non_loopback_env() -> bool {
+    non_empty_env("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-fn find_server_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn find_server_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if p.exists() {
             return Ok(p.to_path_buf());
@@ -580,19 +330,6 @@ pub fn resolve_client_target(
     let (url, token) =
         resolve_client_target_parts(cli_server, cli_token, cli_workspace, cli_config)?;
     Ok((url, SecretString::from(token)))
-}
-
-fn is_loopback_host(host: Option<&str>) -> bool {
-    match host {
-        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
-        Some(h) => {
-            let unbracketed = h.trim_start_matches('[').trim_end_matches(']');
-            unbracketed
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        }
-        None => false,
-    }
 }
 
 fn is_local_daemon_url(explicit: &str, daemon_url: Option<&str>) -> bool {
@@ -653,7 +390,11 @@ pub(crate) fn resolve_local_info(
         if let Some(url) = lock_url {
             Some(url)
         } else {
-            let listen = c.server.listen_http.as_deref().unwrap_or("127.0.0.1:8080");
+            let listen = c
+                .server
+                .listen_http
+                .as_deref()
+                .unwrap_or(DEFAULT_LOCAL_LISTEN_HTTP);
             Some(format!("http://{listen}"))
         }
     } else {
@@ -670,7 +411,7 @@ pub(crate) fn resolve_local_info(
     } else if let Some(url) = local_daemon_url {
         url
     } else {
-        "http://127.0.0.1:8080".to_owned()
+        format!("http://{DEFAULT_LOCAL_LISTEN_HTTP}")
     };
 
     let workspace = if let Some(ws) = cli_workspace {
@@ -692,9 +433,14 @@ pub(crate) fn resolve_local_info(
         .as_deref()
         .map(|dd| local_token_path(cfg.as_ref(), dd));
 
+    // Only auto-attach the local bearer token when held `server.lock` proves
+    // a live local daemon owns the endpoint; explicit `--token` is unchanged.
     let token = if let Some(t) = cli_token {
         Some(t.to_owned())
-    } else if targeting_local && let Some(dd) = data_dir.as_deref() {
+    } else if targeting_local
+        && server_running
+        && let Some(dd) = data_dir.as_deref()
+    {
         read_local_token(cfg.as_ref(), dd)
     } else {
         None
@@ -738,6 +484,12 @@ fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
 
 pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     validate_workspace_name(&args.workspace)?;
+    if !is_loopback_listen(&args.listen) && !allow_non_loopback_env() {
+        bail!(
+            "refusing non-loopback `--listen {}` in local mode (use 127.0.0.1 / [::1] / localhost, or set ESCUREL_LOCAL_ALLOW_NON_LOOPBACK=true)",
+            args.listen
+        );
+    }
     let config_path = resolve_config_path(cli_config)?;
     if config_path.exists() && !args.force {
         bail!(
@@ -748,13 +500,13 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
 
     let data_dir = resolve_data_dir(None)?;
     create_dir_0700(&data_dir)?;
-    create_dir_0700(&data_dir.join("workspaces").join(&args.workspace))?;
+    create_dir_0700(&WorkspaceLayout::new(&data_dir, &args.workspace).ws_dir())?;
 
     if let Some(sync) = args.sync_dir.as_deref() {
         validate_sync_dir(sync, &data_dir)?;
     }
 
-    let token_path = data_dir.join("token");
+    let token_path = default_token_path(&data_dir);
     ensure_local_token(&token_path)?;
 
     let mut workspaces = BTreeMap::new();
@@ -764,12 +516,11 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
             pack: Some(args.pack.as_str().to_owned()),
             seed_dir: None,
             sync: args.sync_dir.as_ref().map(|p| SyncSection {
-                kind: "local_folder".to_owned(),
+                kind: Some("local_folder".to_owned()),
                 path: Some(p.display().to_string()),
-                folder: None,
-                mode: None,
-                client_id: None,
+                ..Default::default()
             }),
+            ..Default::default()
         },
     );
 
@@ -780,15 +531,15 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
             listen_http: Some(args.listen.clone()),
             default_workspace: Some(args.workspace.clone()),
             log_format: Some("auto".to_owned()),
+            ..Default::default()
         },
         embedding: EmbeddingSection {
             provider: Some(args.provider.as_str().to_owned()),
-            model: None,
-            reembed_confirm_threshold: None,
-            confirm_reembed: None,
+            ..Default::default()
         },
         auth: AuthSection::default(),
         workspaces,
+        ..Default::default()
     };
     save_config(&config_path, &cfg)?;
 
@@ -851,12 +602,11 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
                     pack: Some(pack.as_str().to_owned()),
                     seed_dir: None,
                     sync: sync_dir.as_ref().map(|p| SyncSection {
-                        kind: "local_folder".to_owned(),
+                        kind: Some("local_folder".to_owned()),
                         path: Some(p.display().to_string()),
-                        folder: None,
-                        mode: None,
-                        client_id: None,
+                        ..Default::default()
                     }),
+                    ..Default::default()
                 },
             );
             if cfg.server.default_workspace.is_none() {
@@ -888,12 +638,24 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
             if cfg.workspaces.len() <= 1 {
                 bail!("cannot remove the last remaining workspace `{name}`");
             }
+            let _purge_lock = if purge {
+                Some(
+                    LocalInstanceLock::acquire_maintenance(
+                        &data_dir,
+                        "workspace-remove-purge",
+                        std::slice::from_ref(&name),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                )
+            } else {
+                None
+            };
             cfg.workspaces.remove(&name);
             if cfg.server.default_workspace.as_deref() == Some(name.as_str()) {
                 cfg.server.default_workspace = cfg.workspaces.keys().next().cloned();
             }
             save_config(&config_path, &cfg)?;
-            let ws_dir = data_dir.join("workspaces").join(&name);
+            let ws_dir = WorkspaceLayout::new(&data_dir, &name).ws_dir();
             if purge && ws_dir.exists() {
                 std::fs::remove_dir_all(&ws_dir)
                     .with_context(|| format!("purge workspace data {}", ws_dir.display()))?;
@@ -945,7 +707,7 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
         return Ok(json!({ "status": "stopped" }));
     }
 
-    let log_path = data_dir.join("server.log");
+    let log_path = server_log_path(&data_dir);
     let mut log_opts = OpenOptions::new();
     log_opts.create(true).append(true);
     #[cfg(unix)]
@@ -957,6 +719,12 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
         .open(&log_path)
         .with_context(|| format!("open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -1082,6 +850,56 @@ where
     }
 }
 
+async fn try_http_shutdown(url: &str, token: Option<&str>) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim_end_matches('/')) else {
+        return false;
+    };
+    if !is_loopback_host(parsed.host_str()) {
+        return false;
+    }
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let mut req = http.post(format!("{}/shutdown", url.trim_end_matches('/')));
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    req.send().await.is_ok_and(|r| r.status().is_success())
+}
+
+async fn stop_daemon_with_timeouts<F>(
+    data_dir: &Path,
+    info: &ServerLockInfo,
+    token: Option<&str>,
+    force: bool,
+    graceful_wait: Duration,
+    force_wait: Duration,
+    mut signal_pid: F,
+) -> Result<()>
+where
+    F: FnMut(u32, bool) -> Result<()>,
+{
+    let http_ok = try_http_shutdown(&info.url, token).await;
+    if !http_ok {
+        // Fallback when HTTP /shutdown is unreachable: SIGTERM on Unix, taskkill /F on Windows.
+        let fallback_force = cfg!(windows);
+        signal_pid(info.pid, fallback_force)?;
+    }
+
+    wait_for_unlock_bounded(
+        data_dir,
+        info.pid,
+        force,
+        graceful_wait,
+        force_wait,
+        |pid| signal_pid(pid, true),
+    )
+    .await
+}
+
 pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value> {
     let config_path = resolve_config_path(cli_config)?;
     let cfg = config_path
@@ -1100,14 +918,15 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
         LockState::Running(info) => info,
     };
 
-    stop_pid(info.pid, args.force)?;
-    wait_for_unlock_bounded(
+    let token = read_local_token(cfg.as_ref(), &data_dir);
+    stop_daemon_with_timeouts(
         &data_dir,
-        info.pid,
+        &info,
+        token.as_deref(),
         args.force,
         Duration::from_secs(10),
         Duration::from_secs(5),
-        |pid| stop_pid(pid, true),
+        stop_pid,
     )
     .await?;
 
@@ -1229,6 +1048,26 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             None
         }
     };
+
+    if let Some(c) = cfg.as_ref() {
+        let listen = c
+            .server
+            .listen_http
+            .as_deref()
+            .unwrap_or(DEFAULT_LOCAL_LISTEN_HTTP);
+        let loopback = is_loopback_listen(listen);
+        let opt_in = c.server.allow_non_loopback.unwrap_or(false) || allow_non_loopback_env();
+        let listen_ok = loopback || opt_in;
+        if !listen_ok {
+            all_ok = false;
+        }
+        checks.push(json!({
+            "name": "listen",
+            "ok": listen_ok,
+            "status": if loopback { "loopback" } else if opt_in { "non_loopback_opted_in" } else { "non_loopback_disallowed" },
+            "detail": listen,
+        }));
+    }
 
     let data_dir = resolve_data_dir(cfg.as_ref())?;
 
@@ -1372,6 +1211,9 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 .and_then(|s| s.path.as_deref())
                 .map(|p| expand_tilde(p).is_dir())
                 .unwrap_or(true);
+            if !sync_ok {
+                all_ok = false;
+            }
 
             let mut ready_ok = true;
             let mut mode_label = c
@@ -1418,7 +1260,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 }
             }
 
-            let ws_ok = isolated && ready_ok;
+            let ws_ok = isolated && sync_ok && ready_ok;
             checks.push(json!({
                 "name": format!("workspace:{name}"),
                 "ok": ws_ok,
@@ -1483,14 +1325,15 @@ fn cmd_mirror_login(
         .filter(|c| !c.is_empty());
 
     let sync = SyncSection {
-        kind: args.provider.as_str().to_owned(),
+        kind: Some(args.provider.as_str().to_owned()),
         path: None,
         folder: Some(folder),
         mode: Some("peer".to_owned()),
         client_id,
+        ..Default::default()
     };
 
-    let token_path = data_dir.join("oauth").join(format!("{workspace}.json"));
+    let token_path = WorkspaceLayout::new(&data_dir, &workspace).oauth_token_path();
     if !args.dry_run {
         ws.sync = Some(sync.clone());
         save_config(&config_path, &cfg)?;
@@ -1562,13 +1405,30 @@ pack = "personal-kb"
             "unrelated loopback port must not receive local token"
         );
 
-        // Default (cli_server = None) targeting local daemon DOES auto-load local token.
+        // Default (cli_server = None) when server.lock IS NOT held omits auto-token.
+        let (unheld_url, unheld_tok) =
+            resolve_client_target_parts(None, None, Some("personal"), Some(&cfg_path)).unwrap();
+        assert_eq!(unheld_url, "http://127.0.0.1:8080/w/personal");
+        assert_eq!(
+            unheld_tok, "",
+            "unheld server.lock must NOT auto-attach local token"
+        );
+
+        // Hold server.lock to prove live local daemon ownership.
+        let _lock = LocalInstanceLock::acquire(
+            &escurel_local::server_lock_path(&data_dir),
+            "http://127.0.0.1:8080",
+            &["personal".to_owned()],
+        )
+        .unwrap();
+
+        // Default (cli_server = None) targeting live local daemon DOES auto-load local token.
         let (local_url, local_tok) =
             resolve_client_target_parts(None, None, Some("personal"), Some(&cfg_path)).unwrap();
         assert_eq!(local_url, "http://127.0.0.1:8080/w/personal");
         assert_eq!(local_tok, "local-secret-bearer-token");
 
-        // Explicit --server matching the local daemon URL also loads it.
+        // Explicit --server matching the live local daemon URL also loads it.
         let (matched_url, matched_tok) = resolve_client_target_parts(
             Some("http://127.0.0.1:8080"),
             None,
@@ -1578,6 +1438,64 @@ pack = "personal-kb"
         .unwrap();
         assert_eq!(matched_url, "http://127.0.0.1:8080/w/personal");
         assert_eq!(matched_tok, "local-secret-bearer-token");
+    }
+
+    #[tokio::test]
+    async fn down_force_tries_http_shutdown_first_and_escalates_on_timeout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Mock loopback /shutdown listener that returns 200 OK but keeps server.lock held.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let info = ServerLockInfo {
+            pid: 99999,
+            url: format!("http://{addr}"),
+            workspaces: vec!["personal".into()],
+            started_at: "2026-12-19T00:00:00Z".to_owned(),
+        };
+        let lock = LocalInstanceLock::acquire(
+            &escurel_local::server_lock_path(&data_dir),
+            &info.url,
+            &info.workspaces,
+        )
+        .unwrap();
+
+        let mut signals: Vec<(u32, bool)> = Vec::new();
+        let err = stop_daemon_with_timeouts(
+            &data_dir,
+            &info,
+            Some("tok"),
+            true,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            |pid, force| {
+                signals.push((pid, force));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+
+        // Because /shutdown succeeded, signal_pid MUST NOT have been called with (99999, false)
+        // first — ONLY escalated once to (99999, true) after graceful timeout!
+        assert_eq!(signals, vec![(99999, true)]);
+        assert!(err.to_string().contains("still holds server.lock"));
+        drop(lock);
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -1624,5 +1542,306 @@ pack = "personal-kb"
             "unexpected error: {err}"
         );
         let _ = file.unlock();
+    }
+
+    #[test]
+    fn lossless_config_roundtrip_across_workspace_and_mirror_commands() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let sync_p = dir.path().join("OneDrive-Personal");
+        let sync_t = dir.path().join("OneDrive-Team");
+        std::fs::create_dir_all(&sync_p).unwrap();
+        std::fs::create_dir_all(&sync_t).unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen_http = "127.0.0.1:8080"
+default_workspace = "personal"
+rebuild_index_on_boot = "if-missing"
+
+[embedding]
+provider = "openai"
+model = "text-embedding-3-small"
+dim = 1536
+
+[auth]
+oidc_issuer = "https://auth.example.com"
+oidc_audience = "escurel"
+
+[storage]
+backend = "s3"
+s3_bucket = "corp-bucket"
+
+[retrieval]
+rerank = "bge"
+two_pass = true
+
+[observability]
+metrics_listen = "127.0.0.1:9090"
+
+[ingest]
+contextualize = "structural"
+
+[mirror]
+mode = "peer"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.personal.sync]
+kind = "local_folder"
+path = "{sync_p}"
+debounce_ms = 650
+ignore = [".obsidian/**", "*.tmp"]
+"#,
+                data = data_dir.display(),
+                sync_p = sync_p.display(),
+            ),
+        )
+        .unwrap();
+
+        cmd_workspace(
+            WorkspaceCmd::Add {
+                name: "acme-team".to_owned(),
+                pack: PackArg::ProjectMemory,
+                sync_dir: Some(sync_t),
+            },
+            Some(&cfg_path),
+        )
+        .unwrap();
+        cmd_workspace(
+            WorkspaceCmd::Use {
+                name: "acme-team".to_owned(),
+            },
+            Some(&cfg_path),
+        )
+        .unwrap();
+        cmd_mirror(
+            MirrorCmd::Login(MirrorLoginArgs {
+                provider: MirrorProviderArg::Onedrive,
+                folder: Some("Escurel/Acme".to_owned()),
+                client_id: None,
+                dry_run: false,
+            }),
+            Some("acme-team"),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        cmd_workspace(
+            WorkspaceCmd::Remove {
+                name: "acme-team".to_owned(),
+                purge: false,
+            },
+            Some(&cfg_path),
+        )
+        .unwrap();
+
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            parsed["server"]["rebuild_index_on_boot"].as_str(),
+            Some("if-missing")
+        );
+        assert_eq!(parsed["embedding"]["dim"].as_integer(), Some(1536));
+        assert_eq!(
+            parsed["auth"]["oidc_issuer"].as_str(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(parsed["auth"]["oidc_audience"].as_str(), Some("escurel"));
+        assert_eq!(parsed["storage"]["backend"].as_str(), Some("s3"));
+        assert_eq!(parsed["storage"]["s3_bucket"].as_str(), Some("corp-bucket"));
+        assert_eq!(parsed["retrieval"]["rerank"].as_str(), Some("bge"));
+        assert_eq!(parsed["retrieval"]["two_pass"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["observability"]["metrics_listen"].as_str(),
+            Some("127.0.0.1:9090")
+        );
+        assert_eq!(
+            parsed["ingest"]["contextualize"].as_str(),
+            Some("structural")
+        );
+        assert_eq!(parsed["mirror"]["mode"].as_str(), Some("peer"));
+        assert_eq!(
+            parsed["workspaces"]["personal"]["sync"]["debounce_ms"].as_integer(),
+            Some(650)
+        );
+        assert_eq!(
+            parsed["workspaces"]["personal"]["sync"]["ignore"][0].as_str(),
+            Some(".obsidian/**")
+        );
+    }
+
+    #[test]
+    fn resolve_local_info_omits_auto_token_when_server_lock_not_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let token_path = data_dir.join("token");
+        std::fs::write(&token_path, "local-secret-bearer-token\n").unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen_http = "127.0.0.1:8080"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Without server.lock held, auto-token MUST NOT be attached.
+        let unheld = resolve_local_info(None, None, Some("personal"), Some(&cfg_path)).unwrap();
+        assert!(!unheld.server_running);
+        assert_eq!(unheld.token, None);
+
+        // Explicit --token is still honored when server.lock is not held.
+        let explicit = resolve_local_info(
+            None,
+            Some("explicit-tok"),
+            Some("personal"),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        assert_eq!(explicit.token.as_deref(), Some("explicit-tok"));
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_when_sync_dir_missing_or_listen_non_loopback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let token_path = data_dir.join("token");
+        write_secret_0600(&token_path, "doctor-test-token\n").unwrap();
+
+        let missing_sync = dir.path().join("does-not-exist-sync");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen_http = "0.0.0.0:8080"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.personal.sync]
+kind = "local_folder"
+path = "{}"
+"#,
+                data_dir.display(),
+                missing_sync.display(),
+            ),
+        )
+        .unwrap();
+
+        let report = cmd_doctor(DoctorArgs { server_bin: None }, Some(&cfg_path))
+            .await
+            .unwrap();
+        assert_eq!(report["ok"], json!(false));
+        let checks = report["checks"].as_array().unwrap();
+        let ws_check = checks
+            .iter()
+            .find(|c| c["name"] == "workspace:personal")
+            .unwrap();
+        assert_eq!(
+            ws_check["ok"],
+            json!(false),
+            "missing sync_dir must fail ws_ok: {ws_check}"
+        );
+        let listen_check = checks.iter().find(|c| c["name"] == "listen").unwrap();
+        assert_eq!(
+            listen_check["ok"],
+            json!(false),
+            "non-loopback listen must fail doctor: {listen_check}"
+        );
+    }
+
+    #[test]
+    fn workspace_remove_purge_refuses_when_server_lock_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let acme_dir = data_dir.join("workspaces").join("acme");
+        std::fs::create_dir_all(&acme_dir).unwrap();
+        std::fs::write(acme_dir.join("sentinel.txt"), "keep").unwrap();
+
+        let lock_path = data_dir.join("server.lock");
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        std::fs::write(
+            &lock_path,
+            serde_json::to_string(&ServerLockInfo {
+                pid: std::process::id(),
+                url: "http://127.0.0.1:8080".to_owned(),
+                workspaces: vec!["personal".into(), "acme".into()],
+                started_at: "2026-12-19T00:00:00Z".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.acme]
+pack = "personal-kb"
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let err = cmd_workspace(
+            WorkspaceCmd::Remove {
+                name: "acme".to_owned(),
+                purge: true,
+            },
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("running") || err.to_string().contains("lock"),
+            "got: {err}"
+        );
+        assert!(
+            acme_dir.join("sentinel.txt").exists(),
+            "purged despite held lock!"
+        );
+        let _ = lock_file.unlock();
     }
 }

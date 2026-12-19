@@ -681,6 +681,11 @@ async fn binary_local_flag_boots_pretty_logs_and_rejects_w_routes_in_server_mode
     let data_dir = local_root.path().join("data");
     let token_path = local_root.path().join("token");
     std::fs::write(&token_path, "bin-local-token-abc123\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cfg_path = local_root.path().join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -719,4 +724,169 @@ pack = "personal-kb"
     assert_eq!(ready.status(), 200);
 
     terminate(local_child);
+}
+
+#[test]
+fn local_mode_rejects_non_loopback_listen_unless_explicitly_opted_in() {
+    let dir = TempDir::new().unwrap();
+    let base_env = [
+        ("ESCUREL_MODE", "local"),
+        ("HOME", dir.path().to_str().unwrap()),
+        ("XDG_DATA_HOME", dir.path().to_str().unwrap()),
+        ("ESCUREL_SERVER_LISTEN_HTTP", "0.0.0.0:8080"),
+    ];
+    let err = EscurelConfig::from_source(&source(env_map(&base_env))).unwrap_err();
+    assert!(
+        err.to_string().contains("loopback") || err.to_string().contains("0.0.0.0"),
+        "expected non-loopback rejection, got: {err}"
+    );
+
+    let opted_in = EscurelConfig::from_source(&source(env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("HOME", dir.path().to_str().unwrap()),
+        ("XDG_DATA_HOME", dir.path().to_str().unwrap()),
+        ("ESCUREL_SERVER_LISTEN_HTTP", "0.0.0.0:8080"),
+        ("ESCUREL_LOCAL_ALLOW_NON_LOOPBACK", "true"),
+    ])))
+    .unwrap();
+    assert_eq!(opted_in.listen_http, "0.0.0.0:8080");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mode_rejects_0644_token_file_at_server_boot() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let token_path = root.path().join("loose.token");
+    std::fs::write(&token_path, "loose-permissions-token\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = EscurelConfig::from_source(&source(env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+        ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+    ])))
+    .unwrap();
+
+    let err = cfg
+        .build()
+        .await
+        .err()
+        .expect("0644 token file must be rejected at server boot");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("0600") || msg.contains("permission") || msg.contains("0644"),
+        "expected permission rejection error, got: {msg}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mode_post_shutdown_requires_auth_and_exits_cleanly() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let token_path = root.path().join("token");
+    let token_value = "shutdown-endpoint-token-xyz";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = cargo_bin("escurel-server")
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn escurel-server --local");
+    let addr = read_listen_addr(&mut child);
+    let http = reqwest::Client::new();
+
+    // Unauthenticated POST /shutdown -> 401
+    let unauth = http
+        .post(format!("http://{addr}/shutdown"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Wrong bearer token -> 401
+    let wrong = http
+        .post(format!("http://{addr}/shutdown"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    // Valid bearer token -> 200 and clean exit
+    let ok = http
+        .post(format!("http://{addr}/shutdown"))
+        .bearer_auth(token_value)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "POST /shutdown should exit cleanly with code 0, got: {status:?}"
+            );
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            terminate(child);
+            panic!("escurel-server did not exit after POST /shutdown");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

@@ -1,0 +1,28 @@
+//! Shared cross-platform local-mode primitives for `escurel-server` and `escurel-cli`.
+//!
+//! Kept deliberately dependency-light (`serde`, `serde_json`, `rand`, `toml`,
+//! `thiserror`) so CLI binaries never pull in `escurel-server` or `duckdb`.
+
+pub mod config;
+pub mod fs;
+pub mod lock;
+pub mod paths;
+pub mod token;
+
+pub use config::{
+    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, EmbeddingSection, LocalConfig, ServerSection,
+    SyncSection, WorkspaceSection,
+};
+pub use fs::{
+    atomic_replace_file, create_dir_0700, create_randomized_temp_file, random_hex,
+    replace_file_with_backup_fallback, write_file_atomic, write_secret_0600,
+};
+pub use lock::{LocalInstanceLock, LockError, LockState, ServerLockInfo, inspect_lock};
+pub use paths::{
+    EnvLookup, ProcessEnv, REBUILD_CORPUS_MARKER, TargetOs, WorkspaceLayout, backups_dir,
+    default_config_path, default_config_path_for, default_data_dir, default_data_dir_for,
+    default_token_path, expand_tilde, is_loopback_host, is_loopback_listen, non_empty_env,
+    paths_overlap, process_non_empty_env, rebuild_corpus_marker_path, server_lock_path,
+    server_log_path, validate_workspace_name, workspace_dir,
+};
+pub use token::{LocalBearerToken, TokenError, generate_hex_token};

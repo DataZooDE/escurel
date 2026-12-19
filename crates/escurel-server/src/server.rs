@@ -489,6 +489,7 @@ pub struct ServerHandle {
     metrics_join: Option<JoinHandle<()>>,
     evict_join: Option<JoinHandle<()>>,
     watch_handles: Vec<crate::local_watch::WatcherHandle>,
+    shutdown_requested: Option<tokio::sync::watch::Receiver<bool>>,
     /// Telemetry guard. `Some` when this `serve()` call was the
     /// one that installed the global subscriber; `None` when a
     /// pre-existing subscriber (e.g. a test's) was already
@@ -530,12 +531,26 @@ impl ServerHandle {
             metrics_join,
             evict_join: Some(evict_join),
             watch_handles: Vec::new(),
+            shutdown_requested: None,
             _telemetry: telemetry,
         }
     }
 
     pub(crate) fn set_watch_handles(&mut self, handles: Vec<crate::local_watch::WatcherHandle>) {
         self.watch_handles = handles;
+    }
+
+    pub(crate) fn set_shutdown_requested(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
+        self.shutdown_requested = Some(rx);
+    }
+
+    /// Resolves when an authenticated local `POST /shutdown` triggers graceful stop.
+    pub async fn wait_for_shutdown_request(&mut self) {
+        if let Some(rx) = self.shutdown_requested.as_mut() {
+            let _ = rx.wait_for(|v| *v).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Signal graceful shutdown on both listeners and await the
@@ -1055,6 +1070,7 @@ pub async fn serve(
         metrics_join,
         evict_join: Some(evict_join),
         watch_handles: Vec::new(),
+        shutdown_requested: None,
         _telemetry: telemetry_guard,
     })
 }

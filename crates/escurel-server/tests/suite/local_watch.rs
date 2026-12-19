@@ -350,6 +350,11 @@ async fn local_folder_watcher_e2e_ingest_modify_conflict_delete_and_clean_dir() 
     let token_path = root.path().join("token");
     let token_value = "watch-e2e-token-0123456789abcdef";
     std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let cfg_path = root.path().join("config.toml");
     std::fs::write(
@@ -651,6 +656,11 @@ async fn startup_scan_skips_unchanged_and_reconciles_offline_edits_and_deletes()
     let token_path = root.path().join("token");
     let token_value = "watch-restart-token-abcdef";
     std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let cfg_path = root.path().join("config.toml");
     std::fs::write(
@@ -749,6 +759,11 @@ async fn binary_local_watcher_supports_custom_ignore_and_graceful_sigterm() {
     let token_path = root.path().join("token");
     let token_value = "bin-watch-token-778899";
     std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let cfg_path = root.path().join("config.toml");
     std::fs::write(

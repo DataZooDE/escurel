@@ -90,6 +90,7 @@ escurel-auth = { path = "../escurel-auth" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-local = { path = "../escurel-local" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-md = { path = "../escurel-md" }
 escurel-obs = { path = "../escurel-obs" }
@@ -129,6 +130,7 @@ escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
 escurel-embed = { path = "../escurel-embed" }
 escurel-index = { path = "../escurel-index" }
+escurel-local = { path = "../escurel-local" }
 escurel-mirror = { path = "../escurel-mirror" }
 escurel-obs = { path = "../escurel-obs" }
 # `graph-store-mock`: the wiring of `ESCUREL_MIRROR_REMOTE=graph` is tested
