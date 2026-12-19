@@ -41,6 +41,8 @@ mod drafts;
 mod events;
 pub mod evolve_labels;
 pub mod harness;
+pub mod ignore;
+pub mod mime;
 mod null;
 // Public as a MODULE (not glob-re-exported functions): the pack
 // signing/verification primitives read best namespaced —

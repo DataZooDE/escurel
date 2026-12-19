@@ -34,17 +34,8 @@ use crate::health::{WatchConflict, WatchError, WatchStatus};
 /// Default debounce window for local folder events (milliseconds).
 pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
 
-/// Default glob patterns ignored in watched folders (Office locks, OS metadata,
-/// temp files, Syncthing metadata/backups, and `.git`).
-pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
-    "~$*",
-    ".DS_Store",
-    "Thumbs.db",
-    "*.tmp",
-    ".git",
-    ".stversions",
-    ".stfolder",
-];
+/// Default glob patterns ignored in watched folders (re-exported from [`escurel_types::ignore`]).
+pub use escurel_types::ignore::{DEFAULT_IGNORE_PATTERNS, IgnoreRules};
 
 /// Maximum size of a single watched file read into memory (32 MiB).
 const MAX_WATCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -146,116 +137,15 @@ enum WatchedKind {
 }
 
 fn classify_watched_file(path: &Path) -> Option<WatchedKind> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "md" | "markdown" => Some(WatchedKind::Markdown),
-        "pdf" => Some(WatchedKind::Document("application/pdf")),
-        "docx" => Some(WatchedKind::Document(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )),
-        "pptx" => Some(WatchedKind::Document(
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        )),
-        "xlsx" => Some(WatchedKind::Document(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )),
-        "txt" => Some(WatchedKind::Document("text/plain")),
+    match escurel_types::mime::infer_mime_from_path(path)? {
+        escurel_types::mime::MIME_MARKDOWN => Some(WatchedKind::Markdown),
+        mime @ (escurel_types::mime::MIME_PDF
+        | escurel_types::mime::MIME_DOCX
+        | escurel_types::mime::MIME_PPTX
+        | escurel_types::mime::MIME_XLSX
+        | escurel_types::mime::MIME_TEXT) => Some(WatchedKind::Document(mime)),
         _ => None,
     }
-}
-
-#[derive(Debug, Clone)]
-struct IgnoreRules {
-    component_patterns: Vec<String>,
-    path_patterns: Vec<String>,
-}
-
-impl IgnoreRules {
-    fn new(custom: &[String]) -> Self {
-        let mut all: Vec<String> = DEFAULT_IGNORE_PATTERNS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        for pat in custom {
-            let trimmed = pat.trim();
-            if !trimmed.is_empty() && !all.iter().any(|existing| existing == trimmed) {
-                all.push(trimmed.to_owned());
-            }
-        }
-        let mut component_patterns = Vec::new();
-        let mut path_patterns = Vec::new();
-        for pat in all {
-            let norm = pat.replace('\\', "/");
-            if norm.contains('/') {
-                path_patterns.push(norm.trim_start_matches("./").to_owned());
-            } else {
-                component_patterns.push(norm);
-            }
-        }
-        Self {
-            component_patterns,
-            path_patterns,
-        }
-    }
-
-    fn is_ignored_rel(&self, rel_slash: &str) -> bool {
-        let rel_trimmed = rel_slash.trim_start_matches("./");
-        if rel_trimmed.is_empty() {
-            return false;
-        }
-        for seg in rel_trimmed.split('/') {
-            if seg.is_empty() {
-                continue;
-            }
-            if self
-                .component_patterns
-                .iter()
-                .any(|pat| glob_match(pat, seg))
-            {
-                return true;
-            }
-        }
-        for pat in &self.path_patterns {
-            if glob_match(pat, rel_trimmed) {
-                return true;
-            }
-            if let Some(prefix) = pat.strip_suffix("/*")
-                && (rel_trimmed == prefix || rel_trimmed.starts_with(&format!("{prefix}/")))
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// Simple iterative glob matcher supporting `*` and `?`.
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn normalize_rel_path(rel: &Path) -> Option<String> {

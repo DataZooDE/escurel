@@ -9,17 +9,48 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-fn send_and_recv(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, req: Value) -> Value {
+struct StdoutLineReader {
+    rx: mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl StdoutLineReader {
+    fn new(stdout: ChildStdout) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        Self { rx }
+    }
+}
+
+fn send_and_recv(stdin: &mut ChildStdin, reader: &mut StdoutLineReader, req: Value) -> Value {
     let line = serde_json::to_string(&req).unwrap();
     writeln!(stdin, "{line}").expect("write JSON-RPC line to stdin");
     stdin.flush().expect("flush stdin");
 
-    let mut resp_line = String::new();
-    let n = reader
-        .read_line(&mut resp_line)
+    let resp_line = reader
+        .rx
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap_or_else(|e| panic!("timed out / EOF waiting for response to {req}: {e}"))
         .expect("read JSON-RPC line from stdout");
-    assert!(n > 0, "unexpected EOF waiting for response to {req}");
     serde_json::from_str(&resp_line).unwrap_or_else(|e| {
         panic!("invalid JSON-RPC stdout line `{resp_line}`: {e}");
     })
@@ -172,7 +203,7 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
-    let mut reader = BufReader::new(stdout);
+    let mut reader = StdoutLineReader::new(stdout);
 
     // 1. initialize
     let init_resp = send_and_recv(
@@ -369,5 +400,142 @@ fn mcp_stdio_autostart_false_fails_cleanly_when_server_stopped() {
     assert!(
         !stderr.trim().is_empty(),
         "expected error message on stderr when autostart=false"
+    );
+}
+
+#[test]
+fn mcp_stdio_concurrent_autostart_race_joins_cleanly() {
+    let env = IsolatedEnv::new();
+    env.run_ok(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    env.run_ok(&["workspace", "add", "acme-team", "--pack", "personal-kb"]);
+
+    // Spawn 3 concurrent `escurel mcp --autostart` bridges against a stopped daemon.
+    let workspaces = ["personal", "acme-team", "personal"];
+    let mut children = Vec::new();
+    for ws in workspaces {
+        let child = env
+            .base_cmd(&[
+                "mcp",
+                "--workspace",
+                ws,
+                "--profile",
+                "personal",
+                "--autostart",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent escurel mcp");
+        children.push(child);
+    }
+
+    let mut handles = Vec::new();
+    for (idx, mut child) in children.into_iter().enumerate() {
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = StdoutLineReader::new(stdout);
+
+        let init_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "race-test", "version": "1.0" }
+                }
+            }),
+        );
+        assert_eq!(
+            init_resp["id"],
+            100 + idx,
+            "bridge {idx} initialize failed: {init_resp}"
+        );
+        assert!(
+            init_resp["result"]["serverInfo"].is_object(),
+            "bridge {idx} missing serverInfo: {init_resp}"
+        );
+
+        let ping_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200 + idx,
+                "method": "ping",
+                "params": {}
+            }),
+        );
+        assert_eq!(ping_resp["id"], 200 + idx);
+        assert_eq!(ping_resp["result"], json!({}));
+
+        handles.push((child, stdin));
+    }
+
+    for (child, stdin) in handles {
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait concurrent bridge");
+        assert!(
+            output.status.success(),
+            "concurrent bridge exited non-zero: {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn mcp_stdio_autostart_fatal_startup_error_fails_fast() {
+    let env = IsolatedEnv::new();
+    env.run_ok(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+
+    let missing_bin = env.root.path().join("nonexistent-escurel-server");
+    let started = Instant::now();
+    let out = env
+        .base_cmd(&[
+            "mcp",
+            "--workspace",
+            "personal",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--server-bin",
+            missing_bin.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run escurel mcp with missing server-bin");
+    assert!(
+        !out.status.success(),
+        "expected failure for missing server-bin"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fatal startup error should fail fast without 30s wait, took {:?}",
+        started.elapsed()
     );
 }

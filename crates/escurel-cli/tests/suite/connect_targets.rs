@@ -280,11 +280,11 @@ fn connect_claude_code_supports_dry_run_project_and_user_scopes_and_skill_snippe
     assert!(!env.project_dir.join(".mcp.json.bak").exists());
     assert!(
         !env.project_dir
-            .join(".claude/skills/escurel-kb/SKILL.md")
+            .join(".claude/skills/escurel-kb-personal/SKILL.md")
             .exists()
     );
 
-    // 2. Real project-scope write merges entry and writes escurel-kb skill snippet.
+    // 2. Real project-scope write merges entry and writes escurel-kb-personal skill snippet.
     let applied = env.run_json(&[
         "connect",
         "claude-code",
@@ -306,13 +306,18 @@ fn connect_claude_code_supports_dry_run_project_and_user_scopes_and_skill_snippe
         json!(["mcp", "--workspace", "personal", "--profile", "personal"])
     );
 
-    let skill_path = env.project_dir.join(".claude/skills/escurel-kb/SKILL.md");
-    assert!(skill_path.exists(), "expected escurel-kb SKILL.md snippet");
+    let skill_path = env
+        .project_dir
+        .join(".claude/skills/escurel-kb-personal/SKILL.md");
+    assert!(
+        skill_path.exists(),
+        "expected escurel-kb-personal SKILL.md snippet"
+    );
     let skill_md = std::fs::read_to_string(&skill_path).unwrap();
     assert!(skill_md.contains("search"));
     assert!(skill_md.contains("expand"));
 
-    // 3. User scope writes ~/.claude.json and ~/.claude/skills/escurel-kb/SKILL.md.
+    // 3. User scope writes ~/.claude.json and ~/.claude/skills/escurel-kb-personal/SKILL.md.
     env.run_json(&[
         "connect",
         "claude-code",
@@ -333,16 +338,55 @@ fn connect_claude_code_supports_dry_run_project_and_user_scopes_and_skill_snippe
     assert!(
         env.root
             .path()
-            .join(".claude/skills/escurel-kb/SKILL.md")
+            .join(".claude/skills/escurel-kb-personal/SKILL.md")
             .exists()
     );
 }
 
-#[cfg(unix)]
+fn write_stub_code_bin(dir: &Path, name: &str, args_log: &Path, exit_code: i32) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join(name);
+        let mut f = std::fs::File::create(&bin).unwrap();
+        if exit_code == 0 {
+            writeln!(
+                f,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"Extension 'escurel-test.vsix' was successfully installed.\"\nexit 0",
+                args_log.display()
+            )
+            .unwrap();
+        } else {
+            writeln!(f, "#!/bin/sh\necho 'install error' >&2\nexit {exit_code}").unwrap();
+        }
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+    #[cfg(windows)]
+    {
+        let bin = dir.join(format!("{name}.cmd"));
+        let mut f = std::fs::File::create(&bin).unwrap();
+        if exit_code == 0 {
+            writeln!(
+                f,
+                "@echo off\r\n>\"{}\" (\r\n  echo %~1\r\n  echo %~2\r\n  echo %~3\r\n)\r\necho Extension 'escurel-test.vsix' was successfully installed.\r\nexit /b 0",
+                args_log.display()
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                f,
+                "@echo off\r\necho install error 1>&2\r\nexit /b {exit_code}"
+            )
+            .unwrap();
+        }
+        // Return path without `.cmd` so Windows exercises `.cmd` resolution too.
+        dir.join(name)
+    }
+}
+
 #[test]
 fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let env = IsolatedConnectEnv::new();
     env.run_json(&[
         "init",
@@ -360,17 +404,7 @@ fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
     write_real_vsix_zip(&vsix_path);
 
     let args_log = env.root.path().join("code-args.log");
-    let stub_code = env.root.path().join("stub-code");
-    {
-        let mut f = std::fs::File::create(&stub_code).unwrap();
-        writeln!(
-            f,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"Extension 'escurel-test.vsix' was successfully installed.\"\nexit 0",
-            args_log.display()
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub_code, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let stub_code = write_stub_code_bin(env.root.path(), "stub-code", &args_log, 0);
 
     let settings_path = env.root.path().join("vscode-user/settings.json");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
@@ -400,6 +434,8 @@ fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
     let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
         .unwrap()
         .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
     assert_eq!(recorded_args.len(), 3, "unexpected args: {recorded_args:?}");
@@ -428,12 +464,7 @@ fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
     );
 
     // Verify non-zero exit status from code-bin fails `escurel connect vscode`.
-    let fail_code = env.root.path().join("fail-code");
-    {
-        let mut f = std::fs::File::create(&fail_code).unwrap();
-        writeln!(f, "#!/bin/sh\necho 'install error' >&2\nexit 2").unwrap();
-        std::fs::set_permissions(&fail_code, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let fail_code = write_stub_code_bin(env.root.path(), "fail-code", &args_log, 2);
     let failed = env.cmd(&[
         "connect",
         "vscode",
@@ -448,4 +479,351 @@ fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
         !failed.status.success(),
         "expected failure when code-bin exits 2"
     );
+}
+
+#[test]
+fn connect_vscode_remote_omits_and_clears_local_token_file_and_needs_no_local_data_dir() {
+    let env = IsolatedConnectEnv::new();
+    // Note: intentionally do NOT run `escurel init` and remove HOME/LOCALAPPDATA data dirs
+    // to prove remote `connect vscode` does not require local token_file / data_dir.
+    let vsix_path = env.root.path().join("escurel-test.vsix");
+    write_real_vsix_zip(&vsix_path);
+
+    let args_log = env.root.path().join("remote-code-args.log");
+    let stub_code = write_stub_code_bin(env.root.path(), "remote-stub-code", &args_log, 0);
+
+    let settings_path = env.root.path().join("vscode-remote/settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "editor.fontSize": 15,
+            "escurel.gatewayUrl": "http://127.0.0.1:8080",
+            "escurel.auth.localTokenFile": "/home/alice/.local/share/escurel/token"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(escurel_bin())
+        .args([
+            "--server",
+            "https://team.example",
+            "connect",
+            "vscode",
+            "--code-bin",
+            stub_code.to_str().unwrap(),
+            "--vsix",
+            vsix_path.to_str().unwrap(),
+            "--settings-path",
+            settings_path.to_str().unwrap(),
+        ])
+        .current_dir(&env.project_dir)
+        .env("HOME", "")
+        .env("USERPROFILE", "")
+        .env("XDG_CONFIG_HOME", "")
+        .env("XDG_DATA_HOME", "")
+        .env("APPDATA", "")
+        .env("LOCALAPPDATA", "")
+        .env_remove("ESCUREL_SERVER")
+        .env_remove("ESCUREL_TOKEN")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_SERVER_DATA_DIR")
+        .env_remove("ESCUREL_WORKSPACE")
+        .output()
+        .expect("run remote connect vscode");
+    assert!(
+        out.status.success(),
+        "remote connect vscode failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["gateway_url"], "https://team.example");
+    assert!(
+        res["local_token_file"].is_null(),
+        "remote connect must not return local_token_file: {res}"
+    );
+
+    let updated: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(updated["escurel.gatewayUrl"], "https://team.example");
+    assert!(
+        updated.get("escurel.auth.localTokenFile").is_none(),
+        "stale escurel.auth.localTokenFile must be actively removed on remote connect: {updated}"
+    );
+}
+
+#[test]
+fn connect_claude_code_and_desktop_thread_server_flag_and_scope_skills_per_workspace() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+    env.run_json(&["workspace", "add", "acme-team", "--pack", "personal-kb"]);
+
+    // 1. Remote `--server` threaded into `claude-code` for two workspaces, without clobbering skills.
+    env.run_json(&[
+        "--server",
+        "https://team.example",
+        "connect",
+        "claude-code",
+        "--workspace",
+        "personal",
+        "--scope",
+        "user",
+        "--profile",
+        "personal",
+    ]);
+    env.run_json(&[
+        "--server",
+        "https://team.example",
+        "connect",
+        "claude-code",
+        "--workspace",
+        "acme-team",
+        "--scope",
+        "user",
+        "--profile",
+        "knowledge",
+    ]);
+
+    let user_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.root.path().join(".claude.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        user_cfg["mcpServers"]["escurel-personal"]["args"],
+        json!([
+            "--server",
+            "https://team.example",
+            "mcp",
+            "--workspace",
+            "personal",
+            "--profile",
+            "personal"
+        ])
+    );
+    assert_eq!(
+        user_cfg["mcpServers"]["escurel-acme-team"]["args"],
+        json!([
+            "--server",
+            "https://team.example",
+            "mcp",
+            "--workspace",
+            "acme-team",
+            "--profile",
+            "knowledge"
+        ])
+    );
+
+    let personal_skill = env
+        .root
+        .path()
+        .join(".claude/skills/escurel-kb-personal/SKILL.md");
+    let acme_skill = env
+        .root
+        .path()
+        .join(".claude/skills/escurel-kb-acme-team/SKILL.md");
+    assert!(
+        personal_skill.exists(),
+        "expected escurel-kb-personal skill file"
+    );
+    assert!(
+        acme_skill.exists(),
+        "expected escurel-kb-acme-team skill file"
+    );
+    assert!(
+        std::fs::read_to_string(&personal_skill)
+            .unwrap()
+            .contains("personal")
+    );
+    assert!(
+        std::fs::read_to_string(&acme_skill)
+            .unwrap()
+            .contains("acme-team")
+    );
+
+    // 2. Remote `--server` threaded into `claude-desktop`.
+    let desktop_cfg = env.root.path().join("desktop-remote.json");
+    env.run_json(&[
+        "--server",
+        "https://team.example",
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "acme-team",
+        "--profile",
+        "knowledge",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+    let desktop_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&desktop_cfg).unwrap()).unwrap();
+    assert_eq!(
+        desktop_json["mcpServers"]["escurel-acme-team"]["args"],
+        json!([
+            "--server",
+            "https://team.example",
+            "mcp",
+            "--workspace",
+            "acme-team",
+            "--profile",
+            "knowledge"
+        ])
+    );
+}
+
+#[test]
+fn connect_preserves_0600_permissions_follows_symlinks_skips_noop_and_keeps_original_bak() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+    env.run_json(&["workspace", "add", "acme-team", "--pack", "personal-kb"]);
+
+    // 1. Preserve original .bak on second connect + skip rewrite on no-op merge.
+    let desktop_cfg = env.root.path().join("desktop-safe.json");
+    let orig_content = json!({ "original": true });
+    std::fs::write(
+        &desktop_cfg,
+        serde_json::to_string_pretty(&orig_content).unwrap(),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&desktop_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // First connect -> creates .bak with original content, preserves 0600.
+    env.run_json(&[
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&desktop_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "expected 0600 permissions preserved after connect"
+        );
+    }
+
+    let bak_path = PathBuf::from(format!("{}.bak", desktop_cfg.display()));
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&bak_path).unwrap()).unwrap(),
+        orig_content
+    );
+
+    // Second connect with another workspace -> MUST NOT overwrite original .bak.
+    env.run_json(&[
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "acme-team",
+        "--profile",
+        "knowledge",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&bak_path).unwrap()).unwrap(),
+        orig_content,
+        "second connect must never overwrite original .bak"
+    );
+
+    // Third connect with identical args (no-op merge) -> must skip rewrite (same mtime/inode).
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&desktop_cfg).unwrap().ino()
+    };
+    let noop = env.run_json(&[
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "acme-team",
+        "--profile",
+        "knowledge",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(noop["status"], "connected");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let ino_after = std::fs::metadata(&desktop_cfg).unwrap().ino();
+        assert_eq!(
+            ino_before, ino_after,
+            "no-op merge must not rewrite target file"
+        );
+    }
+
+    // 2. Follow symlinks (chezmoi / stow) instead of replacing symlink with regular file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dotfiles_dir = env.root.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles_dir).unwrap();
+        let real_target = dotfiles_dir.join("claude.json");
+        std::fs::write(&real_target, r#"{"customKey":"keep"}"#).unwrap();
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let symlink_path = env.root.path().join(".claude.json");
+        std::os::unix::fs::symlink(&real_target, &symlink_path).unwrap();
+
+        env.run_json(&[
+            "connect",
+            "claude-code",
+            "--workspace",
+            "personal",
+            "--scope",
+            "user",
+            "--profile",
+            "personal",
+        ]);
+
+        assert!(
+            std::fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "connect must preserve symlink instead of replacing it"
+        );
+        let target_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&real_target).unwrap()).unwrap();
+        assert_eq!(target_json["customKey"], "keep");
+        assert!(target_json["mcpServers"]["escurel-personal"].is_object());
+        let target_mode = std::fs::metadata(&real_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(target_mode, 0o600);
+    }
 }

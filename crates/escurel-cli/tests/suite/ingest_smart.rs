@@ -389,3 +389,108 @@ async fn smart_ingest_unknown_extension_error_override_and_multi_file_args() {
 
     h.process.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_ingest_skips_symlinks_avoids_cycles_and_skips_unsupported_extensions_in_dir_mode() {
+    let h = start().await;
+    let workspace_root = tempfile::tempdir().unwrap();
+    let dir = workspace_root.path().join("corpus");
+    let outside = workspace_root.path().join("outside");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(dir.join("note.md"), "# Kept Note\n\nValid markdown note.\n").unwrap();
+    std::fs::write(dir.join("photo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(dir.join("archive.zip"), b"PK\x03\x04").unwrap();
+    std::fs::write(dir.join(".gitignore"), b"target/\n").unwrap();
+    std::fs::write(
+        outside.join("secret.md"),
+        "# Outside Secret\n\nMust not be ingested.\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, dir.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("cycle_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), dir.join("escape_file.md")).unwrap();
+    }
+
+    let res = json_ok(
+        &run_cli(
+            &h,
+            vec![
+                "ingest".into(),
+                dir.to_string_lossy().into_owned(),
+                "--recursive".into(),
+            ],
+        )
+        .await,
+    );
+
+    assert_eq!(res["indexed"], 1, "only regular note.md indexed: {res}");
+    assert_eq!(
+        res["failed"], 0,
+        "unsupported extensions in dir mode must not fail: {res}"
+    );
+    assert_eq!(res["skipped"], 3, "png, zip, .gitignore skipped: {res}");
+
+    let files = res["files"].as_array().unwrap();
+    for unsupported in ["photo.png", "archive.zip", ".gitignore"] {
+        let entry = files
+            .iter()
+            .find(|f| f["path"].as_str().is_some_and(|p| p.ends_with(unsupported)))
+            .unwrap_or_else(|| panic!("missing skipped entry for {unsupported}: {res}"));
+        assert_eq!(entry["status"], "skipped", "entry: {entry}");
+        assert_eq!(entry["reason"], "unsupported_type", "entry: {entry}");
+    }
+    assert!(
+        !files.iter().any(|f| {
+            f["path"]
+                .as_str()
+                .is_some_and(|p| p.contains("secret.md") || p.contains("escape_file.md"))
+        }),
+        "symlinks must not be traversed or ingested: {res}"
+    );
+
+    h.process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_ingest_fail_on_error_exits_nonzero_while_emitting_summary() {
+    let h = start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let ok_file = dir.path().join("ok.md");
+    let bad_file = dir.path().join("mystery.xyz");
+    std::fs::write(&ok_file, "# Valid Note\n\nStill indexed.\n").unwrap();
+    std::fs::write(&bad_file, "unknown ext").unwrap();
+
+    let out = run_cli(
+        &h,
+        vec![
+            "ingest".into(),
+            ok_file.to_string_lossy().into_owned(),
+            bad_file.to_string_lossy().into_owned(),
+            "--fail-on-error".into(),
+        ],
+    )
+    .await;
+
+    assert!(
+        !out.status.success(),
+        "--fail-on-error must exit non-zero when failed > 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected structured JSON summary on stdout even with --fail-on-error ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(summary["indexed"], 1, "summary: {summary}");
+    assert_eq!(summary["failed"], 1, "summary: {summary}");
+
+    h.process.shutdown().await;
+}

@@ -31,6 +31,7 @@ mod agent;
 mod backup;
 mod connect;
 mod convert;
+mod json_file;
 mod kindfix;
 mod local;
 mod mcp_stdio;
@@ -313,8 +314,17 @@ async fn run(cli: Cli) -> Result<()> {
             workflow::run(&client, cmd).await?
         }
         other => {
+            let fail_on_error = matches!(&other, Command::Ingest(a) if a.fail_on_error);
             let client = Client::connect(&server, token).await?;
-            agent::run(&client, other).await?
+            let value = agent::run(&client, other).await?;
+            output::emit(&value, fmt)?;
+            if fail_on_error
+                && let Some(failed) = value.get("failed").and_then(serde_json::Value::as_u64)
+                && failed > 0
+            {
+                anyhow::bail!("{failed} file(s) failed during ingest");
+            }
+            return Ok(());
         }
     };
     output::emit(&value, fmt)?;

@@ -191,6 +191,9 @@ pub struct IngestArgs {
     /// from the MIME.
     #[arg(long)]
     pub skill: Option<String>,
+    /// Exit non-zero if any file fails during batch ingest (summary is still emitted).
+    #[arg(long)]
+    pub fail_on_error: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1156,18 +1159,7 @@ async fn session_cmd(client: &Client, cmd: SessionCmd) -> Result<Value> {
 
 /// Infer a standard MIME type from a file extension.
 fn infer_mime_from_path(path: &std::path::Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "pdf" => Some("application/pdf"),
-        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "md" | "markdown" => Some("text/markdown"),
-        "txt" => Some("text/plain"),
-        "csv" => Some("text/csv"),
-        "json" => Some("application/json"),
-        _ => None,
-    }
+    escurel_types::mime::infer_mime_from_path(path)
 }
 
 /// Resolve the content type for `path` using the explicit override when
@@ -1180,35 +1172,35 @@ fn resolve_mime<'a>(path: &std::path::Path, explicit: Option<&'a str>) -> Result
         anyhow::anyhow!(
             "cannot infer content type for `{}` (unknown or missing extension); \
              pass `--content-type <mime>` explicitly \
-             (supported extensions: .pdf, .docx, .pptx, .xlsx, .md, .markdown, .txt, .csv, .json)",
-            path.display()
+             (supported extensions: {})",
+            path.display(),
+            escurel_types::mime::SUPPORTED_EXTENSIONS_LABEL
         )
     })
 }
 
 /// Return true for OS metadata and Office lock/temp files skipped by default.
 fn is_ignored_temp_file(path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    name.starts_with("~$") || name == ".DS_Store" || lower == "thumbs.db" || lower.ends_with(".tmp")
+    escurel_types::ignore::is_ignored_temp_file(path)
 }
 
-/// Collect candidate files from `paths`, walking directories deterministically.
+/// Collect candidate files from `paths`, walking directories deterministically
+/// without following symlinks.
 fn collect_ingest_entries(
     paths: &[std::path::PathBuf],
     recursive: bool,
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<(std::path::PathBuf, bool)>> {
     let mut out = Vec::new();
     for path in paths {
-        if !path.exists() {
-            bail!("path does not exist: {}", path.display());
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("path does not exist: {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to follow symlink input path: {}", path.display());
         }
-        if path.is_dir() {
+        if meta.is_dir() {
             walk_dir_entries(path, recursive, &mut out)?;
         } else {
-            out.push(path.clone());
+            out.push((path.clone(), false));
         }
     }
     Ok(out)
@@ -1217,24 +1209,32 @@ fn collect_ingest_entries(
 fn walk_dir_entries(
     dir: &std::path::Path,
     recursive: bool,
-    out: &mut Vec<std::path::PathBuf>,
+    out: &mut Vec<(std::path::PathBuf, bool)>,
 ) -> Result<()> {
-    let mut children: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("read directory {}", dir.display()))?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()
-        .with_context(|| format!("list directory {}", dir.display()))?;
-    children.sort();
-    for child in children {
-        if child.file_name().and_then(|n| n.to_str()) == Some(".git") {
-            continue;
-        }
-        if child.is_dir() {
-            if recursive {
-                walk_dir_entries(&child, true, out)?;
+    let max_depth = if recursive { usize::MAX } else { 1 };
+    let walker = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .max_depth(max_depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
             }
-        } else {
-            out.push(child);
+            if e.file_type().is_symlink() {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !escurel_types::ignore::is_ignored_dir_name(&name);
+            }
+            true
+        });
+
+    for entry in walker {
+        let entry = entry.with_context(|| format!("walk directory {}", dir.display()))?;
+        if entry.depth() > 0 && entry.file_type().is_file() {
+            out.push((entry.into_path(), true));
         }
     }
     Ok(())
@@ -1294,7 +1294,7 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
     let mut failed = 0usize;
     let mut files = Vec::with_capacity(entries.len());
 
-    for path in entries {
+    for (path, from_dir) in entries {
         let path_str = path.display().to_string();
         if is_ignored_temp_file(&path) {
             skipped += 1;
@@ -1308,12 +1308,21 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
         let mime = match resolve_mime(&path, a.content_type.as_deref()) {
             Ok(m) => m,
             Err(e) => {
-                failed += 1;
-                files.push(json!({
-                    "path": path_str,
-                    "status": "failed",
-                    "reason": e.to_string(),
-                }));
+                if from_dir {
+                    skipped += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "skipped",
+                        "reason": "unsupported_type",
+                    }));
+                } else {
+                    failed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "reason": e.to_string(),
+                    }));
+                }
                 continue;
             }
         };

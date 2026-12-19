@@ -7,8 +7,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_types::ToolProfile;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
+use crate::json_file::{backup_and_write_json, read_json_object};
 use crate::local::{self, non_empty_env};
 use crate::mcp_stdio::profile_value_parser;
 
@@ -233,167 +234,112 @@ fn resolve_escurel_command() -> String {
         .unwrap_or_else(|| "escurel".to_owned())
 }
 
+fn resolve_code_bin(bin: &str) -> PathBuf {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    resolve_code_bin_for(current_os(), bin, &path_dirs, |p| p.is_file())
+}
+
+fn resolve_code_bin_for(
+    os: TargetOs,
+    bin: &str,
+    path_dirs: &[PathBuf],
+    file_exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let p = Path::new(bin);
+    if bin.contains('/') || bin.contains('\\') {
+        if os == TargetOs::Windows && p.extension().is_none() && !file_exists(p) {
+            for ext in ["exe", "cmd"] {
+                let cand = PathBuf::from(format!("{bin}.{ext}"));
+                if file_exists(&cand) {
+                    return cand;
+                }
+            }
+        }
+        return p.to_path_buf();
+    }
+
+    match os {
+        TargetOs::Windows => {
+            if p.extension().is_some() {
+                return p.to_path_buf();
+            }
+            for dir in path_dirs {
+                for ext in ["exe", "cmd"] {
+                    let cand = dir.join(format!("{bin}.{ext}"));
+                    if file_exists(&cand) {
+                        return cand;
+                    }
+                }
+            }
+            PathBuf::from(bin)
+        }
+        TargetOs::Macos => {
+            for dir in path_dirs {
+                let cand = dir.join(bin);
+                if file_exists(&cand) {
+                    return cand;
+                }
+            }
+            let mac_bundle = match bin {
+                "code" => Some(Path::new(
+                    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+                )),
+                "code-insiders" => Some(Path::new(
+                    "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
+                )),
+                _ => None,
+            };
+            if let Some(bundle) = mac_bundle
+                && file_exists(bundle)
+            {
+                return bundle.to_path_buf();
+            }
+            PathBuf::from(bin)
+        }
+        TargetOs::Linux => PathBuf::from(bin),
+    }
+}
+
 fn resolve_workspace_name(
+    cli_server: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<String> {
-    let info = local::resolve_local_info(None, None, cli_workspace, cli_config)?;
+    if let Some(server) = cli_server.map(str::trim).filter(|s| !s.is_empty()) {
+        let local_probe = local::resolve_local_info(Some(server), None, None, cli_config);
+        let targeting_local = local_probe.as_ref().is_ok_and(|i| i.targeting_local);
+        if !targeting_local {
+            let ws = cli_workspace.unwrap_or("personal").to_owned();
+            local::validate_workspace_name(&ws)?;
+            return Ok(ws);
+        }
+    }
+    let info = local::resolve_local_info(cli_server, None, cli_workspace, cli_config)?;
     let ws = info.workspace.unwrap_or_else(|| "personal".to_owned());
     local::validate_workspace_name(&ws)?;
     Ok(ws)
 }
 
-/// Strip JSONC `//` line comments, `/* */` block comments, and trailing commas
-/// so real VS Code `settings.json` files with comments can be merged cleanly.
-fn strip_jsonc(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut no_comments = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_string {
-            no_comments.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            no_comments.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '/' && i + 1 < chars.len() {
-            if chars[i + 1] == '/' {
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if chars[i + 1] == '*' {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
-                continue;
-            }
-        }
-        no_comments.push(ch);
-        i += 1;
+fn build_mcp_args(cli_server: Option<&str>, workspace: &str, profile: ToolProfile) -> Vec<String> {
+    let mut mcp_args = Vec::new();
+    if let Some(server) = cli_server.map(str::trim).filter(|s| !s.is_empty()) {
+        mcp_args.push("--server".to_owned());
+        mcp_args.push(server.to_owned());
     }
-
-    // Remove trailing commas before `}` or `]`.
-    let nc: Vec<char> = no_comments.chars().collect();
-    let mut out = String::with_capacity(nc.len());
-    in_string = false;
-    escaped = false;
-    let mut j = 0;
-    while j < nc.len() {
-        let ch = nc[j];
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            j += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            j += 1;
-            continue;
-        }
-        if ch == ',' {
-            let mut k = j + 1;
-            while k < nc.len() && nc[k].is_whitespace() {
-                k += 1;
-            }
-            if k < nc.len() && (nc[k] == '}' || nc[k] == ']') {
-                j += 1;
-                continue;
-            }
-        }
-        out.push(ch);
-        j += 1;
-    }
-    out
-}
-
-fn read_json_object(path: &Path, allow_jsonc: bool) -> Result<(Map<String, Value>, bool)> {
-    if !path.exists() {
-        return Ok((Map::new(), false));
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read existing JSON file {}", path.display()))?;
-    if raw.trim().is_empty() {
-        return Ok((Map::new(), true));
-    }
-    let parsed: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(first_err) => {
-            if allow_jsonc {
-                serde_json::from_str(&strip_jsonc(&raw))
-                    .with_context(|| format!("parse existing JSON/JSONC file {}", path.display()))?
-            } else {
-                return Err(first_err)
-                    .with_context(|| format!("parse existing JSON file {}", path.display()));
-            }
-        }
-    };
-    let obj = parsed
-        .as_object()
-        .cloned()
-        .with_context(|| format!("{} must contain a top-level JSON object", path.display()))?;
-    Ok((obj, true))
-}
-
-fn backup_and_write_json(
-    path: &Path,
-    obj: &Map<String, Value>,
-    existed: bool,
-) -> Result<Option<PathBuf>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create directory {}", parent.display()))?;
-    }
-    let backup_path = if existed {
-        let bak = PathBuf::from(format!("{}.bak", path.display()));
-        std::fs::copy(path, &bak)
-            .with_context(|| format!("backup {} to {}", path.display(), bak.display()))?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    let mut body = serde_json::to_string_pretty(&Value::Object(obj.clone()))
-        .context("serialize merged JSON")?;
-    body.push('\n');
-
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, body.as_bytes())
-        .with_context(|| format!("write temp JSON {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
-    Ok(backup_path)
+    mcp_args.extend([
+        "mcp".to_owned(),
+        "--workspace".to_owned(),
+        workspace.to_owned(),
+        "--profile".to_owned(),
+        profile.as_str().to_owned(),
+    ]);
+    mcp_args
 }
 
 fn merge_mcp_server_entry(
-    root: &mut Map<String, Value>,
+    root: &mut serde_json::Map<String, Value>,
     server_name: &str,
     entry: Value,
 ) -> Result<()> {
@@ -402,7 +348,10 @@ fn merge_mcp_server_entry(
             .as_object_mut()
             .context("existing `mcpServers` field must be a JSON object")?,
         None => {
-            root.insert("mcpServers".to_owned(), Value::Object(Map::new()));
+            root.insert(
+                "mcpServers".to_owned(),
+                Value::Object(serde_json::Map::new()),
+            );
             root.get_mut("mcpServers")
                 .and_then(Value::as_object_mut)
                 .expect("inserted mcpServers object")
@@ -415,8 +364,8 @@ fn merge_mcp_server_entry(
 fn claude_code_skill_snippet(workspace: &str, server_name: &str) -> String {
     format!(
         "---\n\
-name: escurel-kb\n\
-description: Query and update the local Escurel knowledge base (`{workspace}`) before reading large Office or Markdown files.\n\
+name: escurel-kb-{workspace}\n\
+description: Query and update the Escurel knowledge base (`{workspace}`) before reading large Office or Markdown files.\n\
 ---\n\n\
 # Escurel Knowledge Base (`{server_name}`)\n\n\
 Use the `{server_name}` MCP tools instead of loading entire PDF, DOCX, PPTX, or XLSX files into context:\n\n\
@@ -428,35 +377,33 @@ Use the `{server_name}` MCP tools instead of loading entire PDF, DOCX, PPTX, or 
 
 fn run_claude_code(
     args: ClaudeCodeArgs,
+    cli_server: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let workspace = resolve_workspace_name(cli_workspace, cli_config)?;
+    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
+    let skill_rel = format!(".claude/skills/escurel-kb-{workspace}/SKILL.md");
 
     let (config_path, skill_path) = match args.scope {
         ClaudeScope::Project => {
             let cwd = std::env::current_dir().context("resolve current directory")?;
-            (
-                cwd.join(".mcp.json"),
-                cwd.join(".claude/skills/escurel-kb/SKILL.md"),
-            )
+            (cwd.join(".mcp.json"), cwd.join(&skill_rel))
         }
         ClaudeScope::User => {
             let home = home_dir()?;
-            (
-                home.join(".claude.json"),
-                home.join(".claude/skills/escurel-kb/SKILL.md"),
-            )
+            (home.join(".claude.json"), home.join(&skill_rel))
         }
     };
 
     let (mut root, existed) = read_json_object(&config_path, false)?;
+    let original_obj = existed.then(|| root.clone());
+    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
     let entry = json!({
         "type": "stdio",
         "command": escurel_cmd,
-        "args": ["mcp", "--workspace", workspace, "--profile", args.profile.as_str()],
+        "args": mcp_args,
     });
     merge_mcp_server_entry(&mut root, &server_name, entry.clone())?;
 
@@ -476,18 +423,18 @@ fn run_claude_code(
         }));
     }
 
-    let backup_path = backup_and_write_json(&config_path, &root, existed)?;
+    let write_res = backup_and_write_json(&config_path, &root, original_obj.as_ref())?;
 
     let written_skill = if write_skill {
         if let Some(parent) = skill_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create skill dir {}", parent.display()))?;
         }
-        std::fs::write(
-            &skill_path,
-            claude_code_skill_snippet(&workspace, &server_name),
-        )
-        .with_context(|| format!("write {}", skill_path.display()))?;
+        let snippet = claude_code_skill_snippet(&workspace, &server_name);
+        if std::fs::read_to_string(&skill_path).ok().as_deref() != Some(snippet.as_str()) {
+            std::fs::write(&skill_path, snippet)
+                .with_context(|| format!("write {}", skill_path.display()))?;
+        }
         Some(skill_path.display().to_string())
     } else {
         None
@@ -501,17 +448,18 @@ fn run_claude_code(
         "profile": args.profile.as_str(),
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
-        "backup_path": backup_path.map(|p| p.display().to_string()),
+        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
         "skill_path": written_skill,
     }))
 }
 
 fn run_claude_desktop(
     args: ClaudeDesktopArgs,
+    cli_server: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let workspace = resolve_workspace_name(cli_workspace, cli_config)?;
+    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
 
@@ -531,9 +479,11 @@ fn run_claude_desktop(
     };
 
     let (mut root, existed) = read_json_object(&config_path, false)?;
+    let original_obj = existed.then(|| root.clone());
+    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
     let entry = json!({
         "command": escurel_cmd,
-        "args": ["mcp", "--workspace", workspace, "--profile", args.profile.as_str()],
+        "args": mcp_args,
     });
     merge_mcp_server_entry(&mut root, &server_name, entry.clone())?;
 
@@ -550,7 +500,7 @@ fn run_claude_desktop(
         }));
     }
 
-    let backup_path = backup_and_write_json(&config_path, &root, existed)?;
+    let write_res = backup_and_write_json(&config_path, &root, original_obj.as_ref())?;
     Ok(json!({
         "status": "connected",
         "target": "claude-desktop",
@@ -558,7 +508,7 @@ fn run_claude_desktop(
         "profile": args.profile.as_str(),
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
-        "backup_path": backup_path.map(|p| p.display().to_string()),
+        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
     }))
 }
 
@@ -675,9 +625,15 @@ fn run_vscode(
 
     let local_info = local::resolve_local_info(cli_server, None, cli_workspace, cli_config)?;
     let gateway_url = local_info.base_url;
-    let token_file = local_info
-        .token_file
-        .context("cannot resolve local token file path for escurel.auth.localTokenFile")?;
+    let token_file = if local_info.targeting_local {
+        Some(
+            local_info
+                .token_file
+                .context("cannot resolve local token file path for escurel.auth.localTokenFile")?,
+        )
+    } else {
+        None
+    };
 
     let settings_path = match args.settings_path {
         Some(p) => p,
@@ -696,14 +652,21 @@ fn run_vscode(
     };
 
     let (mut settings_obj, existed) = read_json_object(&settings_path, true)?;
+    let original_obj = existed.then(|| settings_obj.clone());
     settings_obj.insert("escurel.gatewayUrl".to_owned(), json!(gateway_url));
-    settings_obj.insert(
-        "escurel.auth.localTokenFile".to_owned(),
-        json!(token_file.display().to_string()),
-    );
+    if let Some(tf) = &token_file {
+        settings_obj.insert(
+            "escurel.auth.localTokenFile".to_owned(),
+            json!(tf.display().to_string()),
+        );
+    } else {
+        settings_obj.remove("escurel.auth.localTokenFile");
+    }
     if let Some(ws) = cli_workspace {
         settings_obj.insert("escurel.workspace".to_owned(), json!(ws));
     }
+
+    let resolved_code_bin = resolve_code_bin(&args.code_bin);
 
     if args.dry_run {
         return Ok(json!({
@@ -711,11 +674,12 @@ fn run_vscode(
             "dry_run": true,
             "target": "vscode",
             "code_bin": args.code_bin,
+            "resolved_code_bin": resolved_code_bin.display().to_string(),
             "vsix_source": vsix.source,
             "vsix_bytes": vsix.bytes.len(),
             "settings_path": settings_path.display().to_string(),
             "gateway_url": gateway_url,
-            "local_token_file": token_file.display().to_string(),
+            "local_token_file": token_file.as_ref().map(|p| p.display().to_string()),
         }));
     }
 
@@ -730,19 +694,24 @@ fn run_vscode(
         .context("write .vsix bytes to temp file")?;
     let tmp_path = tmp_vsix.into_temp_path();
 
-    let output = Command::new(&args.code_bin)
+    let output = Command::new(&resolved_code_bin)
         .arg("--install-extension")
         .arg(&*tmp_path)
         .arg("--force")
         .output()
-        .with_context(|| format!("invoke `{}` --install-extension", args.code_bin))?;
+        .with_context(|| {
+            format!(
+                "invoke `{}` --install-extension",
+                resolved_code_bin.display()
+            )
+        })?;
 
     let install_stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let install_stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !output.status.success() {
         bail!(
             "`{} --install-extension {} --force` failed ({}): stdout=`{}` stderr=`{}`",
-            args.code_bin,
+            resolved_code_bin.display(),
             tmp_path.display(),
             output.status,
             install_stdout,
@@ -752,19 +721,20 @@ fn run_vscode(
 
     drop(tmp_path);
 
-    let backup_path = backup_and_write_json(&settings_path, &settings_obj, existed)?;
+    let write_res = backup_and_write_json(&settings_path, &settings_obj, original_obj.as_ref())?;
 
     Ok(json!({
         "status": "connected",
         "target": "vscode",
         "code_bin": args.code_bin,
+        "resolved_code_bin": resolved_code_bin.display().to_string(),
         "vsix_source": vsix.source,
         "vsix_bytes": vsix.bytes.len(),
         "install_stdout": install_stdout,
         "settings_path": settings_path.display().to_string(),
-        "backup_path": backup_path.map(|p| p.display().to_string()),
+        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
         "gateway_url": gateway_url,
-        "local_token_file": token_file.display().to_string(),
+        "local_token_file": token_file.as_ref().map(|p| p.display().to_string()),
     }))
 }
 
@@ -775,8 +745,12 @@ pub fn run(
     cli_config: Option<&Path>,
 ) -> Result<Value> {
     match cmd {
-        ConnectCmd::ClaudeCode(args) => run_claude_code(args, cli_workspace, cli_config),
-        ConnectCmd::ClaudeDesktop(args) => run_claude_desktop(args, cli_workspace, cli_config),
+        ConnectCmd::ClaudeCode(args) => {
+            run_claude_code(args, cli_server, cli_workspace, cli_config)
+        }
+        ConnectCmd::ClaudeDesktop(args) => {
+            run_claude_desktop(args, cli_server, cli_workspace, cli_config)
+        }
         ConnectCmd::Vscode(args) => run_vscode(args, cli_server, cli_workspace, cli_config),
     }
 }
@@ -839,24 +813,30 @@ mod tests {
     }
 
     #[test]
-    fn jsonc_stripping_handles_comments_and_trailing_commas() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                // user comment with https://url
-                "editor.fontSize": 14,
-                /* block comment */
-                "workbench.colorTheme": "Calm",
-            }"#,
-        )
-        .unwrap();
+    fn resolve_code_bin_handles_windows_cmd_and_macos_bundle_fallbacks() {
+        let win_dir = PathBuf::from("/fake/win/bin");
+        let win_cmd = win_dir.join("code.cmd");
+        let resolved_cmd = resolve_code_bin_for(
+            TargetOs::Windows,
+            "code",
+            std::slice::from_ref(&win_dir),
+            |p| p == win_cmd,
+        );
+        assert_eq!(resolved_cmd, win_cmd);
 
-        let (obj, existed) = read_json_object(&path, true).unwrap();
-        assert!(existed);
-        assert_eq!(obj["editor.fontSize"], 14);
-        assert_eq!(obj["workbench.colorTheme"], "Calm");
+        let win_exe = win_dir.join("code.exe");
+        let resolved_exe = resolve_code_bin_for(
+            TargetOs::Windows,
+            "code",
+            std::slice::from_ref(&win_dir),
+            |p| p == win_exe || p == win_cmd,
+        );
+        assert_eq!(resolved_exe, win_exe);
+
+        let mac_bundle =
+            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code");
+        let resolved_mac = resolve_code_bin_for(TargetOs::Macos, "code", &[], |p| p == mac_bundle);
+        assert_eq!(resolved_mac, mac_bundle);
     }
 
     #[test]
