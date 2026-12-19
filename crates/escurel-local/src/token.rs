@@ -132,7 +132,8 @@ fn verify_parent_dir_0700(parent: &Path) -> Result<(), TokenError> {
     Ok(())
 }
 
-fn verify_token_permissions(path: &Path) -> Result<(), TokenError> {
+/// Verify that `path` is not a symlink and has `0600` file / safe parent dir permissions on Unix.
+pub fn verify_token_permissions(path: &Path) -> Result<(), TokenError> {
     let meta = std::fs::symlink_metadata(path).map_err(|source| TokenError::Io {
         path: path.to_path_buf(),
         source,

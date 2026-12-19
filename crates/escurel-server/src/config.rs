@@ -532,11 +532,52 @@ struct TomlWorkspace {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlWorkspaceSync {
     kind: Option<String>,
     path: Option<String>,
+    folder: Option<String>,
+    folder_id: Option<String>,
+    mode: Option<String>,
+    client_id: Option<String>,
+    device_name: Option<String>,
+    sync_secs: Option<u64>,
+    kinds: Option<Vec<String>>,
+    device_code_url: Option<String>,
+    token_url: Option<String>,
+    api_base: Option<String>,
     debounce_ms: Option<u64>,
     ignore: Option<Vec<String>>,
+}
+
+impl From<&TomlWorkspaceSync> for escurel_local::SyncSection {
+    fn from(s: &TomlWorkspaceSync) -> Self {
+        Self {
+            kind: s.kind.clone(),
+            path: s.path.clone(),
+            folder: s.folder.clone(),
+            folder_id: s.folder_id.clone(),
+            mode: s.mode.clone(),
+            client_id: s.client_id.clone(),
+            device_name: s.device_name.clone(),
+            sync_secs: s.sync_secs,
+            kinds: s.kinds.clone(),
+            device_code_url: s.device_code_url.clone(),
+            token_url: s.token_url.clone(),
+            api_base: s.api_base.clone(),
+            debounce_ms: s.debounce_ms,
+            ignore: s.ignore.clone(),
+            extra: toml::Table::new(),
+        }
+    }
+}
+
+struct ConfigEnvLookup<'a>(&'a dyn EnvSource);
+
+impl escurel_local::EnvLookup for ConfigEnvLookup<'_> {
+    fn get_env(&self, key: &str) -> Option<String> {
+        self.0.get(key)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1688,52 +1729,67 @@ impl EscurelConfig {
 
         let (default_workspace, workspaces) = if mode == crate::local_mode::ServerMode::Local {
             let mut parsed = Vec::new();
+            let env_lookup = ConfigEnvLookup(env);
             for (name, ws) in &toml_cfg.workspaces {
                 escurel_admin::validate_tenant_id(name).map_err(|_| ConfigError::InvalidValue {
                     var: "ESCUREL_TENANT",
                     value: name.clone(),
                     reason: "invalid workspace name (must be lowercase ascii / digit / '-' / '_', 1-64 chars)",
                 })?;
-                let sync_kind = ws.sync.as_ref().and_then(|s| s.kind.clone());
-                let sync_path = ws
-                    .sync
-                    .as_ref()
-                    .and_then(|s| s.path.as_deref())
-                    .filter(|p| !p.trim().is_empty())
-                    .map(|p| crate::local_mode::expand_tilde(p, env));
-                if sync_kind.as_deref() == Some("local_folder") && sync_path.is_none() {
-                    return Err(ConfigError::InvalidValue {
-                        var: "ESCUREL_CONFIG",
-                        value: name.clone(),
-                        reason: "sync.kind = \"local_folder\" requires a non-empty sync.path",
-                    });
-                }
-                let sync_debounce_ms = ws
-                    .sync
-                    .as_ref()
-                    .and_then(|s| s.debounce_ms)
-                    .unwrap_or(crate::local_watch::DEFAULT_DEBOUNCE_MS);
-                let sync_ignore = ws
-                    .sync
-                    .as_ref()
-                    .and_then(|s| s.ignore.clone())
-                    .unwrap_or_default();
-                if let Some(sp) = sync_path.as_ref() {
-                    let ws_db_dir = data_dir.join("workspaces").join(name);
-                    if crate::local_mode::paths_overlap(&data_dir, sp)
-                        || crate::local_mode::paths_overlap(&ws_db_dir, sp)
-                    {
-                        return Err(ConfigError::InvalidValue {
-                            var: "ESCUREL_SERVER_DATA_DIR",
-                            value: format!(
-                                "data_dir={}, sync_dir={}",
-                                data_dir.display(),
-                                sp.display()
-                            ),
-                            reason: "OS-local data_dir (holding escurel.duckdb) must never overlap a synced folder",
+
+                let (sync_kind, sync_path, sync_debounce_ms, sync_ignore, peer_sync) =
+                    if let Some(raw_sync) = ws.sync.as_ref() {
+                        let sync_section = escurel_local::SyncSection::from(raw_sync);
+                        let validated = escurel_local::validate_sync_section_with_env(
+                            name,
+                            &sync_section,
+                            &data_dir,
+                            true,
+                            &env_lookup,
+                        )
+                        .map_err(|err| ConfigError::InvalidValue {
+                            var: "ESCUREL_CONFIG",
+                            value: format!("{name}: {err}"),
+                            reason: "invalid `[workspaces.<name>.sync]` configuration",
+                        })?;
+
+                        let sync_path = validated
+                            .path
+                            .as_deref()
+                            .map(|p| crate::local_mode::expand_tilde(p, env));
+                        let peer_sync = validated.kind.provider_name().map(|provider| {
+                            crate::local_mode::WorkspacePeerConfig {
+                                provider: provider.to_owned(),
+                                folder: validated.folder.clone(),
+                                folder_id: validated.folder_id.clone(),
+                                client_id: validated.client_id.clone().unwrap_or_default(),
+                                device_name: validated.device_name.clone(),
+                                sync_secs: validated.sync_secs,
+                                kinds: validated.kinds.clone(),
+                                device_code_url: validated.device_code_url.clone(),
+                                token_url: validated.token_url.clone(),
+                                api_base: validated.api_base.clone(),
+                            }
                         });
-                    }
-                }
+                        (
+                            Some(validated.kind.canonical().to_owned()),
+                            sync_path,
+                            validated
+                                .debounce_ms
+                                .unwrap_or(crate::local_watch::DEFAULT_DEBOUNCE_MS),
+                            validated.ignore,
+                            peer_sync,
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            crate::local_watch::DEFAULT_DEBOUNCE_MS,
+                            Vec::new(),
+                            None,
+                        )
+                    };
+
                 parsed.push(crate::local_mode::WorkspaceConfig {
                     name: name.clone(),
                     pack: ws.pack.clone(),
@@ -1746,6 +1802,7 @@ impl EscurelConfig {
                     sync_path,
                     sync_debounce_ms,
                     sync_ignore,
+                    peer_sync,
                 });
             }
             if parsed.is_empty() {
@@ -1762,6 +1819,7 @@ impl EscurelConfig {
                     sync_path: None,
                     sync_debounce_ms: crate::local_watch::DEFAULT_DEBOUNCE_MS,
                     sync_ignore: Vec::new(),
+                    peer_sync: None,
                 });
                 (Some(name), parsed)
             } else {
@@ -4553,6 +4611,7 @@ impl EscurelConfig {
 
         let mut ws_configs = std::collections::BTreeMap::new();
         let mut watch_configs = Vec::new();
+        let mut peer_sync_configs = Vec::new();
         let mut reembed_outcomes = std::collections::BTreeMap::new();
         for ws in &self.workspaces {
             escurel_admin::validate_tenant_id(&ws.name).map_err(|_| ConfigError::InvalidValue {
@@ -4725,6 +4784,17 @@ impl EscurelConfig {
                     debounce_ms: ws.sync_debounce_ms,
                     ignore: ws.sync_ignore.clone(),
                 });
+            } else if let Some(peer_cfg) = ws.peer_sync.as_ref() {
+                let peer_mirror =
+                    build_workspace_peer_mirror(&self.data_dir, &ws_dir, ws, peer_cfg)?;
+                let status = crate::local_mode::initial_peer_sync_status(peer_cfg, &peer_mirror);
+                peer_sync_configs.push(crate::local_mode::PeerSyncWorkerConfig {
+                    workspace: ws.name.clone(),
+                    provider: peer_cfg.provider.clone(),
+                    sync_secs: peer_cfg.sync_secs,
+                    peer_mirror,
+                    status,
+                });
             }
         }
 
@@ -4734,6 +4804,7 @@ impl EscurelConfig {
             default_workspace: default_ws,
             workspaces: ws_configs,
             watch_configs,
+            peer_sync_configs,
             local_token,
             recovery_notices: preflight.recovery_notices,
             reembed_outcomes,
@@ -5863,6 +5934,147 @@ fn fts_refresh_with_default(
         _ => default_secs,
     };
     Ok((secs > 0).then(|| std::time::Duration::from_secs(secs)))
+}
+
+#[cfg(any(feature = "graph-store", feature = "drive-store"))]
+fn build_peer_oauth_provider(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<escurel_storage::remote::device_oauth::DeviceOAuthTokenProvider>, ConfigError> {
+    let mut oauth_cfg = match peer.provider.as_str() {
+        "onedrive" => escurel_storage::remote::device_oauth::DeviceOAuthConfig::microsoft_graph(
+            &peer.client_id,
+            token_path,
+        ),
+        _ => escurel_storage::remote::device_oauth::DeviceOAuthConfig::google_drive(
+            &peer.client_id,
+            token_path,
+        ),
+    };
+    if let Some(u) = peer.device_code_url.as_deref() {
+        oauth_cfg.device_authorization_url = u.to_owned();
+    }
+    if let Some(u) = peer.token_url.as_deref() {
+        oauth_cfg.token_url = u.to_owned();
+    }
+    escurel_storage::remote::device_oauth::DeviceOAuthTokenProvider::new(oauth_cfg)
+        .map(Arc::new)
+        .map_err(|e| ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "invalid cloud peer OAuth configuration",
+        })
+}
+
+#[cfg(feature = "graph-store")]
+fn build_onedrive_peer_remote(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    let provider = build_peer_oauth_provider(workspace, peer, token_path)?;
+    let mut graph_cfg =
+        escurel_storage::remote::graph::GraphStoreConfig::personal_onedrive(provider, &peer.folder);
+    if let Some(base) = peer.api_base.as_deref() {
+        graph_cfg.graph_url = base.trim_end_matches('/').to_owned();
+    }
+    let store = escurel_storage::remote::graph::GraphStore::new(graph_cfg).map_err(|e| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "failed to initialize OneDrive GraphStore",
+        }
+    })?;
+    Ok(Arc::new(store))
+}
+
+#[cfg(not(feature = "graph-store"))]
+fn build_onedrive_peer_remote(
+    workspace: &str,
+    _peer: &crate::local_mode::WorkspacePeerConfig,
+    _token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: workspace.to_owned(),
+        reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+    })
+}
+
+#[cfg(feature = "drive-store")]
+fn build_gdrive_peer_remote(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    let provider = build_peer_oauth_provider(workspace, peer, token_path)?;
+    let folder_id = peer.folder_id.as_deref().unwrap_or("");
+    let mut drive_cfg =
+        escurel_storage::remote::drive::DriveConfig::my_drive(folder_id, provider, "drive");
+    if let Some(base) = peer.api_base.as_deref() {
+        drive_cfg.api_base = base.trim_end_matches('/').to_owned();
+    }
+    let store = escurel_storage::remote::drive::DriveStore::open(drive_cfg).map_err(|e| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "failed to initialize Google Drive DriveStore",
+        }
+    })?;
+    Ok(Arc::new(store))
+}
+
+#[cfg(not(feature = "drive-store"))]
+fn build_gdrive_peer_remote(
+    workspace: &str,
+    _peer: &crate::local_mode::WorkspacePeerConfig,
+    _token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: workspace.to_owned(),
+        reason: "this build has no Drive client (build escurel-server with --features drive-store)",
+    })
+}
+
+fn build_workspace_peer_mirror(
+    data_dir: &std::path::Path,
+    ws_dir: &std::path::Path,
+    ws: &crate::local_mode::WorkspaceConfig,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+) -> Result<Arc<escurel_mirror::PeerMirror>, ConfigError> {
+    let token_path = escurel_local::WorkspaceLayout::new(data_dir, &ws.name)
+        .oauth_provider_token_path(&peer.provider);
+    let remote = match peer.provider.as_str() {
+        "onedrive" => build_onedrive_peer_remote(&ws.name, peer, &token_path)?,
+        "gdrive" => build_gdrive_peer_remote(&ws.name, peer, &token_path)?,
+        other => {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_CONFIG",
+                value: format!("{}: unsupported peer provider `{other}`", ws.name),
+                reason: "invalid `[workspaces.<name>.sync]` configuration",
+            });
+        }
+    };
+    let scope = escurel_mirror::MirrorScope::new(peer.kinds.iter().cloned());
+    let peer_mirror = escurel_mirror::PeerMirror::open(
+        ws_dir,
+        &ws.name,
+        &peer.device_name,
+        scope,
+        remote,
+        escurel_mirror::PeerOptions {
+            sync_path: ws.sync_path.clone(),
+            ..escurel_mirror::PeerOptions::default()
+        },
+    )
+    .map_err(|e| ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: format!("{}: {e}", ws.name),
+        reason: "failed to open workspace PeerMirror",
+    })?;
+    Ok(Arc::new(peer_mirror))
 }
 
 fn resolve_workspace_seed_dir(

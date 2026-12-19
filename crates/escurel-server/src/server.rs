@@ -489,6 +489,7 @@ pub struct ServerHandle {
     metrics_join: Option<JoinHandle<()>>,
     evict_join: Option<JoinHandle<()>>,
     watch_handles: Vec<crate::local_watch::WatcherHandle>,
+    peer_sync_handles: Vec<crate::local_mode::PeerSyncHandle>,
     shutdown_requested: Option<tokio::sync::watch::Receiver<bool>>,
     /// Telemetry guard. `Some` when this `serve()` call was the
     /// one that installed the global subscriber; `None` when a
@@ -531,6 +532,7 @@ impl ServerHandle {
             metrics_join,
             evict_join: Some(evict_join),
             watch_handles: Vec::new(),
+            peer_sync_handles: Vec::new(),
             shutdown_requested: None,
             _telemetry: telemetry,
         }
@@ -538,6 +540,13 @@ impl ServerHandle {
 
     pub(crate) fn set_watch_handles(&mut self, handles: Vec<crate::local_watch::WatcherHandle>) {
         self.watch_handles = handles;
+    }
+
+    pub(crate) fn set_peer_sync_handles(
+        &mut self,
+        handles: Vec<crate::local_mode::PeerSyncHandle>,
+    ) {
+        self.peer_sync_handles = handles;
     }
 
     pub(crate) fn set_shutdown_requested(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
@@ -559,6 +568,9 @@ impl ServerHandle {
     pub async fn shutdown(mut self) {
         for watcher in std::mem::take(&mut self.watch_handles) {
             watcher.shutdown().await;
+        }
+        for peer_sync in std::mem::take(&mut self.peer_sync_handles) {
+            peer_sync.shutdown().await;
         }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -636,6 +648,10 @@ pub(crate) struct AppState {
     pub(crate) mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// `true` while the sweep's mirror recovery task runs (one at a time).
     pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
+    /// Ownerless multi-peer cloud sync (`ESCUREL_MODE=local`).
+    pub(crate) peer_mirror: Option<Arc<escurel_mirror::PeerMirror>>,
+    /// Live peer sync readiness summary for `/w/<ws>/readyz` and `/readyz`.
+    pub(crate) peer_sync_status: Option<crate::local_mode::SharedPeerSyncStatus>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
     /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
     pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
@@ -851,6 +867,8 @@ pub(crate) async fn build_app_state(
         mirror: config.mirror.clone(),
         mirror_directory: config.mirror_directory.clone(),
         mirror_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        peer_mirror: None,
+        peer_sync_status: None,
         verifier: config.verifier.clone(),
         local_token: None,
         signer: config.signer.clone(),
@@ -1070,6 +1088,7 @@ pub async fn serve(
         metrics_join,
         evict_join: Some(evict_join),
         watch_handles: Vec::new(),
+        peer_sync_handles: Vec::new(),
         shutdown_requested: None,
         _telemetry: telemetry_guard,
     })

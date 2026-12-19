@@ -9,18 +9,24 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_client::SecretString;
 pub(crate) use escurel_local::{
-    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, EmbeddingSection, LocalConfig, LocalInstanceLock,
-    LockState, ProcessEnv, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout,
-    WorkspaceSection, default_token_path, generate_hex_token, inspect_lock, is_loopback_host,
-    is_loopback_listen, paths_overlap, process_non_empty_env as non_empty_env, server_log_path,
-    write_file_atomic, write_secret_0600,
+    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_SECS, EmbeddingSection, LocalConfig,
+    LocalInstanceLock, LockState, ProcessEnv, ServerLockInfo, ServerSection, SyncSection,
+    WorkspaceLayout, WorkspaceSection, WorkspaceSyncKind, default_token_path, generate_hex_token,
+    inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap,
+    process_non_empty_env as non_empty_env, server_log_path, validate_sync_section,
+    verify_token_permissions, write_file_atomic, write_secret_0600,
 };
+use escurel_storage::remote::device_oauth::{
+    DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
+};
+use escurel_storage::remote::drive::{DriveConfig, DriveStore};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -122,7 +128,9 @@ pub struct UpArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MirrorProviderArg {
+    #[value(alias = "graph")]
     Onedrive,
+    #[value(alias = "drive")]
     Gdrive,
 }
 
@@ -131,6 +139,13 @@ impl MirrorProviderArg {
         match self {
             Self::Onedrive => "onedrive",
             Self::Gdrive => "gdrive",
+        }
+    }
+
+    const fn sync_kind(self) -> WorkspaceSyncKind {
+        match self {
+            Self::Onedrive => WorkspaceSyncKind::OneDrive,
+            Self::Gdrive => WorkspaceSyncKind::GoogleDrive,
         }
     }
 }
@@ -149,10 +164,25 @@ pub struct MirrorLoginArgs {
     /// Remote folder path in OneDrive or Google Drive.
     #[arg(long)]
     pub folder: Option<String>,
-    /// Optional OAuth 2.0 public client ID override.
+    /// OAuth 2.0 public client ID.
     #[arg(long)]
     pub client_id: Option<String>,
-    /// Preview changes without modifying `config.toml`.
+    /// Optional human device label used in conflict copy filenames.
+    #[arg(long)]
+    pub device_name: Option<String>,
+    /// Background sync polling interval in seconds (default: 30).
+    #[arg(long)]
+    pub sync_secs: Option<u64>,
+    /// Optional OAuth 2.0 device authorization endpoint override (national clouds / tests).
+    #[arg(long)]
+    pub device_code_url: Option<String>,
+    /// Optional OAuth 2.0 token endpoint override (national clouds / tests).
+    #[arg(long)]
+    pub token_url: Option<String>,
+    /// Optional API base URL override (national clouds / tests).
+    #[arg(long)]
+    pub api_base: Option<String>,
+    /// Preview changes without running OAuth or modifying `config.toml`.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -1195,22 +1225,60 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
         let token = read_local_token(Some(c), &data_dir);
         for (name, ws) in &c.workspaces {
             let ws_dir = data_dir.join("workspaces").join(name);
-            let isolated = ws
+            let mut isolated = ws
                 .sync
                 .as_ref()
                 .and_then(|s| s.path.as_deref())
                 .map(|p| !paths_overlap(&ws_dir, &expand_tilde(p)))
                 .unwrap_or(true);
-            if !isolated {
-                all_ok = false;
+            let mut sync_dir_ok = true;
+            let mut sync_config_ok = true;
+            let mut oauth_token_ok: Option<bool> = None;
+            let mut oauth_token_path: Option<String> = None;
+            let mut sync_kind_label: Option<String> = None;
+            let mut sync_error: Option<String> = None;
+
+            if let Some(sync) = ws.sync.as_ref() {
+                match validate_sync_section(name, sync, &data_dir, true) {
+                    Ok(validated) => {
+                        sync_kind_label = Some(validated.kind.canonical().to_owned());
+                        if let Some(path) = validated.path.as_deref() {
+                            let expanded = expand_tilde(path);
+                            isolated = !paths_overlap(&ws_dir, &expanded);
+                            sync_dir_ok = expanded.is_dir();
+                            if !sync_dir_ok {
+                                sync_error = Some(format!(
+                                    "synced folder {} does not exist",
+                                    expanded.display()
+                                ));
+                            }
+                        } else if let Some(provider) = validated.kind.provider_name() {
+                            let tok_path = WorkspaceLayout::new(&data_dir, name)
+                                .oauth_provider_token_path(provider);
+                            oauth_token_path = Some(tok_path.display().to_string());
+                            match check_oauth_token_file(&tok_path) {
+                                Ok(()) => {
+                                    oauth_token_ok = Some(true);
+                                }
+                                Err(err) => {
+                                    oauth_token_ok = Some(false);
+                                    sync_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        sync_config_ok = false;
+                        sync_kind_label = sync.kind.clone();
+                        sync_error = Some(err);
+                        if let Some(p) = sync.path.as_deref() {
+                            sync_dir_ok = expand_tilde(p).is_dir();
+                        }
+                    }
+                }
             }
-            let sync_ok = ws
-                .sync
-                .as_ref()
-                .and_then(|s| s.path.as_deref())
-                .map(|p| expand_tilde(p).is_dir())
-                .unwrap_or(true);
-            if !sync_ok {
+
+            if !isolated || !sync_dir_ok || !sync_config_ok || oauth_token_ok == Some(false) {
                 all_ok = false;
             }
 
@@ -1225,6 +1293,10 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 match http.get(format!("{base}/w/{name}/readyz")).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        if body["watch_degraded"].as_bool() == Some(true) {
+                            ready_ok = false;
+                            all_ok = false;
+                        }
                         let semantic = body["components"]["semantic_search"]
                             .as_bool()
                             .unwrap_or(false);
@@ -1259,14 +1331,23 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 }
             }
 
-            let ws_ok = isolated && sync_ok && ready_ok;
+            let ws_ok = isolated
+                && sync_dir_ok
+                && sync_config_ok
+                && oauth_token_ok != Some(false)
+                && ready_ok;
             checks.push(json!({
                 "name": format!("workspace:{name}"),
                 "ok": ws_ok,
                 "status": if ws_ok { mode_label } else { "error".to_owned() },
                 "detail": json!({
                     "isolated_db": isolated,
-                    "sync_dir_exists": sync_ok,
+                    "sync_dir_exists": sync_dir_ok,
+                    "sync_config_ok": sync_config_ok,
+                    "sync_kind": sync_kind_label,
+                    "oauth_token_ok": oauth_token_ok,
+                    "oauth_token_path": oauth_token_path,
+                    "sync_error": sync_error,
                     "ready": ready_ok,
                 }),
             }));
@@ -1279,17 +1360,32 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
     }))
 }
 
-pub fn cmd_mirror(
+fn check_oauth_token_file(path: &Path) -> std::result::Result<(), String> {
+    verify_token_permissions(path).map_err(|e| e.to_string())?;
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("failed to read OAuth token {}: {e}", path.display()))?;
+    let token: StoredToken = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid OAuth token JSON {}: {e}", path.display()))?;
+    if token.access_token.expose().trim().is_empty() {
+        return Err(format!(
+            "OAuth token {} has empty access_token",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub async fn cmd_mirror(
     cmd: MirrorCmd,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
     match cmd {
-        MirrorCmd::Login(args) => cmd_mirror_login(args, cli_workspace, cli_config),
+        MirrorCmd::Login(args) => cmd_mirror_login(args, cli_workspace, cli_config).await,
     }
 }
 
-fn cmd_mirror_login(
+async fn cmd_mirror_login(
     args: MirrorLoginArgs,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
@@ -1308,38 +1404,128 @@ fn cmd_mirror_login(
             .context("no workspace specified and no default_workspace in config.toml")?,
     };
     validate_workspace_name(&workspace)?;
+    let existing_sync = cfg
+        .workspaces
+        .get(&workspace)
+        .with_context(|| format!("workspace `{workspace}` is not declared in config.toml"))?
+        .sync
+        .clone();
+
+    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let same_provider = existing_sync
+        .as_ref()
+        .and_then(|s| s.kind.as_deref())
+        .is_some_and(|k| WorkspaceSyncKind::parse(k).ok() == Some(args.provider.sync_kind()));
+    let prev = existing_sync.as_ref().filter(|_| same_provider);
+
+    let folder = clean_opt(args.folder)
+        .or_else(|| prev.and_then(|s| clean_opt(s.folder.clone())))
+        .unwrap_or_else(|| format!("Escurel/{workspace}"));
+    let client_id =
+        clean_opt(args.client_id).or_else(|| prev.and_then(|s| clean_opt(s.client_id.clone())));
+    let device_name =
+        clean_opt(args.device_name).or_else(|| prev.and_then(|s| clean_opt(s.device_name.clone())));
+    let sync_secs = args
+        .sync_secs
+        .or_else(|| prev.and_then(|s| s.sync_secs))
+        .unwrap_or(DEFAULT_PEER_SYNC_SECS);
+    let device_code_url = clean_opt(args.device_code_url)
+        .or_else(|| prev.and_then(|s| clean_opt(s.device_code_url.clone())));
+    let token_url =
+        clean_opt(args.token_url).or_else(|| prev.and_then(|s| clean_opt(s.token_url.clone())));
+    let api_base =
+        clean_opt(args.api_base).or_else(|| prev.and_then(|s| clean_opt(s.api_base.clone())));
+
+    let provider_str = args.provider.as_str();
+    let mut sync = SyncSection {
+        kind: Some(provider_str.to_owned()),
+        path: None,
+        folder: Some(folder.clone()),
+        folder_id: None,
+        mode: Some("peer".to_owned()),
+        client_id: client_id.clone(),
+        device_name,
+        sync_secs: Some(sync_secs),
+        device_code_url: device_code_url.clone(),
+        token_url: token_url.clone(),
+        api_base: api_base.clone(),
+        ..Default::default()
+    };
+
+    validate_sync_section(&workspace, &sync, &data_dir, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let token_path =
+        WorkspaceLayout::new(&data_dir, &workspace).oauth_provider_token_path(provider_str);
+    if args.dry_run {
+        return Ok(json!({
+            "status": "dry_run",
+            "workspace": workspace,
+            "config_path": config_path.display().to_string(),
+            "token_path": token_path.display().to_string(),
+            "sync": sync,
+        }));
+    }
+
+    let cid = client_id.context(
+        "mirror login requires --client-id <CLIENT_ID> (or `[workspaces.<ws>.sync] client_id` in config.toml)",
+    )?;
+    let mut oauth_cfg = match args.provider {
+        MirrorProviderArg::Onedrive => DeviceOAuthConfig::microsoft_graph(&cid, &token_path),
+        MirrorProviderArg::Gdrive => DeviceOAuthConfig::google_drive(&cid, &token_path),
+    };
+    if let Some(url) = device_code_url.as_deref() {
+        oauth_cfg.device_authorization_url = url.to_owned();
+    }
+    if let Some(url) = token_url.as_deref() {
+        oauth_cfg.token_url = url.to_owned();
+    }
+
+    let oauth_provider = Arc::new(
+        DeviceOAuthTokenProvider::new(oauth_cfg)
+            .context("invalid OAuth device flow configuration")?,
+    );
+    let flow = oauth_provider
+        .start_device_flow()
+        .await
+        .context("failed to start RFC 8628 device authorization flow")?;
+
+    eprintln!(
+        "To authorize workspace `{workspace}` ({provider_str}), open:\n  {}\nand enter code: {}",
+        flow.verification_uri, flow.user_code
+    );
+    if let Some(complete) = flow.verification_uri_complete.as_deref() {
+        eprintln!("Or open directly:\n  {complete}");
+    }
+
+    oauth_provider
+        .poll_for_token(&flow)
+        .await
+        .context("OAuth device flow did not complete")?;
+
+    if args.provider == MirrorProviderArg::Gdrive {
+        let mut drive_cfg = DriveConfig::my_drive("", Arc::clone(&oauth_provider), "drive");
+        if let Some(base) = api_base.as_deref() {
+            drive_cfg.api_base = base.trim_end_matches('/').to_owned();
+        }
+        let drive_store =
+            DriveStore::open(drive_cfg).context("failed to open Google Drive client")?;
+        let resolved_id = drive_store
+            .resolve_or_create_folder_path(&folder)
+            .await
+            .with_context(|| format!("failed to resolve/create Google Drive folder `{folder}`"))?;
+        sync.folder_id = Some(resolved_id);
+    }
+
     let ws = cfg
         .workspaces
         .get_mut(&workspace)
         .with_context(|| format!("workspace `{workspace}` is not declared in config.toml"))?;
-
-    let folder = args
-        .folder
-        .map(|f| f.trim().to_owned())
-        .filter(|f| !f.is_empty())
-        .unwrap_or_else(|| format!("Escurel/{workspace}"));
-    let client_id = args
-        .client_id
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty());
-
-    let sync = SyncSection {
-        kind: Some(args.provider.as_str().to_owned()),
-        path: None,
-        folder: Some(folder),
-        mode: Some("peer".to_owned()),
-        client_id,
-        ..Default::default()
-    };
-
-    let token_path = WorkspaceLayout::new(&data_dir, &workspace).oauth_token_path();
-    if !args.dry_run {
-        ws.sync = Some(sync.clone());
-        save_config(&config_path, &cfg)?;
-    }
+    ws.sync = Some(sync.clone());
+    save_config(&config_path, &cfg)?;
 
     Ok(json!({
-        "status": if args.dry_run { "dry_run" } else { "configured" },
+        "status": "logged_in",
         "workspace": workspace,
         "config_path": config_path.display().to_string(),
         "token_path": token_path.display().to_string(),
@@ -1543,8 +1729,8 @@ pack = "personal-kb"
         let _ = file.unlock();
     }
 
-    #[test]
-    fn lossless_config_roundtrip_across_workspace_and_mirror_commands() {
+    #[tokio::test]
+    async fn lossless_config_roundtrip_across_workspace_and_mirror_commands() {
         let dir = tempfile::TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -1627,11 +1813,17 @@ ignore = [".obsidian/**", "*.tmp"]
                 provider: MirrorProviderArg::Onedrive,
                 folder: Some("Escurel/Acme".to_owned()),
                 client_id: None,
-                dry_run: false,
+                device_name: None,
+                sync_secs: None,
+                device_code_url: None,
+                token_url: None,
+                api_base: None,
+                dry_run: true,
             }),
             Some("acme-team"),
             Some(&cfg_path),
         )
+        .await
         .unwrap();
         cmd_workspace(
             WorkspaceCmd::Remove {

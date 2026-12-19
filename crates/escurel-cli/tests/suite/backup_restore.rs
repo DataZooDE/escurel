@@ -592,26 +592,9 @@ fn mirror_login_writes_peer_sync_config_and_supports_dry_run() {
         "--dry-run must not modify config.toml"
     );
 
-    // 2. Apply OneDrive peer sync entry.
-    let applied = cli.run_json(&[
-        "mirror",
-        "login",
-        "onedrive",
-        "--workspace",
-        "personal",
-        "--folder",
-        "Escurel/Privat",
-    ]);
-    assert_eq!(applied["status"], "configured");
-    let cfg_text = std::fs::read_to_string(cli.config_path()).unwrap();
-    let parsed: toml::Value = toml::from_str(&cfg_text).unwrap();
-    let sync = &parsed["workspaces"]["personal"]["sync"];
-    assert_eq!(sync["kind"].as_str(), Some("onedrive"));
-    assert_eq!(sync["folder"].as_str(), Some("Escurel/Privat"));
-    assert_eq!(sync["mode"].as_str(), Some("peer"));
-
-    // 3. Switch to Google Drive with optional `--client-id` and verify `escurel status` still parses cleanly.
-    let gdrive = cli.run_json(&[
+    // 2. Preview Google Drive with `--client-id`, `--sync-secs`, and `--device-name` under `--dry-run`.
+    // (Live RFC 8628 device flow + Drive folder resolution E2E lives in `mirror_login_e2e.rs`.)
+    let gdrive_dry = cli.run_json(&[
         "mirror",
         "login",
         "gdrive",
@@ -621,19 +604,24 @@ fn mirror_login_writes_peer_sync_config_and_supports_dry_run() {
         "Acme/SharedKB",
         "--client-id",
         "public-client-xyz",
+        "--device-name",
+        "laptop-de",
+        "--sync-secs",
+        "15",
+        "--dry-run",
     ]);
-    assert_eq!(gdrive["sync"]["kind"], "gdrive");
-    assert_eq!(gdrive["sync"]["folder"], "Acme/SharedKB");
-    assert_eq!(gdrive["sync"]["mode"], "peer");
-    assert_eq!(gdrive["sync"]["client_id"], "public-client-xyz");
-
-    let cfg_text2 = std::fs::read_to_string(cli.config_path()).unwrap();
-    let parsed2: toml::Value = toml::from_str(&cfg_text2).unwrap();
-    let sync2 = &parsed2["workspaces"]["personal"]["sync"];
-    assert_eq!(sync2["kind"].as_str(), Some("gdrive"));
-    assert_eq!(sync2["folder"].as_str(), Some("Acme/SharedKB"));
-    assert_eq!(sync2["mode"].as_str(), Some("peer"));
-    assert_eq!(sync2["client_id"].as_str(), Some("public-client-xyz"));
+    assert_eq!(gdrive_dry["status"], "dry_run");
+    assert_eq!(gdrive_dry["sync"]["kind"], "gdrive");
+    assert_eq!(gdrive_dry["sync"]["folder"], "Acme/SharedKB");
+    assert_eq!(gdrive_dry["sync"]["mode"], "peer");
+    assert_eq!(gdrive_dry["sync"]["client_id"], "public-client-xyz");
+    assert_eq!(gdrive_dry["sync"]["device_name"], "laptop-de");
+    assert_eq!(gdrive_dry["sync"]["sync_secs"], 15);
+    assert_eq!(
+        std::fs::read_to_string(cli.config_path()).unwrap(),
+        before,
+        "--dry-run must not modify config.toml"
+    );
 
     let status = cli.run_json(&["status"]);
     assert_eq!(status["default_workspace"], "personal");

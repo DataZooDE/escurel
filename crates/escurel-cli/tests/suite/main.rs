@@ -29,4 +29,5 @@ mod connect_targets;
 mod ingest_smart;
 mod local_lifecycle;
 mod mcp_stdio;
+mod mirror_login_e2e;
 mod skill_md_roundtrip;

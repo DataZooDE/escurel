@@ -316,6 +316,14 @@ impl WorkspaceLayout {
             .join("oauth")
             .join(format!("{}.json", self.workspace))
     }
+
+    /// `<data_dir>/oauth/<workspace>-<provider>.json` (strictly device-local).
+    #[must_use]
+    pub fn oauth_provider_token_path(&self, provider: &str) -> PathBuf {
+        self.data_dir
+            .join("oauth")
+            .join(format!("{}-{provider}.json", self.workspace))
+    }
 }
 
 /// `<data_dir>/workspaces/<workspace>`

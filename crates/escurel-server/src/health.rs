@@ -55,6 +55,29 @@ pub struct WatchStatus {
     pub errors: Vec<WatchError>,
 }
 
+/// Readiness / health summary for a workspace's cloud peer mirror
+/// (surfaced in `/w/<name>/readyz` and `/readyz` under `peer_sync` in `ESCUREL_MODE=local`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerSyncStatus {
+    /// Canonical cloud provider (`"onedrive"` or `"gdrive"`).
+    pub provider: String,
+    /// Remote folder path (`"Escurel/<ws>"`).
+    pub folder: String,
+    /// Resolved remote folder ID when applicable (Google Drive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    /// Human device identifier used in `.conflict-<device>-<ts>` copies.
+    pub device_name: String,
+    /// Number of pages tracked in `peer-state.json`.
+    pub synced_pages: usize,
+    /// Surfaced peer sync conflicts.
+    pub conflicts: Vec<escurel_mirror::PeerConflict>,
+    /// RFC-3339 timestamp of the latest completed pull/push sync pass.
+    pub last_sync_at: Option<String>,
+    /// Recent peer sync pull/push errors.
+    pub errors: Vec<WatchError>,
+}
+
 /// Per-component up/down status, surfaced verbatim in the
 /// `/readyz` JSON body when one or more dependencies are down.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

@@ -38,13 +38,14 @@ use escurel_obs::{Metrics, TelemetryGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{RwLock, oneshot, watch};
+use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::config::{ConfigError, EmbeddingProvider, EnvSource, EscurelConfig, RebuildIndexOnBoot};
-use crate::health::ReadinessReport;
+use crate::health::{PeerSyncStatus, ReadinessProbe, ReadinessReport, WatchError, WatchStatus};
 use crate::mcp::{IngestRequest, IngestUploadRequest, JsonRpcRequest};
 use crate::server::{
     AppState, EVICT_SWEEP_INTERVAL, ServerConfig, ServerError, ServerHandle, build_app_state,
@@ -711,6 +712,21 @@ pub fn expand_tilde(raw: &str, env: &dyn EnvSource) -> PathBuf {
     escurel_local::expand_tilde(raw, &EnvSourceLookup(env))
 }
 
+/// Cloud peer sync configuration for one workspace (`[workspaces.<name>.sync]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePeerConfig {
+    pub provider: String,
+    pub folder: String,
+    pub folder_id: Option<String>,
+    pub client_id: String,
+    pub device_name: String,
+    pub sync_secs: u64,
+    pub kinds: Vec<String>,
+    pub device_code_url: Option<String>,
+    pub token_url: Option<String>,
+    pub api_base: Option<String>,
+}
+
 /// Declared configuration for one named workspace in `[workspaces.<name>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceConfig {
@@ -721,6 +737,157 @@ pub struct WorkspaceConfig {
     pub sync_path: Option<PathBuf>,
     pub sync_debounce_ms: u64,
     pub sync_ignore: Vec<String>,
+    pub peer_sync: Option<WorkspacePeerConfig>,
+}
+
+/// Shared live status for a workspace's cloud [`escurel_mirror::PeerMirror`].
+pub type SharedPeerSyncStatus = Arc<RwLock<PeerSyncStatus>>;
+
+/// Runtime inputs for spawning a workspace's background [`PeerMirror`] pull loop.
+pub(crate) struct PeerSyncWorkerConfig {
+    pub workspace: String,
+    pub provider: String,
+    pub sync_secs: u64,
+    pub peer_mirror: Arc<escurel_mirror::PeerMirror>,
+    pub status: SharedPeerSyncStatus,
+}
+
+/// Handle stopping a workspace's background [`PeerMirror`] pull loop on shutdown.
+pub(crate) struct PeerSyncHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PeerSyncHandle {
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.await;
+        }
+    }
+}
+
+fn format_epoch_ms_rfc3339(ms: Option<i64>) -> Option<String> {
+    ms.and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|dt| dt.to_rfc3339())
+}
+
+const MAX_PEER_SYNC_ERRORS: usize = 20;
+
+fn apply_peer_snapshot(
+    guard: &mut PeerSyncStatus,
+    peer: &escurel_mirror::PeerMirror,
+    err_key: &str,
+    err_msg: Option<String>,
+) {
+    let st = peer.status();
+    guard.synced_pages = st.synced_pages;
+    guard.conflicts = st.conflicts;
+    guard.last_sync_at = format_epoch_ms_rfc3339(st.last_sync_at);
+    guard.errors.retain(|e| e.path != err_key);
+    if let Some(message) = err_msg {
+        guard.errors.push(WatchError {
+            path: err_key.to_owned(),
+            message,
+            at: chrono::Utc::now().to_rfc3339(),
+        });
+        if guard.errors.len() > MAX_PEER_SYNC_ERRORS {
+            let drop_n = guard.errors.len() - MAX_PEER_SYNC_ERRORS;
+            guard.errors.drain(0..drop_n);
+        }
+    }
+}
+
+/// Refresh a workspace's shared [`PeerSyncStatus`] after a push or delete operation.
+pub(crate) async fn refresh_peer_sync_status(
+    status: Option<&SharedPeerSyncStatus>,
+    peer: &escurel_mirror::PeerMirror,
+    err_key: &str,
+    err_msg: Option<String>,
+) {
+    let Some(shared) = status else {
+        return;
+    };
+    let mut guard = shared.write().await;
+    apply_peer_snapshot(&mut guard, peer, err_key, err_msg);
+}
+
+pub(crate) fn initial_peer_sync_status(
+    cfg: &WorkspacePeerConfig,
+    peer: &escurel_mirror::PeerMirror,
+) -> SharedPeerSyncStatus {
+    let st = peer.status();
+    Arc::new(RwLock::new(PeerSyncStatus {
+        provider: cfg.provider.clone(),
+        folder: cfg.folder.clone(),
+        folder_id: cfg.folder_id.clone(),
+        device_name: st.device_id,
+        synced_pages: st.synced_pages,
+        conflicts: st.conflicts,
+        last_sync_at: format_epoch_ms_rfc3339(st.last_sync_at),
+        errors: Vec::new(),
+    }))
+}
+
+fn spawn_peer_sync_worker(
+    cfg: PeerSyncWorkerConfig,
+    indexer: escurel_index::IndexerHandle,
+) -> PeerSyncHandle {
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let interval_dur = Duration::from_secs(cfg.sync_secs.max(1));
+    let join = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval_dur);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let cur_indexer = indexer.current();
+            let wc = crate::mirror_write::IndexerWorkingCopy::new(&cur_indexer, None)
+                .with_retract_on_archived(true);
+            match cfg.peer_mirror.pull_changes(&wc).await {
+                Ok(report) => {
+                    if !report.pulled.is_empty() || !report.removed.is_empty() {
+                        let _ = cur_indexer.refresh_fts_if_stale().await;
+                    }
+                    let problem_msg =
+                        (!report.problems.is_empty()).then(|| report.problems.join("; "));
+                    refresh_peer_sync_status(
+                        Some(&cfg.status),
+                        &cfg.peer_mirror,
+                        "pull",
+                        problem_msg,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        workspace = %cfg.workspace,
+                        provider = %cfg.provider,
+                        error = %e,
+                        "peer mirror pull_changes failed; next tick retries"
+                    );
+                    refresh_peer_sync_status(
+                        Some(&cfg.status),
+                        &cfg.peer_mirror,
+                        "pull",
+                        Some(e.to_string()),
+                    )
+                    .await;
+                }
+            }
+
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                _ = tick.tick() => {}
+            }
+        }
+    });
+    PeerSyncHandle {
+        shutdown_tx: Some(shutdown_tx),
+        join: Some(join),
+    }
 }
 
 /// Multi-workspace runtime configuration passed to [`serve_local`].
@@ -730,6 +897,7 @@ pub(crate) struct LocalServeConfig {
     pub default_workspace: String,
     pub workspaces: BTreeMap<String, ServerConfig>,
     pub watch_configs: Vec<crate::local_watch::LocalWatchConfig>,
+    pub peer_sync_configs: Vec<PeerSyncWorkerConfig>,
     pub local_token: Option<Arc<LocalBearerToken>>,
     pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
     pub reembed_outcomes: BTreeMap<String, EmbeddingSpaceOutcome>,
@@ -745,6 +913,7 @@ pub(crate) struct LocalServeConfig {
 struct LocalRouterState {
     workspaces: Arc<BTreeMap<String, AppState>>,
     watch_statuses: Arc<BTreeMap<String, crate::local_watch::SharedWatchStatus>>,
+    peer_sync_statuses: Arc<BTreeMap<String, SharedPeerSyncStatus>>,
     recovery_notices: Arc<BTreeMap<String, CorruptionRecoveryNotice>>,
     default_workspace: String,
     version: String,
@@ -787,10 +956,20 @@ pub(crate) async fn serve_local(
     let metrics_registry = Arc::new(Metrics::new());
     metrics_registry.set_up(true);
 
+    let peer_sync_map: BTreeMap<String, PeerSyncWorkerConfig> = config
+        .peer_sync_configs
+        .into_iter()
+        .map(|cfg| (cfg.workspace.clone(), cfg))
+        .collect();
+
     let mut built_states = BTreeMap::new();
     for (name, ws_cfg) in &config.workspaces {
         let mut state = build_app_state(ws_cfg, Arc::clone(&metrics_registry)).await?;
         state.local_token = config.local_token.clone();
+        if let Some(peer_cfg) = peer_sync_map.get(name) {
+            state.peer_mirror = Some(Arc::clone(&peer_cfg.peer_mirror));
+            state.peer_sync_status = Some(Arc::clone(&peer_cfg.status));
+        }
         built_states.insert(name.clone(), state);
     }
 
@@ -808,6 +987,19 @@ pub(crate) async fn serve_local(
             );
             watch_statuses.insert(ws_name, status);
             watch_handles.push(handle);
+        }
+    }
+
+    let mut peer_sync_statuses = BTreeMap::new();
+    let mut peer_sync_handles = Vec::new();
+    for (ws_name, peer_cfg) in peer_sync_map {
+        if let Some(st) = built_states.get(&ws_name)
+            && let Some(indexer) = st.indexer.clone()
+        {
+            let status = Arc::clone(&peer_cfg.status);
+            let handle = spawn_peer_sync_worker(peer_cfg, indexer);
+            peer_sync_statuses.insert(ws_name, status);
+            peer_sync_handles.push(handle);
         }
     }
 
@@ -853,6 +1045,7 @@ pub(crate) async fn serve_local(
     let local_state = LocalRouterState {
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
+        peer_sync_statuses: Arc::new(peer_sync_statuses),
         recovery_notices: Arc::new(config.recovery_notices),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
@@ -1003,6 +1196,7 @@ pub(crate) async fn serve_local(
         telemetry_guard,
     );
     handle.set_watch_handles(watch_handles);
+    handle.set_peer_sync_handles(peer_sync_handles);
     handle.set_shutdown_requested(shutdown_req_rx_handle);
     Ok(handle)
 }
@@ -1038,30 +1232,43 @@ async fn local_openapi_json(State(local): State<LocalRouterState>) -> impl IntoR
     openapi_json(State(local.default_state())).await
 }
 
-async fn build_workspace_readyz_entry(
-    local: &LocalRouterState,
-    name: &str,
-    st: &AppState,
+fn assemble_readyz_entry(
+    report: ReadinessReport,
+    watch: Option<WatchStatus>,
+    peer_sync: Option<PeerSyncStatus>,
+    recovery: Option<&CorruptionRecoveryNotice>,
 ) -> (bool, serde_json::Map<String, Value>) {
-    let report: ReadinessReport = st.readiness.probe().await;
-    let up = report.all_up();
+    let mut up = report.all_up();
     let mut notices = report.notices();
-    let watch = match local.watch_statuses.get(name) {
-        Some(w) => {
-            let snapshot = w.read().await.clone();
-            if !snapshot.conflicts.is_empty() {
-                notices.push("watch_conflicts");
-            }
-            if !snapshot.errors.is_empty() {
-                notices.push("watch_errors");
-            }
-            Some(snapshot)
+    let mut watch_degraded = false;
+    if let Some(ref snapshot) = watch {
+        if !snapshot.conflicts.is_empty() {
+            notices.push("watch_conflicts");
         }
-        None => None,
-    };
+        if !snapshot.errors.is_empty() {
+            notices.push("watch_errors");
+        }
+        if snapshot.errors.iter().any(|e| e.path == "watcher") {
+            watch_degraded = true;
+            notices.push("watch_degraded");
+            up = false;
+        }
+    }
+    if let Some(ref ps) = peer_sync {
+        if !ps.conflicts.is_empty() {
+            notices.push("peer_conflicts");
+        }
+        if !ps.errors.is_empty() {
+            notices.push("peer_sync_errors");
+        }
+    }
+
     let mut body = serde_json::Map::new();
     body.insert("ready".to_owned(), json!(up));
-    if let Some(recovery) = local.recovery_notices.get(name) {
+    if watch_degraded {
+        body.insert("watch_degraded".to_owned(), json!(true));
+    }
+    if let Some(recovery) = recovery {
         notices.push("rebuilt_from_corruption");
         body.insert("recovery".to_owned(), json!(recovery));
     }
@@ -1070,7 +1277,37 @@ async fn build_workspace_readyz_entry(
     if let Some(w) = watch {
         body.insert("watch".to_owned(), json!(w));
     }
+    if let Some(ps) = peer_sync {
+        body.insert("peer_sync".to_owned(), json!(ps));
+    }
     (up, body)
+}
+
+#[doc(hidden)]
+pub async fn workspace_readyz_status_for_test(
+    watch: Option<WatchStatus>,
+    peer_sync: Option<PeerSyncStatus>,
+) -> (bool, Value) {
+    let report = crate::health::AlwaysReady.probe().await;
+    let (up, body) = assemble_readyz_entry(report, watch, peer_sync, None);
+    (up, Value::Object(body))
+}
+
+async fn build_workspace_readyz_entry(
+    local: &LocalRouterState,
+    name: &str,
+    st: &AppState,
+) -> (bool, serde_json::Map<String, Value>) {
+    let report: ReadinessReport = st.readiness.probe().await;
+    let watch = match local.watch_statuses.get(name) {
+        Some(w) => Some(w.read().await.clone()),
+        None => None,
+    };
+    let peer_sync = match local.peer_sync_statuses.get(name) {
+        Some(ps) => Some(ps.read().await.clone()),
+        None => None,
+    };
+    assemble_readyz_entry(report, watch, peer_sync, local.recovery_notices.get(name))
 }
 
 async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl IntoResponse {
