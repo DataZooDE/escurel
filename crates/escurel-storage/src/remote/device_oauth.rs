@@ -247,6 +247,111 @@ struct TokenReply {
 struct OAuthErrorBody {
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+impl OAuthErrorBody {
+    fn detail(&self) -> String {
+        let code = self
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown_error");
+        match self
+            .error_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(desc) => format!("{code}: {desc}"),
+            None => code.to_owned(),
+        }
+    }
+}
+
+/// Shared in-memory cache for expiring bearer tokens (`drive::auth` and
+/// `graph::auth`), refreshing safely ahead of expiry with single-flight locking.
+#[derive(Default)]
+pub(crate) struct TokenCache {
+    slot: Mutex<Option<(SecretString, Instant)>>,
+}
+
+impl TokenCache {
+    pub(crate) async fn get_or_fetch<F, Fut>(
+        &self,
+        refresh_margin: Duration,
+        fetch: F,
+    ) -> Result<SecretString>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(SecretString, Duration)>>,
+    {
+        let mut slot = self.slot.lock().await;
+        if let Some((token, refresh_at)) = slot.as_ref()
+            && Instant::now() < *refresh_at
+        {
+            return Ok(token.clone());
+        }
+        let (token, lifetime) = fetch().await?;
+        let refresh_in = lifetime.checked_sub(refresh_margin).unwrap_or(lifetime / 2);
+        *slot = Some((token.clone(), Instant::now() + refresh_in));
+        Ok(token)
+    }
+
+    pub(crate) async fn invalidate(&self) {
+        *self.slot.lock().await = None;
+    }
+}
+
+/// Open `path` once, verify via `fstat`/handle metadata that it is a regular
+/// file with Unix mode `0600` (no group/other bits), and read its bytes from the
+/// same open handle (no metadata-vs-open TOCTOU).
+pub(crate) fn read_secret_file_checked(path: &Path, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{label}: cannot read file {}: {}", path.display(), e.kind()),
+            ))
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        StoreError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{label}: cannot stat file {}: {}", path.display(), e.kind()),
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label}: {} is not a regular file", path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the secret file {} can be read by other users; give it mode 600",
+                    path.display()
+                ),
+            )));
+        }
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| {
+        StoreError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{label}: cannot read file {}: {}", path.display(), e.kind()),
+        ))
+    })?;
+    Ok(raw)
 }
 
 #[derive(Default)]
@@ -353,15 +458,15 @@ impl DeviceOAuthTokenProvider {
         })?;
         if !status.is_success() {
             let err_body: OAuthErrorBody = serde_json::from_slice(&body).unwrap_or_default();
-            let code = err_body.error.unwrap_or_else(|| "unknown_error".to_owned());
+            let detail = err_body.detail();
             if status.as_u16() == 429 || status.is_server_error() {
                 return Err(StoreError::Unavailable(format!(
-                    "device oauth authorization endpoint answered {status} ({code})"
+                    "device oauth authorization endpoint answered {status} ({detail})"
                 )));
             }
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("device oauth authorization refused ({status} {code})"),
+                format!("device oauth authorization refused ({status} {detail})"),
             )));
         }
         let parsed: DeviceCodeResponse = serde_json::from_slice(&body).map_err(|e| {
@@ -447,6 +552,7 @@ impl DeviceOAuthTokenProvider {
 
             let err_body: OAuthErrorBody = serde_json::from_slice(&body).unwrap_or_default();
             let code = err_body.error.as_deref().unwrap_or("unknown_error");
+            let detail = err_body.detail();
             match code {
                 "authorization_pending" => {}
                 "slow_down" => {
@@ -455,24 +561,24 @@ impl DeviceOAuthTokenProvider {
                 "expired_token" => {
                     return Err(StoreError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "device oauth: expired_token",
+                        format!("device oauth: {detail}"),
                     )));
                 }
                 "access_denied" => {
                     return Err(StoreError::Io(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        "device oauth: access_denied",
+                        format!("device oauth: {detail}"),
                     )));
                 }
                 _ if status.as_u16() == 429 || status.is_server_error() => {
                     return Err(StoreError::Unavailable(format!(
-                        "device oauth token endpoint answered {status} ({code})"
+                        "device oauth token endpoint answered {status} ({detail})"
                     )));
                 }
                 _ => {
                     return Err(StoreError::Io(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        format!("device oauth token poll refused ({status} {code})"),
+                        format!("device oauth token poll refused ({status} {detail})"),
                     )));
                 }
             }
@@ -590,37 +696,32 @@ impl DeviceOAuthTokenProvider {
         }
 
         let err_body: OAuthErrorBody = serde_json::from_slice(&body).unwrap_or_default();
-        let code = err_body.error.unwrap_or_else(|| "unknown_error".to_owned());
+        let detail = err_body.detail();
         if status.as_u16() == 429 || status.is_server_error() {
             return Err(StoreError::Unavailable(format!(
-                "device oauth token refresh answered {status} ({code})"
+                "device oauth token refresh answered {status} ({detail})"
             )));
         }
         Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("device oauth token refresh refused ({status} {code})"),
+            format!("device oauth token refresh refused ({status} {detail})"),
         )))
     }
 
     async fn load_token(&self) -> Result<StoredToken> {
         let path = self.config.token_path.clone();
-        super::check_secret_mode(&path)?;
-        let raw = tokio::fs::read(&path).await.map_err(|e| {
-            StoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "device oauth: cannot read token file {}: {}",
-                    path.display(),
-                    e.kind()
-                ),
-            ))
-        })?;
+        let raw =
+            tokio::task::spawn_blocking(move || read_secret_file_checked(&path, "device oauth"))
+                .await
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::other(format!("device oauth: {e}")))
+                })??;
         serde_json::from_slice::<StoredToken>(&raw).map_err(|_| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "device oauth: token file {} is not valid token JSON",
-                    path.display()
+                    self.config.token_path.display()
                 ),
             ))
         })
@@ -639,12 +740,42 @@ impl DeviceOAuthTokenProvider {
     }
 }
 
+fn create_dir_0700(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        create_dir_0700(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    create_dir_0700(parent)?;
 
     let pid = std::process::id();
     let (mut file, tmp_path) = loop {

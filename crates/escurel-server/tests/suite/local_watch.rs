@@ -833,3 +833,353 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80, ignore = ["*
 
     terminate(child);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_subdir_skips_mass_soft_archive_and_surfaces_error_in_readyz() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let sync_dir = root.path().join("OneDrive-Personal");
+    let restricted = sync_dir.join("restricted");
+    std::fs::create_dir_all(&restricted).unwrap();
+
+    std::fs::write(
+        sync_dir.join("top.md"),
+        "# Top Note\n\nTopReadableTokenAlpha stays visible.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        restricted.join("secret.md"),
+        "# Restricted Note\n\nRestrictedNoMassArchiveToken must survive chmod 000.\n",
+    )
+    .unwrap();
+
+    let token_path = root.path().join("token");
+    let token_value = "watch-000-token-abcdef";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
+"#,
+            data = data_dir.display(),
+            sync = sync_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let env = env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+        ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+    ]);
+    let http = reqwest::Client::new();
+
+    // First boot indexes both files.
+    {
+        let cfg = EscurelConfig::from_source(&source(env.clone())).unwrap();
+        let booted = cfg.build().await.unwrap();
+        let mcp_url = format!("http://{}/w/personal/mcp", booted.handle.local_addr);
+        wait_for_search_hit(&http, &mcp_url, token_value, "TopReadableTokenAlpha").await;
+        wait_for_search_hit(&http, &mcp_url, token_value, "RestrictedNoMassArchiveToken").await;
+        booted.handle.shutdown().await;
+    }
+
+    // Make `restricted/` unreadable (`000`) and reboot.
+    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = async {
+        let cfg = EscurelConfig::from_source(&source(env)).unwrap();
+        let booted = cfg.build().await.unwrap();
+        let base = format!("http://{}", booted.handle.local_addr);
+        let mcp_url = format!("{base}/w/personal/mcp");
+        let readyz_url = format!("{base}/w/personal/readyz");
+
+        let mut ready = Value::Null;
+        for _ in 0..60 {
+            let body: Value = http
+                .get(&readyz_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if body["watch"]["last_sync_at"].as_str().is_some() {
+                ready = body;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Error must be surfaced in `/readyz`.
+        assert!(
+            ready["watch"]["errors"]
+                .as_array()
+                .is_some_and(|e| !e.is_empty()),
+            "expected walk error in readyz watch.errors: {ready}"
+        );
+        assert!(
+            ready["notices"]
+                .as_array()
+                .is_some_and(|n| n.iter().any(|v| v == "watch_errors")),
+            "expected watch_errors notice in readyz: {ready}"
+        );
+
+        // Existing page in the unreadable subdir MUST NOT be soft-archived!
+        let hits = mcp_call(
+            &http,
+            &mcp_url,
+            token_value,
+            "search",
+            json!({ "q": "RestrictedNoMassArchiveToken", "k": 10 }),
+        )
+        .await;
+        assert!(
+            hits["hits"].as_array().is_some_and(|h| !h.is_empty()),
+            "page inside unreadable subdir was mass soft-archived: {hits}"
+        );
+
+        booted.handle.shutdown().await;
+    }
+    .await;
+
+    // Restore permissions so TempDir cleans up cleanly.
+    let _ = std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755));
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflict_copy_with_explicit_id_never_overwrites_canonical_in_either_order() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let sync_dir = root.path().join("Vault");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+
+    // Order A (startup scan): `foo.conflict-dev-1.md` sorts lexicographically BEFORE `foo.md`,
+    // and BOTH carry explicit frontmatter `id: foo`.
+    let canonical_a = "---\nkind: instance\nskill: note\nid: foo\ntitle: Canonical Foo\n---\n\
+        # Canonical Foo\n\nCanonicalFooContentAlpha must never be overwritten.\n";
+    let conflict_a = "---\nkind: instance\nskill: note\nid: foo\ntitle: Conflicted Foo\n---\n\
+        # Conflicted Foo\n\nConflictFooContentBeta from another device.\n";
+
+    std::fs::write(sync_dir.join("foo.md"), canonical_a).unwrap();
+    std::fs::write(sync_dir.join("foo.conflict-dev-1.md"), conflict_a).unwrap();
+
+    // Order B (live events): first write canonical `bar.md`, wait for index, then write `bar.conflict-dev-2.md`
+    // with the exact same explicit frontmatter `id: bar`.
+    let canonical_b = "---\nkind: instance\nskill: note\nid: bar\ntitle: Canonical Bar\n---\n\
+        # Canonical Bar\n\nCanonicalBarContentGamma must stay intact.\n";
+    let conflict_b = "---\nkind: instance\nskill: note\nid: bar\ntitle: Conflicted Bar\n---\n\
+        # Conflicted Bar\n\nConflictBarContentDelta arrived later.\n";
+    std::fs::write(sync_dir.join("bar.md"), canonical_b).unwrap();
+
+    let token_path = root.path().join("token");
+    let token_value = "watch-conflict-id-token";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
+"#,
+            data = data_dir.display(),
+            sync = sync_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let env = env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+        ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+    ]);
+    let cfg = EscurelConfig::from_source(&source(env)).unwrap();
+    let booted = cfg.build().await.unwrap();
+    let base = format!("http://{}", booted.handle.local_addr);
+    let mcp_url = format!("{base}/w/personal/mcp");
+    let readyz_url = format!("{base}/w/personal/readyz");
+    let http = reqwest::Client::new();
+
+    wait_for_search_hit(&http, &mcp_url, token_value, "CanonicalFooContentAlpha").await;
+    wait_for_search_hit(&http, &mcp_url, token_value, "ConflictFooContentBeta").await;
+    wait_for_search_hit(&http, &mcp_url, token_value, "CanonicalBarContentGamma").await;
+
+    // Now drop `bar.conflict-dev-2.md` after `bar.md` is already indexed.
+    std::fs::write(sync_dir.join("bar.conflict-dev-2.md"), conflict_b).unwrap();
+    wait_for_search_hit(&http, &mcp_url, token_value, "ConflictBarContentDelta").await;
+
+    // Canonical pages MUST still have their canonical content!
+    let foo_page = mcp_call(
+        &http,
+        &mcp_url,
+        token_value,
+        "expand",
+        json!({ "page_id": "markdown/instances/note/foo.md", "raw": true }),
+    )
+    .await;
+    assert!(
+        foo_page.to_string().contains("CanonicalFooContentAlpha"),
+        "canonical foo.md was overwritten by conflict copy: {foo_page}"
+    );
+    let bar_page = mcp_call(
+        &http,
+        &mcp_url,
+        token_value,
+        "expand",
+        json!({ "page_id": "markdown/instances/note/bar.md", "raw": true }),
+    )
+    .await;
+    assert!(
+        bar_page.to_string().contains("CanonicalBarContentGamma"),
+        "canonical bar.md was overwritten by conflict copy: {bar_page}"
+    );
+
+    // Both conflicts must appear in `/readyz` with distinct conflict page_ids.
+    let ready: Value = http
+        .get(&readyz_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conflicts = ready["watch"]["conflicts"].as_array().unwrap();
+    let foo_c = conflicts
+        .iter()
+        .find(|c| c["path"] == "foo.conflict-dev-1.md")
+        .expect("foo conflict in readyz");
+    assert_ne!(
+        foo_c["page_id"].as_str(),
+        Some("markdown/instances/note/foo.md")
+    );
+    let bar_c = conflicts
+        .iter()
+        .find(|c| c["path"] == "bar.conflict-dev-2.md")
+        .expect("bar conflict in readyz");
+    assert_ne!(
+        bar_c["page_id"].as_str(),
+        Some("markdown/instances/note/bar.md")
+    );
+
+    booted.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roadmap_draft_is_not_classified_as_onedrive_conflict() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("app-data");
+    let sync_dir = root.path().join("OneDrive");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+
+    std::fs::write(
+        sync_dir.join("roadmap.md"),
+        "# Roadmap\n\nRoadmapCanonicalTokenOne.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sync_dir.join("roadmap-draft.md"),
+        "# Roadmap Draft\n\nRoadmapDraftTokenTwo.\n",
+    )
+    .unwrap();
+
+    let token_path = root.path().join("token");
+    let token_value = "watch-draft-nonconflict-token";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
+"#,
+            data = data_dir.display(),
+            sync = sync_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let env = env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+        ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+    ]);
+    let cfg = EscurelConfig::from_source(&source(env)).unwrap();
+    let booted = cfg.build().await.unwrap();
+    let base = format!("http://{}", booted.handle.local_addr);
+    let mcp_url = format!("{base}/w/personal/mcp");
+    let readyz_url = format!("{base}/w/personal/readyz");
+    let http = reqwest::Client::new();
+
+    wait_for_search_hit(&http, &mcp_url, token_value, "RoadmapCanonicalTokenOne").await;
+    wait_for_search_hit(&http, &mcp_url, token_value, "RoadmapDraftTokenTwo").await;
+
+    let ready: Value = http
+        .get(&readyz_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["watch"]["indexed_files"].as_u64(), Some(2));
+    assert_eq!(
+        ready["watch"]["conflicts"],
+        json!([]),
+        "roadmap-draft.md must not be flagged as OneDrive conflict: {ready}"
+    );
+
+    booted.handle.shutdown().await;
+}
