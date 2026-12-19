@@ -120,6 +120,7 @@ mod migrate_kind_tool;
 mod mint_agent_token;
 mod mint_user_token;
 mod mirror_originals;
+mod mirror_peer_guard;
 mod mirror_sigkill;
 mod mirror_store_proposals;
 mod mirror_sync;

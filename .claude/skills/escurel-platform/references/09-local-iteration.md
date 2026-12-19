@@ -123,6 +123,13 @@ In `ESCUREL_MODE=local` (or `escurel-server --local [--config <path>]`):
   `/w/<name>/ws`, with root `/mcp` aliasing `default_workspace`. Default
   `ESCUREL_MODE=server` refuses multi-workspace configs and leaves `/w/*`
   unmounted.
+- `ESCUREL_MIRROR_MODE=four-eyes|peer` (or `[mirror] mode = "peer"` in
+  `config.toml`, default `four-eyes`): `peer` enables ownerless multi-peer
+  cloud sync (`escurel_mirror::peer::PeerMirror`, optimistic CAS without an
+  exclusive remote owner marker, keeping `peer-state.json` strictly local
+  and surfacing concurrent edits as `<kind>/<id>.conflict-<device>-<ts>.md`).
+  `ESCUREL_MIRROR_MODE=peer` is **only** permitted when `ESCUREL_MODE=local`
+  and is strictly refused at boot when `ESCUREL_MODE=server`.
 
 ## The routes (once a gateway is up)
 
