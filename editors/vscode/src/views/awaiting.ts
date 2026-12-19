@@ -29,14 +29,16 @@ export class AwaitingTree implements vscode.TreeDataProvider<Node> {
   constructor(
     private readonly client: () => EscurelClient,
     private readonly loadConflicts?: () => Promise<SyncConflict[]>,
+    private readonly epoch: () => number = () => 0,
   ) {}
 
   static register(
     context: vscode.ExtensionContext,
     client: () => EscurelClient,
     loadConflicts?: () => Promise<SyncConflict[]>,
+    epoch: () => number = () => 0,
   ): AwaitingTree {
-    const tree = new AwaitingTree(client, loadConflicts);
+    const tree = new AwaitingTree(client, loadConflicts, epoch);
     const treeView = vscode.window.createTreeView('escurel.awaiting', {
       treeDataProvider: tree,
       showCollapseAll: false,
@@ -147,6 +149,7 @@ export class AwaitingTree implements vscode.TreeDataProvider<Node> {
   }
 
   async getChildren(n?: Node): Promise<Node[]> {
+    const opEpoch = this.epoch();
     try {
       if (!n) {
         const [changesets, drafts, inboxPage, skills, plans, conflicts] = await Promise.all([
@@ -159,6 +162,7 @@ export class AwaitingTree implements vscode.TreeDataProvider<Node> {
           // Surfaced file sync conflicts; a failure must not break the awaiting queue.
           this.loadConflicts ? this.loadConflicts().catch(() => []) : Promise.resolve([]),
         ]);
+        if (opEpoch !== this.epoch()) return [];
         await vscode.commands.executeCommand('setContext', 'escurel.connected', true);
         await vscode.commands.executeCommand('setContext', 'escurel.connectionState', 'ok');
         const rows = buildAwaitingRows({
@@ -180,6 +184,7 @@ export class AwaitingTree implements vscode.TreeDataProvider<Node> {
       }
       return [];
     } catch (e) {
+      if (opEpoch !== this.epoch()) return [];
       log().warn(`escurel: awaiting tree: ${describeError(e)}`);
       if (this.treeView) {
         this.treeView.badge = undefined;

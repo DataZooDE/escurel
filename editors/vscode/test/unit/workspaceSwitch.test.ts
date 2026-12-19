@@ -3,7 +3,12 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import * as vscode from 'vscode';
 import { EscurelClient } from '../../src/client';
-import { mcpUrl, readyzUrl, wsUrl } from '../../src/client/transport';
+import {
+  mcpUrl,
+  readyzUrl,
+  validateWorkspaceName,
+  wsUrl,
+} from '../../src/client/transport';
 import { EventSocket } from '../../src/client/ws';
 import {
   WorkspaceSwitcher,
@@ -292,5 +297,125 @@ describe('multi-workspace discovery & switcher', () => {
     await switcher.refreshStatus();
     expect(statusItem.text).toBe('$(layers) Escurel: acme-team $(warning) 2');
     switcher.dispose();
+  });
+
+  it('aligns workspace name validation with Rust ^[a-z0-9_-]{1,64}$ and wires InputBox validateInput', async () => {
+    expect(validateWorkspaceName('personal')).toBe('personal');
+    expect(validateWorkspaceName('acme_team-01')).toBe('acme_team-01');
+    expect(validateWorkspaceName('a'.repeat(64))).toBe('a'.repeat(64));
+    expect(validateWorkspaceName('   ')).toBeUndefined();
+
+    for (const bad of ['Acme Team', 'acme.team', 'a'.repeat(65), '../admin', 'a/b', 'ws?x=1']) {
+      expect(() => validateWorkspaceName(bad)).toThrow(/workspace/i);
+    }
+
+    let capturedOptions: vscode.InputBoxOptions | undefined;
+    (
+      vscode.window as unknown as {
+        showInputBox: (opts?: vscode.InputBoxOptions) => Promise<string | undefined>;
+      }
+    ).showInputBox = async (opts) => {
+      capturedOptions = opts;
+      return 'acme-team';
+    };
+
+    const setSetting = vi.fn(async () => undefined);
+    const chosen = await switchWorkspaceCommand({
+      gatewayUrl: () => 'http://127.0.0.1:8080',
+      tokens: { get: async () => undefined },
+      activeWorkspace: () => 'personal',
+      fetchReadyz: async () => undefined,
+      setWorkspaceSetting: setSetting,
+    });
+    expect(chosen).toBe('acme-team');
+    expect(capturedOptions?.validateInput?.('Acme Team')).toMatch(/workspace|lowercase/i);
+    expect(capturedOptions?.validateInput?.('acme.team')).toMatch(/workspace|lowercase/i);
+    expect(capturedOptions?.validateInput?.('a'.repeat(65))).toMatch(/workspace|64/i);
+    expect(capturedOptions?.validateInput?.('acme-team')).toBeUndefined();
+    expect(capturedOptions?.validateInput?.('')).toBeUndefined();
+  });
+
+  it('models conflictCount as undefined on readyz transport error and discards stale-epoch updates', async () => {
+    expect(
+      formatWorkspaceStatusText({
+        activeWorkspace: 'personal',
+        defaultWorkspace: 'personal',
+        conflictCount: undefined,
+      }),
+    ).toBe('$(layers) Escurel: personal $(warning) ?');
+
+    const statusItem = {
+      text: '',
+      tooltip: '',
+      command: '',
+      show: vi.fn(),
+      dispose: vi.fn(),
+    };
+    (vscode as unknown as { StatusBarAlignment: { Left: number } }).StatusBarAlignment = {
+      Left: 1,
+    };
+    (
+      vscode.window as unknown as { createStatusBarItem: () => typeof statusItem }
+    ).createStatusBarItem = () => statusItem;
+
+    const changed = new vscode.EventEmitter<void>();
+    let epoch = 1;
+    let resolveReadyz!: (v: unknown) => void;
+    const srv = createServer((req, res) => {
+      if (req.url === '/readyz') {
+        resolveReadyz = (body) =>
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+        return;
+      }
+      res.writeHead(503).end();
+    });
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address() as { port: number };
+
+    const switcher = new WorkspaceSwitcher({
+      gatewayUrl: () => `http://127.0.0.1:${port}`,
+      workspace: () => 'personal',
+      tokens: { get: async () => undefined },
+      onDidChange: changed.event,
+      epoch: () => epoch,
+      autoRefresh: false,
+    });
+
+    // Simulate slow pre-switch refreshStatus completing after epoch advances.
+    const slowRefresh = switcher.refreshStatus();
+    await new Promise((r) => setTimeout(r, 30));
+    epoch = 2;
+    switcher.setConflictCount(0, 2);
+    resolveReadyz({
+      ready: true,
+      default_workspace: 'personal',
+      workspaces: {
+        personal: {
+          ready: true,
+          watch: { path: '/tmp/ws', conflicts: [{ path: 'stale.conflict-1.md', kind: 'escurel_conflict', detected_at: '2026-12-19T00:00:00Z' }] },
+        },
+      },
+    });
+    await slowRefresh;
+    expect(statusItem.text).toBe('$(layers) Escurel: personal');
+
+    // Stale setConflictCount for epoch 1 is also discarded.
+    switcher.setConflictCount(5, 1);
+    expect(statusItem.text).toBe('$(layers) Escurel: personal');
+
+    // Transport error sets conflictCount to undefined (rendered as ?), not 0.
+    const switcherErr = new WorkspaceSwitcher({
+      gatewayUrl: () => 'http://127.0.0.1:1',
+      workspace: () => 'personal',
+      tokens: { get: async () => undefined },
+      onDidChange: changed.event,
+      epoch: () => epoch,
+      autoRefresh: false,
+    });
+    await switcherErr.refreshStatus();
+    expect(statusItem.text).toBe('$(layers) Escurel: personal $(warning) ?');
+    switcher.dispose();
+    switcherErr.dispose();
   });
 });

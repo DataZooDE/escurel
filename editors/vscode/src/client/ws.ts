@@ -53,6 +53,7 @@ export type SocketState = 'idle' | 'connecting' | 'open' | 'closed' | 'capped';
 export class EventSocket {
   private ws?: WebSocket;
   private subscriptionId = 0;
+  private openSeq = 0;
   private attempt = 0;
   private timer?: NodeJS.Timeout;
   private readonly seen = new Set<string>();
@@ -83,6 +84,7 @@ export class EventSocket {
 
   close(): void {
     this.closedByUs = true;
+    this.openSeq += 1;
     this._state = 'closed';
     this.refreshSub?.dispose();
     this.refreshSub = undefined;
@@ -98,6 +100,7 @@ export class EventSocket {
    * next tick, and with no listener that is an uncaught exception in the extension host.
    */
   private abandon(): void {
+    this.openSeq += 1;
     const ws = this.ws;
     this.ws = undefined;
     if (!ws) return;
@@ -115,6 +118,7 @@ export class EventSocket {
 
   private async open(): Promise<void> {
     if (this.closedByUs) return;
+    const seq = ++this.openSeq;
     this._state = 'connecting';
     const headers: Record<string, string> = {};
     let token: string | undefined;
@@ -123,6 +127,7 @@ export class EventSocket {
       token = await this.opts.tokens.get();
       url = wsUrl(this.opts.gatewayUrl, this.opts.workspace);
     } catch (e) {
+      if (this.closedByUs || seq !== this.openSeq) return;
       this._state = 'closed';
       this.opts.onError(
         e instanceof EscurelError
@@ -131,7 +136,7 @@ export class EventSocket {
       );
       return;
     }
-    if (this.closedByUs) return;
+    if (this.closedByUs || seq !== this.openSeq) return;
     if (token) headers.authorization = `Bearer ${token}`;
     const ws = new WebSocket(url, { headers });
     this.ws = ws;
@@ -140,6 +145,7 @@ export class EventSocket {
       let raw = '';
       res.on('data', (c) => (raw += c));
       res.on('end', () => {
+        if (this.closedByUs || this.ws !== ws) return;
         let body: { error?: string; message?: string } | undefined;
         try {
           body = JSON.parse(raw);
@@ -168,6 +174,7 @@ export class EventSocket {
     });
 
     ws.on('open', () => {
+      if (this.closedByUs || this.ws !== ws) return;
       this._state = 'open';
       this.attempt = 0;
       ws.send(JSON.stringify({ type: 'hello', presence_only: true }));
@@ -182,9 +189,13 @@ export class EventSocket {
       this.opts.onConnect?.();
     });
 
-    ws.on('message', (data) => this.onFrame(JSON.parse(String(data))));
+    ws.on('message', (data) => {
+      if (this.closedByUs || this.ws !== ws) return;
+      this.onFrame(JSON.parse(String(data)));
+    });
 
     ws.on('error', (e) => {
+      if (this.closedByUs || this.ws !== ws) return;
       // A refused upgrade also emits `error`; `unexpected-response` handles
       // those, and the close that follows drives the reconnect.
       if (this._state === 'open') this.opts.onError(new EscurelError('transport', e.message));

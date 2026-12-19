@@ -162,6 +162,7 @@ async fn inbox_then_assign_renders_event_in_events() {
     // global inbox (status "inbox") until it is explicitly assigned.
     let stored = source
         .client()
+        .await
         .capture_event(CaptureEventRequest {
             source: "manual".to_string(),
             mime: "text/plain".to_string(),
@@ -184,6 +185,7 @@ async fn inbox_then_assign_renders_event_in_events() {
     // surfaces in that instance's Events history.
     source
         .client()
+        .await
         .assign_event(AssignEventRequest {
             event_id: stored.event_id.clone(),
             instance_page_id: ACME_PAGE_ID.to_string(),
@@ -244,6 +246,7 @@ async fn health_header_search_s_and_conflicts_c_against_real_gateway() {
     // Seed normal instances and a surfaced `.conflict-` page via real update_page RPC.
     source
         .client()
+        .await
         .update_page(UpdatePageRequest {
             page_id: "markdown/instances/customer/acme.md".into(),
             content: ACME_INSTANCE.into(),
@@ -253,6 +256,7 @@ async fn health_header_search_s_and_conflicts_c_against_real_gateway() {
         .expect("seed acme");
     source
         .client()
+        .await
         .update_page(UpdatePageRequest {
             page_id: "markdown/instances/customer/acme.conflict-macbook-20261219.md".into(),
             content: "---\nkind: instance\nskill: customer\nid: acme.conflict-macbook-20261219\nname: Acme Conflict Copy\n---\n# Acme Conflict Copy\n\nConcurrent edit requiring review.\n".into(),
@@ -421,6 +425,169 @@ async fn workspace_switcher_w_switches_between_real_workspaces() {
         "skills view after switch should show team skill `roadmap`:\n{switched_view}"
     );
 
+    // Verify DataSource::client() follows the active switched workspace (no stale initial_client).
+    let active_skills = source
+        .client()
+        .await
+        .list_skills(Default::default())
+        .await
+        .expect("list_skills on active switched client");
+    assert!(
+        active_skills.skills.iter().any(|s| s.id == "roadmap"),
+        "DataSource::client() must point to switched workspace acme-team"
+    );
+
     personal.shutdown().await;
     team.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_watch_only_conflict_renders_and_drills_without_calling_expand() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let process = spawn_seeded().await;
+    let token_str = process.mint_token(TENANT, Role::Agent);
+    let backend_url = process.base_url().to_owned();
+
+    // Local HTTP facade serving real `/readyz` `WatchStatus` + `WatchConflict` JSON shape
+    // and forwarding `/mcp` to the real `EscurelProcess`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let readyz_json = serde_json::json!({
+        "ready": true,
+        "workspace": TENANT,
+        "components": {
+            "semantic_search": true,
+            "embedding_provider": "openai"
+        },
+        "watch": {
+            "path": "/Users/alice/OneDrive/KB",
+            "indexed_files": 2,
+            "last_sync_at": "2026-12-19T12:00:00Z",
+            "conflicts": [
+                {
+                    "path": "notes/budget-MacBook.md",
+                    "base_path": "notes/budget.md",
+                    "kind": "onedrive",
+                    "detected_at": "2026-12-19T12:00:00Z"
+                }
+            ],
+            "errors": []
+        }
+    })
+    .to_string();
+
+    let server_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let http = http.clone();
+            let backend_url = backend_url.clone();
+            let readyz_json = readyz_json.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                if path == "/readyz" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        readyz_json.len(),
+                        readyz_json
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if method == "GET" {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                if let Some(body_idx) = req_str.find("\r\n\r\n") {
+                    let headers_part = &req_str[..body_idx];
+                    let body = req_str[body_idx + 4..].to_owned();
+                    let mut req_builder = http.post(format!("{backend_url}{path}"));
+                    for line in headers_part.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            if kl == "authorization" || kl == "content-type" || kl == "accept" {
+                                req_builder = req_builder.header(k.trim(), v.trim());
+                            }
+                        }
+                    }
+                    if let Ok(up) = req_builder.body(body).send().await {
+                        let status = up.status().as_u16();
+                        let ctype = up
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("application/json")
+                            .to_owned();
+                        let bytes = up.bytes().await.unwrap_or_default();
+                        let head = format!(
+                            "HTTP/1.1 {status} OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&bytes).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let source = DataSource::connect(&format!("http://{addr}"), SecretString::from(token_str))
+        .await
+        .expect("connect through readyz facade");
+    let mut app = App::new();
+    app.set_health(source.health().await);
+
+    let conflict_req = app
+        .on_key(key(KeyCode::Char('c')))
+        .expect("c opens Conflicts");
+    load(&source, &mut app, conflict_req).await;
+    let conflicts_view = render_to_string(&app);
+    assert!(
+        conflicts_view.contains("/Users/alice/OneDrive/KB/notes/budget-MacBook.md"),
+        "conflicts view must display resolved watch path:\n{conflicts_view}"
+    );
+    assert!(
+        conflicts_view.contains("[onedrive]"),
+        "conflicts view must display real kind:\n{conflicts_view}"
+    );
+
+    // Enter on watch-only conflict must NOT emit DataRequest::Entity (no expand(<filepath>) RPC!).
+    assert!(
+        app.on_key(enter()).is_none(),
+        "Enter on watch-only conflict must open local detail view without RPC"
+    );
+    let detail_view = render_to_string(&app);
+    assert!(
+        detail_view.contains("budget-MacBook.md"),
+        "detail view must display conflict local_path:\n{detail_view}"
+    );
+    assert!(
+        detail_view.contains("/Users/alice/OneDrive/KB/notes/budget.md"),
+        "detail view must display resolved base_path:\n{detail_view}"
+    );
+
+    // Ctrl-C quits cleanly from detail view too.
+    assert!(
+        app.on_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL
+        ))
+        .is_none()
+    );
+    assert!(app.should_quit());
+
+    server_task.abort();
+    process.shutdown().await;
 }

@@ -152,6 +152,18 @@
         "category": "Escurel"
       },
       {
+        "command": "escurel.openBaseFile",
+        "title": "Open base file",
+        "icon": "$(go-to-file)",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.compareConflictWithBase",
+        "title": "Compare with base",
+        "icon": "$(diff)",
+        "category": "Escurel"
+      },
+      {
         "command": "escurel.refresh",
         "title": "Refresh",
         "category": "Escurel",
@@ -858,6 +870,14 @@
           "when": "false"
         },
         {
+          "command": "escurel.openBaseFile",
+          "when": "false"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "false"
+        },
+        {
           "command": "escurel.viewSkill",
           "when": "false"
         },
@@ -1182,12 +1202,32 @@
         {
           "command": "escurel.openConflict",
           "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
-          "group": "inline"
+          "group": "inline@1"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "inline@2"
+        },
+        {
+          "command": "escurel.openBaseFile",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "navigation"
         },
         {
           "command": "escurel.openConflict",
           "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
           "group": "inline@1"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "inline@2"
+        },
+        {
+          "command": "escurel.openBaseFile",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "navigation"
         },
         {
           "command": "escurel.chat.addToFocus",

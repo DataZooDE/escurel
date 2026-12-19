@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import type { TokenSource } from '../auth/tokenSource';
-import { readyzUrl } from '../client/transport';
+import {
+  readyzUrl,
+  validateWorkspaceName,
+  validateWorkspaceNameError,
+} from '../client/transport';
 import { cleanText } from '../shared/untrustedText';
 import { parseReadyzConflicts } from '../views/syncConflictsModel';
 
@@ -91,12 +95,17 @@ export function parseGatewayWorkspaces(readyz: GatewayReadyz | undefined): {
 export function formatWorkspaceStatusText(input: {
   activeWorkspace: string;
   defaultWorkspace?: string;
-  conflictCount: number;
+  conflictCount: number | undefined;
 }): string {
   const name =
     cleanText(input.activeWorkspace.trim() || input.defaultWorkspace?.trim() || 'default', 48) ||
     'default';
-  const conflictSuffix = input.conflictCount > 0 ? ` $(warning) ${input.conflictCount}` : '';
+  const conflictSuffix =
+    input.conflictCount === undefined
+      ? ' $(warning) ?'
+      : input.conflictCount > 0
+        ? ` $(warning) ${input.conflictCount}`
+        : '';
   return `$(layers) Escurel: ${name}${conflictSuffix}`;
 }
 
@@ -131,10 +140,11 @@ export async function switchWorkspaceCommand(
           prompt: 'Escurel workspace name (leave empty to use the gateway default /mcp endpoint)',
           placeHolder: 'e.g. personal or acme-team',
           value: val,
+          validateInput: (input) => validateWorkspaceNameError(input),
         }))
     )(current);
     if (entered === undefined) return undefined;
-    const next = entered.trim();
+    const next = validateWorkspaceName(entered) ?? '';
     await (deps.setWorkspaceSetting ?? updateGlobalWorkspaceSetting)(next);
     return next;
   }
@@ -174,8 +184,9 @@ export async function switchWorkspaceCommand(
   )(items);
 
   if (!picked) return undefined;
-  await (deps.setWorkspaceSetting ?? updateGlobalWorkspaceSetting)(picked.workspace);
-  return picked.workspace;
+  const validated = validateWorkspaceName(picked.workspace) ?? '';
+  await (deps.setWorkspaceSetting ?? updateGlobalWorkspaceSetting)(validated);
+  return validated;
 }
 
 async function updateGlobalWorkspaceSetting(workspace: string): Promise<void> {
@@ -187,7 +198,7 @@ async function updateGlobalWorkspaceSetting(workspace: string): Promise<void> {
 /** Manages the status-bar workspace indicator and refreshes it when gateway/conflicts change. */
 export class WorkspaceSwitcher implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
-  private conflictCount = 0;
+  private conflictCount: number | undefined = undefined;
   private defaultWorkspace: string | undefined;
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -197,19 +208,23 @@ export class WorkspaceSwitcher implements vscode.Disposable {
       workspace: () => string;
       tokens: TokenSource;
       onDidChange: vscode.Event<void>;
+      epoch?: () => number;
+      autoRefresh?: boolean;
     },
   ) {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
     this.item.command = 'escurel.switchWorkspace';
     this.render();
     this.item.show();
-    this.disposables.push(
-      this.item,
-      deps.onDidChange(() => {
-        void this.refreshStatus();
-      }),
-    );
-    void this.refreshStatus();
+    if (deps.autoRefresh !== false) {
+      this.disposables.push(
+        deps.onDidChange(() => {
+          void this.refreshStatus();
+        }),
+      );
+      void this.refreshStatus();
+    }
+    this.disposables.push(this.item);
   }
 
   static register(
@@ -219,6 +234,8 @@ export class WorkspaceSwitcher implements vscode.Disposable {
       workspace: () => string;
       tokens: TokenSource;
       onDidChange: vscode.Event<void>;
+      epoch?: () => number;
+      autoRefresh?: boolean;
     },
   ): WorkspaceSwitcher {
     const switcher = new WorkspaceSwitcher(deps);
@@ -235,20 +252,33 @@ export class WorkspaceSwitcher implements vscode.Disposable {
     return switcher;
   }
 
-  setConflictCount(count: number): void {
+  private currentEpoch(): number {
+    return this.deps.epoch?.() ?? 0;
+  }
+
+  setConflictCount(count: number | undefined, epoch?: number, defaultWorkspace?: string): void {
+    if (epoch !== undefined && epoch !== this.currentEpoch()) return;
     this.conflictCount = count;
+    if (defaultWorkspace !== undefined) this.defaultWorkspace = defaultWorkspace;
     this.render();
   }
 
   async refreshStatus(): Promise<void> {
+    const opEpoch = this.currentEpoch();
     const report = await fetchGatewayReadyz(this.deps.gatewayUrl(), this.deps.tokens);
+    if (opEpoch !== this.currentEpoch()) return;
+    if (!report) {
+      this.conflictCount = undefined;
+      this.render();
+      return;
+    }
     const parsed = parseGatewayWorkspaces(report);
     this.defaultWorkspace = parsed.defaultWorkspace;
     const active = this.deps.workspace().trim() || parsed.defaultWorkspace;
     const activeSummary = parsed.workspaces.find((w) => w.name === active);
     if (activeSummary) {
       this.conflictCount = activeSummary.conflictCount;
-    } else if (report) {
+    } else {
       this.conflictCount = parseReadyzConflicts(report).length;
     }
     this.render();
@@ -263,9 +293,11 @@ export class WorkspaceSwitcher implements vscode.Disposable {
     });
     const label = active || this.defaultWorkspace || 'default';
     this.item.tooltip =
-      this.conflictCount > 0
-        ? `Escurel workspace: ${label} (${this.conflictCount} sync conflict(s)) — click to switch`
-        : `Escurel workspace: ${label} — click to switch`;
+      this.conflictCount === undefined
+        ? `Escurel workspace: ${label} (sync conflict status unknown) — click to switch`
+        : this.conflictCount > 0
+          ? `Escurel workspace: ${label} (${this.conflictCount} sync conflict(s)) — click to switch`
+          : `Escurel workspace: ${label} — click to switch`;
   }
 
   dispose(): void {

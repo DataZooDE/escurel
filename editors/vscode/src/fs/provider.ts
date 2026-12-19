@@ -18,30 +18,61 @@ export function uriForPage(pageId: string): vscode.Uri {
  * Explorer-style views can walk the tree; nothing is cached across reads
  * (SPEC §1: online only).
  */
-export class EscurelFileSystem implements vscode.FileSystemProvider {
+export class EscurelFileSystem implements vscode.FileSystemProvider, vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   readonly onDidChangeFile = this.emitter.event;
   /** The hash each open page was last read at, keyed by path — the CAS base for its next save. */
   private readonly baseSha = new Map<string, string | undefined>();
   private readonly degraded = new Set<string>();
+  private readonly disposables: vscode.Disposable[] = [];
+  private lastEpoch: number;
 
   constructor(
     private readonly client: () => EscurelClient,
     private readonly refreshAwaiting?: () => void,
     private readonly subject?: () => Promise<string | undefined>,
-  ) {}
+    private readonly connection?: { epoch: () => number; onDidChange: vscode.Event<void> },
+  ) {
+    this.lastEpoch = connection?.epoch() ?? 0;
+    if (connection) {
+      this.disposables.push(
+        connection.onDidChange(() => {
+          const next = connection.epoch();
+          if (next !== this.lastEpoch) {
+            this.lastEpoch = next;
+            this.resetWorkspaceState();
+          }
+        }),
+      );
+    }
+  }
 
   static register(
     context: vscode.ExtensionContext,
     client: () => EscurelClient,
     refreshAwaiting?: () => void,
     subject?: () => Promise<string | undefined>,
+    connection?: { epoch: () => number; onDidChange: vscode.Event<void> },
   ): EscurelFileSystem {
-    const fs = new EscurelFileSystem(client, refreshAwaiting, subject);
+    const fs = new EscurelFileSystem(client, refreshAwaiting, subject, connection);
     context.subscriptions.push(
+      fs,
       vscode.workspace.registerFileSystemProvider(SCHEME, fs, { isCaseSensitive: true }),
     );
     return fs;
+  }
+
+  resetWorkspaceState(): void {
+    this.baseSha.clear();
+    this.degraded.clear();
+  }
+
+  dispose(): void {
+    for (const d of this.disposables) d.dispose();
+  }
+
+  private currentEpoch(): number {
+    return this.connection?.epoch() ?? 0;
   }
 
   watch(): vscode.Disposable {
@@ -119,6 +150,7 @@ export class EscurelFileSystem implements vscode.FileSystemProvider {
   }
 
   private async read(uri: vscode.Uri, pageId: string) {
+    const opEpoch = this.currentEpoch();
     let page;
     try {
       page = await readPageMarkdown(this.client(), pageId);
@@ -126,6 +158,9 @@ export class EscurelFileSystem implements vscode.FileSystemProvider {
       throw this.mapError(uri, e);
     }
     if (!page) throw vscode.FileSystemError.FileNotFound(uri);
+    if (opEpoch !== this.currentEpoch()) {
+      throw vscode.FileSystemError.Unavailable('escurel: workspace changed while reading page');
+    }
     this.baseSha.set(uri.path, page.sha256);
     if (page.degraded) {
       if (!this.degraded.has(uri.path))
@@ -140,21 +175,36 @@ export class EscurelFileSystem implements vscode.FileSystemProvider {
   async writeFile(uri: vscode.Uri, content: Uint8Array): Promise<void> {
     const p = pageIdFromPath(uri.path);
     if (!p?.pageId) throw vscode.FileSystemError.FileNotFound(uri);
+    if (!this.baseSha.has(uri.path)) {
+      throw vscode.FileSystemError.Unavailable(
+        'escurel: page was not loaded in the current workspace. Reload it before saving.',
+      );
+    }
+    const opEpoch = this.currentEpoch();
+    const prevSha = this.baseSha.get(uri.path);
     const text = Buffer.from(content).toString('utf8');
     try {
       if (p.kind === 'skill') {
         // A skill is authored directly on the page; an instance is proposed.
-        await writeSkill(this.client(), p.pageId, text, this.baseSha.get(uri.path));
+        await writeSkill(this.client(), p.pageId, text, prevSha);
         // Re-read the hash for the next save (the gateway is the authority on what it stored).
+        // If the re-read fails or returns no hash, retain prevSha rather than clearing to undefined
+        // so CAS protection is never silently disabled on the next save.
         const fresh = await readPageMarkdown(this.client(), p.pageId).catch(() => undefined);
-        this.baseSha.set(uri.path, fresh?.sha256);
+        if (opEpoch === this.currentEpoch()) {
+          if (fresh?.sha256) {
+            this.baseSha.set(uri.path, fresh.sha256);
+          } else if (prevSha !== undefined) {
+            this.baseSha.set(uri.path, prevSha);
+          }
+        }
       } else if (p.kind === 'instance') {
         // A skill is authored, an instance is proposed: instance saves route through a personal draft.
         const res = await writeInstanceDraft(
           this.client(),
           p.pageId,
           text,
-          this.baseSha.get(uri.path),
+          prevSha,
           await this.subject?.().catch(() => undefined),
         );
         // Said once, when the draft appears: that an edit is HELD rather than

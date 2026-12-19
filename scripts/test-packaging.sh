@@ -16,8 +16,10 @@ ROOT="$(cd "$HERE/.." && pwd)"
 
 pass=0
 fail=0
-ok()  { pass=$((pass + 1)); echo "ok: $1"; }
-bad() { fail=$((fail + 1)); echo "FAIL: $1" >&2; }
+skip=0
+ok()   { pass=$((pass + 1)); echo "ok: $1"; }
+bad()  { fail=$((fail + 1)); echo "FAIL: $1" >&2; }
+note_skip() { skip=$((skip + 1)); echo "SKIP: $1"; }
 
 RELEASE_YML="$ROOT/.github/workflows/release.yml"
 BREW_RB="$ROOT/deploy/homebrew/escurel.rb"
@@ -107,6 +109,22 @@ else:
         errors.append("macOS signing step(s) must be guarded with runner.os == 'macOS'")
     if "Skipping" not in combined_sign_run and "skipping" not in combined_sign_run:
         errors.append("macOS signing/notarization must log a clear skip message when secrets are absent")
+    if "refs/tags/v*" not in combined_sign_run:
+        errors.append("macOS signing/notarization must fail on refs/tags/v* when secrets are missing")
+    if "Accepted" not in combined_sign_run:
+        errors.append("macOS notarization must assert Accepted status from notarytool --wait")
+
+# macOS tar must disable AppleDouble metadata files
+archive_steps = [s for s in steps if s.get("id") in ("archive", "archive_pm")]
+if not archive_steps or not any("COPYFILE_DISABLE=1" in (s.get("run") or "") for s in archive_steps):
+    errors.append("archive step must set COPYFILE_DISABLE=1 before tar")
+
+# create-release must render and attach escurel.rb + escurel.json
+create_release = jobs.get("create-release", {})
+cr_run = "\n".join(s.get("run") or "" for s in create_release.get("steps", []))
+for required_cr in ("render-package-manifests.sh", "escurel.rb", "escurel.json"):
+    if required_cr not in cr_run:
+        errors.append(f"create-release job missing {required_cr!r}")
 
 # Smoke-test assertions for starter pack + embedded VSIX CLI check
 smoke_steps = [s for s in steps if "Smoke test" in (s.get("name") or "") and "project-memory" not in (s.get("name") or "")]
@@ -140,7 +158,7 @@ if [ -f "$BREW_RB" ]; then
       bad "ruby -c failed on deploy/homebrew/escurel.rb"
     fi
   else
-    ok "ruby not installed (skipped ruby -c)"
+    note_skip "ruby not installed (skipped ruby -c)"
   fi
 
   if python3 - "$BREW_RB" <<'PY'
@@ -159,10 +177,15 @@ required = [
     "packs",
     "libexec",
     "pkgshare",
+    "arm64",
 ]
 missing = [r for r in required if r not in txt]
 if missing:
     print("Missing in Homebrew formula:", missing, file=sys.stderr)
+    sys.exit(1)
+caveats_block = txt.split("def caveats", 1)[1] if "def caveats" in txt else ""
+if "arm64" not in caveats_block:
+    print("Homebrew caveats must clearly document macOS arm64 target", file=sys.stderr)
     sys.exit(1)
 PY
   then
@@ -218,7 +241,14 @@ echo "=== 4. docs/deploy/README.md checks ==="
 if python3 - "$DEPLOY_DOC" <<'PY'
 import sys
 txt = open(sys.argv[1], encoding="utf-8").read()
-for token in ("deploy/homebrew/escurel.rb", "deploy/scoop/escurel.json", "packs/personal-kb", "ESCUREL_EMBED_VSIX"):
+for token in (
+    "deploy/homebrew/escurel.rb",
+    "deploy/scoop/escurel.json",
+    "packs/personal-kb",
+    "ESCUREL_EMBED_VSIX",
+    "scripts/render-package-manifests.sh",
+    "macos-arm64",
+):
     if token not in txt:
         print(f"docs/deploy/README.md missing {token!r}", file=sys.stderr)
         sys.exit(1)
@@ -288,5 +318,91 @@ else
   bad "staged starter pack hygiene check failed"
 fi
 
-echo "packaging-tests: $pass passed, $fail failed"
+echo "=== 6. End-to-end package manifest rendering (zero-placeholder rejection) ==="
+RENDER_SCRIPT="$ROOT/scripts/render-package-manifests.sh"
+if [ ! -x "$RENDER_SCRIPT" ]; then
+  bad "scripts/render-package-manifests.sh missing or not executable"
+else
+  ok "scripts/render-package-manifests.sh exists and is executable"
+  MANIFEST_OUT="$TMP_STAGE/manifests"
+  VER="2026.12.19"
+  MAC_ARCHIVE="$TMP_STAGE/escurel-${VER}-macos-arm64.tar.gz"
+  LIN_ARCHIVE="$TMP_STAGE/escurel-${VER}-linux-amd64.tar.gz"
+  WIN_ARCHIVE="$TMP_STAGE/escurel-${VER}-windows-amd64.zip"
+  cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$MAC_ARCHIVE"
+  cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$LIN_ARCHIVE"
+  printf 'fake-zip-bytes' > "$WIN_ARCHIVE"
+  (
+    cd "$TMP_STAGE"
+    sha256sum "escurel-${VER}-macos-arm64.tar.gz" "escurel-${VER}-linux-amd64.tar.gz" "escurel-${VER}-windows-amd64.zip" > SHA256SUMS
+  )
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/SHA256SUMS" --out-dir "$MANIFEST_OUT"; then
+    ok "render-package-manifests.sh generated escurel.rb and escurel.json"
+    if python3 - "$MANIFEST_OUT/escurel.rb" "$MANIFEST_OUT/escurel.json" "$TMP_STAGE/SHA256SUMS" "$VER" <<'PY'
+import json, re, sys
+
+rb_path, json_path, sums_path, ver = sys.argv[1:5]
+rb = open(rb_path, encoding="utf-8").read()
+sc_raw = open(json_path, encoding="utf-8").read()
+sc = json.loads(sc_raw)
+
+zero_hash = "0" * 64
+if zero_hash in rb:
+    sys.exit("generated escurel.rb still contains 0000...0 placeholder")
+if zero_hash in sc_raw:
+    sys.exit("generated escurel.json still contains 0000...0 placeholder")
+
+sums = {}
+for line in open(sums_path, encoding="utf-8"):
+    digest, name = line.strip().split(None, 1)
+    sums[name] = digest
+
+mac_sha = sums[f"escurel-{ver}-macos-arm64.tar.gz"]
+lin_sha = sums[f"escurel-{ver}-linux-amd64.tar.gz"]
+win_sha = sums[f"escurel-{ver}-windows-amd64.zip"]
+
+if f'version "{ver}"' not in rb:
+    sys.exit("generated escurel.rb missing version")
+if mac_sha not in rb or lin_sha not in rb:
+    sys.exit("generated escurel.rb missing real platform SHA-256")
+if sc.get("version") != ver:
+    sys.exit(f"generated escurel.json version mismatch: {sc.get('version')!r}")
+if sc["architecture"]["64bit"]["hash"] != win_sha:
+    sys.exit("generated escurel.json hash mismatch")
+if not re.fullmatch(r"[0-9a-f]{64}", sc["architecture"]["64bit"]["hash"]):
+    sys.exit("generated escurel.json hash is not valid sha256")
+PY
+    then
+      ok "generated manifests contain real SHA-256 hashes and zero 0000...0 placeholders"
+    else
+      bad "generated manifests failed real SHA-256 / zero-placeholder validation"
+    fi
+
+    if command -v ruby >/dev/null 2>&1; then
+      if ruby -c "$MANIFEST_OUT/escurel.rb" >/dev/null 2>&1; then
+        ok "ruby -c generated escurel.rb"
+      else
+        bad "ruby -c failed on generated escurel.rb"
+      fi
+    else
+      note_skip "ruby not installed (skipped ruby -c on generated escurel.rb)"
+    fi
+  else
+    bad "render-package-manifests.sh failed on valid SHA256SUMS"
+  fi
+
+  # Also prove render-package-manifests.sh rejects zero placeholder hashes in SHA256SUMS.
+  cat > "$TMP_STAGE/BAD_SHA256SUMS" <<EOF
+0000000000000000000000000000000000000000000000000000000000000000  escurel-${VER}-macos-arm64.tar.gz
+$(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '2p')  escurel-${VER}-linux-amd64.tar.gz
+$(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '3p')  escurel-${VER}-windows-amd64.zip
+EOF
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/BAD_SHA256SUMS" --out-dir "$TMP_STAGE/bad_manifests" >/dev/null 2>&1; then
+    bad "render-package-manifests.sh must reject 0000...0 hashes"
+  else
+    ok "render-package-manifests.sh rejects 0000...0 hashes"
+  fi
+fi
+
+echo "packaging-tests: $pass passed, $fail failed, $skip skipped"
 [ "$fail" -eq 0 ]

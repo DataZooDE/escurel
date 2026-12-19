@@ -393,3 +393,72 @@ describe('EventSocket event_assigned', () => {
     expect(o.events).toEqual([]);
   });
 });
+
+describe('EventSocket stale open() abort', () => {
+  it('aborts an in-flight open() when close() is called before tokens.get() resolves', async () => {
+    const srv = await startFakeWs();
+    servers.push(srv);
+
+    let resolveToken!: (t: string) => void;
+    const o = options(srv.url, {
+      tokens: {
+        get: () =>
+          new Promise<string>((r) => {
+            resolveToken = r;
+          }),
+      },
+    });
+    const s = new EventSocket(o);
+    s.connect();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Close while tokens.get() is still awaiting
+    s.close();
+    resolveToken('late-token');
+    await settle();
+
+    expect(s.state).toBe('closed');
+    expect(srv.upgrades).toHaveLength(0);
+  });
+
+  it('aborts stale in-flight open() when token refresh triggers reconnectNow() mid-await', async () => {
+    const srv = await startFakeWs();
+    servers.push(srv);
+
+    let callCount = 0;
+    let resolveFirst!: (t: string) => void;
+    let listener: ((t: string | undefined) => void) | undefined;
+    const o = options(srv.url, {
+      tokens: {
+        get: () => {
+          callCount += 1;
+          if (callCount === 1) {
+            return new Promise<string>((r) => {
+              resolveFirst = r;
+            });
+          }
+          return Promise.resolve('fresh-tok');
+        },
+        onDidRefresh: (l) => {
+          listener = l;
+          return { dispose() {} };
+        },
+      },
+    });
+    const s = new EventSocket(o);
+    sockets.push(s);
+    s.connect();
+    await until(() => callCount === 1);
+
+    // Token refresh triggers reconnectNow() while the first tokens.get() is still pending.
+    listener?.('fresh-tok');
+    await srv.waitFor(() => srv.upgrades.length === 1);
+
+    // Now the stale first open() resolves — it MUST abort without opening a second socket!
+    resolveFirst('stale-tok');
+    await settle();
+
+    expect(srv.upgrades).toHaveLength(1);
+    expect(srv.upgrades[0]?.authorization).toBe('Bearer fresh-tok');
+  });
+});

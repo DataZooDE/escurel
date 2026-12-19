@@ -177,6 +177,12 @@ export enum TreeItemCollapsibleState {
   Expanded = 2,
 }
 
+export enum FileChangeType {
+  Changed = 1,
+  Created = 2,
+  Deleted = 3,
+}
+
 export class TreeItem {
   description?: string;
   tooltip?: string;

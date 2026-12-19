@@ -45,6 +45,9 @@ class Escurel < Formula
 
   def caveats
     <<~EOS
+      Prebuilt Homebrew binaries target macOS arm64 (Apple Silicon) and Linux amd64 only.
+      (Intel macOS and Linux arm64 binaries are not prebuilt in release archives.)
+
       Initialize your local multi-workspace config and start the daemon:
         escurel init
         escurel up

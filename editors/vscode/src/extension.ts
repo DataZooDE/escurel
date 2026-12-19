@@ -11,7 +11,12 @@ import { WikilinkProvider } from './skills/links';
 import { KnowledgeTree } from './views/knowledge';
 import { InboxTree } from './views/inbox';
 import { AwaitingTree } from './views/awaiting';
-import { loadGatewayConflicts, openConflictCommand } from './views/syncConflicts';
+import {
+  compareConflictWithBaseCommand,
+  createConflictLoader,
+  openBaseFileCommand,
+  openConflictCommand,
+} from './views/syncConflicts';
 import { WorkspaceSwitcher } from './workspace/switcher';
 import { readConfig } from './config';
 import { PageAsUiEditor } from './editors/pageAsUi';
@@ -135,20 +140,36 @@ export function activate(
     workspace: () => services.workspace,
     tokens: services.tokens,
     onDidChange: services.onDidChange,
+    epoch: () => services.epoch,
+    autoRefresh: false,
   });
-  const loadConflicts = async () => {
-    const conflicts = await loadGatewayConflicts(
-      services.client,
-      services.gatewayUrl,
-      services.tokens,
-      services.workspace,
-    );
-    workspaceSwitcher.setConflictCount(conflicts.length);
-    return conflicts;
-  };
-  const knowledge = KnowledgeTree.register(context, () => services.client, loadConflicts);
+  const conflictLoader = createConflictLoader({
+    client: () => services.client,
+    gatewayUrl: () => services.gatewayUrl,
+    tokens: services.tokens,
+    workspace: () => services.workspace,
+    epoch: () => services.epoch,
+    onCountChange: (count, readyz, epoch) => {
+      const defWs =
+        typeof readyz?.default_workspace === 'string'
+          ? readyz.default_workspace.trim() || undefined
+          : undefined;
+      workspaceSwitcher.setConflictCount(count, epoch, defWs);
+    },
+  });
+  const knowledge = KnowledgeTree.register(
+    context,
+    () => services.client,
+    () => conflictLoader.load(),
+    () => services.epoch,
+  );
   const inbox = InboxTree.register(context, () => services.client, contributions.inboxDecorators);
-  const awaiting = AwaitingTree.register(context, () => services.client, loadConflicts);
+  const awaiting = AwaitingTree.register(
+    context,
+    () => services.client,
+    () => conflictLoader.load(),
+    () => services.epoch,
+  );
   const runner = registerRunnerView(context, services);
   const usage = registerUsageView(context, services);
   const agents = registerAgentsView(context, services);
@@ -159,6 +180,7 @@ export function activate(
     () => services.client,
     () => awaiting.refresh(),
     () => services.subject(),
+    { epoch: () => services.epoch, onDidChange: services.onDidChange },
   );
   registerSkillImprovement(context, services);
   const review = ReviewController.register(
@@ -284,6 +306,7 @@ export function activate(
   );
   context.subscriptions.push(
     services.onDidChange(() => {
+      void conflictLoader.refresh();
       knowledge.refresh();
       inbox.refresh();
       awaiting.refresh();
@@ -293,6 +316,7 @@ export function activate(
       refreshClosed();
     }),
   );
+  void conflictLoader.load();
   const charts = cachingChartFetcher((comparison, chart) =>
     fetchChart(readConfig().evolveEndpoint, services.auth.refresher, comparison, chart),
   );
@@ -343,6 +367,12 @@ export function activate(
     vscode.commands.registerCommand('escurel.openPage', (pageId: string) => openPage(pageId)),
     vscode.commands.registerCommand('escurel.openConflict', (arg?: unknown) =>
       openConflictCommand(arg),
+    ),
+    vscode.commands.registerCommand('escurel.openBaseFile', (arg?: unknown) =>
+      openBaseFileCommand(arg),
+    ),
+    vscode.commands.registerCommand('escurel.compareConflictWithBase', (arg?: unknown) =>
+      compareConflictWithBaseCommand(arg),
     ),
     vscode.commands.registerCommand('escurel.openInstance', (arg: string | { pageId: string }) =>
       openPage(typeof arg === 'string' ? arg : arg.pageId),

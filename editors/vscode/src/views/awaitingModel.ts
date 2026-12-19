@@ -127,7 +127,7 @@ export function syncConflictRow(conflict: SyncConflict): SyncConflictRow {
     id: conflict.id,
     label: conflict.label,
     description: cleanText(
-      conflict.reason || (conflict.source === 'watch' ? 'sync conflict' : 'conflict file'),
+      conflict.kindLabel || (conflict.source === 'watch' ? 'sync conflict' : 'conflict file'),
       120,
     ),
     timestamp: conflict.detectedAt ?? '',

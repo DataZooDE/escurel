@@ -271,7 +271,11 @@ jobs:
           set -euo pipefail
           STAGE="${{ steps.stage.outputs.stage }}"
           if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
-            echo "Skipping macOS code signing and notarization (APPLE_SIGNING_CERT_B64 secret not configured)"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "ERROR: APPLE_SIGNING_CERT_B64 secret is required for tagged releases (${GITHUB_REF})" >&2
+              exit 1
+            fi
+            echo "Skipping macOS code signing and notarization (workflow_dispatch dry-run without APPLE_SIGNING_CERT_B64)"
             exit 0
           fi
 
@@ -310,16 +314,25 @@ jobs:
           codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server"
 
           if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
-            echo "Skipping macOS notarization (APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID secrets not configured)"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "ERROR: APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID secrets are required for tagged releases (${GITHUB_REF})" >&2
+              exit 1
+            fi
+            echo "Skipping macOS notarization (workflow_dispatch dry-run without Apple notarization secrets)"
             exit 0
           fi
 
           ditto -c -k --keepParent "$STAGE" "$NOTARIZE_ZIP"
-          xcrun notarytool submit "$NOTARIZE_ZIP" \
+          notary_out="$(xcrun notarytool submit "$NOTARIZE_ZIP" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_APP_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
-            --wait
+            --wait 2>&1)" || { echo "$notary_out"; exit 1; }
+          echo "$notary_out"
+          if ! grep -Eq 'status:[[:space:]]*Accepted|"status"[[:space:]]*:[[:space:]]*"Accepted"' <<<"$notary_out"; then
+            echo "ERROR: macOS notarization did not return status Accepted" >&2
+            exit 1
+          fi
 
       # Boot the real server over a temp DuckDB and hit /healthz — proves the
       # bundled libduckdb actually loads on this platform, starter packs are staged,
@@ -396,7 +409,7 @@ jobs:
             7z a -tzip "${STAGE}.zip" "$STAGE" >/dev/null
             echo "asset=${STAGE}.zip" >> "$GITHUB_OUTPUT"
           else
-            tar czf "${STAGE}.tar.gz" "$STAGE"
+            COPYFILE_DISABLE=1 tar czf "${STAGE}.tar.gz" "$STAGE"
             echo "asset=${STAGE}.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
@@ -477,7 +490,7 @@ jobs:
             7z a -tzip "${STAGE_PM}.zip" "$STAGE_PM" >/dev/null
             echo "asset=${STAGE_PM}.zip" >> "$GITHUB_OUTPUT"
           else
-            tar czf "${STAGE_PM}.tar.gz" "$STAGE_PM"
+            COPYFILE_DISABLE=1 tar czf "${STAGE_PM}.tar.gz" "$STAGE_PM"
             echo "asset=${STAGE_PM}.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
@@ -579,6 +592,17 @@ jobs:
           sha256sum ./*.tar.gz ./*.zip ./*.vsix | sed "s# \./# #" > SHA256SUMS
           cat SHA256SUMS
 
+      # Render release-ready Homebrew formula (escurel.rb) and Scoop manifest (escurel.json)
+      # populated with real VERSION and SHA256SUMS digests (zero-placeholder gated).
+      - name: Render package manifests
+        run: |
+          set -euo pipefail
+          VERSION="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          bash scripts/render-package-manifests.sh \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS \
+            --out-dir dist/manifests
+
       - name: Create Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -599,6 +623,7 @@ jobs:
           case "$TAG" in *-rc*|*-alpha*|*-beta*) PRE="--prerelease" ;; esac
           gh release create "$TAG" \
             dist/*.tar.gz dist/*.zip dist/*.vsix dist/SHA256SUMS \
+            dist/manifests/escurel.rb dist/manifests/escurel.json \
             --title "$TAG" \
             --notes "$MSG" \
             $PRE

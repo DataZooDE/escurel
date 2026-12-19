@@ -7,8 +7,11 @@ import * as vscode from 'vscode';
 import { EscurelClient } from '../../src/client';
 import {
   collectSyncConflicts,
+  compareConflictWithBaseCommand,
+  createConflictLoader,
   isConflictPageName,
   loadGatewayConflicts,
+  openBaseFileCommand,
   openConflictCommand,
   parseReadyzConflicts,
   type SyncConflict,
@@ -31,13 +34,31 @@ afterEach(async () => {
 });
 
 describe('isConflictPageName', () => {
-  it('detects explicit .conflict- and OS sync conflict patterns', () => {
+  it('detects explicit .conflict- and Dropbox patterns unconditionally, and requires base sibling for (1) and OneDrive', () => {
     expect(
       isConflictPageName('markdown/instances/note/projektplan.conflict-macbook-20261219.md'),
     ).toBe(true);
     expect(isConflictPageName('markdown/instances/note__budget.conflict-win11-1.md')).toBe(true);
-    expect(isConflictPageName('markdown/instances/document/quarterly-report (1).md')).toBe(true);
     expect(isConflictPageName("notes (Alice's conflicted copy 2026-12-19).md")).toBe(true);
+
+    // Without a base sibling, (1) and OneDrive-style suffixes MUST NOT be flagged
+    expect(isConflictPageName('markdown/instances/document/quarterly-report (1).md')).toBe(false);
+    expect(isConflictPageName('markdown/instances/note/projektplan-MacBook-Pro.md')).toBe(false);
+
+    // With a base sibling present, both Google Drive (1) and OneDrive -<hostname> ARE flagged
+    const known = new Set([
+      'markdown/instances/document/quarterly-report.md',
+      'markdown/instances/note/projektplan.md',
+      'markdown/instances/note/doc.md',
+    ]);
+    expect(isConflictPageName('markdown/instances/document/quarterly-report (1).md', known)).toBe(
+      true,
+    );
+    expect(isConflictPageName('markdown/instances/note/projektplan-MacBook-Pro.md', known)).toBe(
+      true,
+    );
+    // Version suffixes like -v2.md are excluded from OneDrive heuristic
+    expect(isConflictPageName('markdown/instances/note/doc-v2.md', known)).toBe(false);
   });
 
   it('does not flag ordinary hyphenated pages or titles', () => {
@@ -48,43 +69,53 @@ describe('isConflictPageName', () => {
 });
 
 describe('parseReadyzConflicts', () => {
-  it('extracts string and object conflict entries from watch.conflicts or components.watch.conflicts', () => {
-    const fromTop = parseReadyzConflicts({
+  it('resolves relative watch.conflicts paths against watch.path, reads kind + base_path, and rejects traversal', () => {
+    const parsed = parseReadyzConflicts({
       ready: true,
       watch: {
         path: '/Users/alice/OneDrive/KB',
         conflicts: [
-          'projektplan-MacBook-Pro.md',
           {
-            path: '/Users/alice/OneDrive/KB/budget.conflict-win-1.md',
+            path: 'notes/budget.conflict-win-1.md',
+            base_path: 'notes/budget.md',
+            kind: 'escurel_conflict',
             page_id: 'markdown/instances/note/budget.conflict-win-1.md',
-            reason: 'Concurrent edit on 2 devices',
+            detected_at: '2026-12-19T10:00:00Z',
+          },
+          {
+            path: 'notes/plan-MacBook.md',
+            base_path: 'notes/plan.md',
+            kind: 'onedrive',
+            detected_at: '2026-12-19T10:01:00Z',
+          },
+          {
+            path: '../../etc/passwd',
+            base_path: '../secret.md',
+            kind: 'onedrive',
+            detected_at: '2026-12-19T10:02:00Z',
           },
         ],
       },
     });
-    expect(fromTop).toHaveLength(2);
-    expect(fromTop[0]).toMatchObject({
-      label: 'projektplan-MacBook-Pro.md',
-      source: 'watch',
-    });
-    expect(fromTop[1]).toMatchObject({
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
       label: 'budget.conflict-win-1.md',
-      localPath: '/Users/alice/OneDrive/KB/budget.conflict-win-1.md',
+      localPath: '/Users/alice/OneDrive/KB/notes/budget.conflict-win-1.md',
+      baseLocalPath: '/Users/alice/OneDrive/KB/notes/budget.md',
+      kind: 'escurel_conflict',
+      kindLabel: 'Escurel conflict copy',
       pageId: 'markdown/instances/note/budget.conflict-win-1.md',
-      reason: 'Concurrent edit on 2 devices',
       source: 'watch',
     });
-
-    const fromComponents = parseReadyzConflicts({
-      ready: true,
-      components: {
-        watch: {
-          conflicts: ['roadmap (1).md'],
-        },
-      },
+    expect(parsed[1]).toMatchObject({
+      label: 'plan-MacBook.md',
+      localPath: '/Users/alice/OneDrive/KB/notes/plan-MacBook.md',
+      baseLocalPath: '/Users/alice/OneDrive/KB/notes/plan.md',
+      kind: 'onedrive',
+      kindLabel: 'OneDrive conflict',
+      source: 'watch',
     });
-    expect(fromComponents.map((c) => c.label)).toEqual(['roadmap (1).md']);
+    expect(parsed[1]?.pageId).toBeUndefined();
   });
 });
 
@@ -125,7 +156,8 @@ describe('collectSyncConflicts & Awaiting surfacing', () => {
         id: 'conflict-1',
         label: 'projektplan.conflict-macbook-1.md',
         pageId: 'markdown/instances/note/projektplan.conflict-macbook-1.md',
-        reason: 'Concurrent edit',
+        kind: 'escurel_conflict',
+        kindLabel: 'Escurel conflict copy',
         source: 'watch',
       },
     ];
@@ -141,7 +173,7 @@ describe('collectSyncConflicts & Awaiting surfacing', () => {
     const disp = awaitingDisplay(rows[0]!, Date.now());
     expect(disp.label).toContain('projektplan.conflict-macbook-1.md');
     expect(disp.label).toContain('Sync conflict');
-    expect(disp.description).toContain('Concurrent edit');
+    expect(disp.description).toContain('Escurel conflict copy');
   });
 });
 
@@ -154,11 +186,14 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
             ready: true,
             workspace: 'acme-team',
             watch: {
+              path: '/sync/acme',
               conflicts: [
                 {
-                  path: '/sync/acme/budget.conflict-mac-1.md',
+                  path: 'budget.conflict-mac-1.md',
+                  base_path: 'budget.md',
+                  kind: 'escurel_conflict',
                   page_id: 'markdown/instances/note/budget.conflict-mac-1.md',
-                  reason: 'Concurrent edit on 2 devices',
+                  detected_at: '2026-12-19T10:00:00Z',
                 },
               ],
             },
@@ -200,6 +235,15 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
                     granularity: 'page',
                     hits: [
                       {
+                        page_id: 'markdown/instances/note/roadmap.md',
+                        slug: 'roadmap',
+                        skill: 'note',
+                        page_kind: 'instance',
+                        anchor: null,
+                        snippet: 'Base roadmap',
+                        score: 1.0,
+                      },
+                      {
                         page_id: 'markdown/instances/note/roadmap (1).md',
                         slug: 'roadmap (1)',
                         skill: 'note',
@@ -207,6 +251,15 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
                         anchor: null,
                         snippet: 'Roadmap draft',
                         score: 1.0,
+                      },
+                      {
+                        page_id: 'markdown/instances/note/orphan (1).md',
+                        slug: 'orphan (1)',
+                        skill: 'note',
+                        page_kind: 'instance',
+                        anchor: null,
+                        snippet: 'No sibling roadmap exists',
+                        score: 0.95,
                       },
                       {
                         page_id: 'markdown/instances/note/normal-notes.md',
@@ -239,6 +292,12 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
     const conflicts = await loadGatewayConflicts(client, gatewayUrl, tokens, 'acme-team');
     await client.close();
     expect(conflicts.map((c) => c.label)).toEqual(['budget.conflict-mac-1.md', 'roadmap (1)']);
+    expect(conflicts[0]).toMatchObject({
+      localPath: '/sync/acme/budget.conflict-mac-1.md',
+      baseLocalPath: '/sync/acme/budget.md',
+      kind: 'escurel_conflict',
+      kindLabel: 'Escurel conflict copy',
+    });
   });
 
   it('surfaces a Sync conflicts group in KnowledgeTree and Sync conflict rows in AwaitingTree', async () => {
@@ -247,7 +306,8 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
         id: 'c-1',
         label: 'projektplan.conflict-mac-1.md',
         pageId: 'markdown/instances/note/projektplan.conflict-mac-1.md',
-        reason: 'Concurrent edit',
+        kind: 'escurel_conflict',
+        kindLabel: 'Escurel conflict copy',
         source: 'watch',
       },
     ];
@@ -333,5 +393,122 @@ describe('loadGatewayConflicts, tree views, and openConflictCommand', () => {
       'escurel:/instances/note/remote.conflict-mac-1.md',
     );
     expect(executed).toEqual([]);
+  });
+
+  it('supports openBaseFileCommand and compareConflictWithBaseCommand via vscode.diff', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'escurel-conflict-base-'));
+    tempDirs.push(dir);
+    const baseFile = join(dir, 'plan.md');
+    const conflictFile = join(dir, 'plan-MacBook.md');
+    writeFileSync(baseFile, '# Base\n', 'utf8');
+    writeFileSync(conflictFile, '# Conflict\n', 'utf8');
+
+    const openedDocs: string[] = [];
+    const executed: Array<[string, ...unknown[]]> = [];
+    (
+      vscode.workspace as unknown as { openTextDocument: (u: vscode.Uri) => Promise<unknown> }
+    ).openTextDocument = async (u: vscode.Uri) => {
+      openedDocs.push(u.fsPath);
+      return { uri: u };
+    };
+    (
+      vscode.window as unknown as {
+        showTextDocument: (d: unknown, o?: unknown) => Promise<unknown>;
+      }
+    ).showTextDocument = async (d: unknown) => d;
+    vi.spyOn(vscode.commands, 'executeCommand').mockImplementation(async (cmd, ...args) => {
+      executed.push([cmd, ...args]);
+      return undefined;
+    });
+
+    const conflict: SyncConflict = {
+      id: 'c-onedrive',
+      label: 'plan-MacBook.md',
+      localPath: conflictFile,
+      baseLocalPath: baseFile,
+      kind: 'onedrive',
+      kindLabel: 'OneDrive conflict',
+      source: 'watch',
+    };
+
+    await openBaseFileCommand(conflict);
+    expect(openedDocs).toEqual([baseFile]);
+
+    await compareConflictWithBaseCommand(conflict);
+    expect(executed).toHaveLength(1);
+    expect(executed[0]?.[0]).toBe('vscode.diff');
+    expect((executed[0]?.[1] as vscode.Uri).fsPath).toBe(baseFile);
+    expect((executed[0]?.[2] as vscode.Uri).fsPath).toBe(conflictFile);
+  });
+
+  it('uses a single /readyz fetch across KnowledgeTree, AwaitingTree, and status count, returning undefined on error and discarding stale epochs', async () => {
+    let readyzFetches = 0;
+    let failReadyz = false;
+    let currentEpoch = 1;
+    const srv = createServer((req, res) => {
+      if (req.url === '/w/acme-team/readyz') {
+        readyzFetches += 1;
+        if (failReadyz) {
+          res.writeHead(503).end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            ready: true,
+            workspace: 'acme-team',
+            watch: {
+              path: '/sync/acme',
+              conflicts: [
+                {
+                  path: 'plan-MacBook.md',
+                  base_path: 'plan.md',
+                  kind: 'onedrive',
+                  detected_at: '2026-12-19T10:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address() as { port: number };
+
+    const counts: Array<number | undefined> = [];
+    const fakeClient = {
+      search: async () => ({ granularity: 'page', hits: [] }),
+      listSkills: async () => [],
+      listChangesets: async () => [],
+      listDrafts: async () => [],
+      listInbox: async () => ({ events: [] }),
+      listEvents: async () => ({ events: [] }),
+    } as unknown as EscurelClient;
+
+    const loader = createConflictLoader({
+      client: () => fakeClient,
+      gatewayUrl: () => `http://127.0.0.1:${port}`,
+      tokens: { get: async () => undefined },
+      workspace: () => 'acme-team',
+      epoch: () => currentEpoch,
+      onCountChange: (count) => counts.push(count),
+    });
+
+    const kTree = new KnowledgeTree(() => fakeClient, () => loader.load(), () => currentEpoch);
+    const aTree = new AwaitingTree(() => fakeClient, () => loader.load(), () => currentEpoch);
+
+    const [kRoots, aRoots] = await Promise.all([kTree.getChildren(), aTree.getChildren()]);
+    expect(readyzFetches).toBe(1);
+    expect(kRoots[0]?.kind).toBe('conflicts');
+    expect(aRoots).toHaveLength(1);
+    expect(counts.at(-1)).toBe(1);
+
+    // Transport error -> count is undefined (not 0)
+    failReadyz = true;
+    currentEpoch = 2;
+    await loader.refresh();
+    expect(counts.at(-1)).toBeUndefined();
   });
 });

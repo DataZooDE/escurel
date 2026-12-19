@@ -18,6 +18,7 @@ export class Services implements vscode.Disposable {
   /** Whether the signed-in token is an admin's; forgotten whenever the token or gateway changes. */
   readonly admin = new AdminStateProvider(() => this.client.listTools());
   private _client: EscurelClient;
+  private _epoch = 0;
   private readonly changed = new vscode.EventEmitter<void>();
   /** Fires when the client was rebuilt (gateway, workspace, or auth settings changed): views refetch. */
   readonly onDidChange = this.changed.event;
@@ -29,6 +30,7 @@ export class Services implements vscode.Disposable {
       refresher: this.auth.refresher,
       hasIssuer: () => readConfig().auth.issuer.trim() !== '',
       localTokenFile: () => readConfig().auth.localTokenFile,
+      gatewayUrl: () => readConfig().gatewayUrl,
       onErrorNotice: (message) => {
         log().warn(`escurel: ${message}`);
         void vscode.window.showErrorMessage(message, 'Open Settings').then((pick) => {
@@ -40,12 +42,17 @@ export class Services implements vscode.Disposable {
           }
         });
       },
+      onPermissionWarning: (message) => {
+        log().warn(`escurel: ${message}`);
+        void vscode.window.showWarningMessage(message);
+      },
     });
     this._client = this.build();
     this.disposables.push(
       this.auth,
       this.changed,
       onConfigChange(() => {
+        this._epoch += 1;
         void this._client.close();
         this._client = this.build();
         this.admin.invalidate();
@@ -54,12 +61,18 @@ export class Services implements vscode.Disposable {
       this.auth.refresher.onDidRefresh(() => this.admin.invalidate()),
       vscode.authentication.onDidChangeSessions((e) => {
         if (e.provider.id === 'escurel') {
+          this._epoch += 1;
           void this._client.close();
           this.admin.invalidate();
           this.changed.fire();
         }
       }),
     );
+  }
+
+  /** Monotonically increasing connection/workspace generation; incremented on gateway, workspace, or session change. */
+  get epoch(): number {
+    return this._epoch;
   }
 
   get client(): EscurelClient {

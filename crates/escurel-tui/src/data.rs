@@ -10,6 +10,7 @@
 //! lifetime gymnastics.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,9 +125,23 @@ pub struct SearchRow {
 /// A surfaced sync conflict entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictRow {
-    pub page_id: String,
+    pub page_id: Option<String>,
+    pub local_path: Option<String>,
+    pub base_path: Option<String>,
+    pub kind: String,
     pub skill: String,
     pub source: String,
+    pub detected_at: Option<String>,
+}
+
+impl ConflictRow {
+    /// Human-readable primary identifier for list display and sorting.
+    pub fn display_name(&self) -> &str {
+        self.page_id
+            .as_deref()
+            .or(self.local_path.as_deref())
+            .unwrap_or("(unknown conflict)")
+    }
 }
 
 /// The payload loaded for the focused screen.
@@ -139,6 +154,7 @@ pub enum ScreenData {
     Events(Vec<EventRow>),
     Search(Vec<SearchRow>),
     Conflicts(Vec<ConflictRow>),
+    ConflictDetail(ConflictRow),
     Empty,
 }
 
@@ -152,7 +168,7 @@ impl ScreenData {
             ScreenData::Events(v) => v.len(),
             ScreenData::Search(v) => v.len(),
             ScreenData::Conflicts(v) => v.len(),
-            ScreenData::Entity(_) | ScreenData::Empty => 0,
+            ScreenData::Entity(_) | ScreenData::ConflictDetail(_) | ScreenData::Empty => 0,
         }
     }
 
@@ -206,7 +222,6 @@ struct DataSourceInner {
 /// [`ScreenData`]. Entity expansion additionally pulls backlinks via
 /// [`Client::neighbours`], and `/readyz` + conflict scans feed [`HealthSnapshot`].
 pub struct DataSource {
-    initial_client: Client,
     inner: Arc<RwLock<DataSourceInner>>,
 }
 
@@ -218,7 +233,7 @@ impl DataSource {
             .build()
             .unwrap_or_default();
         let inner = DataSourceInner {
-            client: client.clone(),
+            client,
             endpoint: String::new(),
             gateway_root: String::new(),
             token: SecretString::from(String::new()),
@@ -232,7 +247,6 @@ impl DataSource {
             },
         };
         Self {
-            initial_client: client,
             inner: Arc::new(RwLock::new(inner)),
         }
     }
@@ -259,7 +273,7 @@ impl DataSource {
             );
         }
         let inner = DataSourceInner {
-            client: client.clone(),
+            client,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             gateway_root,
             token,
@@ -278,7 +292,6 @@ impl DataSource {
             },
         };
         let ds = Self {
-            initial_client: client,
             inner: Arc::new(RwLock::new(inner)),
         };
         let _ = ds.refresh_health().await;
@@ -311,7 +324,7 @@ impl DataSource {
             .unwrap_or_default();
         let workspaces = workspace_order.clone();
         let inner = DataSourceInner {
-            client: client.clone(),
+            client,
             endpoint: active.endpoint.trim_end_matches('/').to_owned(),
             gateway_root: active.endpoint.trim_end_matches('/').to_owned(),
             token: active.token,
@@ -330,16 +343,15 @@ impl DataSource {
             },
         };
         let ds = Self {
-            initial_client: client,
             inner: Arc::new(RwLock::new(inner)),
         };
         let _ = ds.refresh_health().await;
         Ok(ds)
     }
 
-    /// Borrow the initial client (e.g. to capture events in tests).
-    pub fn client(&self) -> &Client {
-        &self.initial_client
+    /// Clone the currently active gateway client (follows workspace switches).
+    pub async fn client(&self) -> Client {
+        self.inner.read().await.client.clone()
     }
 
     /// Return the latest cached [`HealthSnapshot`].
@@ -623,8 +635,49 @@ async fn fetch_readyz_json(http: &reqwest::Client, endpoint: &str) -> Option<Val
     resp.json::<Value>().await.ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchConflictInfo {
+    local_path: Option<String>,
+    base_path: Option<String>,
+    kind: String,
+    page_id: Option<String>,
+    detected_at: Option<String>,
+}
+
+/// Resolve `rel` inside `watch_root`, rejecting `..` traversal or absolute escapes.
+fn resolve_contained_watch_path(watch_root: Option<&str>, rel: &str) -> Option<String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    let has_parent_or_root = rel_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if let Some(root) = watch_root.map(str::trim).filter(|s| !s.is_empty()) {
+        if has_parent_or_root {
+            // Also allow exact prefix if server ever sent an already-joined path inside root
+            if rel_path.is_absolute() && rel_path.starts_with(Path::new(root)) {
+                return Some(trimmed.to_owned());
+            }
+            return None;
+        }
+        let joined: PathBuf = Path::new(root).join(rel_path);
+        return Some(joined.to_string_lossy().into_owned());
+    }
+    if has_parent_or_root && !rel_path.is_absolute() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Extract `(ready, retrieval_mode, embedding_provider, workspace, watch_conflicts)` from `/readyz`.
-fn parse_readyz_info(body: Option<&Value>) -> (bool, String, String, Option<String>, Vec<String>) {
+fn parse_readyz_info(
+    body: Option<&Value>,
+) -> (bool, String, String, Option<String>, Vec<WatchConflictInfo>) {
     let Some(b) = body else {
         return (false, "unknown".to_owned(), String::new(), None, Vec::new());
     };
@@ -651,21 +704,75 @@ fn parse_readyz_info(body: Option<&Value>) -> (bool, String, String, Option<Stri
         .map(str::to_owned);
 
     let mut watch_conflicts = Vec::new();
-    let conflicts_val = b.get("watch").and_then(|w| w.get("conflicts")).or_else(|| {
-        components
-            .and_then(|c| c.get("watch"))
-            .and_then(|w| w.get("conflicts"))
-    });
+    let watch_obj = b
+        .get("watch")
+        .or_else(|| components.and_then(|c| c.get("watch")));
+    let watch_path = watch_obj
+        .and_then(|w| w.get("path"))
+        .and_then(Value::as_str);
+    let conflicts_val = watch_obj.and_then(|w| w.get("conflicts"));
     if let Some(arr) = conflicts_val.and_then(Value::as_array) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                watch_conflicts.push(s.to_owned());
-            } else if let Some(s) = item
-                .get("page_id")
-                .or_else(|| item.get("path"))
-                .and_then(Value::as_str)
-            {
-                watch_conflicts.push(s.to_owned());
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("markdown/") {
+                    watch_conflicts.push(WatchConflictInfo {
+                        local_path: None,
+                        base_path: None,
+                        kind: "watch".to_owned(),
+                        page_id: Some(trimmed.to_owned()),
+                        detected_at: None,
+                    });
+                } else if let Some(local_path) = resolve_contained_watch_path(watch_path, trimmed) {
+                    watch_conflicts.push(WatchConflictInfo {
+                        local_path: Some(local_path),
+                        base_path: None,
+                        kind: "watch".to_owned(),
+                        page_id: None,
+                        detected_at: None,
+                    });
+                }
+            } else if let Some(obj) = item.as_object() {
+                let raw_path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let page_id = obj
+                    .get("page_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let local_path = resolve_contained_watch_path(watch_path, raw_path);
+                if local_path.is_none() && page_id.is_none() {
+                    continue;
+                }
+                let base_path = obj
+                    .get("base_path")
+                    .and_then(Value::as_str)
+                    .and_then(|bp| resolve_contained_watch_path(watch_path, bp));
+                let kind = obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("watch")
+                    .to_owned();
+                let detected_at = obj
+                    .get("detected_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                watch_conflicts.push(WatchConflictInfo {
+                    local_path,
+                    base_path,
+                    kind,
+                    page_id,
+                    detected_at,
+                });
             }
         }
     }
@@ -681,11 +788,10 @@ fn parse_readyz_info(body: Option<&Value>) -> (bool, String, String, Option<Stri
 
 async fn scan_conflicts(
     client: &Client,
-    watch_conflicts: &[String],
+    watch_conflicts: &[WatchConflictInfo],
 ) -> anyhow::Result<Vec<ConflictRow>> {
     let skills = client.list_skills(ListSkillsRequest::default()).await?;
-    let mut rows = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut by_page_id: BTreeMap<String, ConflictRow> = BTreeMap::new();
 
     for skill in skills.skills {
         let mut cursor = String::new();
@@ -698,12 +804,19 @@ async fn scan_conflicts(
                 })
                 .await?;
             for inst in resp.instances {
-                if inst.page_id.contains(".conflict-") && seen.insert(inst.page_id.clone()) {
-                    rows.push(ConflictRow {
-                        page_id: inst.page_id,
-                        skill: inst.skill,
-                        source: "index".to_owned(),
-                    });
+                if inst.page_id.contains(".conflict-") {
+                    let pid = inst.page_id.clone();
+                    by_page_id
+                        .entry(pid.clone())
+                        .or_insert_with(|| ConflictRow {
+                            page_id: Some(pid),
+                            local_path: None,
+                            base_path: None,
+                            kind: "escurel_conflict".to_owned(),
+                            skill: inst.skill,
+                            source: "index".to_owned(),
+                            detected_at: None,
+                        });
                 }
             }
             match resp.next_cursor.filter(|c| !c.is_empty()) {
@@ -713,17 +826,49 @@ async fn scan_conflicts(
         }
     }
 
-    for path in watch_conflicts {
-        if seen.insert(path.clone()) {
-            rows.push(ConflictRow {
-                page_id: path.clone(),
-                skill: "watch".to_owned(),
-                source: "watch".to_owned(),
-            });
+    let mut watch_only: BTreeMap<String, ConflictRow> = BTreeMap::new();
+    let mut seen_local = BTreeSet::new();
+    for wc in watch_conflicts {
+        if let Some(pid) = wc.page_id.as_ref() {
+            let entry = by_page_id
+                .entry(pid.clone())
+                .or_insert_with(|| ConflictRow {
+                    page_id: Some(pid.clone()),
+                    local_path: None,
+                    base_path: None,
+                    kind: wc.kind.clone(),
+                    skill: "watch".to_owned(),
+                    source: "watch".to_owned(),
+                    detected_at: None,
+                });
+            entry.local_path = entry.local_path.take().or_else(|| wc.local_path.clone());
+            entry.base_path = entry.base_path.take().or_else(|| wc.base_path.clone());
+            entry.kind = wc.kind.clone();
+            entry.detected_at = entry.detected_at.take().or_else(|| wc.detected_at.clone());
+            entry.source = "watch".to_owned();
+        } else if let Some(local) = wc.local_path.as_ref()
+            && seen_local.insert(local.clone())
+        {
+            watch_only.insert(
+                local.clone(),
+                ConflictRow {
+                    page_id: None,
+                    local_path: Some(local.clone()),
+                    base_path: wc.base_path.clone(),
+                    kind: wc.kind.clone(),
+                    skill: "watch".to_owned(),
+                    source: "watch".to_owned(),
+                    detected_at: wc.detected_at.clone(),
+                },
+            );
         }
     }
 
-    rows.sort_by(|a, b| a.page_id.cmp(&b.page_id));
+    let mut rows: Vec<ConflictRow> = by_page_id
+        .into_values()
+        .chain(watch_only.into_values())
+        .collect();
+    rows.sort_by(|a, b| a.display_name().cmp(b.display_name()));
     Ok(rows)
 }
 
@@ -767,7 +912,27 @@ mod tests {
                 "embedding_provider": "zero"
             },
             "watch": {
-                "conflicts": ["notes/plan.conflict-mbp-2026.md"]
+                "path": "/Users/alice/KB",
+                "conflicts": [
+                    "notes/plan.conflict-mbp-2026.md",
+                    {
+                        "path": "notes/draft-MacBook.md",
+                        "base_path": "notes/draft.md",
+                        "kind": "onedrive",
+                        "detected_at": "2026-12-19T10:00:00Z"
+                    },
+                    {
+                        "path": "notes/indexed.conflict-win-1.md",
+                        "base_path": "notes/indexed.md",
+                        "kind": "escurel_conflict",
+                        "page_id": "markdown/instances/note/indexed.conflict-win-1.md",
+                        "detected_at": "2026-12-19T10:01:00Z"
+                    },
+                    {
+                        "path": "../../etc/passwd",
+                        "kind": "onedrive"
+                    }
+                ]
             }
         });
         let (ready, mode, provider, ws, conflicts) = parse_readyz_info(Some(&fts_body));
@@ -775,7 +940,26 @@ mod tests {
         assert_eq!(mode, "fts_only");
         assert_eq!(provider, "zero");
         assert_eq!(ws.as_deref(), Some("personal"));
-        assert_eq!(conflicts, vec!["notes/plan.conflict-mbp-2026.md"]);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(
+            conflicts[0].local_path.as_deref(),
+            Some("/Users/alice/KB/notes/plan.conflict-mbp-2026.md")
+        );
+        assert_eq!(conflicts[0].page_id, None);
+        assert_eq!(
+            conflicts[1].local_path.as_deref(),
+            Some("/Users/alice/KB/notes/draft-MacBook.md")
+        );
+        assert_eq!(
+            conflicts[1].base_path.as_deref(),
+            Some("/Users/alice/KB/notes/draft.md")
+        );
+        assert_eq!(conflicts[1].kind, "onedrive");
+        assert_eq!(conflicts[1].page_id, None);
+        assert_eq!(
+            conflicts[2].page_id.as_deref(),
+            Some("markdown/instances/note/indexed.conflict-win-1.md")
+        );
 
         let hybrid_body = json!({
             "ready": true,

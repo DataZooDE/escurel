@@ -305,13 +305,14 @@ Distinctive behaviours of this target (vs A/B):
 
 ### Target D — Desktop / Local-Mode Releases (Homebrew, Scoop, Cross-Platform Archives)
 
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds self-contained desktop release archives for `linux-amd64` (`.tar.gz`), `windows-amd64` (`.zip`), and `macos-arm64` (`.tar.gz`):
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds self-contained desktop release archives for `linux-amd64` (`.tar.gz`), `windows-amd64` (`.zip`), and `macos-arm64` (`.tar.gz` — macOS Apple Silicon only; Intel macOS and Linux `arm64` are not prebuilt):
 
 - **Embedded VS Code extension:** `vsix` runs before `build` and passes the built `escurel-<ver>.vsix` via `ESCUREL_EMBED_VSIX` on all three platforms so `escurel connect vscode` works offline without a separate download.
-- **Bundled starter packs & DuckDB:** Every platform archive (including macOS) ships `escurel`, `escurel-server`, the shared `libduckdb` (`libduckdb.so` / `libduckdb.dylib` / `duckdb.dll` with `@rpath` / `$ORIGIN` configured), and plain data directories `packs/personal-kb/` and `packs/project-memory/`.
-- **Gated macOS signing & notarization:** When `APPLE_SIGNING_CERT_B64` (and `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID`) secrets are configured, `release.yml` signs `libduckdb.dylib`, `escurel`, and `escurel-server` with hardened runtime (`codesign --options runtime --timestamp`) and submits via `xcrun notarytool submit`; fork and dry-run builds skip signing cleanly.
-- **Homebrew (`macOS arm64` / `Linux amd64`):** [`deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) installs binaries and `libduckdb` into `libexec`, starter packs into `pkgshare/packs` (symlinked into `libexec/packs`), wrapper scripts into `bin/`, and registers a `brew services` unit (`escurel-server --local`).
-- **Scoop (`Windows amd64`):** [`deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) installs `escurel.exe`, `escurel-server.exe`, `duckdb.dll`, and `packs/` from the `windows-amd64.zip` release asset with `checkver` and `autoupdate`.
+- **Bundled starter packs & DuckDB:** Every platform archive (including macOS, packed with `COPYFILE_DISABLE=1`) ships `escurel`, `escurel-server`, the shared `libduckdb` (`libduckdb.so` / `libduckdb.dylib` / `duckdb.dll` with `@rpath` / `$ORIGIN` configured), and plain data directories `packs/personal-kb/` and `packs/project-memory/`.
+- **Gated macOS signing & notarization:** Tagged releases (`refs/tags/v*`) **fail** unless `APPLE_SIGNING_CERT_B64` and `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` are configured and `xcrun notarytool submit --wait` returns `Accepted`; `release.yml` signs `libduckdb.dylib`, `escurel`, and `escurel-server` with hardened runtime (`codesign --options runtime --timestamp`). Only `workflow_dispatch` dry-runs may skip signing/notarization when secrets are absent.
+- **Homebrew (`macOS arm64` / `Linux amd64`):** [`deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) is the formula template (`macos-arm64` + `linux-amd64` only) installing binaries and `libduckdb` into `libexec`, starter packs into `pkgshare/packs` (symlinked into `libexec/packs`), wrapper scripts into `bin/`, and a `brew services` unit (`escurel-server --local`).
+- **Scoop (`Windows amd64`):** [`deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) is the Scoop manifest template for `windows-amd64.zip` with `checkver` and `autoupdate`.
+- **Rendered release manifests:** `create-release` invokes `scripts/render-package-manifests.sh` against the release `VERSION` and `SHA256SUMS` (rejecting any `0000...0` placeholders) and attaches the populated `escurel.rb` and `escurel.json` directly to the GitHub Release.
 
 Validate the workflow, manifests, and dry-run starter-pack archive staging locally with `bash scripts/test-packaging.sh`.
 

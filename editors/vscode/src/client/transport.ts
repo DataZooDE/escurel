@@ -2,23 +2,30 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { TokenSource } from '../auth/tokenSource';
 import { EscurelError } from './errors';
 
+const WORKSPACE_NAME_RE = /^[a-z0-9_-]{1,64}$/;
+
+/**
+ * Return a human-readable validation message if `workspace` is non-empty and does
+ * not match Rust's `^[a-z0-9_-]{1,64}$` rule, or `undefined` when valid/empty.
+ */
+export function validateWorkspaceNameError(workspace?: string): string | undefined {
+  const trimmed = workspace?.trim();
+  if (!trimmed) return undefined;
+  if (!WORKSPACE_NAME_RE.test(trimmed)) {
+    return `Invalid escurel.workspace "${trimmed}": must be 1-64 lowercase ASCII letters, digits, "-", or "_".`;
+  }
+  return undefined;
+}
+
 /**
  * Validate and normalize an optional workspace name (`escurel.workspace`),
- * rejecting path-traversal characters (`..`, `/`, `\`, `?`, `#`).
+ * aligned with Rust's `^[a-z0-9_-]{1,64}$`.
  */
 export function validateWorkspaceName(workspace?: string): string | undefined {
   const trimmed = workspace?.trim();
   if (!trimmed) return undefined;
-  if (
-    trimmed === '.' ||
-    trimmed === '..' ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('?') ||
-    trimmed.includes('#')
-  ) {
-    throw new Error(`Invalid escurel.workspace "${trimmed}": must be a single workspace segment.`);
-  }
+  const err = validateWorkspaceNameError(trimmed);
+  if (err) throw new Error(err);
   return trimmed;
 }
 

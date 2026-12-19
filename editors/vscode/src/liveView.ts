@@ -29,6 +29,9 @@ export class LiveViewSocket implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
   private lastEventId?: string;
+  private lastEpoch: number;
+  private lastGatewayUrl: string;
+  private lastWorkspace: string;
 
   /**
    * @param filters Lineage-scoped: `{ root_event_id }` for a thread,
@@ -47,6 +50,9 @@ export class LiveViewSocket implements vscode.Disposable {
     if (!('root_event_id' in filters) && !('run_id' in filters)) {
       throw new Error('LiveViewSocket: filters must name root_event_id or run_id');
     }
+    this.lastEpoch = services.epoch ?? 0;
+    this.lastGatewayUrl = services.gatewayUrl;
+    this.lastWorkspace = services.workspace ?? '';
     this.disposables.push(this.services.onDidChange(() => this.rebuild()));
     this.rebuild();
   }
@@ -70,17 +76,36 @@ export class LiveViewSocket implements vscode.Disposable {
     this.focusSubscription?.dispose();
     this.focusSubscription = undefined;
 
+    const currentEpoch = this.services.epoch ?? 0;
+    const currentGatewayUrl = this.services.gatewayUrl;
+    const currentWorkspace = this.services.workspace ?? '';
+    if (
+      currentEpoch !== this.lastEpoch ||
+      currentGatewayUrl !== this.lastGatewayUrl ||
+      currentWorkspace !== this.lastWorkspace
+    ) {
+      this.lastEventId = undefined;
+      this.lastEpoch = currentEpoch;
+      this.lastGatewayUrl = currentGatewayUrl;
+      this.lastWorkspace = currentWorkspace;
+    }
+
+    const rebuildEpoch = currentEpoch;
     this.socket = new EventSocket({
-      gatewayUrl: this.services.gatewayUrl,
-      workspace: this.services.workspace,
+      gatewayUrl: currentGatewayUrl,
+      workspace: currentWorkspace,
       tokens: this.services.tokens ?? this.services.auth.refresher,
       filters: this.filters as EventFilters,
       ...(this.lastEventId ? { sinceEventId: this.lastEventId } : {}),
       onEvent: (event) => {
+        if ((this.services.epoch ?? 0) !== rebuildEpoch) return;
         this.lastEventId = event.event_id;
         this.onEvent(event);
       },
-      onConnect: () => this.onResync(),
+      onConnect: () => {
+        if ((this.services.epoch ?? 0) !== rebuildEpoch) return;
+        this.onResync();
+      },
       onWarning: (kind, message) => {
         if (kind === 'session_cap_reached') {
           // The tenant is at its concurrent-session cap and this view is the one

@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   createLocalAwareTokenSource,
   expandHomePath,
+  isLoopbackGatewayUrl,
   readLocalTokenFile,
   redactSecret,
 } from '../../src/auth/localToken';
@@ -106,16 +107,16 @@ describe('createLocalAwareTokenSource', () => {
     writeFileSync(tokenPath, `${secret}\n`, 'utf8');
 
     const notices: string[] = [];
-    const tokens = createLocalAwareTokenSource({
-      refresher: makeRefresher(),
-      hasIssuer: () => false,
-      localTokenFile: () => tokenPath,
-      homeDir: home,
-      onErrorNotice: (msg) => notices.push(msg),
-    });
-
     const gw = await startMockGateway();
     try {
+      const tokens = createLocalAwareTokenSource({
+        refresher: makeRefresher(),
+        hasIssuer: () => false,
+        localTokenFile: () => tokenPath,
+        gatewayUrl: () => gw.url,
+        homeDir: home,
+        onErrorNotice: (msg) => notices.push(msg),
+      });
       const client = new EscurelClient({ gatewayUrl: gw.url, tokens });
       await client.listSkills();
       expect(gw.calls.at(-1)?.authorization).toBe(`Bearer ${secret}`);
@@ -136,9 +137,18 @@ describe('createLocalAwareTokenSource', () => {
     });
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
     const { port } = srv.address() as { port: number };
+    const wsGatewayUrl = `http://127.0.0.1:${port}`;
+    const wsTokens = createLocalAwareTokenSource({
+      refresher: makeRefresher(),
+      hasIssuer: () => false,
+      localTokenFile: () => tokenPath,
+      gatewayUrl: () => wsGatewayUrl,
+      homeDir: home,
+      onErrorNotice: (msg) => notices.push(msg),
+    });
     const ws = new EventSocket({
-      gatewayUrl: `http://127.0.0.1:${port}`,
-      tokens,
+      gatewayUrl: wsGatewayUrl,
+      tokens: wsTokens,
       onEvent: () => undefined,
       onWarning: () => undefined,
       onError: () => undefined,
@@ -167,6 +177,7 @@ describe('createLocalAwareTokenSource', () => {
       refresher: makeRefresher('oidc-jwt-token'),
       hasIssuer: () => true,
       localTokenFile: () => tokenPath,
+      gatewayUrl: () => 'http://127.0.0.1:8080',
       homeDir: home,
     });
     expect(await tokens.get()).toBe('oidc-jwt-token');
@@ -183,6 +194,7 @@ describe('createLocalAwareTokenSource', () => {
       refresher,
       hasIssuer: () => false,
       localTokenFile: () => tokenPath,
+      gatewayUrl: () => 'http://127.0.0.1:8080',
       homeDir: home,
     });
     expect(await tokens.get()).toBe('static-test-token');
@@ -198,6 +210,7 @@ describe('createLocalAwareTokenSource', () => {
       refresher: makeRefresher(),
       hasIssuer: () => false,
       localTokenFile: () => missing,
+      gatewayUrl: () => 'http://127.0.0.1:8080',
       homeDir: home,
       onErrorNotice,
     });
@@ -215,6 +228,7 @@ describe('createLocalAwareTokenSource', () => {
       refresher: makeRefresher(),
       hasIssuer: () => false,
       localTokenFile: () => missing,
+      gatewayUrl: () => 'http://127.0.0.1:8080',
       homeDir: home,
     });
     const errors: string[] = [];
@@ -234,4 +248,71 @@ describe('createLocalAwareTokenSource', () => {
     expect(errors[0]).toContain('escurel.auth.localTokenFile');
     ws.close();
   });
+
+  it('allows only loopback gatewayUrl origins (127.0.0.1, localhost, [::1]) for localTokenFile', async () => {
+    expect(isLoopbackGatewayUrl('http://127.0.0.1:8080')).toBe(true);
+    expect(isLoopbackGatewayUrl('http://localhost:8080')).toBe(true);
+    expect(isLoopbackGatewayUrl('http://[::1]:8080')).toBe(true);
+    expect(isLoopbackGatewayUrl('https://escurel.example.com')).toBe(false);
+    expect(isLoopbackGatewayUrl('http://192.168.1.50:8080')).toBe(false);
+    expect(isLoopbackGatewayUrl('http://127.0.0.2:8080')).toBe(false);
+    expect(isLoopbackGatewayUrl('')).toBe(false);
+
+    const home = makeTmpDir();
+    const tokenPath = join(home, 'token');
+    writeFileSync(tokenPath, 'super-secret-local-token\n', { mode: 0o600 });
+    const onErrorNotice = vi.fn();
+
+    const tokens = createLocalAwareTokenSource({
+      refresher: makeRefresher(),
+      hasIssuer: () => false,
+      localTokenFile: () => tokenPath,
+      gatewayUrl: () => 'https://remote.attacker.test:8443',
+      homeDir: home,
+      onErrorNotice,
+    });
+
+    await expect(tokens.get()).rejects.toThrow(/non-loopback|loopback/i);
+    expect(onErrorNotice).toHaveBeenCalledTimes(1);
+    expect(onErrorNotice.mock.calls[0]?.[0]).toMatch(/loopback/i);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'warns on POSIX when localTokenFile permissions are wider than 0600 (mode & 0o077 != 0)',
+    async () => {
+      const home = makeTmpDir();
+      const tokenPath = join(home, 'token');
+      writeFileSync(tokenPath, 'local-bearer-secret\n', 'utf8');
+      chmodSync(tokenPath, 0o644);
+
+      const onPermissionWarning = vi.fn();
+      const tokens = createLocalAwareTokenSource({
+        refresher: makeRefresher(),
+        hasIssuer: () => false,
+        localTokenFile: () => tokenPath,
+        gatewayUrl: () => 'http://127.0.0.1:8080',
+        homeDir: home,
+        onPermissionWarning,
+      });
+
+      expect(await tokens.get()).toBe('local-bearer-secret');
+      expect(onPermissionWarning).toHaveBeenCalledTimes(1);
+      expect(onPermissionWarning.mock.calls[0]?.[0]).toMatch(/0?644/);
+      expect(onPermissionWarning.mock.calls[0]?.[0]).toMatch(/0?600/);
+
+      // Tightening to 0600 produces no new warning.
+      chmodSync(tokenPath, 0o600);
+      const onTightWarning = vi.fn();
+      const tightTokens = createLocalAwareTokenSource({
+        refresher: makeRefresher(),
+        hasIssuer: () => false,
+        localTokenFile: () => tokenPath,
+        gatewayUrl: () => 'http://localhost:8080',
+        homeDir: home,
+        onPermissionWarning: onTightWarning,
+      });
+      expect(await tightTokens.get()).toBe('local-bearer-secret');
+      expect(onTightWarning).not.toHaveBeenCalled();
+    },
+  );
 });
