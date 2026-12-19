@@ -69,11 +69,19 @@ jobs:
           cache-on-failure: true
       - name: Ensure libduckdb is present
         run: |
-          if ! ls target/duckdb-download/*/*/libduckdb.so >/dev/null 2>&1; then
+          want="$(python3 editors/vscode/demo/s2d/pinned_duckdb.py Cargo.lock)"
+          if ! ls target/duckdb-download/*/"v${want}"/libduckdb.so target/duckdb-download/*/"${want}"/libduckdb.so >/dev/null 2>&1; then
             cargo clean -p libduckdb-sys || true
           fi
       - name: Build real gateway and runner
         run: cargo build -p escurel-server -p escurel-runner -p escurel-test-support --bin escurel-server --bin escurel-runner --bin escurel-echo-harness --bin escurel-test-gateway
+      - name: Export libduckdb directory on LD_LIBRARY_PATH
+        run: |
+          want="$(python3 editors/vscode/demo/s2d/pinned_duckdb.py Cargo.lock)"
+          so="$(ls target/duckdb-download/*/"v${want}"/libduckdb.so target/duckdb-download/*/"${want}"/libduckdb.so target/debug/deps/libduckdb.so 2>/dev/null | head -n1 || true)"
+          test -n "$so" || { echo "libduckdb.so not found for DuckDB ${want}" >&2; exit 1; }
+          dir="$(cd "$(dirname "$so")" && pwd)"
+          echo "LD_LIBRARY_PATH=${dir}:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version-file: editors/vscode/.nvmrc
