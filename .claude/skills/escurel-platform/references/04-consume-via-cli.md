@@ -87,6 +87,12 @@ escurel status
 escurel doctor
 escurel down [--force]
 
+# stdio MCP bridge & one-command client integration (`ESCUREL_MODE=local`)
+escurel mcp [--workspace personal] [--profile personal] [--autostart]   # JSON-RPC 2.0 MCP over stdin/stdout (auto-starts local server)
+escurel connect claude-code [--workspace personal] [--scope user|project] [--profile personal] [--dry-run]
+escurel connect claude-desktop [--workspace personal] [--profile personal] [--config-path <path>]
+escurel connect vscode [--code-bin code] [--vsix <path>] [--settings-path <path>]   # installs embedded/local .vsix + configures settings.json
+
 # query pages
 escurel query instance '[[query::pipeline-by-stage]]' --params '{"from":"2026-01-01"}'
 
@@ -261,9 +267,11 @@ cargo build -p escurel-cli            # produces target/debug/escurel
 cargo run  -p escurel-cli -- skill list
 ```
 
-The CLI needs a **running gateway** to talk to (it does not start one) —
-see `references/09` for how to get one locally. It also ships `escurel ui`,
-an interactive k9s-style terminal browser over the same agent surface.
+Most RPC commands expect a **running gateway** (`escurel up`, or see
+`references/09` for how to start `escurel-server` directly); `escurel mcp`
+auto-starts `escurel-server --local` on demand when `--autostart` is enabled
+(the default). The CLI also ships `escurel ui`, an interactive k9s-style
+terminal browser over the same agent surface.
 
 ## When to prefer the CLI
 

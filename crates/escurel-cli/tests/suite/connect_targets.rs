@@ -1,0 +1,451 @@
+//! Real end-to-end integration tests for `escurel connect <claude-desktop|claude-code|vscode>`.
+//!
+//! Exercises the real `escurel` binary against isolated temp directories, real JSON files,
+//! a real executable stub `code` script, and real `.vsix` (ZIP) bytes.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn escurel_bin() -> PathBuf {
+    assert_cmd::cargo::cargo_bin("escurel")
+}
+
+struct IsolatedConnectEnv {
+    root: TempDir,
+    config_home: PathBuf,
+    data_home: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl IsolatedConnectEnv {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let config_home = root.path().join("xdg-config");
+        let data_home = root.path().join("xdg-data");
+        let project_dir = root.path().join("my-project");
+        std::fs::create_dir_all(&config_home).unwrap();
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        Self {
+            root,
+            config_home,
+            data_home,
+            project_dir,
+        }
+    }
+
+    fn cmd(&self, args: &[&str]) -> std::process::Output {
+        Command::new(escurel_bin())
+            .args(args)
+            .current_dir(&self.project_dir)
+            .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path())
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("APPDATA", &self.config_home)
+            .env("LOCALAPPDATA", &self.data_home)
+            .env_remove("ESCUREL_SERVER")
+            .env_remove("ESCUREL_TOKEN")
+            .env_remove("ESCUREL_CONFIG")
+            .env_remove("ESCUREL_SERVER_DATA_DIR")
+            .env_remove("ESCUREL_WORKSPACE")
+            .output()
+            .expect("run escurel CLI")
+    }
+
+    fn run_json(&self, args: &[&str]) -> Value {
+        let out = self.cmd(args);
+        assert!(
+            out.status.success(),
+            "escurel {:?} failed (status={:?}):\nstdout: {}\nstderr: {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON stdout from escurel {:?}: {e}\nstdout: {}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data_home.join("escurel")
+    }
+}
+
+/// Build a minimal, syntactically valid `.vsix` (ZIP archive containing `extension/package.json`)
+/// so the test supplies real ZIP/VSIX bytes rather than dummy text.
+fn write_real_vsix_zip(path: &Path) {
+    // Minimal uncompressed ZIP containing `extension/package.json`.
+    let content = br#"{"name":"escurel","publisher":"datazoo","version":"0.1.0"}"#;
+    let name = b"extension/package.json";
+    let crc = crc32_ieee(content);
+
+    let mut buf = Vec::new();
+    // Local file header
+    buf.extend_from_slice(&0x04034b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(content);
+
+    let cd_offset = buf.len() as u32;
+    // Central directory header
+    buf.extend_from_slice(&0x02014b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(name);
+
+    let cd_size = (buf.len() as u32) - cd_offset;
+    // End of central directory
+    buf.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    std::fs::write(path, buf).expect("write real vsix zip");
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn connect_claude_desktop_backs_up_and_merges_multiple_workspaces() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+    env.run_json(&["workspace", "add", "acme-team", "--pack", "personal-kb"]);
+
+    let desktop_cfg = env.root.path().join("claude_desktop_config.json");
+    let original = json!({
+        "globalShortcut": "CmdOrCtrl+Space",
+        "mcpServers": {
+            "filesystem": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+            }
+        }
+    });
+    std::fs::write(
+        &desktop_cfg,
+        serde_json::to_string_pretty(&original).unwrap(),
+    )
+    .unwrap();
+
+    let res = env.run_json(&[
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(res["status"], "connected");
+    assert_eq!(res["server_name"], "escurel-personal");
+
+    // Verify `.bak` backup preserves original content.
+    let bak_path = PathBuf::from(format!("{}.bak", desktop_cfg.display()));
+    assert!(
+        bak_path.exists(),
+        "expected backup file at {}",
+        bak_path.display()
+    );
+    let bak_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&bak_path).unwrap()).unwrap();
+    assert_eq!(bak_json, original);
+
+    // Connect second workspace side-by-side.
+    env.run_json(&[
+        "connect",
+        "claude-desktop",
+        "--workspace",
+        "acme-team",
+        "--profile",
+        "knowledge",
+        "--config-path",
+        desktop_cfg.to_str().unwrap(),
+    ]);
+
+    let merged: Value =
+        serde_json::from_str(&std::fs::read_to_string(&desktop_cfg).unwrap()).unwrap();
+    assert_eq!(merged["globalShortcut"], "CmdOrCtrl+Space");
+    assert_eq!(merged["mcpServers"]["filesystem"]["command"], "npx");
+    assert_eq!(
+        merged["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+    assert_eq!(
+        merged["mcpServers"]["escurel-acme-team"]["args"],
+        json!(["mcp", "--workspace", "acme-team", "--profile", "knowledge"])
+    );
+}
+
+#[test]
+fn connect_claude_code_supports_dry_run_project_and_user_scopes_and_skill_snippet() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let mcp_json_path = env.project_dir.join(".mcp.json");
+    let original_mcp = json!({
+        "mcpServers": {
+            "github": {
+                "command": "gh",
+                "args": ["mcp"]
+            }
+        }
+    });
+    std::fs::write(
+        &mcp_json_path,
+        serde_json::to_string_pretty(&original_mcp).unwrap(),
+    )
+    .unwrap();
+
+    // 1. --dry-run must NOT modify .mcp.json or create .bak or SKILL.md.
+    let dry = env.run_json(&[
+        "connect",
+        "claude-code",
+        "--workspace",
+        "personal",
+        "--scope",
+        "project",
+        "--profile",
+        "personal",
+        "--dry-run",
+    ]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&mcp_json_path).unwrap()).unwrap(),
+        original_mcp
+    );
+    assert!(!env.project_dir.join(".mcp.json.bak").exists());
+    assert!(
+        !env.project_dir
+            .join(".claude/skills/escurel-kb/SKILL.md")
+            .exists()
+    );
+
+    // 2. Real project-scope write merges entry and writes escurel-kb skill snippet.
+    let applied = env.run_json(&[
+        "connect",
+        "claude-code",
+        "--workspace",
+        "personal",
+        "--scope",
+        "project",
+        "--profile",
+        "personal",
+    ]);
+    assert_eq!(applied["status"], "connected");
+    assert!(env.project_dir.join(".mcp.json.bak").exists());
+
+    let merged: Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_json_path).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["github"]["command"], "gh");
+    assert_eq!(
+        merged["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+
+    let skill_path = env.project_dir.join(".claude/skills/escurel-kb/SKILL.md");
+    assert!(skill_path.exists(), "expected escurel-kb SKILL.md snippet");
+    let skill_md = std::fs::read_to_string(&skill_path).unwrap();
+    assert!(skill_md.contains("search"));
+    assert!(skill_md.contains("expand"));
+
+    // 3. User scope writes ~/.claude.json and ~/.claude/skills/escurel-kb/SKILL.md.
+    env.run_json(&[
+        "connect",
+        "claude-code",
+        "--workspace",
+        "personal",
+        "--scope",
+        "user",
+        "--profile",
+        "knowledge",
+    ]);
+    let user_cfg_path = env.root.path().join(".claude.json");
+    let user_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&user_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        user_cfg["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "knowledge"])
+    );
+    assert!(
+        env.root
+            .path()
+            .join(".claude/skills/escurel-kb/SKILL.md")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_vscode_installs_vsix_updates_settings_and_verifies_exit_status() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:18765",
+    ]);
+
+    let vsix_path = env.root.path().join("escurel-test.vsix");
+    write_real_vsix_zip(&vsix_path);
+
+    let args_log = env.root.path().join("code-args.log");
+    let stub_code = env.root.path().join("stub-code");
+    {
+        let mut f = std::fs::File::create(&stub_code).unwrap();
+        writeln!(
+            f,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"Extension 'escurel-test.vsix' was successfully installed.\"\nexit 0",
+            args_log.display()
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let settings_path = env.root.path().join("vscode-user/settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let orig_settings = json!({
+        "editor.fontSize": 14,
+        "workbench.colorTheme": "Default Dark Modern"
+    });
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&orig_settings).unwrap(),
+    )
+    .unwrap();
+
+    let res = env.run_json(&[
+        "connect",
+        "vscode",
+        "--code-bin",
+        stub_code.to_str().unwrap(),
+        "--vsix",
+        vsix_path.to_str().unwrap(),
+        "--settings-path",
+        settings_path.to_str().unwrap(),
+    ]);
+    assert_eq!(res["status"], "connected");
+
+    // Verify `--install-extension <tmp.vsix> --force` was invoked and temp vsix had real ZIP bytes.
+    let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded_args.len(), 3, "unexpected args: {recorded_args:?}");
+    assert_eq!(recorded_args[0], "--install-extension");
+    assert!(
+        recorded_args[1].ends_with(".vsix"),
+        "expected .vsix path arg, got {}",
+        recorded_args[1]
+    );
+    assert_eq!(recorded_args[2], "--force");
+
+    // Verify settings.json.bak and merged settings.json.
+    let bak = PathBuf::from(format!("{}.bak", settings_path.display()));
+    assert!(bak.exists(), "expected settings.json.bak");
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&bak).unwrap()).unwrap(),
+        orig_settings
+    );
+    let updated: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(updated["editor.fontSize"], 14);
+    assert_eq!(updated["escurel.gatewayUrl"], "http://127.0.0.1:18765");
+    assert_eq!(
+        updated["escurel.auth.localTokenFile"],
+        env.data_dir().join("token").display().to_string()
+    );
+
+    // Verify non-zero exit status from code-bin fails `escurel connect vscode`.
+    let fail_code = env.root.path().join("fail-code");
+    {
+        let mut f = std::fs::File::create(&fail_code).unwrap();
+        writeln!(f, "#!/bin/sh\necho 'install error' >&2\nexit 2").unwrap();
+        std::fs::set_permissions(&fail_code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let failed = env.cmd(&[
+        "connect",
+        "vscode",
+        "--code-bin",
+        fail_code.to_str().unwrap(),
+        "--vsix",
+        vsix_path.to_str().unwrap(),
+        "--settings-path",
+        settings_path.to_str().unwrap(),
+    ]);
+    assert!(
+        !failed.status.success(),
+        "expected failure when code-bin exits 2"
+    );
+}
