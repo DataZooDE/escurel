@@ -1964,7 +1964,7 @@ pub(super) async fn tool_delete_page(
         return Ok(refused);
     }
 
-    match indexer.delete_page(&a.page_id).await {
+    match crate::mirror_write::delete_page(state, indexer, &a.page_id).await {
         Ok(true) => {
             // The index rows are gone locally; publish that removal to
             // the lake before this retraction is durable.

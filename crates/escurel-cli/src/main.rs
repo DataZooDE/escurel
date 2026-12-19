@@ -253,7 +253,7 @@ async fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Command::Mirror(cmd) => {
-            let value = local::cmd_mirror(cmd, cli.workspace.as_deref(), config_path)?;
+            let value = local::cmd_mirror(cmd, cli.workspace.as_deref(), config_path).await?;
             output::emit(&value, fmt)?;
             return Ok(());
         }
