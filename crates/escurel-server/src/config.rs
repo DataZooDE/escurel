@@ -4337,6 +4337,7 @@ impl EscurelConfig {
                 DependencyProbe::new(Arc::clone(&store), Arc::clone(&embedder), ws.name.clone())
                     .with_indexer(indexer_handle.clone())
                     .with_semantic_search(semantic_search)
+                    .with_embedding_provider(self.embedding_provider.name())
                     .with_unauthenticated_exposed(false),
             );
 
