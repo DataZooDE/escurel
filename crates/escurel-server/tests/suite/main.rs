@@ -80,6 +80,7 @@ mod get_run_tool_calls;
 mod group_members_acl;
 mod health;
 mod hlc_single_authority;
+mod hosted_embed_presets;
 mod index_backend;
 mod ingest_audio;
 mod ingest_autonomy;

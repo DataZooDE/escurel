@@ -171,6 +171,10 @@ pub enum EmbeddingProvider {
     Gemini,
     /// Local candle EmbeddingGemma (feature `embeddinggemma`).
     EmbeddingGemma,
+    /// OpenAI `/embeddings` (`text-embedding-3-small`; feature `openai-embeddings`).
+    OpenAi,
+    /// OpenRouter `/embeddings` (`openai/text-embedding-3-small`; feature `openai-embeddings`).
+    OpenRouter,
     /// Alibaba Cloud Model Studio, OpenAI-compatible `/embeddings`
     /// (`text-embedding-v4`; feature `openai-embeddings`).
     Alibaba,
@@ -180,11 +184,14 @@ pub enum EmbeddingProvider {
 
 impl EmbeddingProvider {
     /// The selector value (`ESCUREL_EMBEDDING_PROVIDER`).
-    fn name(self) -> &'static str {
+    #[must_use]
+    pub fn name(self) -> &'static str {
         match self {
             Self::Zero => "zero",
             Self::Gemini => "gemini",
             Self::EmbeddingGemma => "embeddinggemma",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
             Self::Alibaba => "alibaba",
             Self::OpenAiCompatible => "openai-compatible",
         }
@@ -253,6 +260,8 @@ pub(crate) fn parse_embedding_provider(s: &str) -> Option<EmbeddingProvider> {
         "zero" => Some(EmbeddingProvider::Zero),
         "gemini" => Some(EmbeddingProvider::Gemini),
         "embeddinggemma" => Some(EmbeddingProvider::EmbeddingGemma),
+        "openai" => Some(EmbeddingProvider::OpenAi),
+        "openrouter" => Some(EmbeddingProvider::OpenRouter),
         "alibaba" => Some(EmbeddingProvider::Alibaba),
         "openai-compatible" => Some(EmbeddingProvider::OpenAiCompatible),
         _ => None,
@@ -873,12 +882,17 @@ pub struct EscurelConfig {
     pub embedder_required: bool,
     pub gemini_api_key: Option<String>,
     /// `ESCUREL_EMBEDDING_OPENAI_BASE_URL`: the `…/v1` base of an
-    /// OpenAI-compatible embeddings endpoint (alibaba has a default).
+    /// OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, and
+    /// `alibaba` each have a default).
     pub embedding_openai_base_url: Option<String>,
-    /// `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`: the file holding its key. The
-    /// key itself is read where the embedder is built, never held here.
+    /// `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`: the file holding its key.
+    /// Takes precedence over env-var keys when set.
     pub embedding_openai_api_key_file: Option<String>,
-    /// `ESCUREL_EMBEDDING_OPENAI_BATCH`: texts per request (alibaba 10).
+    /// `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` for `provider=openai` (redacted in `Debug`).
+    pub embedding_openai_api_key: Option<secrecy::SecretString>,
+    /// `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` for `provider=openrouter` (redacted in `Debug`).
+    pub embedding_openrouter_api_key: Option<secrecy::SecretString>,
+    /// `ESCUREL_EMBEDDING_OPENAI_BATCH`: texts per request (alibaba 10, others 16).
     pub embedding_openai_batch: Option<usize>,
     /// `ESCUREL_EMBEDDING_OPENAI_SEND_DIMENSIONS`: send `dimensions` (default on).
     pub embedding_openai_send_dimensions: bool,
@@ -1678,16 +1692,16 @@ impl EscurelConfig {
                     var: "ESCUREL_EMBEDDING_PROVIDER",
                     value: provider_str,
                     reason: "the Hetzner inference API has no embeddings endpoint; embed with \
-                             `alibaba`, `gemini`, `openai-compatible` or `embeddinggemma` while \
-                             the runner uses `hetzner`",
+                             `openai`, `openrouter`, `alibaba`, `gemini`, `openai-compatible` or \
+                             `embeddinggemma` while the runner uses `hetzner`",
                 });
             }
             None => {
                 return Err(ConfigError::InvalidValue {
                     var: "ESCUREL_EMBEDDING_PROVIDER",
                     value: provider_str,
-                    reason: "expected `zero`, `gemini`, `embeddinggemma`, `alibaba` or \
-                             `openai-compatible`",
+                    reason: "expected `zero`, `gemini`, `openai`, `openrouter`, \
+                             `embeddinggemma`, `alibaba` or `openai-compatible`",
                 });
             }
         };
@@ -1705,13 +1719,17 @@ impl EscurelConfig {
                 })?,
             None => toml_cfg.embedding.dim.unwrap_or(DEFAULT_DIM),
         };
-        let gemini_api_key = env.get("ESCUREL_GEMINI_API_KEY");
-        let embedding_openai_base_url = env
-            .get("ESCUREL_EMBEDDING_OPENAI_BASE_URL")
-            .filter(|v| !v.trim().is_empty());
-        let embedding_openai_api_key_file = env
-            .get("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE")
-            .filter(|v| !v.trim().is_empty());
+        let non_empty = |var: &str| env.get(var).filter(|v| !v.trim().is_empty());
+        let gemini_api_key =
+            non_empty("ESCUREL_GEMINI_API_KEY").or_else(|| non_empty("GEMINI_API_KEY"));
+        let embedding_openai_base_url = non_empty("ESCUREL_EMBEDDING_OPENAI_BASE_URL");
+        let embedding_openai_api_key_file = non_empty("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE");
+        let embedding_openai_api_key = non_empty("ESCUREL_OPENAI_API_KEY")
+            .or_else(|| non_empty("OPENAI_API_KEY"))
+            .map(secrecy::SecretString::from);
+        let embedding_openrouter_api_key = non_empty("ESCUREL_OPENROUTER_API_KEY")
+            .or_else(|| non_empty("OPENROUTER_API_KEY"))
+            .map(secrecy::SecretString::from);
         let embedding_openai_batch = match env.get("ESCUREL_EMBEDDING_OPENAI_BATCH") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
                 Ok(n) if n > 0 => Some(n),
@@ -2045,6 +2063,8 @@ impl EscurelConfig {
             gemini_api_key,
             embedding_openai_base_url,
             embedding_openai_api_key_file,
+            embedding_openai_api_key,
+            embedding_openrouter_api_key,
             embedding_openai_batch,
             embedding_openai_send_dimensions,
             rerank_mode,
@@ -3804,9 +3824,9 @@ impl EscurelConfig {
         // Zero-vector embeddings (explicit `zero`, or `gemini` without a key) leave lexical search
         // working and semantic search inert: say so on /readyz and /metrics instead of only in a
         // boot log line.
-        let semantic_search = match self.embedding_provider {
+        let semantic_search = match embed_cfg.embedding_provider {
             EmbeddingProvider::Zero => false,
-            EmbeddingProvider::Gemini => self
+            EmbeddingProvider::Gemini => embed_cfg
                 .gemini_api_key
                 .as_deref()
                 .is_some_and(|k| !k.is_empty()),
@@ -3831,6 +3851,7 @@ impl EscurelConfig {
             )
             .with_indexer(indexer_handle.clone())
             .with_semantic_search(semantic_search)
+            .with_embedding_provider(embed_cfg.embedding_provider.name())
             .with_unauthenticated_exposed(unauthenticated_exposed),
         );
 
@@ -4184,7 +4205,12 @@ impl EscurelConfig {
             // (no fallback to a provider default such as Model Studio Beijing).
             if matches!(
                 p,
-                Some(EmbeddingProvider::Alibaba | EmbeddingProvider::OpenAiCompatible)
+                Some(
+                    EmbeddingProvider::OpenAi
+                        | EmbeddingProvider::OpenRouter
+                        | EmbeddingProvider::Alibaba
+                        | EmbeddingProvider::OpenAiCompatible
+                )
             ) && self.embedding_openai_base_url.is_none()
             {
                 tracing::warn!(
@@ -4226,79 +4252,126 @@ impl EscurelConfig {
             EmbeddingProvider::Zero => Ok(Arc::new(ZeroEmbedder::new(self.embedding_dim))),
             EmbeddingProvider::Gemini => self.load_gemini(),
             EmbeddingProvider::EmbeddingGemma => self.load_embeddinggemma().await,
-            EmbeddingProvider::Alibaba | EmbeddingProvider::OpenAiCompatible => self.load_openai(),
+            EmbeddingProvider::OpenAi
+            | EmbeddingProvider::OpenRouter
+            | EmbeddingProvider::Alibaba
+            | EmbeddingProvider::OpenAiCompatible => self.load_openai(),
         }
     }
 
-    /// An OpenAI-compatible embedder. Unlike the keyless Gemini default, a
-    /// missing key FILE is a load error (degraded start, or a refused boot
-    /// under `ESCUREL_EMBEDDER_REQUIRED`): this provider is chosen on
-    /// purpose, and silently embedding zeros would hide that it is broken.
+    /// An OpenAI-compatible embedder (`openai`, `openrouter`, `alibaba`, or
+    /// `openai-compatible`). Unlike the keyless Gemini default, a missing key
+    /// is a load error (degraded start, or a refused boot under
+    /// `ESCUREL_EMBEDDER_REQUIRED`): this provider is chosen on purpose, and
+    /// silently embedding zeros would hide that it is broken.
     #[cfg(feature = "openai-embeddings")]
     fn load_openai(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
-        let alibaba = self.embedding_provider == EmbeddingProvider::Alibaba;
+        use escurel_embed::OpenAiEmbedder;
+        use secrecy::ExposeSecret as _;
+
+        struct OpenAiPresetSpec<'a> {
+            default_base_url: Option<&'a str>,
+            default_model: Option<&'a str>,
+            default_batch: usize,
+            env_key: Option<&'a secrecy::SecretString>,
+            missing_key_var: &'static str,
+        }
+
+        let spec = match self.embedding_provider {
+            EmbeddingProvider::OpenAi => OpenAiPresetSpec {
+                default_base_url: Some(OpenAiEmbedder::OPENAI_BASE_URL),
+                default_model: Some(OpenAiEmbedder::OPENAI_DEFAULT_MODEL),
+                default_batch: 16,
+                env_key: self.embedding_openai_api_key.as_ref(),
+                missing_key_var: "ESCUREL_OPENAI_API_KEY / OPENAI_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            },
+            EmbeddingProvider::OpenRouter => OpenAiPresetSpec {
+                default_base_url: Some(OpenAiEmbedder::OPENROUTER_BASE_URL),
+                default_model: Some(OpenAiEmbedder::OPENROUTER_DEFAULT_MODEL),
+                default_batch: 16,
+                env_key: self.embedding_openrouter_api_key.as_ref(),
+                missing_key_var: "ESCUREL_OPENROUTER_API_KEY / OPENROUTER_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            },
+            EmbeddingProvider::Alibaba => OpenAiPresetSpec {
+                default_base_url: Some(OpenAiEmbedder::ALIBABA_BASE_URL),
+                default_model: Some(OpenAiEmbedder::ALIBABA_DEFAULT_MODEL),
+                default_batch: 10,
+                env_key: None,
+                missing_key_var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            },
+            EmbeddingProvider::OpenAiCompatible => OpenAiPresetSpec {
+                default_base_url: None,
+                default_model: None,
+                default_batch: 16,
+                env_key: None,
+                missing_key_var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            },
+            EmbeddingProvider::Zero
+            | EmbeddingProvider::Gemini
+            | EmbeddingProvider::EmbeddingGemma => unreachable!(),
+        };
+
         let provider = self.embedding_provider.name();
         let missing = |var: &'static str| ConfigError::MissingEmbedderField { provider, var };
         let base_url = self
             .embedding_openai_base_url
             .clone()
-            .or_else(|| {
-                alibaba.then(|| "https://dashscope.aliyuncs.com/compatible-mode/v1".to_owned())
-            })
+            .or_else(|| spec.default_base_url.map(str::to_owned))
             .ok_or_else(|| missing("ESCUREL_EMBEDDING_OPENAI_BASE_URL"))?;
         let model = self
             .embedding_model
             .clone()
             .filter(|m| !m.trim().is_empty())
-            .or_else(|| alibaba.then(|| "text-embedding-v4".to_owned()))
+            .or_else(|| spec.default_model.map(str::to_owned))
             .ok_or_else(|| missing("ESCUREL_EMBEDDING_MODEL"))?;
-        let path = self
-            .embedding_openai_api_key_file
-            .as_deref()
-            .ok_or_else(|| missing("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE"))?;
+        // Key file always takes precedence if set; otherwise presets may use
+        // their configured env-var key.
+        let (key_str, key_source_var) = match self.embedding_openai_api_key_file.as_deref() {
+            Some(path) => {
+                // The error names the path, never the content.
+                let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::InvalidValue {
+                    var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+                    value: format!("{path} ({})", e.kind()),
+                    reason: "cannot read the API key file",
+                })?;
+                (raw, "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE")
+            }
+            None => {
+                let secret = spec.env_key.ok_or_else(|| missing(spec.missing_key_var))?;
+                (secret.expose_secret().to_owned(), spec.missing_key_var)
+            }
+        };
+        let key = key_str.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err(ConfigError::InvalidValue {
+                var: key_source_var,
+                value: self
+                    .embedding_openai_api_key_file
+                    .clone()
+                    .unwrap_or_else(|| "<redacted>".to_owned()),
+                reason: "the API key is empty or holds whitespace",
+            });
+        }
+
         // The identity names the endpoint for a generic provider: the same
         // model name at two hosts is not promised to be the same model.
-        let label = if alibaba {
-            provider.to_owned()
-        } else {
+        let label = if self.embedding_provider == EmbeddingProvider::OpenAiCompatible {
             let host = reqwest::Url::parse(base_url.trim())
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_default();
             format!("{provider}@{host}")
+        } else {
+            provider.to_owned()
         };
-        let invalid = |reason: &'static str, value: String| ConfigError::InvalidValue {
-            var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
-            value,
-            reason,
-        };
-        // The error names the path, never the content.
-        let key = std::fs::read_to_string(path).map_err(|e| {
-            invalid(
-                "cannot read the API key file",
-                format!("{path} ({})", e.kind()),
-            )
-        })?;
-        let key = key.trim();
-        if key.is_empty() || key.contains(char::is_whitespace) {
-            return Err(invalid(
-                "the API key file is empty or holds more than one token",
-                path.to_owned(),
-            ));
-        }
-        let e =
-            escurel_embed::OpenAiEmbedder::new(label, &base_url, key, model, self.embedding_dim)
-                .map_err(|e| ConfigError::InvalidValue {
-                    var: "ESCUREL_EMBEDDING_OPENAI_BASE_URL",
-                    value: e.to_string(),
-                    reason: "cannot build the OpenAI-compatible embedder",
-                })?
-                .with_max_batch(self.embedding_openai_batch.unwrap_or(if alibaba {
-                    10
-                } else {
-                    16
-                }))
-                .with_send_dimensions(self.embedding_openai_send_dimensions);
+        let e = OpenAiEmbedder::new(label, &base_url, key, model, self.embedding_dim)
+            .map_err(|e| ConfigError::InvalidValue {
+                var: "ESCUREL_EMBEDDING_OPENAI_BASE_URL",
+                value: e.to_string(),
+                reason: "cannot build the OpenAI-compatible embedder",
+            })?
+            .with_max_batch(self.embedding_openai_batch.unwrap_or(spec.default_batch))
+            .with_send_dimensions(self.embedding_openai_send_dimensions);
         Ok(Arc::new(e))
     }
 

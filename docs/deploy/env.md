@@ -145,12 +145,14 @@ escurel-server.
 | `ESCUREL_AUTH_OKTA_GROUP_MAP_FILE` | — | `okta`: a JSON object, Okta group id → escurel group |
 | `ESCUREL_AUTH_OKTA_INCLUDE_APP_GROUPS` | false | `okta`: `true` lets the prefix rule read `APP_GROUP`s (groups an app such as an AD import names) as well as `OKTA_GROUP`s; `BUILT_IN` groups never count. The map file counts any group it names |
 | `ESCUREL_AUTH_BRIDGE_CHAT_SKILL` | chat | the only `label_skill` a bridge token may `capture_event` under (= the bridge's `ESCUREL_BRIDGE_CHAT_SKILL`). A bridge token may call only `whoami`, `update_page` (create-if-absent of a `chat: {page_bound: true}` instance), `append_message` (`role: user`, page-bound groups), `list_messages` (page-bound groups), `capture_event` (this label) and `ingest_upload`; everything else is `-32003`, and `/ingest`, `/blob` and `/ws` answer `403` |
-| `ESCUREL_EMBEDDING_PROVIDER` | gemini | `zero`, `gemini`, `alibaba`, `openai-compatible`, or `embeddinggemma` (a candle BERT-family sentence-transformer; ONLY in a binary built with `--features embeddinggemma`: the default build and the image refuse to boot with it). `gemini` with no key falls back to zero; `alibaba`/`openai-compatible` without a key file is a load failure. `hetzner` is refused: it serves no embeddings. Changing the provider or model re-embeds the corpus at the next boot |
-| `ESCUREL_EMBEDDING_OPENAI_BASE_URL` | alibaba: https://dashscope.aliyuncs.com/compatible-mode/v1 | `…/v1` base of the OpenAI-compatible embeddings endpoint (`alibaba`, `openai-compatible`); https, or plain http to loopback only |
-| `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | — (required) | file holding the embeddings API key (a mounted secret); the key itself is never an env var |
+| `ESCUREL_EMBEDDING_PROVIDER` | gemini | `zero`, `gemini`, `openai`, `openrouter`, `alibaba`, `openai-compatible`, or `embeddinggemma` (a candle BERT-family sentence-transformer; ONLY in a binary built with `--features embeddinggemma`: the default build and the image refuse to boot with it). `gemini` with no key falls back to zero; `openai`, `openrouter`, `alibaba`, and `openai-compatible` without a key are a load failure. `hetzner` is refused: it serves no embeddings. Changing the provider or model re-embeds the corpus at the next boot |
+| `ESCUREL_EMBEDDING_OPENAI_BASE_URL` | openai: https://api.openai.com/v1; openrouter: https://openrouter.ai/api/v1; alibaba: https://dashscope.aliyuncs.com/compatible-mode/v1 | `…/v1` base of the OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, `alibaba`, `openai-compatible`); https, or plain http to literal loopback (`127.0.0.1` / `[::1]`) only |
+| `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | — (required for alibaba/openai-compatible; optional precedence override for openai/openrouter) | file holding the embeddings API key (a mounted secret); takes precedence over `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` and `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` when set |
+| `ESCUREL_OPENAI_API_KEY` | — | OpenAI API key for `ESCUREL_EMBEDDING_PROVIDER=openai` (also reads `OPENAI_API_KEY`; overridden by `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` if set) |
+| `ESCUREL_OPENROUTER_API_KEY` | — | OpenRouter API key for `ESCUREL_EMBEDDING_PROVIDER=openrouter` (also reads `OPENROUTER_API_KEY`; overridden by `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` if set) |
 | `ESCUREL_EMBEDDING_OPENAI_BATCH` | alibaba 10, else 16 | texts per `/embeddings` request |
 | `ESCUREL_EMBEDDING_OPENAI_SEND_DIMENSIONS` | true | send `dimensions` (= `ESCUREL_EMBEDDING_DIM`); turn off for a model that rejects it — the returned length is checked either way |
-| `ESCUREL_EMBEDDING_MODEL` | provider default | model id (alibaba default: `text-embedding-v4`; candle default: `BAAI/bge-base-en-v1.5`, a BERT sentence-transformer — the candle backend has no Gemma3 path yet, see #299) |
+| `ESCUREL_EMBEDDING_MODEL` | provider default | model id (openai default: `text-embedding-3-small`; openrouter default: `openai/text-embedding-3-small`; alibaba default: `text-embedding-v4`; candle default: `BAAI/bge-base-en-v1.5`, a BERT sentence-transformer — the candle backend has no Gemma3 path yet, see #299) |
 | `ESCUREL_EMBEDDING_DEVICE` | cpu | candle device (informational; CPU only today) |
 | `ESCUREL_EMBEDDING_DIM` | 768 | vector dimension |
 | `ESCUREL_EMBEDDER_REQUIRED` | false | when `true`, a failed real-embedder load aborts boot instead of silently degrading to zero-vector (FTS-only) retrieval (#299) |
@@ -242,7 +244,7 @@ read by several binaries.
 
 | var | default | meaning |
 |---|---|---|
-| `ESCUREL_GEMINI_API_KEY` | — | Gemini API key (provider=gemini; unset → zero fallback) |
+| `ESCUREL_GEMINI_API_KEY` | — | Gemini API key (provider=gemini; falls back to `GEMINI_API_KEY` on server/loader; unset → zero fallback) |
 
 ## Runner
 
