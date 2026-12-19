@@ -27,8 +27,7 @@ CREATE TABLE chat_messages (
 CREATE INDEX chat_group_ts ON chat_messages (chat_group_id, ts DESC);
 CREATE INDEX chat_msg_id   ON chat_messages (msg_id);
 
--- No HNSW here either, for the reason in `0001_b_tables.sql` (#431).
--- Similarity queries scan; they must still filter `WHERE dense_vec IS NOT
--- NULL` so the non-embedded rows don't leak into the result, exactly as they
--- did when the index existed. `Migrator::ensure_vector_index` recreates it
--- when ESCUREL_INDEX_HNSW is set.
+-- The DuckIR vector index (`duckir_chat_vec`, `USING DUCKIR_VSS`) is managed
+-- by `Migrator::ensure_vector_index` (`ESCUREL_INDEX_VECTOR=duckir|none`,
+-- default `duckir`). Similarity queries still filter `WHERE dense_vec IS NOT
+-- NULL` so non-embedded rows never leak into results.

@@ -43,7 +43,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # the ~2–3 min cold C++ amalgamation compile. Any project that builds
 # these crates MUST set that env var (there is no bundled fallback);
 # see docs/notes/discovered/2026-06-20-duckdb-download-instead-of-build.md.
-duckdb = { version = "1", default-features = false }
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 anyhow = "1"
 # Lock-free hot-swap cell backing `snapshot::IndexerHandle` — request
 # paths `load` the current `Arc<Indexer>` while a snapshot adoption

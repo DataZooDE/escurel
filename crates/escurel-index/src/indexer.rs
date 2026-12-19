@@ -1866,14 +1866,10 @@ impl Indexer {
         Ok(())
     }
 
-    /// Bring the HNSW vector indexes in line with `ESCUREL_INDEX_HNSW` —
-    /// rebuilding them when it is set, dropping them when it is not.
+    /// Bring the DuckIR vector indexes in line with `ESCUREL_INDEX_VECTOR` —
+    /// creating them by default, or dropping them when set to `none`.
     ///
-    /// Vector search stays *correct* either way: `search_with` ranks by
-    /// `array_cosine_distance`, which the index only ever accelerated. Since
-    /// #431 it does not even do that measurably (every search carries a
-    /// filter), while it does hang the writer after ~192 page writes — so the
-    /// default is no index at all. See [`Migrator::ensure_vector_index`].
+    /// See [`Migrator::ensure_vector_index`].
     pub async fn reindex_vectors(&self) -> Result<(), IndexerError> {
         let conn = self.conn.lock().await;
         conn.execute_batch(Migrator::vector_index_ddl())?;
@@ -1952,8 +1948,8 @@ impl Indexer {
             )));
         }
 
-        // Per-row HNSW maintenance is slow; drop the index, bulk-insert, rebuild.
-        conn.execute_batch("DROP INDEX IF EXISTS hnsw_blocks_vec;")?;
+        // Per-row vector-index maintenance is slow during bulk loads; drop, insert, rebuild.
+        conn.execute_batch("DROP INDEX IF EXISTS duckir_blocks_vec;")?;
         let tx = conn.transaction()?;
         match on_collision {
             OnCollision::Replace => {
@@ -2032,8 +2028,8 @@ impl Indexer {
         }
         let snapshot_id: i64 = {
             let mut conn = self.conn.lock().await;
-            // Per-row HNSW maintenance is slow; drop, bulk-insert, rebuild.
-            conn.execute_batch("DROP INDEX IF EXISTS hnsw_blocks_vec;")?;
+            // Per-row vector-index maintenance is slow during bulk loads; drop, insert, rebuild.
+            conn.execute_batch("DROP INDEX IF EXISTS duckir_blocks_vec;")?;
             let tx = conn.transaction()?;
             // Read the snapshot id INSIDE the copy transaction: DuckLake
             // gives snapshot-consistent reads per transaction, so this id

@@ -105,14 +105,12 @@ impl IndexStore for SingleFileStore {
                 source,
             },
         )?;
-        // `vss`/`fts` + the HNSW-persistence flag are per-connection session
-        // state, so load them on EVERY boot — not only when the DB is fresh.
-        // The schema DDL (`up`) is one-time, but a restart against an existing
-        // DB still needs these on this write connection, or modifying the
-        // HNSW-indexed `blocks` table fails ("unknown index type 'HNSW'").
-        // `INSTALL` is idempotent.
+        // `duckir`/`fts` are per-connection session state, so load them on EVERY
+        // boot — not only when the DB is fresh. The schema DDL (`up`) is
+        // one-time, but a restart against an existing DB still needs these on
+        // this write connection, or modifying the `DUCKIR_VSS`-indexed `blocks`
+        // table fails. `INSTALL` is idempotent.
         Migrator::load_extensions(&conn)?;
-        Migrator::enable_hnsw_persistence(&conn)?;
         // Baked anofox extensions (ESCUREL_INDEX_EXTENSIONS) — per-connection
         // session state like vss/fts, so load on EVERY boot. Unset ⇒ no-op.
         Migrator::load_baked_extensions(&conn)?;
@@ -181,11 +179,9 @@ impl IndexStore for SingleFileStore {
         // Provenance-graph VIEW (ADR-0010): ensure on EVERY boot (CREATE OR
         // REPLACE), after pages/links exist. A derived read surface.
         Migrator::ensure_provenance_graph(&conn)?;
-        // Vector index: present only when ESCUREL_INDEX_HNSW asks for it, and
-        // DROPPED here otherwise — a tenant DB provisioned while the HNSW
-        // index still existed carries one, and carrying one is what killed the
-        // writer after ~192 page writes (#431). Both directions on every boot,
-        // like the `ensure_*` above.
+        // Vector index: DuckIR (`duckir_blocks_vec`, `duckir_chat_vec`) is
+        // enabled by default (`ESCUREL_INDEX_VECTOR=duckir`), and dropped when
+        // `ESCUREL_INDEX_VECTOR=none` is set. Both directions on every boot.
         Migrator::ensure_vector_index(&conn)?;
 
         // The CRDT backend MUST share the SAME DuckDB instance as the indexer.
@@ -203,7 +199,6 @@ impl IndexStore for SingleFileStore {
                 source,
             })?;
         Migrator::load_extensions(&crdt_conn)?;
-        Migrator::enable_hnsw_persistence(&crdt_conn)?;
         Migrator::load_baked_extensions(&crdt_conn)?;
 
         // Build the indexer, then attach the retrieval stages via the

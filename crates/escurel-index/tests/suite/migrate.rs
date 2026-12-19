@@ -121,29 +121,30 @@ fn pages_skill_at_composite_index_exists() {
     );
 }
 
-/// #431: a fresh database carries NO vector index, and nearest-neighbour
-/// search works anyway.
-///
-/// The `vss` HNSW index hangs the writer after ~192 delete+insert cycles and
-/// segfaults if rebuilt, and it bought no measurable latency because every
-/// search carries a filter. `search_with` ranks by `array_cosine_distance`,
-/// which needs no index — so the query below is the real one, unchanged.
+/// A fresh database builds the DuckIR (`DUCKIR_VSS`) vector indexes by default
+/// (and no legacy `vss` HNSW indexes), and nearest-neighbour search works.
 #[test]
-fn nearest_neighbour_works_and_no_hnsw_index_is_built() {
+fn nearest_neighbour_works_with_default_duckir_index() {
     let (conn, _dir) = fresh_db();
     Migrator::up(&conn).expect("schema migration succeeds");
     Migrator::ensure_vector_index(&conn).expect("vector-index DDL runs");
 
     assert!(
+        index_exists(&conn, "duckir_blocks_vec"),
+        "DuckIR index on blocks must be built by default",
+    );
+    assert!(
+        index_exists(&conn, "duckir_chat_vec"),
+        "DuckIR index on chat_messages must be built by default",
+    );
+    assert!(
         !index_exists(&conn, "hnsw_blocks_vec"),
-        "no HNSW index by default (#431) — it is what took the writer down",
+        "legacy vss HNSW index must not be created",
     );
     assert!(
         !index_exists(&conn, "hnsw_chat_vec"),
-        "the chat index goes the same way, for the same reason",
+        "legacy vss HNSW chat index must not be created",
     );
-    // Premise: `index_exists` can see an index that IS there, or the two
-    // assertions above would pass against a helper that always says no.
     assert!(
         index_exists(&conn, "blocks_page"),
         "control: the ordinary b-tree index on blocks.page_id is present",
@@ -166,34 +167,40 @@ fn nearest_neighbour_works_and_no_hnsw_index_is_built() {
     );
     let nearest: String = conn
         .query_row(&sql, [], |row| row.get(0))
-        .expect("nearest neighbour query succeeds without an index");
+        .expect("nearest neighbour query succeeds with DuckIR index");
     assert_eq!(nearest, "p1:b1", "nearest neighbour of `zero` is itself");
 }
 
-/// …and the flag still builds one, so the day `vss` is fixed we can measure it
-/// again rather than reconstruct the DDL from a git log. Driven through
-/// `set_vector_index` rather than the env var: `set_var` is `unsafe`, and this
-/// workspace forbids `unsafe` — which is also why the env read lives in one
-/// place instead of being threaded through every caller.
+/// …and the DuckIR vector index can be toggled off and back on cleanly via
+/// `set_vector_index`. Driven through `set_vector_index` rather than the env
+/// var: `set_var` is `unsafe`, and this workspace forbids `unsafe`.
 #[test]
-fn the_hnsw_index_can_be_switched_back_on() {
+fn the_duckir_index_can_be_toggled_off_and_on() {
     let (conn, _dir) = fresh_db();
     Migrator::up(&conn).expect("schema migration succeeds");
-    Migrator::enable_hnsw_persistence(&conn).expect("experimental persistence");
-
-    Migrator::set_vector_index(&conn, true).expect("the CREATE path still works");
-
     assert!(
-        index_exists(&conn, "hnsw_blocks_vec"),
-        "ESCUREL_INDEX_HNSW=on must build the index",
+        index_exists(&conn, "duckir_blocks_vec"),
+        "DuckIR blocks index is present by default",
     );
 
-    // And back off again, on the same database — the DDL runs both ways, which
-    // is how a tenant provisioned with an index loses it on the next boot.
-    Migrator::set_vector_index(&conn, false).expect("the DROP path still works");
+    Migrator::set_vector_index(&conn, false).expect("the DROP path works");
     assert!(
-        !index_exists(&conn, "hnsw_blocks_vec"),
-        "unset must drop the index again, not leave it standing",
+        !index_exists(&conn, "duckir_blocks_vec"),
+        "set_vector_index(false) must drop the DuckIR blocks index",
+    );
+    assert!(
+        !index_exists(&conn, "duckir_chat_vec"),
+        "set_vector_index(false) must drop the DuckIR chat index",
+    );
+
+    Migrator::set_vector_index(&conn, true).expect("the CREATE path works");
+    assert!(
+        index_exists(&conn, "duckir_blocks_vec"),
+        "set_vector_index(true) must build the DuckIR blocks index",
+    );
+    assert!(
+        index_exists(&conn, "duckir_chat_vec"),
+        "set_vector_index(true) must build the DuckIR chat index",
     );
 }
 

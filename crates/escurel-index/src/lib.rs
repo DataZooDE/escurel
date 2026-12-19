@@ -108,7 +108,7 @@ pub use relation_guard::{RELATION_IN_USE, RELATION_REFERRER_LIMIT, Referrer, Rel
 pub use retrieval::RetrievalConfig;
 pub use run_transcripts::StoredTranscript;
 pub use schema::Migrator;
-pub use search::{Granularity, SearchHit};
+pub use search::{Granularity, RetrievalMode, SearchHit, SearchResult};
 pub use search_visibility::{ExactScope, SearchSetting};
 pub use skill_pages::SkillWritePolicy;
 pub use snapshot::{

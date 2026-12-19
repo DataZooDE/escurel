@@ -44,7 +44,7 @@ const EMBED_TEXT_SQL: &str =
     "CASE WHEN b.context IS NULL THEN b.body ELSE b.context || chr(10) || b.body END";
 /// A row whose vector is absent or all zeros (a degraded write).
 const ZERO_VECTOR_SQL: &str = "(b.dense_vec IS NULL OR \
-     list_max(list_transform(b.dense_vec::FLOAT[], x -> abs(x))) = 0)";
+     list_max(list_transform(b.dense_vec::FLOAT[], lambda x: abs(x))) = 0)";
 
 /// What a reconcile did.
 #[derive(Debug, Clone, PartialEq, Eq)]
