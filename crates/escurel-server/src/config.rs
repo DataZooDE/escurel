@@ -49,7 +49,6 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::config_probe::DependencyProbe;
-use crate::server::install_telemetry;
 use crate::snapshot_refresh::SharedAttaches;
 use crate::{EmbedderFactory, ServerConfig, serve};
 
@@ -376,6 +375,8 @@ pub enum ConfigError {
         provider: &'static str,
         var: &'static str,
     },
+    #[error("local server lock {path} held: {detail}")]
+    LocalLockHeld { path: String, detail: String },
     #[error("creating data dir {path} (ESCUREL_SERVER_DATA_DIR / HOME): {source}")]
     DataDir {
         path: String,
@@ -497,16 +498,35 @@ struct TomlConfig {
     observability: TomlObservability,
     #[serde(default)]
     ingest: TomlIngest,
+    #[serde(default)]
+    workspaces: std::collections::BTreeMap<String, TomlWorkspace>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct TomlServer {
+    mode: Option<String>,
+    log_format: Option<String>,
     data_dir: Option<String>,
+    #[serde(alias = "listen")]
     listen_http: Option<String>,
     tenant: Option<String>,
+    default_workspace: Option<String>,
     version: Option<String>,
     env: Option<String>,
     rebuild_index_on_boot: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlWorkspace {
+    pack: Option<String>,
+    seed_dir: Option<String>,
+    sync: Option<TomlWorkspaceSync>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlWorkspaceSync {
+    kind: Option<String>,
+    path: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -523,6 +543,7 @@ struct TomlAuth {
     identities_claim: Option<String>,
     jwks_refresh_secs: Option<u64>,
     jwks_uri: Option<String>,
+    local_token_file: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -853,6 +874,12 @@ pub const MIRROR_HOLD_STEPS: [&str; 13] = [
 /// Resolved, validated configuration for the server binary.
 #[derive(Debug, Clone)]
 pub struct EscurelConfig {
+    pub mode: crate::local_mode::ServerMode,
+    pub log_format: crate::local_mode::LogFormat,
+    pub local_token_file: Option<PathBuf>,
+    pub default_workspace: Option<String>,
+    pub workspaces: Vec<crate::local_mode::WorkspaceConfig>,
+    pub fts_refresh: Option<std::time::Duration>,
     pub version: String,
     pub env: String,
     pub data_dir: PathBuf,
@@ -1269,6 +1296,47 @@ impl EscurelConfig {
                 .unwrap_or_else(|| default.to_owned())
         };
 
+        let mode_raw = pick("ESCUREL_MODE", toml_cfg.server.mode, "server");
+        let mode = crate::local_mode::ServerMode::parse(&mode_raw).map_err(|reason| {
+            ConfigError::InvalidValue {
+                var: "ESCUREL_MODE",
+                value: mode_raw.clone(),
+                reason,
+            }
+        })?;
+        let log_format_raw = pick("ESCUREL_LOG_FORMAT", toml_cfg.server.log_format, "auto");
+        let log_format =
+            crate::local_mode::LogFormat::parse(&log_format_raw).map_err(|reason| {
+                ConfigError::InvalidValue {
+                    var: "ESCUREL_LOG_FORMAT",
+                    value: log_format_raw.clone(),
+                    reason,
+                }
+            })?;
+
+        let local_token_file = env
+            .get("ESCUREL_LOCAL_TOKEN_FILE")
+            .filter(|s| !s.trim().is_empty())
+            .or(toml_cfg.auth.local_token_file)
+            .map(|p| crate::local_mode::expand_tilde(&p, env));
+
+        if mode == crate::local_mode::ServerMode::Server {
+            if !toml_cfg.workspaces.is_empty() || toml_cfg.server.default_workspace.is_some() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MODE",
+                    value: "server".to_owned(),
+                    reason: "multi-workspace `[workspaces.*]` config is only permitted when ESCUREL_MODE=local",
+                });
+            }
+            if let Some(tok_path) = local_token_file.as_ref() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_LOCAL_TOKEN_FILE",
+                    value: tok_path.display().to_string(),
+                    reason: "local bearer token file is only supported when ESCUREL_MODE=local",
+                });
+            }
+        }
+
         let version = env
             .get("VERSION")
             .or_else(|| env.get("ESCUREL_VERSION"))
@@ -1280,11 +1348,17 @@ impl EscurelConfig {
             .or(toml_cfg.server.env)
             .unwrap_or_else(|| "dev".to_owned());
 
-        let data_dir = PathBuf::from(pick(
-            "ESCUREL_SERVER_DATA_DIR",
-            toml_cfg.server.data_dir,
-            "/data",
-        ));
+        let data_dir = match env
+            .get("ESCUREL_SERVER_DATA_DIR")
+            .filter(|s| !s.trim().is_empty())
+            .or(toml_cfg.server.data_dir)
+        {
+            Some(p) => crate::local_mode::expand_tilde(&p, env),
+            None => match mode {
+                crate::local_mode::ServerMode::Server => PathBuf::from("/data"),
+                crate::local_mode::ServerMode::Local => crate::local_mode::default_data_dir(env),
+            },
+        };
         // Optional static demo bundle served at `/`. Empty / unset →
         // no static serving (the gateway stays bare-API).
         let demo_dir = env
@@ -1320,17 +1394,24 @@ impl EscurelConfig {
         let operation_slug_secret = env
             .get("ESCUREL_OPERATION_SLUG_SECRET")
             .filter(|s| !s.trim().is_empty());
-        // Dedicated Prometheus `/metrics` listener. Default
-        // `0.0.0.0:9090`; an explicitly-empty value disables scraping.
-        let metrics_listen_raw = pick(
-            "ESCUREL_OBSERVABILITY_METRICS_LISTEN",
-            toml_cfg.observability.metrics_listen,
-            "0.0.0.0:9090",
-        );
-        let metrics_listen = if metrics_listen_raw.trim().is_empty() {
-            None
-        } else {
-            Some(metrics_listen_raw)
+        // Dedicated Prometheus `/metrics` listener. Default `0.0.0.0:9090` in
+        // server mode; disabled (`None`) by default in local mode unless
+        // explicitly set non-empty.
+        let metrics_listen = match env
+            .get("ESCUREL_OBSERVABILITY_METRICS_LISTEN")
+            .or(toml_cfg.observability.metrics_listen)
+        {
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw)
+                }
+            }
+            None => match mode {
+                crate::local_mode::ServerMode::Server => Some("0.0.0.0:9090".to_owned()),
+                crate::local_mode::ServerMode::Local => None,
+            },
         };
         // Derived-index boot policy. `if-missing` (default) reuses an existing
         // DuckDB; `always` drops it and rebuilds from the LaneStore (the
@@ -1351,12 +1432,103 @@ impl EscurelConfig {
                 });
             }
         };
+        let default_listen = match mode {
+            crate::local_mode::ServerMode::Server => "0.0.0.0:8080",
+            crate::local_mode::ServerMode::Local => crate::local_mode::DEFAULT_LOCAL_LISTEN_HTTP,
+        };
         let listen_http = pick(
             "ESCUREL_SERVER_LISTEN_HTTP",
             toml_cfg.server.listen_http,
-            "0.0.0.0:8080",
+            default_listen,
         );
         let tenant = pick("ESCUREL_TENANT", toml_cfg.server.tenant, "default");
+
+        let fts_refresh = fts_refresh_with_default(
+            env.get("ESCUREL_FTS_REFRESH_SECS"),
+            match mode {
+                crate::local_mode::ServerMode::Server => DEFAULT_FTS_REFRESH_SECS,
+                crate::local_mode::ServerMode::Local => {
+                    crate::local_mode::DEFAULT_LOCAL_FTS_REFRESH_SECS
+                }
+            },
+        )?;
+
+        let (default_workspace, workspaces) = if mode == crate::local_mode::ServerMode::Local {
+            let mut parsed = Vec::new();
+            for (name, ws) in &toml_cfg.workspaces {
+                escurel_admin::validate_tenant_id(name).map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_TENANT",
+                    value: name.clone(),
+                    reason: "invalid workspace name (must be lowercase ascii / digit / '-' / '_', 1-64 chars)",
+                })?;
+                let sync_kind = ws.sync.as_ref().and_then(|s| s.kind.clone());
+                let sync_path = ws
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| crate::local_mode::expand_tilde(p, env));
+                if let Some(sp) = sync_path.as_ref() {
+                    let ws_db_dir = data_dir.join("workspaces").join(name);
+                    if crate::local_mode::paths_overlap(&data_dir, sp)
+                        || crate::local_mode::paths_overlap(&ws_db_dir, sp)
+                    {
+                        return Err(ConfigError::InvalidValue {
+                            var: "ESCUREL_SERVER_DATA_DIR",
+                            value: format!(
+                                "data_dir={}, sync_dir={}",
+                                data_dir.display(),
+                                sp.display()
+                            ),
+                            reason: "OS-local data_dir (holding escurel.duckdb) must never overlap a synced folder",
+                        });
+                    }
+                }
+                parsed.push(crate::local_mode::WorkspaceConfig {
+                    name: name.clone(),
+                    pack: ws.pack.clone(),
+                    seed_dir: ws
+                        .seed_dir
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| crate::local_mode::expand_tilde(p, env)),
+                    sync_kind,
+                    sync_path,
+                });
+            }
+            if parsed.is_empty() {
+                let name = toml_cfg
+                    .server
+                    .default_workspace
+                    .clone()
+                    .unwrap_or_else(|| tenant.clone());
+                parsed.push(crate::local_mode::WorkspaceConfig {
+                    name: name.clone(),
+                    pack: None,
+                    seed_dir: None,
+                    sync_kind: None,
+                    sync_path: None,
+                });
+                (Some(name), parsed)
+            } else {
+                let dw = match toml_cfg.server.default_workspace {
+                    Some(dw) => {
+                        if !parsed.iter().any(|w| w.name == dw) {
+                            return Err(ConfigError::InvalidValue {
+                                var: "ESCUREL_CONFIG",
+                                value: dw,
+                                reason: "default_workspace does not match any `[workspaces.<name>]` entry",
+                            });
+                        }
+                        dw
+                    }
+                    None => parsed[0].name.clone(),
+                };
+                (Some(dw), parsed)
+            }
+        } else {
+            (None, Vec::new())
+        };
 
         // --- storage ---
         let backend_str = pick("ESCUREL_STORAGE_BACKEND", toml_cfg.storage.backend, "fs");
@@ -2055,6 +2227,12 @@ impl EscurelConfig {
         };
 
         Ok(Self {
+            mode,
+            log_format,
+            local_token_file,
+            default_workspace,
+            workspaces,
+            fts_refresh,
             version,
             env: server_env,
             data_dir,
@@ -3104,6 +3282,8 @@ pub struct BootedServer {
     /// process lifetime: dropping it ends the catalog session and
     /// releases the advisory lock for a successor.
     pub writer_lease: Option<WriterLease>,
+    /// Single-instance advisory lock on `<data_dir>/server.lock` in `ESCUREL_MODE=local`.
+    pub local_lock: Option<crate::local_mode::LocalInstanceLock>,
 }
 
 /// The five backend handles `EscurelConfig::build`'s (index_backend,
@@ -3159,6 +3339,12 @@ impl EscurelConfig {
     /// data dir, DuckDB open/migrate failure, S3 / Gemini config that
     /// the build's features can't satisfy). Embedder *load* failure is
     /// recoverable and does not error here.
+    /// Whether this config emits structured JSON logs (vs pretty logs).
+    #[must_use]
+    pub fn resolve_json_logs(&self) -> bool {
+        self.log_format.resolve_json_logs(self.mode)
+    }
+
     pub async fn build(&self) -> Result<BootedServer, ConfigError> {
         // List cursors are signed. Unset, the key is random per process (a cursor does not survive a
         // restart and answers `invalid_cursor`); replicas of one deployment share it through this.
@@ -3182,8 +3368,13 @@ impl EscurelConfig {
         // this boot computes), so there's no reason it can't run
         // first. The guard is threaded through to `serve` at the end
         // of this fn instead of installed a second time there.
-        let telemetry_guard = install_telemetry(&self.version);
+        let telemetry_guard =
+            crate::server::install_telemetry_with_format(&self.version, self.resolve_json_logs());
         warn_if_cursor_key_unset();
+
+        if self.mode == crate::local_mode::ServerMode::Local {
+            return self.build_local(telemetry_guard).await;
+        }
 
         // 1. Data dir on the host volume (and the DuckDB home).
         self.ensure_data_dir()?;
@@ -3952,7 +4143,7 @@ impl EscurelConfig {
             run_transcript_retention: run_transcript_retention(
                 std::env::var("ESCUREL_RUN_TRANSCRIPT_RETENTION_DAYS").ok(),
             )?,
-            fts_refresh: fts_refresh(std::env::var("ESCUREL_FTS_REFRESH_SECS").ok())?,
+            fts_refresh: self.fts_refresh,
             shutdown_drain: match std::env::var("ESCUREL_SHUTDOWN_DRAIN_SECS") {
                 Ok(raw) if !raw.trim().is_empty() => std::time::Duration::from_secs(
                     raw.trim().parse::<u64>().ok().filter(|n| *n >= 1).ok_or(
@@ -4011,6 +4202,240 @@ impl EscurelConfig {
             refresh_handle,
             publish_handle,
             writer_lease: writer_lease_guard,
+            local_lock: None,
+        })
+    }
+
+    async fn build_local(
+        &self,
+        telemetry_guard: Option<escurel_obs::TelemetryGuard>,
+    ) -> Result<BootedServer, ConfigError> {
+        self.ensure_data_dir()?;
+
+        let ws_names: Vec<String> = self.workspaces.iter().map(|w| w.name.clone()).collect();
+        let lock_path = self.data_dir.join("server.lock");
+        let mut local_lock = crate::local_mode::LocalInstanceLock::acquire(
+            &lock_path,
+            &format!("http://{}", self.listen_http),
+            &ws_names,
+        )?;
+
+        let local_token = if self.auth.is_none() {
+            let default_tok = self.data_dir.join("token");
+            Some(Arc::new(
+                crate::local_mode::LocalBearerToken::load_or_generate(
+                    self.local_token_file.as_deref(),
+                    &default_tok,
+                )?,
+            ))
+        } else {
+            None
+        };
+
+        let embedder = Arc::new(self.build_embedder().await?);
+        let semantic_search = match self.embedding_provider {
+            EmbeddingProvider::Zero => false,
+            EmbeddingProvider::Gemini => self
+                .gemini_api_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty()),
+            _ => true,
+        };
+        let verifier = self.build_verifier();
+        let signer = self.build_signer()?;
+        let default_ws = self
+            .default_workspace
+            .clone()
+            .or_else(|| ws_names.first().cloned())
+            .unwrap_or_else(|| self.tenant.clone());
+
+        let mut ws_configs = std::collections::BTreeMap::new();
+        for ws in &self.workspaces {
+            escurel_admin::validate_tenant_id(&ws.name).map_err(|_| ConfigError::InvalidValue {
+                var: "ESCUREL_TENANT",
+                value: ws.name.clone(),
+                reason: "invalid workspace id (must be lowercase ascii / digit / '-' / '_', 1-64 chars)",
+            })?;
+
+            let ws_dir = self.data_dir.join("workspaces").join(&ws.name);
+            let mut db_builder = std::fs::DirBuilder::new();
+            db_builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db_builder.mode(0o700);
+            }
+            db_builder
+                .create(&ws_dir)
+                .map_err(|source| ConfigError::DataDir {
+                    path: ws_dir.display().to_string(),
+                    source,
+                })?;
+
+            let fs_store = FsStore::new(ws_dir.clone());
+            let _ = fs_store.sweep_orphan_temp_files(&ws.name);
+            let store: Arc<dyn LaneStore> = Arc::new(fs_store);
+
+            let attach_cfg = self.clone();
+            let ws_name_for_attach = ws.name.clone();
+            let attach: AttachRetrievalFn = Arc::new(move |base: Indexer| {
+                let cfg = attach_cfg.clone();
+                let ws_name = ws_name_for_attach.clone();
+                Box::pin(async move {
+                    let base = base
+                        .with_rows_query_timeout(cfg.rows_query_timeout)
+                        .with_sql_connect_timeout(cfg.sql_connect_timeout);
+                    base.set_credential_resolver(Arc::new(
+                        crate::credential_policy::ServerCredentialPolicy::new(
+                            cfg.egress.clone(),
+                            &ws_name,
+                        ),
+                    ));
+                    cfg.attach_retrieval(base).await
+                })
+            });
+
+            let seed_dir = resolve_workspace_seed_dir(ws, self.seed_dir.as_ref());
+            let single_file = SingleFileStore {
+                tenant_dir: ws_dir.clone(),
+                rebuild_on_boot: self.rebuild_index_on_boot == RebuildIndexOnBoot::Always,
+                store: Arc::clone(&store),
+                embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+                tenant: ws.name.clone(),
+                contextualize: self.ingest_contextualize,
+                attach_retrieval: Some(attach),
+                seed_dir,
+            };
+
+            let opened = crate::boot_progress::open_index(&single_file).await?;
+            let indexer = opened.indexer;
+            if indexer.legacy_quarantine().is_none()
+                && let Err(error) = reconcile_embedding_space(&indexer).await
+            {
+                if self.embedder_required {
+                    return Err(error.into());
+                }
+                embedder.degrade(self.embedding_dim);
+                tracing::error!(
+                    target: "escurel",
+                    workspace = %ws.name,
+                    %error,
+                    "re-embedding into the configured model failed; embedder is DEGRADED"
+                );
+            }
+            let crdt_conn = opened
+                .crdt_conn
+                .expect("SingleFileStore::open always returns a CRDT connection");
+            let crdt_backend: Arc<dyn CrdtBackend> =
+                Arc::new(DuckdbCrdtBackend::new(Arc::new(Mutex::new(crdt_conn))));
+
+            let indexer_handle = IndexerHandle::fixed(indexer);
+            let quota = Some(Arc::new(QuotaManager::new(QuotaConfig::defaults())));
+            let tenant_store = Arc::new(FsTenantStore::new(ws_dir.join("tenants")));
+            let tenant_suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let readiness = Arc::new(
+                DependencyProbe::new(Arc::clone(&store), Arc::clone(&embedder), ws.name.clone())
+                    .with_indexer(indexer_handle.clone())
+                    .with_semantic_search(semantic_search)
+                    .with_unauthenticated_exposed(false),
+            );
+
+            let ws_server_cfg = ServerConfig {
+                write_acl: self.write_acl,
+                skill_write_policy: self.skill_write_policy.clone(),
+                event_acl: crate::EventAclMode::from_env(),
+                role_tools: self
+                    .auth
+                    .as_ref()
+                    .map(|a| a.role_tools.clone())
+                    .unwrap_or_default(),
+                bridge_chat_skill: self.auth.as_ref().map_or_else(
+                    || escurel_types::bridge::DEFAULT_CHAT_SKILL.to_owned(),
+                    |a| a.bridge_chat_skill.clone(),
+                ),
+                toolcall_detail: crate::ToolcallDetailMode::from_env(),
+                autonomy_lint: crate::AutonomyLintMode::from_env(),
+                egress: self.egress.clone(),
+                listen: self.listen_http.clone(),
+                version: self.version.clone(),
+                readiness,
+                served_tenant: Some(ws.name.clone()),
+                indexer: Some(indexer_handle),
+                mirror: None,
+                mirror_sync: None,
+                mirror_directory: None,
+                verifier: verifier.clone(),
+                signer: signer.clone(),
+                bridge_mint: self.bridge_mint.clone(),
+                minted_run_sweep: None,
+                quota,
+                tenant_store: Some(tenant_store),
+                crdt_backend: Some(crdt_backend),
+                reader_mode: false,
+                lake: None,
+                snapshot_keep: self.snapshot_keep,
+                last_published_epoch: Arc::new(std::sync::Mutex::new(None)),
+                embedder_reload: Some(Arc::clone(&embedder)),
+                embedder_factory: Some(self.embedder_factory()),
+                tenant_suspended,
+                emit_edit_events: false,
+                run_progress_keep: crate::mcp::DEFAULT_RUN_PROGRESS_KEEP,
+                run_transcript_retention: None,
+                fts_refresh: self.fts_refresh,
+                shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
+                event_claim_boot_grace: crate::server::DEFAULT_EVENT_CLAIM_BOOT_GRACE,
+                demo_dir: self.demo_dir.clone(),
+                mcp_max_body_bytes: self.mcp_max_body_bytes,
+                mcp_tool_profile: self.mcp_tool_profile,
+                ingest_max_body_bytes: self.ingest_max_body_bytes,
+                webhook_url: self.webhook_url.clone(),
+                webhook_secret: self.webhook_secret.clone(),
+                schedule_webhook_secret: self.schedule_webhook_secret.clone(),
+                pack_secret: self.pack_secret.clone(),
+                operation_slug_secret: self.operation_slug_secret.clone(),
+                metrics_listen: None,
+            };
+            ws_configs.insert(ws.name.clone(), ws_server_cfg);
+        }
+
+        let local_serve_cfg = crate::local_mode::LocalServeConfig {
+            listen: self.listen_http.clone(),
+            version: self.version.clone(),
+            default_workspace: default_ws,
+            workspaces: ws_configs,
+            local_token,
+            fts_refresh: self.fts_refresh,
+            shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
+            mcp_max_body_bytes: self.mcp_max_body_bytes,
+            ingest_max_body_bytes: self.ingest_max_body_bytes,
+            metrics_listen: self.metrics_listen.clone(),
+            demo_dir: self.demo_dir.clone(),
+        };
+
+        let handle = crate::local_mode::serve_local(
+            local_serve_cfg,
+            telemetry_guard,
+            self.resolve_json_logs(),
+        )
+        .await
+        .map_err(|e| ConfigError::InvalidValue {
+            var: match &e {
+                crate::ServerError::MetricsBind { .. } => "ESCUREL_OBSERVABILITY_METRICS_LISTEN",
+                _ => "ESCUREL_SERVER_LISTEN_HTTP",
+            },
+            value: e.to_string(),
+            reason: "failed to bind / serve",
+        })?;
+
+        local_lock.update_url(&format!("http://{}", handle.local_addr))?;
+
+        Ok(BootedServer {
+            handle,
+            embedder,
+            refresh_handle: None,
+            publish_handle: None,
+            writer_lease: None,
+            local_lock: Some(local_lock),
         })
     }
 
@@ -5049,9 +5474,12 @@ fn run_transcript_retention(
 pub const DEFAULT_FTS_REFRESH_SECS: u64 = 30;
 
 /// `ESCUREL_FTS_REFRESH_SECS` (#868), as read: how often the BM25 index is rebuilt when pages
-/// changed since its last build; `0` = only at boot and rebuild (`None`), unset or blank is
-/// [`DEFAULT_FTS_REFRESH_SECS`], anything else refuses to start.
-fn fts_refresh(raw: Option<String>) -> Result<Option<std::time::Duration>, ConfigError> {
+/// changed since its last build; `0` = only at boot and rebuild (`None`), unset or blank uses
+/// `default_secs`, anything else refuses to start.
+fn fts_refresh_with_default(
+    raw: Option<String>,
+    default_secs: u64,
+) -> Result<Option<std::time::Duration>, ConfigError> {
     let secs = match raw {
         Some(raw) if !raw.trim().is_empty() => {
             raw.trim()
@@ -5062,9 +5490,44 @@ fn fts_refresh(raw: Option<String>) -> Result<Option<std::time::Duration>, Confi
                     reason: "expected a whole number of seconds (0 = only at boot and rebuild)",
                 })?
         }
-        _ => DEFAULT_FTS_REFRESH_SECS,
+        _ => default_secs,
     };
     Ok((secs > 0).then(|| std::time::Duration::from_secs(secs)))
+}
+
+fn resolve_workspace_seed_dir(
+    ws: &crate::local_mode::WorkspaceConfig,
+    global_seed: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = ws.seed_dir.as_ref() {
+        return Some(dir.clone());
+    }
+    if let Some(pack) = ws.pack.as_deref() {
+        let pack_path = std::path::Path::new(pack);
+        if pack_path.is_dir() {
+            return Some(pack_path.to_path_buf());
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let bundled = exe_dir.join("packs").join(pack);
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
+        }
+        if let Ok(mut cur) = std::env::current_dir() {
+            for _ in 0..5 {
+                let candidate = cur.join("examples").join(pack);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+                if !cur.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    global_seed.cloned()
 }
 
 /// Whether the listen address (`host:port`) only accepts connections from this machine.

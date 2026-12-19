@@ -763,7 +763,13 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         Command::Chat(ChatCmd::List(a)) => chat_list(client, a).await,
         Command::Session(c) => session_cmd(client, c).await,
         Command::Ingest(a) => ingest(client, a).await,
-        // Admin / Ui are dispatched in main before reaching here.
+        // Local lifecycle / Admin / Ui are dispatched in main before reaching here.
+        Command::Init(_)
+        | Command::Workspace(_)
+        | Command::Up(_)
+        | Command::Down(_)
+        | Command::Status
+        | Command::Doctor(_) => unreachable!("local lifecycle commands handled in main"),
         Command::Admin(_) => unreachable!("admin handled by admin::run"),
         Command::Workflow(_) => unreachable!("workflow handled by workflow::run"),
         Command::Ui => unreachable!("ui handled by escurel_tui::run"),

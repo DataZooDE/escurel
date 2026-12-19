@@ -106,7 +106,18 @@ pub(crate) async fn authenticate(
             let served = state.served_tenant.as_deref();
             enforce_auth(verifier, headers, served).await.map(Some)
         }
-        None => Ok(None),
+        None => match state.local_token.as_ref() {
+            Some(local_token) => {
+                let Some(token) = bearer_token(headers) else {
+                    return Err(auth_failure("missing Authorization: Bearer header"));
+                };
+                if !local_token.verify(&token) {
+                    return Err(auth_failure("invalid local bearer token"));
+                }
+                Ok(None)
+            }
+            None => Ok(None),
+        },
     }
 }
 

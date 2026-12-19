@@ -91,6 +91,39 @@ Three traps worth knowing up front:
   and you find out at boot: *"ESCUREL_STORAGE_BACKEND=… requires the `…`
   cargo feature; this binary was built without it."*
 
+### D. Multi-workspace local daemon (`ESCUREL_MODE=local` / `--local`)
+
+For a local personal or small-team multi-workspace setup (isolating
+multiple workspaces such as `personal` and `acme-team` on one machine
+while keeping `escurel.duckdb` strictly in OS-local app-data directories
+and out of any synced folder):
+
+```sh
+escurel init --workspace personal --provider zero --pack project-memory
+escurel workspace add acme-team --pack project-memory
+escurel up                 # spawns escurel-server --local --config <os-config>
+escurel status
+escurel doctor
+escurel --workspace acme-team skill list
+escurel down
+```
+
+In `ESCUREL_MODE=local` (or `escurel-server --local [--config <path>]`):
+- `listen_http` defaults to `127.0.0.1:8080`, `/metrics` is disabled by
+  default, `ESCUREL_FTS_REFRESH_SECS` defaults to `2`, and
+  `ESCUREL_LOG_FORMAT=auto` selects `pretty` logs (override with
+  `ESCUREL_LOG_FORMAT=json|pretty`).
+- When `ESCUREL_AUTH_OIDC_ISSUER` is unset, requests require the `0600`
+  local shared bearer token (`ESCUREL_LOCAL_TOKEN_FILE`, default
+  `<data_dir>/token`).
+- An exclusive advisory `<data_dir>/server.lock` prevents duplicate
+  daemon starts against the same data directory.
+- Named workspaces are mounted at `/w/<name>/mcp`, `/w/<name>/readyz`,
+  `/w/<name>/ingest/upload`, `/w/<name>/ingest`, `/w/<name>/blob/*`, and
+  `/w/<name>/ws`, with root `/mcp` aliasing `default_workspace`. Default
+  `ESCUREL_MODE=server` refuses multi-workspace configs and leaves `/w/*`
+  unmounted.
+
 ## The routes (once a gateway is up)
 
 | route | port | purpose |

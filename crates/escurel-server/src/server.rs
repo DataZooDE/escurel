@@ -474,7 +474,7 @@ pub enum ServerError {
 /// Handle to a running [`serve`]. Drops cleanly: callers signal
 /// shutdown via [`ServerHandle::shutdown`].
 /// How often the background sweep checks for idle sessions to evict.
-const EVICT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const EVICT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
@@ -505,6 +505,33 @@ impl std::fmt::Debug for ServerHandle {
 }
 
 impl ServerHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        local_addr: SocketAddr,
+        metrics_addr: Option<SocketAddr>,
+        shutdown_tx: oneshot::Sender<()>,
+        metrics_shutdown_tx: Option<oneshot::Sender<()>>,
+        evict_shutdown_tx: oneshot::Sender<()>,
+        join: JoinHandle<()>,
+        shutdown_drain: std::time::Duration,
+        metrics_join: Option<JoinHandle<()>>,
+        evict_join: JoinHandle<()>,
+        telemetry: Option<escurel_obs::TelemetryGuard>,
+    ) -> Self {
+        Self {
+            local_addr,
+            metrics_addr,
+            shutdown_tx: Some(shutdown_tx),
+            metrics_shutdown_tx,
+            evict_shutdown_tx: Some(evict_shutdown_tx),
+            join,
+            shutdown_drain,
+            metrics_join,
+            evict_join: Some(evict_join),
+            _telemetry: telemetry,
+        }
+    }
+
     /// Signal graceful shutdown on both listeners and await the
     /// server tasks. `Ok(())` on clean stop; cancelled join is
     /// silenced (tests often abort).
@@ -586,6 +613,8 @@ pub(crate) struct AppState {
     /// `true` while the sweep's mirror recovery task runs (one at a time).
     pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
+    /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
+    pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
     /// The gateway's signing identity for `mint_agent_token` (P2-6).
     pub(crate) signer: Option<Arc<escurel_auth::Signer>>,
     /// `mint_user_token`'s template and group directories (#830).
@@ -719,31 +748,17 @@ async fn boot_grace(
     })
 }
 
-pub async fn serve(
-    config: ServerConfig,
-    telemetry_guard: Option<escurel_obs::TelemetryGuard>,
-) -> Result<ServerHandle, ServerError> {
-    let telemetry_guard = telemetry_guard.or_else(|| install_telemetry(&config.version));
-    let metrics_registry = Arc::new(Metrics::new());
-    // The gateway is "up" the moment we build state — flip the
-    // liveness gauge before binding the listener so a /metrics
-    // scrape that races the first request still sees `escurel_up
-    // 1` as soon as the route is wired.
-    metrics_registry.set_up(true);
-    // The served tenant drives the hard tenant boundary. Prefer the
-    // explicit config value (always set in production); fall back to the
-    // indexer's tenant so a caller that only wires an indexer still gets
-    // the boundary. `None` only when neither is set (unconfigured dev).
+pub(crate) async fn build_app_state(
+    config: &ServerConfig,
+    metrics_registry: Arc<Metrics>,
+) -> Result<AppState, ServerError> {
     let served_tenant = config.served_tenant.clone().or_else(|| {
         config
             .indexer
             .as_ref()
             .map(|h| h.current().tenant().to_owned())
     });
-    // The operator's credential policy (secret references, attach-target checks) for every SQL source
-    // this gateway opens. Installed on the served indexer; `IndexerHandle::swap` carries it over.
     if let Some(h) = config.indexer.as_ref() {
-        // Who may write skill pages; `IndexerHandle::swap` carries it over, as the resolver.
         h.current()
             .set_skill_write_policy(config.skill_write_policy.clone());
         h.current().set_credential_resolver(Arc::new(
@@ -780,7 +795,6 @@ pub async fn serve(
     let bridge_mint = match config.bridge_mint.as_ref() {
         None => None,
         Some(cfg) => {
-            // A directory group may never be named after one of this deployment's privilege markers.
             let reserved = config.verifier.as_ref().map_or_else(Vec::new, |v| {
                 let c = v.config();
                 vec![
@@ -797,7 +811,7 @@ pub async fn serve(
             ))
         }
     };
-    let state = AppState {
+    Ok(AppState {
         write_acl: config.write_acl,
         event_acl: config.event_acl,
         role_tools: Arc::new(config.role_tools.clone()),
@@ -813,6 +827,7 @@ pub async fn serve(
         mirror_directory: config.mirror_directory.clone(),
         mirror_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         verifier: config.verifier.clone(),
+        local_token: None,
         signer: config.signer.clone(),
         bridge_mint,
         quota: config.quota.clone(),
@@ -840,13 +855,25 @@ pub async fn serve(
         lake: config.lake.clone(),
         snapshot_keep: config.snapshot_keep,
         last_published_epoch: Arc::clone(&config.last_published_epoch),
-        // 256 in-flight events per lagging subscriber before it is told
-        // to resync — same order as the session dispatcher's buffer.
         events_tx: tokio::sync::broadcast::channel(1024).0,
         chat_tx: tokio::sync::broadcast::channel(1024).0,
         assigned_tx: tokio::sync::broadcast::channel(1024).0,
         event_claims,
-    };
+    })
+}
+
+pub async fn serve(
+    config: ServerConfig,
+    telemetry_guard: Option<escurel_obs::TelemetryGuard>,
+) -> Result<ServerHandle, ServerError> {
+    let telemetry_guard = telemetry_guard.or_else(|| install_telemetry(&config.version));
+    let metrics_registry = Arc::new(Metrics::new());
+    // The gateway is "up" the moment we build state — flip the
+    // liveness gauge before binding the listener so a /metrics
+    // scrape that races the first request still sees `escurel_up
+    // 1` as soon as the route is wired.
+    metrics_registry.set_up(true);
+    let state = build_app_state(&config, metrics_registry).await?;
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
@@ -1023,7 +1050,7 @@ pub async fn serve(
 /// Bind a minimal axum app exposing only `GET /metrics` on `addr` and
 /// spawn it with graceful shutdown. Returns the bound address, a
 /// shutdown sender, and the join handle.
-async fn spawn_metrics(
+pub(crate) async fn spawn_metrics(
     addr: &str,
     state: AppState,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), ServerError> {
@@ -1077,7 +1104,10 @@ pub(crate) fn quarantine_refusal(
     )
 }
 
-pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryGuard> {
+pub(crate) fn install_telemetry_with_format(
+    version: &str,
+    json_logs: bool,
+) -> Option<escurel_obs::TelemetryGuard> {
     let env = std::env::var("ESCUREL_ENV").unwrap_or_else(|_| "dev".to_owned());
     let cfg = TelemetryConfig {
         app: "escurel".to_owned(),
@@ -1089,14 +1119,18 @@ pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryG
         otlp_endpoint: std::env::var("ESCUREL_OBSERVABILITY_OTLP_ENDPOINT")
             .or_else(|_| std::env::var("ESCUREL_OTLP_ENDPOINT"))
             .ok(),
-        json_logs: true,
+        json_logs,
     };
     init_telemetry(cfg).ok()
 }
 
+pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryGuard> {
+    install_telemetry_with_format(version, crate::local_mode::resolve_json_logs_from_env())
+}
+
 // --- handlers ---------------------------------------------------
 
-async fn healthz() -> impl IntoResponse {
+pub(crate) async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "OK")
 }
 
@@ -1124,7 +1158,7 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn version(State(state): State<AppState>) -> impl IntoResponse {
+pub(crate) async fn version(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, state.version.clone())
 }
 
@@ -1132,7 +1166,7 @@ async fn version(State(state): State<AppState>) -> impl IntoResponse {
 /// escurel's own agent + admin tool surface as an OpenAPI 3.1 document (built
 /// from the same tool schemas `tools/list` serves), so non-MCP HTTP clients
 /// can discover it. Dependency-free and unauthenticated (schema only, no data).
-async fn openapi_json(State(state): State<AppState>) -> impl IntoResponse {
+pub(crate) async fn openapi_json(State(state): State<AppState>) -> impl IntoResponse {
     (
         StatusCode::OK,
         axum::Json(crate::mcp::openapi_document(&state.version)),

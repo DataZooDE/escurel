@@ -30,13 +30,16 @@ mod admin;
 mod agent;
 mod convert;
 mod kindfix;
+mod local;
 mod output;
 mod skill_io;
 mod workflow;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use escurel_client::{AdminClient, Client, SecretString};
+use escurel_client::{AdminClient, Client};
 use output::Format;
 use serde_json::json;
 
@@ -44,12 +47,17 @@ use serde_json::json;
 #[command(name = "escurel", about = "CLI for the Escurel gateway", version)]
 struct Cli {
     /// HTTP endpoint URL, e.g. `http://127.0.0.1:8080`.
-    #[arg(long, env = "ESCUREL_SERVER", default_value = "http://127.0.0.1:8080")]
-    server: String,
-    /// OIDC bearer token. Required unless the server runs
-    /// unauthenticated (dev only).
+    #[arg(long, env = "ESCUREL_SERVER")]
+    server: Option<String>,
+    /// OIDC or local bearer token.
     #[arg(long, env = "ESCUREL_TOKEN", hide_env_values = true)]
     token: Option<String>,
+    /// Target workspace name in local multi-workspace mode (`/w/<name>`).
+    #[arg(long, env = "ESCUREL_WORKSPACE", global = true)]
+    workspace: Option<String>,
+    /// Path to `config.toml`.
+    #[arg(long, env = "ESCUREL_CONFIG", global = true)]
+    config: Option<PathBuf>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Json, global = true)]
     format: Format,
@@ -59,6 +67,19 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Initialize local multi-workspace configuration and bearer token.
+    Init(local::InitArgs),
+    /// Manage named local workspaces (`list | add | use | remove`).
+    #[command(subcommand)]
+    Workspace(local::WorkspaceCmd),
+    /// Start the local `escurel-server` daemon.
+    Up(local::UpArgs),
+    /// Stop the local `escurel-server` daemon.
+    Down(local::DownArgs),
+    /// Show local daemon and per-workspace status.
+    Status,
+    /// Run local environment and workspace diagnostics.
+    Doctor(local::DoctorArgs),
     /// Hybrid vector + FTS search.
     Search(agent::SearchArgs),
     /// Parse a `[[wikilink]]` and look up its target page.
@@ -140,8 +161,63 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let token = SecretString::from(cli.token.unwrap_or_default());
     let fmt = cli.format;
+    let config_path = cli.config.as_deref();
+
+    match cli.cmd {
+        Command::Init(args) => {
+            let value = local::cmd_init(args, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Workspace(cmd) => {
+            let value = local::cmd_workspace(cmd, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Up(args) => {
+            let value = local::cmd_up(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Down(args) => {
+            let value = local::cmd_down(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Status => {
+            let value = local::cmd_status(config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Doctor(args) => {
+            let value = local::cmd_doctor(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        // `pack verify` is purely LOCAL — dispatched before any client is
+        // constructed, so a bogus ESCUREL_SERVER or a malformed
+        // ESCUREL_TOKEN cannot block an offline verification.
+        Command::Admin(admin::AdminCmd::Pack(admin::PackCmd::Verify { input, manifest })) => {
+            let value = admin::verify_pack_local(&input, manifest)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        // `migrate-kind-files` is purely LOCAL too (a file tree, no gateway).
+        Command::Admin(admin::AdminCmd::MigrateKindFiles(args)) => {
+            let value = kindfix::run(args)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let (server, token) = local::resolve_client_target(
+        cli.server.as_deref(),
+        cli.token.as_deref(),
+        cli.workspace.as_deref(),
+        config_path,
+    )?;
 
     // The admin group dials the admin service; the `ui` subcommand takes
     // over the terminal (raw mode + alternate screen) and never emits
@@ -149,21 +225,9 @@ async fn run(cli: Cli) -> Result<()> {
     // Dial lazily so a bad URL surfaces the same way for every path.
     let value = match cli.cmd {
         // `ui` returns directly: it owns the terminal and produces no value.
-        Command::Ui => return escurel_tui::run(&cli.server, token).await,
-        // `pack verify` is purely LOCAL — dispatched before any client is
-        // constructed, so a bogus ESCUREL_SERVER or a malformed
-        // ESCUREL_TOKEN cannot block an offline verification.
-        Command::Admin(admin::AdminCmd::Pack(admin::PackCmd::Verify { input, manifest })) => {
-            admin::verify_pack_local(&input, manifest)?
-        }
-        // `migrate-kind-files` is purely LOCAL too (a file tree, no gateway).
-        Command::Admin(admin::AdminCmd::MigrateKindFiles(args)) => kindfix::run(args)?,
+        Command::Ui => return escurel_tui::run(&server, token).await,
         Command::Admin(cmd) => {
-            let mut client = AdminClient::connect(&cli.server, token).await?;
-            // `migrate-kind` can legitimately run for minutes on a big tenant: no default total
-            // deadline (the 60 s default cut an 8,000-page migration mid-way); `--timeout-secs`
-            // opts back in.
-            // `rebuild` the same: the 60 s default gave up mid-rebuild on a big tenant.
+            let mut client = AdminClient::connect(&server, token).await?;
             if let admin::AdminCmd::MigrateKind { timeout_secs, .. }
             | admin::AdminCmd::Rebuild { timeout_secs, .. } = &cmd
             {
@@ -172,23 +236,23 @@ async fn run(cli: Cli) -> Result<()> {
             admin::run(&client, cmd).await?
         }
         Command::Run(agent::RunCmd::Usage(args)) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::usage(&client, args).await?
         }
         Command::Agent(agent::AgentCmd::Token(agent::AgentTokenCmd::Issue { agent, ttl })) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::issue_agent_token(&client, agent, ttl).await?
         }
         Command::Agent(agent::AgentCmd::Token(agent::AgentTokenCmd::Revoke { agent })) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::revoke_agent_tokens(&client, &agent).await?
         }
         Command::Workflow(cmd) => {
-            let client = Client::connect(&cli.server, token).await?;
+            let client = Client::connect(&server, token).await?;
             workflow::run(&client, cmd).await?
         }
         other => {
-            let client = Client::connect(&cli.server, token).await?;
+            let client = Client::connect(&server, token).await?;
             agent::run(&client, other).await?
         }
     };

@@ -49,6 +49,7 @@ mod event_claims;
 pub mod group_directory;
 mod health;
 mod live_dispatch;
+pub mod local_mode;
 mod mcp;
 mod mirror_write;
 pub mod pack;

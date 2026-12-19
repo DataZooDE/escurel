@@ -100,6 +100,7 @@ secrecy = "0.10"
 escurel-types = { path = "../escurel-types", features = ["redact", "schedule", "tarball"] }
 flate2 = "1"
 hmac = "0.12"
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.

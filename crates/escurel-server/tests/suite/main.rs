@@ -101,6 +101,7 @@ mod layer_read_only;
 mod lineage_replies;
 mod list_lineage;
 mod list_skills_acl;
+mod local_mode;
 mod mcp;
 mod mcp_admin_tools;
 mod mcp_agent_ux;

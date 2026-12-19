@@ -34,6 +34,7 @@ escurel-server: the escurel knowledge-base gateway (single binary, 12-factor).
 
 USAGE
     escurel-server                  run the gateway (configured ONLY through the environment)
+    escurel-server --local [--config <path>]  run in local multi-workspace mode (`ESCUREL_MODE=local`)
     escurel-server pack|info|unpack  self-packaging: fold a markdown corpus into a copy of this binary
     escurel-server --help | --version
     escurel-server --print-config-keys   print the generated environment table (docs/deploy/env.md)
@@ -73,31 +74,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // bundle a bundled binary carries. Any other first arg (or none) falls
     // through to the server.
     let args: Vec<String> = std::env::args().collect();
-    // `--help` / `--version` must answer WITHOUT booting (it used to start the server and die on
-    // /data permissions). Any other flag-looking first argument is a usage error (exit 2), not an
-    // invitation to boot with the flag ignored.
-    match args.get(1).map(String::as_str) {
-        Some("--help" | "-h" | "help") => {
-            print!("{HELP}");
-            return Ok(());
-        }
-        Some("--print-config-keys") => {
-            print!("{}", escurel_server::config_keys::render_markdown());
-            return Ok(());
-        }
-        Some("--version" | "-V") => {
-            let v = std::env::var("VERSION")
-                .or_else(|_| std::env::var("ESCUREL_VERSION"))
-                .unwrap_or_else(|_| "0.0.0-dev".to_owned());
-            println!("escurel-server {v}");
-            return Ok(());
-        }
-        Some(a) if a.starts_with('-') => {
-            eprintln!("escurel-server: unknown option `{a}` (try `escurel-server --help`)");
-            std::process::exit(2);
-        }
-        _ => {}
-    }
     match args.get(1).map(String::as_str) {
         Some("pack") => return cmd_pack(&args[2..]),
         Some("info") => return cmd_info(),
@@ -118,7 +94,91 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let mut config = EscurelConfig::from_env()?;
+    let mut local_flag = false;
+    let mut config_flag: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" | "help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            "--print-config-keys" => {
+                print!("{}", escurel_server::config_keys::render_markdown());
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                let v = std::env::var("VERSION")
+                    .or_else(|_| std::env::var("ESCUREL_VERSION"))
+                    .unwrap_or_else(|_| "0.0.0-dev".to_owned());
+                println!("escurel-server {v}");
+                return Ok(());
+            }
+            "--local" => {
+                local_flag = true;
+                i += 1;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("escurel-server: `--config` requires a path");
+                    std::process::exit(2);
+                };
+                config_flag = Some(val.clone());
+                i += 2;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--config=") {
+                    config_flag = Some(val.to_owned());
+                    i += 1;
+                } else {
+                    eprintln!(
+                        "escurel-server: unknown option `{other}` (try `escurel-server --help`)"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+
+    let auto_local_config = if local_flag
+        && config_flag.is_none()
+        && std::env::var("ESCUREL_CONFIG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+    {
+        escurel_server::local_mode::default_config_path(&escurel_server::config::OsEnv)
+            .filter(|p| p.exists())
+            .map(|p| p.display().to_string())
+    } else {
+        None
+    };
+
+    struct CliOverlayEnv {
+        mode: Option<&'static str>,
+        config_path: Option<String>,
+    }
+    impl escurel_server::config::EnvSource for CliOverlayEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            match key {
+                "ESCUREL_MODE" => self
+                    .mode
+                    .map(str::to_owned)
+                    .or_else(|| escurel_server::config::OsEnv.get(key)),
+                "ESCUREL_CONFIG" => self
+                    .config_path
+                    .clone()
+                    .or_else(|| escurel_server::config::OsEnv.get(key)),
+                _ => escurel_server::config::OsEnv.get(key),
+            }
+        }
+    }
+    let env_overlay = CliOverlayEnv {
+        mode: local_flag.then_some("local"),
+        config_path: config_flag.or(auto_local_config),
+    };
+
+    let mut config = EscurelConfig::from_source(&env_overlay)?;
     // Self-packaging seed (ADR-0011): if this binary carries an embedded
     // corpus and no explicit `ESCUREL_SEED_DIR` was given, extract it and
     // seed the tenant from it at boot (the existing, idempotent seed path).
@@ -140,10 +200,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let handle = booted.handle;
     let refresh_handle = booted.refresh_handle;
     let publish_handle = booted.publish_handle;
-    // The single-writer lease (#371) must outlive every write this
-    // process serves; it drops (releasing the catalog advisory lock for
-    // a successor) only after the drain below.
+    // The single-writer lease (#371) and local server.lock must outlive
+    // every write this process serves; they drop only after the drain below.
     let _writer_lease = booted.writer_lease;
+    let _local_lock = booted.local_lock;
 
     tracing::info!(
         http = %handle.local_addr,

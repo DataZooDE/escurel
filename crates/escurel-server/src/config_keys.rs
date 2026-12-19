@@ -24,6 +24,24 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "path to a TOML base file; env vars override it",
     },
     ConfigKey {
+        name: "ESCUREL_MODE",
+        component: "Server",
+        default: "server",
+        doc: "`server` (enterprise single-tenant, `/data`, `0.0.0.0:8080`, JSON logs, refuses multi-workspace config) or `local` (cross-platform OS data dir, `127.0.0.1:8080`, metrics off, `fts_refresh_secs=2`, pretty logs, multi-workspace `/w/<name>/*` router, `server.lock`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_LOG_FORMAT",
+        component: "Server",
+        default: "auto",
+        doc: "`auto` (`json` in `ESCUREL_MODE=server`, `pretty` in `ESCUREL_MODE=local`), `pretty`, or `json`",
+    },
+    ConfigKey {
+        name: "ESCUREL_LOCAL_TOKEN_FILE",
+        component: "Server",
+        default: "<data_dir>/token",
+        doc: "path to the `0600` local shared bearer token file used by server and CLI when `ESCUREL_MODE=local` and `ESCUREL_AUTH_OIDC_ISSUER` is unset (refused in `ESCUREL_MODE=server`)",
+    },
+    ConfigKey {
         name: "VERSION",
         component: "Server",
         default: "0.0.0-dev",
@@ -2092,6 +2110,18 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         component: "Cli",
         default: "—",
         doc: "bearer token the `escurel` CLI presents (`--token`); unset against an unauthenticated server",
+    },
+    ConfigKey {
+        name: "ESCUREL_WORKSPACE",
+        component: "Cli",
+        default: "—",
+        doc: "target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_SERVER_BIN",
+        component: "Cli",
+        default: "—",
+        doc: "explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`)",
     },
     ConfigKey {
         name: "ESCUREL_MCP_BEARER",

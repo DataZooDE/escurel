@@ -13,6 +13,9 @@ escurel-server.
 | var | default | meaning |
 |---|---|---|
 | `ESCUREL_CONFIG` | — | path to a TOML base file; env vars override it |
+| `ESCUREL_MODE` | server | `server` (enterprise single-tenant, `/data`, `0.0.0.0:8080`, JSON logs, refuses multi-workspace config) or `local` (cross-platform OS data dir, `127.0.0.1:8080`, metrics off, `fts_refresh_secs=2`, pretty logs, multi-workspace `/w/<name>/*` router, `server.lock`) |
+| `ESCUREL_LOG_FORMAT` | auto | `auto` (`json` in `ESCUREL_MODE=server`, `pretty` in `ESCUREL_MODE=local`), `pretty`, or `json` |
+| `ESCUREL_LOCAL_TOKEN_FILE` | <data_dir>/token | path to the `0600` local shared bearer token file used by server and CLI when `ESCUREL_MODE=local` and `ESCUREL_AUTH_OIDC_ISSUER` is unset (refused in `ESCUREL_MODE=server`) |
 | `VERSION` | 0.0.0-dev | body of `GET /version` (alias of `ESCUREL_VERSION`) |
 | `ESCUREL_VERSION` | 0.0.0-dev | body of `GET /version` |
 | `ENV` | dev | log field `env` (alias of `ESCUREL_ENV`) |
@@ -404,6 +407,8 @@ the `escurel` CLI.
 |---|---|---|
 | `ESCUREL_SERVER` | http://127.0.0.1:8080 | HTTP endpoint the `escurel` CLI talks to (`--server`) |
 | `ESCUREL_TOKEN` | — | bearer token the `escurel` CLI presents (`--token`); unset against an unauthenticated server |
+| `ESCUREL_WORKSPACE` | — | target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`) |
+| `ESCUREL_SERVER_BIN` | — | explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`) |
 
 ## Harness
 

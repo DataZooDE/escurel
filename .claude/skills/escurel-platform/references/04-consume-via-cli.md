@@ -12,10 +12,14 @@ export ESCUREL_SERVER="http://127.0.0.1:8080"   # HTTP MCP endpoint; this is the
 export ESCUREL_TOKEN="<bearer>"                 # omit only if the server runs unauthenticated
 ```
 
-Both also have flags: `--server <url>` and `--token <jwt>`. The token is
-hidden from `--help` env dumps. With no token the CLI sends RPCs without
-an `authorization` header and lets the server enforce its own policy
-(dev/on-host mode). Auth details: `references/08`.
+Both also have flags: `--server <url>` and `--token <jwt>`. In local
+multi-workspace mode (`ESCUREL_MODE=local`), pass `--workspace <name>`
+(`ESCUREL_WORKSPACE`) and optionally `--config <path>` (`ESCUREL_CONFIG`);
+the CLI resolves the active daemon URL from `server.lock`, appends
+`/w/<name>`, and loads the `0600` local bearer token automatically when
+`--token` is unset. With no token against an unauthenticated dev gateway,
+the CLI sends RPCs without an `authorization` header and lets the server
+enforce its own policy. Auth details: `references/08`.
 
 `--format json` (default) emits the stable JSON contract on stdout;
 `--format table` renders a human table. It's global — put it anywhere.
@@ -71,6 +75,17 @@ escurel workflow stop   <run>               # mark the board `run_status: stoppe
 
 # interactive
 escurel ui                                  # k9s-style terminal browser
+
+# local multi-workspace lifecycle (`ESCUREL_MODE=local`)
+escurel init --workspace personal --provider zero --pack project-memory [--sync-dir <path>]
+escurel workspace list
+escurel workspace add acme-team --pack project-memory [--sync-dir <path>]
+escurel workspace use acme-team
+escurel workspace remove acme-team [--purge]
+escurel up [--foreground]
+escurel status
+escurel doctor
+escurel down [--force]
 
 # query pages
 escurel query instance '[[query::pipeline-by-stage]]' --params '{"from":"2026-01-01"}'
