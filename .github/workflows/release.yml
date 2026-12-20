@@ -542,10 +542,284 @@ jobs:
           path: editors/vscode/*.vsix
           if-no-files-found: error
 
+  mcpb:
+    name: build mcpb
+    needs: gate
+    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          V="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build and test escurel.mcpb
+        env:
+          ESCUREL_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-mcpb.sh
+          node scripts/test-mcpb.mjs
+          mkdir -p dist-mcpb
+          found=0
+          while IFS= read -r mcpb_file; do
+            cp "$mcpb_file" dist-mcpb/
+            found=1
+          done < <(find . -maxdepth 4 -type f \( -name 'escurel.mcpb' -o -name 'escurel-*.mcpb' \) -not -path './dist-mcpb/*' -not -path './.git/*')
+          if [[ "$found" -ne 1 ]]; then
+            echo "ERROR: scripts/build-mcpb.sh did not produce any .mcpb archive" >&2
+            exit 1
+          fi
+          ls -la dist-mcpb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escurel-mcpb
+          path: dist-mcpb/*.mcpb
+          if-no-files-found: error
+
+  pypi:
+    name: build pypi launcher
+    needs: gate
+    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          V="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Inject PEP 440 version (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 - "$VERSION" <<'PY'
+          import re, sys
+          raw = sys.argv[1]
+          m = re.match(r"^([0-9]+(?:\.[0-9]+)*)(?:-(alpha|beta|rc)\.?([0-9]+))?", raw)
+          if not m:
+              sys.exit(f"ERROR: unsupported PyPI version format: {raw!r}")
+          core = ".".join(str(int(p)) for p in m.group(1).split("."))
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          pep = core + (f"{pre_map[m.group(2)]}{int(m.group(3))}" if m.group(2) else "")
+          path = "packaging/pypi/pyproject.toml"
+          txt = open(path, encoding="utf-8").read()
+          txt, n = re.subn(r'(?m)^version = "[^"]*"', f'version = "{pep}"', txt, count=1)
+          assert n == 1, "version field not found in packaging/pypi/pyproject.toml"
+          open(path, "w", encoding="utf-8").write(txt)
+          print("packaging/pypi version ->", pep)
+          PY
+      - name: Test PyPI launcher
+        run: python3 -m unittest discover -s packaging/pypi/tests -v
+      - name: Build wheel and sdist
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --upgrade build
+          python3 -m build packaging/pypi --outdir dist-pypi
+          ls -la dist-pypi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escurel-pypi
+          path: |
+            dist-pypi/*.whl
+            dist-pypi/*.tar.gz
+          if-no-files-found: error
+      - name: Check PyPI publish credentials
+        id: pypi_gate
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+          TRUSTED_OIDC: ${{ vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
+        run: |
+          if [[ "$HAS_TOKEN" == "true" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [[ "$TRUSTED_OIDC" == "true" ]]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "Skipping PyPI publish (neither PYPI_API_TOKEN nor PYPI_TRUSTED_PUBLISHING=true is configured)"
+          fi
+      - name: Publish to PyPI (API token)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.pypi_gate.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist-pypi/
+      - name: Publish to PyPI (OIDC trusted publisher)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.pypi_gate.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi/
+
+  desktop:
+    name: build desktop ${{ matrix.target_name }}
+    needs: [gate, build]
+    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-amd64
+            bundles: appimage,deb
+          - os: macos-latest
+            target_name: macos-arm64
+            bundles: dmg
+          - os: windows-latest
+            target_name: windows-amd64
+            bundles: msi
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          V="$(bash scripts/release-version.sh "$GITHUB_REF")"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Inject SemVer version into Tauri config (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          sv="$(bash scripts/release-semver.sh "$VERSION")"
+          python3 - "$sv" <<'PY'
+          import json, sys
+          sv = sys.argv[1]
+          path = "apps/escurel-desktop/tauri.conf.json"
+          with open(path, encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg["version"] = sv
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+              f.write("\n")
+          print("tauri.conf.json version ->", sv)
+          PY
+      - name: Build Escurel Desktop Tauri bundles
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          cd apps/escurel-desktop
+          npx --yes @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}"
+      - name: Collect canonical desktop bundle assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_NAME: ${{ matrix.target_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          bundle_root="apps/escurel-desktop/target/release/bundle"
+          case "$TARGET_NAME" in
+            macos-arm64)
+              dmg="$(find "$bundle_root/dmg" -maxdepth 2 -type f -name '*.dmg' | head -n 1 || true)"
+              [[ -n "$dmg" ]] || { echo "ERROR: .dmg bundle not found under $bundle_root/dmg" >&2; find "$bundle_root" -maxdepth 3 >&2 || true; exit 1; }
+              cp "$dmg" "dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
+              ;;
+            linux-amd64)
+              appimg="$(find "$bundle_root/appimage" -maxdepth 2 -type f -name '*.AppImage' | head -n 1 || true)"
+              deb="$(find "$bundle_root/deb" -maxdepth 2 -type f -name '*.deb' | head -n 1 || true)"
+              [[ -n "$appimg" ]] || { echo "ERROR: .AppImage bundle not found under $bundle_root/appimage" >&2; exit 1; }
+              [[ -n "$deb" ]] || { echo "ERROR: .deb bundle not found under $bundle_root/deb" >&2; exit 1; }
+              cp "$appimg" "dist-desktop/escurel-${VERSION}-linux-amd64.AppImage"
+              cp "$deb" "dist-desktop/escurel-${VERSION}-linux-amd64.deb"
+              ;;
+            windows-amd64)
+              msi="$(find "$bundle_root/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1 || true)"
+              [[ -n "$msi" ]] || { echo "ERROR: .msi bundle not found under $bundle_root/msi" >&2; find "$bundle_root" -maxdepth 3 >&2 || true; exit 1; }
+              cp "$msi" "dist-desktop/escurel-${VERSION}-windows-amd64.msi"
+              ;;
+          esac
+          ls -la dist-desktop
+      - name: Sign and notarize macOS DMG (gated on Apple secrets)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG="dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
+          if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "ERROR: APPLE_SIGNING_CERT_B64 secret is required for tagged releases (${GITHUB_REF})" >&2
+              exit 1
+            fi
+            echo "Skipping macOS DMG signing and notarization (workflow_dispatch dry-run without APPLE_SIGNING_CERT_B64)"
+            exit 0
+          fi
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "ERROR: APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID secrets are required for tagged releases (${GITHUB_REF})" >&2
+              exit 1
+            fi
+            echo "Skipping macOS DMG notarization (workflow_dispatch dry-run without Apple notarization secrets)"
+            exit 0
+          fi
+          notary_out="$(xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait 2>&1)" || { echo "$notary_out"; exit 1; }
+          echo "$notary_out"
+          if ! grep -Eq 'status:[[:space:]]*Accepted|"status"[[:space:]]*:[[:space:]]*"Accepted"' <<<"$notary_out"; then
+            echo "ERROR: macOS DMG notarization did not return status Accepted" >&2
+            exit 1
+          fi
+          xcrun stapler staple "$DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escurel-desktop-${{ matrix.target_name }}
+          path: dist-desktop/*
+          if-no-files-found: error
+
   create-release:
     name: create GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, vsix]
+    needs: [build, vsix, mcpb, pypi, desktop]
     timeout-minutes: 90
     runs-on: ubuntu-latest
     permissions:
@@ -589,11 +863,18 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum ./*.tar.gz ./*.zip ./*.vsix | sed "s# \./# #" > SHA256SUMS
+          shopt -s nullglob
+          assets=(./*.tar.gz ./*.zip ./*.vsix ./*.mcpb ./*.dmg ./*.AppImage ./*.deb ./*.msi ./*.whl)
+          if [[ "${#assets[@]}" -eq 0 ]]; then
+            echo "ERROR: no release assets found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${assets[@]}" | sed "s# \./# #" > SHA256SUMS
           cat SHA256SUMS
 
-      # Render release-ready Homebrew formula (escurel.rb) and Scoop manifest (escurel.json)
-      # populated with real VERSION and SHA256SUMS digests (zero-placeholder gated).
+      # Render release-ready Homebrew formula (escurel.rb), Homebrew cask
+      # (Casks/escurel.rb), Scoop manifest (escurel.json), and WinGet manifest
+      # (DataZoo.Escurel.yaml) populated with real VERSION and SHA256SUMS digests.
       - name: Render package manifests
         run: |
           set -euo pipefail
@@ -602,6 +883,9 @@ jobs:
             --version "$VERSION" \
             --checksums dist/SHA256SUMS \
             --out-dir dist/manifests
+          # GitHub Release assets share one flat namespace, so avoid colliding
+          # with the formula basename `escurel.rb`.
+          cp dist/manifests/Casks/escurel.rb dist/manifests/escurel-cask.rb
 
       - name: Create Release
         env:
@@ -621,9 +905,18 @@ jobs:
           # Mark pre-releases (rc/alpha/beta tags) so they are not "Latest".
           PRE=""
           case "$TAG" in *-rc*|*-alpha*|*-beta*) PRE="--prerelease" ;; esac
+          shopt -s nullglob
+          release_files=(
+            dist/*.tar.gz dist/*.zip dist/*.vsix dist/*.mcpb
+            dist/*.dmg dist/*.AppImage dist/*.deb dist/*.msi dist/*.whl
+            dist/SHA256SUMS
+            dist/manifests/escurel.rb
+            dist/manifests/escurel-cask.rb
+            dist/manifests/escurel.json
+            dist/manifests/DataZoo.Escurel.yaml
+          )
           gh release create "$TAG" \
-            dist/*.tar.gz dist/*.zip dist/*.vsix dist/SHA256SUMS \
-            dist/manifests/escurel.rb dist/manifests/escurel.json \
+            "${release_files[@]}" \
             --title "$TAG" \
             --notes "$MSG" \
             $PRE

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Render release-ready Homebrew (`escurel.rb`) and Scoop (`escurel.json`)
-# manifests from the checked-in templates using a real release VERSION and
-# SHA256SUMS file. Refuses missing or all-zero placeholder hashes.
+# Render release-ready Homebrew formula (`escurel.rb`), Homebrew cask
+# (`Casks/escurel.rb`), Scoop (`escurel.json`), and WinGet
+# (`DataZoo.Escurel.yaml`) manifests from the checked-in templates using a real
+# release VERSION and SHA256SUMS file. Refuses missing or all-zero placeholder
+# hashes.
 #
 # Usage:
 #   scripts/render-package-manifests.sh --version <VERSION> --checksums <SHA256SUMS> --out-dir <DIR>
@@ -49,7 +51,7 @@ if [ ! -f "$CHECKSUMS" ]; then
   exit 1
 fi
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$OUT_DIR/Casks"
 
 python3 - "$ROOT" "$VERSION" "$CHECKSUMS" "$OUT_DIR" <<'PY'
 import json
@@ -71,6 +73,8 @@ with open(sums_path, encoding="utf-8") as f:
         if len(parts) != 2:
             continue
         digest, name = parts[0].lower(), parts[1].strip()
+        if name.startswith("*"):
+            name = name[1:]
         if name.startswith("./"):
             name = name[2:]
         sums[os.path.basename(name)] = digest
@@ -78,6 +82,8 @@ with open(sums_path, encoding="utf-8") as f:
 mac_asset = f"escurel-{version}-macos-arm64.tar.gz"
 lin_asset = f"escurel-{version}-linux-amd64.tar.gz"
 win_asset = f"escurel-{version}-windows-amd64.zip"
+dmg_asset = f"escurel-{version}-macos-arm64.dmg"
+msi_asset = f"escurel-{version}-windows-amd64.msi"
 
 def require_sha(asset: str) -> str:
     digest = sums.get(asset)
@@ -92,8 +98,14 @@ def require_sha(asset: str) -> str:
 mac_sha = require_sha(mac_asset)
 lin_sha = require_sha(lin_asset)
 win_sha = require_sha(win_asset)
+dmg_sha = require_sha(dmg_asset)
+msi_sha = require_sha(msi_asset)
 
-# Render Homebrew formula
+def assert_no_zero_placeholder(label: str, text: str) -> None:
+    if zero_hash in text:
+        sys.exit(f"ERROR: rendered {label} still contains 0000...0 placeholder")
+
+# 1. Render Homebrew formula
 rb_template_path = os.path.join(root, "deploy", "homebrew", "escurel.rb")
 with open(rb_template_path, encoding="utf-8") as f:
     rb = f.read()
@@ -113,15 +125,30 @@ def replace_platform_sha(text: str, asset_suffix: str, digest: str) -> str:
 
 rb = replace_platform_sha(rb, "macos-arm64.tar.gz", mac_sha)
 rb = replace_platform_sha(rb, "linux-amd64.tar.gz", lin_sha)
-
-if zero_hash in rb:
-    sys.exit("ERROR: rendered escurel.rb still contains 0000...0 placeholder")
+assert_no_zero_placeholder("escurel.rb", rb)
 
 rb_out = os.path.join(out_dir, "escurel.rb")
 with open(rb_out, "w", encoding="utf-8") as f:
     f.write(rb)
 
-# Render Scoop manifest
+# 2. Render Homebrew cask
+cask_template_path = os.path.join(root, "deploy", "homebrew", "Casks", "escurel.rb")
+with open(cask_template_path, encoding="utf-8") as f:
+    cask = f.read()
+
+cask, n_cver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', cask, count=1)
+if n_cver != 1:
+    sys.exit("ERROR: failed to update version in Casks/escurel.rb template")
+cask, n_csha = re.subn(r'(?m)^(\s*sha256\s+)"[0-9a-fA-F]{64}"', rf'\1"{dmg_sha}"', cask, count=1)
+if n_csha != 1:
+    sys.exit("ERROR: failed to update sha256 in Casks/escurel.rb template")
+assert_no_zero_placeholder("Casks/escurel.rb", cask)
+
+cask_out = os.path.join(out_dir, "Casks", "escurel.rb")
+with open(cask_out, "w", encoding="utf-8") as f:
+    f.write(cask)
+
+# 3. Render Scoop manifest
 scoop_template_path = os.path.join(root, "deploy", "scoop", "escurel.json")
 with open(scoop_template_path, encoding="utf-8") as f:
     scoop = json.load(f)
@@ -137,12 +164,37 @@ arch64["hash"] = win_sha
 arch64["extract_dir"] = f"escurel-{version}-windows-amd64"
 
 scoop_rendered = json.dumps(scoop, indent=2) + "\n"
-if zero_hash in scoop_rendered:
-    sys.exit("ERROR: rendered escurel.json still contains 0000...0 placeholder")
+assert_no_zero_placeholder("escurel.json", scoop_rendered)
 
 scoop_out = os.path.join(out_dir, "escurel.json")
 with open(scoop_out, "w", encoding="utf-8") as f:
     f.write(scoop_rendered)
 
-print(f"Rendered {rb_out} and {scoop_out} for version {version}")
+# 4. Render WinGet manifest
+winget_template_path = os.path.join(root, "deploy", "winget", "DataZoo.Escurel.yaml")
+with open(winget_template_path, encoding="utf-8") as f:
+    wg = f.read()
+
+msi_url = f"https://github.com/DataZooDE/escurel/releases/download/v{version}/{msi_asset}"
+release_notes_url = f"https://github.com/DataZooDE/escurel/releases/tag/v{version}"
+
+wg, n_wver = re.subn(r'(?m)^(PackageVersion:\s*).*$', rf'\g<1>{version}', wg, count=1)
+if n_wver != 1:
+    sys.exit("ERROR: failed to update PackageVersion in DataZoo.Escurel.yaml template")
+wg, n_rn = re.subn(r'(?m)^(ReleaseNotesUrl:\s*).*$', rf'\g<1>{release_notes_url}', wg, count=1)
+if n_rn != 1:
+    sys.exit("ERROR: failed to update ReleaseNotesUrl in DataZoo.Escurel.yaml template")
+wg, n_wurl = re.subn(r'(?m)^(\s*InstallerUrl:\s*).*$', rf'\g<1>{msi_url}', wg, count=1)
+if n_wurl != 1:
+    sys.exit("ERROR: failed to update InstallerUrl in DataZoo.Escurel.yaml template")
+wg, n_wsha = re.subn(r'(?m)^(\s*InstallerSha256:\s*)[0-9a-fA-F]{64}$', rf'\g<1>{msi_sha.upper()}', wg, count=1)
+if n_wsha != 1:
+    sys.exit("ERROR: failed to update InstallerSha256 in DataZoo.Escurel.yaml template")
+assert_no_zero_placeholder("DataZoo.Escurel.yaml", wg)
+
+wg_out = os.path.join(out_dir, "DataZoo.Escurel.yaml")
+with open(wg_out, "w", encoding="utf-8") as f:
+    f.write(wg)
+
+print(f"Rendered {rb_out}, {cask_out}, {scoop_out}, and {wg_out} for version {version}")
 PY
