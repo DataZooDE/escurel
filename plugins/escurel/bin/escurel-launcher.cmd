@@ -19,13 +19,14 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "function Log($m) { [Console]::Error.WriteLine('escurel-launcher: ' + $m) }; " ^
   "function Fail($m) { Log ('ERROR: ' + $m); exit 1 }; " ^
   "if ($env:ESCUREL_BIN) { if (-not (Test-Path -LiteralPath $env:ESCUREL_BIN -PathType Leaf)) { Fail ('ESCUREL_BIN not found: ' + $env:ESCUREL_BIN) }; Write-Output $env:ESCUREL_BIN; exit 0 }; " ^
+  "$pinned = if ($env:ESCUREL_VERSION -and $env:ESCUREL_VERSION -ne 'latest') { $env:ESCUREL_VERSION } else { '' }; " ^
+  "if ($pinned -and ($pinned -notmatch '^[0-9A-Za-z._+-]+$' -or $pinned -like '*..*' -or $pinned.StartsWith('-'))) { Fail ('invalid ESCUREL_VERSION: ' + $pinned) }; " ^
   "$baseLocal = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'AppData\Local' } else { Fail 'LOCALAPPDATA and USERPROFILE unset' }; " ^
   "$cacheRoot = Join-Path $baseLocal 'escurel\bin'; " ^
-  "$currentBin = Join-Path $cacheRoot 'current\escurel.exe'; " ^
+  "$currentBin = if ($pinned) { Join-Path $cacheRoot ($pinned + '\escurel.exe') } else { Join-Path $cacheRoot 'current\escurel.exe' }; " ^
   "if ($env:ESCUREL_FORCE_DOWNLOAD -ne '1' -and (Test-Path -LiteralPath $currentBin -PathType Leaf)) { Write-Output $currentBin; exit 0 }; " ^
-  "if ($env:ESCUREL_FORCE_DOWNLOAD -ne '1') { $cmd = Get-Command escurel.exe -ErrorAction SilentlyContinue; if ($cmd) { Write-Output $cmd.Source; exit 0 } }; " ^
+  "if (-not $pinned -and $env:ESCUREL_FORCE_DOWNLOAD -ne '1') { $cmd = Get-Command escurel.exe -ErrorAction SilentlyContinue; if ($cmd) { Write-Output $cmd.Source; exit 0 } }; " ^
   "$baseUrl = if ($env:ESCUREL_RELEASE_BASE_URL) { $env:ESCUREL_RELEASE_BASE_URL.TrimEnd('/') } else { 'https://github.com/DataZooDE/escurel/releases' }; " ^
-  "$pinned = if ($env:ESCUREL_VERSION -and $env:ESCUREL_VERSION -ne 'latest') { $env:ESCUREL_VERSION } else { '' }; " ^
   "$releaseUrl = if ($pinned) { $baseUrl + '/download/v' + $pinned } else { $baseUrl + '/latest/download' }; " ^
   "New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null; " ^
   "$tmpDir = Join-Path $cacheRoot ('.tmp.' + [Guid]::NewGuid().ToString('N')); " ^
@@ -38,7 +39,7 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "  foreach ($line in Get-Content -LiteralPath $sumsPath) { " ^
   "    if ($line -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(escurel-([0-9A-Za-z._+-]+)-windows-amd64\.zip)$') { " ^
   "      $h = $matches[1].ToLower(); $n = $matches[2]; $v = $matches[3]; " ^
-  "      if ($n -like '*-project-memory.zip' -or $n -like '*..*') { continue }; " ^
+  "      if ($h -eq ('0' * 64) -or $n -like '*-project-memory.zip' -or $n -like '*..*') { continue }; " ^
   "      if ($pinned -and $v -ne $pinned) { continue }; " ^
   "      $expectedSha = $h; $archiveName = $n; $version = $v; break " ^
   "    } " ^
@@ -55,12 +56,19 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "  $stagedDir = Join-Path $extractDir ('escurel-' + $version + '-windows-amd64'); " ^
   "  if (-not (Test-Path -LiteralPath (Join-Path $stagedDir 'escurel.exe'))) { Fail 'archive missing escurel.exe' }; " ^
   "  $versionDir = Join-Path $cacheRoot $version; " ^
-  "  if (-not (Test-Path -LiteralPath $versionDir)) { Move-Item -LiteralPath $stagedDir -Destination $versionDir }; " ^
+  "  if (Test-Path -LiteralPath $versionDir) { " ^
+  "    if ($env:ESCUREL_FORCE_DOWNLOAD -eq '1') { " ^
+  "      $oldDir = Join-Path $tmpDir ('old-' + $version); " ^
+  "      Move-Item -LiteralPath $versionDir -Destination $oldDir; " ^
+  "      try { Move-Item -LiteralPath $stagedDir -Destination $versionDir } catch { if (Test-Path -LiteralPath $oldDir) { Move-Item -LiteralPath $oldDir -Destination $versionDir }; throw } " ^
+  "    } " ^
+  "  } else { Move-Item -LiteralPath $stagedDir -Destination $versionDir }; " ^
   "  $currentDir = Join-Path $cacheRoot 'current'; " ^
   "  $currentTmp = Join-Path $cacheRoot ('.current.' + [Guid]::NewGuid().ToString('N')); " ^
   "  Copy-Item -LiteralPath $versionDir -Destination $currentTmp -Recurse -Force; " ^
   "  if (Test-Path -LiteralPath $currentDir) { Remove-Item -LiteralPath $currentDir -Recurse -Force }; " ^
   "  Move-Item -LiteralPath $currentTmp -Destination $currentDir; " ^
+  "  $currentBin = Join-Path $currentDir 'escurel.exe'; " ^
   "} finally { " ^
   "  if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } " ^
   "}; " ^

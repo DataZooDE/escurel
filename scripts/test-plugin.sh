@@ -413,12 +413,13 @@ def detect_host_target():
         return ("macos-arm64", "tar.gz", "libduckdb.dylib")
     raise RuntimeError(f"unsupported test host for launcher e2e: {sysname}/{mach}")
 
-def make_release_archive(dest: Path, version: str, target: str, lib_name: str, marker_path: str):
+def make_release_archive(dest: Path, version: str, target: str, lib_name: str, marker_path: str, tag: str = ""):
     stage = f"escurel-{version}-{target}"
     stub_escurel = (
         "#!/bin/sh\n"
         f'if [ -n "${{ESCUREL_MARKER_FILE:-}}" ]; then printf "exec" > "$ESCUREL_MARKER_FILE"; fi\n'
-        'printf \'{"ok":true,"args":["%s","%s","%s","%s","%s"],"server":"%s","token":"%s"}\\n\' '
+        'printf \'{"ok":true,"version":"%s","tag":"%s","args":["%s","%s","%s","%s","%s"],"server":"%s","token":"%s"}\\n\' '
+        f'"{version}" "{tag}" '
         '"${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${ESCUREL_SERVER:-}" "${ESCUREL_TOKEN:-}"\n'
     ).encode("utf-8")
     stub_server = b"#!/bin/sh\necho server\n"
@@ -455,9 +456,22 @@ def start_mock_server(directory: Path):
     thread.start()
     return server, hits
 
+def sanitized_path():
+    raw = os.environ.get("PATH", "/usr/bin:/bin")
+    kept = []
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        cand = Path(entry) / "escurel"
+        if cand.exists() and os.access(cand, os.X_OK):
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept) or "/usr/bin:/bin"
+
 if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
     target, ext, lib_name = detect_host_target()
     version = "2026.12.19"
+    clean_path = sanitized_path()
     with tempfile.TemporaryDirectory(prefix="escurel-launcher-test-") as td:
         td_path = Path(td)
         rel_dir = td_path / "releases" / "latest" / "download"
@@ -482,7 +496,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
         base_url = f"http://127.0.0.1:{server.server_address[1]}"
         try:
             env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": clean_path,
                 "HOME": str(fake_home),
                 "XDG_DATA_HOME": str(xdg_data),
                 "ESCUREL_RELEASE_BASE_URL": base_url,
@@ -533,7 +547,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
         bad_server, _ = start_mock_server(td_path / "bad-releases")
         try:
             bad_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": clean_path,
                 "HOME": str(bad_home),
                 "XDG_DATA_HOME": str(bad_data),
                 "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{bad_server.server_address[1]}",
@@ -567,7 +581,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             hits_before = 0
             offline_server, offline_hits = start_mock_server(td_path / "releases")
             env_offline = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": clean_path,
                 "HOME": str(fake_home),
                 "XDG_DATA_HOME": str(xdg_data),
                 "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{offline_server.server_address[1]}",
@@ -626,7 +640,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
                 proc = subprocess.run(
                     [str(launcher_path), "--prewarm"],
                     env={
-                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "PATH": clean_path,
                         "HOME": str(pw_home),
                         "XDG_DATA_HOME": str(pw_data),
                         "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{pw_server.server_address[1]}",
@@ -652,7 +666,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
         # (f) Remote ESCUREL_SERVER mode preserves env & clean stdout
         try:
             env_remote = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": clean_path,
                 "HOME": str(fake_home),
                 "XDG_DATA_HOME": str(xdg_data),
                 "ESCUREL_SERVER": "https://escurel.example.com",
@@ -673,6 +687,132 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             ok("escurel-launcher (f) remote ESCUREL_SERVER env preserved with clean stdout")
         except Exception as e:
             fail(f"escurel-launcher (f): {e}")
+
+        # (g) Pinned ESCUREL_VERSION switches away from cached current & skips PATH decoy
+        try:
+            ver_b = "2026.12.20"
+            rel_b_dir = td_path / "releases" / "download" / f"v{ver_b}"
+            rel_b_dir.mkdir(parents=True)
+            archive_b_name = f"escurel-{ver_b}-{target}.{ext}"
+            archive_b_path = rel_b_dir / archive_b_name
+            make_release_archive(archive_b_path, ver_b, target, lib_name, "", tag="pinned-b")
+            hash_b = sha256_file(archive_b_path)
+            (rel_b_dir / "SHA256SUMS").write_text(f"{hash_b}  {archive_b_name}\n", encoding="utf-8")
+
+            decoy_dir = td_path / "decoy-path"
+            decoy_dir.mkdir()
+            decoy_bin = decoy_dir / "escurel"
+            decoy_bin.write_text('#!/bin/sh\necho \'{"decoy":true}\'\n', encoding="utf-8")
+            decoy_bin.chmod(0o755)
+
+            pin_server, pin_hits = start_mock_server(td_path / "releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--version"],
+                    env={
+                        "PATH": f"{decoy_dir}{os.pathsep}{clean_path}",
+                        "HOME": str(fake_home),
+                        "XDG_DATA_HOME": str(xdg_data),
+                        "ESCUREL_VERSION": ver_b,
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{pin_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                pin_server.shutdown()
+            assert proc.returncode == 0, f"pinned run failed: {proc.stderr!r}"
+            payload = json.loads(proc.stdout)
+            assert payload.get("version") == ver_b and payload.get("tag") == "pinned-b", payload
+            assert any(f"/download/v{ver_b}/{archive_b_name}" in h for h in pin_hits), pin_hits
+            ok("escurel-launcher (g) pinned ESCUREL_VERSION overrides cached current and PATH")
+        except Exception as e:
+            fail(f"escurel-launcher (g): {e}")
+
+        # (h) ESCUREL_FORCE_DOWNLOAD=1 replaces an existing cached version dir
+        try:
+            force_rel = td_path / "force-releases" / "latest" / "download"
+            force_rel.mkdir(parents=True)
+            force_archive = force_rel / archive_name
+            make_release_archive(force_archive, version, target, lib_name, "", tag="refreshed")
+            force_hash = sha256_file(force_archive)
+            (force_rel / "SHA256SUMS").write_text(f"{force_hash}  {archive_name}\n", encoding="utf-8")
+
+            force_server, force_hits = start_mock_server(td_path / "force-releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--version"],
+                    env={
+                        "PATH": clean_path,
+                        "HOME": str(fake_home),
+                        "XDG_DATA_HOME": str(xdg_data),
+                        "ESCUREL_FORCE_DOWNLOAD": "1",
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{force_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                force_server.shutdown()
+            assert proc.returncode == 0, f"force refresh failed: {proc.stderr!r}"
+            payload = json.loads(proc.stdout)
+            assert payload.get("version") == version and payload.get("tag") == "refreshed", payload
+            assert any(h.endswith(f"/{archive_name}") for h in force_hits), force_hits
+            ok("escurel-launcher (h) ESCUREL_FORCE_DOWNLOAD=1 replaces existing cached version")
+        except Exception as e:
+            fail(f"escurel-launcher (h): {e}")
+
+        # (i) Invalid ESCUREL_VERSION and all-zero SHA256SUMS digest rejected cleanly
+        try:
+            inv_home = td_path / "inv-home"
+            inv_home.mkdir()
+            inv_data = td_path / "inv-data"
+            for bad_ver in ("../evil", "1.0/../../x", "2026..1"):
+                proc = subprocess.run(
+                    [str(launcher_path), "--version"],
+                    env={
+                        "PATH": clean_path,
+                        "HOME": str(inv_home),
+                        "XDG_DATA_HOME": str(inv_data),
+                        "ESCUREL_VERSION": bad_ver,
+                        "ESCUREL_RELEASE_BASE_URL": "http://127.0.0.1:1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert proc.returncode != 0, f"bad ESCUREL_VERSION {bad_ver!r} must fail"
+                assert "invalid ESCUREL_VERSION" in proc.stderr, f"expected validation error for {bad_ver!r}, got: {proc.stderr!r}"
+                assert proc.stdout == "", f"bad ESCUREL_VERSION must not write stdout: {proc.stdout!r}"
+
+            zero_rel = td_path / "zero-releases" / "latest" / "download"
+            zero_rel.mkdir(parents=True)
+            shutil.copyfile(archive_path, zero_rel / archive_name)
+            (zero_rel / "SHA256SUMS").write_text(f"{'0'*64}  {archive_name}\n", encoding="utf-8")
+            zero_server, _ = start_mock_server(td_path / "zero-releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--version"],
+                    env={
+                        "PATH": clean_path,
+                        "HOME": str(inv_home),
+                        "XDG_DATA_HOME": str(inv_data),
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{zero_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                zero_server.shutdown()
+            assert proc.returncode != 0, "all-zero SHA256SUMS digest must fail"
+            assert "no matching" in proc.stderr, f"expected no matching entry error for all-zero digest, got: {proc.stderr!r}"
+            assert proc.stdout == "", f"all-zero failure must not write stdout: {proc.stdout!r}"
+            ok("escurel-launcher (i) rejects invalid ESCUREL_VERSION and all-zero SHA256SUMS digest")
+        except Exception as e:
+            fail(f"escurel-launcher (i): {e}")
 else:
     fail("escurel-launcher e2e skipped because plugins/escurel/bin/escurel-launcher is missing or not executable")
 

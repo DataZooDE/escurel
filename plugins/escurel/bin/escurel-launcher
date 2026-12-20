@@ -109,15 +109,32 @@ if [ -n "${ESCUREL_BIN:-}" ]; then
 fi
 
 CACHE_ROOT="$(cache_bin_root)"
-CURRENT_BIN="${CACHE_ROOT}/current/escurel"
+PINNED_VERSION=""
+if [ -n "${ESCUREL_VERSION:-}" ] && [ "${ESCUREL_VERSION}" != "latest" ]; then
+    case "${ESCUREL_VERSION}" in
+        *..*|-*|"")
+            die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+            ;;
+    esac
+    if ! printf '%s' "${ESCUREL_VERSION}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+        die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+    fi
+    PINNED_VERSION="${ESCUREL_VERSION}"
+fi
+
+if [ -n "$PINNED_VERSION" ]; then
+    CURRENT_BIN="${CACHE_ROOT}/${PINNED_VERSION}/escurel"
+else
+    CURRENT_BIN="${CACHE_ROOT}/current/escurel"
+fi
 
 # 2. Cached verified binary in OS app data
 if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" != "1" ] && [ -x "$CURRENT_BIN" ]; then
     finish_exec "$CURRENT_BIN" "$@"
 fi
 
-# 3. Existing `escurel` on PATH
-if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" != "1" ]; then
+# 3. Existing `escurel` on PATH (only when no pinned version or forced download)
+if [ -z "$PINNED_VERSION" ] && [ "${ESCUREL_FORCE_DOWNLOAD:-0}" != "1" ]; then
     if path_bin="$(command -v escurel 2>/dev/null || true)" && [ -n "$path_bin" ] && [ -x "$path_bin" ]; then
         finish_exec "$path_bin" "$@"
     fi
@@ -128,12 +145,10 @@ detect_target
 
 BASE_URL="${ESCUREL_RELEASE_BASE_URL:-https://github.com/DataZooDE/escurel/releases}"
 BASE_URL="${BASE_URL%/}"
-if [ -n "${ESCUREL_VERSION:-}" ] && [ "${ESCUREL_VERSION}" != "latest" ]; then
-    RELEASE_URL="${BASE_URL}/download/v${ESCUREL_VERSION}"
-    PINNED_VERSION="${ESCUREL_VERSION}"
+if [ -n "$PINNED_VERSION" ]; then
+    RELEASE_URL="${BASE_URL}/download/v${PINNED_VERSION}"
 else
     RELEASE_URL="${BASE_URL}/latest/download"
-    PINNED_VERSION=""
 fi
 
 mkdir -p "$CACHE_ROOT"
@@ -155,7 +170,7 @@ MATCH="$(awk -v target="$TARGET" -v ext="$ARCHIVE_EXT" -v pinned="$PINNED_VERSIO
         name = $2
         sub(/^\*/, "", name)
         sub(/^\.\//, "", name)
-        if (sum !~ /^[0-9a-f]{64}$/) next
+        if (sum !~ /^[0-9a-f]{64}$/ || sum ~ /^0+$/) next
         if (name ~ /[\/\\]/ || name ~ /\.\./) next
         if (pinned != "") {
             expected = "escurel-" pinned "-" target "." ext
@@ -228,7 +243,16 @@ if [ -f "${STAGED_DIR}/escurel-server" ]; then
 fi
 
 VERSION_DIR="${CACHE_ROOT}/${VERSION}"
-if [ ! -d "$VERSION_DIR" ]; then
+if [ -d "$VERSION_DIR" ]; then
+    if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" = "1" ]; then
+        OLD_DIR="${TMP_DIR}/old-${VERSION}"
+        mv "$VERSION_DIR" "$OLD_DIR"
+        if ! mv "$STAGED_DIR" "$VERSION_DIR"; then
+            mv "$OLD_DIR" "$VERSION_DIR" 2>/dev/null || true
+            die "failed to replace ${VERSION_DIR}"
+        fi
+    fi
+else
     mv "$STAGED_DIR" "$VERSION_DIR" 2>/dev/null || {
         # Concurrent first-use race: another process already populated VERSION_DIR.
         if [ ! -x "${VERSION_DIR}/escurel" ]; then
@@ -241,8 +265,9 @@ ln -sfn "$VERSION" "${CACHE_ROOT}/current"
 trap - EXIT INT TERM
 rm -rf "$TMP_DIR"
 
-if [ ! -x "$CURRENT_BIN" ]; then
-    die "installed binary missing at ${CURRENT_BIN}"
+TARGET_BIN="${CACHE_ROOT}/current/escurel"
+if [ ! -x "$TARGET_BIN" ]; then
+    die "installed binary missing at ${TARGET_BIN}"
 fi
 
-finish_exec "$CURRENT_BIN" "$@"
+finish_exec "$TARGET_BIN" "$@"

@@ -153,7 +153,7 @@ function parseChecksumManifest(text, target, ext, pinnedVersion) {
     if (parts.length < 2) continue;
     const sum = parts[0].toLowerCase();
     let name = parts[1].replace(/^\*/, "").replace(/^\.\//, "");
-    if (!/^[0-9a-f]{64}$/.test(sum)) continue;
+    if (!/^[0-9a-f]{64}$/.test(sum) || /^0+$/.test(sum)) continue;
     if (name.includes("/") || name.includes("\\") || name.includes("..")) continue;
 
     if (expectedPinned) {
@@ -245,17 +245,28 @@ async function ensureBinary() {
 
   const host = detectTarget();
   const cacheRoot = cacheBinRoot();
-  const currentBin = path.join(cacheRoot, "current", `escurel${host.exe}`);
+  const rawPinned = process.env.ESCUREL_VERSION;
+  const pinnedVersion = rawPinned && rawPinned !== "latest" ? rawPinned : "";
+  if (
+    pinnedVersion &&
+    (!/^[0-9A-Za-z._+-]+$/.test(pinnedVersion) ||
+      pinnedVersion.includes("..") ||
+      pinnedVersion.startsWith("-"))
+  ) {
+    throw new Error(`invalid ESCUREL_VERSION '${pinnedVersion}'`);
+  }
 
-  if (process.env.ESCUREL_FORCE_DOWNLOAD !== "1" && isExecutableFile(currentBin)) {
-    return currentBin;
+  const forceDownload = process.env.ESCUREL_FORCE_DOWNLOAD === "1";
+  const currentBin = path.join(cacheRoot, "current", `escurel${host.exe}`);
+  const preferredBin = pinnedVersion
+    ? path.join(cacheRoot, pinnedVersion, `escurel${host.exe}`)
+    : currentBin;
+
+  if (!forceDownload && isExecutableFile(preferredBin)) {
+    return preferredBin;
   }
 
   const baseUrl = (process.env.ESCUREL_RELEASE_BASE_URL || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, "");
-  const pinnedVersion =
-    process.env.ESCUREL_VERSION && process.env.ESCUREL_VERSION !== "latest"
-      ? process.env.ESCUREL_VERSION
-      : "";
   const releaseUrl = pinnedVersion
     ? `${baseUrl}/download/v${pinnedVersion}`
     : `${baseUrl}/latest/download`;
@@ -310,7 +321,20 @@ async function ensureBinary() {
     }
 
     const versionDir = path.join(cacheRoot, entry.version);
-    if (!fs.existsSync(versionDir)) {
+    if (fs.existsSync(versionDir)) {
+      if (forceDownload) {
+        const oldDir = path.join(tmpDir, `old-${entry.version}`);
+        fs.renameSync(versionDir, oldDir);
+        try {
+          fs.renameSync(stagedDir, versionDir);
+        } catch (err) {
+          if (fs.existsSync(oldDir) && !fs.existsSync(versionDir)) {
+            fs.renameSync(oldDir, versionDir);
+          }
+          throw err;
+        }
+      }
+    } else {
       try {
         fs.renameSync(stagedDir, versionDir);
       } catch (err) {
