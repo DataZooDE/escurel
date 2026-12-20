@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Escurel Draft Review</title>
+<style>
+:root {
+  --vscode-font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vscode-font-size: 13px;
+  --vscode-editor-font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --vscode-editor-background: #FFFFFF;
+  --vscode-sideBar-background: #F8FAFC;
+  --vscode-editorWidget-background: #F8FAFC;
+  --vscode-menu-background: #FFFFFF;
+  --vscode-menu-foreground: #0F172A;
+  --vscode-menu-border: #E2E8F0;
+  --vscode-menu-selectionBackground: #F1F5F9;
+  --vscode-menu-selectionForeground: #0F172A;
+  --vscode-foreground: #0F172A;
+  --vscode-descriptionForeground: #475569;
+  --vscode-widget-border: #E2E8F0;
+  --vscode-panel-border: #E2E8F0;
+  --vscode-focusBorder: #0B4F4A;
+  --vscode-button-background: #0B4F4A;
+  --vscode-button-foreground: #FFFFFF;
+  --vscode-button-hoverBackground: #093E3A;
+  --vscode-button-secondaryBackground: #F8FAFC;
+  --vscode-button-secondaryForeground: #0F172A;
+  --vscode-button-secondaryHoverBackground: #E2E8F0;
+  --vscode-badge-background: #F1F5F9;
+  --vscode-badge-foreground: #0F172A;
+  --vscode-input-background: #FFFFFF;
+  --vscode-input-foreground: #0F172A;
+  --vscode-input-border: #CBD5E1;
+  --vscode-list-hoverBackground: #F1F5F9;
+  --vscode-editor-inactiveSelectionBackground: #E2E8F0;
+  --vscode-textLink-foreground: #0B4F4A;
+  --vscode-textLink-activeForeground: #093E3A;
+  --vscode-textBlockQuote-background: #F8FAFC;
+  --vscode-textCodeBlock-background: #F8FAFC;
+  --vscode-charts-purple: #6D28D9;
+  --vscode-charts-blue: #0B4F4A;
+  --vscode-charts-orange: #B45309;
+  --vscode-charts-green: #047857;
+  --vscode-errorForeground: #B91C1C;
+  --vscode-editorWarning-foreground: #B45309;
+  --vscode-editorInfo-foreground: #0B4F4A;
+  --vscode-widget-shadow: rgba(15, 23, 42, 0.08);
+}
+html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>"use strict";(()=>{var Ie=Object.defineProperty;var je=Object.getOwnPropertyDescriptor;var w=(o,e,t,r)=>{for(var s=r>1?void 0:r?je(e,t):e,n=o.length-1,i;n>=0;n--)(i=o[n])&&(s=(r?i(e,t,s):i(s))||s);return r&&s&&Ie(e,t,s),s};var W=globalThis,V=W.ShadowRoot&&(W.ShadyCSS===void 0||W.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,se=Symbol(),ye=new WeakMap,N=class{constructor(e,t,r){if(this._$cssResult$=!0,r!==se)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=e,this.t=t}get styleSheet(){let e=this.o,t=this.t;if(V&&e===void 0){let r=t!==void 0&&t.length===1;r&&(e=ye.get(t)),e===void 0&&((this.o=e=new CSSStyleSheet).replaceSync(this.cssText),r&&ye.set(t,e))}return e}toString(){return this.cssText}},$e=o=>new N(typeof o=="string"?o:o+"",void 0,se),b=(o,...e)=>{let t=o.length===1?o[0]:e.reduce((r,s,n)=>r+(i=>{if(i._$cssResult$===!0)return i.cssText;if(typeof i=="number")return i;throw Error("Value passed to 'css' function must be a 'css' function result: "+i+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(s)+o[n+1],o[0]);return new N(t,o,se)},xe=(o,e)=>{if(V)o.adoptedStyleSheets=e.map(t=>t instanceof CSSStyleSheet?t:t.styleSheet);else for(let t of e){let r=document.createElement("style"),s=W.litNonce;s!==void 0&&r.setAttribute("nonce",s),r.textContent=t.cssText,o.appendChild(r)}},oe=V?o=>o:o=>o instanceof CSSStyleSheet?(e=>{let t="";for(let r of e.cssRules)t+=r.cssText;return $e(t)})(o):o;var{is:ze,defineProperty:qe,getOwnPropertyDescriptor:We,getOwnPropertyNames:Ve,getOwnPropertySymbols:Ke,getPrototypeOf:Je}=Object,K=globalThis,_e=K.trustedTypes,Ge=_e?_e.emptyScript:"",Ze=K.reactiveElementPolyfillSupport,L=(o,e)=>o,O={toAttribute(o,e){switch(e){case Boolean:o=o?Ge:null;break;case Object:case Array:o=o==null?o:JSON.stringify(o)}return o},fromAttribute(o,e){let t=o;switch(e){case Boolean:t=o!==null;break;case Number:t=o===null?null:Number(o);break;case Object:case Array:try{t=JSON.parse(o)}catch{t=null}}return t}},J=(o,e)=>!ze(o,e),we={attribute:!0,type:String,converter:O,reflect:!1,useDefault:!1,hasChanged:J};Symbol.metadata??=Symbol("metadata"),K.litPropertyMetadata??=new WeakMap;var y=class extends HTMLElement{static addInitializer(e){this._$Ei(),(this.l??=[]).push(e)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(e,t=we){if(t.state&&(t.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(e)&&((t=Object.create(t)).wrapped=!0),this.elementProperties.set(e,t),!t.noAccessor){let r=Symbol(),s=this.getPropertyDescriptor(e,r,t);s!==void 0&&qe(this.prototype,e,s)}}static getPropertyDescriptor(e,t,r){let{get:s,set:n}=We(this.prototype,e)??{get(){return this[t]},set(i){this[t]=i}};return{get:s,set(i){let l=s?.call(this);n?.call(this,i),this.requestUpdate(e,l,r)},configurable:!0,enumerable:!0}}static getPropertyOptions(e){return this.elementProperties.get(e)??we}static _$Ei(){if(this.hasOwnProperty(L("elementProperties")))return;let e=Je(this);e.finalize(),e.l!==void 0&&(this.l=[...e.l]),this.elementProperties=new Map(e.elementProperties)}static finalize(){if(this.hasOwnProperty(L("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(L("properties"))){let t=this.properties,r=[...Ve(t),...Ke(t)];for(let s of r)this.createProperty(s,t[s])}let e=this[Symbol.metadata];if(e!==null){let t=litPropertyMetadata.get(e);if(t!==void 0)for(let[r,s]of t)this.elementProperties.set(r,s)}this._$Eh=new Map;for(let[t,r]of this.elementProperties){let s=this._$Eu(t,r);s!==void 0&&this._$Eh.set(s,t)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(e){let t=[];if(Array.isArray(e)){let r=new Set(e.flat(1/0).reverse());for(let s of r)t.unshift(oe(s))}else e!==void 0&&t.push(oe(e));return t}static _$Eu(e,t){let r=t.attribute;return r===!1?void 0:typeof r=="string"?r:typeof e=="string"?e.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(e=>this.enableUpdating=e),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(e=>e(this))}addController(e){(this._$EO??=new Set).add(e),this.renderRoot!==void 0&&this.isConnected&&e.hostConnected?.()}removeController(e){this._$EO?.delete(e)}_$E_(){let e=new Map,t=this.constructor.elementProperties;for(let r of t.keys())this.hasOwnProperty(r)&&(e.set(r,this[r]),delete this[r]);e.size>0&&(this._$Ep=e)}createRenderRoot(){let e=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return xe(e,this.constructor.elementStyles),e}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(e=>e.hostConnected?.())}enableUpdating(e){}disconnectedCallback(){this._$EO?.forEach(e=>e.hostDisconnected?.())}attributeChangedCallback(e,t,r){this._$AK(e,r)}_$ET(e,t){let r=this.constructor.elementProperties.get(e),s=this.constructor._$Eu(e,r);if(s!==void 0&&r.reflect===!0){let n=(r.converter?.toAttribute!==void 0?r.converter:O).toAttribute(t,r.type);this._$Em=e,n==null?this.removeAttribute(s):this.setAttribute(s,n),this._$Em=null}}_$AK(e,t){let r=this.constructor,s=r._$Eh.get(e);if(s!==void 0&&this._$Em!==s){let n=r.getPropertyOptions(s),i=typeof n.converter=="function"?{fromAttribute:n.converter}:n.converter?.fromAttribute!==void 0?n.converter:O;this._$Em=s;let l=i.fromAttribute(t,n.type);this[s]=l??this._$Ej?.get(s)??l,this._$Em=null}}requestUpdate(e,t,r,s=!1,n){if(e!==void 0){let i=this.constructor;if(s===!1&&(n=this[e]),r??=i.getPropertyOptions(e),!((r.hasChanged??J)(n,t)||r.useDefault&&r.reflect&&n===this._$Ej?.get(e)&&!this.hasAttribute(i._$Eu(e,r))))return;this.C(e,t,r)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(e,t,{useDefault:r,reflect:s,wrapped:n},i){r&&!(this._$Ej??=new Map).has(e)&&(this._$Ej.set(e,i??t??this[e]),n!==!0||i!==void 0)||(this._$AL.has(e)||(this.hasUpdated||r||(t=void 0),this._$AL.set(e,t)),s===!0&&this._$Em!==e&&(this._$Eq??=new Set).add(e))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(t){Promise.reject(t)}let e=this.scheduleUpdate();return e!=null&&await e,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[s,n]of this._$Ep)this[s]=n;this._$Ep=void 0}let r=this.constructor.elementProperties;if(r.size>0)for(let[s,n]of r){let{wrapped:i}=n,l=this[s];i!==!0||this._$AL.has(s)||l===void 0||this.C(s,void 0,n,l)}}let e=!1,t=this._$AL;try{e=this.shouldUpdate(t),e?(this.willUpdate(t),this._$EO?.forEach(r=>r.hostUpdate?.()),this.update(t)):this._$EM()}catch(r){throw e=!1,this._$EM(),r}e&&this._$AE(t)}willUpdate(e){}_$AE(e){this._$EO?.forEach(t=>t.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(e)),this.updated(e)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(e){return!0}update(e){this._$Eq&&=this._$Eq.forEach(t=>this._$ET(t,this[t])),this._$EM()}updated(e){}firstUpdated(e){}};y.elementStyles=[],y.shadowRootOptions={mode:"open"},y[L("elementProperties")]=new Map,y[L("finalized")]=new Map,Ze?.({ReactiveElement:y}),(K.reactiveElementVersions??=[]).push("2.1.2");var pe=globalThis,Ae=o=>o,G=pe.trustedTypes,ke=G?G.createPolicy("lit-html",{createHTML:o=>o}):void 0,Te="$lit$",_=`lit$${Math.random().toFixed(9).slice(2)}$`,Fe="?"+_,Qe=`<${Fe}>`,E=document,B=()=>E.createComment(""),H=o=>o===null||typeof o!="object"&&typeof o!="function",ue=Array.isArray,Xe=o=>ue(o)||typeof o?.[Symbol.iterator]=="function",ne=`[ 	
+\f\r]`,U=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,Ee=/-->/g,Re=/>/g,A=RegExp(`>|${ne}(?:([^\\s"'>=/]+)(${ne}*=${ne}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),Se=/'/g,Pe=/"/g,De=/^(?:script|style|textarea|title)$/i,he=o=>(e,...t)=>({_$litType$:o,strings:e,values:t}),d=he(1),dt=he(2),ct=he(3),R=Symbol.for("lit-noChange"),c=Symbol.for("lit-nothing"),Ce=new WeakMap,k=E.createTreeWalker(E,129);function Me(o,e){if(!ue(o)||!o.hasOwnProperty("raw"))throw Error("invalid template strings array");return ke!==void 0?ke.createHTML(e):e}var Ye=(o,e)=>{let t=o.length-1,r=[],s,n=e===2?"<svg>":e===3?"<math>":"",i=U;for(let l=0;l<t;l++){let a=o[l],p,h,u=-1,v=0;for(;v<a.length&&(i.lastIndex=v,h=i.exec(a),h!==null);)v=i.lastIndex,i===U?h[1]==="!--"?i=Ee:h[1]!==void 0?i=Re:h[2]!==void 0?(De.test(h[2])&&(s=RegExp("</"+h[2],"g")),i=A):h[3]!==void 0&&(i=A):i===A?h[0]===">"?(i=s??U,u=-1):h[1]===void 0?u=-2:(u=i.lastIndex-h[2].length,p=h[1],i=h[3]===void 0?A:h[3]==='"'?Pe:Se):i===Pe||i===Se?i=A:i===Ee||i===Re?i=U:(i=A,s=void 0);let x=i===A&&o[l+1].startsWith("/>")?" ":"";n+=i===U?a+Qe:u>=0?(r.push(p),a.slice(0,u)+Te+a.slice(u)+_+x):a+_+(u===-2?l:x)}return[Me(o,n+(o[t]||"<?>")+(e===2?"</svg>":e===3?"</math>":"")),r]},I=class o{constructor({strings:e,_$litType$:t},r){let s;this.parts=[];let n=0,i=0,l=e.length-1,a=this.parts,[p,h]=Ye(e,t);if(this.el=o.createElement(p,r),k.currentNode=this.el.content,t===2||t===3){let u=this.el.content.firstChild;u.replaceWith(...u.childNodes)}for(;(s=k.nextNode())!==null&&a.length<l;){if(s.nodeType===1){if(s.hasAttributes())for(let u of s.getAttributeNames())if(u.endsWith(Te)){let v=h[i++],x=s.getAttribute(u).split(_),q=/([.?@])?(.*)/.exec(v);a.push({type:1,index:n,name:q[2],strings:x,ctor:q[1]==="."?ae:q[1]==="?"?le:q[1]==="@"?de:M}),s.removeAttribute(u)}else u.startsWith(_)&&(a.push({type:6,index:n}),s.removeAttribute(u));if(De.test(s.tagName)){let u=s.textContent.split(_),v=u.length-1;if(v>0){s.textContent=G?G.emptyScript:"";for(let x=0;x<v;x++)s.append(u[x],B()),k.nextNode(),a.push({type:2,index:++n});s.append(u[v],B())}}}else if(s.nodeType===8)if(s.data===Fe)a.push({type:2,index:n});else{let u=-1;for(;(u=s.data.indexOf(_,u+1))!==-1;)a.push({type:7,index:n}),u+=_.length-1}n++}}static createElement(e,t){let r=E.createElement("template");return r.innerHTML=e,r}};function D(o,e,t=o,r){if(e===R)return e;let s=r!==void 0?t._$Co?.[r]:t._$Cl,n=H(e)?void 0:e._$litDirective$;return s?.constructor!==n&&(s?._$AO?.(!1),n===void 0?s=void 0:(s=new n(o),s._$AT(o,t,r)),r!==void 0?(t._$Co??=[])[r]=s:t._$Cl=s),s!==void 0&&(e=D(o,s._$AS(o,e.values),s,r)),e}var ie=class{constructor(e,t){this._$AV=[],this._$AN=void 0,this._$AD=e,this._$AM=t}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(e){let{el:{content:t},parts:r}=this._$AD,s=(e?.creationScope??E).importNode(t,!0);k.currentNode=s;let n=k.nextNode(),i=0,l=0,a=r[0];for(;a!==void 0;){if(i===a.index){let p;a.type===2?p=new j(n,n.nextSibling,this,e):a.type===1?p=new a.ctor(n,a.name,a.strings,this,e):a.type===6&&(p=new ce(n,this,e)),this._$AV.push(p),a=r[++l]}i!==a?.index&&(n=k.nextNode(),i++)}return k.currentNode=E,s}p(e){let t=0;for(let r of this._$AV)r!==void 0&&(r.strings!==void 0?(r._$AI(e,r,t),t+=r.strings.length-2):r._$AI(e[t])),t++}},j=class o{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(e,t,r,s){this.type=2,this._$AH=c,this._$AN=void 0,this._$AA=e,this._$AB=t,this._$AM=r,this.options=s,this._$Cv=s?.isConnected??!0}get parentNode(){let e=this._$AA.parentNode,t=this._$AM;return t!==void 0&&e?.nodeType===11&&(e=t.parentNode),e}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(e,t=this){e=D(this,e,t),H(e)?e===c||e==null||e===""?(this._$AH!==c&&this._$AR(),this._$AH=c):e!==this._$AH&&e!==R&&this._(e):e._$litType$!==void 0?this.$(e):e.nodeType!==void 0?this.T(e):Xe(e)?this.k(e):this._(e)}O(e){return this._$AA.parentNode.insertBefore(e,this._$AB)}T(e){this._$AH!==e&&(this._$AR(),this._$AH=this.O(e))}_(e){this._$AH!==c&&H(this._$AH)?this._$AA.nextSibling.data=e:this.T(E.createTextNode(e)),this._$AH=e}$(e){let{values:t,_$litType$:r}=e,s=typeof r=="number"?this._$AC(e):(r.el===void 0&&(r.el=I.createElement(Me(r.h,r.h[0]),this.options)),r);if(this._$AH?._$AD===s)this._$AH.p(t);else{let n=new ie(s,this),i=n.u(this.options);n.p(t),this.T(i),this._$AH=n}}_$AC(e){let t=Ce.get(e.strings);return t===void 0&&Ce.set(e.strings,t=new I(e)),t}k(e){ue(this._$AH)||(this._$AH=[],this._$AR());let t=this._$AH,r,s=0;for(let n of e)s===t.length?t.push(r=new o(this.O(B()),this.O(B()),this,this.options)):r=t[s],r._$AI(n),s++;s<t.length&&(this._$AR(r&&r._$AB.nextSibling,s),t.length=s)}_$AR(e=this._$AA.nextSibling,t){for(this._$AP?.(!1,!0,t);e!==this._$AB;){let r=Ae(e).nextSibling;Ae(e).remove(),e=r}}setConnected(e){this._$AM===void 0&&(this._$Cv=e,this._$AP?.(e))}},M=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(e,t,r,s,n){this.type=1,this._$AH=c,this._$AN=void 0,this.element=e,this.name=t,this._$AM=s,this.options=n,r.length>2||r[0]!==""||r[1]!==""?(this._$AH=Array(r.length-1).fill(new String),this.strings=r):this._$AH=c}_$AI(e,t=this,r,s){let n=this.strings,i=!1;if(n===void 0)e=D(this,e,t,0),i=!H(e)||e!==this._$AH&&e!==R,i&&(this._$AH=e);else{let l=e,a,p;for(e=n[0],a=0;a<n.length-1;a++)p=D(this,l[r+a],t,a),p===R&&(p=this._$AH[a]),i||=!H(p)||p!==this._$AH[a],p===c?e=c:e!==c&&(e+=(p??"")+n[a+1]),this._$AH[a]=p}i&&!s&&this.j(e)}j(e){e===c?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,e??"")}},ae=class extends M{constructor(){super(...arguments),this.type=3}j(e){this.element[this.name]=e===c?void 0:e}},le=class extends M{constructor(){super(...arguments),this.type=4}j(e){this.element.toggleAttribute(this.name,!!e&&e!==c)}},de=class extends M{constructor(e,t,r,s,n){super(e,t,r,s,n),this.type=5}_$AI(e,t=this){if((e=D(this,e,t,0)??c)===R)return;let r=this._$AH,s=e===c&&r!==c||e.capture!==r.capture||e.once!==r.once||e.passive!==r.passive,n=e!==c&&(r===c||s);s&&this.element.removeEventListener(this.name,this,r),n&&this.element.addEventListener(this.name,this,e),this._$AH=e}handleEvent(e){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,e):this._$AH.handleEvent(e)}},ce=class{constructor(e,t,r){this.element=e,this.type=6,this._$AN=void 0,this._$AM=t,this.options=r}get _$AU(){return this._$AM._$AU}_$AI(e){D(this,e)}};var et=pe.litHtmlPolyfillSupport;et?.(I,j),(pe.litHtmlVersions??=[]).push("3.3.3");var Ne=(o,e,t)=>{let r=t?.renderBefore??e,s=r._$litPart$;if(s===void 0){let n=t?.renderBefore??null;r._$litPart$=s=new j(e.insertBefore(B(),n),n,void 0,t??{})}return s._$AI(o),s};var ge=globalThis,f=class extends y{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let e=super.createRenderRoot();return this.renderOptions.renderBefore??=e.firstChild,e}update(e){let t=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(e),this._$Do=Ne(t,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return R}};f._$litElement$=!0,f.finalized=!0,ge.litElementHydrateSupport?.({LitElement:f});var tt=ge.litElementPolyfillSupport;tt?.({LitElement:f});(ge.litElementVersions??=[]).push("4.2.2");var rt={attribute:!0,type:String,converter:O,reflect:!1,hasChanged:J},st=(o=rt,e,t)=>{let{kind:r,metadata:s}=t,n=globalThis.litPropertyMetadata.get(s);if(n===void 0&&globalThis.litPropertyMetadata.set(s,n=new Map),r==="setter"&&((o=Object.create(o)).wrapped=!0),n.set(t.name,o),r==="accessor"){let{name:i}=t;return{set(l){let a=e.get.call(this);e.set.call(this,l),this.requestUpdate(i,a,o,!0,l)},init(l){return l!==void 0&&this.C(i,void 0,o,l),l}}}if(r==="setter"){let{name:i}=t;return function(l){let a=this[i];e.call(this,l),this.requestUpdate(i,a,o,!0,l)}}throw Error("Unsupported decorator location: "+r)};function S(o){return(e,t)=>typeof t=="object"?st(o,e,t):((r,s,n)=>{let i=s.hasOwnProperty(n);return s.constructor.createProperty(n,r),i?Object.getOwnPropertyDescriptor(s,n):void 0})(o,e,t)}function me(o){return S({...o,state:!0,attribute:!1})}var Q=b`
+  :host {
+    --escurel-skill: var(--vscode-charts-purple, #6D28D9);
+    --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
+    --escurel-event: var(--vscode-charts-orange, #B45309);
+    --escurel-run: var(--vscode-charts-green, #047857);
+    --escurel-run-failed: var(--vscode-errorForeground, #B91C1C);
+    /* One colour for every rule: in high contrast that is contrastBorder, otherwise rules alternated
+       between it and the widget border. Outer leaf falls back to Nidorel Light border. */
+    --escurel-border: var(
+      --vscode-contrastBorder,
+      var(--vscode-widget-border, var(--vscode-panel-border, #E2E8F0))
+    );
+    --escurel-muted: var(--vscode-descriptionForeground, #475569);
+    color: var(--vscode-foreground, #0F172A);
+    font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+    font-size: var(--vscode-font-size, 13px);
+    background: var(--vscode-editor-background, #FFFFFF);
+    display: block;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    /* High-contrast themes paint buttons black on black and rely on this border to
+       show where one is; VS Code sets both tokens only there, so light and dark
+       stay borderless. A transparent border here made every button in every
+       webview indistinguishable from text in high contrast. */
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 2px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  button:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: 1px;
+  }
+  /* The one thing to do on a page: the filled button of the VS Code theme (Nidorel teal outside VS Code). */
+  button.primary {
+    background: var(--vscode-button-background, #0B4F4A);
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  button.primary:hover {
+    background: var(--vscode-button-hoverBackground, #093E3A);
+  }
+  .chip {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 9px;
+    font-size: 0.85em;
+    line-height: 1.6;
+    background: var(--vscode-badge-background, #F8FAFC);
+    color: var(--vscode-badge-foreground, #0F172A);
+    /* High contrast drops the fill; the outline keeps it a chip. Transparent elsewhere. */
+    border: 1px solid var(--vscode-contrastBorder, transparent);
+  }
+  .muted {
+    color: var(--escurel-muted);
+  }
+  /* For people who ask the system for less motion. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+  /* When the system forces colours, state must not rest on fills: keep every chip, badge and button
+     outlined, in the system's own colours. */
+  @media (forced-colors: active) {
+    .chip,
+    .badge,
+    button {
+      border: 1px solid ButtonText;
+      forced-color-adjust: auto;
+    }
+  }
+`,Qt=b`
+  .split {
+    position: relative;
+    display: inline-flex;
+    vertical-align: middle;
+  }
+  .split .primary,
+  .split .chevron {
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    padding: 2px 10px;
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  .split .primary {
+    border-radius: 2px 0 0 2px;
+  }
+  .split .chevron {
+    border-radius: 0 2px 2px 0;
+    padding: 2px 6px;
+    border-left: 1px solid var(--vscode-editor-background, #FFFFFF);
+  }
+  .skill-button .primary,
+  .skill-button .chevron {
+    /* Dark and high-contrast themes define charts.purple as a LIGHT purple, which made the white
+       label about 3:1. Mixing in black keeps the hue and the label above 4.5:1 in every theme. */
+    background: color-mix(in srgb, var(--escurel-skill) 62%, black);
+  }
+  .instance-button .primary {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-instance);
+    font-weight: 600;
+  }
+  .instance-button .chevron {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-skill);
+  }
+  .split [role='menu'] {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 5;
+    min-width: 240px;
+    margin: 0;
+    padding: 4px 0;
+    list-style: none;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #FFFFFF));
+    color: var(--vscode-menu-foreground, var(--vscode-foreground, #0F172A));
+    border: 1px solid var(--vscode-menu-border, var(--escurel-border));
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(15, 23, 42, 0.12));
+  }
+  .split [role='menu'].up {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
+  .split [role='menuitem'] {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 4px 12px;
+    border: 0;
+    border-radius: 0;
+    color: inherit;
+  }
+  .split [role='menuitem']:hover,
+  .split [role='menuitem']:focus-visible {
+    background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground, #F8FAFC));
+    color: var(--vscode-menu-selectionForeground, inherit);
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: -1px;
+  }
+  .split .menu-header {
+    padding: 2px 12px 6px;
+    font-size: 0.85em;
+    color: var(--escurel-muted);
+  }
+`,Xt=b`
+  escurel-field {
+    display: contents;
+  }
+  .field {
+    display: grid;
+    grid-template-columns: minmax(120px, 180px) 1fr;
+    gap: 4px 12px;
+    align-items: center;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--escurel-border);
+  }
+  .name {
+    color: var(--escurel-muted);
+  }
+  .required {
+    color: var(--vscode-editorWarning-foreground, #B45309);
+  }
+  .badge {
+    border: 1px solid var(--escurel-border);
+    border-radius: 9px;
+    padding: 0 8px;
+  }
+  .links {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .markdown {
+    white-space: pre-wrap;
+    font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+  }
+  input,
+  textarea {
+    font: inherit;
+    color: var(--vscode-input-foreground, #0F172A);
+    background: var(--vscode-input-background, #FFFFFF);
+    border: 1px solid var(--vscode-input-border, var(--escurel-border));
+    border-radius: 2px;
+    padding: 2px 6px;
+  }
+  input:disabled,
+  textarea:disabled {
+    opacity: 0.8;
+  }
+`;var X={attention:"needs attention",ok:"ok",neutral:""},P=class extends f{constructor(){super(...arguments);this.values={};this.errors={}}static{this.styles=[Q,b`
+      :host {
+        background: transparent;
+      }
+      section.augment-section {
+        margin: 12px 0;
+      }
+      h2 {
+        font-size: 1.1em;
+        margin: 0 0 6px;
+      }
+      .augment-text,
+      .augment-empty,
+      .augment-unavailable,
+      .form-hint {
+        color: var(--escurel-muted);
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 2px 8px 2px 0;
+        border-bottom: 1px solid var(--escurel-border);
+      }
+      th {
+        color: var(--escurel-muted);
+        font-weight: normal;
+      }
+      .facts {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 2px 12px;
+        margin: 0;
+      }
+      .facts dt {
+        color: var(--escurel-muted);
+      }
+      .facts dd {
+        margin: 0;
+      }
+      .tone {
+        margin-left: 6px;
+        border: 1px solid currentColor;
+        border-radius: 2px;
+        padding: 0 4px;
+        font-size: 0.9em;
+      }
+      .tone.attention {
+        color: var(--vscode-editorWarning-foreground);
+      }
+      ul.list {
+        margin: 0;
+        padding-left: 18px;
+      }
+      .detail {
+        color: var(--escurel-muted);
+        margin-left: 6px;
+      }
+      .augment-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 8px 0;
+      }
+      button.primary,
+      form button[type='submit'] {
+        color: var(--vscode-button-secondaryForeground);
+        background: var(--vscode-button-secondaryBackground);
+      }
+      button.link {
+        color: var(--vscode-textLink-foreground);
+        padding: 0;
+        border: none;
+      }
+      form {
+        border: 1px solid var(--escurel-border);
+        border-radius: 2px;
+        padding: 8px 12px;
+        margin: 8px 0;
+        display: grid;
+        gap: 8px;
+      }
+      form h3 {
+        margin: 0;
+        font-size: 1em;
+      }
+      label {
+        display: grid;
+        gap: 2px;
+      }
+      textarea,
+      input[type='text'],
+      select {
+        font: inherit;
+        color: var(--vscode-input-foreground);
+        background: var(--vscode-input-background);
+        border: 1px solid var(--vscode-input-border, var(--escurel-border));
+        padding: 2px 4px;
+      }
+      .field-error,
+      .form-result.problem {
+        color: var(--vscode-errorForeground);
+      }
+    `]}emit(t,r){this.dispatchEvent(new CustomEvent(t,{detail:r,bubbles:!0,composed:!0}))}setValue(t,r,s){this.values={...this.values,[t]:{...this.values[t],[r]:s}}}submit(t,r){t.preventDefault();let s=this.values[r.id]??{},n={};for(let l of r.fields){let a=s[l.name];l.kind==="bool"?n[l.name]=a===!0:n[l.name]=typeof a=="string"?a:""}let i=r.fields.find(l=>l.required&&l.kind!=="bool"&&!String(n[l.name]).trim());if(i){this.errors={...this.errors,[r.id]:`${i.label} is required.`};return}this.errors={...this.errors,[r.id]:""},this.emit("augment-form",{id:r.id,values:n})}block(t){switch(t.type){case"text":return d`<p class="augment-text">${t.text}</p>`;case"facts":return d`<dl class="facts">
+          ${t.rows.map(r=>d`<dt>${r.label}</dt>
+                <dd>
+                  ${r.value}${r.tone&&X[r.tone]?d`<span class="tone ${r.tone}">${X[r.tone]}</span>`:c}
+                </dd>`)}
+        </dl>`;case"table":return d`<table>
+          <thead>
+            <tr>
+              ${t.columns.map(r=>d`<th scope="col">${r}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${t.rows.map(r=>d`<tr>
+                ${r.map((s,n)=>d`<td data-label=${t.columns[n]??""}>${s}</td>`)}
+              </tr>`)}
+          </tbody>
+        </table>`;case"list":return d`<ul class="list">
+          ${t.items.map(r=>d`<li>
+                ${r.key?d`<button class="link" @click=${()=>this.emit("augment-action",{id:r.key})}>
+                      ${r.label}
+                    </button>`:d`<span>${r.label}</span>`}
+                ${r.detail?d`<span class="detail">${r.detail}</span>`:c}
+                ${r.tone&&X[r.tone]?d`<span class="tone ${r.tone}">${X[r.tone]}</span>`:c}
+              </li>`)}
+        </ul>`}}field(t,r){let s=this.values[t.id]?.[r.name],n=d`${r.label}${r.required?d` <span aria-hidden="true">*</span>`:c}`;switch(r.kind){case"textarea":return d`<label
+          >${n}<textarea
+            rows="3"
+            maxlength=${r.maxLength}
+            .value=${typeof s=="string"?s:""}
+            @input=${i=>this.setValue(t.id,r.name,i.target.value)}
+          ></textarea
+        ></label>`;case"enum":return d`<label
+          >${n}<select
+            @change=${i=>this.setValue(t.id,r.name,i.target.value)}
+          >
+            <option value="" ?selected=${!s}></option>
+            ${r.values?.map(i=>d`<option value=${i} ?selected=${s===i}>${i}</option>`)}
+          </select></label
+        >`;case"bool":return d`<label
+          ><span
+            ><input
+              type="checkbox"
+              .checked=${s===!0}
+              @change=${i=>this.setValue(t.id,r.name,i.target.checked)}
+            />
+            ${r.label}</span
+          ></label
+        >`;default:return d`<label
+          >${n}<input
+            type="text"
+            maxlength=${r.maxLength}
+            .value=${typeof s=="string"?s:""}
+            @input=${i=>this.setValue(t.id,r.name,i.target.value)}
+        /></label>`}}form(t){let r=this.result?.id===t.id?this.result:void 0;return d`<form @submit=${s=>this.submit(s,t)} aria-label=${t.title}>
+      <h3>${t.title}</h3>
+      ${t.fields.map(s=>this.field(t,s))}
+      ${this.errors[t.id]?d`<div class="field-error" role="alert">${this.errors[t.id]}</div>`:c}
+      <div><button type="submit">${t.submitLabel}</button></div>
+      <p class="form-hint">Creates a proposal that a reviewer decides; nothing changes until then.</p>
+      ${r?d`<div class="form-result ${r.ok?"":"problem"}" role="status">${r.message}</div>`:c}
+    </form>`}render(){let t=this.view;return t?t.sections.length||t.actions.length||t.forms.length||t.unavailable?d`
+      ${t.sections.map(s=>d`<section class="augment-section" data-section=${s.id}>
+          <h2>${s.title}</h2>
+          ${s.blocks.length?s.blocks.map(n=>this.block(n)):d`<p class="augment-empty">${s.empty??"Nothing to show."}</p>`}
+        </section>`)}
+      ${t.actions.length?d`<div class="augment-actions">
+            ${t.actions.map(s=>d`<button
+                  class="primary"
+                  title=${s.hint??s.label}
+                  @click=${()=>this.emit("augment-action",{id:s.id})}
+                >
+                  ${s.label}
+                </button>`)}
+          </div>`:c}
+      ${t.forms.map(s=>this.form(s))}
+      ${t.unavailable?d`<p class="augment-unavailable" role="status">
+            Some additional information could not be read just now.
+          </p>`:c}
+    `:c:c}};w([S({attribute:!1})],P.prototype,"view",2),w([S({attribute:!1})],P.prototype,"result",2),w([me()],P.prototype,"values",2),w([me()],P.prototype,"errors",2);customElements.define("escurel-augment",P);var Y=class extends f{static{this.styles=[Q,b`
+      :host {
+        padding: 12px 20px 40px;
+      }
+      .status {
+        color: var(--escurel-muted);
+      }
+    `]}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}render(){return this.view?d`<escurel-augment
+      .view=${{...this.view,forms:[],actions:[]}}
+      @augment-action=${e=>this.send({type:"augment-action",id:e.detail.id})}
+    ></escurel-augment>`:d`<div class="status">Loading…</div>`}};w([S({attribute:!1})],Y.prototype,"view",2);customElements.define("escurel-review-preview",Y);function ee(o){if(o&&typeof o=="object"){let e=o;if(e.isError){let r=(Array.isArray(e.content)?e.content:[]).find(s=>typeof s=="object"&&s!==null&&"text"in s&&typeof s.text=="string");throw new Error(r?.text??"MCP tool call failed")}if("structuredContent"in e&&e.structuredContent!==void 0)return e.structuredContent;if(Array.isArray(e.content)){let t=e.content.find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string");if(t)try{return JSON.parse(t.text)}catch{return t.text}}}return o}function Le(o,e,t){let r={skill_id:o};if(e&&(r.cursor=e),t){let s=Object.entries(t);s[0]&&(r.frontmatter_key=s[0][0],r.frontmatter_value=s[0][1])}return r}function Oe(o="both"){return o==="inbound"||o==="in"?"in":o==="outbound"||o==="out"?"out":"both"}function Ue(o,e){if(e&&typeof e=="object"){let t=e;if(Array.isArray(t.edges)){let n=[],i=[];for(let l of t.edges){if(!l||typeof l!="object")continue;let a=typeof l.src_page=="string"?l.src_page:void 0,p=typeof l.dst_page=="string"?l.dst_page:void 0,h=typeof l.link_skill=="string"?l.link_skill:void 0;p===o&&a&&a!==o?n.push({page_id:a,skill:h,direction:"inbound",link_type:"wikilink"}):a===o&&p?i.push({page_id:p,skill:h,direction:"outbound",link_type:"wikilink"}):a&&a!==o?n.push({page_id:a,skill:h,direction:"inbound",link_type:"wikilink"}):p&&p!==o&&i.push({page_id:p,skill:h,direction:"outbound",link_type:"wikilink"})}return{page_id:o,inbound:n,outbound:i}}let r=Array.isArray(t.inbound)?t.inbound:Array.isArray(t.backlinks)?t.backlinks:[],s=Array.isArray(t.outbound)?t.outbound:Array.isArray(t.links)?t.links:[];return{page_id:typeof t.page_id=="string"?t.page_id:o,inbound:r,outbound:s}}return{page_id:o,inbound:[],outbound:[]}}var te=class{constructor(e={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=e=>{if(e.source&&e.source!==this.win.parent)return;let t=e.data;if(!t||typeof t!="object")return;let r=t;if(r.jsonrpc==="2.0"){if(r.id!==void 0&&this.pending.has(r.id)){let s=this.pending.get(r.id);this.pending.delete(r.id),r.error?s.reject(new Error(r.error.message??"MCP App RPC error")):s.resolve(r.result);return}if(r.method==="ui/notifications/tool-input"&&r.params)for(let s of this.toolInputListeners)s(r.params);else if(r.method==="ui/notifications/tool-result"&&r.params)for(let s of this.toolResultListeners)s(r.params)}};this.win=e.targetWindow??window,this.targetOrigin=e.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,e]of this.pending)e.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(e,t={}){let r=this.nextId++;return new Promise((s,n)=>{this.pending.set(r,{resolve:i=>s(i),reject:n}),this.win.parent.postMessage({jsonrpc:"2.0",id:r,method:e,params:t},this.targetOrigin)})}rpcNotify(e,t={}){this.win.parent.postMessage({jsonrpc:"2.0",method:e,params:t},this.targetOrigin)}async initialize(e){let t=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:e,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),t}onToolInput(e){return this.toolInputListeners.add(e),()=>this.toolInputListeners.delete(e)}onToolResult(e){return this.toolResultListeners.add(e),()=>this.toolResultListeners.delete(e)}notifySizeChange(e,t){this.rpcNotify("ui/size-change",{width:e,height:t})}async callTool(e,t={}){let r=await this.rpcRequest("tools/call",{name:e,arguments:t});return ee(r)}whoami(){return this.callTool("whoami")}async listTools(){let e=await this.rpcRequest("tools/list");return Array.isArray(e)?e:(e?.tools??[]).map(t=>t.name)}async listSkills(){let e=await this.callTool("list_skills");return Array.isArray(e)?e:e?.skills??[]}listInstances(e,t,r){return this.callTool("list_instances",Le(e,t,r))}expand(e,t,r){let s={page_id:e};return t!==void 0&&(s.full=t),r!==void 0&&(s.raw=r),this.callTool("expand",s)}search(e){return this.callTool("search",{q:e})}resolve(e){return this.callTool("resolve",{wikilink:e})}async neighbours(e,t="both"){let r=await this.callTool("neighbours",{page_id:e,direction:Oe(t)});return Ue(e,r)}updatePage(e,t,r,s){return this.callTool("update_page",{page_id:e,content:t,base_sha256:r})}deletePage(e){return this.callTool("delete_page",{page_id:e})}async listDrafts(){let e=await this.callTool("list_drafts");return Array.isArray(e)?e:e?.drafts??[]}async getDraft(e){let t=await this.callTool("get_draft",{draft_id:e});return"draft"in t?t.draft:t}promoteDraft(e){return this.callTool("promote_draft",{draft_id:e})}discardDraft(e){return this.callTool("discard_draft",{draft_id:e})}};var fe=document.getElementById("app")??document.body,C=new te,ve=document.createElement("div");ve.style.padding="16px";var T=document.createElement("div");T.style.display="flex";T.style.justifyContent="space-between";T.style.alignItems="center";T.style.gap="12px";T.style.marginBottom="12px";var be=document.createElement("strong");be.textContent="Draft Review";var re=document.createElement("div");re.style.display="flex";re.style.gap="8px";var g=document.createElement("button");g.textContent="Approve";g.style.background="var(--vscode-button-background, #0B4F4A)";g.style.color="var(--vscode-button-foreground, #FFFFFF)";g.style.border="none";g.style.borderRadius="4px";g.style.padding="4px 12px";g.style.cursor="pointer";var m=document.createElement("button");m.textContent="Discard";m.style.border="1px solid var(--vscode-widget-border, #E2E8F0)";m.style.background="var(--vscode-editor-background, #FFFFFF)";m.style.color="var(--vscode-foreground, #0F172A)";m.style.borderRadius="4px";m.style.padding="4px 12px";m.style.cursor="pointer";re.append(g,m);T.append(be,re);var $=document.createElement("div");$.style.marginBottom="10px";$.style.color="var(--vscode-descriptionForeground, #475569)";var Be=document.createElement("escurel-review-preview"),F=document.createElement("pre");F.style.background="var(--vscode-textCodeBlock-background, #F8FAFC)";F.style.border="1px solid var(--vscode-widget-border, #E2E8F0)";F.style.borderRadius="4px";F.style.padding="12px";F.style.whiteSpace="pre-wrap";ve.append(T,$,Be,F);fe.replaceChildren(ve);var z;function He(o){z=o.draft_id,be.textContent=`Draft: ${o.target_page_id}`,$.textContent=`${o.author}${o.reason?` \xB7 ${o.reason}`:""}`,F.textContent=o.content,Be.view={sections:[{id:"draft-summary",title:"Review summary",blocks:[{type:"facts",rows:[{label:"Target",value:o.target_page_id},{label:"Author",value:o.author},{label:"Status",value:o.status},...o.reason?[{label:"Reason",value:o.reason}]:[],...o.base_sha256?[{label:"Base SHA",value:o.base_sha256.slice(0,16)}]:[]]}]}],actions:[],forms:[]},C.notifySizeChange(fe.scrollWidth,fe.scrollHeight)}g.addEventListener("click",()=>{z&&C.promoteDraft(z).then(()=>{$.textContent="Approved.",g.disabled=!0,m.disabled=!0}).catch(o=>{$.textContent=o instanceof Error?o.message:String(o)})});m.addEventListener("click",()=>{z&&C.discardDraft(z).then(()=>{$.textContent="Discarded.",g.disabled=!0,m.disabled=!0}).catch(o=>{$.textContent=o instanceof Error?o.message:String(o)})});C.onToolResult(o=>{let e=ee(o),t="draft"in e&&e.draft?e.draft:e;t&&typeof t.draft_id=="string"&&He(t)});C.onToolInput(o=>{let e=o.arguments??o;typeof e.draft_id=="string"&&C.getDraft(e.draft_id).then(He).catch(t=>{$.textContent=t instanceof Error?t.message:String(t)})});C.initialize({name:"escurel-review",version:"0.1.0"}).catch(()=>{});})();
+/*! Bundled license information:
+
+@lit/reactive-element/css-tag.js:
+  (**
+   * @license
+   * Copyright 2019 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/reactive-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/lit-html.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-element/lit-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/is-server.js:
+  (**
+   * @license
+   * Copyright 2022 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/custom-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/property.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/state.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/event-options.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/base.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-all.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-async.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-elements.js:
+  (**
+   * @license
+   * Copyright 2021 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-nodes.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+*/
+</script>
+</body>
+</html>

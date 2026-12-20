@@ -2,7 +2,15 @@
 // bundle per webview under webview/<name>/main.ts → dist/webview/<name>.js.
 import * as esbuild from 'esbuild';
 import { readdirSync, existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+
+const litAlias = {
+  lit: resolve('node_modules/lit'),
+  'lit/decorators.js': resolve('node_modules/lit/decorators.js'),
+  'lit/directives/unsafe-html.js': resolve('node_modules/lit/directives/unsafe-html.js'),
+  'lit/directives/style-map.js': resolve('node_modules/lit/directives/style-map.js'),
+  'lit/directives/class-map.js': resolve('node_modules/lit/directives/class-map.js'),
+};
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
@@ -41,6 +49,7 @@ const webview = {
   target: 'es2022',
   outdir: 'dist/webview',
   tsconfig: 'tsconfig.webview.json',
+  alias: litAlias,
   sourcemap: !production,
   minify: production,
   logLevel: 'info',
@@ -92,6 +101,7 @@ const harness = {
   target: 'es2022',
   outdir: 'dist/test/visual',
   tsconfig: 'tsconfig.webview.json',
+  alias: litAlias,
   logLevel: 'info',
 };
 
