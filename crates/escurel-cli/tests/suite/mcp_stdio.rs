@@ -539,3 +539,382 @@ fn mcp_stdio_autostart_fatal_startup_error_fails_fast() {
         started.elapsed()
     );
 }
+
+#[test]
+fn mcp_without_auto_init_errors_when_uninitialized() {
+    let env = IsolatedEnv::new();
+    let out = env
+        .base_cmd(&["mcp", "--profile", "personal", "--autostart"])
+        .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run escurel mcp without --auto-init");
+    assert!(
+        !out.status.success(),
+        "expected failure when uninitialized without --auto-init"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay clean on error, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("config.toml not found"),
+        "expected missing config.toml error, got: {stderr}"
+    );
+    assert!(
+        !env.root.path().join("Escurel").exists(),
+        "must not create ~/Escurel without --auto-init"
+    );
+}
+
+#[test]
+fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize() {
+    let env = IsolatedEnv::new();
+    let expected_personal = env.root.path().join("Escurel").join("personal");
+
+    // Do NOT run `escurel init` or `escurel up`.
+    let mut child = env
+        .base_cmd(&[
+            "mcp",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--auto-init",
+        ])
+        .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("ESCUREL_NO_TRAY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn escurel mcp --auto-init");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = StdoutLineReader::new(stdout);
+
+    let init_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "auto-init-test", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init_resp["id"], 1, "unexpected init response: {init_resp}");
+    assert!(init_resp["result"]["serverInfo"].is_object());
+
+    let list_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    assert_eq!(list_resp["id"], 2);
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("result.tools array");
+    assert_eq!(
+        tools.len(),
+        10,
+        "expected exactly 10 tools in personal profile, got {}: {list_resp}",
+        tools.len()
+    );
+
+    // Check ~/Escurel/personal layout (only blobs/ and markdown/, with seeded personal-kb skills).
+    let mut top_entries: Vec<String> = std::fs::read_dir(&expected_personal)
+        .expect("read ~/Escurel/personal")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    top_entries.sort();
+    assert_eq!(top_entries, vec!["blobs", "markdown"]);
+    let mut skill_entries: Vec<String> = std::fs::read_dir(expected_personal.join("markdown/skills"))
+        .expect("read markdown/skills")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    skill_entries.sort();
+    assert_eq!(
+        skill_entries,
+        vec![
+            "decision.md",
+            "document.md",
+            "note.md",
+            "person.md",
+            "project.md",
+        ]
+    );
+
+    // Verify 0600 bearer token in OS app data.
+    let token_path = env.data_home.join("escurel/token");
+    assert!(token_path.exists(), "expected local token file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "auto-init mcp exited non-zero: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("auto-init") || stderr.contains("initialized"),
+        "expected auto-init diagnostic on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn mcp_auto_init_concurrent_race_succeeds_and_shares_one_daemon() {
+    let env = IsolatedEnv::new();
+
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let child = env
+            .base_cmd(&[
+                "mcp",
+                "--profile",
+                "personal",
+                "--autostart",
+                "--auto-init",
+            ])
+            .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+            .env("ESCUREL_NO_TRAY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent auto-init mcp");
+        children.push(child);
+    }
+
+    let mut handles = Vec::new();
+    for (idx, mut child) in children.into_iter().enumerate() {
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = StdoutLineReader::new(stdout);
+        let init_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "auto-init-race", "version": "1.0" }
+                }
+            }),
+        );
+        assert_eq!(init_resp["id"], 10 + idx, "init {idx} failed: {init_resp}");
+        assert!(init_resp["result"]["serverInfo"].is_object());
+        handles.push((child, stdin));
+    }
+
+    let status = env.run_ok(&["status"]);
+    assert_eq!(status["running"], true, "expected single running daemon: {status}");
+    assert!(status["pid"].as_u64().is_some());
+
+    for (child, stdin) in handles {
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "concurrent auto-init exited non-zero: {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn mcp_auto_init_skipped_for_remote_server() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+
+    let env = IsolatedEnv::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut sock, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = sock.set_nonblocking(false);
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("GET /healthz") {
+                ("200 OK", r#"{"ok":true}"#.to_owned())
+            } else {
+                let id = req
+                    .split("\r\n\r\n")
+                    .nth(1)
+                    .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                (
+                    "200 OK",
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"serverInfo": {"name": "mock"}}})
+                        .to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut child = env
+        .base_cmd(&[
+            "mcp",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--auto-init",
+        ])
+        .env("ESCUREL_SERVER", format!("http://{addr}"))
+        .env("ESCUREL_TOKEN", "remote-test-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = StdoutLineReader::new(stdout);
+    let resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "remote-test", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["result"]["serverInfo"]["name"], "mock");
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+    assert!(
+        output.status.success(),
+        "remote mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !env.config_home.join("escurel/config.toml").exists(),
+        "remote ESCUREL_SERVER must never create local config.toml"
+    );
+    assert!(
+        !env.root.path().join("Escurel").exists(),
+        "remote ESCUREL_SERVER must never create ~/Escurel"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_auto_init_headless_and_no_tray_skips_desktop_launch() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for mode in ["no_tray", "headless"] {
+        let env = IsolatedEnv::new();
+        let fake_bin_dir = env.root.path().join("fake-bin");
+        std::fs::create_dir_all(&fake_bin_dir).unwrap();
+        let sentinel = env.root.path().join("desktop-launched");
+        let fake_desktop = fake_bin_dir.join("escurel-desktop");
+        std::fs::write(
+            &fake_desktop,
+            format!("#!/bin/sh\necho launched > {}\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            fake_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = env.base_cmd(&[
+            "mcp",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--auto-init",
+        ]);
+        cmd.env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+            .env("PATH", path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if mode == "no_tray" {
+            cmd.env("ESCUREL_NO_TRAY", "1")
+                .env("DISPLAY", ":99");
+        } else {
+            cmd.env_remove("ESCUREL_NO_TRAY")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = StdoutLineReader::new(stdout);
+        let resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "skip-tray-test", "version": "1.0" }
+                }
+            }),
+        );
+        assert_eq!(resp["id"], 1);
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !sentinel.exists(),
+            "mode={mode} must NOT launch escurel-desktop"
+        );
+    }
+}

@@ -11,18 +11,22 @@
 //! `id`) produce no `stdout` line, and any diagnostic notes go to `stderr`.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use escurel_local::{
+    DEFAULT_LOCAL_LISTEN_HTTP, EnvLookup, ProcessEnv, TargetOs, non_empty_env,
+};
 use escurel_types::ToolProfile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::local::{self, LockState, UpArgs};
+use crate::local::{self, InitArgs, LockState, PackArg, ProviderArg, UpArgs};
 
 /// Clap value parser for [`ToolProfile`], keeping exact `possible_values` help/validation
 /// without duplicating the enum in `escurel-cli`.
@@ -47,6 +51,9 @@ pub struct McpArgs {
     /// Disable automatic `escurel-server --local` startup.
     #[arg(long)]
     pub no_autostart: bool,
+    /// Auto-initialize default `~/Escurel/personal/` workspace if `config.toml` is missing.
+    #[arg(long, default_value_t = false)]
+    pub auto_init: bool,
     /// Path to `escurel-server` binary (used when `--autostart` launches the daemon).
     #[arg(long, env = "ESCUREL_SERVER_BIN")]
     pub server_bin: Option<PathBuf>,
@@ -107,6 +114,175 @@ fn resolve_local_data_dir(cli_config: Option<&Path>) -> Option<PathBuf> {
     local::resolve_data_dir(cfg.as_ref()).ok()
 }
 
+pub(crate) fn should_launch_desktop(
+    auto_init: bool,
+    targeting_local: bool,
+    os: TargetOs,
+    env: &dyn EnvLookup,
+) -> bool {
+    if !auto_init || !targeting_local {
+        return false;
+    }
+    if non_empty_env(env, "ESCUREL_NO_TRAY").as_deref() == Some("1") {
+        return false;
+    }
+    match os {
+        TargetOs::Linux => {
+            non_empty_env(env, "DISPLAY").is_some()
+                || non_empty_env(env, "WAYLAND_DISPLAY").is_some()
+        }
+        TargetOs::MacOs | TargetOs::Windows => true,
+    }
+}
+
+pub(crate) fn find_desktop_binary(
+    os: TargetOs,
+    exe_dir: Option<&Path>,
+    env: &dyn EnvLookup,
+) -> Option<PathBuf> {
+    let exe_name = match os {
+        TargetOs::Windows => "escurel-desktop.exe",
+        TargetOs::MacOs | TargetOs::Linux => "escurel-desktop",
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join(exe_name));
+    }
+    match os {
+        TargetOs::MacOs => {
+            candidates.push(PathBuf::from(
+                "/Applications/Escurel Desktop.app/Contents/MacOS/escurel-desktop",
+            ));
+            candidates.push(PathBuf::from(
+                "/Applications/Escurel.app/Contents/MacOS/escurel-desktop",
+            ));
+            if let Some(home) = non_empty_env(env, "HOME") {
+                candidates.push(
+                    PathBuf::from(&home)
+                        .join("Applications/Escurel Desktop.app/Contents/MacOS/escurel-desktop"),
+                );
+                candidates.push(
+                    PathBuf::from(home)
+                        .join("Applications/Escurel.app/Contents/MacOS/escurel-desktop"),
+                );
+            }
+        }
+        TargetOs::Linux => {
+            candidates.push(PathBuf::from("/usr/local/bin/escurel-desktop"));
+            candidates.push(PathBuf::from("/usr/bin/escurel-desktop"));
+        }
+        TargetOs::Windows => {
+            if let Some(local) = non_empty_env(env, "LOCALAPPDATA") {
+                candidates.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("Escurel Desktop")
+                        .join(exe_name),
+                );
+            }
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let path_var = non_empty_env(env, "PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn maybe_launch_desktop(auto_init: bool, targeting_local: bool) {
+    if !should_launch_desktop(auto_init, targeting_local, TargetOs::current(), &ProcessEnv) {
+        return;
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let Some(bin) = find_desktop_binary(TargetOs::current(), exe_dir.as_deref(), &ProcessEnv)
+    else {
+        eprintln!("escurel mcp: Escurel Desktop binary not found; skipping optional tray launch");
+        return;
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    if let Err(e) = cmd.spawn() {
+        eprintln!(
+            "escurel mcp: optional Escurel Desktop launch failed ({}): {e}",
+            bin.display()
+        );
+    }
+}
+
+fn ensure_auto_initialized(cli_config: Option<&Path>) -> Result<()> {
+    let config_path = local::resolve_config_path(cli_config)?;
+    let data_dir = local::resolve_data_dir(None)?;
+    local::create_dir_0700(&data_dir)?;
+
+    let lock_path = data_dir.join("init.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+
+    if config_path.exists() {
+        eprintln!(
+            "escurel mcp: joining auto-initialized config at {}",
+            config_path.display()
+        );
+        return Ok(());
+    }
+
+    let listen = local::non_empty_env("ESCUREL_SERVER_LISTEN_HTTP")
+        .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN_HTTP.to_owned());
+    let init_res = local::cmd_init(
+        InitArgs {
+            workspace: "personal".to_owned(),
+            provider: ProviderArg::Zero,
+            pack: PackArg::PersonalKb,
+            sync_dir: None,
+            listen,
+            allow_non_loopback: false,
+            force: false,
+        },
+        cli_config,
+    );
+    match init_res {
+        Ok(val) => {
+            let ws_dir = val["workspace_dir"].as_str().unwrap_or("<default>");
+            eprintln!(
+                "escurel mcp: auto-initialized personal workspace ({ws_dir}) and config ({})",
+                config_path.display()
+            );
+            Ok(())
+        }
+        Err(err) if config_path.exists() || err.to_string().contains("already exists") => {
+            eprintln!(
+                "escurel mcp: joining concurrently initialized config at {}",
+                config_path.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn ensure_server_ready(
     args: &McpArgs,
     http: &reqwest::Client,
@@ -135,7 +311,10 @@ async fn ensure_server_ready(
             );
         }
         if !info.config_exists {
-            bail!("local escurel config.toml not found (run `escurel init` first)");
+            if !args.auto_init {
+                bail!("local escurel config.toml not found (run `escurel init` first)");
+            }
+            ensure_auto_initialized(cli_config)?;
         }
 
         let up_res = local::cmd_up(
@@ -181,6 +360,8 @@ async fn ensure_server_ready(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+
+    maybe_launch_desktop(args.auto_init, info.targeting_local);
 
     let url = build_mcp_endpoint_url(&info.base_url, info.workspace.as_deref(), args.profile);
     Ok((url, info.token))
@@ -532,6 +713,74 @@ mod tests {
         let no_flag = TestCli::try_parse_from(["escurel", "mcp", "--no-autostart"]).unwrap();
         let TestSub::Mcp(c) = no_flag.cmd;
         assert!(!c.should_autostart());
+        assert!(!c.auto_init);
+
+        let auto_init =
+            TestCli::try_parse_from(["escurel", "mcp", "--autostart", "--auto-init"]).unwrap();
+        let TestSub::Mcp(d) = auto_init.cmd;
+        assert!(d.should_autostart());
+        assert!(d.auto_init);
+    }
+
+    #[test]
+    fn desktop_launch_guard_respects_flags_remote_and_display() {
+        use std::collections::HashMap;
+        let mk = |pairs: &[(&str, &str)]| {
+            let m: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |k: &str| m.get(k).cloned()
+        };
+
+        assert!(!should_launch_desktop(
+            false,
+            true,
+            TargetOs::MacOs,
+            &mk(&[])
+        ));
+        assert!(!should_launch_desktop(
+            true,
+            false,
+            TargetOs::MacOs,
+            &mk(&[])
+        ));
+        assert!(!should_launch_desktop(
+            true,
+            true,
+            TargetOs::MacOs,
+            &mk(&[("ESCUREL_NO_TRAY", "1")])
+        ));
+        assert!(should_launch_desktop(
+            true,
+            true,
+            TargetOs::MacOs,
+            &mk(&[])
+        ));
+        assert!(should_launch_desktop(
+            true,
+            true,
+            TargetOs::Windows,
+            &mk(&[])
+        ));
+        assert!(!should_launch_desktop(
+            true,
+            true,
+            TargetOs::Linux,
+            &mk(&[])
+        ));
+        assert!(should_launch_desktop(
+            true,
+            true,
+            TargetOs::Linux,
+            &mk(&[("DISPLAY", ":0")])
+        ));
+        assert!(should_launch_desktop(
+            true,
+            true,
+            TargetOs::Linux,
+            &mk(&[("WAYLAND_DISPLAY", "wayland-0")])
+        ));
     }
 
     #[test]

@@ -18,13 +18,16 @@ pub use config::{
 pub use fs::{
     atomic_replace_file, create_dir_0700, create_randomized_temp_file, random_hex,
     replace_file_with_backup_fallback, write_file_atomic, write_secret_0600,
+    write_secret_0600_if_absent,
 };
 pub use lock::{LocalInstanceLock, LockError, LockState, ServerLockInfo, inspect_lock};
 pub use paths::{
     EnvLookup, ProcessEnv, REBUILD_CORPUS_MARKER, TargetOs, WorkspaceLayout, backups_dir,
     default_config_path, default_config_path_for, default_data_dir, default_data_dir_for,
-    default_token_path, expand_tilde, is_loopback_host, is_loopback_listen, non_empty_env,
-    paths_overlap, process_non_empty_env, rebuild_corpus_marker_path, server_lock_path,
-    server_log_path, validate_workspace_name, workspace_dir,
+    default_escurel_root, default_escurel_root_for, default_token_path,
+    default_workspace_sync_dir, default_workspace_sync_dir_for, expand_tilde, is_loopback_host,
+    is_loopback_listen, non_empty_env, paths_overlap, process_non_empty_env,
+    rebuild_corpus_marker_path, server_lock_path, server_log_path, validate_workspace_name,
+    workspace_dir,
 };
 pub use token::{LocalBearerToken, TokenError, generate_hex_token, verify_token_permissions};

@@ -125,6 +125,34 @@ pub fn replace_file_with_backup_fallback(src: &Path, dst: &Path) -> std::io::Res
     }
 }
 
+/// Write `content` to `path` with `0700` parent directory and `0600` Unix
+/// permissions ONLY if `path` does not already exist (atomic create-if-absent
+/// via randomized temp file + `hard_link`). Returns `Ok(true)` if created,
+/// `Ok(false)` if another process created `path` first.
+pub fn write_secret_0600_if_absent(path: &Path, content: &str) -> std::io::Result<bool> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_0700(parent)?;
+    }
+    let (mut file, tmp_path) = create_randomized_temp_file(path, true)?;
+    let link_res = (|| -> std::io::Result<bool> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        match std::fs::hard_link(&tmp_path, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp_path);
+    link_res
+}
+
 /// Write `content` to `path` with `0700` parent directory, randomized `create_new`
 /// temp file, `0600` Unix permissions, `sync_all`, and atomic replacement.
 pub fn write_secret_0600(path: &Path, content: &str) -> std::io::Result<()> {

@@ -148,6 +148,41 @@ pub fn default_data_dir_for(os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
     }
 }
 
+/// Default visible `~/Escurel` root folder for the current OS.
+#[must_use]
+pub fn default_escurel_root(env: &dyn EnvLookup) -> Option<PathBuf> {
+    default_escurel_root_for(TargetOs::current(), env)
+}
+
+/// Default visible `~/Escurel` root folder for a specific [`TargetOs`].
+#[must_use]
+pub fn default_escurel_root_for(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
+    match os {
+        TargetOs::MacOs | TargetOs::Linux => {
+            non_empty_env(env, "HOME").map(|h| PathBuf::from(h).join("Escurel"))
+        }
+        TargetOs::Windows => {
+            non_empty_env(env, "USERPROFILE").map(|u| PathBuf::from(u).join("Escurel"))
+        }
+    }
+}
+
+/// Default visible `~/Escurel/<workspace>` folder for the current OS.
+#[must_use]
+pub fn default_workspace_sync_dir(env: &dyn EnvLookup, workspace: &str) -> Option<PathBuf> {
+    default_workspace_sync_dir_for(TargetOs::current(), env, workspace)
+}
+
+/// Default visible `~/Escurel/<workspace>` folder for a specific [`TargetOs`].
+#[must_use]
+pub fn default_workspace_sync_dir_for(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    workspace: &str,
+) -> Option<PathBuf> {
+    default_escurel_root_for(os, env).map(|root| root.join(workspace))
+}
+
 /// Expand a leading `~`, `~/`, or `~\` using `HOME` / `USERPROFILE` when present.
 #[must_use]
 pub fn expand_tilde(raw: &str, env: &dyn EnvLookup) -> PathBuf {
@@ -423,6 +458,50 @@ mod tests {
         assert_eq!(
             default_data_dir_for(TargetOs::Linux, &linux_env),
             PathBuf::from("/home/carol/.xdg-data/escurel")
+        );
+    }
+
+    #[test]
+    fn default_workspace_sync_dir_matches_all_os_conventions() {
+        let mac_env = map_env(&[("HOME", "/Users/alice")]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::MacOs, &mac_env),
+            Some(PathBuf::from("/Users/alice/Escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::MacOs, &mac_env, "personal"),
+            Some(PathBuf::from("/Users/alice/Escurel/personal"))
+        );
+
+        let linux_env = map_env(&[("HOME", "/home/carol")]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::Linux, &linux_env),
+            Some(PathBuf::from("/home/carol/Escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::Linux, &linux_env, "work"),
+            Some(PathBuf::from("/home/carol/Escurel/work"))
+        );
+
+        let win_env = map_env(&[("USERPROFILE", r"C:\Users\bob")]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::Windows, &win_env),
+            Some(PathBuf::from(r"C:\Users\bob").join("Escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::Windows, &win_env, "personal"),
+            Some(
+                PathBuf::from(r"C:\Users\bob")
+                    .join("Escurel")
+                    .join("personal")
+            )
+        );
+
+        let empty_env = map_env(&[]);
+        assert_eq!(default_escurel_root_for(TargetOs::Linux, &empty_env), None);
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::Windows, &empty_env, "personal"),
+            None
         );
     }
 

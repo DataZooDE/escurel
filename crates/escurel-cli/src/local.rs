@@ -21,7 +21,7 @@ pub(crate) use escurel_local::{
     WorkspaceLayout, WorkspaceSection, WorkspaceSyncKind, default_token_path, generate_hex_token,
     inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap,
     process_non_empty_env as non_empty_env, server_log_path, validate_sync_section,
-    verify_token_permissions, write_file_atomic, write_secret_0600,
+    verify_token_permissions, write_file_atomic, write_secret_0600, write_secret_0600_if_absent,
 };
 use escurel_storage::remote::device_oauth::{
     DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
@@ -266,10 +266,33 @@ fn ensure_local_token(path: &Path) -> Result<()> {
         if !existing.trim().is_empty() {
             return Ok(());
         }
+        // Existing file is empty; overwrite atomically.
+        let token = generate_hex_token();
+        return write_secret_0600(path, &format!("{token}\n"))
+            .with_context(|| format!("write local token {}", path.display()));
     }
     let token = generate_hex_token();
-    write_secret_0600(path, &format!("{token}\n"))
-        .with_context(|| format!("write local token {}", path.display()))
+    let _created = write_secret_0600_if_absent(path, &format!("{token}\n"))
+        .with_context(|| format!("write local token {}", path.display()))?;
+    Ok(())
+}
+
+fn resolve_default_sync_dir(explicit: Option<PathBuf>, workspace: &str) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if non_empty_env("ESCUREL_DEFAULT_SYNC_DIR").as_deref() == Some("0") {
+        return None;
+    }
+    escurel_local::default_workspace_sync_dir(&ProcessEnv, workspace)
+}
+
+fn ensure_visible_workspace_dirs(sync_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(sync_dir.join("markdown"))
+        .with_context(|| format!("create {}", sync_dir.join("markdown").display()))?;
+    std::fs::create_dir_all(sync_dir.join("blobs"))
+        .with_context(|| format!("create {}", sync_dir.join("blobs").display()))?;
+    Ok(())
 }
 
 fn local_token_path(cfg: Option<&LocalConfig>, data_dir: &Path) -> PathBuf {
@@ -527,11 +550,15 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     }
 
     let data_dir = resolve_data_dir(None)?;
+    let sync_dir = resolve_default_sync_dir(args.sync_dir, &args.workspace);
+    if let Some(sync) = sync_dir.as_deref() {
+        validate_sync_dir(sync, &data_dir)?;
+    }
+
     create_dir_0700(&data_dir)?;
     create_dir_0700(&WorkspaceLayout::new(&data_dir, &args.workspace).ws_dir())?;
-
-    if let Some(sync) = args.sync_dir.as_deref() {
-        validate_sync_dir(sync, &data_dir)?;
+    if let Some(sync) = sync_dir.as_deref() {
+        ensure_visible_workspace_dirs(sync)?;
     }
 
     let token_path = default_token_path(&data_dir);
@@ -543,7 +570,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         WorkspaceSection {
             pack: Some(args.pack.as_str().to_owned()),
             seed_dir: None,
-            sync: args.sync_dir.as_ref().map(|p| SyncSection {
+            sync: sync_dir.as_ref().map(|p| SyncSection {
                 kind: Some("local_folder".to_owned()),
                 path: Some(p.display().to_string()),
                 ..Default::default()
@@ -572,7 +599,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     };
     save_config(&config_path, &cfg)?;
 
-    Ok(json!({
+    let mut out = json!({
         "status": "initialized",
         "config": config_path.display().to_string(),
         "data_dir": data_dir.display().to_string(),
@@ -580,7 +607,11 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         "default_workspace": args.workspace,
         "provider": args.provider.as_str(),
         "pack": args.pack.as_str(),
-    }))
+    });
+    if let Some(sync) = sync_dir.as_ref() {
+        out["workspace_dir"] = json!(sync.display().to_string());
+    }
+    Ok(out)
 }
 
 pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Value> {
@@ -620,11 +651,15 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
             if cfg.workspaces.contains_key(&name) {
                 bail!("workspace `{name}` already exists");
             }
+            let sync_dir = resolve_default_sync_dir(sync_dir, &name);
             if let Some(sync) = sync_dir.as_deref() {
                 validate_sync_dir(sync, &data_dir)?;
             }
             let ws_dir = data_dir.join("workspaces").join(&name);
             create_dir_0700(&ws_dir)?;
+            if let Some(sync) = sync_dir.as_deref() {
+                ensure_visible_workspace_dirs(sync)?;
+            }
             cfg.workspaces.insert(
                 name.clone(),
                 WorkspaceSection {
@@ -642,12 +677,16 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
                 cfg.server.default_workspace = Some(name.clone());
             }
             save_config(&config_path, &cfg)?;
-            Ok(json!({
+            let mut out = json!({
                 "status": "added",
                 "name": name,
                 "pack": pack.as_str(),
                 "data_dir": ws_dir.display().to_string(),
-            }))
+            });
+            if let Some(sync) = sync_dir.as_ref() {
+                out["workspace_dir"] = json!(sync.display().to_string());
+            }
+            Ok(out)
         }
         WorkspaceCmd::Use { name } => {
             if !cfg.workspaces.contains_key(&name) {
@@ -996,6 +1035,11 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
             let ws_dir = data_dir.join("workspaces").join(name);
             let db_path = ws_dir.join("escurel.duckdb");
             let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).ok();
+            let workspace_dir = ws
+                .sync
+                .as_ref()
+                .and_then(|s| s.path.as_deref())
+                .map(|p| expand_tilde(p).display().to_string());
             let sync_exists = ws
                 .sync
                 .as_ref()
@@ -1023,6 +1067,7 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
                 "name": name,
                 "default": c.server.default_workspace.as_deref() == Some(name.as_str()),
                 "pack": ws.pack,
+                "workspace_dir": workspace_dir,
                 "db_path": db_path.display().to_string(),
                 "db_bytes": db_bytes,
                 "sync": ws.sync,
@@ -1331,6 +1376,11 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 }
             }
 
+            let workspace_dir = ws
+                .sync
+                .as_ref()
+                .and_then(|s| s.path.as_deref())
+                .map(|p| expand_tilde(p).display().to_string());
             let ws_ok = isolated
                 && sync_dir_ok
                 && sync_config_ok
@@ -1341,6 +1391,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 "ok": ws_ok,
                 "status": if ws_ok { mode_label } else { "error".to_owned() },
                 "detail": json!({
+                    "workspace_dir": workspace_dir,
                     "isolated_db": isolated,
                     "sync_dir_exists": sync_dir_ok,
                     "sync_config_ok": sync_config_ok,

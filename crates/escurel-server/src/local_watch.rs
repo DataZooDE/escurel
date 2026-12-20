@@ -48,10 +48,13 @@ pub struct LocalWatchConfig {
     pub workspace: String,
     /// OS-local workspace directory (`<data_dir>/workspaces/<ws>`).
     pub ws_dir: PathBuf,
-    /// User-configured OneDrive / Google Drive / Obsidian directory.
+    /// User-configured OneDrive / Google Drive / Obsidian / `~/Escurel/<ws>` directory.
     pub sync_path: PathBuf,
     pub debounce_ms: u64,
     pub ignore: Vec<String>,
+    /// Optional starter-pack directory whose `skills/*.md` are copied once
+    /// into `<sync_path>/markdown/skills/` on first boot (never overwriting).
+    pub seed_dir: Option<PathBuf>,
 }
 
 /// Shared live readiness handle queried by `/w/<ws>/readyz` and `/readyz`.
@@ -901,6 +904,67 @@ fn resolve_abs_sync_path(sync_path: &Path) -> PathBuf {
     })
 }
 
+/// Copy starter-pack `skills/*.md` into `<sync_path>/markdown/skills/` once on
+/// first boot (before `watch-state.json` exists). Never overwrites existing
+/// files and never writes internal/hidden metadata into `sync_path`.
+fn seed_sync_dir_skills_once(sync_path: &Path, ws_dir: &Path, seed_dir: Option<&Path>) {
+    let Some(seed_dir) = seed_dir else {
+        return;
+    };
+    if ws_dir.join("watch-state.json").exists() {
+        return;
+    }
+    let src_skills = seed_dir.join("skills");
+    if !src_skills.is_dir() {
+        return;
+    }
+    let dst_skills = sync_path.join("markdown").join("skills");
+    let dst_blobs = sync_path.join("blobs");
+    if let Err(e) = std::fs::create_dir_all(&dst_skills) {
+        tracing::warn!(path = %dst_skills.display(), error = %e, "failed to create sync skills dir");
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dst_blobs) {
+        tracing::warn!(path = %dst_blobs.display(), error = %e, "failed to create sync blobs dir");
+    }
+    let Ok(entries) = std::fs::read_dir(&src_skills) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let is_md = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = dst_skills.join(name);
+        if dst.exists() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&src) {
+            match OpenOptions::new().write(true).create_new(true).open(&dst) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&bytes) {
+                        tracing::warn!(path = %dst.display(), error = %e, "failed to write seeded skill");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    tracing::warn!(path = %dst.display(), error = %e, "failed to create seeded skill");
+                }
+            }
+        }
+    }
+}
+
 /// Spawn the debounced local folder watcher for a workspace in `ESCUREL_MODE=local`.
 ///
 /// Never writes any database or state files inside `cfg.sync_path`. Returns the
@@ -911,6 +975,11 @@ pub(crate) fn spawn_workspace_watcher(
     indexer: IndexerHandle,
     events_tx: broadcast::Sender<Arc<EventInfo>>,
 ) -> (SharedWatchStatus, WatcherHandle) {
+    // Seed starter-pack skills synchronously BEFORE arming the OS watcher so
+    // files are present immediately when `escurel up` reports ready and no
+    // spurious startup FS events fire.
+    seed_sync_dir_skills_once(&cfg.sync_path, &cfg.ws_dir, cfg.seed_dir.as_deref());
+
     let state_path = cfg.ws_dir.join("watch-state.json");
     let persisted = load_watch_state(&state_path);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -1152,5 +1221,42 @@ mod tests {
         let rel = Path::new("relative-sync-folder");
         let abs = resolve_abs_sync_path(rel);
         assert!(abs.is_absolute(), "expected absolute path, got {abs:?}");
+    }
+
+    #[test]
+    fn seed_sync_dir_skills_once_copies_without_overwriting_or_resurrecting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seed_dir = dir.path().join("seed");
+        let seed_skills = seed_dir.join("skills");
+        let sync_dir = dir.path().join("sync");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&seed_skills).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(seed_skills.join("decision.md"), "seed-decision").unwrap();
+        std::fs::write(seed_skills.join("note.md"), "seed-note").unwrap();
+        std::fs::write(seed_skills.join("ignore.txt"), "not-md").unwrap();
+
+        // Pre-existing user file must NOT be overwritten.
+        std::fs::create_dir_all(sync_dir.join("markdown/skills")).unwrap();
+        std::fs::write(sync_dir.join("markdown/skills/note.md"), "user-edited").unwrap();
+
+        seed_sync_dir_skills_once(&sync_dir, &ws_dir, Some(&seed_dir));
+
+        assert_eq!(
+            std::fs::read_to_string(sync_dir.join("markdown/skills/decision.md")).unwrap(),
+            "seed-decision"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sync_dir.join("markdown/skills/note.md")).unwrap(),
+            "user-edited"
+        );
+        assert!(!sync_dir.join("markdown/skills/ignore.txt").exists());
+        assert!(sync_dir.join("blobs").is_dir());
+
+        // Once watch-state.json exists, a deleted skill must NOT be resurrected.
+        std::fs::remove_file(sync_dir.join("markdown/skills/decision.md")).unwrap();
+        std::fs::write(ws_dir.join("watch-state.json"), "{}").unwrap();
+        seed_sync_dir_skills_once(&sync_dir, &ws_dir, Some(&seed_dir));
+        assert!(!sync_dir.join("markdown/skills/decision.md").exists());
     }
 }

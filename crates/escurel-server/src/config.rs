@@ -4667,7 +4667,7 @@ impl EscurelConfig {
                 tenant: ws.name.clone(),
                 contextualize: self.ingest_contextualize,
                 attach_retrieval: Some(attach),
-                seed_dir,
+                seed_dir: seed_dir.clone(),
             };
 
             let opened = crate::boot_progress::open_index(&single_file).await?;
@@ -4783,6 +4783,7 @@ impl EscurelConfig {
                     sync_path: sync_path.clone(),
                     debounce_ms: ws.sync_debounce_ms,
                     ignore: ws.sync_ignore.clone(),
+                    seed_dir,
                 });
             } else if let Some(peer_cfg) = ws.peer_sync.as_ref() {
                 let peer_mirror =
