@@ -13,8 +13,8 @@ cask "escurel" do
   homepage "https://github.com/DataZooDE/escurel"
 
   app "Escurel.app"
-  binary "#{appdir}/Escurel.app/Contents/MacOS/escurel"
-  binary "#{appdir}/Escurel.app/Contents/MacOS/escurel-server"
+  binary "#{appdir}/Escurel.app/Contents/Helpers/escurel"
+  binary "#{appdir}/Escurel.app/Contents/Helpers/escurel-server"
 
   caveats <<~EOS
     Escurel Desktop targets macOS arm64 (Apple Silicon) and macOS amd64 (Intel).

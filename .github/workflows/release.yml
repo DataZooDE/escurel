@@ -811,14 +811,15 @@ jobs:
           mkdir -p dist-desktop .dmg-stage
           rm -rf .dmg-stage/Escurel.app .dmg-stage/Applications
           cp -R "$APP" .dmg-stage/Escurel.app
-          APP_MACOS=".dmg-stage/Escurel.app/Contents/MacOS"
-          cp "$SRC/escurel" "$APP_MACOS/escurel"
-          cp "$SRC/escurel-server" "$APP_MACOS/escurel-server"
-          cp "$SRC/libduckdb.dylib" "$APP_MACOS/libduckdb.dylib"
-          chmod +x "$APP_MACOS/escurel" "$APP_MACOS/escurel-server"
-          rm -rf "$APP_MACOS/packs"
-          cp -R "$SRC/packs" "$APP_MACOS/packs"
-          ls -la "$APP_MACOS"
+          APP_HELPERS=".dmg-stage/Escurel.app/Contents/Helpers"
+          mkdir -p "$APP_HELPERS"
+          cp "$SRC/escurel" "$APP_HELPERS/escurel"
+          cp "$SRC/escurel-server" "$APP_HELPERS/escurel-server"
+          cp "$SRC/libduckdb.dylib" "$APP_HELPERS/libduckdb.dylib"
+          chmod +x "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server"
+          rm -rf "$APP_HELPERS/packs"
+          cp -R "$SRC/packs" "$APP_HELPERS/packs"
+          ls -la "$APP_HELPERS"
 
           if [[ -n "${APPLE_SIGNING_CERT_B64:-}" ]]; then
             TMP_SIGN="$(mktemp -d)"
@@ -842,7 +843,7 @@ jobs:
               IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
             fi
             [[ -n "$IDENTITY" ]] || { echo "ERROR: could not resolve Developer ID Application identity" >&2; exit 1; }
-            for bin in "$APP_MACOS/libduckdb.dylib" "$APP_MACOS/escurel" "$APP_MACOS/escurel-server"; do
+            for bin in "$APP_HELPERS/libduckdb.dylib" "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server"; do
               codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
             done
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" .dmg-stage/Escurel.app

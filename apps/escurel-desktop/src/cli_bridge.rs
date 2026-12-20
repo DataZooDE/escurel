@@ -414,9 +414,10 @@ fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
 ///
 /// Priority order:
 /// 1. `ESCUREL_BIN` environment variable
-/// 2. Sibling binary beside `escurel-desktop` (`exe_dir`)
-/// 3. OS app-data cache (`<data_dir>/bin/current/escurel[.exe]`)
-/// 4. `PATH`
+/// 2. Bundled macOS helper (`<app>/Contents/Helpers/escurel`) when running from `<app>/Contents/MacOS`
+/// 3. Sibling binary beside `escurel-desktop` (`exe_dir`)
+/// 4. OS app-data cache (`<data_dir>/bin/current/escurel[.exe]`)
+/// 5. `PATH`
 #[must_use]
 pub fn find_escurel_binary(env: &dyn EnvLookup, exe_dir: Option<&Path>) -> Option<PathBuf> {
     find_escurel_binary_for(TargetOs::current(), env, exe_dir, |p| p.is_file())
@@ -440,22 +441,33 @@ pub fn find_escurel_binary_for(
 
     let exe_name = os.exe_name();
 
-    // 2. Sibling binary next to escurel-desktop.
+    // 2. macOS app bundle Helpers directory (avoids case-insensitive Escurel/escurel collision in Contents/MacOS).
+    // 3. Sibling binary next to escurel-desktop.
     if let Some(dir) = exe_dir {
+        if os == TargetOs::MacOs
+            && dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+            && let Some(contents_dir) = dir.parent()
+            && contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        {
+            let helper = contents_dir.join("Helpers").join(exe_name);
+            if is_file(&helper) {
+                return Some(helper);
+            }
+        }
         let sibling = dir.join(exe_name);
         if is_file(&sibling) {
             return Some(sibling);
         }
     }
 
-    // 3. OS app-data cached binary.
+    // 4. OS app-data cached binary.
     if let Some(cached) = app_data_bin_current(os, env)
         && is_file(&cached)
     {
         return Some(cached);
     }
 
-    // 4. PATH fallback.
+    // 5. PATH fallback.
     if let Some(path_var) = non_empty_env(env, "PATH") {
         for dir in path_var.split(os.path_sep()) {
             let trimmed = dir.trim();
@@ -2105,6 +2117,59 @@ mod tests {
         let found =
             find_escurel_binary_for(TargetOs::Linux, &env_no_override, Some(exe_dir), |_| false);
         assert_eq!(found, None);
+    }
+
+    #[test]
+    fn find_escurel_binary_macos_prefers_helpers_then_sibling() {
+        let exe_dir = Path::new("/Applications/Escurel.app/Contents/MacOS");
+        let helpers_bin = Path::new("/Applications/Escurel.app/Contents/Helpers/escurel");
+        let sibling_bin = Path::new("/Applications/Escurel.app/Contents/MacOS/escurel");
+        let env_no_override = map_env(&[("HOME", "/Users/alice"), ("PATH", "/usr/bin")]);
+
+        // Both Helpers and sibling exist -> prefer Contents/Helpers/escurel
+        let found =
+            find_escurel_binary_for(TargetOs::MacOs, &env_no_override, Some(exe_dir), |p| {
+                p == helpers_bin || p == sibling_bin
+            });
+        assert_eq!(found, Some(helpers_bin.to_path_buf()));
+
+        // Only sibling exists -> preserve sibling fallback
+        let found =
+            find_escurel_binary_for(TargetOs::MacOs, &env_no_override, Some(exe_dir), |p| {
+                p == sibling_bin
+            });
+        assert_eq!(found, Some(sibling_bin.to_path_buf()));
+
+        // Only Helpers exists -> resolve Contents/Helpers/escurel
+        let found =
+            find_escurel_binary_for(TargetOs::MacOs, &env_no_override, Some(exe_dir), |p| {
+                p == helpers_bin
+            });
+        assert_eq!(found, Some(helpers_bin.to_path_buf()));
+
+        // ESCUREL_BIN override still wins over Contents/Helpers/escurel
+        let env_override = map_env(&[("ESCUREL_BIN", "/custom/escurel"), ("HOME", "/Users/alice")]);
+        let found = find_escurel_binary_for(TargetOs::MacOs, &env_override, Some(exe_dir), |p| {
+            p == Path::new("/custom/escurel") || p == helpers_bin || p == sibling_bin
+        });
+        assert_eq!(found, Some(PathBuf::from("/custom/escurel")));
+
+        // Linux ignores macOS Contents/Helpers layout
+        let found =
+            find_escurel_binary_for(TargetOs::Linux, &env_no_override, Some(exe_dir), |p| {
+                p == helpers_bin || p == sibling_bin
+            });
+        assert_eq!(found, Some(sibling_bin.to_path_buf()));
+
+        // Non-bundle macOS exe_dir ignores unrelated ../Helpers/escurel
+        let dev_dir = Path::new("/tmp/dev/target/debug");
+        let stray_helper = Path::new("/tmp/dev/target/Helpers/escurel");
+        let dev_sibling = Path::new("/tmp/dev/target/debug/escurel");
+        let found =
+            find_escurel_binary_for(TargetOs::MacOs, &env_no_override, Some(dev_dir), |p| {
+                p == stray_helper || p == dev_sibling
+            });
+        assert_eq!(found, Some(dev_sibling.to_path_buf()));
     }
 
     // --- parse_status_json ---

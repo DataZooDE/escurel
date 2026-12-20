@@ -335,7 +335,7 @@ if "desktop" in jobs:
         ".AppImage",
         ".deb",
         ".msi",
-        "Escurel.app/Contents/MacOS",
+        "Escurel.app/Contents/Helpers",
         "hdiutil create",
     ):
         if tok not in desktop_run:
@@ -453,7 +453,8 @@ required = [
     "macos-#{arch}.dmg",
     'app "Escurel.app"',
     "binary ",
-    "escurel-server",
+    "Contents/Helpers/escurel",
+    "Contents/Helpers/escurel-server",
     "~/Escurel/personal/",
     "escurel doctor",
 ]
