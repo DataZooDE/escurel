@@ -898,7 +898,10 @@ args = ["-y", "other-mcp"]
         merged["projects"]["/tmp/demo"]["trust_level"].as_str(),
         Some("trusted")
     );
-    assert_eq!(merged["mcp_servers"]["other"]["command"].as_str(), Some("npx"));
+    assert_eq!(
+        merged["mcp_servers"]["other"]["command"].as_str(),
+        Some("npx")
+    );
     assert!(
         merged["mcp_servers"]["escurel-personal"]["command"]
             .as_str()
@@ -918,7 +921,14 @@ args = ["-y", "other-mcp"]
     // Default `$CODEX_HOME/config.toml` resolution works without `--config-path`.
     let custom_codex_home = env.root.path().join("custom-codex-home");
     let out = Command::new(escurel_bin())
-        .args(["connect", "codex", "--workspace", "personal", "--profile", "knowledge"])
+        .args([
+            "connect",
+            "codex",
+            "--workspace",
+            "personal",
+            "--profile",
+            "knowledge",
+        ])
         .current_dir(&env.project_dir)
         .env("HOME", env.root.path())
         .env("USERPROFILE", env.root.path())

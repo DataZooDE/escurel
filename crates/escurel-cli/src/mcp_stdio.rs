@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
-use escurel_local::{
-    DEFAULT_LOCAL_LISTEN_HTTP, EnvLookup, ProcessEnv, TargetOs, non_empty_env,
-};
+use escurel_local::{DEFAULT_LOCAL_LISTEN_HTTP, EnvLookup, ProcessEnv, TargetOs, non_empty_env};
 use escurel_types::ToolProfile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -773,12 +771,7 @@ mod tests {
             TargetOs::MacOs,
             &mk(&[("ESCUREL_NO_TRAY", "1")])
         ));
-        assert!(should_launch_desktop(
-            true,
-            true,
-            TargetOs::MacOs,
-            &mk(&[])
-        ));
+        assert!(should_launch_desktop(true, true, TargetOs::MacOs, &mk(&[])));
         assert!(should_launch_desktop(
             true,
             true,
@@ -851,18 +844,14 @@ mod tests {
         std::fs::write(&override_exe, b"override").unwrap();
 
         let override_str = override_exe.to_str().unwrap().to_owned();
-        let env_present = move |k: &str| {
-            (k == "ESCUREL_DESKTOP_BIN").then(|| override_str.clone())
-        };
+        let env_present = move |k: &str| (k == "ESCUREL_DESKTOP_BIN").then(|| override_str.clone());
         assert_eq!(
             find_desktop_binary(TargetOs::Linux, Some(dir.path()), &env_present),
             Some(override_exe)
         );
 
         let missing_str = missing_exe.to_str().unwrap().to_owned();
-        let env_missing = move |k: &str| {
-            (k == "ESCUREL_DESKTOP_BIN").then(|| missing_str.clone())
-        };
+        let env_missing = move |k: &str| (k == "ESCUREL_DESKTOP_BIN").then(|| missing_str.clone());
         assert_eq!(
             find_desktop_binary(TargetOs::Linux, Some(dir.path()), &env_missing),
             None
@@ -1084,10 +1073,7 @@ mod tests {
             .get_arguments()
             .find(|a| a.get_id() == "profile")
             .expect("profile arg");
-        assert_eq!(
-            prof_arg.get_env().and_then(|s| s.to_str()),
-            Some(env_name)
-        );
+        assert_eq!(prof_arg.get_env().and_then(|s| s.to_str()), Some(env_name));
     }
 
     #[tokio::test]
@@ -1100,9 +1086,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await;
             let _ = sock
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized",
-                )
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized")
                 .await;
         });
 

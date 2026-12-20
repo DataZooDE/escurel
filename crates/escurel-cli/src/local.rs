@@ -1636,8 +1636,8 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                             if configured_provider != "zero" {
                                 embedding_degraded = true;
                                 all_ok = false;
-                                let env_hint = provider_api_key_env(&configured_provider)
-                                    .unwrap_or("API key");
+                                let env_hint =
+                                    provider_api_key_env(&configured_provider).unwrap_or("API key");
                                 fix_hint = Some(format!(
                                     "configured embedding.provider `{configured_provider}` fell back to offline FTS because no key reached the daemon; set `[embedding] api_key_file` (in OS app data, never ~/Escurel/) or export {env_hint}, then restart or run `escurel admin embedding-reload`"
                                 ));

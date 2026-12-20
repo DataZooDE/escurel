@@ -567,8 +567,7 @@ fn read_toml_table(path: &Path) -> Result<(toml::Table, bool)> {
     if !path.exists() {
         return Ok((toml::Table::new(), false));
     }
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok((toml::Table::new(), true));
     }

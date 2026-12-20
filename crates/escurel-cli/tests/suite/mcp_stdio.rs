@@ -576,13 +576,7 @@ fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize()
 
     // Do NOT run `escurel init` or `escurel up`.
     let mut child = env
-        .base_cmd(&[
-            "mcp",
-            "--profile",
-            "personal",
-            "--autostart",
-            "--auto-init",
-        ])
+        .base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"])
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
         .env("ESCUREL_NO_TRAY", "1")
         .stdin(Stdio::piped())
@@ -640,10 +634,11 @@ fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize()
         .collect();
     top_entries.sort();
     assert_eq!(top_entries, vec!["blobs", "markdown"]);
-    let mut skill_entries: Vec<String> = std::fs::read_dir(expected_personal.join("markdown/skills"))
-        .expect("read markdown/skills")
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut skill_entries: Vec<String> =
+        std::fs::read_dir(expected_personal.join("markdown/skills"))
+            .expect("read markdown/skills")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
     skill_entries.sort();
     for expected_skill in [
         "decision.md",
@@ -690,13 +685,7 @@ fn mcp_auto_init_concurrent_race_succeeds_and_shares_one_daemon() {
     let mut children = Vec::new();
     for _ in 0..2 {
         let child = env
-            .base_cmd(&[
-                "mcp",
-                "--profile",
-                "personal",
-                "--autostart",
-                "--auto-init",
-            ])
+            .base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"])
             .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
             .env("ESCUREL_NO_TRAY", "1")
             .stdin(Stdio::piped())
@@ -732,7 +721,10 @@ fn mcp_auto_init_concurrent_race_succeeds_and_shares_one_daemon() {
     }
 
     let status = env.run_ok(&["status"]);
-    assert_eq!(status["running"], true, "expected single running daemon: {status}");
+    assert_eq!(
+        status["running"], true,
+        "expected single running daemon: {status}"
+    );
     assert!(status["pid"].as_u64().is_some());
 
     for (child, stdin) in handles {
@@ -792,13 +784,7 @@ fn mcp_auto_init_skipped_for_remote_server() {
     });
 
     let mut child = env
-        .base_cmd(&[
-            "mcp",
-            "--profile",
-            "personal",
-            "--autostart",
-            "--auto-init",
-        ])
+        .base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"])
         .env("ESCUREL_SERVER", format!("http://{addr}"))
         .env("ESCUREL_TOKEN", "remote-test-token")
         .stdin(Stdio::piped())
@@ -868,13 +854,7 @@ fn mcp_auto_init_headless_and_no_tray_skips_desktop_launch() {
             fake_bin_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut cmd = env.base_cmd(&[
-            "mcp",
-            "--profile",
-            "personal",
-            "--autostart",
-            "--auto-init",
-        ]);
+        let mut cmd = env.base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"]);
         cmd.env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
             .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
             .env("PATH", path_env)
@@ -882,8 +862,7 @@ fn mcp_auto_init_headless_and_no_tray_skips_desktop_launch() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if mode == "no_tray" {
-            cmd.env("ESCUREL_NO_TRAY", "1")
-                .env("DISPLAY", ":99");
+            cmd.env("ESCUREL_NO_TRAY", "1").env("DISPLAY", ":99");
         } else {
             cmd.env_remove("ESCUREL_NO_TRAY")
                 .env_remove("DISPLAY")
@@ -947,13 +926,7 @@ fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
 
     // 1. First session starts daemon -> launches escurel-desktop once.
     let mut first = env
-        .base_cmd(&[
-            "mcp",
-            "--profile",
-            "personal",
-            "--autostart",
-            "--auto-init",
-        ])
+        .base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"])
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
         .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
         .env("PATH", &path_env)
@@ -1001,13 +974,7 @@ fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
 
     // 2. Second session against already-running daemon -> must NOT spawn a second desktop instance.
     let mut second = env
-        .base_cmd(&[
-            "mcp",
-            "--profile",
-            "personal",
-            "--autostart",
-            "--auto-init",
-        ])
+        .base_cmd(&["mcp", "--profile", "personal", "--autostart", "--auto-init"])
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
         .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
         .env("PATH", &path_env)

@@ -115,9 +115,7 @@ fn sweep_orphan_temp_files_under(lane: &Path) -> std::io::Result<usize> {
         .into_iter()
         .filter_map(std::result::Result::ok)
     {
-        if entry.file_type().is_file()
-            && entry.file_name().to_string_lossy().ends_with(".md.tmp")
-        {
+        if entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(".md.tmp") {
             std::fs::remove_file(entry.path())?;
             swept += 1;
         }
@@ -400,21 +398,36 @@ mod tests {
         let md_key = Key::new("personal", "markdown/instances/decision/d1.md").unwrap();
         let blob_key = Key::new("personal", "blobs/ab/doc.bin").unwrap();
 
-        store.write(&md_key, Bytes::from_static(b"hello")).await.unwrap();
-        store.write(&blob_key, Bytes::from_static(b"bytes")).await.unwrap();
+        store
+            .write(&md_key, Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        store
+            .write(&blob_key, Bytes::from_static(b"bytes"))
+            .await
+            .unwrap();
 
-        assert!(dir.path().join("markdown/instances/decision/d1.md").is_file());
+        assert!(
+            dir.path()
+                .join("markdown/instances/decision/d1.md")
+                .is_file()
+        );
         assert!(dir.path().join("blobs/ab/doc.bin").is_file());
         assert!(!dir.path().join("tenants").exists());
 
-        assert_eq!(store.read(&md_key).await.unwrap(), Bytes::from_static(b"hello"));
+        assert_eq!(
+            store.read(&md_key).await.unwrap(),
+            Bytes::from_static(b"hello")
+        );
         let listed = store
             .list(&Key::new("personal", "markdown/").unwrap())
             .await
             .unwrap();
         assert_eq!(listed, vec![md_key]);
 
-        let orphan = dir.path().join("markdown/instances/decision/d1.md.123-0.md.tmp");
+        let orphan = dir
+            .path()
+            .join("markdown/instances/decision/d1.md.123-0.md.tmp");
         std::fs::write(&orphan, b"partial").unwrap();
         let swept = store.sweep_orphan_temp_files("personal").unwrap();
         assert_eq!(swept, 1);
@@ -454,13 +467,19 @@ mod tests {
         }
 
         // Visible skills folder holds strictly user skills.
-        let mut visible_skills: Vec<String> = std::fs::read_dir(visible.path().join("markdown/skills"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut visible_skills: Vec<String> =
+            std::fs::read_dir(visible.path().join("markdown/skills"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
         visible_skills.sort();
         assert_eq!(visible_skills, vec!["note.md"]);
-        assert!(visible.path().join("markdown/instances/note/n1.md").is_file());
+        assert!(
+            visible
+                .path()
+                .join("markdown/instances/note/n1.md")
+                .is_file()
+        );
         assert!(visible.path().join("blobs/ab/doc.bin").is_file());
 
         // Internal folder holds all 6 built-in escurel*.md meta-skills.
@@ -483,8 +502,14 @@ mod tests {
         );
 
         // Read/size/url work seamlessly for both roots.
-        assert_eq!(store.read(&meta_skill).await.unwrap(), Bytes::from_static(b"meta"));
-        assert_eq!(store.read(&user_skill).await.unwrap(), Bytes::from_static(b"user skill"));
+        assert_eq!(
+            store.read(&meta_skill).await.unwrap(),
+            Bytes::from_static(b"meta")
+        );
+        assert_eq!(
+            store.read(&user_skill).await.unwrap(),
+            Bytes::from_static(b"user skill")
+        );
         assert_eq!(store.size(&agent_skill).await.unwrap(), 5);
         assert!(
             store
@@ -519,7 +544,9 @@ mod tests {
 
         // Orphan tmp sweep covers both visible and internal roots.
         let vis_orphan = visible.path().join("markdown/skills/note.md.1-0.md.tmp");
-        let int_orphan = internal.path().join("markdown/skills/escurel.md.1-1.md.tmp");
+        let int_orphan = internal
+            .path()
+            .join("markdown/skills/escurel.md.1-1.md.tmp");
         std::fs::write(&vis_orphan, b"tmp").unwrap();
         std::fs::write(&int_orphan, b"tmp").unwrap();
         assert_eq!(store.sweep_orphan_temp_files("personal").unwrap(), 2);

@@ -212,10 +212,9 @@ fn build_menu<R: Runtime>(
     let open_folder_enabled = status
         .and_then(|st| resolve_workspace_folder(st, None))
         .is_some();
-    let open_folder_item =
-        MenuItemBuilder::with_id("open_folder", "Open Workspace Folder")
-            .enabled(open_folder_enabled)
-            .build(app)?;
+    let open_folder_item = MenuItemBuilder::with_id("open_folder", "Open Workspace Folder")
+        .enabled(open_folder_enabled)
+        .build(app)?;
     builder = builder.item(&open_folder_item);
 
     builder = builder.separator();
@@ -227,12 +226,10 @@ fn build_menu<R: Runtime>(
     } else {
         "Start Daemon"
     };
-    let toggle_item = MenuItemBuilder::with_id(
-        if is_running { "down" } else { "up" },
-        toggle_label,
-    )
-    .enabled(is_initialized)
-    .build(app)?;
+    let toggle_item =
+        MenuItemBuilder::with_id(if is_running { "down" } else { "up" }, toggle_label)
+            .enabled(is_initialized)
+            .build(app)?;
     builder = builder.item(&toggle_item);
 
     let doctor_item = MenuItemBuilder::with_id("doctor", "Run Doctor").build(app)?;
@@ -403,18 +400,45 @@ mod tests {
         let stale = sample_status(DaemonState::Stale, 0);
         let conflict = sample_status(DaemonState::Running, 2);
 
-        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&running)), (ICON_TEMPLATE, true));
-        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&stopped)), (ICON_TEMPLATE, true));
+        assert_eq!(
+            tray_icon_spec(TargetOs::MacOs, Some(&running)),
+            (ICON_TEMPLATE, true)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::MacOs, Some(&stopped)),
+            (ICON_TEMPLATE, true)
+        );
         assert_eq!(tray_icon_spec(TargetOs::MacOs, None), (ICON_TEMPLATE, true));
-        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&stale)), (ICON_WARNING, false));
-        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&conflict)), (ICON_WARNING, false));
+        assert_eq!(
+            tray_icon_spec(TargetOs::MacOs, Some(&stale)),
+            (ICON_WARNING, false)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::MacOs, Some(&conflict)),
+            (ICON_WARNING, false)
+        );
 
         // Linux & Windows retain colored dots with template=false.
-        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&running)), (ICON_RUNNING, false));
-        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&stopped)), (ICON_STOPPED, false));
-        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&conflict)), (ICON_WARNING, false));
-        assert_eq!(tray_icon_spec(TargetOs::Windows, Some(&running)), (ICON_RUNNING, false));
-        assert_eq!(tray_icon_spec(TargetOs::Windows, Some(&stale)), (ICON_WARNING, false));
+        assert_eq!(
+            tray_icon_spec(TargetOs::Linux, Some(&running)),
+            (ICON_RUNNING, false)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::Linux, Some(&stopped)),
+            (ICON_STOPPED, false)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::Linux, Some(&conflict)),
+            (ICON_WARNING, false)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::Windows, Some(&running)),
+            (ICON_RUNNING, false)
+        );
+        assert_eq!(
+            tray_icon_spec(TargetOs::Windows, Some(&stale)),
+            (ICON_WARNING, false)
+        );
 
         // Template PNG starts with valid PNG magic signature.
         assert!(ICON_TEMPLATE.starts_with(b"\x89PNG\r\n\x1a\n"));

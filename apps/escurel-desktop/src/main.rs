@@ -50,8 +50,9 @@ fn resolve_home_dir() -> Option<PathBuf> {
 }
 
 fn resolve_bin() -> Result<PathBuf, String> {
-    cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref())
-        .ok_or_else(|| "escurel CLI binary not found (set ESCUREL_BIN or install escurel)".to_owned())
+    cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref()).ok_or_else(|| {
+        "escurel CLI binary not found (set ESCUREL_BIN or install escurel)".to_owned()
+    })
 }
 
 #[tauri::command]
@@ -60,8 +61,8 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
     let exe_dir = current_exe_dir();
 
     let snap = tauri::async_runtime::spawn_blocking(move || {
-        let default_root = cli_bridge::default_escurel_root(&ProcessEnv)
-            .map(|p| p.to_string_lossy().into_owned());
+        let default_root =
+            cli_bridge::default_escurel_root(&ProcessEnv).map(|p| p.to_string_lossy().into_owned());
         let detected_folders = resolve_home_dir()
             .map(|home| cli_bridge::detect_sync_folders(&home))
             .unwrap_or_default();
@@ -121,8 +122,7 @@ async fn run_init_cmd(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv));
-        cli_bridge::run_init(&bin, &workspace, &pack, sync_path.as_deref())
-            .map_err(|e| e.message)
+        cli_bridge::run_init(&bin, &workspace, &pack, sync_path.as_deref()).map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
@@ -196,14 +196,10 @@ async fn run_ingest_cmd(paths: Vec<String>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn run_embedding_set_cmd(
-    provider: String,
-    model: Option<String>,
-) -> Result<Value, String> {
+async fn run_embedding_set_cmd(provider: String, model: Option<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
-        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref())
-            .map_err(|e| e.message)
+        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref()).map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?

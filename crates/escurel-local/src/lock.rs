@@ -234,7 +234,11 @@ fn write_stopped_sentinel(file: &mut File) -> std::io::Result<()> {
 fn is_stopped_sentinel(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()
-        .and_then(|v| v.get("state").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("state")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
         .as_deref()
         == Some("stopped")
 }

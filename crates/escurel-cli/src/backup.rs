@@ -293,7 +293,10 @@ fn resolve_content_root(
             true,
         );
     }
-    (WorkspaceLayout::new(data_dir, workspace).tenant_root(), false)
+    (
+        WorkspaceLayout::new(data_dir, workspace).tenant_root(),
+        false,
+    )
 }
 
 pub fn cmd_backup(

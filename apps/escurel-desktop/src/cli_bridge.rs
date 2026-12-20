@@ -273,7 +273,9 @@ pub fn skip_gui_reason(os: TargetOs, env: &dyn EnvLookup) -> Option<&'static str
 #[must_use]
 pub fn default_escurel_root_for(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
     let home = match os {
-        TargetOs::Windows => non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME")),
+        TargetOs::Windows => {
+            non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME"))
+        }
         TargetOs::MacOs | TargetOs::Linux => non_empty_env(env, "HOME"),
     };
     home.map(|h| PathBuf::from(h).join("Escurel"))
@@ -296,14 +298,22 @@ fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
         TargetOs::Linux => non_empty_env(env, "XDG_DATA_HOME")
             .map(|x| PathBuf::from(x).join("escurel"))
             .or_else(|| {
-                non_empty_env(env, "HOME")
-                    .map(|h| PathBuf::from(h).join(".local").join("share").join("escurel"))
+                non_empty_env(env, "HOME").map(|h| {
+                    PathBuf::from(h)
+                        .join(".local")
+                        .join("share")
+                        .join("escurel")
+                })
             }),
         TargetOs::Windows => non_empty_env(env, "LOCALAPPDATA")
             .map(|l| PathBuf::from(l).join("escurel"))
             .or_else(|| {
-                non_empty_env(env, "USERPROFILE")
-                    .map(|u| PathBuf::from(u).join("AppData").join("Local").join("escurel"))
+                non_empty_env(env, "USERPROFILE").map(|u| {
+                    PathBuf::from(u)
+                        .join("AppData")
+                        .join("Local")
+                        .join("escurel")
+                })
             }),
     }?;
     Some(base.join("bin").join("current").join(os.exe_name()))
@@ -461,8 +471,8 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
 
 /// Parse JSON emitted by `escurel status`.
 pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
-    let val: Value =
-        serde_json::from_str(raw).map_err(|e| CliError::new(format!("invalid status JSON: {e}")))?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| CliError::new(format!("invalid status JSON: {e}")))?;
     let obj = val
         .as_object()
         .ok_or_else(|| CliError::new("expected JSON object from `escurel status`"))?;
@@ -594,9 +604,9 @@ pub fn parse_workspaces_json(raw: &str) -> Result<Vec<WorkspaceSummary>, CliErro
             .collect());
     }
 
-    let obj = val
-        .as_object()
-        .ok_or_else(|| CliError::new("expected JSON object or array from `escurel workspace list`"))?;
+    let obj = val.as_object().ok_or_else(|| {
+        CliError::new("expected JSON object or array from `escurel workspace list`")
+    })?;
     let default_ws = obj.get("default_workspace").and_then(Value::as_str);
     let arr = obj
         .get("workspaces")
@@ -695,7 +705,11 @@ pub fn detect_sync_folders(home: &Path) -> Vec<DetectedSyncFolder> {
     let direct_candidates = [
         ("onedrive", "OneDrive", home.join("OneDrive")),
         ("google_drive", "Google Drive", home.join("Google Drive")),
-        ("google_drive", "Google Drive (My Drive)", home.join("My Drive")),
+        (
+            "google_drive",
+            "Google Drive (My Drive)",
+            home.join("My Drive"),
+        ),
         (
             "icloud",
             "iCloud Drive",
@@ -722,7 +736,11 @@ pub fn detect_sync_folders(home: &Path) -> Vec<DetectedSyncFolder> {
             .collect();
         children.sort();
         for child in children {
-            let Some(name) = child.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            let Some(name) = child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+            else {
                 continue;
             };
             if name.starts_with("OneDrive") {
@@ -773,11 +791,7 @@ pub fn build_init_args(workspace: &str, pack: &str, sync_dir: Option<&Path>) -> 
 
 /// Build CLI arguments for `escurel workspace add <name> --pack <pack> [--sync-dir <dir>]`.
 #[must_use]
-pub fn build_workspace_add_args(
-    name: &str,
-    pack: &str,
-    sync_dir: Option<&Path>,
-) -> Vec<String> {
+pub fn build_workspace_add_args(name: &str, pack: &str, sync_dir: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "workspace".to_owned(),
         "add".to_owned(),
@@ -842,7 +856,9 @@ pub fn build_embedding_set_args(
 pub fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
     let trimmed = raw.trim();
     let home = match os {
-        TargetOs::Windows => non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME")),
+        TargetOs::Windows => {
+            non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME"))
+        }
         TargetOs::MacOs | TargetOs::Linux => non_empty_env(env, "HOME"),
     };
     let Some(home) = home else {
@@ -1139,16 +1155,13 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
             }
         }
         if status.retrieval_mode.is_none() {
-            status.retrieval_mode = status
-                .active_workspace
-                .as_deref()
-                .and_then(|name| {
-                    status
-                        .workspaces
-                        .iter()
-                        .find(|w| w.name == name)
-                        .and_then(|w| w.retrieval_mode.clone())
-                });
+            status.retrieval_mode = status.active_workspace.as_deref().and_then(|name| {
+                status
+                    .workspaces
+                    .iter()
+                    .find(|w| w.name == name)
+                    .and_then(|w| w.retrieval_mode.clone())
+            });
         }
     }
 }
@@ -1260,8 +1273,8 @@ fn fetch_url_body(url: &str) -> Result<String, String> {
             .take(512 * 1024)
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read update response: {e}"))?;
-        let text = String::from_utf8(buf)
-            .map_err(|e| format!("invalid UTF-8 from update server: {e}"))?;
+        let text =
+            String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 from update server: {e}"))?;
         let (head, body) = text
             .split_once("\r\n\r\n")
             .ok_or_else(|| "malformed HTTP response from update server".to_owned())?;
@@ -1763,8 +1776,7 @@ mod tests {
 
         std::fs::create_dir_all(home.join("OneDrive")).unwrap();
         std::fs::create_dir_all(home.join("Google Drive")).unwrap();
-        std::fs::create_dir_all(home.join("Library/Mobile Documents/com~apple~CloudDocs"))
-            .unwrap();
+        std::fs::create_dir_all(home.join("Library/Mobile Documents/com~apple~CloudDocs")).unwrap();
         std::fs::create_dir_all(home.join("Dropbox")).unwrap();
         std::fs::create_dir_all(home.join("Documents/MyVault/.obsidian")).unwrap();
         std::fs::create_dir_all(home.join("OneDrive/WorkVault/.obsidian")).unwrap();
@@ -1775,13 +1787,22 @@ mod tests {
         let providers: Vec<&str> = detected.iter().map(|d| d.provider.as_str()).collect();
         let paths: Vec<PathBuf> = detected.iter().map(|d| d.path.clone()).collect();
 
-        assert!(providers.contains(&"onedrive"), "missing onedrive: {providers:?}");
+        assert!(
+            providers.contains(&"onedrive"),
+            "missing onedrive: {providers:?}"
+        );
         assert!(
             providers.contains(&"google_drive"),
             "missing google_drive: {providers:?}"
         );
-        assert!(providers.contains(&"icloud"), "missing icloud: {providers:?}");
-        assert!(providers.contains(&"dropbox"), "missing dropbox: {providers:?}");
+        assert!(
+            providers.contains(&"icloud"),
+            "missing icloud: {providers:?}"
+        );
+        assert!(
+            providers.contains(&"dropbox"),
+            "missing dropbox: {providers:?}"
+        );
         assert!(
             paths.contains(&home.join("Documents/MyVault")),
             "missing MyVault: {paths:?}"
@@ -2301,8 +2322,14 @@ esac
         use std::cmp::Ordering;
 
         assert_eq!(compare_versions("2026.12.19", "2026.12.20"), Ordering::Less);
-        assert_eq!(compare_versions("2026.12.20", "2026.12.19"), Ordering::Greater);
-        assert_eq!(compare_versions("v2026.12.20", "2026.12.20"), Ordering::Equal);
+        assert_eq!(
+            compare_versions("2026.12.20", "2026.12.19"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("v2026.12.20", "2026.12.20"),
+            Ordering::Equal
+        );
         assert_eq!(compare_versions("1.0.0", "2026.12.20"), Ordering::Less);
         assert_eq!(compare_versions("2026.12.20", "v1.0.0"), Ordering::Greater);
         assert_eq!(compare_versions("v1.0", "1.0.0"), Ordering::Equal);

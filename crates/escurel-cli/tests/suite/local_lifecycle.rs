@@ -402,7 +402,9 @@ fn local_init_defaults_to_visible_escurel_dir_and_seeds_skills_without_internals
         .iter()
         .filter_map(|s| s["id"].as_str())
         .collect();
-    for expected_id in ["decision", "document", "note", "person", "project", "escurel"] {
+    for expected_id in [
+        "decision", "document", "note", "person", "project", "escurel",
+    ] {
         assert!(
             skill_ids.contains(&expected_id),
             "skill list missing `{expected_id}`: {skill_ids:?}"
@@ -478,8 +480,7 @@ Use --provider zero for Solo laptops so full-text search runs offline with no AP
         "markdown/instances/decision/use-offline-bm25.md",
     ]);
     assert_eq!(
-        expand1["frontmatter"]["title"],
-        "Start with offline BM25 search",
+        expand1["frontmatter"]["title"], "Start with offline BM25 search",
         "expand failed: {expand1}"
     );
 
@@ -521,8 +522,7 @@ Unique watcher token kugelblitz-928374 indexed from visible Escurel folder.\n";
         "markdown/instances/decision/direct-folder-watch.md",
     ]);
     assert_eq!(
-        expand2["frontmatter"]["title"],
-        "Direct Markdown folder watch works",
+        expand2["frontmatter"]["title"], "Direct Markdown folder watch works",
         "expand2 failed: {expand2}"
     );
 
@@ -541,12 +541,16 @@ Unique watcher token kugelblitz-928374 indexed from visible Escurel folder.\n";
     // 5. `escurel status` and `escurel doctor` surface the visible workspace folder path.
     let status = cli.run_json(&["status"]);
     assert!(
-        status.to_string().contains(expected_personal.to_str().unwrap()),
+        status
+            .to_string()
+            .contains(expected_personal.to_str().unwrap()),
         "status must surface workspace_dir: {status}"
     );
     let doctor = cli.run_json(&["doctor"]);
     assert!(
-        doctor.to_string().contains(expected_personal.to_str().unwrap()),
+        doctor
+            .to_string()
+            .contains(expected_personal.to_str().unwrap()),
         "doctor must surface workspace_dir: {doctor}"
     );
     assert_no_internal_files_recursive(&expected_personal);
@@ -717,7 +721,10 @@ Initial offline BM25 rationale.
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    assert!(found, "direct edit to visible canonical file was not indexed");
+    assert!(
+        found,
+        "direct edit to visible canonical file was not indexed"
+    );
     let doctor = cli.run_json(&["doctor"]);
     assert_eq!(doctor["ok"], true, "doctor failed: {doctor}");
     let status = cli.run_json(&["status"]);
@@ -762,7 +769,8 @@ Initial offline BM25 rationale.
 }
 
 #[test]
-fn uninstall_dry_run_preserves_everything_yes_preserves_workspaces_and_remove_workspaces_cleans_all() {
+fn uninstall_dry_run_preserves_everything_yes_preserves_workspaces_and_remove_workspaces_cleans_all()
+ {
     let cli = IsolatedCli::new();
     let visible_personal = cli._root.path().join("Escurel").join("personal");
 
@@ -928,8 +936,8 @@ fn up_fails_cleanly_when_port_is_squatted_by_foreign_readyz_server() {
                 Ok((mut sock, _)) => {
                     let mut buf = [0u8; 512];
                     let _ = sock.read(&mut buf);
-                    let _ =
-                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(20));

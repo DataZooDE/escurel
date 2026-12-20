@@ -835,7 +835,10 @@ fn restore_after_wiping_escurel_root_and_config_toml_recovers_canonical_files() 
     let restore_no_root = cli.run_json(&["restore", &archive, "--force"]);
     assert_eq!(restore_no_root["status"], "restored");
     assert_eq!(restore_no_root["restored_config"], false);
-    assert!(visible_md.is_file(), "restore must recreate ~/Escurel/personal/");
+    assert!(
+        visible_md.is_file(),
+        "restore must recreate ~/Escurel/personal/"
+    );
 
     // 2. Simulate total machine loss of BOTH ~/Escurel/ and config.toml (and derived DB dir).
     std::fs::remove_dir_all(&escurel_root).unwrap();

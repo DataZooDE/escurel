@@ -24,10 +24,9 @@ pub use lock::{LocalInstanceLock, LockError, LockState, ServerLockInfo, inspect_
 pub use paths::{
     EnvLookup, ProcessEnv, REBUILD_CORPUS_MARKER, TargetOs, WorkspaceLayout, backups_dir,
     default_config_path, default_config_path_for, default_data_dir, default_data_dir_for,
-    default_escurel_root, default_escurel_root_for, default_token_path,
-    default_workspace_sync_dir, default_workspace_sync_dir_for, expand_tilde, is_loopback_host,
-    is_loopback_listen, non_empty_env, paths_overlap, process_non_empty_env,
-    rebuild_corpus_marker_path, server_lock_path, server_log_path, validate_workspace_name,
-    workspace_dir,
+    default_escurel_root, default_escurel_root_for, default_token_path, default_workspace_sync_dir,
+    default_workspace_sync_dir_for, expand_tilde, is_loopback_host, is_loopback_listen,
+    non_empty_env, paths_overlap, process_non_empty_env, rebuild_corpus_marker_path,
+    server_lock_path, server_log_path, validate_workspace_name, workspace_dir,
 };
 pub use token::{LocalBearerToken, TokenError, generate_hex_token, verify_token_permissions};
