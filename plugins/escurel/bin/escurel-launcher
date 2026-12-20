@@ -117,17 +117,19 @@ if [ -n "${ESCUREL_BIN:-}" ]; then
 fi
 
 CACHE_ROOT="$(cache_bin_root)"
+RAW_ESCUREL_VERSION="$(printf '%s' "${ESCUREL_VERSION:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+LOWER_ESCUREL_VERSION="$(printf '%s' "$RAW_ESCUREL_VERSION" | tr '[:upper:]' '[:lower:]')"
 PINNED_VERSION=""
-if [ -n "${ESCUREL_VERSION:-}" ] && [ "${ESCUREL_VERSION}" != "latest" ]; then
-    case "${ESCUREL_VERSION}" in
+if [ -n "$RAW_ESCUREL_VERSION" ] && [ "$LOWER_ESCUREL_VERSION" != "latest" ]; then
+    case "$RAW_ESCUREL_VERSION" in
         *..*|-*|"")
-            die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+            die "invalid ESCUREL_VERSION '${RAW_ESCUREL_VERSION}'"
             ;;
     esac
-    if ! printf '%s' "${ESCUREL_VERSION}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
-        die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+    if ! printf '%s' "$RAW_ESCUREL_VERSION" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+        die "invalid ESCUREL_VERSION '${RAW_ESCUREL_VERSION}'"
     fi
-    PINNED_VERSION="${ESCUREL_VERSION}"
+    PINNED_VERSION="$RAW_ESCUREL_VERSION"
 fi
 
 if [ -n "$PINNED_VERSION" ]; then

@@ -251,8 +251,8 @@ async function ensureBinary() {
 
   const host = detectTarget();
   const cacheRoot = cacheBinRoot();
-  const rawPinned = process.env.ESCUREL_VERSION;
-  const pinnedVersion = rawPinned && rawPinned !== "latest" ? rawPinned : "";
+  const rawPinned = (process.env.ESCUREL_VERSION || "").trim();
+  const pinnedVersion = rawPinned && rawPinned.toLowerCase() !== "latest" ? rawPinned : "";
   if (
     pinnedVersion &&
     (!/^[0-9A-Za-z._+-]+$/.test(pinnedVersion) ||

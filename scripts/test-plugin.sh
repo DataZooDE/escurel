@@ -830,7 +830,7 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
         except Exception as e:
             fail(f"escurel-launcher (i): {e}")
 
-        # (j) Empty ESCUREL_VERSION="" resolves /latest/download/SHA256SUMS and discovers version dynamically
+        # (j) Empty / whitespace / " LATEST " ESCUREL_VERSION resolves /latest/download/SHA256SUMS dynamically
         try:
             ver_latest = "2026.12.25"
             emp_rel = td_path / "empty-ver-releases" / "latest" / "download"
@@ -841,39 +841,40 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             emp_hash = sha256_file(emp_archive_path)
             (emp_rel / "SHA256SUMS").write_text(f"{emp_hash}  {emp_archive_name}\n", encoding="utf-8")
 
-            emp_home = td_path / "empty-ver-home"
-            emp_home.mkdir()
-            emp_data = td_path / "empty-ver-data"
-            emp_server, emp_hits = start_mock_server(td_path / "empty-ver-releases")
-            try:
-                proc = subprocess.run(
-                    [str(launcher_path), "--version"],
-                    env={
-                        "PATH": clean_path,
-                        "HOME": str(emp_home),
-                        "XDG_DATA_HOME": str(emp_data),
-                        "ESCUREL_VERSION": "",
-                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{emp_server.server_address[1]}",
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            finally:
-                emp_server.shutdown()
-            if platform.system().lower() == "darwin":
-                emp_cache = emp_home / "Library" / "Application Support" / "escurel" / "bin"
-            else:
-                emp_cache = emp_data / "escurel" / "bin"
-            assert proc.returncode == 0, f"empty ESCUREL_VERSION failed: {proc.stderr!r}"
-            payload = json.loads(proc.stdout)
-            assert payload.get("version") == ver_latest and payload.get("tag") == "latest-empty", payload
-            assert (emp_cache / ver_latest / "escurel").is_file(), "discovered version dir missing"
-            assert (emp_cache / "current" / "escurel").is_file(), "current link missing"
-            assert "/latest/download/SHA256SUMS" in emp_hits, emp_hits
-            assert f"/latest/download/{emp_archive_name}" in emp_hits, emp_hits
-            assert not any(h.startswith("/download/v") for h in emp_hits), emp_hits
-            ok("escurel-launcher (j) empty ESCUREL_VERSION resolves /latest/download dynamically")
+            for label, raw_ver in [("empty", ""), ("whitespace", "   "), ("upper-latest", " LATEST ")]:
+                emp_home = td_path / f"empty-ver-home-{label}"
+                emp_home.mkdir()
+                emp_data = td_path / f"empty-ver-data-{label}"
+                emp_server, emp_hits = start_mock_server(td_path / "empty-ver-releases")
+                try:
+                    proc = subprocess.run(
+                        [str(launcher_path), "--version"],
+                        env={
+                            "PATH": clean_path,
+                            "HOME": str(emp_home),
+                            "XDG_DATA_HOME": str(emp_data),
+                            "ESCUREL_VERSION": raw_ver,
+                            "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{emp_server.server_address[1]}",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                finally:
+                    emp_server.shutdown()
+                if platform.system().lower() == "darwin":
+                    emp_cache = emp_home / "Library" / "Application Support" / "escurel" / "bin"
+                else:
+                    emp_cache = emp_data / "escurel" / "bin"
+                assert proc.returncode == 0, f"{label} ESCUREL_VERSION={raw_ver!r} failed: {proc.stderr!r}"
+                payload = json.loads(proc.stdout)
+                assert payload.get("version") == ver_latest and payload.get("tag") == "latest-empty", payload
+                assert (emp_cache / ver_latest / "escurel").is_file(), f"{label}: discovered version dir missing"
+                assert (emp_cache / "current" / "escurel").is_file(), f"{label}: current link missing"
+                assert "/latest/download/SHA256SUMS" in emp_hits, f"{label}: {emp_hits}"
+                assert f"/latest/download/{emp_archive_name}" in emp_hits, f"{label}: {emp_hits}"
+                assert not any(h.startswith("/download/v") for h in emp_hits), f"{label}: {emp_hits}"
+            ok("escurel-launcher (j) empty/whitespace/' LATEST ' ESCUREL_VERSION resolves /latest/download dynamically")
         except Exception as e:
             fail(f"escurel-launcher (j): {e}")
 
