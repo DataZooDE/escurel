@@ -182,6 +182,23 @@ pub struct UpdateCheckResult {
     pub error: Option<String>,
 }
 
+/// Recursive markdown file counts inside a workspace's visible `markdown/` tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceContentCounts {
+    pub skills: usize,
+    pub instances: usize,
+}
+
+/// Discovery status of a supported local AI client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedClient {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub connected: bool,
+    pub detail: String,
+}
+
 /// Cloud sync or Obsidian folder discovered on the user's machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedSyncFolder {
@@ -287,8 +304,14 @@ pub fn default_escurel_root(env: &dyn EnvLookup) -> Option<PathBuf> {
     default_escurel_root_for(TargetOs::current(), env)
 }
 
-fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
-    let base = match os {
+/// Default OS application data directory for Escurel (`escurel/`).
+///
+/// - macOS: `~/Library/Application Support/escurel`
+/// - Linux: `$XDG_DATA_HOME/escurel` or `~/.local/share/escurel`
+/// - Windows: `%LOCALAPPDATA%\escurel` (or `%USERPROFILE%\AppData\Local\escurel`)
+#[must_use]
+pub fn default_data_dir_for(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
+    match os {
         TargetOs::MacOs => non_empty_env(env, "HOME").map(|h| {
             PathBuf::from(h)
                 .join("Library")
@@ -315,7 +338,11 @@ fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
                         .join("escurel")
                 })
             }),
-    }?;
+    }
+}
+
+fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
+    let base = default_data_dir_for(os, env)?;
     Some(base.join("bin").join("current").join(os.exe_name()))
 }
 
@@ -766,6 +793,388 @@ pub fn detect_sync_folders(home: &Path) -> Vec<DetectedSyncFolder> {
     out
 }
 
+fn count_md_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            total += count_md_files_recursive(&path);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Recursively count `.md` files in `markdown/skills` and `markdown/instances`.
+#[must_use]
+pub fn count_workspace_content(workspace_dir: &Path) -> WorkspaceContentCounts {
+    let markdown_root = workspace_dir.join("markdown");
+    WorkspaceContentCounts {
+        skills: count_md_files_recursive(&markdown_root.join("skills")),
+        instances: count_md_files_recursive(&markdown_root.join("instances")),
+    }
+}
+
+fn client_detail(installed: bool, connected: bool) -> String {
+    match (installed, connected) {
+        (true, true) => "Installed · Connected".to_owned(),
+        (true, false) => "Installed · Not connected".to_owned(),
+        (false, true) => "Config found · Connected".to_owned(),
+        (false, false) => "Not detected".to_owned(),
+    }
+}
+
+fn find_binary_on_path(os: TargetOs, env: &dyn EnvLookup, names: &[&str]) -> bool {
+    let Some(path_var) = non_empty_env(env, "PATH") else {
+        return false;
+    };
+    for dir in path_var.split(os.path_sep()) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed);
+        for name in names {
+            if base.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn json_has_escurel_mcp_server(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(&text)
+        && let Some(servers) = val.get("mcpServers").and_then(Value::as_object)
+    {
+        return servers
+            .keys()
+            .any(|k| k == "escurel" || k.starts_with("escurel-"));
+    }
+    false
+}
+
+fn toml_has_escurel_mcp_server(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("[mcp_servers.escurel")
+            || trimmed.starts_with("[mcp_servers.\"escurel")
+            || trimmed.starts_with("[mcp_servers.'escurel")
+    })
+}
+
+fn vscode_settings_has_escurel(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.contains("\"escurel.gatewayUrl\"") || text.contains("\"escurel.workspace\"")
+}
+
+fn claude_desktop_config_path_for(os: TargetOs, env: &dyn EnvLookup, home: &Path) -> PathBuf {
+    match os {
+        TargetOs::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        TargetOs::Windows => non_empty_env(env, "APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        TargetOs::Linux => non_empty_env(env, "XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+    }
+}
+
+fn vscode_settings_path_for(os: TargetOs, env: &dyn EnvLookup, home: &Path) -> PathBuf {
+    match os {
+        TargetOs::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Code")
+            .join("User")
+            .join("settings.json"),
+        TargetOs::Windows => non_empty_env(env, "APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Code")
+            .join("User")
+            .join("settings.json"),
+        TargetOs::Linux => non_empty_env(env, "XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("Code")
+            .join("User")
+            .join("settings.json"),
+    }
+}
+
+/// Detect installed and connected status for all 4 supported AI clients without mutating files.
+#[must_use]
+pub fn detect_ai_clients_for(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    home: &Path,
+) -> Vec<DetectedClient> {
+    // 1. Claude Desktop
+    let cd_cfg = claude_desktop_config_path_for(os, env, home);
+    let cd_app_exists = os == TargetOs::MacOs && Path::new("/Applications/Claude.app").is_dir();
+    let cd_installed =
+        cd_app_exists || cd_cfg.is_file() || cd_cfg.parent().is_some_and(Path::is_dir);
+    let cd_connected = cd_cfg.is_file() && json_has_escurel_mcp_server(&cd_cfg);
+
+    // 2. Claude Code
+    let cc_cfg = home.join(".claude.json");
+    let cc_bin_names: &[&str] = if os == TargetOs::Windows {
+        &["claude.exe", "claude.cmd", "claude"]
+    } else {
+        &["claude"]
+    };
+    let cc_installed = cc_cfg.is_file()
+        || home.join(".claude").is_dir()
+        || find_binary_on_path(os, env, cc_bin_names);
+    let cc_connected = cc_cfg.is_file() && json_has_escurel_mcp_server(&cc_cfg);
+
+    // 3. Codex
+    let codex_dir = non_empty_env(env, "CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    let codex_cfg = codex_dir.join("config.toml");
+    let codex_bin_names: &[&str] = if os == TargetOs::Windows {
+        &["codex.exe", "codex.cmd", "codex"]
+    } else {
+        &["codex"]
+    };
+    let codex_installed =
+        codex_cfg.is_file() || codex_dir.is_dir() || find_binary_on_path(os, env, codex_bin_names);
+    let codex_connected = codex_cfg.is_file() && toml_has_escurel_mcp_server(&codex_cfg);
+
+    // 4. VS Code
+    let vscode_cfg = vscode_settings_path_for(os, env, home);
+    let vscode_app_exists =
+        os == TargetOs::MacOs && Path::new("/Applications/Visual Studio Code.app").is_dir();
+    let vscode_bin_names: &[&str] = if os == TargetOs::Windows {
+        &["code.cmd", "code.exe", "code"]
+    } else {
+        &["code"]
+    };
+    let vscode_app_dir = vscode_cfg.parent().and_then(Path::parent);
+    let vscode_installed = vscode_app_exists
+        || vscode_cfg.is_file()
+        || vscode_app_dir.is_some_and(Path::is_dir)
+        || find_binary_on_path(os, env, vscode_bin_names);
+    let vscode_connected = vscode_cfg.is_file() && vscode_settings_has_escurel(&vscode_cfg);
+
+    vec![
+        DetectedClient {
+            id: "claude-desktop".to_owned(),
+            name: "Claude Desktop".to_owned(),
+            installed: cd_installed,
+            connected: cd_connected,
+            detail: client_detail(cd_installed, cd_connected),
+        },
+        DetectedClient {
+            id: "claude-code".to_owned(),
+            name: "Claude Code".to_owned(),
+            installed: cc_installed,
+            connected: cc_connected,
+            detail: client_detail(cc_installed, cc_connected),
+        },
+        DetectedClient {
+            id: "codex".to_owned(),
+            name: "Codex".to_owned(),
+            installed: codex_installed,
+            connected: codex_connected,
+            detail: client_detail(codex_installed, codex_connected),
+        },
+        DetectedClient {
+            id: "vscode".to_owned(),
+            name: "VS Code".to_owned(),
+            installed: vscode_installed,
+            connected: vscode_connected,
+            detail: client_detail(vscode_installed, vscode_connected),
+        },
+    ]
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_for_overlap_check(path: &Path) -> PathBuf {
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_lexical(&resolved);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return normalize_lexical(path),
+        }
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = normalize_for_overlap_check(a);
+    let cb = normalize_for_overlap_check(b);
+    ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+/// Supported API-key embedding providers whose secrets can be stored under OS app data.
+pub const API_KEY_PROVIDERS: &[&str] = &["gemini", "openai", "openrouter"];
+
+/// Atomically save a provider API key to `<data_dir>/secrets/<provider>.key` (0600 on Unix).
+///
+/// Refuses invalid providers, empty secrets, and any path overlapping a workspace sync folder.
+pub fn save_provider_api_key_file(
+    data_dir: &Path,
+    provider: &str,
+    secret: &str,
+    sync_dirs: &[PathBuf],
+) -> Result<PathBuf, CliError> {
+    let normalized_provider = provider.trim().to_ascii_lowercase();
+    if !API_KEY_PROVIDERS.contains(&normalized_provider.as_str()) {
+        return Err(CliError::new(format!(
+            "unsupported API key provider `{provider}` (expected one of: {})",
+            API_KEY_PROVIDERS.join(", ")
+        )));
+    }
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return Err(CliError::new("API key cannot be empty"));
+    }
+
+    let secrets_dir = data_dir.join("secrets");
+    let target_path = secrets_dir.join(format!("{normalized_provider}.key"));
+    for sync_dir in sync_dirs {
+        if paths_overlap(data_dir, sync_dir)
+            || paths_overlap(&secrets_dir, sync_dir)
+            || paths_overlap(&target_path, sync_dir)
+        {
+            return Err(CliError::new(format!(
+                "refusing to store API key inside or overlapping synced workspace folder `{}`",
+                sync_dir.display()
+            )));
+        }
+    }
+
+    std::fs::create_dir_all(&secrets_dir)
+        .map_err(|e| CliError::new(format!("failed to create secrets directory: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&secrets_dir)
+            .map_err(|e| CliError::new(format!("failed to stat secrets directory: {e}")))?
+            .permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&secrets_dir, perms)
+            .map_err(|e| CliError::new(format!("failed to chmod secrets directory: {e}")))?;
+    }
+
+    // Re-check canonical overlap after directory creation in case of symlink redirection.
+    for sync_dir in sync_dirs {
+        if paths_overlap(&secrets_dir, sync_dir) || paths_overlap(&target_path, sync_dir) {
+            return Err(CliError::new(format!(
+                "refusing to store API key inside or overlapping synced workspace folder `{}`",
+                sync_dir.display()
+            )));
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = secrets_dir.join(format!(
+        ".{normalized_provider}.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| CliError::new(format!("failed to create temp secret file: {e}")))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(trimmed_secret.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::new(format!("failed to write secret file: {e}")));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(&tmp_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::new(format!(
+            "failed to finalize secret file `{}`: {e}",
+            target_path.display()
+        )));
+    }
+
+    Ok(target_path)
+}
+
 /// Build CLI arguments for `escurel connect <client>`.
 #[must_use]
 pub fn build_connect_args(client: ClientTarget) -> Vec<String> {
@@ -826,10 +1235,11 @@ pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
 /// Validated embedding provider presets supported by Escurel Solo Local Mode.
 pub const EMBEDDING_PROVIDERS: &[&str] = &["zero", "gemini", "openai", "openrouter"];
 
-/// Build CLI arguments for `escurel embedding set --provider <p> [--model <m>]`.
+/// Build CLI arguments for `escurel embedding set --provider <p> [--model <m>] [--api-key-file <path>]`.
 pub fn build_embedding_set_args(
     provider: &str,
     model: Option<&str>,
+    api_key_file: Option<&Path>,
 ) -> Result<Vec<String>, CliError> {
     let normalized = provider.trim().to_ascii_lowercase();
     if !EMBEDDING_PROVIDERS.contains(&normalized.as_str()) {
@@ -848,7 +1258,41 @@ pub fn build_embedding_set_args(
         args.push("--model".to_owned());
         args.push(m.to_owned());
     }
+    if let Some(key_file) = api_key_file {
+        let text = key_file.to_string_lossy();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            args.push("--api-key-file".to_owned());
+            args.push(trimmed.to_owned());
+        }
+    }
     Ok(args)
+}
+
+/// Build CLI arguments for `escurel restore <archive> [--force]` (optionally scoped to a workspace).
+#[must_use]
+pub fn build_restore_args(
+    archive_path: &Path,
+    workspace: Option<&str>,
+    force: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--workspace".to_owned());
+        args.push(ws.to_owned());
+    }
+    args.push("restore".to_owned());
+    args.push(archive_path.to_string_lossy().into_owned());
+    if force {
+        args.push("--force".to_owned());
+    }
+    args
+}
+
+/// Build CLI arguments for `escurel uninstall --dry-run`.
+#[must_use]
+pub fn build_uninstall_dry_run_args() -> Vec<String> {
+    vec!["uninstall".to_owned(), "--dry-run".to_owned()]
 }
 
 /// Expand a leading `~` or `~/` (or `~\` on Windows) against the user's home directory.
@@ -1031,7 +1475,7 @@ pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
     run_cli_json_value(bin, &args)
 }
 
-/// Invoke `escurel embedding set --provider <provider> [--model <model>]`.
+/// Invoke `escurel embedding set --provider <provider> [--model <model>] [--api-key-file <path>]`.
 ///
 /// If an older `escurel` CLI does not yet implement `embedding set`, returns a
 /// clear error guiding the user to upgrade or update `config.toml` directly.
@@ -1039,8 +1483,9 @@ pub fn run_embedding_set(
     bin: &Path,
     provider: &str,
     model: Option<&str>,
+    api_key_file: Option<&Path>,
 ) -> Result<Value, CliError> {
-    let args = build_embedding_set_args(provider, model)?;
+    let args = build_embedding_set_args(provider, model, api_key_file)?;
     match run_cli_json_value(bin, &args) {
         Ok(val) => Ok(val),
         Err(err) => {
@@ -1057,6 +1502,23 @@ pub fn run_embedding_set(
             }
         }
     }
+}
+
+/// Invoke `escurel restore <archive> [--force]` (optionally scoped to a workspace).
+pub fn run_restore(
+    bin: &Path,
+    archive_path: &Path,
+    workspace: Option<&str>,
+    force: bool,
+) -> Result<Value, CliError> {
+    let args = build_restore_args(archive_path, workspace, force);
+    run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel uninstall --dry-run`.
+pub fn run_uninstall_dry_run(bin: &Path) -> Result<Value, CliError> {
+    let args = build_uninstall_dry_run_args();
+    run_cli_json_value(bin, &args)
 }
 
 /// Invoke `escurel backup` (optionally scoped to a workspace).
@@ -2002,9 +2464,15 @@ mod tests {
     // --- CLI runner integration with fake executable ---
 
     #[cfg(unix)]
+    static CLI_SCRIPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn cli_runners_execute_binary_and_parse_output() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         let tmp = TempDir::new().expect("tempdir");
         let bin = tmp.path().join("escurel");
@@ -2197,15 +2665,15 @@ esac
     #[test]
     fn build_embedding_set_args_validates_provider_and_optional_model() {
         assert_eq!(
-            build_embedding_set_args("zero", None).unwrap(),
+            build_embedding_set_args("zero", None, None).unwrap(),
             vec!["embedding", "set", "--provider", "zero"]
         );
         assert_eq!(
-            build_embedding_set_args("gemini", None).unwrap(),
+            build_embedding_set_args("gemini", None, None).unwrap(),
             vec!["embedding", "set", "--provider", "gemini"]
         );
         assert_eq!(
-            build_embedding_set_args("openai", Some("text-embedding-3-small")).unwrap(),
+            build_embedding_set_args("openai", Some("text-embedding-3-small"), None).unwrap(),
             vec![
                 "embedding",
                 "set",
@@ -2216,10 +2684,30 @@ esac
             ]
         );
         assert_eq!(
-            build_embedding_set_args("openrouter", None).unwrap(),
+            build_embedding_set_args(
+                "gemini",
+                Some("text-embedding-004"),
+                Some(Path::new(
+                    "/home/alice/.local/share/escurel/secrets/gemini.key"
+                ))
+            )
+            .unwrap(),
+            vec![
+                "embedding",
+                "set",
+                "--provider",
+                "gemini",
+                "--model",
+                "text-embedding-004",
+                "--api-key-file",
+                "/home/alice/.local/share/escurel/secrets/gemini.key",
+            ]
+        );
+        assert_eq!(
+            build_embedding_set_args("openrouter", None, None).unwrap(),
             vec!["embedding", "set", "--provider", "openrouter"]
         );
-        assert!(build_embedding_set_args("bogus-provider", None).is_err());
+        assert!(build_embedding_set_args("bogus-provider", None, None).is_err());
     }
 
     // --- P1 #2: clickable sync conflict paths ---
@@ -2384,6 +2872,9 @@ esac
     #[test]
     fn cli_runners_workspace_add_ingest_and_embedding_fallback() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         let tmp = TempDir::new().expect("tempdir");
         let bin = tmp.path().join("escurel");
@@ -2420,7 +2911,7 @@ esac
         assert_eq!(ing["ingested"], 2);
         assert!(run_ingest(&bin, &[]).is_err());
 
-        let emb = run_embedding_set(&bin, "gemini", None).unwrap();
+        let emb = run_embedding_set(&bin, "gemini", None, None).unwrap();
         assert_eq!(emb["provider"], "gemini");
 
         // Older CLI lacking `embedding` subcommand yields a clear friendly fallback error.
@@ -2433,7 +2924,7 @@ esac
         let mut perms2 = std::fs::metadata(&old_bin).unwrap().permissions();
         perms2.set_mode(0o755);
         std::fs::set_permissions(&old_bin, perms2).unwrap();
-        let err = run_embedding_set(&old_bin, "openai", None).unwrap_err();
+        let err = run_embedding_set(&old_bin, "openai", None, None).unwrap_err();
         assert!(
             err.message.to_ascii_lowercase().contains("upgrade")
                 || err.message.to_ascii_lowercase().contains("config.toml"),
@@ -2475,5 +2966,316 @@ esac
         assert!(!should_autostart_daemon(Some(&uninit), true));
         assert!(!should_autostart_daemon(Some(&stopped), false));
         assert!(!should_autostart_daemon(None, true));
+    }
+
+    // --- UI redesign helpers: content counts, client detection, data dir, secrets, restore, uninstall ---
+
+    #[test]
+    fn count_workspace_content_counts_nested_markdown_and_missing_dirs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let empty = tmp.path().join("empty");
+        assert_eq!(
+            count_workspace_content(&empty),
+            WorkspaceContentCounts {
+                skills: 0,
+                instances: 0,
+            }
+        );
+
+        let ws = tmp.path().join("personal");
+        std::fs::create_dir_all(ws.join("markdown/skills/sub")).unwrap();
+        std::fs::create_dir_all(ws.join("markdown/instances/note/2026")).unwrap();
+        std::fs::create_dir_all(ws.join("markdown/instances/decision")).unwrap();
+        std::fs::create_dir_all(ws.join("blobs")).unwrap();
+
+        std::fs::write(ws.join("markdown/skills/note.md"), "# note").unwrap();
+        std::fs::write(ws.join("markdown/skills/sub/decision.MD"), "# dec").unwrap();
+        std::fs::write(ws.join("markdown/skills/readme.txt"), "ignore").unwrap();
+        std::fs::write(ws.join("markdown/instances/note/2026/a.md"), "a").unwrap();
+        std::fs::write(ws.join("markdown/instances/note/2026/b.markdown"), "b").unwrap();
+        std::fs::write(ws.join("markdown/instances/decision/c.md"), "c").unwrap();
+        std::fs::write(ws.join("markdown/instances/decision/d.pdf"), "ignore").unwrap();
+        std::fs::write(ws.join("blobs/e.md"), "ignore").unwrap();
+
+        assert_eq!(
+            count_workspace_content(&ws),
+            WorkspaceContentCounts {
+                skills: 2,
+                instances: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn default_data_dir_for_matches_os_conventions() {
+        let mac = map_env(&[("HOME", "/Users/alice")]);
+        assert_eq!(
+            default_data_dir_for(TargetOs::MacOs, &mac),
+            Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/escurel"
+            ))
+        );
+
+        let linux_xdg = map_env(&[("XDG_DATA_HOME", "/custom/xdg"), ("HOME", "/home/alice")]);
+        assert_eq!(
+            default_data_dir_for(TargetOs::Linux, &linux_xdg),
+            Some(PathBuf::from("/custom/xdg/escurel"))
+        );
+
+        let linux_home = map_env(&[("HOME", "/home/alice")]);
+        assert_eq!(
+            default_data_dir_for(TargetOs::Linux, &linux_home),
+            Some(PathBuf::from("/home/alice/.local/share/escurel"))
+        );
+
+        let win = map_env(&[("LOCALAPPDATA", r"C:\Users\alice\AppData\Local")]);
+        assert_eq!(
+            default_data_dir_for(TargetOs::Windows, &win),
+            Some(PathBuf::from(r"C:\Users\alice\AppData\Local").join("escurel"))
+        );
+
+        let empty = map_env(&[]);
+        assert_eq!(default_data_dir_for(TargetOs::MacOs, &empty), None);
+        assert_eq!(default_data_dir_for(TargetOs::Linux, &empty), None);
+        assert_eq!(default_data_dir_for(TargetOs::Windows, &empty), None);
+    }
+
+    #[test]
+    fn detect_ai_clients_for_reports_all_four_without_mutating() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let xdg_cfg = home.join(".config");
+        let bin_dir = home.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let env_pairs = [
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg_cfg.to_str().unwrap()),
+            ("PATH", bin_dir.to_str().unwrap()),
+        ];
+        let env = map_env(&env_pairs);
+
+        // Empty home -> all 4 not detected.
+        let empty = detect_ai_clients_for(TargetOs::Linux, &env, home);
+        assert_eq!(empty.len(), 4);
+        assert_eq!(
+            empty.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude-desktop", "claude-code", "codex", "vscode"]
+        );
+        for c in &empty {
+            assert!(!c.installed, "{c:?}");
+            assert!(!c.connected, "{c:?}");
+            assert_eq!(c.detail, "Not detected");
+        }
+
+        // Populate Claude Desktop (installed + connected), Claude Code (installed only),
+        // Codex (installed + connected), VS Code (installed + connected).
+        let claude_desk_cfg = xdg_cfg.join("Claude/claude_desktop_config.json");
+        std::fs::create_dir_all(claude_desk_cfg.parent().unwrap()).unwrap();
+        let orig_claude_desk =
+            r#"{"mcpServers":{"escurel-personal":{"command":"escurel","args":["mcp"]}}}"#;
+        std::fs::write(&claude_desk_cfg, orig_claude_desk).unwrap();
+
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let codex_cfg = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_cfg,
+            "[mcp_servers.escurel-personal]\ncommand = \"escurel\"\n",
+        )
+        .unwrap();
+
+        let vscode_cfg = xdg_cfg.join("Code/User/settings.json");
+        std::fs::create_dir_all(vscode_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vscode_cfg,
+            r#"{"escurel.gatewayUrl":"http://127.0.0.1:8080"}"#,
+        )
+        .unwrap();
+
+        let detected = detect_ai_clients_for(TargetOs::Linux, &env, home);
+        let by_id = |id: &str| detected.iter().find(|c| c.id == id).unwrap();
+
+        let cd = by_id("claude-desktop");
+        assert!(cd.installed && cd.connected);
+        assert_eq!(cd.detail, "Installed · Connected");
+        assert_eq!(
+            std::fs::read_to_string(&claude_desk_cfg).unwrap(),
+            orig_claude_desk
+        );
+
+        let cc = by_id("claude-code");
+        assert!(cc.installed && !cc.connected);
+        assert_eq!(cc.detail, "Installed · Not connected");
+
+        let cx = by_id("codex");
+        assert!(cx.installed && cx.connected);
+        assert_eq!(cx.detail, "Installed · Connected");
+
+        let vs = by_id("vscode");
+        assert!(vs.installed && vs.connected);
+        assert_eq!(vs.detail, "Installed · Connected");
+
+        // Claude Code becomes connected when ~/.claude.json contains escurel entry.
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"escurel-personal":{"command":"escurel"}}}"#,
+        )
+        .unwrap();
+        let detected2 = detect_ai_clients_for(TargetOs::Linux, &env, home);
+        let cc2 = detected2.iter().find(|c| c.id == "claude-code").unwrap();
+        assert!(cc2.installed && cc2.connected);
+    }
+
+    #[test]
+    fn save_provider_api_key_file_validates_isolates_and_sets_0600() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("app-data");
+        let sync_dir = tmp.path().join("Escurel/personal");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        // Rejects invalid provider.
+        assert!(save_provider_api_key_file(&data_dir, "zero", "abc", &[]).is_err());
+        assert!(save_provider_api_key_file(&data_dir, "bogus", "abc", &[]).is_err());
+
+        // Rejects empty/whitespace secret.
+        assert!(save_provider_api_key_file(&data_dir, "gemini", "   \n ", &[]).is_err());
+
+        // Refuses when data_dir overlaps sync_dir (equal or nested).
+        assert!(
+            save_provider_api_key_file(
+                &sync_dir,
+                "gemini",
+                "sk-123",
+                std::slice::from_ref(&sync_dir)
+            )
+            .is_err()
+        );
+        let nested_in_sync = sync_dir.join("secrets-parent");
+        assert!(
+            save_provider_api_key_file(
+                &nested_in_sync,
+                "openai",
+                "sk-123",
+                std::slice::from_ref(&sync_dir)
+            )
+            .is_err()
+        );
+        assert!(
+            save_provider_api_key_file(
+                &tmp.path().join("Escurel"),
+                "gemini",
+                "sk-123",
+                std::slice::from_ref(&sync_dir)
+            )
+            .is_err()
+        );
+
+        // Writes trimmed secret + newline atomically with strict Unix permissions.
+        let key_path =
+            save_provider_api_key_file(&data_dir, "Gemini", "  sk-test-key  \n", &[sync_dir])
+                .expect("save key");
+        assert_eq!(key_path, data_dir.join("secrets").join("gemini.key"));
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "sk-test-key\n");
+
+        // Overwrite works cleanly.
+        let key_path2 =
+            save_provider_api_key_file(&data_dir, "gemini", "sk-updated", &[]).expect("overwrite");
+        assert_eq!(key_path2, key_path);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "sk-updated\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(data_dir.join("secrets"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "secrets dir must be 0700");
+            assert_eq!(file_mode, 0o600, "key file must be 0600");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_provider_api_key_file_refuses_symlink_into_sync_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("app-data");
+        let sync_dir = tmp.path().join("Escurel/personal");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        std::os::unix::fs::symlink(&sync_dir, data_dir.join("secrets")).unwrap();
+
+        assert!(
+            save_provider_api_key_file(
+                &data_dir,
+                "gemini",
+                "sk-leak",
+                std::slice::from_ref(&sync_dir)
+            )
+            .is_err()
+        );
+        assert!(!sync_dir.join("gemini.key").exists());
+    }
+
+    #[test]
+    fn build_restore_and_uninstall_dry_run_args() {
+        let archive = Path::new("/tmp/backup.tar.gz");
+        assert_eq!(
+            build_restore_args(archive, None, false),
+            vec!["restore", "/tmp/backup.tar.gz"]
+        );
+        assert_eq!(
+            build_restore_args(archive, Some("work"), true),
+            vec![
+                "--workspace",
+                "work",
+                "restore",
+                "/tmp/backup.tar.gz",
+                "--force",
+            ]
+        );
+        assert_eq!(
+            build_uninstall_dry_run_args(),
+            vec!["uninstall", "--dry-run"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_runners_embedding_api_key_file_restore_and_uninstall_dry_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("escurel");
+        let script = r#"#!/bin/sh
+echo "{\"args\":\"$*\"}"
+"#;
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let key = Path::new("/tmp/gemini.key");
+        let emb = run_embedding_set(&bin, "gemini", Some("text-embedding-004"), Some(key)).unwrap();
+        assert_eq!(
+            emb["args"],
+            "embedding set --provider gemini --model text-embedding-004 --api-key-file /tmp/gemini.key"
+        );
+
+        let rest = run_restore(&bin, Path::new("/tmp/b.tar.gz"), Some("work"), true).unwrap();
+        assert_eq!(
+            rest["args"],
+            "--workspace work restore /tmp/b.tar.gz --force"
+        );
+
+        let uninst = run_uninstall_dry_run(&bin).unwrap();
+        assert_eq!(uninst["args"], "uninstall --dry-run");
     }
 }

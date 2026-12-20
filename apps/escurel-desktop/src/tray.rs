@@ -261,7 +261,11 @@ fn current_exe_dir() -> Option<PathBuf> {
 
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
-        "open" | "conflicts" => show_main_window(app),
+        "open" => show_main_window(app),
+        "conflicts" => {
+            show_main_window(app);
+            let _ = app.emit("escurel://navigate", "overview");
+        }
         "quit" => app.exit(0),
         "autostart" => {
             let mgr = app.autolaunch();
@@ -297,6 +301,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             let app_clone = app.clone();
             if matches!(id, "doctor" | "backup") {
                 show_main_window(app);
+                let _ = app.emit("escurel://navigate", "health");
             }
             tauri::async_runtime::spawn(async move {
                 let exe_dir = current_exe_dir();

@@ -8,12 +8,14 @@ use std::path::PathBuf;
 use std::str::FromStr as _;
 
 use escurel_desktop_lib::cli_bridge::{
-    self, ClientTarget, DaemonStatus, DetectedSyncFolder, ProcessEnv, TargetOs, UpdateCheckResult,
+    self, ClientTarget, DaemonStatus, DetectedClient, DetectedSyncFolder, ProcessEnv, TargetOs,
+    UpdateCheckResult, WorkspaceContentCounts,
 };
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+use tauri_plugin_dialog::{DialogExt as _, FilePath};
 use tauri_plugin_opener::OpenerExt as _;
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,6 +25,9 @@ struct AppSnapshot {
     binary_path: Option<String>,
     status: Option<DaemonStatus>,
     detected_folders: Vec<DetectedSyncFolder>,
+    detected_clients: Vec<DetectedClient>,
+    content_counts: WorkspaceContentCounts,
+    data_dir: Option<String>,
     default_root: Option<String>,
     autostart_enabled: bool,
     error: Option<String>,
@@ -61,10 +66,19 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
     let exe_dir = current_exe_dir();
 
     let snap = tauri::async_runtime::spawn_blocking(move || {
+        let os = TargetOs::current();
         let default_root =
             cli_bridge::default_escurel_root(&ProcessEnv).map(|p| p.to_string_lossy().into_owned());
-        let detected_folders = resolve_home_dir()
-            .map(|home| cli_bridge::detect_sync_folders(&home))
+        let fallback_data_dir = cli_bridge::default_data_dir_for(os, &ProcessEnv)
+            .map(|p| p.to_string_lossy().into_owned());
+        let home_dir = resolve_home_dir();
+        let detected_folders = home_dir
+            .as_deref()
+            .map(cli_bridge::detect_sync_folders)
+            .unwrap_or_default();
+        let detected_clients = home_dir
+            .as_deref()
+            .map(|home| cli_bridge::detect_ai_clients_for(os, &ProcessEnv, home))
             .unwrap_or_default();
 
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
@@ -74,6 +88,9 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
                 binary_path: None,
                 status: None,
                 detected_folders,
+                detected_clients,
+                content_counts: WorkspaceContentCounts::default(),
+                data_dir: fallback_data_dir,
                 default_root,
                 autostart_enabled,
                 error: Some(
@@ -91,12 +108,26 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
             Err(e) => (None, Some(e.message)),
         };
 
+        let content_counts = status
+            .as_ref()
+            .and_then(|st| cli_bridge::resolve_workspace_folder(st, None))
+            .map(|dir| cli_bridge::count_workspace_content(&dir))
+            .unwrap_or_default();
+        let data_dir = status
+            .as_ref()
+            .and_then(|st| st.data_dir.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_data_dir);
+
         AppSnapshot {
             app_version: cli_bridge::CURRENT_VERSION.to_owned(),
             platform_os: platform_os_name().to_owned(),
             binary_path: Some(bin.to_string_lossy().into_owned()),
             status,
             detected_folders,
+            detected_clients,
+            content_counts,
+            data_dir,
             default_root,
             autostart_enabled,
             error,
@@ -199,10 +230,248 @@ async fn run_ingest_cmd(paths: Vec<String>) -> Result<Value, String> {
 async fn run_embedding_set_cmd(provider: String, model: Option<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
-        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref()).map_err(|e| e.message)
+        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref(), None)
+            .map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
+}
+
+fn file_path_to_string(fp: FilePath) -> String {
+    fp.as_path()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fp.to_string())
+}
+
+#[tauri::command]
+async fn pick_folder_cmd(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = app.dialog().file().set_title("Choose Folder");
+    if let Some(p) = default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = cli_bridge::expand_tilde(p, &ProcessEnv);
+        if expanded.is_dir() {
+            dialog = dialog.set_directory(expanded);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_folder(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("folder dialog task failed: {e}"))?;
+    Ok(picked.map(file_path_to_string))
+}
+
+#[tauri::command]
+async fn pick_files_cmd(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Vec<String>, String> {
+    let mut dialog = app.dialog().file().set_title("Choose Files").add_filter(
+        "Documents",
+        &["pdf", "docx", "pptx", "xlsx", "md", "markdown", "txt"],
+    );
+    if let Some(p) = default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = cli_bridge::expand_tilde(p, &ProcessEnv);
+        if expanded.is_dir() {
+            dialog = dialog.set_directory(expanded);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_files(move |choices| {
+        let _ = tx.send(choices);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("file dialog task failed: {e}"))?;
+    Ok(picked
+        .unwrap_or_default()
+        .into_iter()
+        .map(file_path_to_string)
+        .collect())
+}
+
+#[tauri::command]
+async fn pick_key_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
+    let dialog = app.dialog().file().set_title("Choose API Key File");
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_file(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("key file dialog task failed: {e}"))?;
+    Ok(picked.map(file_path_to_string))
+}
+
+#[tauri::command]
+async fn pick_backup_archive_cmd(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Choose Backup Archive")
+        .add_filter("Backup Archives", &["gz", "tgz"]);
+    if let Some(p) = default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = cli_bridge::expand_tilde(p, &ProcessEnv);
+        if expanded.is_dir() {
+            dialog = dialog.set_directory(expanded);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.pick_file(move |choice| {
+        let _ = tx.send(choice);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("backup dialog task failed: {e}"))?;
+    Ok(picked.map(file_path_to_string))
+}
+
+#[tauri::command]
+async fn save_api_key_and_set_embedding_cmd(
+    provider: String,
+    model: Option<String>,
+    api_key: Option<String>,
+    api_key_file: Option<String>,
+    restart_daemon: bool,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        let status = cli_bridge::run_status(&bin).ok();
+        let was_running = status.as_ref().is_some_and(|st| st.running);
+
+        let sync_dirs: Vec<PathBuf> = status
+            .as_ref()
+            .map(|st| {
+                st.workspaces
+                    .iter()
+                    .filter_map(|ws| {
+                        ws.sync_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let trimmed_key = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let (key_path, saved_key_file) = if let Some(secret) = trimmed_key {
+            let data_dir = status
+                .as_ref()
+                .and_then(|st| st.data_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
+                .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
+                .ok_or_else(|| {
+                    "cannot resolve OS app data directory for secret storage".to_owned()
+                })?;
+            let saved =
+                cli_bridge::save_provider_api_key_file(&data_dir, &provider, secret, &sync_dirs)
+                    .map_err(|e| e.message)?;
+            (Some(saved.clone()), Some(saved))
+        } else {
+            let existing = api_key_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv));
+            (existing, None)
+        };
+
+        let mut res =
+            cli_bridge::run_embedding_set(&bin, &provider, model.as_deref(), key_path.as_deref())
+                .map_err(|e| e.message)?;
+
+        let mut restarted = false;
+        if restart_daemon && was_running {
+            cli_bridge::run_down(&bin)
+                .map_err(|e| format!("failed to stop daemon: {}", e.message))?;
+            cli_bridge::run_up(&bin)
+                .map_err(|e| format!("failed to restart daemon: {}", e.message))?;
+            restarted = true;
+        }
+
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("restarted".to_owned(), Value::Bool(restarted));
+            if let Some(saved) = saved_key_file {
+                obj.insert(
+                    "saved_key_file".to_owned(),
+                    Value::String(saved.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_restore_cmd(
+    archive_path: String,
+    workspace: Option<String>,
+    force: bool,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = archive_path.trim();
+        if trimmed.is_empty() {
+            return Err("backup archive path is empty".to_owned());
+        }
+        let bin = resolve_bin()?;
+        let expanded = cli_bridge::expand_tilde(trimmed, &ProcessEnv);
+        cli_bridge::run_restore(&bin, &expanded, workspace.as_deref(), force).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_uninstall_dry_run_cmd() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_uninstall_dry_run(&bin).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+fn reveal_path_cmd(app: AppHandle, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path is empty".to_owned());
+    }
+    let expanded = cli_bridge::expand_tilde(trimmed, &ProcessEnv);
+    let path_str = expanded.to_string_lossy().into_owned();
+    let opener = app.opener();
+    if opener.reveal_item_in_dir(&expanded).is_ok() {
+        return Ok(());
+    }
+    opener
+        .open_path(path_str, None::<&str>)
+        .map_err(|e| format!("failed to reveal or open path: {e}"))
 }
 
 #[tauri::command]
@@ -286,6 +555,7 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             tray::setup_tray(app.handle())?;
@@ -329,6 +599,14 @@ fn main() {
             run_workspace_add_cmd,
             run_ingest_cmd,
             run_embedding_set_cmd,
+            save_api_key_and_set_embedding_cmd,
+            pick_folder_cmd,
+            pick_files_cmd,
+            pick_key_file_cmd,
+            pick_backup_archive_cmd,
+            run_restore_cmd,
+            run_uninstall_dry_run_cmd,
+            reveal_path_cmd,
             check_update_cmd,
             run_doctor_cmd,
             run_backup_cmd,
