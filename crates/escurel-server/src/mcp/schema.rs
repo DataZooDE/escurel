@@ -3061,6 +3061,10 @@ fn tool_entry(
     input_schema: Value,
 ) -> ToolDef {
     let description = describe(name, scope, description);
+    let mut meta = json!({ "escurel": { "execution": execution.as_str() } });
+    if let Some(uri) = super::ui_resources::tool_ui_resource_uri(name) {
+        meta["ui"] = json!({ "resourceUri": uri });
+    }
     let mut entry = json!({
         "name": name,
         "description": description,
@@ -3073,7 +3077,8 @@ fn tool_entry(
         // It lives under `_meta.escurel`, NOT in the top-level `execution` field: the MCP spec's
         // `Tool.execution` is an object (`{taskSupport}`) and the official SDK's `listTools()`
         // rejects a string there (BACKEND_GAPS PR-6).
-        "_meta": { "escurel": { "execution": execution.as_str() } },
+        // SEP-1865 MCP Apps attach `_meta.ui.resourceUri` alongside it.
+        "_meta": meta,
         // Additive scope label (2026-08-14 API review): which role can
         // actually call this tool. Declared at the definition site like
         // `execution` — and ratcheted against the dispatch arms by
