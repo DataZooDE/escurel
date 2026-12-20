@@ -4,6 +4,7 @@
 //! resolved `escurel` binary (or inspects its JSON output / loopback `/readyz`
 //! payload).
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -128,6 +129,8 @@ pub struct WorkspaceSummary {
     pub ready: Option<bool>,
     pub retrieval_mode: Option<String>,
     pub sync_conflict_count: usize,
+    #[serde(default)]
+    pub sync_conflict_paths: Vec<String>,
 }
 
 /// Parsed output of `escurel status`.
@@ -141,6 +144,12 @@ pub struct DaemonStatus {
     pub active_workspace: Option<String>,
     pub retrieval_mode: Option<String>,
     pub sync_conflict_count: usize,
+    #[serde(default)]
+    pub sync_conflict_paths: Vec<String>,
+    #[serde(default)]
+    pub embedding_provider: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
     pub config_path: Option<String>,
     pub data_dir: Option<String>,
     pub initialized: bool,
@@ -152,6 +161,25 @@ pub struct DaemonStatus {
 pub struct ReadyzSummary {
     pub retrieval_mode: Option<String>,
     pub sync_conflict_count: usize,
+    #[serde(default)]
+    pub sync_conflict_paths: Vec<String>,
+}
+
+/// Default GitHub Releases API endpoint for opt-in desktop update checks.
+pub const DEFAULT_UPDATE_API_URL: &str =
+    "https://api.github.com/repos/DataZooDE/escurel/releases/latest";
+
+/// Compile-time version of this Escurel Desktop binary.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Result of an opt-in latest-release version check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Cloud sync or Obsidian folder discovered on the user's machine.
@@ -215,6 +243,15 @@ pub fn should_skip_gui(os: TargetOs, env: &dyn EnvLookup) -> bool {
         }
         TargetOs::MacOs | TargetOs::Windows => false,
     }
+}
+
+/// Return `true` when launch-at-login startup should start the local daemon.
+///
+/// Starts the daemon automatically only when login autostart is enabled, a
+/// workspace is initialized, and the daemon is currently stopped or stale.
+#[must_use]
+pub fn should_autostart_daemon(status: Option<&DaemonStatus>, autostart_enabled: bool) -> bool {
+    autostart_enabled && matches!(status, Some(st) if st.initialized && !st.running)
 }
 
 /// Human-readable reason explaining why GUI startup was skipped, or `None`.
@@ -342,6 +379,36 @@ fn count_conflict_value(v: &Value) -> Option<usize> {
     }
 }
 
+fn push_unique_string(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+fn extract_conflict_paths(v: &Value, out: &mut Vec<String>) {
+    let Some(arr) = v.as_array() else {
+        return;
+    };
+    for item in arr {
+        match item {
+            Value::String(s) => push_unique_string(out, s),
+            Value::Object(obj) => {
+                let path = obj
+                    .get("conflict_remote_path")
+                    .or_else(|| obj.get("path"))
+                    .or_else(|| obj.get("remote_path"))
+                    .or_else(|| obj.get("base_path"))
+                    .and_then(Value::as_str);
+                if let Some(p) = path {
+                    push_unique_string(out, p);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<WorkspaceSummary> {
     let obj = v.as_object()?;
     let name = obj.get("name")?.as_str()?.to_owned();
@@ -369,11 +436,14 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
         .get("retrieval_mode")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let sync_conflict_count = obj
+    let conflicts_val = obj
         .get("sync_conflicts")
-        .or_else(|| obj.get("conflict_count"))
-        .and_then(count_conflict_value)
-        .unwrap_or(0);
+        .or_else(|| obj.get("conflict_count"));
+    let sync_conflict_count = conflicts_val.and_then(count_conflict_value).unwrap_or(0);
+    let mut sync_conflict_paths = Vec::new();
+    if let Some(cv) = conflicts_val {
+        extract_conflict_paths(cv, &mut sync_conflict_paths);
+    }
 
     Some(WorkspaceSummary {
         name,
@@ -385,6 +455,7 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
         ready,
         retrieval_mode,
         sync_conflict_count,
+        sync_conflict_paths,
     })
 }
 
@@ -466,12 +537,29 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
 
     let top_level_conflicts = obj
         .get("sync_conflicts")
-        .or_else(|| obj.get("conflict_count"))
-        .and_then(count_conflict_value);
-    let sync_conflict_count = match top_level_conflicts {
+        .or_else(|| obj.get("conflict_count"));
+    let sync_conflict_count = match top_level_conflicts.and_then(count_conflict_value) {
         Some(n) => n,
         None => workspaces.iter().map(|w| w.sync_conflict_count).sum(),
     };
+    let mut sync_conflict_paths = Vec::new();
+    if let Some(cv) = top_level_conflicts {
+        extract_conflict_paths(cv, &mut sync_conflict_paths);
+    }
+    for ws in &workspaces {
+        for p in &ws.sync_conflict_paths {
+            push_unique_string(&mut sync_conflict_paths, p);
+        }
+    }
+
+    let embedding_provider = obj
+        .get("embedding_provider")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     let initialized = !workspaces.is_empty() || resolved_active.is_some();
 
@@ -484,6 +572,9 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         active_workspace: resolved_active,
         retrieval_mode,
         sync_conflict_count,
+        sync_conflict_paths,
+        embedding_provider,
+        version,
         config_path,
         data_dir,
         initialized,
@@ -532,24 +623,23 @@ pub fn parse_readyz_json(raw: &str) -> Result<ReadyzSummary, CliError> {
         .and_then(Value::as_bool)
         .map(|semantic| if semantic { "hybrid" } else { "fts_only" }.to_owned());
 
-    let watch_conflicts = obj
-        .get("watch")
-        .and_then(|w| w.get("conflicts"))
-        .and_then(count_conflict_value)
-        .unwrap_or(0);
-    let peer_conflicts = obj
-        .get("peer_sync")
-        .and_then(|p| p.get("conflicts"))
-        .and_then(count_conflict_value)
-        .unwrap_or(0);
-    let direct_conflicts = obj
-        .get("sync_conflicts")
-        .and_then(count_conflict_value)
-        .unwrap_or(0);
+    let watch_val = obj.get("watch").and_then(|w| w.get("conflicts"));
+    let peer_val = obj.get("peer_sync").and_then(|p| p.get("conflicts"));
+    let direct_val = obj.get("sync_conflicts");
+
+    let watch_conflicts = watch_val.and_then(count_conflict_value).unwrap_or(0);
+    let peer_conflicts = peer_val.and_then(count_conflict_value).unwrap_or(0);
+    let direct_conflicts = direct_val.and_then(count_conflict_value).unwrap_or(0);
+
+    let mut sync_conflict_paths = Vec::new();
+    for val in [watch_val, peer_val, direct_val].into_iter().flatten() {
+        extract_conflict_paths(val, &mut sync_conflict_paths);
+    }
 
     Ok(ReadyzSummary {
         retrieval_mode,
         sync_conflict_count: watch_conflicts + peer_conflicts + direct_conflicts,
+        sync_conflict_paths,
     })
 }
 
@@ -679,6 +769,72 @@ pub fn build_init_args(workspace: &str, pack: &str, sync_dir: Option<&Path>) -> 
         args.push(dir.to_string_lossy().into_owned());
     }
     args
+}
+
+/// Build CLI arguments for `escurel workspace add <name> --pack <pack> [--sync-dir <dir>]`.
+#[must_use]
+pub fn build_workspace_add_args(
+    name: &str,
+    pack: &str,
+    sync_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "workspace".to_owned(),
+        "add".to_owned(),
+        name.to_owned(),
+        "--pack".to_owned(),
+        pack.to_owned(),
+    ];
+    if let Some(dir) = sync_dir {
+        args.push("--sync-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// Build CLI arguments for `escurel ingest <paths...> --recursive`.
+///
+/// Returns an empty `Vec` when `paths` is empty.
+#[must_use]
+pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(paths.len() + 2);
+    args.push("ingest".to_owned());
+    for p in paths {
+        args.push(p.to_string_lossy().into_owned());
+    }
+    args.push("--recursive".to_owned());
+    args
+}
+
+/// Validated embedding provider presets supported by Escurel Solo Local Mode.
+pub const EMBEDDING_PROVIDERS: &[&str] = &["zero", "gemini", "openai", "openrouter"];
+
+/// Build CLI arguments for `escurel embedding set --provider <p> [--model <m>]`.
+pub fn build_embedding_set_args(
+    provider: &str,
+    model: Option<&str>,
+) -> Result<Vec<String>, CliError> {
+    let normalized = provider.trim().to_ascii_lowercase();
+    if !EMBEDDING_PROVIDERS.contains(&normalized.as_str()) {
+        return Err(CliError::new(format!(
+            "unsupported embedding provider `{provider}` (expected one of: {})",
+            EMBEDDING_PROVIDERS.join(", ")
+        )));
+    }
+    let mut args = vec![
+        "embedding".to_owned(),
+        "set".to_owned(),
+        "--provider".to_owned(),
+        normalized,
+    ];
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_owned());
+        args.push(m.to_owned());
+    }
+    Ok(args)
 }
 
 /// Expand a leading `~` or `~/` (or `~\` on Windows) against the user's home directory.
@@ -835,6 +991,58 @@ pub fn run_connect(bin: &Path, client: ClientTarget) -> Result<Value, CliError> 
     run_cli_json_value(bin, &args)
 }
 
+/// Invoke `escurel workspace add <name> --pack <pack> [--sync-dir <dir>]`.
+pub fn run_workspace_add(
+    bin: &Path,
+    name: &str,
+    pack: &str,
+    sync_dir: Option<&Path>,
+) -> Result<Value, CliError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new("workspace name is empty"));
+    }
+    let args = build_workspace_add_args(trimmed, pack.trim(), sync_dir);
+    run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel ingest <paths...> --recursive`.
+pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
+    let args = build_ingest_args(paths);
+    if args.is_empty() {
+        return Err(CliError::new("no files or folders provided for ingest"));
+    }
+    run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel embedding set --provider <provider> [--model <model>]`.
+///
+/// If an older `escurel` CLI does not yet implement `embedding set`, returns a
+/// clear error guiding the user to upgrade or update `config.toml` directly.
+pub fn run_embedding_set(
+    bin: &Path,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<Value, CliError> {
+    let args = build_embedding_set_args(provider, model)?;
+    match run_cli_json_value(bin, &args) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let lower = err.message.to_ascii_lowercase();
+            if lower.contains("unrecognized subcommand")
+                || lower.contains("unknown subcommand")
+                || lower.contains("invalid subcommand")
+            {
+                Err(CliError::new(
+                    "Your installed escurel CLI does not support `embedding set` yet. Upgrade escurel or set `[embedding].provider` in config.toml directly.",
+                ))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Invoke `escurel backup` (optionally scoped to a workspace).
 pub fn run_backup(bin: &Path, workspace: Option<&str>) -> Result<Value, CliError> {
     let mut args = Vec::new();
@@ -914,6 +1122,9 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
         {
             saw_any = true;
             ws.sync_conflict_count = ws.sync_conflict_count.max(rz.sync_conflict_count);
+            for p in &rz.sync_conflict_paths {
+                push_unique_string(&mut ws.sync_conflict_paths, p);
+            }
             if ws.retrieval_mode.is_none() {
                 ws.retrieval_mode = rz.retrieval_mode;
             }
@@ -922,6 +1133,11 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
     }
     if saw_any {
         status.sync_conflict_count = status.sync_conflict_count.max(total_conflicts);
+        for ws in &status.workspaces {
+            for p in &ws.sync_conflict_paths {
+                push_unique_string(&mut status.sync_conflict_paths, p);
+            }
+        }
         if status.retrieval_mode.is_none() {
             status.retrieval_mode = status
                 .active_workspace
@@ -935,6 +1151,224 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
                 });
         }
     }
+}
+
+fn strip_version_prefix(v: &str) -> &str {
+    let trimmed = v.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    without_v.split('+').next().unwrap_or(without_v)
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(sa), Some(sb)) => {
+                        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => sa.cmp(sb),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compare two CalVer or SemVer version strings (e.g. `2026.12.19`, `v2026.12.20`, `1.0.0`).
+#[must_use]
+pub fn compare_versions(current: &str, latest: &str) -> Ordering {
+    let cur = strip_version_prefix(current);
+    let lat = strip_version_prefix(latest);
+    let (cur_core, cur_pre) = cur
+        .split_once('-')
+        .map_or((cur, None), |(c, p)| (c, Some(p)));
+    let (lat_core, lat_pre) = lat
+        .split_once('-')
+        .map_or((lat, None), |(c, p)| (c, Some(p)));
+
+    let cur_parts: Vec<u64> = cur_core
+        .split('.')
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+    let lat_parts: Vec<u64> = lat_core
+        .split('.')
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+
+    if !cur_parts.is_empty() && !lat_parts.is_empty() {
+        let max_len = cur_parts.len().max(lat_parts.len());
+        for i in 0..max_len {
+            let a = cur_parts.get(i).copied().unwrap_or(0);
+            let b = lat_parts.get(i).copied().unwrap_or(0);
+            match a.cmp(&b) {
+                Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        return compare_prerelease(cur_pre, lat_pre);
+    }
+
+    cur.cmp(lat)
+}
+
+fn fetch_url_body(url: &str) -> Result<String, String> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        let (authority, path_tail) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{p}")),
+            None => (rest, "/".to_owned()),
+        };
+        let (host, port) = parse_loopback_http_host_port(&format!("http://{authority}"))
+            .ok_or_else(|| "refusing insecure non-loopback http:// update URL".to_owned())?;
+        let timeout = Duration::from_millis(1500);
+        let addrs = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("failed to resolve update server: {e}"))?;
+        let mut stream = connect_first_loopback(addrs, timeout)
+            .ok_or_else(|| "could not reach update server".to_owned())?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("timeout setup failed: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("timeout setup failed: {e}"))?;
+        let req = format!(
+            "GET {path_tail} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/vnd.github+json\r\nUser-Agent: escurel-desktop/{CURRENT_VERSION}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("failed to send update request: {e}"))?;
+        let mut buf = Vec::new();
+        stream
+            .take(512 * 1024)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read update response: {e}"))?;
+        let text = String::from_utf8(buf)
+            .map_err(|e| format!("invalid UTF-8 from update server: {e}"))?;
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from update server".to_owned())?;
+        let status_line = head.lines().next().unwrap_or("");
+        if !status_line.contains(" 200") {
+            return Err(format!("update server returned: {status_line}"));
+        }
+        return Ok(body.to_owned());
+    }
+
+    if url.starts_with("https://") {
+        let output = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--max-time",
+                "5",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                &format!("User-Agent: escurel-desktop/{CURRENT_VERSION}"),
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("update check unavailable (curl error: {e})"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                "offline or release server unreachable".to_owned()
+            } else {
+                format!("update check failed: {detail}")
+            });
+        }
+        return String::from_utf8(output.stdout)
+            .map_err(|e| format!("invalid UTF-8 from release API: {e}"));
+    }
+
+    Err("unsupported update URL scheme (expected https:// or loopback http://)".to_owned())
+}
+
+/// Check the latest Escurel release version against an explicit current version.
+#[must_use]
+pub fn check_latest_release_version_with_current(
+    current: &str,
+    base_url: Option<&str>,
+) -> UpdateCheckResult {
+    let url = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_env(&ProcessEnv, "ESCUREL_UPDATE_API_URL"))
+        .unwrap_or_else(|| DEFAULT_UPDATE_API_URL.to_owned());
+
+    let body = match fetch_url_body(&url) {
+        Ok(b) => b,
+        Err(error) => {
+            return UpdateCheckResult {
+                current_version: current.to_owned(),
+                latest_version: None,
+                update_available: false,
+                release_url: None,
+                error: Some(error),
+            };
+        }
+    };
+
+    let val: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return UpdateCheckResult {
+                current_version: current.to_owned(),
+                latest_version: None,
+                update_available: false,
+                release_url: None,
+                error: Some(format!("invalid release metadata JSON: {e}")),
+            };
+        }
+    };
+
+    let latest = val
+        .get("tag_name")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let release_url = val
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let update_available = latest
+        .as_deref()
+        .is_some_and(|lat| compare_versions(current, lat) == Ordering::Less);
+
+    UpdateCheckResult {
+        current_version: current.to_owned(),
+        latest_version: latest,
+        update_available,
+        release_url,
+        error: None,
+    }
+}
+
+/// Check the latest Escurel release version for the current binary (`ESCUREL_UPDATE_API_URL` override supported).
+#[must_use]
+pub fn check_latest_release_version(base_url: Option<&str>) -> UpdateCheckResult {
+    check_latest_release_version_with_current(CURRENT_VERSION, base_url)
 }
 
 #[cfg(test)]
@@ -1184,6 +1618,8 @@ mod tests {
             "stale_lock": false,
             "url": "http://127.0.0.1:8080",
             "default_workspace": "personal",
+            "embedding_provider": "zero",
+            "version": "2026.12.20",
             "conflict_count": 4,
             "workspaces": [
                 {
@@ -1197,6 +1633,8 @@ mod tests {
         let st = parse_status_json(raw).expect("valid status JSON");
         assert_eq!(st.state, DaemonState::Running);
         assert_eq!(st.retrieval_mode.as_deref(), Some("fts_only"));
+        assert_eq!(st.embedding_provider.as_deref(), Some("zero"));
+        assert_eq!(st.version.as_deref(), Some("2026.12.20"));
         assert_eq!(st.sync_conflict_count, 4);
     }
 
@@ -1435,6 +1873,9 @@ mod tests {
             active_workspace: Some("personal".to_owned()),
             retrieval_mode: Some("fts_only".to_owned()),
             sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
             config_path: None,
             data_dir: None,
             initialized: true,
@@ -1449,6 +1890,7 @@ mod tests {
                     ready: Some(true),
                     retrieval_mode: Some("fts_only".to_owned()),
                     sync_conflict_count: 0,
+                    sync_conflict_paths: Vec::new(),
                 },
                 WorkspaceSummary {
                     name: "work".to_owned(),
@@ -1460,6 +1902,7 @@ mod tests {
                     ready: Some(true),
                     retrieval_mode: Some("hybrid".to_owned()),
                     sync_conflict_count: 0,
+                    sync_conflict_paths: Vec::new(),
                 },
             ],
         };
@@ -1647,6 +2090,9 @@ esac
             active_workspace: Some("personal".to_owned()),
             retrieval_mode: None,
             sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
             config_path: None,
             data_dir: None,
             initialized: true,
@@ -1660,6 +2106,7 @@ esac
                 ready: Some(true),
                 retrieval_mode: None,
                 sync_conflict_count: 0,
+                sync_conflict_paths: Vec::new(),
             }],
         };
 
@@ -1680,5 +2127,326 @@ esac
             parse_loopback_http_host_port("http://[::1]:8080"),
             Some(("::1".to_owned(), 8080))
         );
+    }
+
+    // --- P1 #2: workspace add, ingest, embedding set ---
+
+    #[test]
+    fn build_workspace_add_args_with_and_without_sync_dir() {
+        assert_eq!(
+            build_workspace_add_args("work", "project-memory", None),
+            vec!["workspace", "add", "work", "--pack", "project-memory"]
+        );
+        assert_eq!(
+            build_workspace_add_args(
+                "notes",
+                "personal-kb",
+                Some(Path::new("/home/alice/OneDrive/Escurel/notes"))
+            ),
+            vec![
+                "workspace",
+                "add",
+                "notes",
+                "--pack",
+                "personal-kb",
+                "--sync-dir",
+                "/home/alice/OneDrive/Escurel/notes",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_ingest_args_passes_paths_and_recursive() {
+        let paths = vec![
+            PathBuf::from("/home/alice/docs/report.pdf"),
+            PathBuf::from("/home/alice/notes"),
+        ];
+        assert_eq!(
+            build_ingest_args(&paths),
+            vec![
+                "ingest",
+                "/home/alice/docs/report.pdf",
+                "/home/alice/notes",
+                "--recursive",
+            ]
+        );
+        assert!(build_ingest_args(&[]).is_empty());
+    }
+
+    #[test]
+    fn build_embedding_set_args_validates_provider_and_optional_model() {
+        assert_eq!(
+            build_embedding_set_args("zero", None).unwrap(),
+            vec!["embedding", "set", "--provider", "zero"]
+        );
+        assert_eq!(
+            build_embedding_set_args("gemini", None).unwrap(),
+            vec!["embedding", "set", "--provider", "gemini"]
+        );
+        assert_eq!(
+            build_embedding_set_args("openai", Some("text-embedding-3-small")).unwrap(),
+            vec![
+                "embedding",
+                "set",
+                "--provider",
+                "openai",
+                "--model",
+                "text-embedding-3-small",
+            ]
+        );
+        assert_eq!(
+            build_embedding_set_args("openrouter", None).unwrap(),
+            vec!["embedding", "set", "--provider", "openrouter"]
+        );
+        assert!(build_embedding_set_args("bogus-provider", None).is_err());
+    }
+
+    // --- P1 #2: clickable sync conflict paths ---
+
+    #[test]
+    fn parse_readyz_json_extracts_sync_conflict_paths() {
+        let raw = r#"{
+            "components": { "semantic_search": true },
+            "watch": {
+                "conflicts": [
+                    { "path": "markdown/instances/note/a.conflict.md", "base_path": "markdown/instances/note/a.md", "kind": "onedrive" },
+                    { "path": "markdown/instances/note/b.conflict.md", "kind": "dropbox" }
+                ]
+            },
+            "peer_sync": {
+                "conflicts": [
+                    { "conflict_remote_path": "markdown/instances/decision/c.conflict-mac.md", "remote_path": "markdown/instances/decision/c.md" },
+                    { "path": "markdown/instances/note/a.conflict.md" }
+                ]
+            }
+        }"#;
+        let rz = parse_readyz_json(raw).expect("valid readyz with conflict paths");
+        assert_eq!(rz.retrieval_mode.as_deref(), Some("hybrid"));
+        assert_eq!(rz.sync_conflict_count, 4);
+        assert_eq!(
+            rz.sync_conflict_paths,
+            vec![
+                "markdown/instances/note/a.conflict.md",
+                "markdown/instances/note/b.conflict.md",
+                "markdown/instances/decision/c.conflict-mac.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn enrich_status_with_readyz_merges_conflict_paths() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let body = r#"{"components":{"semantic_search":false},"watch":{"conflicts":[{"path":"notes/alpha.conflict.md"}]},"peer_sync":{"conflicts":[{"conflict_remote_path":"notes/beta.conflict.md"}]}}"#;
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let mut st = DaemonStatus {
+            state: DaemonState::Running,
+            running: true,
+            stale_lock: false,
+            listen_url: Some(format!("http://127.0.0.1:{port}")),
+            pid: Some(42),
+            active_workspace: Some("personal".to_owned()),
+            retrieval_mode: None,
+            sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
+            config_path: None,
+            data_dir: None,
+            initialized: true,
+            workspaces: vec![WorkspaceSummary {
+                name: "personal".to_owned(),
+                is_default: true,
+                sync_path: Some("/home/alice/Escurel/personal".to_owned()),
+                sync_kind: Some("local_folder".to_owned()),
+                pack: Some("personal-kb".to_owned()),
+                db_exists: true,
+                ready: Some(true),
+                retrieval_mode: None,
+                sync_conflict_count: 0,
+                sync_conflict_paths: Vec::new(),
+            }],
+        };
+
+        enrich_status_with_readyz(&mut st);
+        server.join().unwrap();
+        assert_eq!(st.sync_conflict_count, 2);
+        assert_eq!(
+            st.workspaces[0].sync_conflict_paths,
+            vec!["notes/alpha.conflict.md", "notes/beta.conflict.md"]
+        );
+        assert_eq!(
+            st.sync_conflict_paths,
+            vec!["notes/alpha.conflict.md", "notes/beta.conflict.md"]
+        );
+    }
+
+    // --- P1 #5 / P2 #1: version comparison & update check ---
+
+    #[test]
+    fn compare_versions_handles_calver_semver_and_v_prefix() {
+        use std::cmp::Ordering;
+
+        assert_eq!(compare_versions("2026.12.19", "2026.12.20"), Ordering::Less);
+        assert_eq!(compare_versions("2026.12.20", "2026.12.19"), Ordering::Greater);
+        assert_eq!(compare_versions("v2026.12.20", "2026.12.20"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0.0", "2026.12.20"), Ordering::Less);
+        assert_eq!(compare_versions("2026.12.20", "v1.0.0"), Ordering::Greater);
+        assert_eq!(compare_versions("v1.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.9", "1.2.10"), Ordering::Less);
+    }
+
+    #[test]
+    fn check_latest_release_version_loopback_mock_and_offline() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let body = r#"{"tag_name":"v2026.12.20","html_url":"https://github.com/DataZooDE/escurel/releases/tag/v2026.12.20"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let url = format!("http://127.0.0.1:{port}/repos/DataZooDE/escurel/releases/latest");
+        let res = check_latest_release_version_with_current("1.0.0", Some(&url));
+        server.join().unwrap();
+        assert_eq!(res.current_version, "1.0.0");
+        assert_eq!(res.latest_version.as_deref(), Some("v2026.12.20"));
+        assert!(res.update_available);
+        assert_eq!(
+            res.release_url.as_deref(),
+            Some("https://github.com/DataZooDE/escurel/releases/tag/v2026.12.20")
+        );
+        assert!(res.error.is_none());
+
+        // Offline / unreachable port returns graceful error without panicking.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind temp");
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let offline_url = format!("http://127.0.0.1:{closed_port}/latest");
+        let offline = check_latest_release_version_with_current("1.0.0", Some(&offline_url));
+        assert!(!offline.update_available);
+        assert!(offline.latest_version.is_none());
+        assert!(offline.error.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_runners_workspace_add_ingest_and_embedding_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("escurel");
+        let script = r#"#!/bin/sh
+case "$1" in
+  workspace)
+    if [ "$2" = "add" ]; then
+      echo "{\"status\":\"added\",\"workspace\":\"$3\"}"
+    fi
+    ;;
+  ingest)
+    echo '{"ingested":2,"failed":0}'
+    ;;
+  embedding)
+    if [ "$2" = "set" ]; then
+      echo '{"provider":"gemini","restart_required":true}'
+    fi
+    ;;
+  *)
+    echo "error: unrecognized subcommand '$1'" >&2
+    exit 2
+    ;;
+esac
+"#;
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let added = run_workspace_add(&bin, "work", "project-memory", None).unwrap();
+        assert_eq!(added["workspace"], "work");
+
+        let ing = run_ingest(&bin, &[PathBuf::from("/tmp/a.md")]).unwrap();
+        assert_eq!(ing["ingested"], 2);
+        assert!(run_ingest(&bin, &[]).is_err());
+
+        let emb = run_embedding_set(&bin, "gemini", None).unwrap();
+        assert_eq!(emb["provider"], "gemini");
+
+        // Older CLI lacking `embedding` subcommand yields a clear friendly fallback error.
+        let old_bin = tmp.path().join("escurel-old");
+        std::fs::write(
+            &old_bin,
+            "#!/bin/sh\necho \"error: unrecognized subcommand 'embedding'\" >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&old_bin).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&old_bin, perms2).unwrap();
+        let err = run_embedding_set(&old_bin, "openai", None).unwrap_err();
+        assert!(
+            err.message.to_ascii_lowercase().contains("upgrade")
+                || err.message.to_ascii_lowercase().contains("config.toml"),
+            "expected friendly fallback message, got: {}",
+            err.message
+        );
+    }
+
+    // --- P0-5: launch-at-login daemon autostart ---
+
+    #[test]
+    fn should_autostart_daemon_starts_only_when_initialized_enabled_and_not_running() {
+        let mk = |initialized: bool, state: DaemonState| DaemonStatus {
+            state,
+            running: state == DaemonState::Running,
+            stale_lock: state == DaemonState::Stale,
+            listen_url: None,
+            pid: None,
+            active_workspace: initialized.then(|| "personal".to_owned()),
+            retrieval_mode: None,
+            sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
+            config_path: None,
+            data_dir: None,
+            initialized,
+            workspaces: Vec::new(),
+        };
+
+        let stopped = mk(true, DaemonState::Stopped);
+        let stale = mk(true, DaemonState::Stale);
+        let running = mk(true, DaemonState::Running);
+        let uninit = mk(false, DaemonState::Stopped);
+
+        assert!(should_autostart_daemon(Some(&stopped), true));
+        assert!(should_autostart_daemon(Some(&stale), true));
+        assert!(!should_autostart_daemon(Some(&running), true));
+        assert!(!should_autostart_daemon(Some(&uninit), true));
+        assert!(!should_autostart_daemon(Some(&stopped), false));
+        assert!(!should_autostart_daemon(None, true));
     }
 }
