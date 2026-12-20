@@ -587,14 +587,14 @@ fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
 
 pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     validate_workspace_name(&args.workspace)?;
-    let (listen, fallback_from) = match args.listen {
+    let (listen, listen_explicit, fallback_from) = match args.listen {
         Some(explicit) => {
             if !is_loopback_listen(&explicit) && !args.allow_non_loopback {
                 bail!(
                     "refusing non-loopback `--listen {explicit}` in local mode (use 127.0.0.1 / [::1] / localhost, or pass `--allow-non-loopback`)"
                 );
             }
-            (explicit, None)
+            (explicit, Some(true), None)
         }
         None => {
             let chosen = escurel_local::pick_free_local_listen(DEFAULT_LOCAL_LISTEN_HTTP);
@@ -605,7 +605,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
                     "escurel init: default port {DEFAULT_LOCAL_LISTEN_HTTP} is in use; using {chosen}"
                 );
             }
-            (chosen, fell_back)
+            (chosen, None, fell_back)
         }
     };
     let config_path = resolve_config_path(cli_config)?;
@@ -651,6 +651,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
             mode: Some("local".to_owned()),
             data_dir: Some(data_dir.display().to_string()),
             listen_http: Some(listen.clone()),
+            listen_explicit,
             allow_non_loopback: args.allow_non_loopback.then_some(true),
             default_workspace: Some(args.workspace.clone()),
             log_format: Some("auto".to_owned()),
@@ -812,6 +813,9 @@ pub fn cmd_workspace(cmd: WorkspaceCmd, cli_config: Option<&Path>) -> Result<Val
 pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
     let config_path = resolve_config_path(cli_config)?;
     let cfg = load_config(&config_path)?;
+    let expected_listen = non_empty_env("ESCUREL_SERVER_LISTEN_HTTP")
+        .or_else(|| cfg.server.listen_http.clone())
+        .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN_HTTP.to_owned());
     let data_dir = resolve_data_dir(Some(&cfg))?;
     create_dir_0700(&data_dir)?;
 
@@ -889,13 +893,30 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
             && let Ok(resp) = http.get(format!("{}/readyz", info.url)).send().await
             && resp.status().is_success()
         {
-            return Ok(json!({
+            let mut out = json!({
                 "status": "running",
                 "pid": info.pid,
                 "url": info.url,
                 "workspaces": info.workspaces,
                 "log_file": log_path.display().to_string(),
-            }));
+            });
+            let bound_listen = info.url.strip_prefix("http://").unwrap_or(&info.url);
+            let same_port = match (
+                expected_listen
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok()),
+                bound_listen
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok()),
+            ) {
+                (Some(0), _) => true,
+                (Some(a), Some(b)) => a == b,
+                _ => bound_listen == expected_listen,
+            };
+            if !same_port {
+                out["port_fallback_from"] = json!(expected_listen);
+            }
+            return Ok(out);
         }
         if Instant::now() >= deadline {
             let _ = stop_pid(child.id(), true);
