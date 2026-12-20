@@ -245,11 +245,31 @@ fn vscode_settings_path_for(
     }
 }
 
+/// Resolve the command path written into AI client configs.
+/// If running from a versioned launcher cache `<...>/bin/<version>/escurel[.exe]`
+/// and `<...>/bin/current/escurel[.exe]` exists, emit the stable `current` path
+/// so binary upgrades never orphan wired clients.
+fn canonical_launcher_command(exe: &Path) -> String {
+    if let Some(file_name) = exe.file_name()
+        && let Some(ver_dir) = exe.parent()
+        && let Some(ver_name) = ver_dir.file_name().and_then(|n| n.to_str())
+        && ver_name != "current"
+        && let Some(bin_dir) = ver_dir.parent()
+        && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
+    {
+        let current_exe = bin_dir.join("current").join(file_name);
+        if current_exe.exists() {
+            return current_exe.display().to_string();
+        }
+    }
+    exe.display().to_string()
+}
+
 fn resolve_escurel_command() -> String {
     std::env::current_exe()
         .ok()
         .filter(|p| p.exists())
-        .map(|p| p.display().to_string())
+        .map(|p| canonical_launcher_command(&p))
         .unwrap_or_else(|| "escurel".to_owned())
 }
 
@@ -528,6 +548,10 @@ fn run_claude_desktop(
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
         "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
+        "restart_required": true,
+        "next_steps": [
+            "Quit and reopen Claude Desktop so it reloads claude_desktop_config.json."
+        ],
     }))
 }
 
@@ -1064,6 +1088,36 @@ mod tests {
         assert_eq!(
             codex_config_path_for(None, Some("/home/alice")).unwrap(),
             PathBuf::from("/home/alice/.codex/config.toml")
+        );
+    }
+
+    #[test]
+    fn canonical_launcher_command_prefers_current_symlink() {
+        let dir = TempDir::new().unwrap();
+        let exe_name = if cfg!(windows) {
+            "escurel.exe"
+        } else {
+            "escurel"
+        };
+        let versioned = dir.path().join("escurel/bin/2026.12.19").join(exe_name);
+        let current = dir.path().join("escurel/bin/current").join(exe_name);
+        std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        std::fs::write(&versioned, b"bin").unwrap();
+        std::fs::write(&current, b"bin").unwrap();
+
+        assert_eq!(
+            canonical_launcher_command(&versioned),
+            current.display().to_string()
+        );
+
+        // Unmanaged install path outside `bin/<ver>/` stays verbatim.
+        let other = dir.path().join("usr/local/bin").join(exe_name);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"bin").unwrap();
+        assert_eq!(
+            canonical_launcher_command(&other),
+            other.display().to_string()
         );
     }
 }

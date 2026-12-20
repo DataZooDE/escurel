@@ -230,6 +230,9 @@ pub struct EmbeddingSetArgs {
     /// Optional embedding model override (omitting clears any previous override).
     #[arg(long)]
     pub model: Option<String>,
+    /// Optional path to a file holding the provider API key (must live in OS app data, never inside `~/Escurel/`).
+    #[arg(long)]
+    pub api_key_file: Option<PathBuf>,
 }
 
 fn provider_api_key_env(provider: &str) -> Option<&'static str> {
@@ -274,6 +277,10 @@ pub(crate) fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
         return Ok(PathBuf::from(p));
     }
     default_config_path()
+}
+
+pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
+    expand_tilde(raw)
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -442,6 +449,7 @@ fn is_local_daemon_url(explicit: &str, daemon_url: Option<&str>) -> bool {
 
 /// Resolved local daemon/workspace/token metadata for `escurel mcp` and
 /// `escurel connect`.
+#[derive(Debug)]
 pub(crate) struct LocalResolvedInfo {
     pub config_exists: bool,
     pub base_url: String,
@@ -512,7 +520,11 @@ pub(crate) fn resolve_local_info(
             && !c.workspaces.is_empty()
             && !c.workspaces.contains_key(ws)
         {
-            bail!("workspace `{ws}` is not declared in config.toml");
+            let available: Vec<&str> = c.workspaces.keys().map(String::as_str).collect();
+            bail!(
+                "workspace `{ws}` is not declared in config.toml (available: {})",
+                available.join(", ")
+            );
         }
         Some(ws.to_owned())
     } else {
@@ -816,6 +828,7 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
     }
 
     let log_path = server_log_path(&data_dir);
+    let _ = rotate_log_if_large(&log_path, MAX_SERVER_LOG_BYTES);
     let mut log_opts = OpenOptions::new();
     log_opts.create(true).append(true);
     #[cfg(unix)]
@@ -877,13 +890,51 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
     }
 }
 
-fn read_log_tail(path: &Path) -> String {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+const MAX_SERVER_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_LOG_TAIL_BYTES: usize = 64 * 1024;
+
+fn rotate_log_if_large(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if meta.len() <= max_bytes {
+        return Ok(false);
+    }
+    let old = PathBuf::from(format!("{}.old", path.display()));
+    std::fs::rename(path, &old)?;
+    Ok(true)
+}
+
+fn read_log_tail_capped(path: &Path, max_bytes: usize) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    if len > max_bytes as u64 {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(25);
-    lines[start..].join("\n")
+    let joined = lines[start..].join("\n");
+    if joined.len() > max_bytes {
+        let mut start_byte = joined.len() - max_bytes;
+        while !joined.is_char_boundary(start_byte) {
+            start_byte += 1;
+        }
+        joined[start_byte..].to_owned()
+    } else {
+        joined
+    }
+}
+
+fn read_log_tail(path: &Path) -> String {
+    read_log_tail_capped(path, MAX_LOG_TAIL_BYTES)
 }
 
 fn stop_pid(pid: u32, force: bool) -> Result<()> {
@@ -1149,6 +1200,7 @@ pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Val
                 "config_path": config_path.display().to_string(),
                 "provider": provider,
                 "model": cfg.embedding.model,
+                "api_key_file": cfg.embedding.api_key_file,
                 "api_key_env": api_key_env,
             }))
         }
@@ -1164,12 +1216,37 @@ pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Val
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let new_api_key_file = args
+                .api_key_file
+                .as_ref()
+                .map(|p| expand_tilde(&p.display().to_string()));
 
+            if let Some(key_path) = new_api_key_file.as_deref() {
+                for (ws_name, ws) in &cfg.workspaces {
+                    if let Some(sync_raw) = ws.sync.as_ref().and_then(|s| s.path.as_deref()) {
+                        let sync_dir = expand_tilde(sync_raw);
+                        if paths_overlap(key_path, &sync_dir) {
+                            bail!(
+                                "refusing --api-key-file `{}` inside workspace `{ws_name}` sync folder `{}` (store API key files inside OS app data instead)",
+                                key_path.display(),
+                                sync_dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let new_api_key_file_str = new_api_key_file.as_ref().map(|p| p.display().to_string());
             let changed = previous_provider.as_deref() != Some(new_provider.as_str())
-                || previous_model != new_model;
+                || previous_model != new_model
+                || (new_api_key_file_str.is_some()
+                    && cfg.embedding.api_key_file != new_api_key_file_str);
 
             cfg.embedding.provider = Some(new_provider.clone());
             cfg.embedding.model = new_model.clone();
+            if new_api_key_file_str.is_some() {
+                cfg.embedding.api_key_file = new_api_key_file_str.clone();
+            }
             save_config(&config_path, &cfg)?;
 
             let lock = inspect_lock(&data_dir)?;
@@ -1183,6 +1260,7 @@ pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Val
                 "provider": new_provider,
                 "previous_model": previous_model,
                 "model": new_model,
+                "api_key_file": cfg.embedding.api_key_file,
                 "api_key_env": provider_api_key_env(args.provider.as_str()),
                 "changed": changed,
                 "restart_required": restart_required,
@@ -1450,7 +1528,16 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             }));
             Some(info.url.clone())
         }
-        LockState::NotRunning | LockState::Stale => {
+        LockState::Stale => {
+            checks.push(json!({
+                "name": "server_status",
+                "ok": true,
+                "status": "stale_lock",
+                "detail": "stale server.lock detected (previous daemon exited uncleanly; run `escurel up` or `escurel down`)",
+            }));
+            None
+        }
+        LockState::NotRunning => {
             checks.push(json!({
                 "name": "server_status",
                 "ok": true,
@@ -1522,12 +1609,15 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 all_ok = false;
             }
 
-            let mut ready_ok = true;
-            let mut mode_label = c
+            let configured_provider = c
                 .embedding
                 .provider
                 .clone()
                 .unwrap_or_else(|| "gemini".to_owned());
+            let mut ready_ok = true;
+            let mut mode_label = configured_provider.clone();
+            let mut embedding_degraded = false;
+            let mut fix_hint: Option<String> = None;
 
             if let Some(base) = running_url.as_deref() {
                 match http.get(format!("{base}/w/{name}/readyz")).send().await {
@@ -1543,6 +1633,15 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                         mode_label = if semantic {
                             "hybrid".to_owned()
                         } else {
+                            if configured_provider != "zero" {
+                                embedding_degraded = true;
+                                all_ok = false;
+                                let env_hint = provider_api_key_env(&configured_provider)
+                                    .unwrap_or("API key");
+                                fix_hint = Some(format!(
+                                    "configured embedding.provider `{configured_provider}` fell back to offline FTS because no key reached the daemon; set `[embedding] api_key_file` (in OS app data, never ~/Escurel/) or export {env_hint}, then restart or run `escurel admin embedding-reload`"
+                                ));
+                            }
                             "fts_only".to_owned()
                         };
                     }
@@ -1580,11 +1679,20 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 && sync_dir_ok
                 && sync_config_ok
                 && oauth_token_ok != Some(false)
-                && ready_ok;
+                && ready_ok
+                && !embedding_degraded;
             checks.push(json!({
                 "name": format!("workspace:{name}"),
                 "ok": ws_ok,
-                "status": if ws_ok { mode_label } else { "error".to_owned() },
+                "status": if !ws_ok {
+                    if embedding_degraded {
+                        "degraded".to_owned()
+                    } else {
+                        "error".to_owned()
+                    }
+                } else {
+                    mode_label
+                },
                 "detail": json!({
                     "workspace_dir": workspace_dir,
                     "isolated_db": isolated,
@@ -1594,6 +1702,8 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                     "oauth_token_ok": oauth_token_ok,
                     "oauth_token_path": oauth_token_path,
                     "sync_error": sync_error,
+                    "embedding_degraded": embedding_degraded,
+                    "fix_hint": fix_hint,
                     "ready": ready_ok,
                 }),
             }));
@@ -2280,5 +2390,118 @@ pack = "personal-kb"
             "purged despite held lock!"
         );
         let _ = lock_file.unlock();
+    }
+
+    #[test]
+    fn embedding_set_rejects_api_key_file_inside_workspace_sync_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let sync_dir = dir.path().join("Escurel/personal");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let bad_key = sync_dir.join("gemini.key");
+        std::fs::write(&bad_key, "fake-key").unwrap();
+
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"[server]
+mode = "local"
+data_dir = "{}"
+listen_http = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.personal.sync]
+kind = "local_folder"
+path = "{}"
+"#,
+                data_dir.display(),
+                sync_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let err = cmd_embedding(
+            EmbeddingCmd::Set(EmbeddingSetArgs {
+                provider: ProviderArg::Gemini,
+                model: None,
+                api_key_file: Some(bad_key),
+            }),
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("sync") || err.to_string().contains("workspace"),
+            "unexpected error: {err}"
+        );
+
+        let good_key = data_dir.join("gemini.key");
+        std::fs::write(&good_key, "fake-key").unwrap();
+        let ok = cmd_embedding(
+            EmbeddingCmd::Set(EmbeddingSetArgs {
+                provider: ProviderArg::Gemini,
+                model: None,
+                api_key_file: Some(good_key.clone()),
+            }),
+            Some(&cfg_path),
+        )
+        .unwrap();
+        assert_eq!(ok["api_key_file"], good_key.display().to_string());
+    }
+
+    #[test]
+    fn resolve_local_info_unknown_workspace_lists_declared_workspaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"[server]
+mode = "local"
+data_dir = "{}"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.work]
+pack = "project-memory"
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let err = resolve_local_info(None, None, Some("missing"), Some(&cfg_path)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("personal") && msg.contains("work"),
+            "expected declared workspaces in error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rotate_log_and_read_log_tail_cap_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_path = dir.path().join("server.log");
+        let payload = format!("{}TAIL_MARKER\n", "x".repeat(2048));
+        std::fs::write(&log_path, &payload).unwrap();
+
+        let tail = read_log_tail_capped(&log_path, 128);
+        assert!(tail.len() <= 128, "tail exceeded cap: {}", tail.len());
+        assert!(tail.contains("TAIL_MARKER"), "tail lost end marker: {tail}");
+
+        rotate_log_if_large(&log_path, 1024).unwrap();
+        assert!(!log_path.exists(), "oversized log must be rotated");
+        assert!(dir.path().join("server.log.old").is_file());
     }
 }

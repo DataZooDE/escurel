@@ -610,6 +610,7 @@ struct TomlStorage {
 struct TomlEmbedding {
     provider: Option<String>,
     model: Option<String>,
+    api_key_file: Option<String>,
     device: Option<String>,
     dim: Option<usize>,
 }
@@ -987,6 +988,9 @@ pub struct EscurelConfig {
     /// keep working. See #299.
     pub embedder_required: bool,
     pub gemini_api_key: Option<String>,
+    /// `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE` (or `[embedding] api_key_file`):
+    /// file holding the Gemini API key. Takes precedence over env-var keys.
+    pub gemini_api_key_file: Option<String>,
     /// `ESCUREL_EMBEDDING_OPENAI_BASE_URL`: the `…/v1` base of an
     /// OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, and
     /// `alibaba` each have a default).
@@ -1196,6 +1200,7 @@ impl std::fmt::Debug for EscurelConfig {
             embedding_dim,
             embedder_required,
             gemini_api_key,
+            gemini_api_key_file,
             embedding_openai_base_url,
             embedding_openai_api_key_file,
             embedding_openai_api_key,
@@ -1271,6 +1276,7 @@ impl std::fmt::Debug for EscurelConfig {
             .field("embedding_dim", embedding_dim)
             .field("embedder_required", embedder_required)
             .field("gemini_api_key", &redacted_gemini)
+            .field("gemini_api_key_file", gemini_api_key_file)
             .field("embedding_openai_base_url", embedding_openai_base_url)
             .field(
                 "embedding_openai_api_key_file",
@@ -2216,10 +2222,19 @@ impl EscurelConfig {
             None => toml_cfg.embedding.dim.unwrap_or(DEFAULT_DIM),
         };
         let non_empty = |var: &str| env.get(var).filter(|v| !v.trim().is_empty());
+        let toml_embedding_api_key_file = toml_cfg
+            .embedding
+            .api_key_file
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned);
         let gemini_api_key =
             non_empty("ESCUREL_GEMINI_API_KEY").or_else(|| non_empty("GEMINI_API_KEY"));
+        let gemini_api_key_file = non_empty("ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE")
+            .or_else(|| toml_embedding_api_key_file.clone());
         let embedding_openai_base_url = non_empty("ESCUREL_EMBEDDING_OPENAI_BASE_URL");
-        let embedding_openai_api_key_file = non_empty("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE");
+        let embedding_openai_api_key_file =
+            non_empty("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE").or(toml_embedding_api_key_file);
         let embedding_openai_api_key = non_empty("ESCUREL_OPENAI_API_KEY")
             .or_else(|| non_empty("OPENAI_API_KEY"))
             .map(secrecy::SecretString::from);
@@ -2577,6 +2592,7 @@ impl EscurelConfig {
             embedding_dim,
             embedder_required,
             gemini_api_key,
+            gemini_api_key_file,
             embedding_openai_base_url,
             embedding_openai_api_key_file,
             embedding_openai_api_key,
@@ -4576,11 +4592,45 @@ impl EscurelConfig {
 
         let ws_names: Vec<String> = self.workspaces.iter().map(|w| w.name.clone()).collect();
         let lock_path = self.data_dir.join("server.lock");
+        // Acquire with placeholder `:0` so a foreign process squatting on
+        // `self.listen_http` can never fool `escurel up` / `mcp --autostart`.
         let mut local_lock = crate::local_mode::LocalInstanceLock::acquire(
             &lock_path,
-            &format!("http://{}", self.listen_http),
+            "http://127.0.0.1:0",
             &ws_names,
         )?;
+
+        // Bind the HTTP listener BEFORE opening DuckDB/watchers so port
+        // conflicts fail fast and `server.lock` never advertises an unbound port.
+        let listener = tokio::net::TcpListener::bind(&self.listen_http)
+            .await
+            .map_err(|e| ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_LISTEN_HTTP",
+                value: format!("{}: {e}", self.listen_http),
+                reason: "failed to bind local HTTP listener (is another process using this port?)",
+            })?;
+
+        // Refuse API key files placed inside any synced workspace folder.
+        for key_file in [
+            self.gemini_api_key_file.as_deref(),
+            self.embedding_openai_api_key_file.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key_path = std::path::Path::new(key_file);
+            for ws in &self.workspaces {
+                if let Some(sync_path) = ws.sync_path.as_deref()
+                    && escurel_local::paths_overlap(key_path, sync_path)
+                {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_API_KEY_FILE",
+                        value: key_file.to_owned(),
+                        reason: "API key file must live in OS app data, never inside a synced workspace folder",
+                    });
+                }
+            }
+        }
 
         let preflight = crate::local_mode::preflight_local_workspaces(
             self,
@@ -4807,6 +4857,7 @@ impl EscurelConfig {
 
         let local_serve_cfg = crate::local_mode::LocalServeConfig {
             listen: self.listen_http.clone(),
+            prebound_listener: Some(listener),
             version: self.version.clone(),
             default_workspace: default_ws,
             workspaces: ws_configs,
@@ -5248,16 +5299,33 @@ impl EscurelConfig {
 
     #[cfg(feature = "gemini")]
     fn load_gemini(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
-        // Gemini is the default provider, but a key is not always present
-        // (keyless dev, CI, air-gapped). Rather than fail the boot, fall back
-        // to a ZeroEmbedder of the configured dimension and log a warning — the
-        // server stays healthy (lexical search works); semantic search is inert
-        // until a key is set + `embedding_reload` is called.
-        let Some(key) = self.gemini_api_key.clone().filter(|k| !k.is_empty()) else {
+        // Key file always takes precedence over env vars so GUI/daemon launches
+        // that do not inherit shell profiles can still run hybrid search.
+        let key_opt = match self.gemini_api_key_file.as_deref() {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::InvalidValue {
+                    var: "ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE",
+                    value: format!("{path} ({})", e.kind()),
+                    reason: "cannot read the API key file",
+                })?;
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE",
+                        value: path.to_owned(),
+                        reason: "the API key is empty or holds whitespace",
+                    });
+                }
+                Some(trimmed)
+            }
+            None => self.gemini_api_key.clone().filter(|k| !k.is_empty()),
+        };
+        let Some(key) = key_opt else {
             tracing::warn!(
-                "ESCUREL_EMBEDDING_PROVIDER=gemini but ESCUREL_GEMINI_API_KEY is unset; \
-                 falling back to zero-vector embeddings (semantic search disabled). Set a key \
-                 (or ESCUREL_EMBEDDING_PROVIDER=embeddinggemma/zero) to silence this."
+                "ESCUREL_EMBEDDING_PROVIDER=gemini but no Gemini API key is set; \
+                 falling back to zero-vector embeddings (semantic search disabled). Set \
+                 `[embedding] api_key_file` (in OS app data) or GEMINI_API_KEY (or \
+                 ESCUREL_EMBEDDING_PROVIDER=embeddinggemma/zero) to silence this."
             );
             return Ok(Arc::new(ZeroEmbedder::new(self.embedding_dim)));
         };

@@ -908,3 +908,56 @@ fn embedding_set_status_and_status_json_fields() {
     assert!(back["model"].is_null());
     assert_eq!(back["confirm_reembed_needed"], false);
 }
+
+#[test]
+fn up_fails_cleanly_when_port_is_squatted_by_foreign_readyz_server() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Foreign process listening on a port and returning 200 OK on /readyz.
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let squatted_addr = squatter.local_addr().unwrap();
+    squatter.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let squatter_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match squatter.accept() {
+                Ok((mut sock, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf);
+                    let _ =
+                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let cli = IsolatedCli::new();
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        &squatted_addr.to_string(),
+    ]);
+
+    let out = cli.cmd(&["up", "--timeout-secs", "10"]);
+    stop.store(true, Ordering::Relaxed);
+    let _ = squatter_thread.join();
+    assert!(
+        !out.status.success(),
+        "escurel up must FAIL when port is occupied by a foreign process, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

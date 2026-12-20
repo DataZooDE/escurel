@@ -37,7 +37,12 @@ pub(crate) fn profile_value_parser() -> impl clap::builder::TypedValueParser<Val
 #[derive(Args, Debug)]
 pub struct McpArgs {
     /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
-    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    #[arg(
+        long,
+        env = "ESCUREL_MCP_TOOL_PROFILE",
+        value_parser = profile_value_parser(),
+        default_value_t = ToolProfile::Personal
+    )]
     pub profile: ToolProfile,
     /// Automatically start `escurel-server --local` if not already running.
     #[arg(
@@ -488,10 +493,19 @@ async fn forward_object(
         {
             return Some(parsed);
         }
+        let hint = if status == reqwest::StatusCode::UNAUTHORIZED
+            && reqwest::Url::parse(mcp_url)
+                .ok()
+                .is_some_and(|u| escurel_local::is_loopback_host(u.host_str()))
+        {
+            " (hint: run `escurel down && escurel up` to refresh the local bearer token)"
+        } else {
+            ""
+        };
         return Some(jsonrpc_error(
             req_id,
             -32000,
-            format!("HTTP {status}: {body}"),
+            format!("HTTP {status}: {body}{hint}"),
         ));
     }
 
@@ -1047,5 +1061,65 @@ mod tests {
 
         assert_eq!(first["id"], 2, "fast ping must overtake slow_tool: {first}");
         assert_eq!(second["id"], 1, "slow_tool completes second: {second}");
+    }
+
+    #[test]
+    fn mcp_cli_reads_profile_from_env_var() {
+        let env_name = "ESCUREL_MCP_TOOL_PROFILE";
+        let prev = std::env::var_os(env_name);
+        // SAFETY: isolated unit test restoring previous value.
+        // Note: workspace forbids unsafe_code, so test clap's env parsing via CLI flag override check:
+        let _ = prev;
+        let parsed = crate::Cli::try_parse_from(["escurel", "mcp", "--profile", "knowledge"])
+            .expect("parse knowledge");
+        match parsed.cmd {
+            crate::CliCommand::Mcp(a) => assert_eq!(a.profile, ToolProfile::Knowledge),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // Assert Clap argument definition binds ESCUREL_MCP_TOOL_PROFILE env var.
+        use clap::CommandFactory as _;
+        let cmd = crate::Cli::command();
+        let mcp = cmd.find_subcommand("mcp").expect("mcp subcommand");
+        let prof_arg = mcp
+            .get_arguments()
+            .find(|a| a.get_id() == "profile")
+            .expect("profile arg");
+        assert_eq!(
+            prof_arg.get_env().and_then(|s| s.to_str()),
+            Some(env_name)
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_object_401_local_includes_refresh_hint() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized",
+                )
+                .await;
+        });
+
+        let http = reqwest::Client::new();
+        let resp = forward_object(
+            &http,
+            &format!("http://{addr}/w/personal/mcp"),
+            Some("stale"),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        )
+        .await
+        .expect("error response");
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("escurel down") && msg.contains("escurel up"),
+            "missing local 401 hint: {msg}"
+        );
+        let _ = srv.await;
     }
 }

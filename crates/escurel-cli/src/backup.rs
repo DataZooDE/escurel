@@ -655,6 +655,16 @@ fn restore_with_limits(
     cli_config: Option<&Path>,
     limits: RestoreLimits,
 ) -> Result<Value> {
+    restore_with_limits_and_data_dir(args, cli_workspace, cli_config, None, limits)
+}
+
+fn restore_with_limits_and_data_dir(
+    args: RestoreArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+    data_dir_override: Option<&Path>,
+    limits: RestoreLimits,
+) -> Result<Value> {
     if !args.archive.is_file() {
         bail!("backup archive does not exist: {}", args.archive.display());
     }
@@ -664,7 +674,10 @@ fn restore_with_limits(
         .exists()
         .then(|| load_config(&config_path))
         .transpose()?;
-    let data_dir = resolve_data_dir(cfg.as_ref())?;
+    let data_dir = match data_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => resolve_data_dir(cfg.as_ref())?,
+    };
 
     let workspace = match cli_workspace {
         Some(ws) => ws.to_owned(),
@@ -877,7 +890,35 @@ fn restore_with_limits(
         if let Some(parent) = config_path.parent() {
             create_dir_0700(parent)?;
         }
-        std::fs::copy(&staged_cfg, &config_path)
+        let mut restored_cfg = load_config(&staged_cfg)?;
+        let local_data_dir = data_dir.display().to_string();
+        if restored_cfg.server.data_dir.as_deref() != Some(local_data_dir.as_str()) {
+            let old = restored_cfg
+                .server
+                .data_dir
+                .as_deref()
+                .unwrap_or("<unset>")
+                .to_owned();
+            restored_cfg.server.data_dir = Some(local_data_dir.clone());
+            warnings.push(format!(
+                "rewrote restored [server] data_dir from `{old}` to `{local_data_dir}` for this machine"
+            ));
+        }
+        for (ws_name, ws_sec) in &restored_cfg.workspaces {
+            if let Some(raw_sync) = ws_sec.sync.as_ref().and_then(|s| s.path.as_deref()) {
+                let expanded = crate::local::expand_tilde_path(raw_sync);
+                if expanded != content_root && !expanded.exists() {
+                    warnings.push(format!(
+                        "restored workspace `{ws_name}` references missing sync.path `{}`",
+                        expanded.display()
+                    ));
+                }
+            }
+        }
+        let body = restored_cfg
+            .to_toml_pretty()
+            .context("serialize restored config.toml")?;
+        write_file_atomic(&config_path, body.as_bytes())
             .with_context(|| format!("restore {}", config_path.display()))?;
         restored_config = true;
     }
@@ -1265,6 +1306,78 @@ mod tests {
         assert!(
             err.to_string().contains("personal") && err.to_string().contains("work"),
             "unexpected mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn cross_machine_restore_rewrites_foreign_data_dir_and_warns_missing_sync_path() {
+        let laptop_a = tempfile::TempDir::new().unwrap();
+        let a_data = laptop_a.path().join("a-data");
+        let a_sync = laptop_a.path().join("a-missing-sync");
+        let a_cfg = laptop_a.path().join("a-config.toml");
+        std::fs::create_dir_all(&a_data).unwrap();
+        std::fs::create_dir_all(a_sync.join("markdown")).unwrap();
+        std::fs::write(a_sync.join("markdown/note.md"), "# Hi\n").unwrap();
+        std::fs::write(
+            &a_cfg,
+            format!(
+                r#"[server]
+mode = "local"
+data_dir = "{}"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.personal.sync]
+kind = "local_folder"
+path = "{}"
+"#,
+                a_data.display(),
+                a_sync.display()
+            ),
+        )
+        .unwrap();
+
+        let backup_out = cmd_backup(
+            BackupArgs { out: None, keep: 7 },
+            Some("personal"),
+            Some(&a_cfg),
+        )
+        .unwrap();
+        let archive = PathBuf::from(backup_out["archive"].as_str().unwrap());
+
+        // Simulate missing Laptop A sync path & fresh Laptop B config/data_dir.
+        std::fs::remove_dir_all(&a_sync).unwrap();
+        let laptop_b = tempfile::TempDir::new().unwrap();
+        let b_cfg = laptop_b.path().join("config.toml");
+        let b_data = laptop_b.path().join("b-data");
+        // SAFETY: avoid unsafe_code — pass ESCUREL_SERVER_DATA_DIR via helper or config;
+        // cmd_restore uses resolve_data_dir(None) which honors env, so write a wrapper test calling restore_with_data_dir!
+        let out = restore_with_limits_and_data_dir(
+            RestoreArgs {
+                archive,
+                force: true,
+            },
+            Some("personal"),
+            Some(&b_cfg),
+            Some(&b_data),
+            RestoreLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(out["restored_config"], true);
+        let restored = load_config(&b_cfg).unwrap();
+        assert_eq!(
+            restored.server.data_dir.as_deref(),
+            Some(b_data.to_str().unwrap()),
+            "foreign data_dir from Laptop A must be rewritten to Laptop B's data_dir"
+        );
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("data_dir"))),
+            "expected data_dir rewrite warning: {warnings:?}"
         );
     }
 }

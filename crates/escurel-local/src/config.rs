@@ -125,6 +125,8 @@ pub struct EmbeddingSection {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub api_key_file: Option<String>,
+    #[serde(default)]
     pub reembed_confirm_threshold: Option<u64>,
     #[serde(default)]
     pub confirm_reembed: Option<bool>,
@@ -466,6 +468,7 @@ impl Serialize for EmbeddingSection {
         let mut map = serializer.serialize_map(None)?;
         emit_opt(&mut map, "provider", &self.provider)?;
         emit_opt(&mut map, "model", &self.model)?;
+        emit_opt(&mut map, "api_key_file", &self.api_key_file)?;
         emit_opt(
             &mut map,
             "reembed_confirm_threshold",

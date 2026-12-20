@@ -194,6 +194,15 @@ fn connect_claude_desktop_backs_up_and_merges_multiple_workspaces() {
     ]);
     assert_eq!(res["status"], "connected");
     assert_eq!(res["server_name"], "escurel-personal");
+    assert_eq!(res["restart_required"], true);
+    assert!(
+        res["next_steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s
+                .as_str()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("claude desktop")))),
+        "expected Claude Desktop restart notice in next_steps: {res}"
+    );
 
     // Verify `.bak` backup preserves original content.
     let bak_path = PathBuf::from(format!("{}.bak", desktop_cfg.display()));

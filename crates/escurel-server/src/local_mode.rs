@@ -893,6 +893,7 @@ fn spawn_peer_sync_worker(
 /// Multi-workspace runtime configuration passed to [`serve_local`].
 pub(crate) struct LocalServeConfig {
     pub listen: String,
+    pub prebound_listener: Option<TcpListener>,
     pub version: String,
     pub default_workspace: String,
     pub workspaces: BTreeMap<String, ServerConfig>,
@@ -1095,12 +1096,15 @@ pub(crate) async fn serve_local(
     }
     let app = app.layer(TraceLayer::new_for_http());
 
-    let listener = TcpListener::bind(&config.listen)
-        .await
-        .map_err(|e| ServerError::Bind {
-            addr: config.listen.clone(),
-            source: e,
-        })?;
+    let listener = match config.prebound_listener {
+        Some(l) => l,
+        None => TcpListener::bind(&config.listen)
+            .await
+            .map_err(|e| ServerError::Bind {
+                addr: config.listen.clone(),
+                source: e,
+            })?,
+    };
     let local_addr: SocketAddr = listener.local_addr().map_err(ServerError::Serve)?;
 
     let (tx, rx) = oneshot::channel();
