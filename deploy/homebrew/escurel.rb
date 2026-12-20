@@ -1,4 +1,4 @@
-# Homebrew formula for escurel (macOS arm64 + Linux amd64).
+# Homebrew formula for escurel (macOS arm64/amd64 + Linux amd64/arm64).
 # Update `version` and `sha256` from the GitHub Release `SHA256SUMS` asset on each release.
 class Escurel < Formula
   desc "Local-first Markdown + DuckDB knowledge base and MCP gateway"
@@ -11,11 +11,19 @@ class Escurel < Formula
       url "https://github.com/DataZooDE/escurel/releases/download/v#{version}/escurel-#{version}-macos-arm64.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
+    on_intel do
+      url "https://github.com/DataZooDE/escurel/releases/download/v#{version}/escurel-#{version}-macos-amd64.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+    end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/DataZooDE/escurel/releases/download/v#{version}/escurel-#{version}-linux-amd64.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+    end
+    on_arm do
+      url "https://github.com/DataZooDE/escurel/releases/download/v#{version}/escurel-#{version}-linux-arm64.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
@@ -45,8 +53,8 @@ class Escurel < Formula
 
   def caveats
     <<~EOS
-      Prebuilt Homebrew formula binaries target Linux amd64 and macOS arm64.
-      On macOS Apple Silicon, prefer the Desktop cask:
+      Prebuilt Homebrew formula binaries target Linux (amd64, arm64) and macOS (arm64, Intel/amd64).
+      On macOS, prefer the Desktop cask:
         brew install --cask datazoode/tap/escurel
 
       Initialize your Solo workspace (~/Escurel/personal/) and start the daemon:

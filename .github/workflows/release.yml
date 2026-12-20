@@ -71,11 +71,17 @@ jobs:
           - os: ubuntu-latest
             target_name: linux-amd64
             archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target_name: linux-arm64
+            archive: tar.gz
           - os: windows-latest
             target_name: windows-amd64
             archive: zip
           - os: macos-latest
             target_name: macos-arm64
+            archive: tar.gz
+          - os: macos-15-intel
+            target_name: macos-amd64
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -641,6 +647,10 @@ jobs:
             target_name: macos-arm64
             archive: tar.gz
             bundles: app
+          - os: macos-15-intel
+            target_name: macos-amd64
+            archive: tar.gz
+            bundles: app
           - os: windows-latest
             target_name: windows-amd64
             archive: zip
@@ -845,7 +855,7 @@ jobs:
           fi
 
           ln -s /Applications .dmg-stage/Applications
-          DMG="dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
+          DMG="dist-desktop/escurel-${VERSION}-${TARGET_NAME}.dmg"
           hdiutil create -volname "Escurel" -srcfolder .dmg-stage -ov -format UDZO "$DMG"
 
           if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
@@ -1050,3 +1060,79 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-pypi/
+
+  # Push rendered Homebrew formula/cask and Scoop manifest to the tap repos
+  # ONLY after create-release succeeds for stable (non-prerelease) tags.
+  # Gated on TAP_PUBLISH_TOKEN so dry runs and forks without the secret skip cleanly.
+  publish-taps:
+    name: publish Homebrew & Scoop taps
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc') && !contains(github.ref, '-alpha') && !contains(github.ref, '-beta')
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check tap publish credentials
+        id: tap_gate
+        env:
+          HAS_TOKEN: ${{ secrets.TAP_PUBLISH_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Homebrew/Scoop tap publish (TAP_PUBLISH_TOKEN is not configured)"
+          fi
+      - name: Download rendered manifests from GitHub Release
+        if: steps.tap_gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          mkdir -p manifests
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir manifests \
+            -p escurel.rb \
+            -p escurel-cask.rb \
+            -p escurel.json
+          ls -la manifests
+      - name: Update DataZooDE/homebrew-tap and DataZooDE/scoop-bucket
+        if: steps.tap_gate.outputs.enabled == 'true'
+        env:
+          TAP_PUBLISH_TOKEN: ${{ secrets.TAP_PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          AUTH_B64="$(printf 'x-access-token:%s' "$TAP_PUBLISH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          git config --global user.name "datazoode-release-bot"
+          git config --global user.email "release-bot@data-zoo.de"
+
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 \
+            "https://github.com/DataZooDE/homebrew-tap.git" homebrew-tap
+          mkdir -p homebrew-tap/Formula homebrew-tap/Casks
+          cp manifests/escurel.rb homebrew-tap/Formula/escurel.rb
+          cp manifests/escurel-cask.rb homebrew-tap/Casks/escurel.rb
+          if ! git -C homebrew-tap diff --quiet || [[ -n "$(git -C homebrew-tap status --porcelain)" ]]; then
+            git -C homebrew-tap add Formula/escurel.rb Casks/escurel.rb
+            git -C homebrew-tap commit -m "chore: release ${TAG}"
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" -C homebrew-tap push origin HEAD
+          else
+            echo "DataZooDE/homebrew-tap already up to date for ${TAG}"
+          fi
+
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 \
+            "https://github.com/DataZooDE/scoop-bucket.git" scoop-bucket
+          mkdir -p scoop-bucket/bucket
+          cp manifests/escurel.json scoop-bucket/bucket/escurel.json
+          if ! git -C scoop-bucket diff --quiet || [[ -n "$(git -C scoop-bucket status --porcelain)" ]]; then
+            git -C scoop-bucket add bucket/escurel.json
+            git -C scoop-bucket commit -m "chore: release ${TAG}"
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" -C scoop-bucket push origin HEAD
+          else
+            echo "DataZooDE/scoop-bucket already up to date for ${TAG}"
+          fi

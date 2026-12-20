@@ -80,25 +80,40 @@ with open(sums_path, encoding="utf-8") as f:
         sums[os.path.basename(name)] = digest
 
 mac_asset = f"escurel-{version}-macos-arm64.tar.gz"
+mac_intel_asset = f"escurel-{version}-macos-amd64.tar.gz"
 lin_asset = f"escurel-{version}-linux-amd64.tar.gz"
+lin_arm_asset = f"escurel-{version}-linux-arm64.tar.gz"
 win_asset = f"escurel-{version}-windows-amd64.zip"
 dmg_asset = f"escurel-{version}-macos-arm64.dmg"
+dmg_intel_asset = f"escurel-{version}-macos-amd64.dmg"
 msi_asset = f"escurel-{version}-windows-amd64.msi"
 
-def require_sha(asset: str) -> str:
-    digest = sums.get(asset)
-    if not digest:
-        sys.exit(f"ERROR: missing checksum for {asset} in {sums_path}")
+def validate_sha(asset: str, digest: str) -> str:
     if not sha_re.fullmatch(digest):
         sys.exit(f"ERROR: invalid sha256 digest for {asset}: {digest!r}")
     if digest == zero_hash:
         sys.exit(f"ERROR: placeholder zero hash is forbidden for {asset}")
     return digest
 
+def require_sha(asset: str) -> str:
+    digest = sums.get(asset)
+    if not digest:
+        sys.exit(f"ERROR: missing checksum for {asset} in {sums_path}")
+    return validate_sha(asset, digest)
+
+def optional_sha(asset: str) -> str | None:
+    digest = sums.get(asset)
+    if digest is None:
+        return None
+    return validate_sha(asset, digest)
+
 mac_sha = require_sha(mac_asset)
+mac_intel_sha = optional_sha(mac_intel_asset)
 lin_sha = require_sha(lin_asset)
+lin_arm_sha = optional_sha(lin_arm_asset)
 win_sha = require_sha(win_asset)
 dmg_sha = require_sha(dmg_asset)
+dmg_intel_sha = optional_sha(dmg_intel_asset)
 msi_sha = require_sha(msi_asset)
 
 def assert_no_zero_placeholder(label: str, text: str) -> None:
@@ -123,8 +138,30 @@ def replace_platform_sha(text: str, asset_suffix: str, digest: str) -> str:
         sys.exit(f"ERROR: failed to update sha256 for {asset_suffix} in escurel.rb template")
     return updated
 
+def omit_optional_arch_block(text: str, arch_block: str, asset_suffix: str) -> str:
+    pattern = re.compile(
+        rf'\n[ \t]*{re.escape(arch_block)} do\n'
+        rf'[ \t]*url "[^"]*{re.escape(asset_suffix)}"\n'
+        rf'[ \t]*sha256 "[0-9a-fA-F]{{64}}"\n'
+        rf'[ \t]*end'
+    )
+    updated, count = pattern.subn("", text, count=1)
+    if count != 1:
+        sys.exit(f"ERROR: failed to omit optional {arch_block} block for {asset_suffix} in escurel.rb template")
+    return updated
+
 rb = replace_platform_sha(rb, "macos-arm64.tar.gz", mac_sha)
+if mac_intel_sha is not None:
+    rb = replace_platform_sha(rb, "macos-amd64.tar.gz", mac_intel_sha)
+else:
+    rb = omit_optional_arch_block(rb, "on_intel", "macos-amd64.tar.gz")
+
 rb = replace_platform_sha(rb, "linux-amd64.tar.gz", lin_sha)
+if lin_arm_sha is not None:
+    rb = replace_platform_sha(rb, "linux-arm64.tar.gz", lin_arm_sha)
+else:
+    rb = omit_optional_arch_block(rb, "on_arm", "linux-arm64.tar.gz")
+
 assert_no_zero_placeholder("escurel.rb", rb)
 
 rb_out = os.path.join(out_dir, "escurel.rb")
@@ -139,9 +176,45 @@ with open(cask_template_path, encoding="utf-8") as f:
 cask, n_cver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', cask, count=1)
 if n_cver != 1:
     sys.exit("ERROR: failed to update version in Casks/escurel.rb template")
-cask, n_csha = re.subn(r'(?m)^(\s*sha256\s+)"[0-9a-fA-F]{64}"', rf'\1"{dmg_sha}"', cask, count=1)
-if n_csha != 1:
-    sys.exit("ERROR: failed to update sha256 in Casks/escurel.rb template")
+
+if dmg_intel_sha is not None:
+    cask, n_arm = re.subn(
+        r'(?m)^(\s*sha256\s+arm:\s+)"[0-9a-fA-F]{64}"',
+        rf'\1"{dmg_sha}"',
+        cask,
+        count=1,
+    )
+    cask, n_intel = re.subn(
+        r'(?m)^(\s*intel:\s+)"[0-9a-fA-F]{64}"',
+        rf'\1"{dmg_intel_sha}"',
+        cask,
+        count=1,
+    )
+    if n_arm != 1 or n_intel != 1:
+        sys.exit("ERROR: failed to update arm/intel sha256 in Casks/escurel.rb template")
+else:
+    cask, n_arch = re.subn(r'(?m)^\s*arch arm: "arm64", intel: "amd64"\n\n', "", cask, count=1)
+    cask, n_sha_block = re.subn(
+        r'(?ms)^  sha256 arm:\s+"[0-9a-fA-F]{64}",\n\s+intel:\s+"[0-9a-fA-F]{64}"$',
+        f'  sha256 "{dmg_sha}"',
+        cask,
+        count=1,
+    )
+    cask, n_url = re.subn(
+        r'macos-#\{arch\}\.dmg',
+        'macos-arm64.dmg',
+        cask,
+        count=1,
+    )
+    cask, n_dep = re.subn(
+        r'(?m)^(  homepage "[^"]+"\n)',
+        r'\1\n  depends_on arch: :arm64\n',
+        cask,
+        count=1,
+    )
+    if n_arch != 1 or n_sha_block != 1 or n_url != 1 or n_dep != 1:
+        sys.exit("ERROR: failed to render arm64-only Casks/escurel.rb template")
+
 assert_no_zero_placeholder("Casks/escurel.rb", cask)
 
 cask_out = os.path.join(out_dir, "Casks", "escurel.rb")

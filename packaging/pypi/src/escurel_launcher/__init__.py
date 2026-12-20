@@ -41,14 +41,19 @@ def resolve_platform(system: str, machine: str) -> tuple[str, str, str]:
 
     if sys_norm == "darwin" and mach_norm in ("arm64", "aarch64"):
         return ("macos-arm64", "tar.gz", "escurel")
+    if sys_norm == "darwin" and mach_norm in ("x86_64", "amd64"):
+        return ("macos-amd64", "tar.gz", "escurel")
     if sys_norm == "linux" and mach_norm in ("x86_64", "amd64"):
         return ("linux-amd64", "tar.gz", "escurel")
+    if sys_norm == "linux" and mach_norm in ("aarch64", "arm64"):
+        return ("linux-arm64", "tar.gz", "escurel")
     if sys_norm == "windows" and mach_norm in ("amd64", "x86_64"):
         return ("windows-amd64", "zip", "escurel.exe")
 
     raise LauncherError(
         f"Unsupported platform {system}/{machine}. "
-        "Prebuilt Escurel binaries are published for: macos-arm64, linux-amd64, windows-amd64. "
+        "Prebuilt Escurel binaries are published for: "
+        "macos-arm64, macos-amd64, linux-amd64, linux-arm64, windows-amd64. "
         "Set ESCUREL_BIN to a locally built escurel binary or build from source."
     )
 
@@ -376,7 +381,7 @@ def resolve_binary(
     target, ext, exe_name = current_target()
     cache_dir = resolve_cache_dir(platform.system(), environ, home=home)
     pinned_version = environ.get("ESCUREL_VERSION", "").strip() or None
-    if pinned_version == "latest":
+    if pinned_version and pinned_version.lower() == "latest":
         pinned_version = None
     force_download = environ.get("ESCUREL_FORCE_DOWNLOAD", "").strip() == "1"
 
