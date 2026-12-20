@@ -27,7 +27,7 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
   if [ -n "$base" ]; then
     changed+="$(git diff --name-only "$base" "$local_sha")"$'\n'
   else
-    changed+=$'editors/vscode/?\napps/escurel-explore/?\n' # unknown: check all
+    changed+=$'editors/vscode/?\npackages/escurel-ui/?\n' # unknown: check all
   fi
 done
 [ "$pushing" = 1 ] || exit 0
@@ -42,23 +42,22 @@ fi
 
 # Every check runs only when its tree is touched, mirroring the workflows:
 # the Rust gate (fmt, clippy, cargo test) like ci.yml's `paths-ignore:
-# editors/vscode/**`, the Flutter app and the VS Code extension like the
-# `paths:` filters of explore.yml and vscode.yml. A push that only edits the
-# extension (or its demo seed) does not run the workspace's Rust suite.
+# editors/vscode/**, packages/escurel-ui/**`, and the shared UI kit / VS Code
+# extension like vscode.yml's `paths:` filters. A push that only edits the
+# extension or shared UI kit does not run the workspace's Rust suite.
 steps=()
-if grep -vE '^editors/vscode/' <<<"$changed" | grep -q .; then
+if grep -vE '^(editors/vscode|packages/escurel-ui)/' <<<"$changed" | grep -q .; then
   steps+=(pre-push)
 fi
-if grep -qE '^(apps/escurel-explore|packages/escurel_explorer_kit|examples/crm-demo)/' <<<"$changed"; then
-  steps+=(explore)
+if grep -q '^packages/escurel-ui/' <<<"$changed"; then
+  steps+=(ui)
 fi
 if grep -q '^editors/vscode/' <<<"$changed"; then
   steps+=(vscode)
 fi
 
-# Git exports GIT_DIR and friends to hooks. Tools that run git themselves
-# would then read THIS repo: Flutter, for one, derives its SDK version from
-# its own checkout and fails `pub get` as "0.0.0-unknown". Clear them.
+# Git exports GIT_DIR and friends to hooks. Clear them so tools that run git
+# themselves read their own repo instead of THIS one.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
 

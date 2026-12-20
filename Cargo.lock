@@ -2725,25 +2725,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "escurel-explore-bff"
-version = "1.0.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "escurel-auth",
- "jsonwebtoken 9.3.1",
- "rand 0.8.6",
- "reqwest 0.12.28",
- "rsa",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "escurel-index"
 version = "1.0.0"
 dependencies = [
