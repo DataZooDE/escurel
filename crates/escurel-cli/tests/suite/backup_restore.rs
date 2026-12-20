@@ -791,3 +791,81 @@ fn backup_manifest_checks_workspace_and_restore_preserves_healthy_duckdb_drafts_
         "external_credentials row must survive restore + reboot"
     );
 }
+
+#[test]
+fn restore_after_wiping_escurel_root_and_config_toml_recovers_canonical_files() {
+    let cli = IsolatedCli::new();
+    let escurel_root = cli._root.path().join("Escurel");
+    let visible_personal = escurel_root.join("personal");
+    let config_path = cli.config_home.join("escurel/config.toml");
+    let backup_dir = cli._root.path().join("backups");
+
+    cli.run_json(&[
+        "init",
+        "--pack",
+        "personal-kb",
+        "--provider",
+        "zero",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    cli.run_json(&["up"]);
+
+    let page_id = "markdown/instances/decision/disaster-recovery.md";
+    cli.run_with_stdin(
+        &["--workspace", "personal", "page", "update", page_id],
+        "---\nkind: instance\nid: disaster-recovery\nskill: decision\nat: \"2026-12-19T12:00:00Z\"\ntitle: \"Disaster recovery test\"\nstatus: active\n---\nPhoenix recovery sentinel.\n",
+    );
+    let visible_md = visible_personal.join(page_id);
+    assert!(visible_md.is_file());
+
+    let backup = cli.run_json(&[
+        "backup",
+        "--workspace",
+        "personal",
+        "--out",
+        backup_dir.to_str().unwrap(),
+    ]);
+    let archive = backup["archive"].as_str().unwrap().to_owned();
+    cli.run_json(&["down"]);
+
+    // 1. Wipe ONLY ~/Escurel/ (keeping config.toml) — must succeed without ENOENT.
+    std::fs::remove_dir_all(&escurel_root).unwrap();
+    assert!(!escurel_root.exists());
+    let restore_no_root = cli.run_json(&["restore", &archive, "--force"]);
+    assert_eq!(restore_no_root["status"], "restored");
+    assert_eq!(restore_no_root["restored_config"], false);
+    assert!(visible_md.is_file(), "restore must recreate ~/Escurel/personal/");
+
+    // 2. Simulate total machine loss of BOTH ~/Escurel/ and config.toml (and derived DB dir).
+    std::fs::remove_dir_all(&escurel_root).unwrap();
+    std::fs::remove_file(&config_path).unwrap();
+    let ws_dir = cli.workspace_dir("personal");
+    if ws_dir.exists() {
+        std::fs::remove_dir_all(&ws_dir).unwrap();
+    }
+    assert!(!escurel_root.exists());
+    assert!(!config_path.exists());
+
+    // Restore must succeed without ENOENT, restore config.toml, AND put markdown back in ~/Escurel/personal/.
+    let restore = cli.run_json(&["restore", &archive, "--force"]);
+    assert_eq!(restore["status"], "restored");
+    assert_eq!(restore["restored_config"], true);
+    assert!(config_path.is_file(), "config.toml must be restored");
+    assert!(
+        visible_md.is_file(),
+        "restored canonical file must be in {} (not orphaned in tenants/)",
+        visible_md.display()
+    );
+
+    // Boot `escurel up` and verify restored page is searchable immediately.
+    cli.run_json(&["up"]);
+    let search = cli.run_json(&["search", "Phoenix recovery sentinel", "--k", "5"]);
+    assert!(
+        search["hits"]
+            .as_array()
+            .is_some_and(|hits| hits.iter().any(|h| h["page_id"] == page_id)),
+        "restored page not searchable after disaster recovery: {search}"
+    );
+    cli.run_json(&["down"]);
+}

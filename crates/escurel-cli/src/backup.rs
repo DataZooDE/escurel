@@ -241,6 +241,39 @@ fn prune_old_backups(out_dir: &Path, workspace: &str, keep: usize) -> Result<Vec
     Ok(pruned)
 }
 
+fn is_crosses_devices(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices)
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    for entry in WalkDir::new(src).follow_links(false) {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(src)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)
+                .with_context(|| format!("create {}", target.display()))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            std::fs::copy(entry.path(), &target).with_context(|| {
+                format!("copy {} -> {}", entry.path().display(), target.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_content_root(
     cfg: Option<&escurel_local::LocalConfig>,
     data_dir: &Path,
@@ -656,25 +689,12 @@ fn restore_with_limits(
 
     let layout = WorkspaceLayout::new(&data_dir, &workspace);
     let ws_dir = layout.ws_dir();
-    let (content_root, is_sync_dir) = resolve_content_root(cfg.as_ref(), &data_dir, &workspace);
-    let markdown_dir = content_root.join("markdown");
-    let blobs_dir = content_root.join("blobs");
 
-    if !args.force && (dir_has_entries(&markdown_dir) || dir_has_entries(&blobs_dir)) {
-        bail!(
-            "workspace `{workspace}` already has canonical files at {}; pass `--force` to overwrite",
-            content_root.display()
-        );
-    }
-
-    let staging_parent = if is_sync_dir {
-        content_root.parent().unwrap_or(&data_dir)
-    } else {
-        &data_dir
-    };
+    // Pass 1 ALWAYS stages strictly inside OS app data so rejected archives
+    // never leak hidden temp directories into `~/Escurel` or a cloud-synced folder.
     let staging = tempfile::Builder::new()
         .prefix(".restore-staging-")
-        .tempdir_in(staging_parent)
+        .tempdir_in(&data_dir)
         .context("create restore staging directory")?;
 
     // Pass 1: validate EVERY archive entry and stream safely into staging with DoS caps.
@@ -784,24 +804,74 @@ fn restore_with_limits(
         );
     }
 
-    // Pass 2: move staged directories onto the same volume and swap live dirs atomically with rollback.
+    // Pass 2: if local `config.toml` was missing (fresh-machine restore), consult the
+    // staged `config.toml` so `local_folder` workspaces restore directly into their
+    // canonical `sync.path` (e.g. `~/Escurel/<ws>/`) rather than `tenants/<ws>/`.
+    let staged_cfg = staging.path().join("config.toml");
+    let staged_cfg_parsed = if cfg.is_none() && staged_cfg.is_file() {
+        Some(load_config(&staged_cfg)?)
+    } else {
+        None
+    };
+    let effective_cfg = cfg.as_ref().or(staged_cfg_parsed.as_ref());
+    let (content_root, is_sync_dir) = resolve_content_root(effective_cfg, &data_dir, &workspace);
+    let markdown_dir = content_root.join("markdown");
+    let blobs_dir = content_root.join("blobs");
+
+    if !args.force && (dir_has_entries(&markdown_dir) || dir_has_entries(&blobs_dir)) {
+        bail!(
+            "workspace `{workspace}` already has canonical files at {}; pass `--force` to overwrite",
+            content_root.display()
+        );
+    }
+
     if is_sync_dir {
         std::fs::create_dir_all(&content_root)
             .with_context(|| format!("create {}", content_root.display()))?;
     } else {
         create_dir_0700(&content_root)?;
     }
+
     let staged_md = staging.path().join("markdown");
     let staged_blobs = staging.path().join("blobs");
-    let restored_files = swap_dir_pair(
-        staged_md.exists().then_some(staged_md.as_path()),
-        staged_blobs.exists().then_some(staged_blobs.as_path()),
+    let staged_md_opt = staged_md.exists().then_some(staged_md.as_path());
+    let staged_blobs_opt = staged_blobs.exists().then_some(staged_blobs.as_path());
+    let restored_files = match swap_dir_pair(
+        staged_md_opt,
+        staged_blobs_opt,
         &markdown_dir,
         &blobs_dir,
         || Ok(()),
-    )?;
+    ) {
+        Ok(n) => n,
+        Err(err) if is_crosses_devices(&err) => {
+            // `data_dir` and `content_root` live on different mounts: copy staged
+            // trees to a sibling temp dir on `content_root`'s volume (now ensured
+            // to exist) and swap atomically with rollback.
+            let target_parent = content_root.parent().unwrap_or(&content_root);
+            let same_vol = tempfile::Builder::new()
+                .prefix(".restore-swap-")
+                .tempdir_in(target_parent)
+                .context("create same-volume restore staging directory")?;
+            let sv_md = same_vol.path().join("markdown");
+            let sv_blobs = same_vol.path().join("blobs");
+            if let Some(src) = staged_md_opt {
+                copy_dir_recursive(src, &sv_md)?;
+            }
+            if let Some(src) = staged_blobs_opt {
+                copy_dir_recursive(src, &sv_blobs)?;
+            }
+            swap_dir_pair(
+                staged_md_opt.map(|_| sv_md.as_path()),
+                staged_blobs_opt.map(|_| sv_blobs.as_path()),
+                &markdown_dir,
+                &blobs_dir,
+                || Ok(()),
+            )?
+        }
+        Err(err) => return Err(err),
+    };
 
-    let staged_cfg = staging.path().join("config.toml");
     let mut restored_config = false;
     if staged_cfg.exists() && !config_path.exists() {
         if let Some(parent) = config_path.parent() {
