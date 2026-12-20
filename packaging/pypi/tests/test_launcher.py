@@ -7,6 +7,7 @@ import hashlib
 import http.server
 import io
 import os
+import platform
 import stat
 import subprocess
 import sys
@@ -22,6 +23,8 @@ PYPI_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PYPI_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+from escurel_launcher import resolve_cache_dir
 
 
 def _make_fake_cli_script(marker: str = "fake-escurel") -> bytes:
@@ -284,14 +287,12 @@ class TestLauncherEndToEnd(unittest.TestCase):
             self._prepare_mock_release(server_root, version="2026.12.19", latest=True, marker="v1-ok")
 
             with _MockReleaseServer(server_root) as srv:
-                res = self._run_launcher(
-                    ["--version", "extra-arg"],
-                    {
-                        "HOME": str(tmp_path / "home"),
-                        "XDG_DATA_HOME": str(xdg_data),
-                        "ESCUREL_RELEASE_BASE_URL": srv.base_url,
-                    },
-                )
+                env = {
+                    "HOME": str(tmp_path / "home"),
+                    "XDG_DATA_HOME": str(xdg_data),
+                    "ESCUREL_RELEASE_BASE_URL": srv.base_url,
+                }
+                res = self._run_launcher(["--version", "extra-arg"], env)
                 self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
                 # Strict stdout purity: only the forwarded binary output may appear on stdout
                 self.assertEqual(res.stdout, "v1-ok|--version extra-arg\n")
@@ -299,12 +300,13 @@ class TestLauncherEndToEnd(unittest.TestCase):
                 self.assertIn("packs-colocated=yes", res.stderr)
                 self.assertTrue(any("SHA256SUMS" in p for p in srv.hits))
 
-                cache_bin = xdg_data / "escurel" / "bin" / "2026.12.19"
+                bin_dir = resolve_cache_dir(platform.system(), env, home=tmp_path / "home")
+                cache_bin = bin_dir / "2026.12.19"
                 self.assertTrue((cache_bin / "escurel").is_file())
                 self.assertTrue((cache_bin / "escurel-server").is_file())
                 self.assertTrue((cache_bin / "packs" / "personal-kb" / "skills" / "document.md").is_file())
                 self.assertTrue(os.access(cache_bin / "escurel", os.X_OK))
-                self.assertTrue((xdg_data / "escurel" / "bin" / "current").exists())
+                self.assertTrue((bin_dir / "current").exists())
 
                 # Second run must hit cache offline with zero HTTP requests
                 srv.clear_hits()
@@ -386,19 +388,17 @@ class TestLauncherEndToEnd(unittest.TestCase):
             self._prepare_mock_release(server_root, version="2026.12.19", tamper_archive=True)
 
             with _MockReleaseServer(server_root) as srv:
-                res = self._run_launcher(
-                    ["--version"],
-                    {
-                        "HOME": str(tmp_path / "home"),
-                        "XDG_DATA_HOME": str(xdg_data),
-                        "ESCUREL_RELEASE_BASE_URL": srv.base_url,
-                    },
-                )
+                env = {
+                    "HOME": str(tmp_path / "home"),
+                    "XDG_DATA_HOME": str(xdg_data),
+                    "ESCUREL_RELEASE_BASE_URL": srv.base_url,
+                }
+                res = self._run_launcher(["--version"], env)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertEqual(res.stdout, "")
                 self.assertIn("sha", res.stderr.lower())
 
-                bin_dir = xdg_data / "escurel" / "bin"
+                bin_dir = resolve_cache_dir(platform.system(), env, home=tmp_path / "home")
                 if bin_dir.exists():
                     self.assertEqual(list(bin_dir.iterdir()), [], f"cache polluted: {list(bin_dir.iterdir())}")
 
@@ -410,17 +410,15 @@ class TestLauncherEndToEnd(unittest.TestCase):
             self._prepare_mock_release(server_root, version="2026.12.19", omit_from_sums=True)
 
             with _MockReleaseServer(server_root) as srv:
-                res = self._run_launcher(
-                    ["--version"],
-                    {
-                        "HOME": str(tmp_path / "home"),
-                        "XDG_DATA_HOME": str(xdg_data),
-                        "ESCUREL_RELEASE_BASE_URL": srv.base_url,
-                    },
-                )
+                env = {
+                    "HOME": str(tmp_path / "home"),
+                    "XDG_DATA_HOME": str(xdg_data),
+                    "ESCUREL_RELEASE_BASE_URL": srv.base_url,
+                }
+                res = self._run_launcher(["--version"], env)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertEqual(res.stdout, "")
-                bin_dir = xdg_data / "escurel" / "bin"
+                bin_dir = resolve_cache_dir(platform.system(), env, home=tmp_path / "home")
                 if bin_dir.exists():
                     self.assertEqual(list(bin_dir.iterdir()), [])
 
