@@ -1,12 +1,29 @@
 import { esbuildPlugin } from '@web/dev-server-esbuild';
 import { playwrightLauncher } from '@web/test-runner-playwright';
+import { resolve } from 'node:path';
+
+// Deduplicate `lit` across `editors/vscode` and the symlinked `@escurel/ui` package so only one
+// Lit runtime is loaded in Chromium.
+const singleLitPlugin = {
+  name: 'single-lit',
+  resolveImport({ source }) {
+    if (source === 'lit') return '/node_modules/lit/index.js';
+    if (source === 'lit/decorators.js') return '/node_modules/lit/decorators.js';
+    if (source.startsWith('lit/directives/')) return `/node_modules/${source}`;
+    return undefined;
+  },
+};
+
+const rootDir = resolve('.');
 
 export default {
+  rootDir,
   files: 'test/component/**/*.test.ts',
   nodeResolve: true,
   // `json: true` so a component fixture can import a RECORDED payload rather than
   // a hand-copied one; a copy drifts from the wire, the recording does not.
   plugins: [
+    singleLitPlugin,
     esbuildPlugin({ ts: true, json: true, target: 'es2022', tsconfig: 'tsconfig.webview.json' }),
   ],
   // On a machine where Playwright's own Chromium never delivers an animation frame (seen with a wedged
