@@ -1,58 +1,102 @@
 ---
 name: escurel-setup
 description: >
-  Installing Escurel (Homebrew, Scoop, GitHub Release archives, source), initializing
-  a local multi-workspace knowledge base with `escurel init`, starting and stopping
-  the local daemon (`escurel up`, `escurel down`, `escurel status`, `escurel doctor`),
-  choosing an embedding preset (`zero`, `gemini`, `openai`, `openrouter`), connecting
-  Claude Code / Claude Desktop / VS Code (`escurel connect`), and taking canonical
-  backups (`escurel backup`, `escurel restore`). Use when setting up Escurel or fixing
-  installation and connection issues.
+  Self-bootstrapping Escurel setup across Claude Code, Codex, Claude Desktop, and VS Code.
+  Runs the 3-step setup check (detecting OneDrive, Google Drive, iCloud, Dropbox, and Obsidian
+  folders; detecting installed AI clients; running `escurel doctor` and a sample ingest),
+  plus CLI install, workspace initialization (`~/Escurel/personal/`), daemon lifecycle
+  (`escurel up`, `escurel down`, `escurel status`, `escurel doctor`), embedding presets,
+  client wiring (`escurel connect`), and canonical backups (`escurel backup`, `escurel restore`).
 version: 2026.12.19
-user-invocable: false
+user-invocable: true
 ---
 
-# Escurel Setup Cheat Sheet
+# Escurel Setup & 3-Step Check
 
 **See also:** `escurel-knowledge`, `escurel-ingest`, `escurel-sync`, `escurel-operate`
 
-## Install
+## Self-bootstrapping inside AI clients (zero pre-install)
 
-- **macOS (Apple Silicon) / Linux (amd64):**
+- **Claude Code:**
+  ```text
+  /plugin marketplace add DataZooDE/escurel
+  /plugin install escurel@escurel
+  ```
+- **Codex (CLI & Desktop app):**
   ```sh
-  brew install datazoode/tap/escurel
+  codex plugin marketplace add DataZooDE/escurel
+  codex plugin add escurel
+  ```
+- **Claude Desktop:** Download `escurel.mcpb` from [GitHub Releases](https://github.com/DataZooDE/escurel/releases), double-click it (or drag into **Settings → Extensions**), and confirm `~/Escurel` in the native folder picker.
+
+On first use, `escurel-launcher` downloads the matching release archive (`macos-arm64.tar.gz`, `linux-amd64.tar.gz`, or `windows-amd64.zip`), verifies its digest against `SHA256SUMS`, caches `escurel`, `escurel-server`, `libduckdb.*`, and `packs/` in OS app data, initializes `~/Escurel/personal/`, and starts the local daemon.
+
+## Escurel Desktop & CLI packages
+
+- **macOS (Apple Silicon):**
+  ```sh
+  brew install --cask datazoode/tap/escurel
   ```
 - **Windows (amd64):**
   ```powershell
-  scoop install escurel
+  winget install DataZoo.Escurel
   ```
-- **GitHub Releases:** Download the platform archive (`macos-arm64.tar.gz`, `linux-amd64.tar.gz`, or `windows-amd64.zip`). Keep `escurel`, `escurel-server`, `libduckdb.*`, and `packs/` together in the same directory.
+- **Linux (amd64):**
+  ```sh
+  brew install datazoode/tap/escurel
+  ```
+- **Ephemeral CLI (no permanent install):**
+  ```sh
+  uvx escurel init --pack personal-kb
+  ```
+- **GitHub Releases:** Download the platform archive and verify `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS` on macOS). Keep `escurel`, `escurel-server`, `libduckdb.*`, and `packs/` together in one directory.
 
-## First workspace (3 minutes, zero Docker)
+## 3-Step Setup Check
+
+Run this sequence whenever the user asks to set up Escurel or invokes `/escurel:setup`:
+
+### Step 1 — Detect cloud sync & vault folders
+
+Check for existing local folders before choosing a sync directory:
+
+- **OneDrive** (`~/OneDrive`, `~/Library/CloudStorage/OneDrive-*`, `%USERPROFILE%\OneDrive`)
+- **Google Drive** (`~/Google Drive`, `~/Library/CloudStorage/GoogleDrive-*`)
+- **iCloud** (`~/Library/Mobile Documents/com~apple~CloudDocs`)
+- **Dropbox** (`~/Dropbox`, `~/Library/CloudStorage/Dropbox`)
+- **Obsidian** (directories containing `.obsidian/`)
+
+Keep the default workspace at `~/Escurel/personal/` (containing only `markdown/` and `blobs/`). If the user wants multi-device sync, pass `--sync-dir <path>` on `escurel init` or add a dedicated workspace with `escurel workspace add work --pack personal-kb --sync-dir <path>`.
+
+### Step 2 — Detect & wire AI clients
+
+Detect installed clients and offer to connect them to the same workspace:
+
+| Client | How to wire | What it configures |
+|---|---|---|
+| **Claude Desktop** | `escurel.mcpb` or `escurel connect claude-desktop` | Native folder picker extension, or backs up and merges `escurel-<workspace>` into `claude_desktop_config.json` |
+| **Claude Code** | Official plugin or `escurel connect claude-code` | Self-bootstrapping plugin, or per-workspace entries in `~/.claude.json` (`--scope project` for `./.mcp.json`) |
+| **Codex** | `codex plugin marketplace add DataZooDE/escurel && codex plugin add escurel` | Shared skills, slash commands, and verified `escurel-launcher` MCP server |
+| **VS Code** | `escurel connect vscode` | Installs the embedded `.vsix` offline and sets `escurel.gatewayUrl` + loopback-only `escurel.auth.localTokenFile` |
+
+All `connect` subcommands support `--dry-run` and default to the `< 8 KB` 10-tool `personal` MCP profile (`--profile knowledge`, `agent`, or `full` to widen).
+
+### Step 3 — Verify daemon health & run a sample ingest
 
 ```sh
-# 1. Initialize OS-local config, 0600 bearer token, and starter pack
-escurel init --pack personal-kb          # or --pack project-memory
-# Optional: enable hosted embeddings (default is `zero` = free instant BM25 FTS)
-# escurel init --pack personal-kb --provider gemini --sync-dir ~/OneDrive/Escurel
-
-# 2. Start the local daemon on 127.0.0.1:8080
-escurel up
-
-# 3. Verify health, retrieval mode, and token permissions
+escurel init --pack personal-kb          # skipped if already auto-initialized
+escurel up                               # starts 127.0.0.1:8080 if stopped
 escurel status --format table
 escurel doctor --format table
 ```
 
-## Connecting clients
+Offer to ingest a small sample folder (PDF, DOCX, PPTX, XLSX, or Markdown) and verify recall immediately:
 
-| Client | Command | What it writes |
-|---|---|---|
-| **Claude Code** | `escurel connect claude-code` | Adds `escurel-<workspace>` stdio entry to `~/.claude.json` (or `./.mcp.json` with `--scope project`) + optional `escurel-kb` skill (`--no-skill` to skip) |
-| **Claude Desktop** | `escurel connect claude-desktop` | Backs up and merges `escurel-<workspace>` into `claude_desktop_config.json` |
-| **VS Code** | `escurel connect vscode` | Installs the embedded `.vsix` offline and configures `escurel.gatewayUrl` + loopback-only `escurel.auth.localTokenFile` |
+```sh
+escurel ingest <sample-folder> --recursive --fail-on-error
+escurel search "<query from sample>" --k 5 --format table
+```
 
-All `connect` subcommands support `--dry-run`. For Claude Code/Desktop, `--profile` defaults to `personal` (10 tools, `< 8 KB` schema payload); pass `--profile knowledge`, `agent`, or `full` if you need drafts, events, or admin tools.
+Confirm that `~/Escurel/personal/` contains only `markdown/` and `blobs/`, while `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` remain in OS app data.
 
 ## Embedding presets & API keys
 
@@ -74,6 +118,6 @@ escurel restore <archive.tar.gz>         # use --force to overwrite existing fil
 
 ## Critical gotchas
 
-- **Canonical files vs. derived cache:** Only `markdown/` and `blobs/` are canonical. `escurel.duckdb` is a local derived index that rebuilds automatically on boot — never put `.duckdb`, `server.lock`, or bearer tokens inside a cloud-synced folder.
+- **Canonical files vs. derived cache:** Only `markdown/` and `blobs/` belong in `~/Escurel/personal/` or a cloud-synced folder. `escurel.duckdb` is a local derived index that rebuilds automatically on boot — never sync `.duckdb`, `server.lock`, or bearer tokens.
 - **Loopback security:** Local mode refuses non-loopback `--listen` unless `--allow-non-loopback` is passed explicitly, and `escurel connect vscode` refuses to wire `localTokenFile` to non-loopback servers.
 - **Switching embedding models:** Changing models above `reembed_confirm_threshold` pauses startup until you pass `escurel up --confirm-reembed` to avoid accidental API spend.

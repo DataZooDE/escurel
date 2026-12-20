@@ -1,0 +1,447 @@
+#!/usr/bin/env node
+// scripts/test-mcpb.mjs — Offline verification for the Claude Desktop .mcpb
+// extension (packaging/mcpb/) and scripts/build-mcpb.sh.
+//
+// Zero external npm dependencies: uses Node built-ins only.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`ok: ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`FAIL: ${name}: ${err?.message ?? err}`);
+  }
+}
+
+function detectTarget() {
+  if (process.platform === "linux" && process.arch === "x64") {
+    return { target: "linux-amd64", ext: "tar.gz", lib: "libduckdb.so", exe: "" };
+  }
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    return { target: "macos-arm64", ext: "tar.gz", lib: "libduckdb.dylib", exe: "" };
+  }
+  throw new Error(`Unsupported test host: ${process.platform}/${process.arch}`);
+}
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function buildMockArchive(archivePath, version, { target, lib, exe }, tag = "") {
+  const tmpStageParent = fs.mkdtempSync(path.join(os.tmpdir(), "escurel-mcpb-stage-"));
+  try {
+    const stageName = `escurel-${version}-${target}`;
+    const stageDir = path.join(tmpStageParent, stageName);
+    fs.mkdirSync(path.join(stageDir, "packs", "personal-kb", "skills"), { recursive: true });
+
+    const stubEscurel = [
+      "#!/bin/sh",
+      'if [ -n "${ESCUREL_MARKER_FILE:-}" ]; then printf "spawned" > "$ESCUREL_MARKER_FILE"; fi',
+      `printf '{"ok":true,"version":"${version}","tag":"${tag}","args":["%s","%s","%s","%s","%s"],"workspace_root":"%s"}\\n' "\${1:-}" "\${2:-}" "\${3:-}" "\${4:-}" "\${5:-}" "\${ESCUREL_WORKSPACE_ROOT:-}"`,
+      "",
+    ].join("\n");
+
+    const escurelBin = path.join(stageDir, `escurel${exe}`);
+    fs.writeFileSync(escurelBin, stubEscurel, { mode: 0o755 });
+    const serverBin = path.join(stageDir, `escurel-server${exe}`);
+    fs.writeFileSync(serverBin, "#!/bin/sh\necho server\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(stageDir, lib), "fake-duckdb-shared-lib\n");
+    fs.writeFileSync(
+      path.join(stageDir, "packs", "personal-kb", "skills", "note.md"),
+      "---\nkind: skill\nid: note\n---\n",
+    );
+
+    const res = spawnSync("tar", ["-czf", archivePath, "-C", tmpStageParent, stageName], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `tar failed: ${res.stderr}`);
+  } finally {
+    fs.rmSync(tmpStageParent, { recursive: true, force: true });
+  }
+}
+
+function startStaticServer(rootDir) {
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    const reqPath = (req.url || "/").split("?")[0];
+    hits.push(reqPath);
+    const fullPath = path.resolve(rootDir, "." + reqPath);
+    if (!fullPath.startsWith(path.resolve(rootDir)) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    res.writeHead(200);
+    fs.createReadStream(fullPath).pipe(res);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        server,
+        hits,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function runNodeAsync(args, env, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`timed out after ${timeoutMs}ms (stderr=${stderr})`));
+    }, timeoutMs);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      resolve({ status, signal, stdout, stderr });
+    });
+  });
+}
+
+function cacheBinRoot(fakeHome, xdgData) {
+  if (process.platform === "darwin") {
+    return path.join(fakeHome, "Library", "Application Support", "escurel", "bin");
+  }
+  return path.join(xdgData, "escurel", "bin");
+}
+
+const manifestPath = path.join(ROOT, "packaging", "mcpb", "manifest.json");
+const entryPath = path.join(ROOT, "packaging", "mcpb", "server", "index.mjs");
+const iconPath = path.join(ROOT, "packaging", "mcpb", "icon.png");
+const buildScriptPath = path.join(ROOT, "scripts", "build-mcpb.sh");
+
+await test("packaging/mcpb/manifest.json conforms to MCPB v0.4", () => {
+  assert.ok(fs.existsSync(manifestPath), "manifest.json missing");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.manifest_version, "0.4");
+  assert.equal(manifest.name, "escurel");
+  assert.ok(typeof manifest.version === "string" && manifest.version.length > 0, "version required");
+  assert.equal(manifest.icon, "icon.png");
+  assert.equal(manifest.server?.type, "node");
+  assert.equal(manifest.server?.entry_point, "server/index.mjs");
+
+  const args = manifest.server?.mcp_config?.args;
+  assert.ok(Array.isArray(args), "server.mcp_config.args must be an array");
+  for (const required of ["mcp", "--profile", "personal", "--autostart", "--auto-init"]) {
+    assert.ok(args.includes(required), `args missing '${required}': ${JSON.stringify(args)}`);
+  }
+
+  const wsCfg = manifest.user_config?.workspace_dir;
+  assert.ok(wsCfg && typeof wsCfg === "object", "user_config.workspace_dir missing");
+  assert.equal(wsCfg.type, "directory");
+  assert.ok(
+    typeof wsCfg.default === "string" && wsCfg.default.includes("Escurel"),
+    `user_config.workspace_dir.default must default to ~/Escurel, got ${JSON.stringify(wsCfg.default)}`,
+  );
+  assert.equal(
+    manifest.server?.mcp_config?.env?.ESCUREL_WORKSPACE_ROOT,
+    "${user_config.workspace_dir}",
+  );
+});
+
+await test("packaging/mcpb/icon.png exists with valid PNG magic bytes", () => {
+  assert.ok(fs.existsSync(iconPath), "icon.png missing");
+  const buf = fs.readFileSync(iconPath);
+  assert.ok(buf.length >= 64, "icon.png unexpectedly small");
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.ok(buf.subarray(0, 8).equals(pngMagic), "icon.png does not start with PNG magic bytes");
+});
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "escurel-mcpb-test-"));
+try {
+  const host = detectTarget();
+  const version = "2026.12.19";
+  const relDir = path.join(tmpRoot, "releases", "latest", "download");
+  fs.mkdirSync(relDir, { recursive: true });
+  const archiveName = `escurel-${version}-${host.target}.${host.ext}`;
+  const archivePath = path.join(relDir, archiveName);
+  buildMockArchive(archivePath, version, host);
+  const validHash = sha256File(archivePath);
+  const pmDecoyName = `escurel-${version}-${host.target}-project-memory.${host.ext}`;
+  fs.writeFileSync(
+    path.join(relDir, "SHA256SUMS"),
+    `${"0".repeat(64)}  ${pmDecoyName}\n${validHash}  ${archiveName}\n`,
+  );
+
+  const fakeHome = path.join(tmpRoot, "home");
+  const xdgData = path.join(tmpRoot, "data");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const customWorkspace = path.join(tmpRoot, "MyEscurel");
+
+  await test("server/index.mjs downloads, verifies SHA256SUMS, caches, forwards workspace dir, clean stdout", async () => {
+    assert.ok(fs.existsSync(entryPath), "server/index.mjs missing");
+    const srv = await startStaticServer(path.join(tmpRoot, "releases"));
+    try {
+      const res = await runNodeAsync(
+        [entryPath, "mcp", "--profile", "personal", "--autostart", "--auto-init"],
+        {
+          PATH: process.env.PATH || "/usr/bin:/bin",
+          HOME: fakeHome,
+          XDG_DATA_HOME: xdgData,
+          ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+          ESCUREL_WORKSPACE_ROOT: customWorkspace,
+        },
+      );
+      assert.equal(res.status, 0, `exit ${res.status}, stderr=${res.stderr}`);
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.ok, true);
+      assert.deepEqual(payload.args, ["mcp", "--profile", "personal", "--autostart", "--auto-init"]);
+      assert.equal(payload.workspace_root, customWorkspace);
+
+      const binRoot = cacheBinRoot(fakeHome, xdgData);
+      assert.ok(fs.existsSync(path.join(binRoot, version, "escurel")), "cached escurel missing");
+      assert.ok(fs.existsSync(path.join(binRoot, version, "escurel-server")), "cached escurel-server missing");
+      assert.ok(fs.existsSync(path.join(binRoot, version, host.lib)), `cached ${host.lib} missing`);
+      assert.ok(fs.existsSync(path.join(binRoot, version, "packs", "personal-kb", "skills", "note.md")), "cached packs missing");
+      assert.ok(fs.existsSync(path.join(binRoot, "current", "escurel")), "current/escurel missing");
+      assert.ok(srv.hits.some((h) => h.endsWith("/SHA256SUMS")), "SHA256SUMS not fetched");
+      assert.ok(srv.hits.some((h) => h.endsWith(`/${archiveName}`)), "archive not fetched");
+      assert.ok(!srv.hits.some((h) => h.includes(pmDecoyName)), "must skip project-memory decoy");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs rejects tampered archive and leaves no corrupted cache", async () => {
+    assert.ok(fs.existsSync(entryPath), "server/index.mjs missing");
+    const badRelDir = path.join(tmpRoot, "bad-releases", "latest", "download");
+    fs.mkdirSync(badRelDir, { recursive: true });
+    const badArchive = path.join(badRelDir, archiveName);
+    fs.copyFileSync(archivePath, badArchive);
+    fs.appendFileSync(badArchive, "TAMPERED");
+    fs.writeFileSync(path.join(badRelDir, "SHA256SUMS"), `${validHash}  ${archiveName}\n`);
+
+    const badHome = path.join(tmpRoot, "bad-home");
+    const badData = path.join(tmpRoot, "bad-data");
+    fs.mkdirSync(badHome, { recursive: true });
+    const marker = path.join(tmpRoot, "bad-marker");
+
+    const srv = await startStaticServer(path.join(tmpRoot, "bad-releases"));
+    try {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: badHome,
+        XDG_DATA_HOME: badData,
+        ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+        ESCUREL_MARKER_FILE: marker,
+      });
+      assert.notEqual(res.status, 0, "tampered download must exit non-zero");
+      assert.ok(res.stderr.includes("SHA-256"), `expected SHA-256 mismatch error on stderr, got: ${res.stderr}`);
+      assert.equal(res.stdout, "", `tampered failure must not pollute stdout: ${res.stdout}`);
+      assert.ok(!fs.existsSync(marker), "tampered binary must never spawn");
+      const badCache = cacheBinRoot(badHome, badData);
+      assert.ok(!fs.existsSync(path.join(badCache, version)), "corrupted version dir left in cache");
+      assert.ok(!fs.existsSync(path.join(badCache, "current")), "current link left in cache");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs reuses cached binary offline with zero HTTP requests", async () => {
+    const srv = await startStaticServer(path.join(tmpRoot, "releases"));
+    try {
+      const res = await runNodeAsync(
+        [entryPath, "mcp", "--profile", "personal", "--autostart", "--auto-init"],
+        {
+          PATH: process.env.PATH || "/usr/bin:/bin",
+          HOME: fakeHome,
+          XDG_DATA_HOME: xdgData,
+          ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+          ESCUREL_WORKSPACE_ROOT: "~/Escurel",
+        },
+        15000,
+      );
+      assert.equal(res.status, 0, `cached run failed: ${res.stderr}`);
+      assert.equal(srv.hits.length, 0, `expected 0 HTTP requests, got ${JSON.stringify(srv.hits)}`);
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.workspace_root, path.join(fakeHome, "Escurel"));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs honors ESCUREL_BIN override and unexpanded placeholder fallback", () => {
+    const overrideBin = path.join(tmpRoot, "override-escurel");
+    fs.writeFileSync(
+      overrideBin,
+      '#!/bin/sh\nprintf \'{"override":true,"ws":"%s"}\\n\' "${ESCUREL_WORKSPACE_ROOT:-}"\n',
+      { mode: 0o755 },
+    );
+    const oHome = path.join(tmpRoot, "override-home");
+    fs.mkdirSync(oHome, { recursive: true });
+    const res = spawnSync(process.execPath, [entryPath, "mcp"], {
+      env: {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: oHome,
+        XDG_DATA_HOME: path.join(tmpRoot, "override-data"),
+        ESCUREL_BIN: overrideBin,
+        ESCUREL_RELEASE_BASE_URL: "http://127.0.0.1:1",
+        ESCUREL_WORKSPACE_ROOT: "${user_config.workspace_dir}",
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assert.equal(res.status, 0, `override failed: ${res.stderr}`);
+    assert.deepEqual(JSON.parse(res.stdout), {
+      override: true,
+      ws: path.join(oHome, "Escurel"),
+    });
+  });
+
+  await test("server/index.mjs honors pinned ESCUREL_VERSION even when current is cached", async () => {
+    const verB = "2026.12.20";
+    const relBDir = path.join(tmpRoot, "releases", "download", `v${verB}`);
+    fs.mkdirSync(relBDir, { recursive: true });
+    const archiveBName = `escurel-${verB}-${host.target}.${host.ext}`;
+    const archiveBPath = path.join(relBDir, archiveBName);
+    buildMockArchive(archiveBPath, verB, host, "pinned-b");
+    const hashB = sha256File(archiveBPath);
+    fs.writeFileSync(path.join(relBDir, "SHA256SUMS"), `${hashB}  ${archiveBName}\n`);
+
+    const srv = await startStaticServer(path.join(tmpRoot, "releases"));
+    try {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: fakeHome,
+        XDG_DATA_HOME: xdgData,
+        ESCUREL_VERSION: verB,
+        ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+      });
+      assert.equal(res.status, 0, `pinned run failed: ${res.stderr}`);
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.version, verB);
+      assert.equal(payload.tag, "pinned-b");
+      assert.ok(srv.hits.some((h) => h.endsWith(`/download/v${verB}/${archiveBName}`)), JSON.stringify(srv.hits));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs ESCUREL_FORCE_DOWNLOAD=1 replaces existing cached version", async () => {
+    const forceRelDir = path.join(tmpRoot, "force-releases", "latest", "download");
+    fs.mkdirSync(forceRelDir, { recursive: true });
+    const forceArchive = path.join(forceRelDir, archiveName);
+    buildMockArchive(forceArchive, version, host, "refreshed");
+    const forceHash = sha256File(forceArchive);
+    fs.writeFileSync(path.join(forceRelDir, "SHA256SUMS"), `${forceHash}  ${archiveName}\n`);
+
+    const srv = await startStaticServer(path.join(tmpRoot, "force-releases"));
+    try {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: fakeHome,
+        XDG_DATA_HOME: xdgData,
+        ESCUREL_FORCE_DOWNLOAD: "1",
+        ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+      });
+      assert.equal(res.status, 0, `force refresh failed: ${res.stderr}`);
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.version, version);
+      assert.equal(payload.tag, "refreshed");
+      assert.ok(srv.hits.some((h) => h.endsWith(`/${archiveName}`)), JSON.stringify(srv.hits));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs rejects invalid ESCUREL_VERSION and all-zero SHA256SUMS digest", async () => {
+    const invHome = path.join(tmpRoot, "inv-home");
+    const invData = path.join(tmpRoot, "inv-data");
+    fs.mkdirSync(invHome, { recursive: true });
+
+    for (const badVer of ["../evil", "1.0/../../x", "2026..1"]) {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: invHome,
+        XDG_DATA_HOME: invData,
+        ESCUREL_VERSION: badVer,
+        ESCUREL_RELEASE_BASE_URL: "http://127.0.0.1:1",
+      });
+      assert.notEqual(res.status, 0, `invalid ESCUREL_VERSION ${badVer} must fail`);
+      assert.ok(res.stderr.includes("invalid ESCUREL_VERSION"), `expected validation error for ${badVer}, got: ${res.stderr}`);
+      assert.equal(res.stdout, "", `invalid ESCUREL_VERSION must not pollute stdout: ${res.stdout}`);
+    }
+
+    const zeroRelDir = path.join(tmpRoot, "zero-releases", "latest", "download");
+    fs.mkdirSync(zeroRelDir, { recursive: true });
+    fs.copyFileSync(archivePath, path.join(zeroRelDir, archiveName));
+    fs.writeFileSync(path.join(zeroRelDir, "SHA256SUMS"), `${"0".repeat(64)}  ${archiveName}\n`);
+    const srv = await startStaticServer(path.join(tmpRoot, "zero-releases"));
+    try {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: invHome,
+        XDG_DATA_HOME: invData,
+        ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+      });
+      assert.notEqual(res.status, 0, "all-zero digest must fail");
+      assert.ok(res.stderr.includes("no matching"), `expected no matching entry error for all-zero digest, got: ${res.stderr}`);
+      assert.equal(res.stdout, "", `all-zero failure must not pollute stdout: ${res.stdout}`);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("scripts/build-mcpb.sh builds valid escurel-<version>.mcpb and escurel.mcpb archives", () => {
+    assert.ok(fs.existsSync(buildScriptPath), "scripts/build-mcpb.sh missing");
+    const outDir = path.join(tmpRoot, "mcpb-out");
+    const res = spawnSync("bash", [buildScriptPath, "--version", "2026.12.19", "--out-dir", outDir], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    assert.equal(res.status, 0, `build-mcpb.sh failed: ${res.stderr}`);
+    const versioned = path.join(outDir, "escurel-2026.12.19.mcpb");
+    const alias = path.join(outDir, "escurel.mcpb");
+    assert.ok(fs.existsSync(versioned), "escurel-2026.12.19.mcpb missing");
+    assert.ok(fs.existsSync(alias), "escurel.mcpb missing");
+    assert.deepEqual(fs.readFileSync(versioned), fs.readFileSync(alias), "alias must match versioned archive");
+
+    for (const archive of [versioned, alias]) {
+      const list = spawnSync("unzip", ["-Z1", archive], { encoding: "utf8" });
+      assert.equal(list.status, 0, `unzip failed on ${archive}: ${list.stderr}`);
+      const entries = list.stdout.trim().split(/\r?\n/);
+      for (const expected of ["manifest.json", "server/index.mjs", "icon.png"]) {
+        assert.ok(entries.includes(expected), `${path.basename(archive)} missing ${expected}: ${JSON.stringify(entries)}`);
+      }
+    }
+  });
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+
+console.log(`mcpb-tests: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
