@@ -874,6 +874,7 @@ fn mcp_auto_init_headless_and_no_tray_skips_desktop_launch() {
             "--auto-init",
         ]);
         cmd.env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+            .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
             .env("PATH", path_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -952,6 +953,7 @@ fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
             "--auto-init",
         ])
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
         .env("PATH", &path_env)
         .env("DISPLAY", ":99")
         .env_remove("ESCUREL_NO_TRAY")
@@ -1005,6 +1007,7 @@ fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
             "--auto-init",
         ])
         .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("ESCUREL_DESKTOP_BIN", &fake_desktop)
         .env("PATH", &path_env)
         .env("DISPLAY", ":99")
         .env_remove("ESCUREL_NO_TRAY")

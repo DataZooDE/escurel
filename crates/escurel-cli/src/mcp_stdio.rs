@@ -140,6 +140,9 @@ pub(crate) fn find_desktop_binary(
     exe_dir: Option<&Path>,
     env: &dyn EnvLookup,
 ) -> Option<PathBuf> {
+    if let Some(explicit) = non_empty_env(env, "ESCUREL_DESKTOP_BIN") {
+        return Some(PathBuf::from(explicit)).filter(|p| p.is_file());
+    }
     let exe_name = match os {
         TargetOs::Windows => "escurel-desktop.exe",
         TargetOs::MacOs | TargetOs::Linux => "escurel-desktop",
@@ -821,6 +824,34 @@ mod tests {
         assert_eq!(
             find_desktop_binary(TargetOs::Windows, None, &env),
             Some(desktop_exe)
+        );
+    }
+
+    #[test]
+    fn find_desktop_binary_honors_escurel_desktop_bin_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sibling_exe = dir.path().join("escurel-desktop");
+        let override_exe = dir.path().join("custom-desktop");
+        let missing_exe = dir.path().join("does-not-exist");
+        std::fs::write(&sibling_exe, b"sibling").unwrap();
+        std::fs::write(&override_exe, b"override").unwrap();
+
+        let override_str = override_exe.to_str().unwrap().to_owned();
+        let env_present = move |k: &str| {
+            (k == "ESCUREL_DESKTOP_BIN").then(|| override_str.clone())
+        };
+        assert_eq!(
+            find_desktop_binary(TargetOs::Linux, Some(dir.path()), &env_present),
+            Some(override_exe)
+        );
+
+        let missing_str = missing_exe.to_str().unwrap().to_owned();
+        let env_missing = move |k: &str| {
+            (k == "ESCUREL_DESKTOP_BIN").then(|| missing_str.clone())
+        };
+        assert_eq!(
+            find_desktop_binary(TargetOs::Linux, Some(dir.path()), &env_missing),
+            None
         );
     }
 
