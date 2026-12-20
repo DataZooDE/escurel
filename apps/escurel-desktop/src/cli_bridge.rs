@@ -1623,6 +1623,14 @@ pub fn run_backup(bin: &Path, workspace: Option<&str>) -> Result<Value, CliError
 fn parse_loopback_http_host_port(url: &str) -> Option<(String, u16)> {
     let rest = url.strip_prefix("http://")?;
     let authority = rest.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
     let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
         let (ipv6, tail) = after_bracket.split_once(']')?;
         let port = tail.strip_prefix(':').unwrap_or("80");
@@ -1633,9 +1641,290 @@ fn parse_loopback_http_host_port(url: &str) -> Option<(String, u16)> {
         (authority, "80")
     };
     let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     is_loopback.then(|| (host.to_owned(), port))
+}
+
+const MCP_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Strictly validate a workspace name (`[a-zA-Z0-9_-]+`), rejecting traversal or separators.
+pub fn validate_workspace_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("workspace name must not be empty".to_owned());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid workspace name: {name:?}"));
+    }
+    Ok(())
+}
+
+fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(token, "[REDACTED]")
+}
+
+fn read_server_lock_url(data_dir: &Path) -> Result<String, String> {
+    let lock_path = data_dir.join("server.lock");
+    let raw = std::fs::read_to_string(&lock_path)
+        .map_err(|_| "Escurel daemon is not running (server.lock not found)".to_owned())?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid server.lock metadata: {e}"))?;
+    if val.get("state").and_then(Value::as_str) == Some("stopped") {
+        return Err("Escurel daemon is not running".to_owned());
+    }
+    val.get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Escurel daemon is not running (missing url in server.lock)".to_owned())
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rest = &raw[pos..];
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|i| (i, 2))
+            .or_else(|| rest.iter().position(|&b| b == b'\n').map(|i| (i, 1)))
+            .ok_or_else(|| "malformed chunked HTTP response (missing size line)".to_owned())?;
+        let size_line = std::str::from_utf8(&rest[..line_end.0])
+            .map_err(|_| "malformed chunked HTTP response (non-UTF8 size)".to_owned())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("malformed chunked HTTP response (bad size {size_hex:?})"))?;
+        pos += line_end.0 + line_end.1;
+        if size == 0 {
+            break;
+        }
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| "chunked HTTP response size overflow".to_owned())?;
+        if end > raw.len() {
+            return Err("truncated chunked HTTP response".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if raw[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return Err("malformed chunked HTTP response (missing chunk terminator)".to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((i, 4));
+    }
+    buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2))
+}
+
+fn extract_sse_json_value(body: &str) -> Result<Value, String> {
+    let mut last_json: Option<Value> = None;
+    let normalized = body.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        let parsed: Value = serde_json::from_str(&payload)
+            .map_err(|e| format!("invalid JSON inside SSE MCP event: {e}"))?;
+        if parsed.get("result").is_some() || parsed.get("error").is_some() {
+            return Ok(parsed);
+        }
+        last_json = Some(parsed);
+    }
+    last_json.ok_or_else(|| "SSE MCP response contained no JSON-RPC data event".to_owned())
+}
+
+/// Send a JSON-RPC 2.0 MCP call strictly to the local loopback daemon using
+/// the `server.lock` URL and local `0600` bearer token read inside Rust.
+/// Never returns or leaks the raw bearer token in errors or output.
+pub fn call_local_mcp(
+    data_dir: &Path,
+    token_path_override: Option<&Path>,
+    workspace: Option<&str>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let trimmed_method = method.trim();
+    if trimmed_method.is_empty() || trimmed_method.chars().any(char::is_control) {
+        return Err("invalid MCP method".to_owned());
+    }
+
+    let path = match workspace {
+        Some(ws) => {
+            validate_workspace_name(ws)?;
+            format!("/w/{ws}/mcp")
+        }
+        None => "/mcp".to_owned(),
+    };
+
+    let base_url = read_server_lock_url(data_dir)?;
+    let (host, port) = parse_loopback_http_host_port(&base_url)
+        .ok_or_else(|| format!("refusing non-loopback or non-HTTP daemon URL: {base_url}"))?;
+
+    let token_path = token_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.join("token"));
+    let raw_token = std::fs::read_to_string(&token_path)
+        .map_err(|_| "local daemon bearer token is missing or unreadable".to_owned())?;
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return Err("local daemon bearer token is empty".to_owned());
+    }
+
+    let rpc_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": trimmed_method,
+        "params": params.unwrap_or_else(|| serde_json::json!({})),
+    });
+    let req_body = serde_json::to_string(&rpc_req)
+        .map_err(|e| format!("failed to serialize MCP request: {e}"))?;
+
+    let connect_timeout = Duration::from_secs(3);
+    let io_timeout = Duration::from_secs(30);
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| redact_token(&format!("failed to resolve loopback daemon: {e}"), token))?;
+    let mut stream = connect_first_loopback(addrs, connect_timeout)
+        .ok_or_else(|| "could not connect to local Escurel daemon on loopback".to_owned())?;
+    stream
+        .set_read_timeout(Some(io_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
+        .map_err(|e| redact_token(&format!("failed to configure socket timeout: {e}"), token))?;
+
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let http_req = format!(
+        "POST {path} HTTP/1.1\r\n\
+Host: {host_header}\r\n\
+Authorization: Bearer {token}\r\n\
+Content-Type: application/json\r\n\
+Accept: application/json, text/event-stream\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\
+\r\n\
+{req_body}",
+        req_body.len()
+    );
+    stream
+        .write_all(http_req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| redact_token(&format!("failed to send MCP request: {e}"), token))?;
+
+    let mut raw_buf = Vec::new();
+    stream
+        .take(MCP_MAX_RESPONSE_BYTES)
+        .read_to_end(&mut raw_buf)
+        .map_err(|e| redact_token(&format!("failed to read MCP response: {e}"), token))?;
+
+    let (hdr_end, sep_len) = find_header_end(&raw_buf)
+        .ok_or_else(|| "malformed HTTP response from local daemon".to_owned())?;
+    let header_text = std::str::from_utf8(&raw_buf[..hdr_end])
+        .map_err(|_| "malformed HTTP headers from local daemon".to_owned())?;
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "malformed HTTP status line from local daemon".to_owned())?;
+
+    let mut content_type = "";
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-type") {
+                content_type = val;
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().ok();
+            }
+        }
+    }
+
+    let raw_body = &raw_buf[hdr_end + sep_len..];
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body).map_err(|e| redact_token(&e, token))?
+    } else if let Some(len) = content_length {
+        raw_body[..raw_body.len().min(len)].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    let body_text = String::from_utf8(decoded_body)
+        .map_err(|_| "MCP response body was not valid UTF-8".to_owned())?;
+
+    if !(200..300).contains(&status_code) {
+        let snippet: String = body_text.trim().chars().take(400).collect();
+        let msg = if snippet.is_empty() {
+            format!("MCP HTTP {status_code}")
+        } else {
+            format!("MCP HTTP {status_code}: {snippet}")
+        };
+        return Err(redact_token(&msg, token));
+    }
+
+    let envelope = if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        extract_sse_json_value(&body_text)
+    } else {
+        serde_json::from_str::<Value>(&body_text)
+            .map_err(|e| format!("invalid JSON-RPC response from local daemon: {e}"))
+    }
+    .map_err(|e| redact_token(&e, token))?;
+
+    if let Some(err_val) = envelope.get("error").filter(|v| !v.is_null()) {
+        let code = err_val
+            .get("code")
+            .and_then(Value::as_i64)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let message = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown MCP error");
+        return Err(redact_token(&format!("MCP error{code}: {message}"), token));
+    }
+
+    envelope
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned())
 }
 
 fn connect_first_loopback(
@@ -3502,5 +3791,268 @@ echo "{\"args\":\"$*\"}"
         assert!(!is_allowed_provider_env_var("gemini", "PATH"));
         assert!(!is_allowed_provider_env_var("openrouter", "HOME"));
         assert!(!is_allowed_provider_env_var("zero", "GEMINI_API_KEY"));
+    }
+
+    // --- call_local_mcp (RED tests) ---
+
+    fn write_test_token_0600(path: &Path, token: &str) {
+        std::fs::write(path, token).expect("write token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+    }
+
+    fn write_test_server_lock(data_dir: &Path, url: &str) {
+        let lock_body = serde_json::json!({
+            "pid": std::process::id(),
+            "url": url,
+            "workspaces": ["personal", "acme-team"],
+            "started_at": "2026-12-20T00:00:00Z"
+        });
+        std::fs::write(
+            data_dir.join("server.lock"),
+            serde_json::to_string(&lock_body).unwrap(),
+        )
+        .expect("write server.lock");
+    }
+
+    fn spawn_mock_mcp_server(
+        response_bytes: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::BufRead as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mcp");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut raw = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).expect("read header");
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    raw.push_str(&line);
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                raw.push_str(&line);
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body).expect("read body");
+                raw.push_str(&String::from_utf8_lossy(&body));
+            }
+            let _ = tx.send(raw);
+            let _ = stream.write_all(&response_bytes);
+            let _ = stream.flush();
+        });
+        (format!("http://127.0.0.1:{port}"), rx, handle)
+    }
+
+    #[test]
+    fn validate_workspace_name_accepts_safe_and_rejects_traversal() {
+        assert!(validate_workspace_name("personal").is_ok());
+        assert!(validate_workspace_name("acme-team").is_ok());
+        assert!(validate_workspace_name("ws_1").is_ok());
+
+        for bad in [
+            "", " ", "../etc", "foo/bar", "..", "a\\b", "ws?x=1", "a%2fb",
+        ] {
+            assert!(
+                validate_workspace_name(bad).is_err(),
+                "expected workspace {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn call_local_mcp_rejects_non_loopback_and_non_http_urls() {
+        let dir = TempDir::new().unwrap();
+        let token_path = dir.path().join("token");
+        write_test_token_0600(&token_path, "super-secret-token-xyz\n");
+
+        for bad_url in [
+            "https://evil.example.com",
+            "http://evil.example.com:8080",
+            "http://10.0.0.1:8080",
+            "http://localhost@evil.example.com:8080",
+        ] {
+            write_test_server_lock(dir.path(), bad_url);
+            let err = call_local_mcp(
+                dir.path(),
+                Some(&token_path),
+                Some("personal"),
+                "tools/list",
+                None,
+            )
+            .expect_err("expected non-loopback URL to be rejected");
+            assert!(
+                !err.contains("super-secret-token-xyz"),
+                "error leaked bearer token: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_local_mcp_roundtrips_json_with_bearer_token_and_unpacks_result() {
+        let dir = TempDir::new().unwrap();
+        let token = "tok_test_991122334455";
+        let token_path = dir.path().join("token");
+        write_test_token_0600(&token_path, &format!("{token}\n"));
+
+        let rpc_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": { "skills": [{ "id": "vendor" }] }
+            }
+        });
+        let resp_body = serde_json::to_string(&rpc_resp).unwrap();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (url, rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        write_test_server_lock(dir.path(), &url);
+
+        let result = call_local_mcp(
+            dir.path(),
+            Some(&token_path),
+            Some("personal"),
+            "tools/call",
+            Some(serde_json::json!({ "name": "list_skills", "arguments": {} })),
+        )
+        .expect("mcp roundtrip succeeds");
+
+        handle.join().unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /w/personal/mcp HTTP/1.1\r\n"),
+            "unexpected request line: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {token}")),
+            "missing bearer header in request: {req}"
+        );
+        assert!(
+            req.contains("\"method\":\"tools/call\""),
+            "missing jsonrpc method: {req}"
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({ "structuredContent": { "skills": [{ "id": "vendor" }] } })
+        );
+    }
+
+    #[test]
+    fn call_local_mcp_handles_none_workspace_and_chunked_sse_response() {
+        let dir = TempDir::new().unwrap();
+        let token = "tok_sse_778899";
+        let token_path = dir.path().join("token");
+        write_test_token_0600(&token_path, token);
+
+        let sse_event = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"whoami\"}]}}\r\n\r\n";
+        let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", sse_event.len(), sse_event);
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunk}"
+        );
+        let (url, rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        write_test_server_lock(dir.path(), &url);
+
+        let result = call_local_mcp(dir.path(), Some(&token_path), None, "tools/list", None)
+            .expect("chunked SSE roundtrip succeeds");
+
+        handle.join().unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /mcp HTTP/1.1\r\n"),
+            "expected /mcp path when workspace is None: {req}"
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({ "tools": [{ "name": "whoami" }] })
+        );
+    }
+
+    #[test]
+    fn call_local_mcp_propagates_errors_and_redacts_bearer_token() {
+        let dir = TempDir::new().unwrap();
+        let token = "tok_secret_redact_me";
+        let token_path = dir.path().join("token");
+        write_test_token_0600(&token_path, token);
+
+        // JSON-RPC error echoing the token
+        let rpc_err = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32001,
+                "message": format!("bad token {token}")
+            }
+        });
+        let err_body = serde_json::to_string(&rpc_err).unwrap();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let (url, _rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        write_test_server_lock(dir.path(), &url);
+
+        let err = call_local_mcp(
+            dir.path(),
+            Some(&token_path),
+            Some("acme-team"),
+            "tools/list",
+            None,
+        )
+        .expect_err("expected json-rpc error");
+        handle.join().unwrap();
+        assert!(err.contains("-32001"), "missing error code: {err}");
+        assert!(
+            !err.contains(token),
+            "token leaked in json-rpc error: {err}"
+        );
+
+        // HTTP 401 echoing the token
+        let http_err_body = format!("unauthorized: {token}");
+        let raw_401 = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            http_err_body.len(),
+            http_err_body
+        );
+        let (url2, _rx2, handle2) = spawn_mock_mcp_server(raw_401.into_bytes());
+        write_test_server_lock(dir.path(), &url2);
+
+        let err2 = call_local_mcp(
+            dir.path(),
+            Some(&token_path),
+            Some("acme-team"),
+            "tools/list",
+            None,
+        )
+        .expect_err("expected http 401 error");
+        handle2.join().unwrap();
+        assert!(err2.contains("401"), "missing status code: {err2}");
+        assert!(!err2.contains(token), "token leaked in http error: {err2}");
     }
 }

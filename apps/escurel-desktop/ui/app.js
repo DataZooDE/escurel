@@ -8,6 +8,7 @@
 
   const VIEW_META = {
     overview: { title: "Overview", subtitle: null },
+    explore: { title: "Explore", subtitle: null },
     ingest: { title: "Ingest", subtitle: "Add documents and folders to your knowledge base" },
     clients: { title: "AI Clients", subtitle: "One-click MCP setup for local assistants" },
     search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
@@ -15,7 +16,7 @@
     settings: { title: "Settings", subtitle: "Startup, storage paths, updates, and maintenance" },
   };
 
-  const VIEW_SHORTCUTS = ["overview", "ingest", "clients", "search", "health"];
+  const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
 
   const CLIENTS = [
     {
@@ -135,6 +136,8 @@
     uninstallPreview: null,
     updateStatus: null,
     pollTimer: null,
+    exploreMountedWorkspace: null,
+    exploreMountToken: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -948,7 +951,7 @@
             title: ws.sync_path || ws.name,
             onClick: async () => {
               if (isActive) {
-                setView("overview");
+                if (state.activeView !== "explore") setView("overview");
                 return;
               }
               const res = await runAction(`Switch to ${ws.name}`, () =>
@@ -994,6 +997,10 @@
       $("topbar-subtitle").textContent = activeWs
         ? `${activeWs.name} · ${formatSyncBadge(activeWs)}`
         : "Local workspace";
+    } else if (state.activeView === "explore") {
+      $("topbar-subtitle").textContent = activeWs
+        ? `${activeWs.name} · Knowledge explorer`
+        : "Knowledge explorer";
     } else {
       $("topbar-subtitle").textContent = meta.subtitle || "";
     }
@@ -1094,6 +1101,79 @@
     $("qa-doctor").disabled = state.busy;
 
     renderStarterPrompts($("overview-starter-prompts"));
+  }
+
+  let explorerModulePromise = null;
+
+  function loadExplorerModule() {
+    if (!explorerModulePromise) {
+      explorerModulePromise = import("./vendor/escurel-explorer.js").catch((err) => {
+        explorerModulePromise = null;
+        throw err;
+      });
+    }
+    return explorerModulePromise;
+  }
+
+  function renderExploreView(snap) {
+    const st = snap?.status;
+    const running = st?.state === "running";
+    const activeWs = getActiveWorkspace(snap);
+    const wsName = activeWs?.name || "personal";
+    const stoppedEl = $("explore-stopped-state");
+    const mountEl = $("explore-mount");
+    const startBtn = $("explore-start-daemon-btn");
+    const stoppedDesc = $("explore-stopped-desc");
+
+    if (!stoppedEl || !mountEl) return;
+
+    if (!running) {
+      state.exploreMountToken += 1;
+      state.exploreMountedWorkspace = null;
+      mountEl.replaceChildren();
+      mountEl.classList.add("hidden");
+      stoppedEl.classList.remove("hidden");
+      if (stoppedDesc) {
+        stoppedDesc.textContent =
+          st?.state === "stale"
+            ? `The local daemon needs a restart before browsing "${wsName}".`
+            : `The local background daemon is stopped. Start it to browse skills, pages, links, and pending drafts for "${wsName}".`;
+      }
+      if (startBtn) {
+        startBtn.disabled = state.busy;
+        startBtn.textContent = st?.state === "stale" ? "Restart Daemon" : "Start Daemon";
+      }
+      return;
+    }
+
+    stoppedEl.classList.add("hidden");
+    mountEl.classList.remove("hidden");
+
+    if (state.exploreMountedWorkspace === wsName && mountEl.querySelector("escurel-knowledge-explorer")) {
+      return;
+    }
+
+    const token = ++state.exploreMountToken;
+    state.exploreMountedWorkspace = wsName;
+    loadExplorerModule()
+      .then((mod) => {
+        if (token !== state.exploreMountToken) return;
+        if (window.__TAURI__?.core?.invoke && typeof mod.mountEscurelExplorer === "function") {
+          mod.mountEscurelExplorer(mountEl, { workspace: wsName });
+        } else {
+          const el = document.createElement("escurel-knowledge-explorer");
+          el.transport = new mod.TauriTransport({
+            workspace: wsName,
+            invoke: (cmd, args) => tauriInvoke(cmd, args),
+          });
+          mountEl.replaceChildren(el);
+        }
+      })
+      .catch((err) => {
+        if (token !== state.exploreMountToken) return;
+        state.exploreMountedWorkspace = null;
+        setToast("danger", `Failed to load Knowledge Explorer: ${err}`);
+      });
   }
 
   function renderIngestView(snap) {
@@ -1573,12 +1653,16 @@
     renderSidebar(snap);
     renderTopbar(snap);
 
+    const isExplore = state.activeView === "explore";
+    $("view-body")?.classList.toggle("view-body-fullbleed", isExplore);
+
     for (const viewId of Object.keys(VIEW_META)) {
       const panel = $(`view-${viewId}`);
       if (panel) panel.classList.toggle("hidden", state.activeView !== viewId);
     }
 
     if (state.activeView === "overview") renderOverviewView(snap);
+    if (state.activeView === "explore") renderExploreView(snap);
     if (state.activeView === "ingest") renderIngestView(snap);
     if (state.activeView === "clients") renderClientsView(snap);
     if (state.activeView === "search") renderSearchView(snap);
@@ -1657,6 +1741,15 @@
       } catch {
         setToast("warning", "Could not copy folder path.");
       }
+    });
+
+    $("overview-open-explore-btn").addEventListener("click", () => {
+      setView("explore");
+    });
+
+    $("explore-start-daemon-btn").addEventListener("click", async () => {
+      const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
+      if (res) setToast("success", "Daemon started.");
     });
 
     $("overview-reveal-btn").addEventListener("click", () => {
@@ -2074,7 +2167,7 @@
       if (isVisibleField && e.key.toLowerCase() !== "r") return;
       if (isWizardActive() || !state.snapshot?.binary_path) return;
 
-      if (e.key >= "1" && e.key <= "5") {
+      if (e.key >= "1" && e.key <= "6") {
         const viewId = VIEW_SHORTCUTS[Number(e.key) - 1];
         if (viewId) {
           e.preventDefault();

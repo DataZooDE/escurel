@@ -78,6 +78,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     css`
       :host {
         display: block;
+        container-type: inline-size;
         height: 100%;
         min-height: 480px;
         box-sizing: border-box;
@@ -89,14 +90,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
         grid-template-columns: 260px minmax(0, 1fr) 280px;
         height: 100%;
         min-height: 480px;
-      }
-      @media (max-width: 960px) {
-        .shell {
-          grid-template-columns: 220px minmax(0, 1fr);
-        }
-        .pane-context {
-          display: none;
-        }
       }
       .pane-catalogue {
         border-right: 1px solid var(--escurel-border);
@@ -123,6 +116,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
         display: flex;
         flex-direction: column;
         gap: 14px;
+      }
+      @container (max-width: 860px) {
+        .shell {
+          grid-template-columns: 220px minmax(0, 1fr);
+        }
+        .pane-context {
+          display: none;
+        }
       }
       .brand-row {
         display: flex;

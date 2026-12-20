@@ -2116,6 +2116,7 @@ ${t.detail}`:t.label}
     ></escurel-augment>`:o`<div class="status">Loading…</div>`}};h([f({attribute:!1})],$e.prototype,"view",2);customElements.define("escurel-review-preview",$e);var w=class extends b{constructor(){super(...arguments);this.skills=[];this.instancesBySkill={};this.expandedSkills={};this.drafts=[];this.canListDrafts=!1;this.searchQuery="";this.searchHits=[];this.searching=!1;this.activeView={kind:"home"};this.rawMode=!1;this.rawContent="";this.saving=!1;this.statusMessage="";this.errorMessage="";this.loaded=!1}static{this.properties={transport:{attribute:!1},initialPageId:{type:String},initialSkillId:{type:String},initialDraftId:{type:String}}}get activePageId(){return this.activeView.kind==="page"?this.activeView.pageId:void 0}static{this.styles=[$,k`
       :host {
         display: block;
+        container-type: inline-size;
         height: 100%;
         min-height: 480px;
         box-sizing: border-box;
@@ -2127,14 +2128,6 @@ ${t.detail}`:t.label}
         grid-template-columns: 260px minmax(0, 1fr) 280px;
         height: 100%;
         min-height: 480px;
-      }
-      @media (max-width: 960px) {
-        .shell {
-          grid-template-columns: 220px minmax(0, 1fr);
-        }
-        .pane-context {
-          display: none;
-        }
       }
       .pane-catalogue {
         border-right: 1px solid var(--escurel-border);
@@ -2161,6 +2154,14 @@ ${t.detail}`:t.label}
         display: flex;
         flex-direction: column;
         gap: 14px;
+      }
+      @container (max-width: 860px) {
+        .shell {
+          grid-template-columns: 220px minmax(0, 1fr);
+        }
+        .pane-context {
+          display: none;
+        }
       }
       .brand-row {
         display: flex;

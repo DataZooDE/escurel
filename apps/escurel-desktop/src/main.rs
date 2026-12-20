@@ -18,6 +18,9 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_dialog::{DialogExt as _, FilePath};
 use tauri_plugin_opener::OpenerExt as _;
 
+#[derive(Default)]
+struct LocalDataDirCache(std::sync::Mutex<Option<PathBuf>>);
+
 #[derive(Debug, Clone, Serialize)]
 struct AppSnapshot {
     app_version: String,
@@ -62,7 +65,10 @@ fn resolve_bin() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
+async fn get_snapshot(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+) -> Result<AppSnapshot, String> {
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let exe_dir = current_exe_dir();
 
@@ -140,8 +146,43 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
     .await
     .map_err(|e| format!("background task failed: {e}"))?;
 
+    if let Some(ref dd) = snap.data_dir
+        && let Ok(mut guard) = data_dir_cache.0.lock()
+    {
+        *guard = Some(cli_bridge::expand_tilde(dd, &ProcessEnv));
+    }
+
     tray::refresh_tray(&app, snap.status.as_ref(), snap.autostart_enabled);
     Ok(snap)
+}
+
+#[tauri::command]
+async fn mcp_call_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    workspace: Option<String>,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = cached_dir
+            .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
+            .ok_or_else(|| "cannot resolve OS app data directory for local MCP".to_owned())?;
+        let token_override = ProcessEnv
+            .get_env("ESCUREL_LOCAL_TOKEN_FILE")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|raw| cli_bridge::expand_tilde(&raw, &ProcessEnv));
+        cli_bridge::call_local_mcp(
+            &data_dir,
+            token_override.as_deref(),
+            workspace.as_deref(),
+            &method,
+            params,
+        )
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -595,6 +636,7 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .manage(LocalDataDirCache::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
         }))
@@ -642,6 +684,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            mcp_call_cmd,
             run_init_cmd,
             run_up_cmd,
             run_down_cmd,
