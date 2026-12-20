@@ -1,6 +1,7 @@
-//! `escurel connect <claude-code|claude-desktop|vscode>` — one-command client
+//! `escurel connect <claude-code|claude-desktop|codex|vscode>` — one-command client
 //! wiring with embedded `.vsix` support.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,8 +9,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_types::ToolProfile;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
-use crate::json_file::{backup_and_write_json, read_json_object};
+use crate::json_file::{
+    JsonWriteOutcome, backup_and_write_json, read_json_object, resolve_write_target,
+};
 use crate::local::{self, non_empty_env};
 use crate::mcp_stdio::profile_value_parser;
 
@@ -21,6 +25,8 @@ pub enum ConnectCmd {
     ClaudeCode(ClaudeCodeArgs),
     /// Backup and merge an `escurel-<workspace>` stdio MCP entry into `claude_desktop_config.json`.
     ClaudeDesktop(ClaudeDesktopArgs),
+    /// Backup and merge an `[mcp_servers.escurel-<workspace>]` stdio MCP entry into Codex `config.toml`.
+    Codex(CodexArgs),
     /// Install the embedded (or specified) `.vsix` extension and configure VS Code `settings.json`.
     Vscode(VscodeArgs),
 }
@@ -71,6 +77,19 @@ pub struct ClaudeDesktopArgs {
     #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
     pub profile: ToolProfile,
     /// Override path to `claude_desktop_config.json`.
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Preview changes without modifying any files.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CodexArgs {
+    /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
+    /// Override path to Codex `config.toml` (defaults to `$CODEX_HOME/config.toml` or `~/.codex/config.toml`).
     #[arg(long)]
     pub config_path: Option<PathBuf>,
     /// Preview changes without modifying any files.
@@ -512,6 +531,180 @@ fn run_claude_desktop(
     }))
 }
 
+fn codex_config_path_for(codex_home: Option<&str>, home: Option<&str>) -> Result<PathBuf> {
+    if let Some(ch) = codex_home {
+        return Ok(PathBuf::from(ch).join("config.toml"));
+    }
+    let h = home.context("cannot resolve CODEX_HOME or HOME for Codex config.toml")?;
+    Ok(PathBuf::from(h).join(".codex").join("config.toml"))
+}
+
+fn read_toml_table(path: &Path) -> Result<(toml::Table, bool)> {
+    if !path.exists() {
+        return Ok((toml::Table::new(), false));
+    }
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok((toml::Table::new(), true));
+    }
+    let table: toml::Table =
+        toml::from_str(&raw).with_context(|| format!("parse TOML {}", path.display()))?;
+    Ok((table, true))
+}
+
+fn merge_codex_mcp_server_entry(
+    root: &mut toml::Table,
+    server_name: &str,
+    entry: toml::Table,
+) -> Result<()> {
+    let servers = match root.get_mut("mcp_servers") {
+        Some(v) => v
+            .as_table_mut()
+            .context("existing `mcp_servers` field must be a TOML table")?,
+        None => {
+            root.insert(
+                "mcp_servers".to_owned(),
+                toml::Value::Table(toml::Table::new()),
+            );
+            root.get_mut("mcp_servers")
+                .and_then(toml::Value::as_table_mut)
+                .expect("inserted mcp_servers table")
+        }
+    };
+    servers.insert(server_name.to_owned(), toml::Value::Table(entry));
+    Ok(())
+}
+
+fn backup_and_write_toml(
+    path: &Path,
+    table: &toml::Table,
+    original: Option<&toml::Table>,
+) -> Result<JsonWriteOutcome> {
+    if let Some(orig) = original
+        && orig == table
+    {
+        return Ok(JsonWriteOutcome {
+            backup_path: None,
+            written: false,
+        });
+    }
+
+    let write_target = resolve_write_target(path)?;
+    let parent = write_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create directory {}", parent.display()))?;
+
+    let backup_path = if original.is_some() && write_target.exists() {
+        let bak = PathBuf::from(format!("{}.bak", path.display()));
+        if std::fs::symlink_metadata(&bak).is_err() {
+            std::fs::copy(&write_target, &bak)
+                .with_context(|| format!("backup {} to {}", path.display(), bak.display()))?;
+            Some(bak)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let orig_perms = std::fs::metadata(&write_target)
+        .ok()
+        .map(|m| m.permissions());
+
+    let body = toml::to_string_pretty(table).context("serialize merged TOML")?;
+
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp TOML file in {}", parent.display()))?;
+    tmp.write_all(body.as_bytes())
+        .with_context(|| format!("write temp TOML file in {}", parent.display()))?;
+    tmp.flush()
+        .with_context(|| format!("flush temp TOML file in {}", parent.display()))?;
+    if let Some(perms) = orig_perms {
+        tmp.as_file()
+            .set_permissions(perms)
+            .with_context(|| format!("preserve permissions for {}", write_target.display()))?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync temp TOML file for {}", write_target.display()))?;
+    tmp.persist(&write_target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persist {}", write_target.display()))?;
+
+    Ok(JsonWriteOutcome {
+        backup_path,
+        written: true,
+    })
+}
+
+fn run_codex(
+    args: CodexArgs,
+    cli_server: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
+    let server_name = format!("escurel-{workspace}");
+    let escurel_cmd = resolve_escurel_command();
+
+    let config_path = match args.config_path {
+        Some(p) => p,
+        None => {
+            let codex_home = non_empty_env("CODEX_HOME");
+            let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"));
+            codex_config_path_for(codex_home.as_deref(), home.as_deref())?
+        }
+    };
+
+    let (mut root, existed) = read_toml_table(&config_path)?;
+    let original_table = existed.then(|| root.clone());
+    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
+
+    let mut entry_table = toml::Table::new();
+    entry_table.insert(
+        "command".to_owned(),
+        toml::Value::String(escurel_cmd.clone()),
+    );
+    entry_table.insert(
+        "args".to_owned(),
+        toml::Value::Array(mcp_args.iter().cloned().map(toml::Value::String).collect()),
+    );
+    merge_codex_mcp_server_entry(&mut root, &server_name, entry_table)?;
+
+    let entry_json = json!({
+        "command": escurel_cmd,
+        "args": mcp_args,
+    });
+
+    if args.dry_run {
+        return Ok(json!({
+            "status": "dry_run",
+            "dry_run": true,
+            "target": "codex",
+            "workspace": workspace,
+            "profile": args.profile.as_str(),
+            "server_name": server_name,
+            "config_path": config_path.display().to_string(),
+            "entry": entry_json,
+        }));
+    }
+
+    let write_res = backup_and_write_toml(&config_path, &root, original_table.as_ref())?;
+    Ok(json!({
+        "status": "connected",
+        "target": "codex",
+        "workspace": workspace,
+        "profile": args.profile.as_str(),
+        "server_name": server_name,
+        "config_path": config_path.display().to_string(),
+        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
+    }))
+}
+
 #[derive(Debug)]
 struct ResolvedVsix {
     bytes: Vec<u8>,
@@ -751,6 +944,7 @@ pub fn run(
         ConnectCmd::ClaudeDesktop(args) => {
             run_claude_desktop(args, cli_server, cli_workspace, cli_config)
         }
+        ConnectCmd::Codex(args) => run_codex(args, cli_server, cli_workspace, cli_config),
         ConnectCmd::Vscode(args) => run_vscode(args, cli_server, cli_workspace, cli_config),
     }
 }
@@ -859,5 +1053,17 @@ mod tests {
         let r3 = resolve_vsix_bytes(None, None, &search).unwrap();
         assert_eq!(r3.bytes, b"PK-discovered");
         assert!(r3.source.starts_with("discovered:"));
+    }
+
+    #[test]
+    fn codex_config_path_prefers_codex_home_then_dot_codex() {
+        assert_eq!(
+            codex_config_path_for(Some("/custom/codex"), Some("/home/alice")).unwrap(),
+            PathBuf::from("/custom/codex/config.toml")
+        );
+        assert_eq!(
+            codex_config_path_for(None, Some("/home/alice")).unwrap(),
+            PathBuf::from("/home/alice/.codex/config.toml")
+        );
     }
 }

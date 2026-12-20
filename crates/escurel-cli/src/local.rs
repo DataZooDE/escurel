@@ -201,6 +201,46 @@ pub struct DoctorArgs {
     pub server_bin: Option<PathBuf>,
 }
 
+#[derive(Args, Debug)]
+pub struct UninstallArgs {
+    /// Preview what would be removed and preserved without modifying anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Confirm deletion of local configuration and OS app-data runtime files.
+    #[arg(long)]
+    pub yes: bool,
+    /// Also delete configured `local_folder` workspace directories (e.g. `~/Escurel/<ws>/`).
+    #[arg(long)]
+    pub remove_workspaces: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EmbeddingCmd {
+    /// Show the configured embedding provider and model from `config.toml`.
+    Status,
+    /// Set the embedding provider (and optional model override) in `config.toml`.
+    Set(EmbeddingSetArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct EmbeddingSetArgs {
+    /// Embedding provider preset (`zero`, `gemini`, `openai`, `openrouter`).
+    #[arg(long, value_enum)]
+    pub provider: ProviderArg,
+    /// Optional embedding model override (omitting clears any previous override).
+    #[arg(long)]
+    pub model: Option<String>,
+}
+
+fn provider_api_key_env(provider: &str) -> Option<&'static str> {
+    match provider {
+        "gemini" => Some("GEMINI_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        _ => None,
+    }
+}
+
 fn default_config_path() -> Result<PathBuf> {
     escurel_local::default_config_path(&ProcessEnv).context(
         "cannot resolve config.toml path (set APPDATA/USERPROFILE on Windows or XDG_CONFIG_HOME/HOME on Unix)",
@@ -1080,15 +1120,170 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
     }
 
     Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "running": running,
         "stale_lock": matches!(lock, LockState::Stale),
         "pid": pid,
         "url": url,
         "started_at": started_at,
+        "embedding_provider": cfg.as_ref().and_then(|c| c.embedding.provider.clone()),
         "config_path": config_path.display().to_string(),
         "data_dir": data_dir.display().to_string(),
         "default_workspace": cfg.as_ref().and_then(|c| c.server.default_workspace.clone()),
         "workspaces": workspaces,
+    }))
+}
+
+pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Value> {
+    let config_path = resolve_config_path(cli_config)?;
+    match cmd {
+        EmbeddingCmd::Status => {
+            let cfg = load_config(&config_path)?;
+            let provider = cfg
+                .embedding
+                .provider
+                .clone()
+                .unwrap_or_else(|| "gemini".to_owned());
+            let api_key_env = provider_api_key_env(&provider);
+            Ok(json!({
+                "config_path": config_path.display().to_string(),
+                "provider": provider,
+                "model": cfg.embedding.model,
+                "api_key_env": api_key_env,
+            }))
+        }
+        EmbeddingCmd::Set(args) => {
+            let mut cfg = load_config(&config_path)?;
+            let data_dir = resolve_data_dir(Some(&cfg))?;
+            let previous_provider = cfg.embedding.provider.clone();
+            let previous_model = cfg.embedding.model.clone();
+            let new_provider = args.provider.as_str().to_owned();
+            let new_model = args
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let changed = previous_provider.as_deref() != Some(new_provider.as_str())
+                || previous_model != new_model;
+
+            cfg.embedding.provider = Some(new_provider.clone());
+            cfg.embedding.model = new_model.clone();
+            save_config(&config_path, &cfg)?;
+
+            let lock = inspect_lock(&data_dir)?;
+            let restart_required = changed && matches!(lock, LockState::Running(_));
+            let confirm_reembed_needed = changed && args.provider != ProviderArg::Zero;
+
+            Ok(json!({
+                "status": "updated",
+                "config_path": config_path.display().to_string(),
+                "previous_provider": previous_provider,
+                "provider": new_provider,
+                "previous_model": previous_model,
+                "model": new_model,
+                "api_key_env": provider_api_key_env(args.provider.as_str()),
+                "changed": changed,
+                "restart_required": restart_required,
+                "confirm_reembed_needed": confirm_reembed_needed,
+            }))
+        }
+    }
+}
+
+pub async fn cmd_uninstall(args: UninstallArgs, cli_config: Option<&Path>) -> Result<Value> {
+    if !args.dry_run && !args.yes {
+        bail!(
+            "refusing to uninstall without `--yes` (run with `--dry-run` to preview what will be removed and preserved)"
+        );
+    }
+
+    let config_path = resolve_config_path(cli_config)?;
+    let cfg = config_path
+        .exists()
+        .then(|| load_config(&config_path))
+        .transpose()?;
+    let data_dir = resolve_data_dir(cfg.as_ref())?;
+
+    let mut workspace_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(c) = cfg.as_ref() {
+        for ws in c.workspaces.values() {
+            if let Some(sync) = ws.sync.as_ref()
+                && sync
+                    .kind
+                    .as_deref()
+                    .is_none_or(|k| k.eq_ignore_ascii_case("local_folder"))
+                && let Some(raw_path) = sync.path.as_deref()
+            {
+                let expanded = expand_tilde(raw_path);
+                if !workspace_dirs.contains(&expanded) {
+                    workspace_dirs.push(expanded);
+                }
+            }
+        }
+    }
+
+    let mut removed: Vec<String> = Vec::new();
+    let mut preserved: Vec<String> = Vec::new();
+
+    if data_dir.exists() {
+        removed.push(data_dir.display().to_string());
+    }
+    if config_path.exists() {
+        removed.push(config_path.display().to_string());
+    }
+    for ws_dir in &workspace_dirs {
+        if ws_dir.exists() {
+            if args.remove_workspaces {
+                removed.push(ws_dir.display().to_string());
+            } else {
+                preserved.push(ws_dir.display().to_string());
+            }
+        }
+    }
+
+    if args.dry_run {
+        return Ok(json!({
+            "status": "dry_run",
+            "dry_run": true,
+            "stopped_daemon": false,
+            "removed": removed,
+            "preserved": preserved,
+        }));
+    }
+
+    let was_running = matches!(inspect_lock(&data_dir)?, LockState::Running(_));
+    let stopped_daemon = if was_running {
+        let down = cmd_down(DownArgs { force: false }, cli_config).await?;
+        down["was_running"].as_bool().unwrap_or(false)
+    } else {
+        false
+    };
+
+    if data_dir.exists() {
+        std::fs::remove_dir_all(&data_dir)
+            .with_context(|| format!("remove data dir {}", data_dir.display()))?;
+    }
+    if config_path.exists() {
+        std::fs::remove_file(&config_path)
+            .with_context(|| format!("remove config {}", config_path.display()))?;
+    }
+    if args.remove_workspaces {
+        for ws_dir in &workspace_dirs {
+            if ws_dir.exists() {
+                std::fs::remove_dir_all(ws_dir)
+                    .with_context(|| format!("remove workspace dir {}", ws_dir.display()))?;
+            }
+        }
+    }
+
+    Ok(json!({
+        "status": "uninstalled",
+        "dry_run": false,
+        "stopped_daemon": stopped_daemon,
+        "removed": removed,
+        "preserved": preserved,
     }))
 }
 

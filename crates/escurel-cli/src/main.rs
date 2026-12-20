@@ -73,7 +73,7 @@ struct Cli {
 enum CliCommand {
     /// Run an MCP JSON-RPC 2.0 stdio bridge over stdin/stdout (for Claude Desktop, Claude Code, etc.).
     Mcp(mcp_stdio::McpArgs),
-    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `vscode`).
+    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `codex`, `vscode`).
     #[command(subcommand)]
     Connect(connect::ConnectCmd),
     /// Core CLI commands.
@@ -94,6 +94,11 @@ enum Command {
     Down(local::DownArgs),
     /// Show local daemon and per-workspace status.
     Status,
+    /// Manage the configured embedding provider (`status | set`).
+    #[command(subcommand)]
+    Embedding(local::EmbeddingCmd),
+    /// Remove local Escurel configuration and runtime data (preserves workspace folders by default).
+    Uninstall(local::UninstallArgs),
     /// Run local environment and workspace diagnostics.
     Doctor(local::DoctorArgs),
     /// Create a timestamped `.tar.gz` backup of canonical workspace files (`markdown/`, `blobs/`, `config.toml`).
@@ -234,6 +239,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Status => {
             let value = local::cmd_status(config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Embedding(cmd) => {
+            let value = local::cmd_embedding(cmd, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Uninstall(args) => {
+            let value = local::cmd_uninstall(args, config_path).await?;
             output::emit(&value, fmt)?;
             return Ok(());
         }

@@ -4638,7 +4638,7 @@ impl EscurelConfig {
             let fs_store = if ws.sync_kind.as_deref() == Some("local_folder")
                 && let Some(sync_path) = ws.sync_path.as_ref()
             {
-                FsStore::new_direct(sync_path.clone())
+                FsStore::new_direct_with_internal(sync_path.clone(), ws_dir.join("internal"))
             } else {
                 FsStore::new(ws_dir.clone())
             };

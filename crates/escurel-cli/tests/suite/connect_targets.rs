@@ -827,3 +827,170 @@ fn connect_preserves_0600_permissions_follows_symlinks_skips_noop_and_keeps_orig
         assert_eq!(target_mode, 0o600);
     }
 }
+
+#[test]
+fn connect_codex_writes_toml_entry_and_preserves_existing_keys() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let codex_cfg = env.root.path().join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let original_toml = r#"model = "o3"
+approval_policy = "on-request"
+
+[projects."/tmp/demo"]
+trust_level = "trusted"
+
+[mcp_servers.other]
+command = "npx"
+args = ["-y", "other-mcp"]
+"#;
+    std::fs::write(&codex_cfg, original_toml).unwrap();
+
+    let res = env.run_json(&[
+        "connect",
+        "codex",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--config-path",
+        codex_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(res["status"], "connected");
+    assert_eq!(res["target"], "codex");
+    assert_eq!(res["server_name"], "escurel-personal");
+    assert_eq!(res["workspace"], "personal");
+    assert_eq!(res["profile"], "personal");
+
+    // `.bak` preserves original content byte-for-byte.
+    let bak_path = PathBuf::from(format!("{}.bak", codex_cfg.display()));
+    assert!(
+        bak_path.exists(),
+        "expected backup file at {}",
+        bak_path.display()
+    );
+    assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_toml);
+
+    // Merged TOML preserves existing top-level keys, tables, and other MCP servers.
+    let merged_raw = std::fs::read_to_string(&codex_cfg).unwrap();
+    let merged: toml::Value = toml::from_str(&merged_raw).expect("valid merged TOML");
+    assert_eq!(merged["model"].as_str(), Some("o3"));
+    assert_eq!(merged["approval_policy"].as_str(), Some("on-request"));
+    assert_eq!(
+        merged["projects"]["/tmp/demo"]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert_eq!(merged["mcp_servers"]["other"]["command"].as_str(), Some("npx"));
+    assert!(
+        merged["mcp_servers"]["escurel-personal"]["command"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        merged["mcp_servers"]["escurel-personal"]["args"],
+        toml::Value::Array(vec![
+            toml::Value::String("mcp".to_owned()),
+            toml::Value::String("--workspace".to_owned()),
+            toml::Value::String("personal".to_owned()),
+            toml::Value::String("--profile".to_owned()),
+            toml::Value::String("personal".to_owned()),
+        ])
+    );
+
+    // Default `$CODEX_HOME/config.toml` resolution works without `--config-path`.
+    let custom_codex_home = env.root.path().join("custom-codex-home");
+    let out = Command::new(escurel_bin())
+        .args(["connect", "codex", "--workspace", "personal", "--profile", "knowledge"])
+        .current_dir(&env.project_dir)
+        .env("HOME", env.root.path())
+        .env("USERPROFILE", env.root.path())
+        .env("CODEX_HOME", &custom_codex_home)
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .env("XDG_DATA_HOME", &env.data_home)
+        .env("APPDATA", &env.config_home)
+        .env("LOCALAPPDATA", &env.data_home)
+        .env_remove("ESCUREL_SERVER")
+        .env_remove("ESCUREL_TOKEN")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_SERVER_DATA_DIR")
+        .env_remove("ESCUREL_WORKSPACE")
+        .output()
+        .expect("run connect codex with CODEX_HOME");
+    assert!(
+        out.status.success(),
+        "connect codex with CODEX_HOME failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let home_cfg = custom_codex_home.join("config.toml");
+    assert!(home_cfg.is_file());
+    let home_toml: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&home_cfg).unwrap()).unwrap();
+    assert_eq!(
+        home_toml["mcp_servers"]["escurel-personal"]["args"][4].as_str(),
+        Some("knowledge")
+    );
+}
+
+#[test]
+fn connect_codex_dry_run_does_not_write() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let codex_cfg = env.root.path().join("codex-dry").join("config.toml");
+    let dry = env.run_json(&[
+        "connect",
+        "codex",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--config-path",
+        codex_cfg.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(dry["status"], "dry_run");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["target"], "codex");
+    assert_eq!(dry["server_name"], "escurel-personal");
+    assert!(!codex_cfg.exists(), "--dry-run must not create config.toml");
+    assert!(
+        !PathBuf::from(format!("{}.bak", codex_cfg.display())).exists(),
+        "--dry-run must not create backup file"
+    );
+
+    // Also confirm existing config.toml is untouched on --dry-run.
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let original = "model = \"o3\"\n";
+    std::fs::write(&codex_cfg, original).unwrap();
+    let dry2 = env.run_json(&[
+        "connect",
+        "codex",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--config-path",
+        codex_cfg.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(dry2["dry_run"], true);
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), original);
+    assert!(!PathBuf::from(format!("{}.bak", codex_cfg.display())).exists());
+}

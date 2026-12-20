@@ -778,6 +778,8 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         | Command::Up(_)
         | Command::Down(_)
         | Command::Status
+        | Command::Embedding(_)
+        | Command::Uninstall(_)
         | Command::Doctor(_)
         | Command::Backup(_)
         | Command::Restore(_)

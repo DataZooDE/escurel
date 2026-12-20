@@ -146,7 +146,7 @@ pub fn read_json_object(path: &Path, allow_jsonc: bool) -> Result<(Map<String, V
 
 /// Follow symlink targets when `path` is a symlink so chezmoi/stow symlinks
 /// stay intact across atomic replacement.
-fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_write_target(path: &Path) -> Result<PathBuf> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             if path.exists() {

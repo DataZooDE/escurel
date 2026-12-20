@@ -371,16 +371,41 @@ fn local_init_defaults_to_visible_escurel_dir_and_seeds_skills_without_internals
 
     let skills_dir = expected_personal.join("markdown").join("skills");
     let seeded_skills = sorted_dir_entries(&skills_dir);
-    for expected_skill in [
-        "decision.md",
-        "document.md",
-        "note.md",
-        "person.md",
-        "project.md",
-    ] {
+    assert_eq!(
+        seeded_skills,
+        vec![
+            "decision.md",
+            "document.md",
+            "note.md",
+            "person.md",
+            "project.md",
+        ],
+        "visible skills/ must contain ONLY the 5 personal-kb skills (no escurel*.md meta-skills)"
+    );
+    assert!(
+        seeded_skills.iter().all(|s| !s.starts_with("escurel")),
+        "no internal escurel*.md files may appear in visible skills/: {seeded_skills:?}"
+    );
+    // Built-in meta-skills still live inside OS app data and remain visible via list_skills.
+    let internal_skills_dir = cli
+        .data_dir()
+        .join("workspaces/personal/internal/markdown/skills");
+    assert!(
+        internal_skills_dir.join("escurel.md").is_file(),
+        "expected built-in escurel.md meta-skill in {}",
+        internal_skills_dir.display()
+    );
+    let listed_skills = cli.run_json(&["skill", "list"]);
+    let skill_ids: Vec<&str> = listed_skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    for expected_id in ["decision", "document", "note", "person", "project", "escurel"] {
         assert!(
-            seeded_skills.iter().any(|s| s == expected_skill),
-            "starter-pack skill `{expected_skill}` missing from visible workspace folder: {seeded_skills:?}"
+            skill_ids.contains(&expected_id),
+            "skill list missing `{expected_id}`: {skill_ids:?}"
         );
     }
     assert_eq!(
@@ -734,4 +759,152 @@ Initial offline BM25 rationale.
         "restored canonical file not searchable after up: {search_after}"
     );
     let _ = cli.run_json(&["down"]);
+}
+
+#[test]
+fn uninstall_dry_run_preserves_everything_yes_preserves_workspaces_and_remove_workspaces_cleans_all() {
+    let cli = IsolatedCli::new();
+    let visible_personal = cli._root.path().join("Escurel").join("personal");
+
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let marker_file = visible_personal.join("markdown/my-note.md");
+    std::fs::write(&marker_file, "keep my notes").unwrap();
+
+    // 1. Neither --dry-run nor --yes must fail clearly without touching anything.
+    let refused = cli.cmd(&["uninstall"]);
+    assert!(
+        !refused.status.success(),
+        "uninstall without --dry-run or --yes must refuse"
+    );
+    assert!(cli.config_path().exists());
+    assert!(cli.data_dir().exists());
+    assert!(marker_file.exists());
+
+    // 2. --dry-run reports removed & preserved paths and touches nothing.
+    let dry = cli.run_json(&["uninstall", "--dry-run"]);
+    assert_eq!(dry["status"], "dry_run");
+    assert_eq!(dry["dry_run"], true);
+    assert!(cli.config_path().exists());
+    assert!(cli.data_dir().exists());
+    assert!(marker_file.exists());
+    assert!(
+        dry["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(cli.config_path().to_str().unwrap()))
+    );
+    assert!(
+        dry["preserved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(visible_personal.to_str().unwrap()))
+    );
+
+    // 3. Start daemon, then `escurel uninstall --yes`: stops daemon, removes config + data_dir, preserves ~/Escurel/personal/.
+    cli.run_json(&["up"]);
+    let uninstalled = cli.run_json(&["uninstall", "--yes"]);
+    assert_eq!(uninstalled["status"], "uninstalled");
+    assert_eq!(uninstalled["stopped_daemon"], true);
+    assert!(!cli.config_path().exists(), "config.toml must be removed");
+    assert!(!cli.data_dir().exists(), "data_dir must be removed");
+    assert!(
+        marker_file.is_file(),
+        "uninstall --yes must NEVER delete ~/Escurel/personal/ unless --remove-workspaces is passed"
+    );
+
+    // 4. Re-init and verify `escurel uninstall --yes --remove-workspaces` removes both.
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let removed_all = cli.run_json(&["uninstall", "--yes", "--remove-workspaces"]);
+    assert_eq!(removed_all["status"], "uninstalled");
+    assert!(!cli.config_path().exists());
+    assert!(!cli.data_dir().exists());
+    assert!(
+        !visible_personal.exists(),
+        "--remove-workspaces must remove configured local_folder workspace dir"
+    );
+}
+
+#[test]
+fn embedding_set_status_and_status_json_fields() {
+    let cli = IsolatedCli::new();
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+
+    // `escurel status` includes `version` and `embedding_provider`.
+    let status0 = cli.run_json(&["status"]);
+    assert_eq!(status0["embedding_provider"], "zero");
+    assert!(
+        status0["version"]
+            .as_str()
+            .is_some_and(|v| !v.trim().is_empty()),
+        "status JSON must include non-empty version: {status0}"
+    );
+
+    // `escurel embedding status` reflects current config.toml.
+    let emb0 = cli.run_json(&["embedding", "status"]);
+    assert_eq!(emb0["provider"], "zero");
+    assert!(emb0["model"].is_null());
+
+    // `escurel embedding set --provider gemini --model text-embedding-004` updates config.toml atomically.
+    let updated = cli.run_json(&[
+        "embedding",
+        "set",
+        "--provider",
+        "gemini",
+        "--model",
+        "text-embedding-004",
+    ]);
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["previous_provider"], "zero");
+    assert_eq!(updated["provider"], "gemini");
+    assert_eq!(updated["model"], "text-embedding-004");
+    assert_eq!(updated["changed"], true);
+    assert_eq!(updated["confirm_reembed_needed"], true);
+    assert_eq!(updated["api_key_env"], "GEMINI_API_KEY");
+    assert_eq!(updated["restart_required"], false);
+
+    // `escurel embedding status` and `escurel status` reflect the change.
+    let emb1 = cli.run_json(&["embedding", "status"]);
+    assert_eq!(emb1["provider"], "gemini");
+    assert_eq!(emb1["model"], "text-embedding-004");
+
+    let status1 = cli.run_json(&["status"]);
+    assert_eq!(status1["embedding_provider"], "gemini");
+
+    // Switching back to `zero` clears model when omitted and needs no confirm_reembed.
+    let back = cli.run_json(&["embedding", "set", "--provider", "zero"]);
+    assert_eq!(back["provider"], "zero");
+    assert!(back["model"].is_null());
+    assert_eq!(back["confirm_reembed_needed"], false);
 }
