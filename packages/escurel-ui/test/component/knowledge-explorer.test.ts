@@ -1,0 +1,244 @@
+import { expect, fixture, html } from '@open-wc/testing';
+import type { EscurelTransport } from '../../src/transport/types';
+import {
+  DATAZOO_DRAFTS,
+  DATAZOO_INSTANCES,
+  DATAZOO_NEIGHBOURS,
+  DATAZOO_PAGES,
+  DATAZOO_RESOLVE,
+  DATAZOO_SEARCH_HITS,
+  DATAZOO_SKILLS,
+  DATAZOO_TOOLS,
+  DATAZOO_WHOAMI,
+} from '../fixtures/datazoo';
+import '../../src/components/knowledge-explorer/knowledge-explorer';
+import type { EscurelKnowledgeExplorer } from '../../src/components/knowledge-explorer/knowledge-explorer';
+
+function createFakeTransport(opts: { includeDrafts?: boolean } = {}): EscurelTransport & {
+  calls: Array<{ method: string; args: unknown[] }>;
+} {
+  const includeDrafts = opts.includeDrafts ?? true;
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const drafts = [...DATAZOO_DRAFTS];
+
+  return {
+    calls,
+    async whoami() {
+      calls.push({ method: 'whoami', args: [] });
+      return DATAZOO_WHOAMI;
+    },
+    async listTools() {
+      calls.push({ method: 'listTools', args: [] });
+      return includeDrafts
+        ? DATAZOO_TOOLS
+        : DATAZOO_TOOLS.filter((t) => !t.includes('draft'));
+    },
+    async listSkills() {
+      calls.push({ method: 'listSkills', args: [] });
+      return DATAZOO_SKILLS;
+    },
+    async listInstances(skillId, cursor, filter) {
+      calls.push({ method: 'listInstances', args: [skillId, cursor, filter] });
+      return { instances: DATAZOO_INSTANCES[skillId] ?? [], next_cursor: null };
+    },
+    async expand(pageId, full) {
+      calls.push({ method: 'expand', args: [pageId, full] });
+      const p = DATAZOO_PAGES[pageId];
+      if (!p) throw new Error(`Unknown page: ${pageId}`);
+      return p;
+    },
+    async search(query) {
+      calls.push({ method: 'search', args: [query] });
+      return { hits: DATAZOO_SEARCH_HITS, granularity: 'block' };
+    },
+    async resolve(wikilink) {
+      calls.push({ method: 'resolve', args: [wikilink] });
+      const found = DATAZOO_RESOLVE[wikilink];
+      if (!found || !found.page_id) {
+        return {
+          parsed: { skill: null, id: null, anchor: null, version: null, alias: null },
+          page: null,
+          exists: false,
+        };
+      }
+      const page = DATAZOO_PAGES[found.page_id]?.page ?? null;
+      return { parsed: found.parsed, page, exists: Boolean(page) };
+    },
+    async neighbours(pageId, direction) {
+      calls.push({ method: 'neighbours', args: [pageId, direction] });
+      const n = DATAZOO_NEIGHBOURS[pageId] ?? { inbound: [], outbound: [] };
+      return { page_id: pageId, inbound: n.inbound, outbound: n.outbound };
+    },
+    async updatePage(pageId, content, baseSha256, autonomy) {
+      calls.push({ method: 'updatePage', args: [pageId, content, baseSha256, autonomy] });
+      return { ok: true, issues: [], new_version: 'v2' };
+    },
+    async deletePage(pageId) {
+      calls.push({ method: 'deletePage', args: [pageId] });
+      return { ok: true };
+    },
+    async listDrafts() {
+      calls.push({ method: 'listDrafts', args: [] });
+      return drafts;
+    },
+    async getDraft(draftId) {
+      calls.push({ method: 'getDraft', args: [draftId] });
+      const d = drafts.find((x) => x.draft_id === draftId);
+      if (!d) throw new Error(`Unknown draft: ${draftId}`);
+      return d;
+    },
+    async promoteDraft(draftId) {
+      calls.push({ method: 'promoteDraft', args: [draftId] });
+      return { ok: true, new_version: 'v3' };
+    },
+    async discardDraft(draftId) {
+      calls.push({ method: 'discardDraft', args: [draftId] });
+      return { ok: true };
+    },
+  };
+}
+
+describe('<escurel-knowledge-explorer>', () => {
+  it('renders 3 panes, loads skills tree + pending drafts when capability-gated', async () => {
+    const transport = createFakeTransport({ includeDrafts: true });
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.pane-catalogue')).to.exist;
+    expect(el.shadowRoot?.querySelector('.pane-document')).to.exist;
+    expect(el.shadowRoot?.querySelector('.pane-context')).to.exist;
+
+    // Skills rendered in catalogue
+    const text = el.shadowRoot?.textContent ?? '';
+    expect(text).to.include('Supplier Risk & Vendor SLA');
+    expect(text).to.include('S&OP Forecasting');
+    expect(text).to.include('CRM Accounts');
+    expect(text).to.include('Pending Drafts');
+    expect(el.shadowRoot?.querySelector('escurel-overview')).to.exist;
+  });
+
+  it('hides Pending Drafts section when list_drafts is absent from tools/list', async () => {
+    const transport = createFakeTransport({ includeDrafts: false });
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('Pending Drafts');
+    expect(transport.calls.some((c) => c.method === 'listDrafts')).to.be.false;
+  });
+
+  it('searches via transport.search and opens selected instance with neighbours context', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
+
+    const searchInput = el.shadowRoot?.querySelector<HTMLInputElement>('.search-input');
+    expect(searchInput).to.exist;
+    searchInput!.value = 'Gothenburg';
+    searchInput!.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(transport.calls.some((c) => c.method === 'search' && c.args[0] === 'Gothenburg')).to.be.true;
+    const hitBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.search-hit');
+    expect(hitBtn).to.exist;
+    hitBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('escurel-page-as-ui')).to.exist;
+    expect(el.shadowRoot?.querySelector('escurel-details')).to.exist;
+    expect(transport.calls.some((c) => c.method === 'neighbours')).to.be.true;
+    const contextText = el.shadowRoot?.querySelector('.pane-context')?.textContent ?? '';
+    expect(contextText).to.include('Q1 2027 EMEA Demand Plan');
+  });
+
+  it('toggles Raw Markdown editor and saves with CAS base_sha256', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const toggleBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.toggle-raw');
+    expect(toggleBtn).to.exist;
+    toggleBtn!.click();
+    await el.updateComplete;
+
+    const editor = el.shadowRoot?.querySelector<HTMLTextAreaElement>('.raw-editor');
+    expect(editor).to.exist;
+    editor!.value = '# Nordic Freight Updated';
+    editor!.dispatchEvent(new Event('input'));
+    await el.updateComplete;
+
+    const saveBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.save-raw');
+    expect(saveBtn).to.exist;
+    saveBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const updateCall = transport.calls.find((c) => c.method === 'updatePage');
+    expect(updateCall).to.exist;
+    expect(updateCall!.args[0]).to.equal('instances/vendor/nordic-freight');
+    expect(updateCall!.args[1]).to.equal('# Nordic Freight Updated');
+    expect(updateCall!.args[2]).to.equal('sha256-nordic-v1');
+  });
+
+  it('opens held-for-review draft with Approve & Discard actions', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const draftBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-item');
+    expect(draftBtn).to.exist;
+    draftBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('escurel-review-preview')).to.exist;
+    const approveBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
+    expect(approveBtn).to.exist;
+    approveBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(transport.calls.some((c) => c.method === 'promoteDraft' && c.args[0] === 'draft-nordic-sla-01')).to.be.true;
+  });
+
+  it('navigates wikilinks via transport.resolve', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    await el.openWikilink('[[sop-plan::q1-2027-emea]]');
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(transport.calls.some((c) => c.method === 'resolve' && c.args[0] === '[[sop-plan::q1-2027-emea]]')).to.be.true;
+    expect(el.activePageId).to.equal('instances/sop-plan/q1-2027-emea');
+  });
+});

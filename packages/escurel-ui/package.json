@@ -1,0 +1,86 @@
+{
+  "name": "@escurel/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./theme": {
+      "types": "./src/theme/theme.css.ts",
+      "default": "./src/theme/theme.css.ts"
+    },
+    "./theme/nidorel-light": {
+      "types": "./src/theme/nidorel-light.css.ts",
+      "default": "./src/theme/nidorel-light.css.ts"
+    },
+    "./shared/*": {
+      "types": "./src/shared/*.ts",
+      "default": "./src/shared/*.ts"
+    },
+    "./transport": {
+      "types": "./src/transport/index.ts",
+      "default": "./src/transport/index.ts"
+    },
+    "./components/*": {
+      "types": "./src/components/*.ts",
+      "default": "./src/components/*.ts"
+    },
+    "./components/shared/*": {
+      "types": "./src/components/shared/*.ts",
+      "default": "./src/components/shared/*.ts"
+    },
+    "./components/page-as-ui/*": {
+      "types": "./src/components/page-as-ui/*.ts",
+      "default": "./src/components/page-as-ui/*.ts"
+    },
+    "./components/skill-page/*": {
+      "types": "./src/components/skill-page/*.ts",
+      "default": "./src/components/skill-page/*.ts"
+    },
+    "./components/overview/*": {
+      "types": "./src/components/overview/*.ts",
+      "default": "./src/components/overview/*.ts"
+    },
+    "./components/details/*": {
+      "types": "./src/components/details/*.ts",
+      "default": "./src/components/details/*.ts"
+    },
+    "./components/review-preview/*": {
+      "types": "./src/components/review-preview/*.ts",
+      "default": "./src/components/review-preview/*.ts"
+    },
+    "./components/knowledge-explorer/*": {
+      "types": "./src/components/knowledge-explorer/*.ts",
+      "default": "./src/components/knowledge-explorer/*.ts"
+    }
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "node esbuild.mjs --production",
+    "typecheck": "tsc -p tsconfig.json",
+    "test:unit": "vitest run",
+    "test:component": "web-test-runner",
+    "test": "npm run typecheck && npm run test:unit && npm run test:component"
+  },
+  "dependencies": {
+    "lit": "^3.2.0"
+  },
+  "devDependencies": {
+    "@open-wc/testing": "^4.0.0",
+    "@types/mocha": "^10.0.9",
+    "@types/node": "^22.7.0",
+    "@web/dev-server-esbuild": "^1.0.3",
+    "@web/test-runner": "^0.19.0",
+    "@web/test-runner-playwright": "^0.11.0",
+    "esbuild": "^0.24.0",
+    "mocha": "^10.7.3",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
