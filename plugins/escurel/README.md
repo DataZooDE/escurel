@@ -37,7 +37,7 @@ Both clients share the same plugin payload under `plugins/escurel/` (referenced 
 | `hooks/hooks.json` | `SessionStart` pre-warm hook invoking `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" --prewarm` |
 | `skills/` | 6 plugin skills loaded automatically when your task matches: `escurel-setup`, `escurel-knowledge`, `escurel-ingest`, `escurel-modeling`, `escurel-sync`, `escurel-operate` |
 | `commands/` | `/escurel:setup`, `/escurel:remember`, `/escurel:recall`, `/escurel:ingest`, `/escurel:sync-check`, `/escurel:diagnose` |
-| `.mcp.json` | Dual-mode stdio MCP entry running `${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher` with `["mcp", "--profile", "${ESCUREL_MCP_TOOL_PROFILE:-personal}", "--autostart", "--auto-init"]` |
+| `.mcp.json` | Dual-mode stdio MCP entry running `${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher` with `["mcp", "--autostart", "--auto-init"]` (`ESCUREL_MCP_TOOL_PROFILE` is read natively by `escurel mcp`, defaulting to `personal`) |
 
 ## Self-bootstrapping (`escurel-launcher` & `SHA256SUMS`)
 
@@ -59,7 +59,8 @@ Neither plugin requires Homebrew, WinGet, or Docker ahead of time:
       `linux-arm64`, or `windows-amd64`), verifies SHA-256 strictly before extraction, caches under
       `<data_dir>/escurel/bin/<version>/`, and updates `current`.
 3. **Workspace auto-init & daemon autostart:** `.mcp.json` invokes `escurel-launcher` with
-   `mcp --profile ${ESCUREL_MCP_TOOL_PROFILE:-personal} --autostart --auto-init`, initializing
+   `mcp --autostart --auto-init` (reading `ESCUREL_MCP_TOOL_PROFILE` natively from the environment,
+   defaulting to `personal`), initializing
    `~/Escurel/personal/` (`markdown/` + `blobs/` only) while keeping `config.toml`, your `0600`
    bearer token, `server.lock`, and `escurel.duckdb` strictly in OS app data, and starting the
    local daemon on demand.
@@ -92,6 +93,16 @@ After installing, tell Claude Code or Codex **"Set up Escurel for me"** or run `
   claude mcp add --transport http escurel https://<gateway>/mcp \
     --header "Authorization: Bearer $ESCUREL_TOKEN"
   ```
+
+## Troubleshooting upgrades & cached binaries
+
+If you installed or upgraded `escurel` via Homebrew after the plugin already cached a binary in OS
+app data, the launcher prefers its cached `<data_dir>/escurel/bin/current/escurel` first:
+
+- Set `ESCUREL_BIN=/opt/homebrew/bin/escurel` (or the path returned by `command -v escurel`) to
+  force the plugin to execute your Homebrew binary.
+- Or run `ESCUREL_FORCE_DOWNLOAD=1 "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" --prewarm` to refresh
+  the plugin's cached release binary atomically.
 
 ## Development & verification
 

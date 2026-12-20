@@ -80,6 +80,14 @@ http_get() {
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$out" "$url"
     elif command -v wget >/dev/null 2>&1; then
+        if [ -z "${https_proxy:-}" ] && [ -n "${HTTPS_PROXY:-}" ]; then
+            https_proxy="$HTTPS_PROXY"
+            export https_proxy
+        fi
+        if [ -z "${http_proxy:-}" ] && [ -n "${HTTP_PROXY:-}" ]; then
+            http_proxy="$HTTP_PROXY"
+            export http_proxy
+        fi
         wget -qO "$out" "$url"
     else
         die "neither curl nor wget is installed"

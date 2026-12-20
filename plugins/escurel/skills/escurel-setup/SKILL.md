@@ -80,6 +80,8 @@ Detect installed clients and offer to connect them to the same workspace:
 
 All `connect` subcommands support `--dry-run` and default to the `< 8 KB` 10-tool `personal` MCP profile (`--profile knowledge`, `agent`, or `full` to widen).
 
+After wiring Claude Desktop (via `escurel.mcpb` or `escurel connect claude-desktop`), always remind the user to **quit and reopen Claude Desktop** so it reloads `claude_desktop_config.json` and exposes the Escurel tools.
+
 ### Step 3 — Verify daemon health & run a sample ingest
 
 ```sh
@@ -97,6 +99,14 @@ escurel search "<query from sample>" --k 5 --format table
 ```
 
 Confirm that `~/Escurel/personal/` contains only `markdown/` and `blobs/`, while `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` remain in OS app data.
+
+### Starter prompts to try right away
+
+Share these 3 copyable starter prompts once setup succeeds:
+
+1. `"Save a decision note about why we chose local-first Markdown for our notes."`
+2. `"Search my Escurel knowledge base for decisions made this week."`
+3. `"Ingest ./notes/ into my personal workspace and summarize the key themes."`
 
 ## Embedding presets & API keys
 

@@ -110,8 +110,6 @@ try:
     )
     expected_args = [
         "mcp",
-        "--profile",
-        "${ESCUREL_MCP_TOOL_PROFILE:-personal}",
         "--autostart",
         "--auto-init",
     ]
@@ -256,6 +254,8 @@ for sd in setup_docs:
         missing = [t for t in required_terms if t not in txt]
         assert not missing, f"missing 3-step setup terms: {missing}"
         assert re.search(r"ingest", txt, re.IGNORECASE), "must cover sample ingest check"
+        assert re.search(r"quit and reopen claude desktop", txt, re.IGNORECASE), "must remind users to quit and reopen Claude Desktop"
+        assert re.search(r"starter prompts", txt, re.IGNORECASE), "must include copyable starter prompts"
         assert "scoop install escurel" not in txt, "must not retain stale Scoop-only install instruction"
         ok(f"3-step setup check & no stale Scoop-only instructions: {sd.relative_to(root)}")
     except Exception as e:
@@ -931,6 +931,61 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             ok("escurel-launcher (k) supports macos-amd64 and linux-arm64 platform detection")
         except Exception as e:
             fail(f"escurel-launcher (k): {e}")
+
+        # (l) wget fallback forwards uppercase HTTPS_PROXY / HTTP_PROXY when lowercase unset
+        try:
+            wget_shim_dir = td_path / "wget-only-bin"
+            wget_shim_dir.mkdir()
+            for tool in ("uname", "awk", "grep", "sed", "tr", "mkdir", "mktemp", "rm", "mv", "ln", "chmod", "tar", "gzip", "sha256sum", "shasum", "openssl"):
+                found = shutil.which(tool)
+                if found:
+                    (wget_shim_dir / tool).symlink_to(found)
+            proxy_log = td_path / "wget-proxy.log"
+            wget_shim = wget_shim_dir / "wget"
+            real_python = sys.executable
+            wget_shim.write_text(
+                "#!/bin/sh\n"
+                f'printf "http=%s|https=%s\\n" "${{http_proxy:-}}" "${{https_proxy:-}}" >> "{proxy_log}"\n'
+                f'out=""\n'
+                'prev=""\n'
+                'for a in "$@"; do\n'
+                '  if [ "$prev" = "-qO" ]; then out="$a"; prev=""; continue; fi\n'
+                '  prev="$a"\n'
+                'done\n'
+                f'url="$prev"\n'
+                f'exec "{real_python}" -c "import sys, urllib.request; op = urllib.request.build_opener(urllib.request.ProxyHandler({{}})); open(sys.argv[2], \\"wb\\").write(op.open(sys.argv[1]).read())" "$url" "$out"\n',
+                encoding="utf-8",
+            )
+            wget_shim.chmod(0o755)
+            wg_home = td_path / "wg-home"
+            wg_home.mkdir()
+            wg_data = td_path / "wg-data"
+            wg_server, wg_hits = start_mock_server(td_path / "releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--prewarm"],
+                    env={
+                        "PATH": str(wget_shim_dir),
+                        "HOME": str(wg_home),
+                        "XDG_DATA_HOME": str(wg_data),
+                        "HTTP_PROXY": "http://proxy-http.test:8080",
+                        "HTTPS_PROXY": "http://proxy-https.test:8443",
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{wg_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                wg_server.shutdown()
+            assert proc.returncode == 0, f"wget fallback failed: {proc.stderr!r}"
+            assert proxy_log.is_file(), "wget shim was not invoked"
+            logged = proxy_log.read_text(encoding="utf-8")
+            assert "http=http://proxy-http.test:8080|https=http://proxy-https.test:8443" in logged, f"uppercase proxies not forwarded: {logged!r}"
+            assert "/latest/download/SHA256SUMS" in wg_hits, wg_hits
+            ok("escurel-launcher (l) wget fallback forwards HTTP_PROXY/HTTPS_PROXY")
+        except Exception as e:
+            fail(f"escurel-launcher (l): {e}")
 else:
     fail("escurel-launcher e2e skipped because plugins/escurel/bin/escurel-launcher is missing or not executable")
 

@@ -84,8 +84,6 @@ codex plugin add escurel
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher",
       "args": [
         "mcp",
-        "--profile",
-        "${ESCUREL_MCP_TOOL_PROFILE:-personal}",
         "--autostart",
         "--auto-init"
       ]
