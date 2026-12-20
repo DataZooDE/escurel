@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Escurel Desktop</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="4" width="16" height="3.2" rx="1.6" fill="#F7FAFC" />
+              <rect x="4" y="10.4" width="11" height="3.2" rx="1.6" fill="#C8E8E4" />
+              <rect x="4" y="16.8" width="16" height="3.2" rx="1.6" fill="#F7FAFC" />
+              <circle cx="18.2" cy="12" r="2.3" fill="#F59E0B" />
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title">Escurel</h1>
+            <p class="brand-sub">Solo Local Mode</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="status-badge" class="badge badge-stopped">
+            <span class="badge-dot"></span>Loading...
+          </span>
+          <span id="mode-badge" class="badge badge-mode hidden">fts_only</span>
+          <span id="conflict-badge" class="badge badge-warning hidden">0 conflicts</span>
+          <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary hidden">
+            Start daemon
+          </button>
+          <button id="refresh-btn" type="button" class="btn btn-sm">Refresh</button>
+        </div>
+      </header>
+
+      <div id="banner-slot"></div>
+
+      <!-- Missing CLI view -->
+      <section id="missing-cli-view" class="card hidden">
+        <h2 class="card-title">Escurel CLI not found</h2>
+        <p id="missing-cli-detail" class="card-desc"></p>
+      </section>
+
+      <!-- 3-step guided setup wizard (shown when uninitialized) -->
+      <section id="wizard-view" class="hidden">
+        <div class="stepper">
+          <div id="step-pill-1" class="step-pill active">1. Workspace folder</div>
+          <div id="step-pill-2" class="step-pill">2. Seed personal-kb</div>
+          <div id="step-pill-3" class="step-pill">3. Connect AI clients</div>
+        </div>
+
+        <div id="wizard-step-1" class="card">
+          <h2 class="card-title">Choose your visible Markdown folder</h2>
+          <p class="card-desc">
+            Plain Markdown and <code>blobs/</code> stay here. Runtime state, DuckDB indexes, and
+            tokens stay in OS app data.
+          </p>
+          <div id="wizard-folder-list" class="folder-list"></div>
+          <div class="field">
+            <label for="wizard-custom-folder">Or enter a custom folder path</label>
+            <input
+              id="wizard-custom-folder"
+              type="text"
+              class="input"
+              placeholder="/path/to/Escurel/personal"
+            />
+          </div>
+          <div class="wizard-footer">
+            <span></span>
+            <button id="wizard-next-1" type="button" class="btn btn-primary">Next</button>
+          </div>
+        </div>
+
+        <div id="wizard-step-2" class="card hidden">
+          <h2 class="card-title">Name your workspace &amp; starter pack</h2>
+          <p class="card-desc">
+            Initializes local config, a <code>0600</code> bearer token, and starts the local
+            loopback daemon.
+          </p>
+          <div class="field">
+            <label for="wizard-workspace-input">Workspace name</label>
+            <input id="wizard-workspace-input" type="text" class="input" value="personal" />
+          </div>
+          <div class="field">
+            <label for="wizard-pack-select">Starter pack</label>
+            <select id="wizard-pack-select" class="select">
+              <option value="personal-kb" selected>personal-kb (notes, decisions, docs)</option>
+              <option value="project-memory">project-memory (engineering specs &amp; ADRs)</option>
+            </select>
+          </div>
+          <div class="meta-grid">
+            <div>
+              <div class="meta-label">Workspace</div>
+              <div id="wizard-summary-ws" class="meta-value">personal</div>
+            </div>
+            <div>
+              <div class="meta-label">Pack</div>
+              <div id="wizard-summary-pack" class="meta-value">personal-kb</div>
+            </div>
+            <div>
+              <div class="meta-label">Folder</div>
+              <div id="wizard-summary-path" class="meta-value">~/Escurel/personal</div>
+            </div>
+          </div>
+          <div class="wizard-footer">
+            <button id="wizard-back-2" type="button" class="btn">Back</button>
+            <button id="wizard-init-btn" type="button" class="btn btn-primary">
+              Initialize &amp; Start Daemon
+            </button>
+          </div>
+        </div>
+
+        <div id="wizard-step-3" class="card hidden">
+          <h2 class="card-title">Connect your AI clients (optional)</h2>
+          <p class="card-desc">
+            Wire local MCP access in one click. You can also connect or reconnect clients later.
+          </p>
+          <div id="wizard-connectors" class="connector-grid"></div>
+          <div class="wizard-footer">
+            <span></span>
+            <button id="wizard-finish-btn" type="button" class="btn btn-primary">
+              Go to Dashboard
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Initialized dashboard -->
+      <section id="dashboard-view" class="hidden">
+        <div id="conflict-banner" class="banner banner-warning hidden"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Active Workspace</h2>
+              <p class="card-desc">Switch workspaces on /w/&lt;name&gt;/mcp or open your Markdown folder.</p>
+            </div>
+          </div>
+          <div class="ws-row">
+            <select id="workspace-select" class="select" aria-label="Active workspace"></select>
+            <div id="workspace-folder-path" class="path-pill">—</div>
+            <button id="open-folder-btn" type="button" class="btn btn-sm">Open Folder</button>
+          </div>
+          <div class="meta-grid">
+            <div>
+              <div class="meta-label">Listen URL</div>
+              <div id="meta-url" class="meta-value">—</div>
+            </div>
+            <div>
+              <div class="meta-label">Starter Pack</div>
+              <div id="meta-pack" class="meta-value">—</div>
+            </div>
+            <div>
+              <div class="meta-label">Daemon PID</div>
+              <div id="meta-pid" class="meta-value">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">AI Client Connectors</h2>
+              <p class="card-desc">Configure Claude Desktop, Claude Code, Codex, and VS Code without editing JSON.</p>
+            </div>
+          </div>
+          <div id="dashboard-connectors" class="connector-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Operations &amp; Autostart</h2>
+              <p class="card-desc">Run diagnostics, create a canonical backup, or launch Escurel at login.</p>
+            </div>
+          </div>
+          <div class="ops-row">
+            <div class="ops-buttons">
+              <button id="doctor-btn" type="button" class="btn btn-sm">Run Doctor</button>
+              <button id="backup-btn" type="button" class="btn btn-sm">Create Backup</button>
+            </div>
+            <label class="toggle-label">
+              <input id="autostart-toggle" type="checkbox" />
+              <span>Launch at login</span>
+            </label>
+          </div>
+          <pre id="output-panel" class="output-panel hidden"></pre>
+        </div>
+      </section>
+
+      <footer class="footer-note">
+        <span id="footer-bin">Escurel Desktop</span>
+      </footer>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

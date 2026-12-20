@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "escurel-desktop"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "BUSL-1.1"
+authors = ["DataZoo GmbH <hello@data-zoo.de>"]
+description = "Native menu-bar and system-tray companion for Escurel Solo Local Mode"
+
+[lib]
+name = "escurel_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "escurel-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-opener = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
