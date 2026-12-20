@@ -41,8 +41,8 @@ function createFakeTransport(opts: { includeDrafts?: boolean } = {}): EscurelTra
       calls.push({ method: 'listInstances', args: [skillId, cursor, filter] });
       return { instances: DATAZOO_INSTANCES[skillId] ?? [], next_cursor: null };
     },
-    async expand(pageId, full) {
-      calls.push({ method: 'expand', args: [pageId, full] });
+    async expand(pageId, full, raw) {
+      calls.push({ method: 'expand', args: [pageId, full, raw] });
       const p = DATAZOO_PAGES[pageId];
       if (!p) throw new Error(`Unknown page: ${pageId}`);
       return p;
@@ -119,6 +119,10 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(text).to.include('CRM Accounts');
     expect(text).to.include('Pending Drafts');
     expect(el.shadowRoot?.querySelector('escurel-overview')).to.exist;
+    expect(el.shadowRoot?.querySelector('.pane-context')?.textContent ?? '').to.not.include(
+      'Select a node in a thread',
+    );
+    expect(el.shadowRoot?.querySelector('[style]')).to.not.exist;
   });
 
   it('hides Pending Drafts section when list_drafts is absent from tools/list', async () => {
@@ -197,6 +201,38 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(updateCall!.args[0]).to.equal('instances/vendor/nordic-freight');
     expect(updateCall!.args[1]).to.equal('# Nordic Freight Updated');
     expect(updateCall!.args[2]).to.equal('sha256-nordic-v1');
+
+    // Verify expand requested raw: true initially and re-expanded after save.
+    const expandCalls = transport.calls.filter(
+      (c) => c.method === 'expand' && c.args[0] === 'instances/vendor/nordic-freight',
+    );
+    expect(expandCalls.length).to.equal(2);
+    expect(expandCalls[0]!.args[2]).to.equal(true);
+    expect(expandCalls[1]!.args[2]).to.equal(true);
+  });
+
+  it('wires show-raw event from escurel-page-as-ui into the raw editor', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const pageEl = el.shadowRoot?.querySelector('escurel-page-as-ui');
+    expect(pageEl).to.exist;
+    pageEl!.dispatchEvent(
+      new CustomEvent('escurel-message', {
+        detail: { type: 'show-raw' },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.raw-editor')).to.exist;
   });
 
   it('opens held-for-review draft with Approve & Discard actions', async () => {
@@ -213,7 +249,12 @@ describe('<escurel-knowledge-explorer>', () => {
     await new Promise((r) => setTimeout(r, 30));
     await el.updateComplete;
 
-    expect(el.shadowRoot?.querySelector('escurel-review-preview')).to.exist;
+    const reviewEl = el.shadowRoot?.querySelector('escurel-review-preview') as
+      | (HTMLElement & { view?: { sections: Array<{ id: string }> } })
+      | null;
+    expect(reviewEl).to.exist;
+    expect(reviewEl!.view?.sections.length).to.be.greaterThan(0);
+    expect(el.shadowRoot?.querySelector('[style]')).to.not.exist;
     const approveBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
     expect(approveBtn).to.exist;
     approveBtn!.click();

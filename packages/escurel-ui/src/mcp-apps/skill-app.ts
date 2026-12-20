@@ -1,7 +1,7 @@
 import '../components/skill-page/skill-page';
 import type { EscurelSkillPage } from '../components/skill-page/skill-page';
 import { buildSkillPageModel } from '../shared/skillPage';
-import type { Skill } from '../shared/types';
+import type { Instance, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
 import { unwrapMcpToolResult } from '../transport/types';
 
@@ -10,9 +10,20 @@ const transport = new McpAppTransport();
 const el = document.createElement('escurel-skill-page') as EscurelSkillPage;
 root.replaceChildren(el);
 
-function hydrateSkill(skill: Skill): void {
-  el.model = buildSkillPageModel(skill, [], []);
+function hydrateSkill(skill: Skill, instances: Instance[] = []): void {
+  el.model = buildSkillPageModel(skill, instances, []);
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+  if (!instances.length) {
+    void transport
+      .listInstances(skill.id)
+      .then((res) => {
+        if (res.instances.length) {
+          el.model = buildSkillPageModel(skill, res.instances, []);
+          transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+        }
+      })
+      .catch(() => undefined);
+  }
 }
 
 transport.onToolResult((params) => {

@@ -68,7 +68,20 @@ describe('TauriTransport', () => {
           page_id: 'instances/vendor/nordic-freight',
           content: '# Updated',
           base_sha256: 'sha256-nordic-v1',
-          autonomy: 'review',
+        },
+      },
+    });
+
+    await transport.expand('instances/vendor/nordic-freight', true, true);
+    expect(invoke).toHaveBeenCalledWith('mcp_call_cmd', {
+      workspace: 'personal',
+      method: 'tools/call',
+      params: {
+        name: 'expand',
+        arguments: {
+          page_id: 'instances/vendor/nordic-freight',
+          full: true,
+          raw: true,
         },
       },
     });
@@ -96,6 +109,76 @@ describe('TauriTransport', () => {
       workspace: 'acme-team',
       method: 'tools/list',
       params: {},
+    });
+  });
+
+  it('maps neighbours direction to in|out|both and parses real escurel-server { edges } shape', async () => {
+    const invoke = vi.fn(async () => ({
+      structuredContent: {
+        edges: [
+          {
+            src_page: 'instances/sop-plan/q1-2027-emea',
+            dst_page: 'instances/vendor/nordic-freight',
+            link_skill: 'vendor',
+            link_version: null,
+            dst_anchor: null,
+          },
+          {
+            src_page: 'instances/vendor/nordic-freight',
+            dst_page: 'instances/document/nordic-freight-sla-2026',
+            link_skill: 'document',
+            link_version: null,
+            dst_anchor: 'chunk-1',
+          },
+        ],
+      },
+    }));
+    const transport = new TauriTransport({ workspace: 'personal', invoke });
+
+    const res = await transport.neighbours('instances/vendor/nordic-freight', 'both');
+    expect(invoke).toHaveBeenCalledWith('mcp_call_cmd', {
+      workspace: 'personal',
+      method: 'tools/call',
+      params: {
+        name: 'neighbours',
+        arguments: { page_id: 'instances/vendor/nordic-freight', direction: 'both' },
+      },
+    });
+    expect(res.inbound).toEqual([
+      {
+        page_id: 'instances/sop-plan/q1-2027-emea',
+        skill: 'vendor',
+        direction: 'inbound',
+        link_type: 'wikilink',
+      },
+    ]);
+    expect(res.outbound).toEqual([
+      {
+        page_id: 'instances/document/nordic-freight-sla-2026',
+        skill: 'document',
+        direction: 'outbound',
+        link_type: 'wikilink',
+      },
+    ]);
+
+    await transport.neighbours('instances/vendor/nordic-freight', 'inbound');
+    expect(invoke).toHaveBeenCalledWith('mcp_call_cmd', {
+      workspace: 'personal',
+      method: 'tools/call',
+      params: {
+        name: 'neighbours',
+        arguments: { page_id: 'instances/vendor/nordic-freight', direction: 'in' },
+      },
+    });
+
+    await transport.neighbours('instances/vendor/nordic-freight', 'outbound');
+    expect(invoke).toHaveBeenCalledWith('mcp_call_cmd', {
+      workspace: 'personal',
+      method: 'tools/call',
+      params: {
+        name: 'neighbours',
+        arguments: { page_id: 'instances/vendor/nordic-freight', direction: 'out' },
+      },
     });
   });
 });

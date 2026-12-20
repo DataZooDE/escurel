@@ -11,6 +11,7 @@ import type {
 import {
   buildListInstancesArgs,
   normalizeNeighbours,
+  toServerNeighbourDirection,
   type DeletePageResponse,
   type DiscardDraftResponse,
   type EscurelTransport,
@@ -117,9 +118,10 @@ export class VsCodeTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean): Promise<ExpandResponse> {
+  expand(pageId: string, full?: boolean, raw?: boolean): Promise<ExpandResponse> {
     const params: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) params.full = full;
+    if (raw !== undefined) params.raw = raw;
     return this.request<ExpandResponse>('expand', params);
   }
 
@@ -133,9 +135,12 @@ export class VsCodeTransport implements EscurelTransport {
 
   async neighbours(
     pageId: string,
-    direction: 'inbound' | 'outbound' | 'both' = 'both',
+    direction: 'inbound' | 'outbound' | 'both' | 'in' | 'out' = 'both',
   ): Promise<NeighboursResponse> {
-    const raw = await this.request<unknown>('neighbours', { page_id: pageId, direction });
+    const raw = await this.request<unknown>('neighbours', {
+      page_id: pageId,
+      direction: toServerNeighbourDirection(direction),
+    });
     return normalizeNeighbours(pageId, raw);
   }
 
@@ -143,15 +148,13 @@ export class VsCodeTransport implements EscurelTransport {
     pageId: string,
     content: string,
     baseSha256: string,
-    autonomy?: string,
+    _autonomy?: string,
   ): Promise<UpdatePageResponse> {
-    const params: Record<string, unknown> = {
+    return this.request<UpdatePageResponse>('update_page', {
       page_id: pageId,
       content,
       base_sha256: baseSha256,
-    };
-    if (autonomy !== undefined) params.autonomy = autonomy;
-    return this.request<UpdatePageResponse>('update_page', params);
+    });
   }
 
   deletePage(pageId: string): Promise<DeletePageResponse> {

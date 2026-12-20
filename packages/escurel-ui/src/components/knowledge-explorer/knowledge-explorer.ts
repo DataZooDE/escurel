@@ -118,6 +118,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
         background: var(--vscode-sideBar-background, #F8FAFC);
         padding: 12px;
         overflow: auto;
+        min-width: 0;
+        overflow-wrap: anywhere;
         display: flex;
         flex-direction: column;
         gap: 14px;
@@ -307,6 +309,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
         overflow: auto;
         white-space: pre-wrap;
       }
+      .loading-note {
+        padding: 16px;
+      }
     `,
   ];
 
@@ -391,7 +396,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.rawMode = false;
     try {
       const [page, neighbours] = await Promise.all([
-        t.expand(pageId, true),
+        t.expand(pageId, true, true),
         t.neighbours(pageId, 'both').catch(() => ({ page_id: pageId, inbound: [], outbound: [] })),
       ]);
       this.activePage = page;
@@ -459,9 +464,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
         page.content_sha256 ?? '',
         skill?.autonomy,
       );
-      this.statusMessage = res.held_for_review
-        ? 'Change held for review as a pending draft.'
-        : `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
+      if (res.held_for_review) {
+        this.statusMessage = 'Change held for review as a pending draft.';
+      } else {
+        const refreshed = await t.expand(page.page.page_id, true, true);
+        this.activePage = refreshed;
+        const skillId = refreshed.page?.skill ?? page.page.skill;
+        const refreshedSkill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
+        this.activePageModel = buildPageModel(refreshed, refreshedSkill);
+        this.rawContent = refreshed.content ?? refreshed.body ?? '';
+        this.statusMessage = `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
+      }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
@@ -571,7 +584,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   private onPageMessage(e: CustomEvent<WebviewToHost>): void {
     const m = e.detail;
-    if (m.type === 'open-wikilink') {
+    if (m.type === 'show-raw') {
+      this.rawMode = true;
+    } else if (m.type === 'open-wikilink') {
       void this.openWikilink(m.wikilink);
     } else if (m.type === 'open-page' || (m as { pageId?: string }).pageId) {
       const target = (m as { pageId?: string }).pageId;
@@ -801,7 +816,28 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 </div>
                 <escurel-review-preview
                   .view=${{
-                    sections: [],
+                    sections: [
+                      {
+                        id: 'draft-summary',
+                        title: 'Review summary',
+                        blocks: [
+                          {
+                            type: 'facts',
+                            rows: [
+                              { label: 'Target', value: draft.target_page_id },
+                              { label: 'Author', value: draft.author },
+                              { label: 'Status', value: draft.status },
+                              ...(draft.reason
+                                ? [{ label: 'Reason', value: draft.reason }]
+                                : []),
+                              ...(draft.base_sha256
+                                ? [{ label: 'Base SHA', value: draft.base_sha256.slice(0, 16) }]
+                                : []),
+                            ],
+                          },
+                        ],
+                      },
+                    ],
                     actions: [],
                     forms: [],
                   }}
@@ -811,7 +847,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   <pre>${draft.content}</pre>
                 </div>
               `
-            : html`<p class="muted" style="padding: 16px;">Loading draft…</p>`}
+            : html`<p class="muted loading-note">Loading draft…</p>`}
         </main>
       `;
     }
@@ -872,9 +908,52 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const inbound = this.neighbours?.inbound ?? [];
     const outbound = this.neighbours?.outbound ?? [];
     const page = this.activePage;
+    const view = this.activeView;
+    const activeSkill =
+      view.kind === 'skill' ? this.skills.find((s) => s.id === view.skillId) : undefined;
     return html`
       <aside class="pane-context" aria-label="Context rail">
-        <escurel-details .shown=${details}></escurel-details>
+        ${details
+          ? html`<escurel-details .shown=${details}></escurel-details>`
+          : html`
+              <div class="context-card">
+                <h3>
+                  ${view.kind === 'draft'
+                    ? 'Draft context'
+                    : view.kind === 'skill'
+                      ? 'Skill context'
+                      : 'Workspace'}
+                </h3>
+                <dl class="meta-dl">
+                  ${view.kind === 'draft' && this.activeDraft
+                    ? html`
+                        <dt>Target</dt>
+                        <dd>${this.activeDraft.target_page_id}</dd>
+                        <dt>Status</dt>
+                        <dd>${this.activeDraft.status}</dd>
+                        <dt>Author</dt>
+                        <dd>${this.activeDraft.author}</dd>
+                      `
+                    : activeSkill
+                      ? html`
+                          <dt>Skill</dt>
+                          <dd>${activeSkill.id}</dd>
+                          <dt>Records</dt>
+                          <dd>${(this.instancesBySkill[activeSkill.id] ?? []).length}</dd>
+                          <dt>Review</dt>
+                          <dd>${activeSkill.autonomy ?? 'review'}</dd>
+                        `
+                      : html`
+                          <dt>Skills</dt>
+                          <dd>${this.skills.length}</dd>
+                          ${this.canListDrafts
+                            ? html`<dt>Pending drafts</dt>
+                                <dd>${this.drafts.length}</dd>`
+                            : nothing}
+                        `}
+                </dl>
+              </div>
+            `}
 
         ${page?.page
           ? html`

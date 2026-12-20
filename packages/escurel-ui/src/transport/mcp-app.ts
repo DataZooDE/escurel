@@ -11,6 +11,7 @@ import type {
 import {
   buildListInstancesArgs,
   normalizeNeighbours,
+  toServerNeighbourDirection,
   unwrapMcpToolResult,
   type DeletePageResponse,
   type DiscardDraftResponse,
@@ -178,9 +179,10 @@ export class McpAppTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean): Promise<ExpandResponse> {
+  expand(pageId: string, full?: boolean, raw?: boolean): Promise<ExpandResponse> {
     const args: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) args.full = full;
+    if (raw !== undefined) args.raw = raw;
     return this.callTool<ExpandResponse>('expand', args);
   }
 
@@ -194,9 +196,12 @@ export class McpAppTransport implements EscurelTransport {
 
   async neighbours(
     pageId: string,
-    direction: 'inbound' | 'outbound' | 'both' = 'both',
+    direction: 'inbound' | 'outbound' | 'both' | 'in' | 'out' = 'both',
   ): Promise<NeighboursResponse> {
-    const raw = await this.callTool<unknown>('neighbours', { page_id: pageId, direction });
+    const raw = await this.callTool<unknown>('neighbours', {
+      page_id: pageId,
+      direction: toServerNeighbourDirection(direction),
+    });
     return normalizeNeighbours(pageId, raw);
   }
 
@@ -204,15 +209,13 @@ export class McpAppTransport implements EscurelTransport {
     pageId: string,
     content: string,
     baseSha256: string,
-    autonomy?: string,
+    _autonomy?: string,
   ): Promise<UpdatePageResponse> {
-    const args: Record<string, unknown> = {
+    return this.callTool<UpdatePageResponse>('update_page', {
       page_id: pageId,
       content,
       base_sha256: baseSha256,
-    };
-    if (autonomy !== undefined) args.autonomy = autonomy;
-    return this.callTool<UpdatePageResponse>('update_page', args);
+    });
   }
 
   deletePage(pageId: string): Promise<DeletePageResponse> {

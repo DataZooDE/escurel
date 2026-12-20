@@ -61,7 +61,30 @@ function hydrateDraft(draft: Draft): void {
   title.textContent = `Draft: ${draft.target_page_id}`;
   status.textContent = `${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}`;
   pre.textContent = draft.content;
-  preview.view = { sections: [], actions: [], forms: [] } as PageAugmentView;
+  preview.view = {
+    sections: [
+      {
+        id: 'draft-summary',
+        title: 'Review summary',
+        blocks: [
+          {
+            type: 'facts',
+            rows: [
+              { label: 'Target', value: draft.target_page_id },
+              { label: 'Author', value: draft.author },
+              { label: 'Status', value: draft.status },
+              ...(draft.reason ? [{ label: 'Reason', value: draft.reason }] : []),
+              ...(draft.base_sha256
+                ? [{ label: 'Base SHA', value: draft.base_sha256.slice(0, 16) }]
+                : []),
+            ],
+          },
+        ],
+      },
+    ],
+    actions: [],
+    forms: [],
+  } as PageAugmentView;
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
