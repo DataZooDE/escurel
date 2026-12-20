@@ -153,6 +153,33 @@ body.is-macos .sidebar-top {
   letter-spacing: 0.01em;
 }
 
+/* Subtle native-feeling scrollbars */
+.view-body::-webkit-scrollbar,
+.sidebar-scroll::-webkit-scrollbar,
+.folder-option-list::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.view-body::-webkit-scrollbar-track,
+.sidebar-scroll::-webkit-scrollbar-track,
+.folder-option-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.view-body::-webkit-scrollbar-thumb,
+.sidebar-scroll::-webkit-scrollbar-thumb,
+.folder-option-list::-webkit-scrollbar-thumb {
+  background: rgba(9, 29, 46, 0.16);
+  border-radius: 999px;
+}
+
+.view-body::-webkit-scrollbar-thumb:hover,
+.sidebar-scroll::-webkit-scrollbar-thumb:hover,
+.folder-option-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(9, 29, 46, 0.28);
+}
+
 .sidebar-scroll {
   flex: 1;
   overflow-y: auto;
@@ -726,6 +753,33 @@ body.is-macos .sidebar-top {
   border-color: var(--danger-border);
 }
 
+.chip-muted {
+  background: transparent;
+  color: var(--ink-subtle);
+  border-color: var(--line);
+}
+
+.select-wrap {
+  position: relative;
+  display: block;
+}
+
+.select-wrap .select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  cursor: pointer;
+}
+
+.select-chevron {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--ink-subtle);
+  pointer-events: none;
+}
+
 .input,
 .select {
   width: 100%;
@@ -971,8 +1025,8 @@ body.is-macos .sidebar-top {
   background: #FFFFFF;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  padding: 16px 18px;
-  margin-bottom: 16px;
+  padding: 13px 16px;
+  margin-bottom: 12px;
 }
 
 .two-col-grid .panel-card {
@@ -984,7 +1038,7 @@ body.is-macos .sidebar-top {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 12px;
+  margin-bottom: 9px;
 }
 
 .panel-title-group {
@@ -1208,11 +1262,11 @@ body.is-macos .sidebar-top {
 
 /* Disclosure */
 .disclosure {
-  margin: 12px 0 16px;
+  margin: 10px 0 12px;
 }
 
 .disclosure-compact {
-  margin: 10px 0 0;
+  margin: 8px 0 0;
 }
 
 .disclosure summary {
@@ -1221,7 +1275,31 @@ body.is-macos .sidebar-top {
   color: var(--ink-muted);
   cursor: pointer;
   user-select: none;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+}
+
+.disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.14s ease;
+  margin-left: 1px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.disclosure[open] > summary::before {
+  transform: rotate(45deg) translate(-1px, -1px);
 }
 
 .disclosure summary:hover {
@@ -1383,6 +1461,7 @@ body.is-macos .sidebar-top {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  margin-top: auto;
 }
 
 .client-card .disclosure {
@@ -1592,8 +1671,8 @@ body.is-macos .sidebar-top {
 .check-row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 11px 14px;
+  gap: 8px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--line);
   background: #FFFFFF;
 }
@@ -1603,8 +1682,8 @@ body.is-macos .sidebar-top {
 }
 
 .check-icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   display: grid;
   place-items: center;
@@ -1640,26 +1719,28 @@ body.is-macos .sidebar-top {
 }
 
 .check-title {
-  font-size: 13px;
+  font-size: 12.6px;
   font-weight: 620;
   color: var(--ink);
 }
 
 .check-detail {
-  margin-top: 2px;
-  font-size: 11.8px;
+  margin-top: 1px;
+  font-size: 11.4px;
   color: var(--ink-muted);
   font-family: var(--font-mono);
-  word-break: break-word;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .check-hint {
-  margin-top: 5px;
-  padding: 5px 8px;
+  margin-top: 3px;
+  padding: 3px 7px;
   border-radius: var(--radius-xs);
   background: var(--warning-soft);
   color: var(--warning-ink);
-  font-size: 11.8px;
+  font-size: 11.3px;
   font-weight: 540;
 }
 
@@ -1914,7 +1995,7 @@ body.is-macos .sidebar-top {
   font-family: var(--font-mono);
   font-size: 11.2px;
   color: var(--ink-muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 /* =========================================================
@@ -2005,9 +2086,9 @@ body.is-macos .drag-strip {
 .folder-option-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  margin-bottom: 12px;
-  max-height: 280px;
+  gap: 6px;
+  margin-bottom: 10px;
+  max-height: 330px;
   overflow-y: auto;
 }
 
@@ -2017,7 +2098,7 @@ body.is-macos .drag-strip {
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 9px 12px;
+  padding: 7.5px 11px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-strong);
   background: var(--inset-bg);

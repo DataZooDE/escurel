@@ -60,8 +60,11 @@
   const DOCTOR_CHECK_TITLES = {
     config: "Workspace Configuration",
     listen: "Loopback Listener",
+    local_token: "Local Access Token",
     token: "Local Access Token",
+    server_binary: "CLI & Server Binary",
     binary: "CLI & Server Binary",
+    server_status: "Background Daemon",
     daemon: "Background Daemon",
   };
 
@@ -300,6 +303,31 @@
     if (p.includes("dropbox")) return "Dropbox";
     if (p.includes("obsidian")) return "Obsidian";
     return "Local";
+  }
+
+  function isAbsolutePath(p) {
+    return (
+      p.startsWith("/") ||
+      p.startsWith("~/") ||
+      p.startsWith("~\\") ||
+      /^[A-Za-z]:[\\/]/.test(p)
+    );
+  }
+
+  function resolveConflictRevealPath(snap, rawPath) {
+    const p = String(rawPath || "").trim();
+    if (!p) return "";
+    if (isAbsolutePath(p)) return p;
+    const workspaces = snap?.status?.workspaces || [];
+    const owner =
+      workspaces.find((w) => (w.sync_conflict_paths || []).includes(rawPath) && w.sync_path) ||
+      getActiveWorkspace(snap);
+    const root = owner?.sync_path ? String(owner.sync_path).trim() : "";
+    if (!root) return p;
+    const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+    const cleanRoot = root.replace(/[\\/]+$/, "");
+    const cleanRel = p.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+    return `${cleanRoot}${sep}${cleanRel}`;
   }
 
   function getActiveWorkspace(snap) {
@@ -882,6 +910,7 @@
 
     const degraded = isHealthDegraded(snap);
     $("nav-health-dot").classList.toggle("hidden", !degraded);
+    $("nav-health-kbd").classList.toggle("hidden", degraded);
 
     // Highlight active nav item
     for (const viewId of Object.keys(VIEW_META)) {
@@ -1042,14 +1071,15 @@
         paths.push(folderPath);
       }
       for (const p of paths) {
+        const revealTarget = resolveConflictRevealPath(snap, p);
         conflictList.appendChild(
           el("li", { class: "conflict-item" }, [
-            el("span", { class: "conflict-path", text: p }),
+            el("span", { class: "conflict-path", text: p, title: revealTarget }),
             el("button", {
               type: "button",
               class: "btn btn-sm",
               text: "Reveal",
-              onClick: () => revealPath(p),
+              onClick: () => revealPath(revealTarget),
             }),
           ])
         );
@@ -1135,7 +1165,7 @@
       if (detected) {
         badges.push(
           el("span", {
-            class: installed ? "chip" : "chip",
+            class: installed ? "chip" : "chip chip-muted",
             text: installed ? "Installed" : "Not detected",
           })
         );
@@ -1311,7 +1341,9 @@
                   el("span", { class: "check-title", text: formatCheckTitle(c?.name) }),
                   el("span", { class: chipCls, text: c?.status || (passed ? "ok" : "error") }),
                 ]),
-                detailText ? el("div", { class: "check-detail", text: detailText }) : null,
+                detailText
+                  ? el("div", { class: "check-detail", text: detailText, title: detailText })
+                  : null,
                 fixHint ? el("div", { class: "check-hint", text: fixHint }) : null,
               ]),
             ])
@@ -1770,9 +1802,10 @@
         if (res?.error) {
           state.updateStatus = { kind: "err", text: `Offline (${res.error})` };
         } else if (res?.update_available && res?.latest_version) {
+          const cleanVer = String(res.latest_version).replace(/^[vV]+/, "");
           state.updateStatus = {
             kind: "update",
-            text: `Update available: v${res.latest_version}`,
+            text: `Update available: v${cleanVer}`,
           };
         } else {
           state.updateStatus = { kind: "ok", text: "Up to date" };

@@ -251,6 +251,7 @@
                   <path d="m9 12 2 2 4-4" />
                 </svg>
                 <span class="nav-label">Backups &amp; Health</span>
+                <span id="nav-health-kbd" class="nav-kbd" aria-hidden="true">5</span>
                 <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
               </button>
             </nav>
@@ -464,7 +465,7 @@
                     </span>
                     <span class="action-row-body">
                       <span class="action-row-title">Run Health Check</span>
-                      <span class="action-row-desc">Verify config, tokens, sync, and embeddings</span>
+                      <span class="action-row-desc">Verify config, tokens, and sync</span>
                     </span>
                     <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="m9 18 6-6-6-6" />
@@ -860,7 +861,12 @@
           </div>
           <div class="field">
             <label for="add-ws-folder-select">Folder location</label>
-            <select id="add-ws-folder-select" class="select select-full"></select>
+            <div class="select-wrap">
+              <select id="add-ws-folder-select" class="select select-full"></select>
+              <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </div>
           </div>
           <div class="picker-inline">
             <button id="add-ws-pick-folder-btn" type="button" class="btn btn-sm">
