@@ -29,8 +29,9 @@
     }
   },
   "notes": [
-    "Initialize your local multi-workspace config: escurel init",
+    "Initialize your Solo workspace (~/Escurel/personal/): escurel init --pack personal-kb",
     "Start the local server: escurel up",
+    "Verify daemon health, token permissions, and sync state: escurel doctor --format table",
     "Connect Claude or VS Code (embedded .vsix): escurel connect claude-code | claude-desktop | vscode"
   ]
 }

@@ -45,12 +45,14 @@ class Escurel < Formula
 
   def caveats
     <<~EOS
-      Prebuilt Homebrew binaries target macOS arm64 (Apple Silicon) and Linux amd64 only.
-      (Intel macOS and Linux arm64 binaries are not prebuilt in release archives.)
+      Prebuilt Homebrew formula binaries target Linux amd64 and macOS arm64.
+      On macOS Apple Silicon, prefer the Desktop cask:
+        brew install --cask datazoode/tap/escurel
 
-      Initialize your local multi-workspace config and start the daemon:
-        escurel init
+      Initialize your Solo workspace (~/Escurel/personal/) and start the daemon:
+        escurel init --pack personal-kb
         escurel up
+        escurel doctor --format table
 
       Or manage the background daemon via Homebrew services:
         brew services start escurel

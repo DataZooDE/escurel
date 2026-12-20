@@ -23,7 +23,9 @@ note_skip() { skip=$((skip + 1)); echo "SKIP: $1"; }
 
 RELEASE_YML="$ROOT/.github/workflows/release.yml"
 BREW_RB="$ROOT/deploy/homebrew/escurel.rb"
+BREW_CASK="$ROOT/deploy/homebrew/Casks/escurel.rb"
 SCOOP_JSON="$ROOT/deploy/scoop/escurel.json"
+WINGET_YAML="$ROOT/deploy/winget/DataZoo.Escurel.yaml"
 DEPLOY_DOC="$ROOT/docs/deploy/README.md"
 
 echo "=== 1. .github/workflows/release.yml checks ==="
@@ -119,12 +121,82 @@ archive_steps = [s for s in steps if s.get("id") in ("archive", "archive_pm")]
 if not archive_steps or not any("COPYFILE_DISABLE=1" in (s.get("run") or "") for s in archive_steps):
     errors.append("archive step must set COPYFILE_DISABLE=1 before tar")
 
-# create-release must render and attach escurel.rb + escurel.json
+# create-release must render and attach escurel.rb, Casks/escurel.rb, escurel.json, and DataZoo.Escurel.yaml
 create_release = jobs.get("create-release", {})
 cr_run = "\n".join(s.get("run") or "" for s in create_release.get("steps", []))
-for required_cr in ("render-package-manifests.sh", "escurel.rb", "escurel.json"):
+for required_cr in (
+    "render-package-manifests.sh",
+    "escurel.rb",
+    "escurel.json",
+    "DataZoo.Escurel.yaml",
+):
     if required_cr not in cr_run:
         errors.append(f"create-release job missing {required_cr!r}")
+
+# New Slice 6 jobs: mcpb, pypi, desktop, publish-pypi
+for extra_job in ("mcpb", "pypi", "desktop", "publish-pypi"):
+    if extra_job not in jobs:
+        errors.append(f"missing job: {extra_job}")
+
+if "mcpb" in jobs:
+    mcpb_run = "\n".join(s.get("run") or "" for s in jobs["mcpb"].get("steps", []))
+    for tok in ("build-mcpb.sh --version", "--out-dir dist-mcpb", "test-mcpb.mjs"):
+        if tok not in mcpb_run:
+            errors.append(f"mcpb job missing {tok!r}")
+
+if "pypi" in jobs:
+    pypi_steps = jobs["pypi"].get("steps", [])
+    pypi_run = "\n".join(s.get("run") or "" for s in pypi_steps)
+    for tok in ("packaging/pypi/tests", "packaging/pypi", "re.fullmatch"):
+        if tok not in pypi_run:
+            errors.append(f"pypi job missing {tok!r}")
+    if any("gh-action-pypi-publish" in str(s.get("uses") or "") for s in pypi_steps):
+        errors.append("pypi job must NOT publish before create-release; use publish-pypi job")
+
+if "publish-pypi" in jobs:
+    pp = jobs["publish-pypi"]
+    pp_needs = pp.get("needs", [])
+    if isinstance(pp_needs, str):
+        pp_needs = [pp_needs]
+    if "create-release" not in pp_needs:
+        errors.append(f"publish-pypi.needs must include 'create-release', got: {pp_needs!r}")
+    if not any("gh-action-pypi-publish" in str(s.get("uses") or "") for s in pp.get("steps", [])):
+        errors.append("publish-pypi job missing pypa/gh-action-pypi-publish step")
+
+if "desktop" in jobs:
+    desktop_steps = jobs["desktop"].get("steps", [])
+    desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
+    has_dl_cli = any(
+        (s.get("uses", "").startswith("actions/download-artifact") and
+         "escurel-" in str((s.get("with") or {}).get("name") or ""))
+        for s in desktop_steps
+    )
+    if not has_dl_cli:
+        errors.append("desktop job must download the matching build artifact from `build`")
+    for tok in (
+        "apps/escurel-desktop",
+        "escurel-server",
+        "packs",
+        ".dmg",
+        ".AppImage",
+        ".deb",
+        ".msi",
+        "Escurel.app/Contents/MacOS",
+        "hdiutil create",
+    ):
+        if tok not in desktop_run:
+            errors.append(f"desktop job missing {tok!r}")
+
+if "create-release" in jobs:
+    cr_needs = jobs["create-release"].get("needs", [])
+    if isinstance(cr_needs, str):
+        cr_needs = [cr_needs]
+    for dep in ("build", "vsix", "mcpb", "pypi", "desktop"):
+        if dep not in cr_needs:
+            errors.append(f"create-release.needs missing {dep!r}")
+    for ext_glob in ("*.mcpb", "*.dmg", "*.AppImage", "*.deb", "*.msi", "*.whl"):
+        if ext_glob not in cr_run:
+            errors.append(f"create-release missing asset glob {ext_glob!r}")
 
 # Smoke-test assertions for starter pack + embedded VSIX CLI check
 smoke_steps = [s for s in steps if "Smoke test" in (s.get("name") or "") and "project-memory" not in (s.get("name") or "")]
@@ -187,14 +259,58 @@ caveats_block = txt.split("def caveats", 1)[1] if "def caveats" in txt else ""
 if "arm64" not in caveats_block:
     print("Homebrew caveats must clearly document macOS arm64 target", file=sys.stderr)
     sys.exit(1)
+for tok in ("~/Escurel/personal/", "escurel doctor"):
+    if tok not in caveats_block:
+        print(f"Homebrew formula caveats missing {tok!r}", file=sys.stderr)
+        sys.exit(1)
 PY
   then
-    ok "deploy/homebrew/escurel.rb structure (service, macos-arm64, linux-amd64, libduckdb, packs)"
+    ok "deploy/homebrew/escurel.rb structure (service, macos-arm64, linux-amd64, libduckdb, packs, caveats)"
   else
     bad "deploy/homebrew/escurel.rb missing required structure"
   fi
 else
   bad "deploy/homebrew/escurel.rb missing"
+fi
+
+echo "=== 2b. deploy/homebrew/Casks/escurel.rb checks ==="
+if [ -f "$BREW_CASK" ]; then
+  ok "deploy/homebrew/Casks/escurel.rb exists"
+  if command -v ruby >/dev/null 2>&1; then
+    if ruby -c "$BREW_CASK" >/dev/null 2>&1; then
+      ok "ruby -c deploy/homebrew/Casks/escurel.rb"
+    else
+      bad "ruby -c failed on deploy/homebrew/Casks/escurel.rb"
+    fi
+  else
+    note_skip "ruby not installed (skipped ruby -c on cask)"
+  fi
+
+  if python3 - "$BREW_CASK" <<'PY'
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+required = [
+    'cask "escurel"',
+    "arch: :arm64",
+    "macos-arm64.dmg",
+    'app "Escurel.app"',
+    "binary ",
+    "escurel-server",
+    "~/Escurel/personal/",
+    "escurel doctor",
+]
+missing = [r for r in required if r not in txt]
+if missing:
+    print("Missing in Homebrew cask:", missing, file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    ok "deploy/homebrew/Casks/escurel.rb structure (arm64 .dmg, Escurel.app, binaries, caveats)"
+  else
+    bad "deploy/homebrew/Casks/escurel.rb missing required structure"
+  fi
+else
+  bad "deploy/homebrew/Casks/escurel.rb missing"
 fi
 
 echo "=== 3. deploy/scoop/escurel.json checks ==="
@@ -223,18 +339,70 @@ auto64 = ((data.get("autoupdate") or {}).get("architecture") or {}).get("64bit")
 if "windows-amd64.zip" not in auto64.get("url", ""):
     errors.append("autoupdate.architecture.64bit.url must reference windows-amd64.zip")
 
+notes = "\n".join(data.get("notes") or [])
+for tok in ("~/Escurel/personal/", "escurel doctor"):
+    if tok not in notes:
+        errors.append(f"notes missing {tok!r}")
+
 if errors:
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     sys.exit(1)
 PY
   then
-    ok "deploy/scoop/escurel.json strict JSON and Scoop schema keys"
+    ok "deploy/scoop/escurel.json strict JSON, Scoop schema keys, and updated notes"
   else
     bad "deploy/scoop/escurel.json validation failed"
   fi
 else
   bad "deploy/scoop/escurel.json missing"
+fi
+
+echo "=== 3b. deploy/winget/DataZoo.Escurel.yaml checks ==="
+if [ -f "$WINGET_YAML" ]; then
+  ok "deploy/winget/DataZoo.Escurel.yaml exists"
+  if python3 - "$WINGET_YAML" <<'PY'
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = yaml.safe_load(f)
+
+errors = []
+if data.get("PackageIdentifier") != "DataZoo.Escurel":
+    errors.append(f"unexpected PackageIdentifier: {data.get('PackageIdentifier')!r}")
+for k in ("PackageVersion", "PackageName", "Publisher", "License", "ShortDescription", "Installers", "ManifestType", "ManifestVersion"):
+    if k not in data:
+        errors.append(f"missing key: {k}")
+
+installers = data.get("Installers") or []
+if not installers:
+    errors.append("Installers must be non-empty")
+else:
+    inst = installers[0]
+    url = inst.get("InstallerUrl", "")
+    if not url.endswith("windows-amd64.msi"):
+        errors.append(f"InstallerUrl must end with windows-amd64.msi, got {url!r}")
+    if inst.get("Architecture") != "x64":
+        errors.append(f"expected Architecture x64, got {inst.get('Architecture')!r}")
+    if "InstallerSha256" not in inst:
+        errors.append("missing InstallerSha256")
+
+notes = data.get("InstallationNotes") or ""
+for tok in ("~/Escurel/personal/", "escurel doctor"):
+    if tok not in notes:
+        errors.append(f"InstallationNotes missing {tok!r}")
+
+if errors:
+    for e in errors:
+        print("ERROR:", e, file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    ok "deploy/winget/DataZoo.Escurel.yaml valid WinGet manifest template"
+  else
+    bad "deploy/winget/DataZoo.Escurel.yaml validation failed"
+  fi
+else
+  bad "deploy/winget/DataZoo.Escurel.yaml missing"
 fi
 
 echo "=== 4. docs/deploy/README.md checks ==="
@@ -329,28 +497,44 @@ else
   MAC_ARCHIVE="$TMP_STAGE/escurel-${VER}-macos-arm64.tar.gz"
   LIN_ARCHIVE="$TMP_STAGE/escurel-${VER}-linux-amd64.tar.gz"
   WIN_ARCHIVE="$TMP_STAGE/escurel-${VER}-windows-amd64.zip"
+  DMG_ARCHIVE="$TMP_STAGE/escurel-${VER}-macos-arm64.dmg"
+  MSI_ARCHIVE="$TMP_STAGE/escurel-${VER}-windows-amd64.msi"
   cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$MAC_ARCHIVE"
   cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$LIN_ARCHIVE"
   printf 'fake-zip-bytes' > "$WIN_ARCHIVE"
+  printf 'fake-dmg-bytes' > "$DMG_ARCHIVE"
+  printf 'fake-msi-bytes' > "$MSI_ARCHIVE"
   (
     cd "$TMP_STAGE"
-    sha256sum "escurel-${VER}-macos-arm64.tar.gz" "escurel-${VER}-linux-amd64.tar.gz" "escurel-${VER}-windows-amd64.zip" > SHA256SUMS
+    sha256sum \
+      "escurel-${VER}-macos-arm64.tar.gz" \
+      "escurel-${VER}-linux-amd64.tar.gz" \
+      "escurel-${VER}-windows-amd64.zip" \
+      "escurel-${VER}-macos-arm64.dmg" \
+      "escurel-${VER}-windows-amd64.msi" > SHA256SUMS
   )
   if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/SHA256SUMS" --out-dir "$MANIFEST_OUT"; then
-    ok "render-package-manifests.sh generated escurel.rb and escurel.json"
-    if python3 - "$MANIFEST_OUT/escurel.rb" "$MANIFEST_OUT/escurel.json" "$TMP_STAGE/SHA256SUMS" "$VER" <<'PY'
-import json, re, sys
+    ok "render-package-manifests.sh generated formula, cask, scoop, and winget manifests"
+    if python3 - "$MANIFEST_OUT/escurel.rb" "$MANIFEST_OUT/Casks/escurel.rb" "$MANIFEST_OUT/escurel.json" "$MANIFEST_OUT/DataZoo.Escurel.yaml" "$TMP_STAGE/SHA256SUMS" "$VER" <<'PY'
+import json, re, sys, yaml
 
-rb_path, json_path, sums_path, ver = sys.argv[1:5]
+rb_path, cask_path, json_path, wg_path, sums_path, ver = sys.argv[1:7]
 rb = open(rb_path, encoding="utf-8").read()
+cask = open(cask_path, encoding="utf-8").read()
 sc_raw = open(json_path, encoding="utf-8").read()
 sc = json.loads(sc_raw)
+wg_raw = open(wg_path, encoding="utf-8").read()
+wg = yaml.safe_load(wg_raw)
 
 zero_hash = "0" * 64
-if zero_hash in rb:
-    sys.exit("generated escurel.rb still contains 0000...0 placeholder")
-if zero_hash in sc_raw:
-    sys.exit("generated escurel.json still contains 0000...0 placeholder")
+for label, raw in (
+    ("escurel.rb", rb),
+    ("Casks/escurel.rb", cask),
+    ("escurel.json", sc_raw),
+    ("DataZoo.Escurel.yaml", wg_raw),
+):
+    if zero_hash in raw:
+        sys.exit(f"generated {label} still contains 0000...0 placeholder")
 
 sums = {}
 for line in open(sums_path, encoding="utf-8"):
@@ -360,29 +544,41 @@ for line in open(sums_path, encoding="utf-8"):
 mac_sha = sums[f"escurel-{ver}-macos-arm64.tar.gz"]
 lin_sha = sums[f"escurel-{ver}-linux-amd64.tar.gz"]
 win_sha = sums[f"escurel-{ver}-windows-amd64.zip"]
+dmg_sha = sums[f"escurel-{ver}-macos-arm64.dmg"]
+msi_sha = sums[f"escurel-{ver}-windows-amd64.msi"]
 
 if f'version "{ver}"' not in rb:
     sys.exit("generated escurel.rb missing version")
 if mac_sha not in rb or lin_sha not in rb:
     sys.exit("generated escurel.rb missing real platform SHA-256")
+if f'version "{ver}"' not in cask:
+    sys.exit("generated Casks/escurel.rb missing version")
+if dmg_sha not in cask:
+    sys.exit("generated Casks/escurel.rb missing real DMG SHA-256")
 if sc.get("version") != ver:
     sys.exit(f"generated escurel.json version mismatch: {sc.get('version')!r}")
 if sc["architecture"]["64bit"]["hash"] != win_sha:
     sys.exit("generated escurel.json hash mismatch")
 if not re.fullmatch(r"[0-9a-f]{64}", sc["architecture"]["64bit"]["hash"]):
     sys.exit("generated escurel.json hash is not valid sha256")
+if wg.get("PackageVersion") != ver:
+    sys.exit(f"generated DataZoo.Escurel.yaml version mismatch: {wg.get('PackageVersion')!r}")
+if wg["Installers"][0]["InstallerUrl"] != f"https://github.com/DataZooDE/escurel/releases/download/v{ver}/escurel-{ver}-windows-amd64.msi":
+    sys.exit("generated DataZoo.Escurel.yaml InstallerUrl mismatch")
+if wg["Installers"][0]["InstallerSha256"].lower() != msi_sha:
+    sys.exit("generated DataZoo.Escurel.yaml InstallerSha256 mismatch")
 PY
     then
-      ok "generated manifests contain real SHA-256 hashes and zero 0000...0 placeholders"
+      ok "generated manifests (formula, cask, scoop, winget) contain real SHA-256 hashes and zero 0000...0 placeholders"
     else
       bad "generated manifests failed real SHA-256 / zero-placeholder validation"
     fi
 
     if command -v ruby >/dev/null 2>&1; then
-      if ruby -c "$MANIFEST_OUT/escurel.rb" >/dev/null 2>&1; then
-        ok "ruby -c generated escurel.rb"
+      if ruby -c "$MANIFEST_OUT/escurel.rb" >/dev/null 2>&1 && ruby -c "$MANIFEST_OUT/Casks/escurel.rb" >/dev/null 2>&1; then
+        ok "ruby -c generated escurel.rb and Casks/escurel.rb"
       else
-        bad "ruby -c failed on generated escurel.rb"
+        bad "ruby -c failed on generated formula or cask"
       fi
     else
       note_skip "ruby not installed (skipped ruby -c on generated escurel.rb)"
@@ -396,11 +592,28 @@ PY
 0000000000000000000000000000000000000000000000000000000000000000  escurel-${VER}-macos-arm64.tar.gz
 $(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '2p')  escurel-${VER}-linux-amd64.tar.gz
 $(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '3p')  escurel-${VER}-windows-amd64.zip
+$(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '4p')  escurel-${VER}-macos-arm64.dmg
+$(cut -d' ' -f1 "$TMP_STAGE/SHA256SUMS" | sed -n '5p')  escurel-${VER}-windows-amd64.msi
 EOF
   if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/BAD_SHA256SUMS" --out-dir "$TMP_STAGE/bad_manifests" >/dev/null 2>&1; then
     bad "render-package-manifests.sh must reject 0000...0 hashes"
   else
     ok "render-package-manifests.sh rejects 0000...0 hashes"
+  fi
+
+  # Also prove render-package-manifests.sh rejects missing DMG or MSI checksums.
+  grep -v "macos-arm64.dmg" "$TMP_STAGE/SHA256SUMS" > "$TMP_STAGE/MISSING_DMG_SUMS"
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/MISSING_DMG_SUMS" --out-dir "$TMP_STAGE/missing_dmg" >/dev/null 2>&1; then
+    bad "render-package-manifests.sh must reject missing DMG checksum"
+  else
+    ok "render-package-manifests.sh rejects missing DMG checksum"
+  fi
+
+  grep -v "windows-amd64.msi" "$TMP_STAGE/SHA256SUMS" > "$TMP_STAGE/MISSING_MSI_SUMS"
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/MISSING_MSI_SUMS" --out-dir "$TMP_STAGE/missing_msi" >/dev/null 2>&1; then
+    bad "render-package-manifests.sh must reject missing MSI checksum"
+  else
+    ok "render-package-manifests.sh rejects missing MSI checksum"
   fi
 fi
 
