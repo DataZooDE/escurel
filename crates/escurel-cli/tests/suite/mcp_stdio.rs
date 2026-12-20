@@ -918,3 +918,125 @@ fn mcp_auto_init_headless_and_no_tray_skips_desktop_launch() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = IsolatedEnv::new();
+    let fake_bin_dir = env.root.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let launch_log = env.root.path().join("desktop-launches.log");
+    let fake_desktop = fake_bin_dir.join("escurel-desktop");
+    std::fs::write(
+        &fake_desktop,
+        format!("#!/bin/sh\necho launched >> {}\n", launch_log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. First session starts daemon -> launches escurel-desktop once.
+    let mut first = env
+        .base_cmd(&[
+            "mcp",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--auto-init",
+        ])
+        .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("PATH", &path_env)
+        .env("DISPLAY", ":99")
+        .env_remove("ESCUREL_NO_TRAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin1 = first.stdin.take().unwrap();
+    let mut reader1 = StdoutLineReader::new(first.stdout.take().unwrap());
+    let init1 = send_and_recv(
+        &mut stdin1,
+        &mut reader1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "launch-once-1", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init1["id"], 1);
+    drop(stdin1);
+    assert!(first.wait_with_output().unwrap().status.success());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let count_launches = || {
+        std::fs::read_to_string(&launch_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    while count_launches() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        count_launches(),
+        1,
+        "first auto-init session starting daemon must launch escurel-desktop once"
+    );
+
+    // 2. Second session against already-running daemon -> must NOT spawn a second desktop instance.
+    let mut second = env
+        .base_cmd(&[
+            "mcp",
+            "--profile",
+            "personal",
+            "--autostart",
+            "--auto-init",
+        ])
+        .env("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:0")
+        .env("PATH", &path_env)
+        .env("DISPLAY", ":99")
+        .env_remove("ESCUREL_NO_TRAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin2 = second.stdin.take().unwrap();
+    let mut reader2 = StdoutLineReader::new(second.stdout.take().unwrap());
+    let init2 = send_and_recv(
+        &mut stdin2,
+        &mut reader2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "launch-once-2", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init2["id"], 2);
+    drop(stdin2);
+    assert!(second.wait_with_output().unwrap().status.success());
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        count_launches(),
+        1,
+        "second session against already-running daemon must NOT launch a second escurel-desktop"
+    );
+}

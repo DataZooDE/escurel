@@ -173,12 +173,9 @@ pub(crate) fn find_desktop_binary(
         }
         TargetOs::Windows => {
             if let Some(local) = non_empty_env(env, "LOCALAPPDATA") {
-                candidates.push(
-                    PathBuf::from(local)
-                        .join("Programs")
-                        .join("Escurel Desktop")
-                        .join(exe_name),
-                );
+                let programs = PathBuf::from(local).join("Programs");
+                candidates.push(programs.join("Escurel Desktop").join(exe_name));
+                candidates.push(programs.join("Escurel").join(exe_name));
             }
         }
     }
@@ -301,6 +298,7 @@ async fn ensure_server_ready(
         return Ok((url, info.token));
     }
 
+    let mut started_local_daemon = false;
     let healthy =
         info.server_running && probe_readyz(http, &info.base_url, info.workspace.as_deref()).await;
     if !healthy {
@@ -328,19 +326,24 @@ async fn ensure_server_ready(
         )
         .await;
 
-        if let Err(err) = up_res {
-            // Concurrent `escurel mcp` invocations (e.g. multi-workspace Claude Desktop startup)
-            // may race on `cmd_up`: if another live process already holds `server.lock`, treat as
-            // joined and poll workspace `/readyz`, while surfacing genuine fatal startup errors
-            // immediately.
-            let joined_live_holder = err.to_string().contains("already running")
-                || resolve_local_data_dir(cli_config)
-                    .and_then(|dd| local::inspect_lock(&dd).ok())
-                    .is_some_and(|st| matches!(st, LockState::Running(_)));
-            if !joined_live_holder {
-                return Err(err);
+        match up_res {
+            Ok(_) => {
+                started_local_daemon = true;
             }
-            eprintln!("escurel mcp: joining live escurel-server instance");
+            Err(err) => {
+                // Concurrent `escurel mcp` invocations (e.g. multi-workspace Claude Desktop startup)
+                // may race on `cmd_up`: if another live process already holds `server.lock`, treat as
+                // joined and poll workspace `/readyz`, while surfacing genuine fatal startup errors
+                // immediately.
+                let joined_live_holder = err.to_string().contains("already running")
+                    || resolve_local_data_dir(cli_config)
+                        .and_then(|dd| local::inspect_lock(&dd).ok())
+                        .is_some_and(|st| matches!(st, LockState::Running(_)));
+                if !joined_live_holder {
+                    return Err(err);
+                }
+                eprintln!("escurel mcp: joining live escurel-server instance");
+            }
         }
 
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -361,7 +364,9 @@ async fn ensure_server_ready(
         }
     }
 
-    maybe_launch_desktop(args.auto_init, info.targeting_local);
+    if started_local_daemon {
+        maybe_launch_desktop(args.auto_init, info.targeting_local);
+    }
 
     let url = build_mcp_endpoint_url(&info.base_url, info.workspace.as_deref(), args.profile);
     Ok((url, info.token))
@@ -781,6 +786,42 @@ mod tests {
             TargetOs::Linux,
             &mk(&[("WAYLAND_DISPLAY", "wayland-0")])
         ));
+    }
+
+    #[test]
+    fn find_desktop_binary_checks_windows_escurel_and_escurel_desktop_dirs() {
+        use std::collections::HashMap;
+        let dir = tempfile::TempDir::new().unwrap();
+        let escurel_exe = dir
+            .path()
+            .join("Programs")
+            .join("Escurel")
+            .join("escurel-desktop.exe");
+        std::fs::create_dir_all(escurel_exe.parent().unwrap()).unwrap();
+        std::fs::write(&escurel_exe, b"fake").unwrap();
+
+        let local_str = dir.path().to_str().unwrap().to_owned();
+        let env = move |k: &str| {
+            let mut m = HashMap::new();
+            m.insert("LOCALAPPDATA", local_str.clone());
+            m.get(k).cloned()
+        };
+        assert_eq!(
+            find_desktop_binary(TargetOs::Windows, None, &env),
+            Some(escurel_exe.clone())
+        );
+
+        let desktop_exe = dir
+            .path()
+            .join("Programs")
+            .join("Escurel Desktop")
+            .join("escurel-desktop.exe");
+        std::fs::create_dir_all(desktop_exe.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_exe, b"fake").unwrap();
+        assert_eq!(
+            find_desktop_binary(TargetOs::Windows, None, &env),
+            Some(desktop_exe)
+        );
     }
 
     #[test]

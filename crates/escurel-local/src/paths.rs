@@ -155,8 +155,15 @@ pub fn default_escurel_root(env: &dyn EnvLookup) -> Option<PathBuf> {
 }
 
 /// Default visible `~/Escurel` root folder for a specific [`TargetOs`].
+///
+/// Honors `ESCUREL_WORKSPACE_ROOT` (with leading `~` expansion) when set so
+/// callers such as the Claude Desktop `.mcpb` folder picker can override the
+/// default root.
 #[must_use]
 pub fn default_escurel_root_for(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
+    if let Some(override_root) = non_empty_env(env, "ESCUREL_WORKSPACE_ROOT") {
+        return Some(expand_tilde_for(&override_root, os, env));
+    }
     match os {
         TargetOs::MacOs | TargetOs::Linux => {
             non_empty_env(env, "HOME").map(|h| PathBuf::from(h).join("Escurel"))
@@ -186,16 +193,28 @@ pub fn default_workspace_sync_dir_for(
 /// Expand a leading `~`, `~/`, or `~\` using `HOME` / `USERPROFILE` when present.
 #[must_use]
 pub fn expand_tilde(raw: &str, env: &dyn EnvLookup) -> PathBuf {
+    expand_tilde_for(raw, TargetOs::current(), env)
+}
+
+fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
     let trimmed = raw.trim();
+    let home = match os {
+        TargetOs::Windows => {
+            non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME"))
+        }
+        TargetOs::MacOs | TargetOs::Linux => {
+            non_empty_env(env, "HOME").or_else(|| non_empty_env(env, "USERPROFILE"))
+        }
+    };
     if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = non_empty_env(env, "HOME").or_else(|| non_empty_env(env, "USERPROFILE"))
+        && let Some(home) = home
     {
         return PathBuf::from(home).join(rest);
     }
     if trimmed == "~"
-        && let Some(home) = non_empty_env(env, "HOME").or_else(|| non_empty_env(env, "USERPROFILE"))
+        && let Some(home) = home
     {
         return PathBuf::from(home);
     }
@@ -502,6 +521,51 @@ mod tests {
         assert_eq!(
             default_workspace_sync_dir_for(TargetOs::Windows, &empty_env, "personal"),
             None
+        );
+
+        // ESCUREL_WORKSPACE_ROOT override (absolute, ~/..., ~\..., and bare ~)
+        let abs_override = map_env(&[
+            ("HOME", "/home/carol"),
+            ("ESCUREL_WORKSPACE_ROOT", "/mnt/vaults/escurel"),
+        ]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::Linux, &abs_override),
+            Some(PathBuf::from("/mnt/vaults/escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::Linux, &abs_override, "personal"),
+            Some(PathBuf::from("/mnt/vaults/escurel/personal"))
+        );
+
+        let tilde_unix = map_env(&[
+            ("HOME", "/Users/alice"),
+            ("ESCUREL_WORKSPACE_ROOT", "~/Documents/Escurel"),
+        ]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::MacOs, &tilde_unix),
+            Some(PathBuf::from("/Users/alice/Documents/Escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::MacOs, &tilde_unix, "work"),
+            Some(PathBuf::from("/Users/alice/Documents/Escurel/work"))
+        );
+
+        let tilde_win = map_env(&[
+            ("HOME", "/ignored-unix-home"),
+            ("USERPROFILE", r"C:\Users\bob"),
+            ("ESCUREL_WORKSPACE_ROOT", r"~\OneDrive\Escurel"),
+        ]);
+        assert_eq!(
+            default_escurel_root_for(TargetOs::Windows, &tilde_win),
+            Some(PathBuf::from(r"C:\Users\bob").join(r"OneDrive\Escurel"))
+        );
+        assert_eq!(
+            default_workspace_sync_dir_for(TargetOs::Windows, &tilde_win, "personal"),
+            Some(
+                PathBuf::from(r"C:\Users\bob")
+                    .join(r"OneDrive\Escurel")
+                    .join("personal")
+            )
         );
     }
 
