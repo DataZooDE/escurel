@@ -516,6 +516,7 @@ struct TomlServer {
     data_dir: Option<String>,
     #[serde(alias = "listen")]
     listen_http: Option<String>,
+    listen_explicit: Option<bool>,
     allow_non_loopback: Option<bool>,
     tenant: Option<String>,
     default_workspace: Option<String>,
@@ -964,6 +965,7 @@ pub struct EscurelConfig {
     pub env: String,
     pub data_dir: PathBuf,
     pub listen_http: String,
+    pub listen_explicit: bool,
     pub tenant: String,
     pub storage_backend: StorageBackend,
     pub s3: Option<S3Config>,
@@ -1186,6 +1188,7 @@ impl std::fmt::Debug for EscurelConfig {
             env,
             data_dir,
             listen_http,
+            listen_explicit,
             tenant,
             storage_backend,
             s3,
@@ -1262,6 +1265,7 @@ impl std::fmt::Debug for EscurelConfig {
             .field("env", env)
             .field("data_dir", data_dir)
             .field("listen_http", listen_http)
+            .field("listen_explicit", listen_explicit)
             .field("tenant", tenant)
             .field("storage_backend", storage_backend)
             .field("s3", s3)
@@ -1704,11 +1708,14 @@ impl EscurelConfig {
             crate::local_mode::ServerMode::Server => "0.0.0.0:8080",
             crate::local_mode::ServerMode::Local => crate::local_mode::DEFAULT_LOCAL_LISTEN_HTTP,
         };
-        let listen_http = pick(
-            "ESCUREL_SERVER_LISTEN_HTTP",
-            toml_cfg.server.listen_http,
-            default_listen,
-        );
+        let env_listen_http = env
+            .get("ESCUREL_SERVER_LISTEN_HTTP")
+            .filter(|v| !v.trim().is_empty());
+        let listen_explicit =
+            env_listen_http.is_some() || toml_cfg.server.listen_explicit.unwrap_or(false);
+        let listen_http = env_listen_http
+            .or(toml_cfg.server.listen_http)
+            .unwrap_or_else(|| default_listen.to_owned());
         if mode == crate::local_mode::ServerMode::Local
             && !crate::local_mode::local_listen_is_allowed(
                 &listen_http,
@@ -2578,6 +2585,7 @@ impl EscurelConfig {
             env: server_env,
             data_dir,
             listen_http,
+            listen_explicit,
             tenant,
             storage_backend,
             s3,
@@ -4602,22 +4610,34 @@ impl EscurelConfig {
 
         // Bind the HTTP listener BEFORE opening DuckDB/watchers so port
         // conflicts fail fast and `server.lock` never advertises an unbound port.
-        // When using the default loopback port `127.0.0.1:8080` (with no explicit
-        // `ESCUREL_SERVER_LISTEN_HTTP` override) and another process already owns it,
-        // fall back cleanly to the first free port in `FALLBACK_LOCAL_PORT_RANGE`.
+        // When using an auto-managed local port (neither `listen_explicit = true`
+        // nor an `ESCUREL_SERVER_LISTEN_HTTP` env override) and another process
+        // already owns it, fall back cleanly to a free loopback port in
+        // `FALLBACK_LOCAL_PORT_RANGE` (skipping the occupied port, then `:0`)
+        // and persist the healed port back to `config.toml`.
         let explicit_listen_env = std::env::var("ESCUREL_SERVER_LISTEN_HTTP")
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
-        let (listener, actual_listen) = match tokio::net::TcpListener::bind(&self.listen_http).await
+        let (listener, actual_listen, fell_back) = match tokio::net::TcpListener::bind(
+            &self.listen_http,
+        )
+        .await
         {
-            Ok(l) => (l, self.listen_http.clone()),
+            Ok(l) => (l, self.listen_http.clone(), false),
             Err(e)
                 if e.kind() == std::io::ErrorKind::AddrInUse
-                    && self.listen_http == escurel_local::DEFAULT_LOCAL_LISTEN_HTTP
+                    && !self.listen_explicit
                     && !explicit_listen_env =>
             {
+                let busy_port = self
+                    .listen_http
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok());
                 let mut bound = None;
                 for port in escurel_local::FALLBACK_LOCAL_PORT_RANGE {
+                    if busy_port == Some(port) {
+                        continue;
+                    }
                     let cand = format!("127.0.0.1:{port}");
                     if let Ok(l) = tokio::net::TcpListener::bind(&cand).await {
                         bound = Some((l, cand));
@@ -4646,9 +4666,9 @@ impl EscurelConfig {
                 tracing::warn!(
                     requested = %self.listen_http,
                     bound = %chosen,
-                    "default local port 127.0.0.1:8080 is in use by another process; bound on fallback loopback port"
+                    "managed local port is in use by another process; bound on fallback loopback port"
                 );
-                (l, chosen)
+                (l, chosen, true)
             }
             Err(e) => {
                 return Err(ConfigError::InvalidValue {
@@ -4839,7 +4859,7 @@ impl EscurelConfig {
                 toolcall_detail: crate::ToolcallDetailMode::from_env(),
                 autonomy_lint: crate::AutonomyLintMode::from_env(),
                 egress: self.egress.clone(),
-                listen: self.listen_http.clone(),
+                listen: actual_listen.clone(),
                 version: self.version.clone(),
                 readiness,
                 served_tenant: Some(ws.name.clone()),
@@ -4937,6 +4957,18 @@ impl EscurelConfig {
             value: e.to_string(),
             reason: "failed to bind / serve",
         })?;
+
+        if fell_back
+            && let Some(cfg_path) = self.local_config_path.as_deref()
+            && let Err(err) = persist_healed_listen_http(cfg_path, &handle.local_addr.to_string())
+        {
+            tracing::warn!(
+                path = %cfg_path.display(),
+                listen = %handle.local_addr,
+                error = %err,
+                "failed to persist healed listen_http to config.toml"
+            );
+        }
 
         local_lock.update_url(&format!("http://{}", handle.local_addr))?;
 
@@ -5669,6 +5701,20 @@ fn map_openai_embedder_error(
     }
 }
 
+fn persist_healed_listen_http(path: &std::path::Path, new_listen: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut cfg = escurel_local::LocalConfig::from_toml_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    cfg.server.listen_http = Some(new_listen.to_owned());
+    cfg.server.listen_explicit = None;
+    let body = cfg
+        .to_toml_pretty()
+        .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    escurel_local::write_file_atomic(path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5686,6 +5732,77 @@ mod tests {
     fn ingest_contextualize_defaults_to_structural() {
         let cfg = cfg_from(&[]);
         assert_eq!(cfg.ingest_contextualize, ContextualizeMode::Structural);
+    }
+
+    #[test]
+    fn listen_explicit_tracks_toml_flag_and_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let managed_path = dir.path().join("managed.toml");
+        std::fs::write(
+            &managed_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten_http = \"127.0.0.1:18420\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let managed = cfg_from(&[("ESCUREL_CONFIG", managed_path.to_str().unwrap())]);
+        assert!(!managed.listen_explicit);
+
+        // Non-empty env override marks listen_explicit = true even when TOML omits it.
+        let env_override = cfg_from(&[
+            ("ESCUREL_CONFIG", managed_path.to_str().unwrap()),
+            ("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:18450"),
+        ]);
+        assert!(env_override.listen_explicit);
+        assert_eq!(env_override.listen_http, "127.0.0.1:18450");
+
+        // Whitespace-only env override is treated as unset.
+        let blank_env = cfg_from(&[
+            ("ESCUREL_CONFIG", managed_path.to_str().unwrap()),
+            ("ESCUREL_SERVER_LISTEN_HTTP", "   "),
+        ]);
+        assert!(!blank_env.listen_explicit);
+
+        let explicit_path = dir.path().join("explicit.toml");
+        std::fs::write(
+            &explicit_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten_http = \"127.0.0.1:18420\"\nlisten_explicit = true\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let explicit = cfg_from(&[("ESCUREL_CONFIG", explicit_path.to_str().unwrap())]);
+        assert!(explicit.listen_explicit);
+    }
+
+    #[test]
+    fn persist_healed_listen_http_updates_port_and_preserves_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[server]\nmode = \"local\"\nlisten_http = \"127.0.0.1:18420\"\nrebuild_index_on_boot = \"if-missing\"\n\n[storage]\nbackend = \"fs\"\n",
+        )
+        .unwrap();
+
+        persist_healed_listen_http(&cfg_path, "127.0.0.1:18421").unwrap();
+        let updated = std::fs::read_to_string(&cfg_path).unwrap();
+        let parsed: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed["server"]["listen_http"].as_str(),
+            Some("127.0.0.1:18421")
+        );
+        assert!(parsed["server"].get("listen_explicit").is_none());
+        assert_eq!(
+            parsed["server"]["rebuild_index_on_boot"].as_str(),
+            Some("if-missing")
+        );
+        assert_eq!(parsed["storage"]["backend"].as_str(), Some("fs"));
     }
 
     #[test]

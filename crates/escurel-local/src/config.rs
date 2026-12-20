@@ -108,6 +108,8 @@ pub struct ServerSection {
     pub data_dir: Option<String>,
     #[serde(default, alias = "listen")]
     pub listen_http: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_explicit: Option<bool>,
     #[serde(default)]
     pub allow_non_loopback: Option<bool>,
     #[serde(default)]
@@ -454,6 +456,7 @@ impl Serialize for ServerSection {
         emit_opt(&mut map, "mode", &self.mode)?;
         emit_opt(&mut map, "data_dir", &self.data_dir)?;
         emit_opt(&mut map, "listen_http", &self.listen_http)?;
+        emit_opt(&mut map, "listen_explicit", &self.listen_explicit)?;
         emit_opt(&mut map, "allow_non_loopback", &self.allow_non_loopback)?;
         emit_opt(&mut map, "default_workspace", &self.default_workspace)?;
         emit_opt(&mut map, "log_format", &self.log_format)?;
@@ -740,5 +743,51 @@ api_base = "http://127.0.0.1:9001"
         let mut bad_kind = sync.clone();
         bad_kind.kind = Some("s3".to_owned());
         assert!(validate_sync_section("team", &bad_kind, &data_dir, true).is_err());
+    }
+
+    #[test]
+    fn listen_explicit_omitted_when_none_and_roundtrips_when_true() {
+        let managed = LocalConfig {
+            server: ServerSection {
+                mode: Some("local".to_owned()),
+                listen_http: Some("127.0.0.1:18420".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let managed_toml = managed.to_toml_pretty().unwrap();
+        assert!(
+            !managed_toml.contains("listen_explicit"),
+            "listen_explicit must be omitted when None:\n{managed_toml}"
+        );
+        assert_eq!(
+            LocalConfig::from_toml_str(&managed_toml)
+                .unwrap()
+                .server
+                .listen_explicit,
+            None
+        );
+
+        let explicit = LocalConfig {
+            server: ServerSection {
+                mode: Some("local".to_owned()),
+                listen_http: Some("127.0.0.1:19876".to_owned()),
+                listen_explicit: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let explicit_toml = explicit.to_toml_pretty().unwrap();
+        assert!(
+            explicit_toml.contains("listen_explicit = true"),
+            "listen_explicit = true must serialize:\n{explicit_toml}"
+        );
+        assert_eq!(
+            LocalConfig::from_toml_str(&explicit_toml)
+                .unwrap()
+                .server
+                .listen_explicit,
+            Some(true)
+        );
     }
 }

@@ -1011,4 +1011,122 @@ fn init_with_default_listen_records_bindable_loopback_port_and_explicit_listen_i
     let cfg_default =
         std::fs::read_to_string(cli_default.config_home.join("escurel/config.toml")).unwrap();
     assert!(cfg_default.contains(&format!("listen_http = \"{chosen}\"")));
+    assert!(
+        !cfg_default.contains("listen_explicit"),
+        "auto-managed init must leave listen_explicit unset, got:\n{cfg_default}"
+    );
+    assert!(
+        cfg_explicit.contains("listen_explicit = true"),
+        "explicit --listen init must persist listen_explicit = true, got:\n{cfg_explicit}"
+    );
+}
+
+#[test]
+fn up_auto_heals_taken_managed_port_and_updates_config() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    let cli = IsolatedCli::new();
+    let init = cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+    let initial_listen = init["listen_http"]
+        .as_str()
+        .expect("init JSON must include listen_http");
+
+    // Occupy a port inside FALLBACK_LOCAL_PORT_RANGE (18420..=18499) to simulate
+    // an auto-managed port chosen earlier that later became occupied.
+    let (squatter, occupied_addr) = escurel_local::FALLBACK_LOCAL_PORT_RANGE
+        .into_iter()
+        .find_map(|port| {
+            let addr = format!("127.0.0.1:{port}");
+            TcpListener::bind(&addr).ok().map(|l| (l, addr))
+        })
+        .expect("at least one port in 18420..=18499 must be free to bind as squatter");
+
+    let cfg_path = cli.config_path();
+    let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    let updated_cfg = cfg_raw.replace(
+        &format!("listen_http = \"{initial_listen}\""),
+        &format!("listen_http = \"{occupied_addr}\""),
+    );
+    assert!(
+        updated_cfg.contains(&format!("listen_http = \"{occupied_addr}\"")),
+        "failed to rewrite config listen_http from {initial_listen} to {occupied_addr}:\n{cfg_raw}"
+    );
+    assert!(
+        !updated_cfg.contains("listen_explicit"),
+        "managed config must not set listen_explicit:\n{updated_cfg}"
+    );
+    std::fs::write(&cfg_path, updated_cfg).unwrap();
+
+    let up = cli.run_json(&["up", "--timeout-secs", "15"]);
+    assert_eq!(up["status"], "running", "unexpected up output: {up}");
+    let url = up["url"].as_str().expect("up JSON must include url");
+    let expected_old_url = format!("http://{occupied_addr}");
+    assert_ne!(
+        url, expected_old_url,
+        "escurel up must bind a different free port when managed port is occupied"
+    );
+    let healed_listen = url
+        .strip_prefix("http://")
+        .expect("up url must start with http://");
+    assert!(
+        healed_listen.starts_with("127.0.0.1:"),
+        "healed listen must be loopback, got {healed_listen}"
+    );
+    assert_eq!(
+        up["port_fallback_from"], occupied_addr,
+        "up JSON must report port_fallback_from: {up}"
+    );
+
+    // server.lock must advertise the healed URL.
+    let lock_raw = std::fs::read_to_string(cli.data_dir().join("server.lock")).unwrap();
+    let lock_json: Value = serde_json::from_str(&lock_raw).unwrap();
+    assert_eq!(
+        lock_json["url"], url,
+        "server.lock must advertise healed url: {lock_raw}"
+    );
+
+    // config.toml must persist the healed listen_http without marking it explicit.
+    let persisted_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        persisted_cfg.contains(&format!("listen_http = \"{healed_listen}\"")),
+        "config.toml must persist healed listen_http = {healed_listen}, got:\n{persisted_cfg}"
+    );
+    assert!(
+        !persisted_cfg.contains("listen_explicit"),
+        "auto-healed config must keep listen_explicit unset, got:\n{persisted_cfg}"
+    );
+
+    // /readyz on the healed port must return HTTP 200.
+    let mut stream = TcpStream::connect(healed_listen).expect("connect to healed port");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(
+            format!("GET /readyz HTTP/1.1\r\nHost: {healed_listen}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"),
+        "expected HTTP 200 from /readyz, got:\n{resp}"
+    );
+
+    // `escurel doctor` must report ok.
+    let doctor = cli.run_json(&["doctor"]);
+    assert_eq!(doctor["ok"], true, "doctor failed: {doctor}");
+
+    cli.run_json(&["down"]);
+    drop(squatter);
 }
