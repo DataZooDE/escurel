@@ -258,6 +258,10 @@ if "publish-taps" in jobs:
         errors.append(f"publish-taps.needs must include 'create-release', got: {pt_needs!r}")
     if "secrets." in str(pt.get("if") or ""):
         errors.append("publish-taps job-level `if` must not reference secrets directly (use step env gate)")
+    pt_if = str(pt.get("if") or "")
+    for pre in ("-rc", "-alpha", "-beta"):
+        if pre not in pt_if or "!" not in pt_if:
+            errors.append(f"publish-taps job-level `if` must exclude pre-release tags containing {pre!r}")
     pt_text = str(pt)
     for tok in (
         "TAP_PUBLISH_TOKEN",
