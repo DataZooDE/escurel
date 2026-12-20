@@ -14,7 +14,7 @@
   const state = {
     snapshot: null,
     wizardStep: 1,
-    selectedFolder: null,
+    selectedOption: { kind: "default" },
     customFolder: "",
     workspaceName: "personal",
     packName: "personal-kb",
@@ -23,6 +23,44 @@
     outputText: null,
     clientResults: {},
   };
+
+  function computeDisplayFolder(snap) {
+    const custom = state.customFolder.trim();
+    if (custom) return custom;
+    const ws = state.workspaceName || "personal";
+    if (state.selectedOption.kind === "obsidian") {
+      return state.selectedOption.path;
+    }
+    if (state.selectedOption.kind === "cloud") {
+      return `${state.selectedOption.root}/Escurel/${ws}`;
+    }
+    return snap?.default_root ? `${snap.default_root}/${ws}` : `~/Escurel/${ws}`;
+  }
+
+  function computeSelectedSyncDir(snap) {
+    const custom = state.customFolder.trim();
+    if (custom) return custom;
+    const ws = state.workspaceName || "personal";
+    if (state.selectedOption.kind === "default") {
+      return null;
+    }
+    if (state.selectedOption.kind === "obsidian") {
+      return state.selectedOption.path;
+    }
+    if (state.selectedOption.kind === "cloud") {
+      return `${state.selectedOption.root}/Escurel/${ws}`;
+    }
+    return null;
+  }
+
+  function updateWizardSummary() {
+    const pathEl = $("wizard-summary-path");
+    const wsEl = $("wizard-summary-ws");
+    const packEl = $("wizard-summary-pack");
+    if (wsEl) wsEl.textContent = state.workspaceName || "personal";
+    if (packEl) packEl.textContent = state.packName;
+    if (pathEl) pathEl.textContent = computeDisplayFolder(state.snapshot);
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -63,9 +101,6 @@
     if (!invoke) return;
     try {
       state.snapshot = await invoke("get_snapshot");
-      if (state.selectedFolder === null && state.snapshot.default_root) {
-        state.selectedFolder = `${state.snapshot.default_root}/${state.workspaceName}`;
-      }
       render();
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${err}`);
@@ -229,26 +264,38 @@
 
     const folderList = $("wizard-folder-list");
     folderList.innerHTML = "";
+    const wsName = state.workspaceName || "personal";
     const options = [];
     if (snap.default_root) {
       options.push({
         label: "Default ~/Escurel folder",
         provider: "local",
-        path: `${snap.default_root}/${state.workspaceName || "personal"}`,
+        path: `${snap.default_root}/${wsName}`,
+        selection: { kind: "default" },
       });
     }
     for (const f of snap.detected_folders || []) {
       options.push({
         label: f.label,
         provider: f.provider,
-        path: f.provider === "obsidian" ? f.path : `${f.path}/Escurel/${state.workspaceName || "personal"}`,
+        path: f.provider === "obsidian" ? f.path : `${f.path}/Escurel/${wsName}`,
+        selection:
+          f.provider === "obsidian"
+            ? { kind: "obsidian", path: f.path }
+            : { kind: "cloud", root: f.path },
       });
     }
+
+    const sameSelection = (a, b) =>
+      a.kind === b.kind &&
+      (a.kind === "default" ||
+        (a.kind === "cloud" && a.root === b.root) ||
+        (a.kind === "obsidian" && a.path === b.path));
 
     for (const opt of options) {
       const btn = document.createElement("button");
       btn.type = "button";
-      const isSelected = state.selectedFolder === opt.path && !state.customFolder.trim();
+      const isSelected = sameSelection(state.selectedOption, opt.selection) && !state.customFolder.trim();
       btn.className = `folder-option${isSelected ? " selected" : ""}`;
       const left = document.createElement("div");
       const title = document.createElement("div");
@@ -265,7 +312,7 @@
       btn.appendChild(left);
       btn.appendChild(badge);
       btn.addEventListener("click", () => {
-        state.selectedFolder = opt.path;
+        state.selectedOption = opt.selection;
         state.customFolder = "";
         $("wizard-custom-folder").value = "";
         renderWizard(snap);
@@ -273,10 +320,7 @@
       folderList.appendChild(btn);
     }
 
-    const chosen = state.customFolder.trim() || state.selectedFolder || "(default ~/Escurel/personal)";
-    $("wizard-summary-path").textContent = chosen;
-    $("wizard-summary-ws").textContent = state.workspaceName;
-    $("wizard-summary-pack").textContent = state.packName;
+    updateWizardSummary();
 
     $("wizard-init-btn").disabled = state.busy;
     $("wizard-init-btn").textContent = state.busy ? "Initializing..." : "Initialize & Start Daemon";
@@ -415,12 +459,15 @@
     // Wizard events
     $("wizard-custom-folder").addEventListener("input", (e) => {
       state.customFolder = e.target.value;
+      updateWizardSummary();
     });
     $("wizard-workspace-input").addEventListener("input", (e) => {
       state.workspaceName = e.target.value.trim() || "personal";
+      updateWizardSummary();
     });
     $("wizard-pack-select").addEventListener("change", (e) => {
       state.packName = e.target.value;
+      updateWizardSummary();
     });
     $("wizard-next-1").addEventListener("click", () => {
       state.wizardStep = 2;
@@ -431,7 +478,7 @@
       render();
     });
     $("wizard-init-btn").addEventListener("click", async () => {
-      const syncDir = state.customFolder.trim() || state.selectedFolder || null;
+      const syncDir = computeSelectedSyncDir(state.snapshot);
       const initRes = await runAction("escurel init", () =>
         invoke("run_init_cmd", {
           workspace: state.workspaceName,

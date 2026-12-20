@@ -181,8 +181,9 @@ fn open_workspace_folder_cmd(app: AppHandle, path: String) -> Result<(), String>
     if trimmed.is_empty() {
         return Err("workspace folder path is empty".to_owned());
     }
+    let expanded = cli_bridge::expand_tilde(trimmed, &ProcessEnv);
     app.opener()
-        .open_path(trimmed.to_owned(), None::<&str>)
+        .open_path(expanded.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|e| format!("failed to open folder: {e}"))
 }
 

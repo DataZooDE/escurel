@@ -268,16 +268,22 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
                     }
                 })
                 .await;
-                if let Ok(Ok(data)) = res
-                    && matches!(action.as_str(), "doctor" | "backup")
-                {
-                    let _ = app_clone.emit(
-                        "escurel://diagnostic",
-                        serde_json::json!({
+                if matches!(action.as_str(), "doctor" | "backup") {
+                    let payload = match res {
+                        Ok(Ok(data)) => serde_json::json!({
                             "label": format!("escurel {action}"),
                             "data": data,
                         }),
-                    );
+                        Ok(Err(err)) => serde_json::json!({
+                            "label": format!("escurel {action} (error)"),
+                            "data": err.message,
+                        }),
+                        Err(join_err) => serde_json::json!({
+                            "label": format!("escurel {action} (error)"),
+                            "data": format!("background task failed: {join_err}"),
+                        }),
+                    };
+                    let _ = app_clone.emit("escurel://diagnostic", payload);
                 }
                 refresh_tray_from_cli(&app_clone).await;
                 let _ = app_clone.emit("escurel://status-updated", ());

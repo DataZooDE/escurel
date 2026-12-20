@@ -681,11 +681,54 @@ pub fn build_init_args(workspace: &str, pack: &str, sync_dir: Option<&Path>) -> 
     args
 }
 
-/// Resolve the visible folder path for the given (or default) workspace.
+/// Expand a leading `~` or `~/` (or `~\` on Windows) against the user's home directory.
+#[must_use]
+pub fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
+    let trimmed = raw.trim();
+    let home = match os {
+        TargetOs::Windows => non_empty_env(env, "USERPROFILE").or_else(|| non_empty_env(env, "HOME")),
+        TargetOs::MacOs | TargetOs::Linux => non_empty_env(env, "HOME"),
+    };
+    let Some(home) = home else {
+        return PathBuf::from(trimmed);
+    };
+    if trimmed == "~" {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return PathBuf::from(home).join(rest);
+    }
+    if os == TargetOs::Windows
+        && let Some(rest) = trimmed.strip_prefix("~\\")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Expand a leading `~` against the current OS process environment.
+#[must_use]
+pub fn expand_tilde(raw: &str, env: &dyn EnvLookup) -> PathBuf {
+    expand_tilde_for(raw, TargetOs::current(), env)
+}
+
+/// Resolve the visible folder path for the given (or default) workspace,
+/// expanding a leading `~` if present.
 #[must_use]
 pub fn resolve_workspace_folder(
     status: &DaemonStatus,
     workspace_name: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_workspace_folder_for(status, workspace_name, TargetOs::current(), &ProcessEnv)
+}
+
+/// Resolve the visible folder path for a specific [`TargetOs`] and [`EnvLookup`].
+#[must_use]
+pub fn resolve_workspace_folder_for(
+    status: &DaemonStatus,
+    workspace_name: Option<&str>,
+    os: TargetOs,
+    env: &dyn EnvLookup,
 ) -> Option<PathBuf> {
     let target = workspace_name
         .or(status.active_workspace.as_deref())
@@ -705,7 +748,7 @@ pub fn resolve_workspace_folder(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(|raw| expand_tilde_for(raw, os, env))
 }
 
 /// Invoke `escurel` with the given arguments and return its stdout.
@@ -821,13 +864,25 @@ fn parse_loopback_http_host_port(url: &str) -> Option<(String, u16)> {
     is_loopback.then(|| (host.to_owned(), port))
 }
 
-fn loopback_http_get(host: &str, port: u16, path: &str) -> Option<String> {
-    let addr: SocketAddr = (host, port).to_socket_addrs().ok()?.next()?;
-    if !addr.ip().is_loopback() {
-        return None;
+fn connect_first_loopback(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+) -> Option<TcpStream> {
+    for addr in addrs {
+        if !addr.ip().is_loopback() {
+            continue;
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) {
+            return Some(stream);
+        }
     }
+    None
+}
+
+fn loopback_http_get(host: &str, port: u16, path: &str) -> Option<String> {
     let timeout = Duration::from_millis(800);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let addrs = (host, port).to_socket_addrs().ok()?;
+    let mut stream = connect_first_loopback(addrs, timeout)?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     let req = format!("GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
@@ -1417,6 +1472,67 @@ mod tests {
             Some(PathBuf::from("/home/alice/OneDrive/Escurel/work"))
         );
         assert_eq!(resolve_workspace_folder(&st, Some("missing")), None);
+
+        // Tilde expansion across Unix & Windows.
+        let unix = map_env(&[("HOME", "/home/alice")]);
+        assert_eq!(
+            expand_tilde_for("~", TargetOs::Linux, &unix),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            expand_tilde_for("~/Escurel/personal", TargetOs::Linux, &unix),
+            PathBuf::from("/home/alice/Escurel/personal")
+        );
+        assert_eq!(
+            expand_tilde_for("~bob/Escurel", TargetOs::Linux, &unix),
+            PathBuf::from("~bob/Escurel")
+        );
+        assert_eq!(
+            expand_tilde_for("/abs/path", TargetOs::Linux, &unix),
+            PathBuf::from("/abs/path")
+        );
+        let empty = map_env(&[]);
+        assert_eq!(
+            expand_tilde_for("~/Escurel/personal", TargetOs::Linux, &empty),
+            PathBuf::from("~/Escurel/personal")
+        );
+        let win = map_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        assert_eq!(
+            expand_tilde_for(r"~\Escurel\personal", TargetOs::Windows, &win),
+            PathBuf::from(r"C:\Users\alice").join(r"Escurel\personal")
+        );
+
+        let mut tilde_st = st.clone();
+        tilde_st.workspaces[0].sync_path = Some("~/Escurel/personal".to_owned());
+        assert_eq!(
+            resolve_workspace_folder_for(&tilde_st, Some("personal"), TargetOs::Linux, &unix),
+            Some(PathBuf::from("/home/alice/Escurel/personal"))
+        );
+    }
+
+    #[test]
+    fn connect_first_loopback_skips_non_loopback_and_falls_back() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind temp");
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let non_loopback: SocketAddr = "10.0.0.1:8080".parse().unwrap();
+        let closed_loopback: SocketAddr = format!("127.0.0.1:{closed_port}").parse().unwrap();
+        let live_loopback: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        // Rejects non-loopback-only list.
+        assert!(connect_first_loopback([non_loopback], Duration::from_millis(200)).is_none());
+
+        // Skips non-loopback and closed loopback, connects to live loopback.
+        let stream = connect_first_loopback(
+            [non_loopback, closed_loopback, live_loopback],
+            Duration::from_millis(300),
+        );
+        assert!(stream.is_some(), "expected fallback to live loopback addr");
     }
 
     // --- CLI runner integration with fake executable ---
