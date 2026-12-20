@@ -7,328 +7,894 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <div class="app-shell">
-      <header class="topbar">
-        <div class="brand">
+    <!-- Missing CLI Full-Bleed Shell -->
+    <div id="shell-missing" class="centered-shell hidden">
+      <div class="drag-strip" data-tauri-drag-region></div>
+      <div class="onboarding-card">
+        <div class="brand-row">
           <div class="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <rect x="4" y="4" width="16" height="3.2" rx="1.6" fill="#F7FAFC" />
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="4" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
               <rect x="4" y="10.4" width="11" height="3.2" rx="1.6" fill="#C8E8E4" />
-              <rect x="4" y="16.8" width="16" height="3.2" rx="1.6" fill="#F7FAFC" />
+              <rect x="4" y="16.8" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
               <circle cx="18.2" cy="12" r="2.3" fill="#F59E0B" />
             </svg>
           </div>
-          <div>
-            <h1 class="brand-title">Escurel</h1>
-            <p class="brand-sub">Solo Local Mode</p>
-          </div>
+          <span class="brand-name">Escurel</span>
+          <span class="solo-pill">Solo</span>
         </div>
-        <div class="topbar-actions">
-          <span id="status-badge" class="badge badge-stopped">
-            <span class="badge-dot"></span>Loading...
-          </span>
-          <span id="mode-badge" class="badge badge-mode hidden">Offline keyword search</span>
-          <span id="conflict-badge" class="badge badge-warning hidden">0 conflicts</span>
-          <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary hidden">
-            Start daemon
+        <h1 class="onboarding-title">Escurel CLI not found</h1>
+        <p id="missing-cli-detail" class="onboarding-desc"></p>
+        <div class="onboarding-actions">
+          <button id="missing-refresh-btn" type="button" class="btn btn-primary">
+            Check Again
           </button>
-          <button id="refresh-btn" type="button" class="btn btn-sm">Refresh</button>
         </div>
-      </header>
+      </div>
+    </div>
 
-      <div id="banner-slot"></div>
-
-      <!-- Missing CLI view -->
-      <section id="missing-cli-view" class="card hidden">
-        <h2 class="card-title">Escurel CLI not found</h2>
-        <p id="missing-cli-detail" class="card-desc"></p>
-      </section>
-
-      <!-- 3-step guided setup wizard (shown when uninitialized) -->
-      <section id="wizard-view" class="hidden">
-        <div class="stepper">
-          <div id="step-pill-1" class="step-pill active">1. Workspace folder</div>
-          <div id="step-pill-2" class="step-pill">2. Seed personal-kb</div>
-          <div id="step-pill-3" class="step-pill">3. Connect AI clients</div>
+    <!-- Onboarding Full-Bleed Shell -->
+    <div id="shell-onboarding" class="centered-shell hidden">
+      <div class="drag-strip" data-tauri-drag-region></div>
+      <div class="onboarding-card">
+        <div class="onboarding-header">
+          <div class="brand-row">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                <rect x="4" y="4" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
+                <rect x="4" y="10.4" width="11" height="3.2" rx="1.6" fill="#C8E8E4" />
+                <rect x="4" y="16.8" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
+                <circle cx="18.2" cy="12" r="2.3" fill="#F59E0B" />
+              </svg>
+            </div>
+            <span class="brand-name">Escurel</span>
+            <span class="solo-pill">Solo</span>
+          </div>
+          <div class="stepper-dots" role="tablist" aria-label="Setup steps">
+            <span id="ob-dot-1" class="step-dot active" aria-label="Step 1"></span>
+            <span id="ob-dot-2" class="step-dot" aria-label="Step 2"></span>
+            <span id="ob-dot-3" class="step-dot" aria-label="Step 3"></span>
+          </div>
         </div>
 
-        <div id="wizard-step-1" class="card">
-          <h2 class="card-title">Choose your visible Markdown folder</h2>
-          <p class="card-desc">
-            Plain Markdown and <code>blobs/</code> stay here. Runtime state, DuckDB indexes, and
-            tokens stay in OS app data.
+        <div id="ob-toast-slot" class="toast-slot"></div>
+
+        <!-- Step 1: Folder -->
+        <div id="wizard-step-1" class="wizard-step">
+          <h1 class="onboarding-title">Choose your workspace folder</h1>
+          <p class="onboarding-desc">
+            Plain Markdown notes and files live here so you always own them. Indexes, cache, and
+            access tokens stay strictly inside OS app data.
           </p>
-          <div id="wizard-folder-list" class="folder-list"></div>
-          <div class="field">
-            <label for="wizard-custom-folder">Or enter a custom folder path</label>
-            <input
-              id="wizard-custom-folder"
-              type="text"
-              class="input"
-              placeholder="/path/to/Escurel/personal"
-            />
+          <div id="wizard-folder-list" class="folder-option-list"></div>
+          <div class="wizard-picker-bar">
+            <button id="wizard-pick-folder-btn" type="button" class="btn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+              <span>Choose Folder…</span>
+            </button>
+            <span id="wizard-selected-path" class="path-inline">—</span>
           </div>
-          <div class="wizard-footer">
-            <span></span>
-            <button id="wizard-next-1" type="button" class="btn btn-primary">Next</button>
+          <details class="disclosure disclosure-compact">
+            <summary>Or enter a path manually</summary>
+            <div class="disclosure-body">
+              <input
+                id="wizard-custom-folder"
+                type="text"
+                class="input"
+                placeholder="/path/to/Escurel/personal"
+                aria-label="Custom folder path"
+              />
+            </div>
+          </details>
+          <div class="onboarding-actions">
+            <span class="step-caption">Step 1 of 3</span>
+            <button id="wizard-next-1" type="button" class="btn btn-primary">Continue</button>
           </div>
         </div>
 
-        <div id="wizard-step-2" class="card hidden">
-          <h2 class="card-title">Name your workspace &amp; starter pack</h2>
-          <p class="card-desc">
-            Sets up your workspace, creates a private local access key, and starts Escurel in the
-            background on this computer.
+        <!-- Step 2: Workspace & Starter Pack -->
+        <div id="wizard-step-2" class="wizard-step hidden">
+          <h1 class="onboarding-title">Name your workspace</h1>
+          <p class="onboarding-desc">
+            Escurel creates your local workspace, seeds starter templates, and starts its private
+            loopback daemon.
           </p>
           <div class="field">
             <label for="wizard-workspace-input">Workspace name</label>
-            <input id="wizard-workspace-input" type="text" class="input" value="personal" />
+            <input
+              id="wizard-workspace-input"
+              type="text"
+              class="input"
+              value="personal"
+              spellcheck="false"
+            />
           </div>
           <div class="field">
-            <label for="wizard-pack-select">Starter pack</label>
-            <select id="wizard-pack-select" class="select">
-              <option value="personal-kb" selected>personal-kb (notes, decisions, docs)</option>
-              <option value="project-memory">project-memory (engineering specs &amp; ADRs)</option>
-            </select>
+            <label>Starter pack</label>
+            <div id="wizard-pack-cards" class="choice-card-grid">
+              <button
+                type="button"
+                class="choice-card selected"
+                data-pack="personal-kb"
+                aria-pressed="true"
+              >
+                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-desc">Notes, projects, decisions, people, and documents</div>
+              </button>
+              <button
+                type="button"
+                class="choice-card"
+                data-pack="project-memory"
+                aria-pressed="false"
+              >
+                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-desc">Engineering specs, ADRs, and architecture notes</div>
+              </button>
+            </div>
           </div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-label">Workspace</div>
-              <div id="wizard-summary-ws" class="meta-value">personal</div>
+          <div class="summary-strip">
+            <div class="summary-cell">
+              <div class="summary-label">Workspace</div>
+              <div id="wizard-summary-ws" class="summary-value">personal</div>
             </div>
-            <div>
-              <div class="meta-label">Pack</div>
-              <div id="wizard-summary-pack" class="meta-value">personal-kb</div>
+            <div class="summary-cell">
+              <div class="summary-label">Starter pack</div>
+              <div id="wizard-summary-pack" class="summary-value">personal-kb</div>
             </div>
-            <div>
-              <div class="meta-label">Folder</div>
-              <div id="wizard-summary-path" class="meta-value">~/Escurel/personal</div>
+            <div class="summary-cell summary-cell-wide">
+              <div class="summary-label">Folder</div>
+              <div id="wizard-summary-path" class="summary-value">~/Escurel/personal</div>
             </div>
           </div>
-          <div class="wizard-footer">
+          <div class="onboarding-actions">
             <button id="wizard-back-2" type="button" class="btn">Back</button>
             <button id="wizard-init-btn" type="button" class="btn btn-primary">
-              Initialize &amp; Start Daemon
+              Initialize &amp; Start
             </button>
           </div>
         </div>
 
-        <div id="wizard-step-3" class="card hidden">
-          <h2 class="card-title">Connect your AI clients (optional)</h2>
-          <p class="card-desc">
-            Wire local MCP access in one click. You can also connect or reconnect clients later.
+        <!-- Step 3: Connect Clients -->
+        <div id="wizard-step-3" class="wizard-step hidden">
+          <h1 class="onboarding-title">Connect your AI clients</h1>
+          <p class="onboarding-desc">
+            Wire local MCP access in one click. You can connect or reconnect additional clients
+            anytime from the sidebar.
           </p>
-          <div id="wizard-connectors" class="connector-grid"></div>
-          <div class="starter-prompts-block">
-            <div class="starter-prompts-title">Now ask Claude...</div>
-            <div id="wizard-starter-prompts" class="starter-prompts-list"></div>
+          <div id="wizard-connectors" class="client-mini-grid"></div>
+          <div class="inset-panel ob-prompts-panel">
+            <div class="inset-panel-label">Try asking Claude</div>
+            <div id="wizard-starter-prompts" class="prompt-list"></div>
           </div>
-          <div class="wizard-footer">
-            <span></span>
+          <div class="onboarding-actions">
+            <span class="step-caption">Step 3 of 3</span>
             <button id="wizard-finish-btn" type="button" class="btn btn-primary">
-              Go to Dashboard
+              Open Dashboard
             </button>
           </div>
         </div>
-      </section>
+      </div>
+    </div>
 
-      <!-- Initialized dashboard -->
-      <section id="dashboard-view" class="hidden">
-        <div id="conflict-banner" class="banner banner-warning conflict-banner hidden">
-          <div id="conflict-summary" class="conflict-summary"></div>
-          <ul id="conflict-list" class="conflict-list hidden"></ul>
+    <!-- Main Full-Bleed Desktop Shell -->
+    <div id="shell-app" class="app-shell hidden">
+      <!-- Left Source-List Sidebar -->
+      <aside class="sidebar" aria-label="Navigation">
+        <div class="sidebar-top" data-tauri-drag-region>
+          <div class="brand-row" data-tauri-drag-region>
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <rect x="4" y="4" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
+                <rect x="4" y="10.4" width="11" height="3.2" rx="1.6" fill="#C8E8E4" />
+                <rect x="4" y="16.8" width="16" height="3.2" rx="1.6" fill="#FFFFFF" />
+                <circle cx="18.2" cy="12" r="2.3" fill="#F59E0B" />
+              </svg>
+            </div>
+            <span class="brand-name">Escurel</span>
+            <span class="solo-pill">Solo</span>
+          </div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Active Workspace</h2>
-              <p class="card-desc">Switch between your workspaces or open your Markdown folder.</p>
+        <div class="sidebar-scroll">
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Navigate</span>
             </div>
-            <button id="toggle-add-ws-btn" type="button" class="btn btn-sm">+ Add Workspace</button>
+            <nav class="nav-list" aria-label="Primary views">
+              <button type="button" id="nav-overview" class="nav-item active" data-view="overview">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                </svg>
+                <span class="nav-label">Overview</span>
+                <span class="nav-kbd" aria-hidden="true">1</span>
+              </button>
+
+              <button type="button" id="nav-ingest" class="nav-item" data-view="ingest">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M5 19h14a2 2 0 0 0 2-2v-3" />
+                  <path d="M3 14v3a2 2 0 0 0 2 2" />
+                </svg>
+                <span class="nav-label">Ingest</span>
+                <span class="nav-kbd" aria-hidden="true">2</span>
+              </button>
+
+              <button type="button" id="nav-clients" class="nav-item" data-view="clients">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22v-5" />
+                  <path d="M9 8V2" />
+                  <path d="M15 8V2" />
+                  <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
+                </svg>
+                <span class="nav-label">AI Clients</span>
+                <span id="nav-clients-count" class="nav-pill">0/4</span>
+              </button>
+
+              <button type="button" id="nav-search" class="nav-item" data-view="search">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" />
+                </svg>
+                <span class="nav-label">Search &amp; Models</span>
+                <span class="nav-kbd" aria-hidden="true">4</span>
+              </button>
+
+              <button type="button" id="nav-health" class="nav-item" data-view="health">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+                <span class="nav-label">Backups &amp; Health</span>
+                <span id="nav-health-kbd" class="nav-kbd" aria-hidden="true">5</span>
+                <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
+              </button>
+            </nav>
           </div>
-          <div class="ws-row">
-            <select id="workspace-select" class="select" aria-label="Active workspace"></select>
-            <div id="workspace-folder-path" class="path-pill">—</div>
-            <button id="open-folder-btn" type="button" class="btn btn-sm">Open Folder</button>
+
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Workspaces</span>
+              <button
+                type="button"
+                id="sidebar-add-ws-btn"
+                class="icon-btn icon-btn-xs"
+                title="Add workspace"
+                aria-label="Add workspace"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+              </button>
+            </div>
+            <div id="sidebar-workspaces-list" class="ws-list"></div>
           </div>
-          <div id="add-workspace-panel" class="subpanel hidden">
-            <div class="subpanel-title">Add a new workspace</div>
-            <div class="form-row-2">
-              <div class="field">
-                <label for="add-ws-name">Workspace name</label>
-                <input id="add-ws-name" type="text" class="input" placeholder="work" />
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" id="nav-settings" class="nav-item" data-view="settings">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span class="nav-label">Settings</span>
+            <span class="nav-kbd" aria-hidden="true">,</span>
+          </button>
+          <div id="sidebar-status-strip" class="sidebar-status-strip">
+            <span id="sidebar-status-dot" class="status-dot dot-stopped"></span>
+            <span id="sidebar-status-text">Stopped</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Detail Pane -->
+      <main class="detail-pane">
+        <header class="topbar" data-tauri-drag-region>
+          <div class="topbar-title-group" data-tauri-drag-region>
+            <h1 id="topbar-title" class="topbar-title">Overview</h1>
+            <p id="topbar-subtitle" class="topbar-subtitle">—</p>
+          </div>
+          <div class="topbar-actions">
+            <span id="status-badge" class="pill pill-stopped">
+              <span class="pill-dot"></span>
+              <span id="status-badge-text">Loading</span>
+            </span>
+            <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary">
+              Start
+            </button>
+            <button
+              id="refresh-btn"
+              type="button"
+              class="icon-btn"
+              title="Refresh (Cmd/Ctrl+R)"
+              aria-label="Refresh status"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div id="view-body" class="view-body">
+          <div id="toast-slot" class="toast-slot"></div>
+
+          <!-- View 1: Overview -->
+          <section id="view-overview" class="view-panel">
+            <div class="hero-card">
+              <div class="hero-top">
+                <div class="hero-identity">
+                  <div class="hero-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                    </svg>
+                  </div>
+                  <div class="hero-title-stack">
+                    <div class="hero-title-row">
+                      <h2 id="overview-ws-name" class="hero-title">personal</h2>
+                      <span id="overview-pack-pill" class="chip">personal-kb</span>
+                      <span id="overview-sync-pill" class="chip">Local</span>
+                    </div>
+                    <div id="overview-endpoint" class="hero-meta">Local daemon</div>
+                  </div>
+                </div>
+                <div id="overview-mode-chip" class="chip chip-teal">Offline keyword</div>
               </div>
-              <div class="field">
-                <label for="add-ws-pack">Starter pack</label>
-                <select id="add-ws-pack" class="select select-full">
-                  <option value="personal-kb" selected>personal-kb (notes, decisions, docs)</option>
-                  <option value="project-memory">project-memory (engineering specs &amp; ADRs)</option>
-                </select>
+
+              <div class="path-bar">
+                <span id="overview-folder-path" class="path-bar-text">—</span>
+                <div class="path-bar-actions">
+                  <button id="overview-copy-path-btn" type="button" class="btn btn-sm btn-ghost">
+                    Copy Path
+                  </button>
+                  <button id="overview-reveal-btn" type="button" class="btn btn-sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                      <path d="M15 3h6v6" />
+                      <path d="M10 14 21 3" />
+                    </svg>
+                    <span id="overview-reveal-label">Reveal in Finder</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="metrics-strip">
+                <div class="metric-cell">
+                  <div class="metric-label">Skills</div>
+                  <div id="metric-skills" class="metric-value tabular">0</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-label">Pages</div>
+                  <div id="metric-pages" class="metric-value tabular">0</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-label">Search</div>
+                  <div id="metric-search" class="metric-value metric-value-sm">Offline keyword</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-label">Sync Conflicts</div>
+                  <div id="metric-conflicts" class="metric-value tabular is-ok">0</div>
+                </div>
               </div>
             </div>
-            <div class="field">
-              <label for="add-ws-folder-select">Folder location</label>
+
+            <div id="conflict-strip" class="conflict-card hidden">
+              <div class="conflict-card-header">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                  <path d="M12 9v4" />
+                  <path d="M12 17h.01" />
+                </svg>
+                <span id="conflict-summary">Sync conflicts detected</span>
+              </div>
+              <ul id="conflict-list" class="conflict-list"></ul>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="panel-card">
+                <div class="panel-card-header">
+                  <h3 class="panel-title">Quick Actions</h3>
+                </div>
+                <div class="action-rows">
+                  <button type="button" id="qa-ingest" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <path d="M14 2v6h6" />
+                        <path d="M12 18v-6" />
+                        <path d="m9 15 3-3 3 3" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Ingest Files…</span>
+                      <span class="action-row-desc">Index PDF, Office, or Markdown files</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-clients" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22v-5" />
+                        <path d="M9 8V2" />
+                        <path d="M15 8V2" />
+                        <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Connect AI Client</span>
+                      <span class="action-row-desc">Claude, Codex &amp; VS Code MCP setup</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-backup" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 8v13H3V8" />
+                        <path d="M1 3h22v5H1z" />
+                        <path d="M10 12h4" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Create Backup</span>
+                      <span class="action-row-desc">Export a portable workspace archive</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-doctor" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        <path d="m9 12 2 2 4-4" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Run Health Check</span>
+                      <span class="action-row-desc">Verify config, tokens, and sync</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-card-header">
+                  <h3 class="panel-title">Try Asking Claude</h3>
+                </div>
+                <div id="overview-starter-prompts" class="prompt-list"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- View 2: Ingest -->
+          <section id="view-ingest" class="view-panel hidden">
+            <div id="ingest-dropzone" class="dropzone" tabindex="0">
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                </svg>
+              </div>
+              <h2 class="dropzone-title">Drop files or folders to index</h2>
+              <p class="dropzone-sub">
+                PDF, DOCX, PPTX, XLSX, Markdown, and plain text. Folders are scanned recursively
+                into <strong id="ingest-ws-target">personal</strong>.
+              </p>
+              <div class="dropzone-actions">
+                <button id="ingest-pick-files-btn" type="button" class="btn btn-primary">
+                  Choose Files…
+                </button>
+                <button id="ingest-pick-folder-btn" type="button" class="btn">
+                  Choose Folder…
+                </button>
+              </div>
+            </div>
+
+            <div id="ingest-status" class="inline-feedback hidden"></div>
+
+            <details class="disclosure">
+              <summary>Or paste a path manually</summary>
+              <div class="disclosure-body disclosure-row">
+                <input
+                  id="ingest-path-input"
+                  type="text"
+                  class="input"
+                  placeholder="/path/to/file.pdf or folder"
+                  aria-label="Manual path to ingest"
+                />
+                <button id="ingest-path-btn" type="button" class="btn">Ingest Path</button>
+              </div>
+            </details>
+
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <h3 class="panel-title">Recent Ingest Activity</h3>
+                <button id="ingest-clear-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                  Clear
+                </button>
+              </div>
+              <div id="ingest-activity-list" class="activity-list"></div>
+            </div>
+          </section>
+
+          <!-- View 3: AI Clients -->
+          <section id="view-clients" class="view-panel hidden">
+            <p class="view-lead">
+              Connect local MCP access in one click without editing JSON configuration files.
+            </p>
+            <div id="clients-grid" class="clients-grid"></div>
+          </section>
+
+          <!-- View 4: Search & Models -->
+          <section id="view-search" class="view-panel hidden">
+            <div class="mode-selector-grid" role="radiogroup" aria-label="Search mode">
+              <button
+                type="button"
+                id="mode-card-zero"
+                class="mode-card selected"
+                role="radio"
+                aria-checked="true"
+              >
+                <div class="mode-card-top">
+                  <span class="mode-card-title">Offline Keyword Search</span>
+                  <span class="chip">zero</span>
+                </div>
+                <p class="mode-card-desc">
+                  Fast local BM25 ranking inside DuckDB. Requires no API keys and keeps all text on
+                  this computer.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                id="mode-card-hybrid"
+                class="mode-card"
+                role="radio"
+                aria-checked="false"
+              >
+                <div class="mode-card-top">
+                  <span class="mode-card-title">Hybrid Semantic Search</span>
+                  <span class="chip chip-teal">vector + keyword</span>
+                </div>
+                <p class="mode-card-desc">
+                  Blends keyword matching with dense embeddings from Gemini, OpenAI, or OpenRouter
+                  for conceptual recall.
+                </p>
+              </button>
+            </div>
+
+            <div id="hybrid-config-panel" class="panel-card hidden">
+              <div class="panel-card-header">
+                <h3 class="panel-title">Embedding Provider</h3>
+                <span id="embedding-current-chip" class="chip">zero</span>
+              </div>
+
+              <div class="field">
+                <label>Provider</label>
+                <div class="segmented" role="radiogroup" aria-label="Embedding provider">
+                  <button type="button" class="seg-btn active" data-provider="gemini" role="radio" aria-checked="true">
+                    Gemini
+                  </button>
+                  <button type="button" class="seg-btn" data-provider="openai" role="radio" aria-checked="false">
+                    OpenAI
+                  </button>
+                  <button type="button" class="seg-btn" data-provider="openrouter" role="radio" aria-checked="false">
+                    OpenRouter
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="embedding-api-key-input">API Key</label>
+                <div class="secret-input-group">
+                  <input
+                    id="embedding-api-key-input"
+                    type="password"
+                    class="input"
+                    placeholder="Paste API key (stored privately in OS app data)"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button
+                    id="embedding-key-toggle-btn"
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    aria-label="Show API key"
+                    aria-pressed="false"
+                  >
+                    Show
+                  </button>
+                </div>
+                <p class="field-hint">
+                  Saved strictly inside OS app data with owner-only permissions (<code>0600</code>).
+                  Keys are never written into <code>~/Escurel/</code>.
+                </p>
+              </div>
+
+              <div class="field">
+                <label>Or use an existing key file</label>
+                <div class="picker-inline">
+                  <button id="embedding-pick-key-btn" type="button" class="btn btn-sm">
+                    Choose Key File…
+                  </button>
+                  <span id="embedding-key-file-path" class="path-inline">None selected</span>
+                  <button id="embedding-clear-key-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="embedding-model-input">Model override (optional)</label>
+                <input
+                  id="embedding-model-input"
+                  type="text"
+                  class="input"
+                  placeholder="Default for provider"
+                  spellcheck="false"
+                />
+              </div>
+            </div>
+
+            <div class="save-bar">
+              <div class="save-bar-left">
+                <span id="embedding-dirty-chip" class="chip chip-amber hidden">Unsaved changes</span>
+                <span id="embedding-status" class="inline-feedback-text"></span>
+              </div>
+              <button id="embedding-apply-btn" type="button" class="btn btn-primary">
+                Save &amp; Restart Daemon
+              </button>
+            </div>
+          </section>
+
+          <!-- View 5: Backups & Health -->
+          <section id="view-health" class="view-panel hidden">
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">System Health</h3>
+                  <span id="doctor-status-pill" class="pill pill-stopped">Not checked</span>
+                </div>
+                <button id="doctor-btn" type="button" class="btn btn-sm btn-primary">
+                  Run Health Check
+                </button>
+              </div>
+              <div id="doctor-checklist" class="check-list"></div>
+              <details id="doctor-details" class="disclosure hidden">
+                <summary>Technical details</summary>
+                <pre id="doctor-raw" class="code-panel"></pre>
+              </details>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">Backups &amp; Recovery</h3>
+                </div>
+                <div class="header-btn-group">
+                  <button id="restore-pick-btn" type="button" class="btn btn-sm">
+                    Restore from Backup…
+                  </button>
+                  <button id="backup-btn" type="button" class="btn btn-sm btn-primary">
+                    Create Backup
+                  </button>
+                </div>
+              </div>
+              <p class="panel-desc">
+                Archives capture canonical Markdown and blobs from your active workspace. Indexes
+                rebuild automatically on restore.
+              </p>
+
+              <div id="backup-result-row" class="result-strip hidden">
+                <div class="result-strip-body">
+                  <div class="result-strip-label">Latest backup archive</div>
+                  <div id="backup-archive-path" class="result-strip-path">—</div>
+                </div>
+                <button id="backup-reveal-btn" type="button" class="btn btn-sm">
+                  Reveal in Finder
+                </button>
+              </div>
+
+              <div id="restore-confirm-bar" class="confirm-bar hidden">
+                <div class="confirm-bar-body">
+                  <div class="confirm-bar-title">Restore backup into active workspace?</div>
+                  <div id="restore-archive-path" class="confirm-bar-path">—</div>
+                  <div class="confirm-bar-warn">
+                    Matching canonical Markdown and blob files in this workspace will be overwritten.
+                  </div>
+                </div>
+                <div class="confirm-bar-actions">
+                  <button id="restore-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                  <button id="restore-confirm-btn" type="button" class="btn btn-sm btn-danger">
+                    Restore Backup
+                  </button>
+                </div>
+              </div>
+
+              <details id="backup-details" class="disclosure hidden">
+                <summary>Technical details</summary>
+                <pre id="backup-raw" class="code-panel"></pre>
+              </details>
+            </div>
+          </section>
+
+          <!-- View 6: Settings -->
+          <section id="view-settings" class="view-panel hidden">
+            <div class="pref-group">
+              <div class="pref-group-label">Startup</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Launch Escurel at login</div>
+                    <div class="pref-row-desc">
+                      Automatically start Escurel Desktop and your local daemon when you sign in.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="autostart-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Launch Escurel at login"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Storage &amp; Diagnostics</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">OS App Data</div>
+                    <div id="settings-data-dir" class="pref-row-mono">—</div>
+                  </div>
+                  <button id="settings-reveal-data-btn" type="button" class="btn btn-sm">
+                    Reveal
+                  </button>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">CLI Binary</div>
+                    <div id="settings-bin-path" class="pref-row-mono">—</div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Desktop Version</div>
+                    <div class="pref-row-desc">
+                      <span id="settings-version">—</span>
+                      <span id="update-status" class="update-status hidden"></span>
+                    </div>
+                  </div>
+                  <button id="check-update-btn" type="button" class="btn btn-sm">
+                    Check for updates
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Maintenance</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Preview Uninstall</div>
+                    <div class="pref-row-desc">
+                      Inspect which OS app data files would be removed. Your <code>~/Escurel/</code>
+                      Markdown folder is preserved.
+                    </div>
+                  </div>
+                  <button id="uninstall-preview-btn" type="button" class="btn btn-sm">
+                    Preview Uninstall
+                  </button>
+                </div>
+                <div id="uninstall-preview-panel" class="uninstall-preview hidden">
+                  <div class="uninstall-col">
+                    <div class="uninstall-col-title is-ok">Preserved (your data)</div>
+                    <ul id="uninstall-preserved-list" class="uninstall-list"></ul>
+                  </div>
+                  <div class="uninstall-col">
+                    <div class="uninstall-col-title is-warn">Removed (app data &amp; config)</div>
+                    <ul id="uninstall-removed-list" class="uninstall-list"></ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- Add Workspace Modal Sheet -->
+    <div id="modal-add-ws" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-add-ws-title">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="modal-add-ws-title" class="modal-title">Add Workspace</h2>
+          <button id="add-ws-close-btn" type="button" class="icon-btn icon-btn-xs" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="add-ws-name">Workspace name</label>
+            <input id="add-ws-name" type="text" class="input" placeholder="work" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label>Starter pack</label>
+            <div id="add-ws-pack-cards" class="choice-card-grid">
+              <button type="button" class="choice-card selected" data-pack="personal-kb" aria-pressed="true">
+                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-desc">Notes, decisions, docs</div>
+              </button>
+              <button type="button" class="choice-card" data-pack="project-memory" aria-pressed="false">
+                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-desc">Specs &amp; ADRs</div>
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="add-ws-folder-select">Folder location</label>
+            <div class="select-wrap">
               <select id="add-ws-folder-select" class="select select-full"></select>
+              <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
             </div>
-            <div class="field">
-              <label for="add-ws-custom-dir">Or custom folder path (optional)</label>
+          </div>
+          <div class="picker-inline">
+            <button id="add-ws-pick-folder-btn" type="button" class="btn btn-sm">
+              Choose Folder…
+            </button>
+            <span id="add-ws-picked-path" class="path-inline">Using location above</span>
+          </div>
+          <details class="disclosure disclosure-compact">
+            <summary>Or enter a path manually</summary>
+            <div class="disclosure-body">
               <input
                 id="add-ws-custom-dir"
                 type="text"
                 class="input"
-                placeholder="Leave blank to use the selected location above"
+                placeholder="Leave blank to use selected folder"
               />
             </div>
-            <div class="subpanel-actions">
-              <button id="add-ws-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
-              <button id="add-ws-submit-btn" type="button" class="btn btn-sm btn-primary">
-                Create Workspace
-              </button>
-            </div>
-          </div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-label">Listen URL</div>
-              <div id="meta-url" class="meta-value">—</div>
-            </div>
-            <div>
-              <div class="meta-label">Starter Pack</div>
-              <div id="meta-pack" class="meta-value">—</div>
-            </div>
-            <div>
-              <div class="meta-label">Daemon PID</div>
-              <div id="meta-pid" class="meta-value">—</div>
-            </div>
-          </div>
+          </details>
         </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Document Ingest</h2>
-              <p class="card-desc">Drop PDF, DOCX, PPTX, XLSX, or Markdown files and folders straight into your active workspace.</p>
-            </div>
-          </div>
-          <div id="ingest-dropzone" class="dropzone" tabindex="0">
-            <div class="dropzone-title">Drop files or folders here</div>
-            <div class="dropzone-sub">PDF · DOCX · PPTX · XLSX · Markdown (recursive)</div>
-          </div>
-          <div class="ingest-manual-row">
-            <input
-              id="ingest-path-input"
-              type="text"
-              class="input"
-              placeholder="/path/to/file.pdf or folder"
-              aria-label="Path to ingest"
-            />
-            <button id="ingest-path-btn" type="button" class="btn btn-sm btn-primary">
-              Ingest Path
-            </button>
-          </div>
-          <div id="ingest-status" class="inline-status hidden"></div>
+        <div class="modal-footer">
+          <button id="add-ws-cancel-btn" type="button" class="btn">Cancel</button>
+          <button id="add-ws-submit-btn" type="button" class="btn btn-primary">
+            Create Workspace
+          </button>
         </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Embeddings Provider</h2>
-              <p class="card-desc">Toggle between offline BM25 search and hosted semantic embeddings. API keys stay in environment variables, never in ~/Escurel/.</p>
-            </div>
-            <span id="embedding-current-badge" class="badge badge-mode">zero</span>
-          </div>
-          <div class="form-row-2">
-            <div class="field">
-              <label for="embedding-provider-select">Provider</label>
-              <select id="embedding-provider-select" class="select select-full">
-                <option value="zero">zero — Offline BM25 only (no API key)</option>
-                <option value="gemini">gemini — Google Gemini embeddings</option>
-                <option value="openai">openai — OpenAI embeddings</option>
-                <option value="openrouter">openrouter — OpenRouter embeddings</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="embedding-model-input">Model override (optional)</label>
-              <input
-                id="embedding-model-input"
-                type="text"
-                class="input"
-                placeholder="Default for provider"
-              />
-            </div>
-          </div>
-          <div id="embedding-key-hint" class="key-hint">
-            Offline mode (<code>zero</code>) requires no API key and keeps all indexing local.
-          </div>
-          <div class="subpanel-actions">
-            <span id="embedding-status" class="inline-status hidden"></span>
-            <button id="embedding-apply-btn" type="button" class="btn btn-sm btn-primary">
-              Save Provider
-            </button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">AI Client Connectors</h2>
-              <p class="card-desc">Configure Claude Desktop, Claude Code, Codex, and VS Code without editing JSON.</p>
-            </div>
-          </div>
-          <div id="dashboard-connectors" class="connector-grid"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Now ask Claude...</h2>
-              <p class="card-desc">Copy a starter prompt into Claude, Codex, or VS Code to try your knowledge base.</p>
-            </div>
-          </div>
-          <div id="dashboard-starter-prompts" class="starter-prompts-list"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Operations &amp; Autostart</h2>
-              <p class="card-desc">Run diagnostics, create a backup, or launch Escurel at login.</p>
-            </div>
-          </div>
-          <div class="ops-row">
-            <div class="ops-buttons">
-              <button id="doctor-btn" type="button" class="btn btn-sm">Run Health Check</button>
-              <button id="backup-btn" type="button" class="btn btn-sm">Create Backup</button>
-            </div>
-            <label class="toggle-label">
-              <input id="autostart-toggle" type="checkbox" />
-              <span>Launch at login</span>
-            </label>
-          </div>
-          <div id="output-box" class="output-box hidden">
-            <div id="output-summary" class="output-summary"></div>
-            <details id="output-details" class="output-details">
-              <summary>Technical details</summary>
-              <pre id="output-panel" class="output-panel"></pre>
-            </details>
-          </div>
-        </div>
-      </section>
-
-      <footer class="footer-note">
-        <div class="footer-left">
-          <span id="footer-version">Escurel Desktop</span>
-          <span class="footer-sep">·</span>
-          <span id="footer-bin">CLI: —</span>
-          <span class="footer-sep">·</span>
-          <span class="footer-tray-hint">Closing keeps Escurel running in the tray</span>
-        </div>
-        <div class="footer-right">
-          <span id="update-status" class="update-status hidden"></span>
-          <button id="check-update-btn" type="button" class="btn btn-sm">Check for updates</button>
-        </div>
-      </footer>
+      </div>
     </div>
+
     <script src="app.js"></script>
   </body>
 </html>
