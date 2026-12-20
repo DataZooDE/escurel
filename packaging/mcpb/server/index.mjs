@@ -66,8 +66,14 @@ function detectTarget() {
   if (process.platform === "linux" && process.arch === "x64") {
     return { target: "linux-amd64", ext: "tar.gz", exe: "" };
   }
+  if (process.platform === "linux" && process.arch === "arm64") {
+    return { target: "linux-arm64", ext: "tar.gz", exe: "" };
+  }
   if (process.platform === "darwin" && process.arch === "arm64") {
     return { target: "macos-arm64", ext: "tar.gz", exe: "" };
+  }
+  if (process.platform === "darwin" && process.arch === "x64") {
+    return { target: "macos-amd64", ext: "tar.gz", exe: "" };
   }
   if (process.platform === "win32" && process.arch === "x64") {
     return { target: "windows-amd64", ext: "zip", exe: ".exe" };
@@ -245,8 +251,8 @@ async function ensureBinary() {
 
   const host = detectTarget();
   const cacheRoot = cacheBinRoot();
-  const rawPinned = process.env.ESCUREL_VERSION;
-  const pinnedVersion = rawPinned && rawPinned !== "latest" ? rawPinned : "";
+  const rawPinned = (process.env.ESCUREL_VERSION || "").trim();
+  const pinnedVersion = rawPinned && rawPinned.toLowerCase() !== "latest" ? rawPinned : "";
   if (
     pinnedVersion &&
     (!/^[0-9A-Za-z._+-]+$/.test(pinnedVersion) ||

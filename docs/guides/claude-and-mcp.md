@@ -1,8 +1,9 @@
-# Connecting Claude Code, Claude Desktop, VS Code & MCP Clients
+# Connecting Claude Desktop, Claude Code, Codex, VS Code & MCP Clients
 
 Escurel is designed to keep your AI assistant's context window lean: instead of stuffing dozens of
 files or 60+ tool schemas into every prompt, you expose a compact **10-tool (`< 8 KB`)** MCP surface
-and retrieve only the exact blocks and pages needed.
+and retrieve only the exact blocks and pages needed. Online docs:
+[escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/).
 
 ---
 
@@ -10,7 +11,7 @@ and retrieve only the exact blocks and pages needed.
 
 | Profile | Tools | Schema size | Included tools |
 |---|---|---|---|
-| `personal` *(default for `escurel mcp` and `connect`)* | **10** | **`< 8 KB`** | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
+| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
 | `knowledge` | **15** | Compact | `personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `query_instance` |
 | `agent` | All non-admin | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
 | `full` | All (60+) | Full | Includes admin/operator tools (requires admin role when auth is enabled) |
@@ -21,63 +22,85 @@ capped at `personal`.
 
 ---
 
-## 2. Claude Code — Official Plugin (Recommended)
+## 2. Claude Code & Codex — Official Plugins (Recommended)
 
-Escurel ships a first-class [Claude Code](https://claude.com/claude-code) plugin in this repository:
+Escurel ships official self-bootstrapping plugins for both [Claude Code](https://claude.com/claude-code)
+and **Codex** (CLI & Desktop app) directly from `DataZooDE/escurel`:
 
-```
+```text
+# Claude Code
 /plugin marketplace add DataZooDE/escurel
 /plugin install escurel@escurel
 ```
 
-### What the plugin includes
+```sh
+# Codex (CLI & Desktop app)
+codex plugin marketplace add DataZooDE/escurel
+codex plugin add escurel
+```
 
-**Skills** (loaded automatically when your request matches):
+### How self-bootstrapping works
+
+1. **Pre-warm hook:** `plugins/escurel/hooks/hooks.json` invokes
+   `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" --prewarm` on `SessionStart` with zero `stdout`.
+2. **Verified binary download:** `escurel-launcher` (`.cmd` on Windows) fetches the latest
+   matching release archive (`macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`,
+   `windows-amd64`) from `ESCUREL_RELEASE_BASE_URL` (default GitHub Releases `/latest/download`),
+   verifies `SHA256SUMS` strictly before extraction, and caches it under OS app data. Pin a version
+   with `ESCUREL_VERSION=<ver>` or override the binary with `ESCUREL_BIN`.
+3. **Workspace auto-init & Escurel Desktop:** Creates `~/Escurel/personal/` (`markdown/` + `blobs/`
+   only), keeps `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` in OS
+   app data, and starts the local daemon and **Escurel Desktop** on demand.
+
+### Bundled plugin skills (6)
 
 | Skill | Covers |
 |---|---|
-| `escurel-setup` | Install, `init`, `up`/`down`/`status`/`doctor`, embedding presets, `connect`, backups |
+| `escurel-setup` | 3-step setup check, cloud sync & AI client detection, `init`, `up`/`down`/`status`/`doctor`, embedding presets, `connect`, backups |
 | `escurel-knowledge` | Token-efficient recall (`search` → `resolve` → `expand`), quoted YAML wikilinks, `base_sha256` CAS edits |
 | `escurel-ingest` | `escurel ingest` (PDF/DOCX/PPTX/XLSX/MD/folders), `ingest_upload`, MIME inference |
 | `escurel-modeling` | Authoring custom skills, typed `fields:`, `acl:`, `autonomy: review`, `personal-kb` vs `project-memory` |
 | `escurel-sync` | Named workspaces (`/w/<name>/mcp`), clean synced folders, ownerless OneDrive/Google Drive peer sync, conflict resolution |
 | `escurel-operate` | `doctor`, `/readyz` notices & `retrieval_mode`, DuckDB self-heal, `--confirm-reembed`, server mode |
 
-**Slash commands:**
+### Bundled slash commands (6)
 
 | Command | Does |
 |---|---|
-| `/escurel:setup` | Guided local workspace setup, startup, and health check |
+| `/escurel:setup` | Runs the 3-step setup check (detect sync folders, wire AI clients, `escurel doctor` + sample ingest) |
 | `/escurel:remember` | Checks for duplicates via `search` and saves a typed note/decision/project/person with wikilinks |
 | `/escurel:recall` | Runs targeted `search` + selective `expand`/`neighbours` and answers with `[[wikilink]]` citations |
 | `/escurel:ingest` | Ingests files or folders into `document` and verifies searchability |
 | `/escurel:sync-check` | Inspects workspaces, `/readyz`, sync mode, and guides safe conflict resolution |
 | `/escurel:diagnose` | Triages local or remote daemon, auth, retrieval mode, or index issues with concrete fix commands |
 
-**Dual-mode `.mcp.json` (works for both local and remote servers):**
-
-The plugin registers a stdio MCP server:
+### Dual-mode `.mcp.json` (local & remote)
 
 ```json
 {
   "mcpServers": {
     "escurel": {
       "type": "stdio",
-      "command": "escurel",
-      "args": ["mcp", "--profile", "${ESCUREL_MCP_TOOL_PROFILE:-personal}", "--autostart"]
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher",
+      "args": [
+        "mcp",
+        "--autostart",
+        "--auto-init"
+      ]
     }
   }
 }
 ```
 
-- **Local mode (default, zero env vars):** `escurel mcp` reads your OS `config.toml`, loads the
-  `0600` local bearer token, starts `escurel-server --local` automatically if stopped, and routes to
-  `/w/<active_workspace>/mcp?profile=personal`. Switch workspaces with `ESCUREL_WORKSPACE=<name>` or
-  `escurel workspace use <name>`, and widen the profile with `ESCUREL_MCP_TOOL_PROFILE=knowledge`.
+- **Local mode (default, zero env vars):** Reads your OS `config.toml`, loads the `0600` local
+  bearer token, starts `escurel-server --local` on demand, and routes to
+  `/w/<active_workspace>/mcp?profile=personal`. Switch workspaces with `ESCUREL_WORKSPACE=<name>`,
+  `escurel workspace use <name>`, or Escurel Desktop; widen the profile with
+  `ESCUREL_MCP_TOOL_PROFILE=knowledge`.
 - **Remote / team server:** Export `ESCUREL_SERVER=https://<gateway>` and `ESCUREL_TOKEN=<token>`
-  before launching Claude Code. `escurel mcp` detects the non-local target, skips `--autostart`,
+  before launching Claude Code or Codex. `escurel mcp` detects the remote URL, skips `--autostart`,
   probes `/healthz`, and sends `Authorization: Bearer $ESCUREL_TOKEN`.
-- **No `escurel` CLI installed (remote HTTP only):**
+- **No local binary (remote HTTP only):**
   ```sh
   claude mcp add --transport http escurel https://<gateway>/mcp \
     --header "Authorization: Bearer $ESCUREL_TOKEN"
@@ -85,7 +108,8 @@ The plugin registers a stdio MCP server:
 
 ### Alternative: `escurel connect claude-code` (per-workspace MCP entries)
 
-If you want separate named MCP entries per workspace (`escurel-personal`, `escurel-work`) or project-scoped `.mcp.json` without installing the marketplace plugin:
+If you already installed the `escurel` CLI and want separate named MCP entries per workspace
+(`escurel-personal`, `escurel-work`) or project-scoped `.mcp.json`:
 
 ```sh
 escurel connect claude-code                          # user scope (~/.claude.json), personal profile
@@ -98,7 +122,21 @@ Pass `--no-skill` to skip writing the companion `escurel-kb` skill snippet.
 
 ---
 
-## 3. Claude Desktop
+## 3. Claude Desktop (`escurel.mcpb` or `escurel connect`)
+
+### Recommended: One-click `escurel.mcpb` extension
+
+Download `escurel.mcpb` from [GitHub Releases](https://github.com/DataZooDE/escurel/releases),
+double-click it (or drag into **Settings → Extensions**), and confirm `~/Escurel` in the native
+folder picker.
+
+The zero-dependency Node bootstrapper (`packaging/mcpb/server/index.mjs`) fetches the latest
+matching release archive (`macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`,
+`windows-amd64`), verifies `SHA256SUMS`, caches the binary in OS app data, and spawns
+`escurel mcp --profile personal --autostart --auto-init` with `ESCUREL_WORKSPACE_ROOT` set to your
+chosen folder (default `~/Escurel`).
+
+### Alternative: CLI wiring (`escurel connect claude-desktop`)
 
 ```sh
 escurel connect claude-desktop                       # backs up & merges into claude_desktop_config.json
@@ -106,9 +144,9 @@ escurel --workspace work connect claude-desktop --profile personal
 escurel connect claude-desktop --dry-run
 ```
 
-`escurel connect claude-desktop` automatically locates `claude_desktop_config.json` on macOS,
-Windows, and Linux, creates a `.bak` backup before editing, and registers `escurel mcp --profile
-personal --autostart` so Claude Desktop boots the local daemon transparently on first tool call.
+`escurel connect claude-desktop` locates `claude_desktop_config.json` on macOS, Windows, and Linux,
+creates a `.bak` backup before editing, and registers `escurel mcp --profile personal --autostart`
+(or wire it with 1 click from **Escurel Desktop**).
 
 ---
 
@@ -123,20 +161,25 @@ escurel connect vscode --dry-run
 ```
 
 What it configures in your VS Code **user** `settings.json`:
-- `escurel.gatewayUrl` pointing at your local daemon (`http://127.0.0.1:8080/w/<workspace>`) or remote `--server` URL.
-- `escurel.auth.localTokenFile` **only** when targeting loopback (`127.0.0.1` / `localhost` / `[::1]`) — remote servers omit and remove `localTokenFile` so local tokens never leave localhost.
+- `escurel.gatewayUrl` pointing at your local daemon (`http://127.0.0.1:8080/w/<workspace>`) or
+  remote `--server` URL.
+- `escurel.auth.localTokenFile` **only** when targeting loopback (`127.0.0.1` / `localhost` /
+  `[::1]`) — remote servers omit and remove `localTokenFile` so local tokens never leave localhost.
 
 Inside VS Code you get the Knowledge browser, Markdown/form editor, **Workspace Switcher**, and the
-**Sync Conflicts** tree view. See [`editors/vscode/README.md`](../../editors/vscode/README.md).
+**Sync Conflicts** tree view. See [`editors/vscode/README.md`](../../editors/vscode/README.md) and
+[escurel.io/deploy/vscode-and-tui/](https://escurel.io/deploy/vscode-and-tui/).
 
 ---
 
-## 5. Any Other MCP Client (Codex, Cursor, Custom Tools)
+## 5. Codex CLI Wiring & Any Other MCP Client
 
-- **Stdio bridge (`escurel mcp`):** Speaks concurrent JSON-RPC 2.0 over `stdin`/`stdout` (diagnostics
-  go to `stderr` only):
+- **Codex CLI wiring:** Alongside the Codex marketplace plugin above, you can wire a specific
+  workspace with `escurel connect codex` (or via 1-click setup in **Escurel Desktop**).
+- **Stdio bridge (`escurel mcp`):** Speaks concurrent JSON-RPC 2.0 over `stdin`/`stdout`
+  (diagnostics go to `stderr` only):
   ```sh
-  escurel mcp --profile personal --autostart
+  escurel mcp --profile personal --autostart --auto-init
   escurel --workspace work mcp --profile knowledge --no-autostart
   ```
 - **Direct HTTP MCP:** `POST http://127.0.0.1:8080/w/<workspace>/mcp?profile=personal` with header
@@ -144,17 +187,14 @@ Inside VS Code you get the Knowledge browser, Markdown/form editor, **Workspace 
 
 ---
 
-## 6. Working on the Claude Code Plugin Locally
+## 6. Working on the Plugin & `.mcpb` Locally
 
-The plugin lives in [`plugins/escurel/`](../../plugins/escurel/). Test local edits directly:
+The plugin lives in [`plugins/escurel/`](../../plugins/escurel/) and the Claude Desktop extension
+source lives in [`packaging/mcpb/`](../../packaging/mcpb/).
 
 ```sh
 claude --plugin-dir ./plugins/escurel
-```
-
-Run the mechanical verification suite (manifests, frontmatter, CLI subcommands, MCP tool names, and
-relative Markdown links):
-
-```sh
+claude plugin validate ./plugins/escurel
 bash scripts/test-plugin.sh
+node scripts/test-mcpb.mjs
 ```

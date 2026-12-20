@@ -5,37 +5,40 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
   <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0.1-green.svg" alt="DuckDB 2.0.1"></a>
   <a href="https://github.com/DataZooDE/escurel/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DataZooDE/escurel/ci.yml?branch=main&label=CI" alt="CI"></a>
-  <a href="#-claude-code-plugin"><img src="https://img.shields.io/badge/Claude_Code-plugin-8A2BE2.svg" alt="Claude Code plugin"></a>
+  <a href="#-claude-code--codex-plugins"><img src="https://img.shields.io/badge/Claude_Code_&_Codex-plugins-8A2BE2.svg" alt="Claude Code and Codex plugins"></a>
+  <a href="https://escurel.io/"><img src="https://img.shields.io/badge/Docs-escurel.io-0EA5E9.svg" alt="Docs at escurel.io"></a>
 </p>
 
 > *Escurel* — Old French for *squirrel*.
 
-Stop re-pasting the same context into every Claude session. **Escurel** keeps your notes, decisions,
-projects, and documents (PDF, DOCX, PPTX, XLSX, Markdown) as plain canonical files in a `markdown/`
-folder, indexes them in a local **DuckDB 2.0.1** store (**DuckIR** vector + **BM25** full-text),
-and exposes a lean **`< 8 KB` 10-tool MCP profile** so AI assistants retrieve only the exact blocks
-they need.
+Stop re-pasting the same context into every AI session. **Escurel** keeps your notes, decisions,
+projects, and documents (PDF, DOCX, PPTX, XLSX, Markdown) as plain canonical files in
+`~/Escurel/<workspace>/` (`markdown/` and `blobs/` only), indexes them in a local **DuckDB 2.0.1**
+store (**DuckIR** vector + **BM25** full-text) inside OS app data, and exposes a lean **`< 8 KB`
+10-tool MCP profile** so AI assistants retrieve only the exact blocks they need.
 
-It runs the same binary from a **solo laptop** (macOS, Windows, Linux — zero Docker, zero OIDC) to
-**small teams (2–15 co-workers)** syncing via OneDrive or Google Drive, all the way up to a
-**multi-tenant enterprise gateway** with OIDC RBAC, Loro CRDT live co-editing, and approval queues.
+It runs the same binary from a **solo laptop** (macOS, Windows, Linux — zero Docker, zero OIDC,
+native **Escurel Desktop** tray app) to **small teams (2–25 co-workers)** syncing via OneDrive,
+Google Drive, or Hosted Escurel Cloud, all the way up to a **multi-tenant enterprise gateway** with
+OIDC RBAC, Loro CRDT live co-editing, and approval queues.
 
-> **🤖 Using Claude Code?** Escurel ships a [Claude Code plugin](#-claude-code-plugin) with skills,
-> slash commands (`/escurel:setup`, `/escurel:remember`, `/escurel:recall`, `/escurel:ingest`,
-> `/escurel:sync-check`, `/escurel:diagnose`), and a dual-mode MCP server entry that works for both
-> local workspaces and remote servers.
+> **Docs:** Full documentation lives at **[https://escurel.io/](https://escurel.io/)**.
 >
-> Install with `/plugin marketplace add DataZooDE/escurel`, then `/plugin install escurel@escurel`.
+> **Using Claude Desktop, Claude Code, or Codex?** Install `escurel.mcpb` in Claude Desktop, or
+> install the official plugin with `/plugin marketplace add DataZooDE/escurel` (Claude Code) or
+> `codex plugin marketplace add DataZooDE/escurel` (Codex). Both self-bootstrap the verified release
+> binary, initialize `~/Escurel/personal/`, and start Escurel Desktop automatically — see
+> [Claude Code & Codex Plugins](#-claude-code--codex-plugins).
 
 ---
 
 ## Table of Contents
 
-- [Quick Start (3 Minutes)](#-quick-start-3-minutes)
+- [Quick Start](#-quick-start)
 - [Key Capabilities](#-key-capabilities)
-- [Claude Code Plugin](#-claude-code-plugin)
+- [Claude Code & Codex Plugins](#-claude-code--codex-plugins)
 - [Installation](#-installation)
-- [CLI, TUI & VS Code](#-cli-tui--vs-code)
+- [CLI, Escurel Desktop, TUI & VS Code](#-cli-escurel-desktop-tui--vs-code)
 - [Project Memory (Optional Vertical)](#-project-memory-optional-vertical)
 - [Documentation](#-documentation)
 - [Development & Local Checks](#-development--local-checks)
@@ -43,31 +46,68 @@ It runs the same binary from a **solo laptop** (macOS, Windows, Linux — zero D
 
 ---
 
-## 🚀 Quick Start (3 Minutes)
+## 🚀 Quick Start
 
 No Docker, no database server, and no API key required to start (free offline BM25 full-text search
-works out of the box; turn on hosted embeddings with `--provider gemini|openai|openrouter` anytime).
+works out of the box with `--provider zero`; turn on hosted embeddings with
+`--provider gemini|openai|openrouter` anytime). Full walkthrough:
+[escurel.io/start/quickstart/](https://escurel.io/start/quickstart/).
+
+### Option A — Inside your AI client (no separate install)
+
+- **Claude Desktop:** Download `escurel.mcpb` from
+  [GitHub Releases](https://github.com/DataZooDE/escurel/releases), double-click it (or drag into
+  **Settings → Extensions**), and confirm `~/Escurel` in the native folder picker.
+- **Claude Code:**
+  ```text
+  /plugin marketplace add DataZooDE/escurel
+  /plugin install escurel@escurel
+  ```
+- **Codex (CLI & Desktop):**
+  ```sh
+  codex plugin marketplace add DataZooDE/escurel
+  codex plugin add escurel
+  ```
+
+On first use, the plugins fetch the latest release binary, verify `SHA256SUMS`, initialize
+`~/Escurel/personal/`, and start **Escurel Desktop**. Ask your AI client to set up Escurel or run
+`/escurel:setup` (`escurel-setup` plugin skill) to detect sync folders and wire other clients.
+
+### Option B — Escurel Desktop & CLI
 
 ```sh
-# 1. Install (macOS Apple Silicon / Linux amd64; on Windows use: scoop install escurel)
+# macOS (Apple Silicon)
+brew install --cask datazoode/tap/escurel
+
+# Windows (amd64)
+winget install DataZoo.Escurel
+
+# Linux (amd64)
 brew install datazoode/tap/escurel
 
-# 2. Initialize a personal workspace with the 5-skill starter pack and start the local daemon
-escurel init --pack personal-kb
-escurel up
-
-# 3. Connect your AI client or editor (defaults to the lean 10-tool / < 8 KB `personal` profile)
-escurel connect claude-code        # or: escurel connect claude-desktop / escurel connect vscode
-
-# 4. Ingest files or folders (PDF, DOCX, PPTX, XLSX, Markdown, text) and search
-escurel ingest ./notes/ ./reports/q4-review.pdf --recursive
-escurel search "renewal pricing" --k 5 --format table
-
-# 5. Browse interactively in the k9s-style TUI
-escurel ui
+# Ephemeral CLI (no permanent install)
+uvx escurel init --pack personal-kb
 ```
 
-**Next:** [Getting Started](docs/guides/getting-started.md) ·
+If you installed via the CLI rather than finishing inside Escurel Desktop, initialize the default
+workspace, start the local daemon, verify health, and connect your AI clients:
+
+```sh
+escurel init --pack personal-kb
+escurel up
+escurel status --format table
+escurel doctor --format table
+escurel connect claude-code        # or: claude-desktop | codex | vscode
+```
+
+Visible workspace content stays strictly plain Markdown and `blobs/` under
+`~/Escurel/<workspace>/` (`markdown/` + `blobs/` only). Runtime state (`config.toml`, `0600` bearer
+token, `server.lock`, `workspaces/<name>/escurel.duckdb`, and cached binaries) stays strictly in OS
+app data (`~/Library/Application Support/escurel/`, `~/.local/share/escurel/`, or
+`%LOCALAPPDATA%\escurel\`) — never inside `~/Escurel/` or any synced cloud folder.
+
+**Next:** [escurel.io](https://escurel.io/) ·
+[Getting Started](docs/guides/getting-started.md) ·
 [Claude & MCP](docs/guides/claude-and-mcp.md) ·
 [Workspaces & Cloud Sync](docs/guides/workspaces-and-sync.md)
 
@@ -132,18 +172,27 @@ escurel ui
 
 ---
 
-## 🤖 Claude Code Plugin
+## 🤖 Claude Code & Codex Plugins
 
-This repository is a [Claude Code](https://claude.com/claude-code) plugin marketplace:
+This repository is an official plugin marketplace for both [Claude Code](https://claude.com/claude-code)
+and Codex (CLI & Desktop app). Full guide:
+[escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/).
 
-```
+```text
+# Claude Code
 /plugin marketplace add DataZooDE/escurel
 /plugin install escurel@escurel
 ```
 
+```sh
+# Codex (CLI & Desktop)
+codex plugin marketplace add DataZooDE/escurel
+codex plugin add escurel
+```
+
 | Skill | Covers |
 |---|---|
-| `escurel-setup` | Installing, `escurel init`, `up`/`down`/`status`/`doctor`, embedding presets, `connect`, `backup`/`restore` |
+| `escurel-setup` | 3-step setup check, cloud sync & AI client detection, `escurel init`, `up`/`down`/`status`/`doctor`, embedding presets, `connect`, `backup`/`restore` |
 | `escurel-knowledge` | Token-efficient recall (`search` → `resolve` → `expand`), quoted YAML wikilinks, `base_sha256` CAS edits, provenance |
 | `escurel-ingest` | `escurel ingest` (PDF/DOCX/PPTX/XLSX/MD/folders), `ingest_upload`, MIME inference |
 | `escurel-modeling` | Custom skills, typed `fields:`, `acl:`, `autonomy: review` drafts, `personal-kb` vs `project-memory` |
@@ -152,16 +201,19 @@ This repository is a [Claude Code](https://claude.com/claude-code) plugin market
 
 | Command | Does |
 |---|---|
-| `/escurel:setup` | Guided local workspace setup, daemon startup, and health check |
+| `/escurel:setup` | Runs the 3-step setup check (detect sync folders, wire AI clients, `escurel doctor` + sample ingest) |
 | `/escurel:remember` | Checks for duplicates via `search` and saves a typed note/decision/project/person with wikilinks |
 | `/escurel:recall` | Runs targeted `search` + selective `expand`/`neighbours` and answers with `[[wikilink]]` citations |
 | `/escurel:ingest` | Ingests files or folders into `document` and verifies searchability |
 | `/escurel:sync-check` | Inspects workspaces, `/readyz`, sync status, and guides safe conflict resolution |
 | `/escurel:diagnose` | Triages local or remote daemon, auth, retrieval mode, or index issues with concrete fixes |
 
-The plugin also bundles `.mcp.json` (`escurel mcp --profile ${ESCUREL_MCP_TOOL_PROFILE:-personal} --autostart`),
-which works out of the box for both local workspaces and remote servers (`ESCUREL_SERVER` +
-`ESCUREL_TOKEN`). See [docs/guides/claude-and-mcp.md](docs/guides/claude-and-mcp.md) and
+The plugin bundles `.mcp.json` running `${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher` with
+`--autostart --auto-init` and a `SessionStart` pre-warm hook (`--prewarm`). On first use it fetches
+the latest matching release archive (default `latest`; pin with `ESCUREL_VERSION`), verifies
+`SHA256SUMS`, caches the binary in OS app data, initializes `~/Escurel/personal/`, and works for both
+local workspaces and remote servers (`ESCUREL_SERVER` + `ESCUREL_TOKEN`). See
+[docs/guides/claude-and-mcp.md](docs/guides/claude-and-mcp.md) and
 [plugins/escurel/README.md](plugins/escurel/README.md). To test local plugin changes:
 `claude --plugin-dir ./plugins/escurel`.
 
@@ -169,13 +221,18 @@ which works out of the box for both local workspaces and remote servers (`ESCURE
 
 ## 📥 Installation
 
-| Platform | Architecture | Install |
+Full package matrix and compatibility notes: [escurel.io/start/install/](https://escurel.io/start/install/).
+
+| Platform / target | Primary channel | Alternate / notes |
 |---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `brew install datazoode/tap/escurel` or [GitHub Releases](https://github.com/DataZooDE/escurel/releases) (`macos-arm64.tar.gz`, signed & notarized) |
-| **Linux** | `amd64` | `brew install datazoode/tap/escurel` or [GitHub Releases](https://github.com/DataZooDE/escurel/releases) (`linux-amd64.tar.gz`) |
-| **Windows** | `amd64` | `scoop install escurel` or [GitHub Releases](https://github.com/DataZooDE/escurel/releases) (`windows-amd64.zip`) |
-| **Docker** | `amd64` | `cd deploy/compose && docker compose up -d --build` (see [docs/deploy/README.md](docs/deploy/README.md)) |
-| **Source** | Any supported Rust target | `cargo build --release -p escurel-cli -p escurel-server` (Rust ≥ 1.91; `libduckdb` downloads automatically) |
+| **Claude Desktop** | `escurel.mcpb` ([GitHub Releases](https://github.com/DataZooDE/escurel/releases)) | Native folder picker for `~/Escurel`; `SHA256SUMS`-verified bootstrapper |
+| **Claude Code & Codex** | Official marketplace plugins | Self-bootstrapping via `escurel-launcher` + `SHA256SUMS` |
+| **macOS** (`arm64` / `amd64`) | `brew install --cask datazoode/tap/escurel` | Signed, notarized `.dmg` / `.tar.gz` on GitHub Releases |
+| **Windows** (`amd64`) | `winget install DataZoo.Escurel` | Signed `.msi` / `.zip` on GitHub Releases; Scoop bucket fallback |
+| **Linux** (`amd64` / `arm64`) | `brew install datazoode/tap/escurel` | `.AppImage` / `.deb` / `.tar.gz`; headless daemon + `escurel ui` fallback |
+| **Ephemeral CLI** | `uvx escurel --version` | No permanent package install |
+| **Docker** | `cd deploy/compose && docker compose up -d --build` | Team / Organisation server mode ([docs/deploy/README.md](docs/deploy/README.md)) |
+| **Source** | `cargo build --release -p escurel-cli -p escurel-server` | Rust ≥ 1.91; `libduckdb` downloads automatically |
 
 Every desktop release archive bundles `escurel`, `escurel-server`, `libduckdb`, the `personal-kb`
 and `project-memory` starter packs, and embeds the matching VS Code `.vsix` inside `escurel` so
@@ -183,7 +240,7 @@ and `project-memory` starter packs, and embeds the matching VS Code `.vsix` insi
 
 ---
 
-## 💻 CLI, TUI & VS Code
+## 💻 CLI, Escurel Desktop, TUI & VS Code
 
 The `escurel` binary (`crates/escurel-cli`) emits stable JSON by default for scripts and agents;
 pass `--format table` for human output. Errors are emitted as JSON on stderr with a non-zero exit.
@@ -195,7 +252,7 @@ escurel workspace list | add <name> | use <name> | remove <name>
 escurel up | down | status | doctor
 escurel backup --keep 7 | restore <archive.tar.gz>
 escurel mirror login onedrive|gdrive --folder "Escurel/KB" --client-id <id>
-escurel connect claude-code | claude-desktop | vscode
+escurel connect claude-code | claude-desktop | codex | vscode
 
 # Knowledge, search, ingestion, and provenance
 escurel skill list
@@ -216,12 +273,17 @@ escurel agent token issue scribe --ttl 30d
 escurel admin tenant list
 ```
 
+- **Escurel Desktop:** Native menu-bar / system-tray app for guided `~/Escurel` setup, live
+  `/readyz` status (`fts_only` vs `hybrid`), workspace switching, 1-click AI client connectors,
+  sync-conflict badges, backups, and login autostart. On headless Linux / WSL / SSH, Escurel runs
+  `escurel-server --local` directly with the CLI and `escurel ui`.
 - **Terminal UI (`escurel ui`):** Interactive k9s-style browser (`crates/escurel-tui`) with skill →
   instance → page drilldown, search, workspace switcher, health/retrieval status, and sync
   conflicts (`/` filter, `?` help, `q` / `Ctrl-C` quit).
 - **VS Code extension (`editors/vscode`):** Run `escurel connect vscode` for one-command offline
   installation. Browse & edit typed Markdown pages, switch `/w/<name>/mcp` workspaces, review
-  drafts/runs, and resolve sync conflicts. See [editors/vscode/README.md](editors/vscode/README.md).
+  drafts/runs, and resolve sync conflicts. See [editors/vscode/README.md](editors/vscode/README.md)
+  and [escurel.io/deploy/vscode-and-tui/](https://escurel.io/deploy/vscode-and-tui/).
 
 ---
 
@@ -241,12 +303,13 @@ four bounded read-only provenance tools over stock DuckDB: `provenance_ancestry`
 
 ## 📚 Documentation
 
-**Start at the [documentation index](docs/README.md).**
+**Online documentation:** [https://escurel.io/](https://escurel.io/) · **In-repo index:** [docs/README.md](docs/README.md)
 
 | I want to… | Guide |
 |---|---|
-| Install and launch my first local workspace in 3 minutes | [Getting Started](docs/guides/getting-started.md) |
-| Connect Claude Code (plugin or CLI), Claude Desktop, VS Code, or Codex | [Claude & MCP](docs/guides/claude-and-mcp.md) |
+| Install and launch my first Solo workspace in 3 minutes | [Getting Started](docs/guides/getting-started.md) · [escurel.io/start/quickstart/](https://escurel.io/start/quickstart/) |
+| Connect Claude Desktop (`escurel.mcpb`), Claude Code, Codex, or VS Code | [Claude & MCP](docs/guides/claude-and-mcp.md) · [escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/) |
+| Compare Escurel Desktop, VS Code Extension, and `escurel ui` | [escurel.io/deploy/vscode-and-tui/](https://escurel.io/deploy/vscode-and-tui/) |
 | Manage multiple workspaces and sync via OneDrive / Google Drive | [Workspaces & Sync](docs/guides/workspaces-and-sync.md) |
 | Choose `$0` FTS-only vs Gemini / OpenAI / OpenRouter embeddings | [Embeddings & Search](docs/guides/embeddings-and-search.md) |
 | Build an app that consumes Escurel (`escurel-client`, HTTP MCP, tests) | [Platform Consumer Skill](.claude/skills/escurel-platform/SKILL.md) · [DX Spec](docs/spec/dx.md) |

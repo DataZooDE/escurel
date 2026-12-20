@@ -19,7 +19,8 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "function Log($m) { [Console]::Error.WriteLine('escurel-launcher: ' + $m) }; " ^
   "function Fail($m) { Log ('ERROR: ' + $m); exit 1 }; " ^
   "if ($env:ESCUREL_BIN) { if (-not (Test-Path -LiteralPath $env:ESCUREL_BIN -PathType Leaf)) { Fail ('ESCUREL_BIN not found: ' + $env:ESCUREL_BIN) }; Write-Output $env:ESCUREL_BIN; exit 0 }; " ^
-  "$pinned = if ($env:ESCUREL_VERSION -and $env:ESCUREL_VERSION -ne 'latest') { $env:ESCUREL_VERSION } else { '' }; " ^
+  "$rawPinned = if ($env:ESCUREL_VERSION) { $env:ESCUREL_VERSION.Trim() } else { '' }; " ^
+  "$pinned = if ($rawPinned -and $rawPinned.ToLowerInvariant() -ne 'latest') { $rawPinned } else { '' }; " ^
   "if ($pinned -and ($pinned -notmatch '^[0-9A-Za-z._+-]+$' -or $pinned -like '*..*' -or $pinned.StartsWith('-'))) { Fail ('invalid ESCUREL_VERSION: ' + $pinned) }; " ^
   "$baseLocal = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'AppData\Local' } else { Fail 'LOCALAPPDATA and USERPROFILE unset' }; " ^
   "$cacheRoot = Join-Path $baseLocal 'escurel\bin'; " ^

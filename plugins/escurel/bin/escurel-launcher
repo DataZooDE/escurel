@@ -56,8 +56,16 @@ detect_target() {
             TARGET="linux-amd64"
             ARCHIVE_EXT="tar.gz"
             ;;
+        Linux:aarch64|Linux:arm64)
+            TARGET="linux-arm64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
         Darwin:arm64|Darwin:aarch64)
             TARGET="macos-arm64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            TARGET="macos-amd64"
             ARCHIVE_EXT="tar.gz"
             ;;
         *)
@@ -72,6 +80,14 @@ http_get() {
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$out" "$url"
     elif command -v wget >/dev/null 2>&1; then
+        if [ -z "${https_proxy:-}" ] && [ -n "${HTTPS_PROXY:-}" ]; then
+            https_proxy="$HTTPS_PROXY"
+            export https_proxy
+        fi
+        if [ -z "${http_proxy:-}" ] && [ -n "${HTTP_PROXY:-}" ]; then
+            http_proxy="$HTTP_PROXY"
+            export http_proxy
+        fi
         wget -qO "$out" "$url"
     else
         die "neither curl nor wget is installed"
@@ -109,17 +125,19 @@ if [ -n "${ESCUREL_BIN:-}" ]; then
 fi
 
 CACHE_ROOT="$(cache_bin_root)"
+RAW_ESCUREL_VERSION="$(printf '%s' "${ESCUREL_VERSION:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+LOWER_ESCUREL_VERSION="$(printf '%s' "$RAW_ESCUREL_VERSION" | tr '[:upper:]' '[:lower:]')"
 PINNED_VERSION=""
-if [ -n "${ESCUREL_VERSION:-}" ] && [ "${ESCUREL_VERSION}" != "latest" ]; then
-    case "${ESCUREL_VERSION}" in
+if [ -n "$RAW_ESCUREL_VERSION" ] && [ "$LOWER_ESCUREL_VERSION" != "latest" ]; then
+    case "$RAW_ESCUREL_VERSION" in
         *..*|-*|"")
-            die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+            die "invalid ESCUREL_VERSION '${RAW_ESCUREL_VERSION}'"
             ;;
     esac
-    if ! printf '%s' "${ESCUREL_VERSION}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
-        die "invalid ESCUREL_VERSION '${ESCUREL_VERSION}'"
+    if ! printf '%s' "$RAW_ESCUREL_VERSION" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+        die "invalid ESCUREL_VERSION '${RAW_ESCUREL_VERSION}'"
     fi
-    PINNED_VERSION="${ESCUREL_VERSION}"
+    PINNED_VERSION="$RAW_ESCUREL_VERSION"
 fi
 
 if [ -n "$PINNED_VERSION" ]; then
