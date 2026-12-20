@@ -477,6 +477,106 @@ code {
   width: 100%;
 }
 
+/* Full-bleed Explore View */
+.view-body.view-body-fullbleed {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.view-body.view-body-fullbleed .toast-slot {
+  padding: 10px 16px 0;
+  flex-shrink: 0;
+}
+
+.view-body.view-body-fullbleed .toast-slot:empty {
+  display: none;
+  padding: 0;
+}
+
+.view-panel-fullbleed:not(.hidden) {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.explore-mount {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.explore-mount > escurel-knowledge-explorer {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.explore-empty-state {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: var(--inset-bg);
+}
+
+.explore-empty-card {
+  max-width: 440px;
+  width: 100%;
+  text-align: center;
+  padding: 28px 28px 24px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--canvas-bg);
+}
+
+.explore-empty-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 14px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-soft, #eaf4f2);
+  color: var(--brand, #0b4f4a);
+}
+
+.explore-empty-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 640;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.explore-empty-desc {
+  margin: 0 0 18px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.explore-empty-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
 .view-lead {
   margin: 0 0 16px;
   font-size: 13px;

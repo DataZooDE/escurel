@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Escurel Desktop</title>
+    <link rel="stylesheet" href="vendor/escurel-explorer.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -212,6 +213,16 @@
                 <span class="nav-kbd" aria-hidden="true">1</span>
               </button>
 
+              <button type="button" id="nav-explore" class="nav-item" data-view="explore">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+                  <path d="M8 7h8" />
+                  <path d="M8 11h6" />
+                </svg>
+                <span class="nav-label">Explore</span>
+                <span class="nav-kbd" aria-hidden="true">2</span>
+              </button>
+
               <button type="button" id="nav-ingest" class="nav-item" data-view="ingest">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 3v12" />
@@ -220,7 +231,7 @@
                   <path d="M3 14v3a2 2 0 0 0 2 2" />
                 </svg>
                 <span class="nav-label">Ingest</span>
-                <span class="nav-kbd" aria-hidden="true">2</span>
+                <span class="nav-kbd" aria-hidden="true">3</span>
               </button>
 
               <button type="button" id="nav-clients" class="nav-item" data-view="clients">
@@ -240,7 +251,7 @@
                   <path d="m20 20-3.5-3.5" />
                 </svg>
                 <span class="nav-label">Search &amp; Models</span>
-                <span class="nav-kbd" aria-hidden="true">4</span>
+                <span class="nav-kbd" aria-hidden="true">5</span>
               </button>
 
               <button type="button" id="nav-health" class="nav-item" data-view="health">
@@ -249,7 +260,7 @@
                   <path d="m9 12 2 2 4-4" />
                 </svg>
                 <span class="nav-label">Backups &amp; Health</span>
-                <span id="nav-health-kbd" class="nav-kbd" aria-hidden="true">5</span>
+                <span id="nav-health-kbd" class="nav-kbd" aria-hidden="true">6</span>
                 <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
               </button>
             </nav>
@@ -349,6 +360,9 @@
               <div class="path-bar">
                 <span id="overview-folder-path" class="path-bar-text">—</span>
                 <div class="path-bar-actions">
+                  <button id="overview-open-explore-btn" type="button" class="btn btn-sm btn-primary">
+                    Open in Explore
+                  </button>
                   <button id="overview-copy-path-btn" type="button" class="btn btn-sm btn-ghost">
                     Copy Path
                   </button>
@@ -481,7 +495,33 @@
             </div>
           </section>
 
-          <!-- View 2: Ingest -->
+          <!-- View 2: Explore (Full-bleed shared <escurel-knowledge-explorer>) -->
+          <section id="view-explore" class="view-panel view-panel-fullbleed hidden">
+            <div id="explore-stopped-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <div class="explore-empty-icon" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+                    <path d="M8 7h8" />
+                    <path d="M8 11h6" />
+                  </svg>
+                </div>
+                <h2 class="explore-empty-title">Start Escurel to browse your knowledge base</h2>
+                <p id="explore-stopped-desc" class="explore-empty-desc">
+                  The local background daemon is stopped. Start it to browse skills, pages, links,
+                  and pending drafts for your active workspace.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="explore-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="explore-mount" class="explore-mount hidden"></div>
+          </section>
+
+          <!-- View 3: Ingest -->
           <section id="view-ingest" class="view-panel hidden">
             <div id="ingest-dropzone" class="dropzone" tabindex="0">
               <div class="dropzone-icon" aria-hidden="true">
@@ -907,6 +947,7 @@
       </div>
     </div>
 
+    <script type="module" src="vendor/escurel-explorer.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
