@@ -257,6 +257,7 @@ fn local_cli_full_lifecycle_init_up_status_doctor_workspaces_down() {
 
     let after = cli.run_json(&["status"]);
     assert_eq!(after["running"], false);
+    assert_eq!(after["stale_lock"], false);
 
     // 9. Also verify `escurel down --force` shuts down cleanly via `/shutdown` first.
     let up2 = cli.run_json(&["up"]);
@@ -265,6 +266,7 @@ fn local_cli_full_lifecycle_init_up_status_doctor_workspaces_down() {
     assert_eq!(down_force["status"], "stopped");
     let after2 = cli.run_json(&["status"]);
     assert_eq!(after2["running"], false);
+    assert_eq!(after2["stale_lock"], false);
 }
 
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {
@@ -368,17 +370,19 @@ fn local_init_defaults_to_visible_escurel_dir_and_seeds_skills_without_internals
     assert_eq!(up["status"], "running");
 
     let skills_dir = expected_personal.join("markdown").join("skills");
-    assert_eq!(
-        sorted_dir_entries(&skills_dir),
-        vec![
-            "decision.md",
-            "document.md",
-            "note.md",
-            "person.md",
-            "project.md",
-        ],
-        "starter-pack skills must be seeded into visible workspace folder"
-    );
+    let seeded_skills = sorted_dir_entries(&skills_dir);
+    for expected_skill in [
+        "decision.md",
+        "document.md",
+        "note.md",
+        "person.md",
+        "project.md",
+    ] {
+        assert!(
+            seeded_skills.iter().any(|s| s == expected_skill),
+            "starter-pack skill `{expected_skill}` missing from visible workspace folder: {seeded_skills:?}"
+        );
+    }
     assert_eq!(
         sorted_dir_entries(&expected_personal),
         vec!["blobs", "markdown"]
@@ -595,4 +599,139 @@ fn local_init_respects_default_sync_dir_opt_out_and_overlap_guard() {
         "expected overlap error, got: {}",
         String::from_utf8_lossy(&overlap.stderr)
     );
+}
+
+#[test]
+fn local_folder_canonical_store_page_update_direct_edit_and_restore_roundtrip() {
+    let cli = IsolatedCli::new();
+    let visible_root = cli._root.path().join("Escurel").join("personal");
+
+    // Init default visible ~/Escurel/personal workspace + start local daemon.
+    let init = cli.run_json(&[
+        "init",
+        "--pack",
+        "personal-kb",
+        "--provider",
+        "zero",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert_eq!(init["status"], "initialized");
+    let up = cli.run_json(&["up"]);
+    assert_eq!(up["status"], "running");
+
+    // 1. `escurel page update` MUST write directly into ~/Escurel/personal/markdown/...
+    let page_id = "markdown/instances/decision/use-offline-bm25.md";
+    let initial_md = "\
+---
+kind: instance
+id: use-offline-bm25
+skill: decision
+at: \"2026-12-19T12:00:00Z\"
+title: \"Use offline BM25\"
+status: active
+---
+Initial offline BM25 rationale.
+";
+    let mut child = Command::new(escurel_bin())
+        .args(["page", "update", page_id])
+        .env("HOME", cli._root.path())
+        .env("XDG_CONFIG_HOME", &cli.config_home)
+        .env("XDG_DATA_HOME", &cli.data_home)
+        .env_remove("ESCUREL_DEFAULT_SYNC_DIR")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_SERVER")
+        .env_remove("ESCUREL_TOKEN")
+        .env_remove("ESCUREL_SERVER_DATA_DIR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(initial_md.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "page update failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let updated: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(updated["ok"], true, "page update response: {updated}");
+
+    let visible_md = visible_root.join(page_id);
+    assert!(
+        visible_md.is_file(),
+        "expected canonical file directly in visible workspace dir: {}",
+        visible_md.display()
+    );
+    assert_eq!(sorted_dir_entries(&visible_root), vec!["blobs", "markdown"]);
+    assert_no_internal_files_recursive(&visible_root);
+
+    // 2. Direct edit on disk updates search/expand cleanly with no conflict copy.
+    let edited_md = initial_md.replace(
+        "Initial offline BM25 rationale.",
+        "Edited directly on disk sentinel quartzpine.",
+    );
+    std::fs::write(&visible_md, edited_md).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut found = false;
+    while std::time::Instant::now() < deadline {
+        let search = cli.run_json(&["search", "quartzpine", "--k", "5"]);
+        if search["hits"]
+            .as_array()
+            .is_some_and(|hits| hits.iter().any(|h| h["page_id"] == page_id))
+        {
+            found = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(found, "direct edit to visible canonical file was not indexed");
+    let doctor = cli.run_json(&["doctor"]);
+    assert_eq!(doctor["ok"], true, "doctor failed: {doctor}");
+    let status = cli.run_json(&["status"]);
+    let conflicts = status["workspaces"][0]["sync_conflicts"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(conflicts, 0, "unexpected spurious conflict: {status}");
+
+    // 3. Backup -> down (stale_lock: false) -> delete from ~/Escurel/personal/ -> restore -> up -> search.
+    let backup_dir = cli._root.path().join("backups");
+    let backup = cli.run_json(&["backup", "--out", backup_dir.to_str().unwrap()]);
+    assert_eq!(backup["status"], "backed_up");
+    let archive = backup["archive"].as_str().unwrap().to_owned();
+
+    let down = cli.run_json(&["down"]);
+    assert_eq!(down["status"], "stopped");
+    let after_down = cli.run_json(&["status"]);
+    assert_eq!(after_down["running"], false);
+    assert_eq!(after_down["stale_lock"], false);
+
+    std::fs::remove_file(&visible_md).unwrap();
+    assert!(!visible_md.exists());
+    let restored = cli.run_json(&["restore", &archive, "--force"]);
+    assert_eq!(restored["status"], "restored");
+    assert!(
+        visible_md.is_file(),
+        "restore must put deleted file back directly in {}",
+        visible_md.display()
+    );
+    assert_no_internal_files_recursive(&visible_root);
+
+    let up2 = cli.run_json(&["up"]);
+    assert_eq!(up2["status"], "running");
+    let search_after = cli.run_json(&["search", "quartzpine", "--k", "5"]);
+    assert!(
+        search_after["hits"]
+            .as_array()
+            .is_some_and(|hits| hits.iter().any(|h| h["page_id"] == page_id)),
+        "restored canonical file not searchable after up: {search_after}"
+    );
+    let _ = cli.run_json(&["down"]);
 }

@@ -4635,7 +4635,13 @@ impl EscurelConfig {
                     source,
                 })?;
 
-            let fs_store = FsStore::new(ws_dir.clone());
+            let fs_store = if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                FsStore::new_direct(sync_path.clone())
+            } else {
+                FsStore::new(ws_dir.clone())
+            };
             let _ = fs_store.sweep_orphan_temp_files(&ws.name);
             let store: Arc<dyn LaneStore> = Arc::new(fs_store);
 

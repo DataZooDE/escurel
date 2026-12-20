@@ -241,6 +241,28 @@ fn prune_old_backups(out_dir: &Path, workspace: &str, keep: usize) -> Result<Vec
     Ok(pruned)
 }
 
+fn resolve_content_root(
+    cfg: Option<&escurel_local::LocalConfig>,
+    data_dir: &Path,
+    workspace: &str,
+) -> (PathBuf, bool) {
+    if let Some(ws) = cfg.and_then(|c| c.workspaces.get(workspace))
+        && let Some(sync) = ws.sync.as_ref()
+        && sync.kind.as_deref() == Some("local_folder")
+        && let Some(raw_path) = sync
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return (
+            escurel_local::expand_tilde(raw_path, &escurel_local::ProcessEnv),
+            true,
+        );
+    }
+    (WorkspaceLayout::new(data_dir, workspace).tenant_root(), false)
+}
+
 pub fn cmd_backup(
     args: BackupArgs,
     cli_workspace: Option<&str>,
@@ -271,9 +293,9 @@ pub fn cmd_backup(
     let (file, tmp_path) = create_randomized_temp_file(&archive_path, true)
         .with_context(|| format!("create temp backup in {}", out_dir.display()))?;
 
-    let layout = WorkspaceLayout::new(&data_dir, &workspace);
-    let markdown_dir = layout.markdown_dir();
-    let blobs_dir = layout.blobs_dir();
+    let (content_root, _is_sync_dir) = resolve_content_root(Some(&cfg), &data_dir, &workspace);
+    let markdown_dir = content_root.join("markdown");
+    let blobs_dir = content_root.join("blobs");
 
     let mut excluded = Vec::new();
     let md_entries = collect_dir_filtered(&markdown_dir, "markdown", &mut excluded)?;
@@ -634,20 +656,25 @@ fn restore_with_limits(
 
     let layout = WorkspaceLayout::new(&data_dir, &workspace);
     let ws_dir = layout.ws_dir();
-    let tenant_root = layout.tenant_root();
-    let markdown_dir = layout.markdown_dir();
-    let blobs_dir = layout.blobs_dir();
+    let (content_root, is_sync_dir) = resolve_content_root(cfg.as_ref(), &data_dir, &workspace);
+    let markdown_dir = content_root.join("markdown");
+    let blobs_dir = content_root.join("blobs");
 
     if !args.force && (dir_has_entries(&markdown_dir) || dir_has_entries(&blobs_dir)) {
         bail!(
             "workspace `{workspace}` already has canonical files at {}; pass `--force` to overwrite",
-            tenant_root.display()
+            content_root.display()
         );
     }
 
+    let staging_parent = if is_sync_dir {
+        content_root.parent().unwrap_or(&data_dir)
+    } else {
+        &data_dir
+    };
     let staging = tempfile::Builder::new()
         .prefix(".restore-staging-")
-        .tempdir_in(&data_dir)
+        .tempdir_in(staging_parent)
         .context("create restore staging directory")?;
 
     // Pass 1: validate EVERY archive entry and stream safely into staging with DoS caps.
@@ -758,7 +785,12 @@ fn restore_with_limits(
     }
 
     // Pass 2: move staged directories onto the same volume and swap live dirs atomically with rollback.
-    create_dir_0700(&tenant_root)?;
+    if is_sync_dir {
+        std::fs::create_dir_all(&content_root)
+            .with_context(|| format!("create {}", content_root.display()))?;
+    } else {
+        create_dir_0700(&content_root)?;
+    }
     let staged_md = staging.path().join("markdown");
     let staged_blobs = staging.path().join("blobs");
     let restored_files = swap_dir_pair(
@@ -823,7 +855,7 @@ fn restore_with_limits(
         "workspace": workspace,
         "archive_workspace": archive_workspace,
         "archive": args.archive.display().to_string(),
-        "workspace_dir": ws_dir.display().to_string(),
+        "workspace_dir": content_root.display().to_string(),
         "restored_files": restored_files,
         "restored_config": restored_config,
         "preserved_db": preserved_db,

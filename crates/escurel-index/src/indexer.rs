@@ -1042,6 +1042,22 @@ impl Indexer {
     ///
     /// Records no principal. Use [`Self::update_page_as`] from any path that
     /// knows the verified caller — every gateway write does.
+    /// Return `true` when `page_id` is already indexed in DuckDB with the exact
+    /// same `body_hash` as `content` (used by the local folder watcher to skip
+    /// redundant self-writes after an MCP or CLI `page update`).
+    pub async fn page_content_matches_index(&self, page_id: &str, content: &str) -> bool {
+        let expected = hash_body(content);
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT body_hash FROM pages WHERE page_id = ?",
+            params![page_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+            == Some(expected.as_str())
+    }
+
     pub async fn update_page(&self, page_id: &str, content: &str) -> Result<(), IndexerError> {
         self.update_page_as(page_id, content, None).await
     }

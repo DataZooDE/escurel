@@ -154,8 +154,14 @@ impl LocalInstanceLock {
     }
 }
 
+const STOPPED_LOCK_BODY: &str = "{\n  \"state\": \"stopped\"\n}\n";
+
 impl Drop for LocalInstanceLock {
     fn drop(&mut self) {
+        // Overwrite with a clean-stopped sentinel while STILL holding the
+        // exclusive flock so `inspect_lock` reports `NotRunning` (not `Stale`)
+        // without unlinking the inode (which would open an acquire race).
+        let _ = write_stopped_sentinel(&mut self.file);
         let _ = self.file.unlock();
     }
 }
@@ -166,7 +172,7 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
     if !lock_path.exists() {
         return Ok(LockState::NotRunning);
     }
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -176,14 +182,25 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
         })?;
     match file.try_lock() {
         Ok(()) => {
+            let mut raw = String::new();
+            let _ = file.read_to_string(&mut raw);
             let _ = file.unlock();
-            Ok(LockState::Stale)
+            if is_stopped_sentinel(&raw) {
+                Ok(LockState::NotRunning)
+            } else {
+                Ok(LockState::Stale)
+            }
         }
         Err(TryLockError::WouldBlock) => {
             let raw = std::fs::read_to_string(&lock_path).map_err(|source| LockError::Io {
                 path: lock_path.clone(),
                 source,
             })?;
+            if is_stopped_sentinel(&raw) {
+                // Holder has already written the clean-stopped sentinel and is
+                // in the middle of unlocking its advisory flock.
+                return Ok(LockState::NotRunning);
+            }
             let info: ServerLockInfo =
                 serde_json::from_str(&raw).map_err(|source| LockError::Parse {
                     path: lock_path,
@@ -205,6 +222,21 @@ fn write_lock_info(file: &mut File, info: &ServerLockInfo) -> std::io::Result<()
     file.write_all(body.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()
+}
+
+fn write_stopped_sentinel(file: &mut File) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(STOPPED_LOCK_BODY.as_bytes())?;
+    file.sync_all()
+}
+
+fn is_stopped_sentinel(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("state").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("stopped")
 }
 
 /// Format current UTC time as `YYYY-MM-DDTHH:MM:SSZ` without requiring `chrono`.
@@ -262,6 +294,22 @@ mod tests {
         assert!(matches!(err, LockError::Held { .. }));
 
         drop(lock);
+        assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
+
+        // Simulated crash (SIGKILL): unlocked lock file still holding a live PID/URL record.
+        let crash_info = ServerLockInfo {
+            pid: 99_999,
+            url: "http://127.0.0.1:41234".into(),
+            workspaces: vec!["personal".into()],
+            started_at: utc_rfc3339_now(),
+        };
+        let mut crash_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        write_lock_info(&mut crash_file, &crash_info).unwrap();
+        drop(crash_file);
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::Stale);
     }
 }

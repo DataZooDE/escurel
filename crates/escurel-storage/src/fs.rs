@@ -16,10 +16,12 @@ use crate::{Key, LaneStore, Result, StoreError, Version};
 
 /// Filesystem-backed lane store rooted at an absolute directory.
 ///
-/// Layout: `{root}/tenants/{key.tenant}/{key.path}`.
+/// Default layout: `{root}/tenants/{key.tenant}/{key.path}`.
+/// Direct layout (`FsStore::new_direct`): `{root}/{key.path}`.
 #[derive(Debug, Clone)]
 pub struct FsStore {
     root: PathBuf,
+    direct: bool,
 }
 
 impl FsStore {
@@ -27,7 +29,21 @@ impl FsStore {
     /// existing absolute directory; the store creates per-key
     /// parent directories lazily on `write`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            direct: false,
+        }
+    }
+
+    /// Build an `FsStore` whose content root IS `root` directly (no
+    /// `tenants/{tenant}/` segment). Used for local-folder workspaces so
+    /// canonical `markdown/` and `blobs/` live directly inside the user's
+    /// visible workspace directory (e.g. `~/Escurel/<workspace>/`).
+    pub fn new_direct(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            direct: true,
+        }
     }
 
     /// Delete the `*.md.tmp` files a killed write left behind in this tenant's lane, and say how many.
@@ -55,14 +71,15 @@ impl FsStore {
     }
 
     fn resolve(&self, key: &Key) -> PathBuf {
-        self.root
-            .join("tenants")
-            .join(key.tenant())
-            .join(key.path())
+        self.tenant_root(key.tenant()).join(key.path())
     }
 
     fn tenant_root(&self, tenant: &str) -> PathBuf {
-        self.root.join("tenants").join(tenant)
+        if self.direct {
+            self.root.clone()
+        } else {
+            self.root.join("tenants").join(tenant)
+        }
     }
 }
 
@@ -278,4 +295,38 @@ fn list_under(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_store_uses_root_without_tenants_segment_and_sweeps_tmp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FsStore::new_direct(dir.path());
+
+        let md_key = Key::new("personal", "markdown/instances/decision/d1.md").unwrap();
+        let blob_key = Key::new("personal", "blobs/ab/doc.bin").unwrap();
+
+        store.write(&md_key, Bytes::from_static(b"hello")).await.unwrap();
+        store.write(&blob_key, Bytes::from_static(b"bytes")).await.unwrap();
+
+        assert!(dir.path().join("markdown/instances/decision/d1.md").is_file());
+        assert!(dir.path().join("blobs/ab/doc.bin").is_file());
+        assert!(!dir.path().join("tenants").exists());
+
+        assert_eq!(store.read(&md_key).await.unwrap(), Bytes::from_static(b"hello"));
+        let listed = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![md_key]);
+
+        let orphan = dir.path().join("markdown/instances/decision/d1.md.123-0.md.tmp");
+        std::fs::write(&orphan, b"partial").unwrap();
+        let swept = store.sweep_orphan_temp_files("personal").unwrap();
+        assert_eq!(swept, 1);
+        assert!(!orphan.exists());
+    }
 }

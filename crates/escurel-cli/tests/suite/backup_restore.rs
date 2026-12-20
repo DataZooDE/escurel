@@ -332,10 +332,15 @@ fn backup_excludes_duckdb_and_tokens_prunes_keep_and_restore_rebuilds_searchable
         );
     }
 
-    // Wipe the workspace completely and restore from the archive!
+    // Wipe the workspace completely (both OS app-data runtime dir and visible canonical dir) and restore from the archive!
     let ws_dir = cli.workspace_dir("personal");
+    let visible_dir = cli._root.path().join("Escurel").join("personal");
     std::fs::remove_dir_all(&ws_dir).unwrap();
+    if visible_dir.exists() {
+        std::fs::remove_dir_all(&visible_dir).unwrap();
+    }
     assert!(!ws_dir.exists());
+    assert!(!visible_dir.exists());
 
     let restore_out = cli.run_json(&[
         "restore",
@@ -364,6 +369,7 @@ fn backup_excludes_duckdb_and_tokens_prunes_keep_and_restore_rebuilds_searchable
     );
 
     // Plant a stale `escurel.duckdb` and run `restore --force` -> must drop stale DuckDB.
+    std::fs::create_dir_all(&ws_dir).unwrap();
     std::fs::write(ws_dir.join("escurel.duckdb"), b"STALE-DUCKDB").unwrap();
     cli.run_json(&[
         "restore",
@@ -711,8 +717,9 @@ fn backup_manifest_checks_workspace_and_restore_preserves_healthy_duckdb_drafts_
         .unwrap();
     }
     let notes_md = cli
-        .workspace_dir("personal")
-        .join("tenants/personal/markdown/instances/note/secrets-management.md");
+        ._root
+        .path()
+        .join("Escurel/personal/markdown/instances/note/secrets-management.md");
     std::fs::remove_file(&notes_md).unwrap();
 
     let restore_out = cli.run_json(&[

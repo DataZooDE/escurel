@@ -550,11 +550,18 @@ impl WatchWorker {
                     }
                 };
                 let (page_id, content) = prepare_markdown_page(rel_path, &raw, is_conflict);
-                match indexer.update_page(&page_id, &content).await {
-                    Ok(()) => Some(page_id),
-                    Err(e) => {
-                        self.record_error(rel_path, format!("index markdown: {e}"));
-                        return false;
+                if indexer.page_content_matches_index(&page_id, &content).await {
+                    // Self-write from MCP / CLI `page update` (or initial boot seed)
+                    // already matches the indexed body_hash: record state without
+                    // triggering a redundant rewrite/version bump.
+                    Some(page_id)
+                } else {
+                    match indexer.update_page(&page_id, &content).await {
+                        Ok(()) => Some(page_id),
+                        Err(e) => {
+                            self.record_error(rel_path, format!("index markdown: {e}"));
+                            return false;
+                        }
                     }
                 }
             }
@@ -1039,12 +1046,16 @@ pub(crate) fn spawn_workspace_watcher(
     let status = Arc::new(RwLock::new(initial_status));
 
     let canonical_sync = abs_sync_path;
+    let mut watcher_ignore = cfg.ignore.clone();
+    if !watcher_ignore.iter().any(|p| p == "blobs/*") {
+        watcher_ignore.push("blobs/*".to_owned());
+    }
     let mut worker = WatchWorker {
         workspace: cfg.workspace.clone(),
         state_path,
         sync_path: cfg.sync_path,
         canonical_sync,
-        ignore: IgnoreRules::new(&cfg.ignore),
+        ignore: IgnoreRules::new(&watcher_ignore),
         indexer,
         events_tx,
         state: persisted,

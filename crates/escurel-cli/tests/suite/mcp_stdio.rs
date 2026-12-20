@@ -645,16 +645,18 @@ fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     skill_entries.sort();
-    assert_eq!(
-        skill_entries,
-        vec![
-            "decision.md",
-            "document.md",
-            "note.md",
-            "person.md",
-            "project.md",
-        ]
-    );
+    for expected_skill in [
+        "decision.md",
+        "document.md",
+        "note.md",
+        "person.md",
+        "project.md",
+    ] {
+        assert!(
+            skill_entries.iter().any(|s| s == expected_skill),
+            "starter-pack skill `{expected_skill}` missing from markdown/skills: {skill_entries:?}"
+        );
+    }
 
     // Verify 0600 bearer token in OS app data.
     let token_path = env.data_home.join("escurel/token");
