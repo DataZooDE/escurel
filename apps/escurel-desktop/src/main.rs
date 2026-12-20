@@ -358,7 +358,7 @@ async fn save_api_key_and_set_embedding_cmd(
         let status = cli_bridge::run_status(&bin).ok();
         let was_running = status.as_ref().is_some_and(|st| st.running);
 
-        let sync_dirs: Vec<PathBuf> = status
+        let mut sync_dirs: Vec<PathBuf> = status
             .as_ref()
             .map(|st| {
                 st.workspaces
@@ -373,6 +373,11 @@ async fn save_api_key_and_set_embedding_cmd(
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(default_root) = cli_bridge::default_escurel_root(&ProcessEnv)
+            && !sync_dirs.iter().any(|p| p == &default_root)
+        {
+            sync_dirs.push(default_root);
+        }
 
         let trimmed_key = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
@@ -464,14 +469,21 @@ fn reveal_path_cmd(app: AppHandle, path: String) -> Result<(), String> {
         return Err("path is empty".to_owned());
     }
     let expanded = cli_bridge::expand_tilde(trimmed, &ProcessEnv);
-    let path_str = expanded.to_string_lossy().into_owned();
     let opener = app.opener();
-    if opener.reveal_item_in_dir(&expanded).is_ok() {
-        return Ok(());
+    if expanded.exists() {
+        if opener.reveal_item_in_dir(&expanded).is_ok() {
+            return Ok(());
+        }
+        return opener
+            .open_path(expanded.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|e| format!("failed to reveal or open path: {e}"));
     }
+    let Some(ancestor) = cli_bridge::nearest_existing_path(&expanded) else {
+        return Err(format!("path does not exist: {}", expanded.display()));
+    };
     opener
-        .open_path(path_str, None::<&str>)
-        .map_err(|e| format!("failed to reveal or open path: {e}"))
+        .open_path(ancestor.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("failed to open parent folder: {e}"))
 }
 
 #[tauri::command]

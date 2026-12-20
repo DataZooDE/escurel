@@ -1295,6 +1295,18 @@ pub fn build_uninstall_dry_run_args() -> Vec<String> {
     vec!["uninstall".to_owned(), "--dry-run".to_owned()]
 }
 
+/// Return `path` if it exists on disk, or walk up to its nearest existing ancestor directory.
+#[must_use]
+pub fn nearest_existing_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    loop {
+        if !cur.as_os_str().is_empty() && cur.exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
 /// Expand a leading `~` or `~/` (or `~\` on Windows) against the user's home directory.
 #[must_use]
 pub fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
@@ -3277,5 +3289,28 @@ echo "{\"args\":\"$*\"}"
 
         let uninst = run_uninstall_dry_run(&bin).unwrap();
         assert_eq!(uninst["args"], "uninstall --dry-run");
+    }
+
+    #[test]
+    fn nearest_existing_path_walks_up_to_existing_ancestor() {
+        let tmp = TempDir::new().expect("tempdir");
+        let existing_dir = tmp.path().join("markdown/instances");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let existing_file = existing_dir.join("a.md");
+        std::fs::write(&existing_file, "ok").unwrap();
+
+        assert_eq!(
+            nearest_existing_path(&existing_file),
+            Some(existing_file.clone())
+        );
+        let vanished_conflict = existing_dir.join("sub/resolved.conflict.md");
+        assert_eq!(
+            nearest_existing_path(&vanished_conflict),
+            Some(existing_dir)
+        );
+        assert_eq!(
+            nearest_existing_path(Path::new("nonexistent-rel/file.md")),
+            None
+        );
     }
 }
