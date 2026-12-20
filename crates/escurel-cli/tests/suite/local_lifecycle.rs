@@ -969,3 +969,46 @@ fn up_fails_cleanly_when_port_is_squatted_by_foreign_readyz_server() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn init_with_default_listen_records_bindable_loopback_port_and_explicit_listen_is_preserved() {
+    // Explicit listen is always preserved verbatim.
+    let cli_explicit = IsolatedCli::new();
+    let explicit_out = cli_explicit.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:19876",
+    ]);
+    assert_eq!(explicit_out["listen_http"], "127.0.0.1:19876");
+    let cfg_explicit =
+        std::fs::read_to_string(cli_explicit.config_home.join("escurel/config.toml")).unwrap();
+    assert!(cfg_explicit.contains("listen_http = \"127.0.0.1:19876\""));
+
+    // Default (no --listen) picks a bindable loopback address and reports listen_http.
+    let cli_default = IsolatedCli::new();
+    let default_out = cli_default.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+    let chosen = default_out["listen_http"]
+        .as_str()
+        .expect("init JSON must include listen_http");
+    assert!(
+        chosen.starts_with("127.0.0.1:"),
+        "expected loopback listen_http, got {chosen}"
+    );
+    let cfg_default =
+        std::fs::read_to_string(cli_default.config_home.join("escurel/config.toml")).unwrap();
+    assert!(cfg_default.contains(&format!("listen_http = \"{chosen}\"")));
+}

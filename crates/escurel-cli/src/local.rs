@@ -77,9 +77,9 @@ pub struct InitArgs {
     /// Optional local synced folder (OneDrive / Google Drive / Obsidian) for this workspace.
     #[arg(long)]
     pub sync_dir: Option<PathBuf>,
-    /// HTTP loopback listen address.
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    pub listen: String,
+    /// HTTP loopback listen address (defaults to 127.0.0.1:8080, falling back to 127.0.0.1:18420-18499 if busy).
+    #[arg(long)]
+    pub listen: Option<String>,
     /// Explicitly opt in to binding a non-loopback address in local mode.
     #[arg(long)]
     pub allow_non_loopback: bool,
@@ -587,12 +587,27 @@ fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
 
 pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     validate_workspace_name(&args.workspace)?;
-    if !is_loopback_listen(&args.listen) && !args.allow_non_loopback {
-        bail!(
-            "refusing non-loopback `--listen {}` in local mode (use 127.0.0.1 / [::1] / localhost, or pass `--allow-non-loopback`)",
-            args.listen
-        );
-    }
+    let (listen, fallback_from) = match args.listen {
+        Some(explicit) => {
+            if !is_loopback_listen(&explicit) && !args.allow_non_loopback {
+                bail!(
+                    "refusing non-loopback `--listen {explicit}` in local mode (use 127.0.0.1 / [::1] / localhost, or pass `--allow-non-loopback`)"
+                );
+            }
+            (explicit, None)
+        }
+        None => {
+            let chosen = escurel_local::pick_free_local_listen(DEFAULT_LOCAL_LISTEN_HTTP);
+            let fell_back =
+                (chosen != DEFAULT_LOCAL_LISTEN_HTTP).then_some(DEFAULT_LOCAL_LISTEN_HTTP);
+            if fell_back.is_some() {
+                eprintln!(
+                    "escurel init: default port {DEFAULT_LOCAL_LISTEN_HTTP} is in use; using {chosen}"
+                );
+            }
+            (chosen, fell_back)
+        }
+    };
     let config_path = resolve_config_path(cli_config)?;
     if config_path.exists() && !args.force {
         bail!(
@@ -635,7 +650,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         server: ServerSection {
             mode: Some("local".to_owned()),
             data_dir: Some(data_dir.display().to_string()),
-            listen_http: Some(args.listen.clone()),
+            listen_http: Some(listen.clone()),
             allow_non_loopback: args.allow_non_loopback.then_some(true),
             default_workspace: Some(args.workspace.clone()),
             log_format: Some("auto".to_owned()),
@@ -659,7 +674,11 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         "default_workspace": args.workspace,
         "provider": args.provider.as_str(),
         "pack": args.pack.as_str(),
+        "listen_http": listen,
     });
+    if let Some(prev) = fallback_from {
+        out["port_fallback_from"] = json!(prev);
+    }
     if let Some(sync) = sync_dir.as_ref() {
         out["workspace_dir"] = json!(sync.display().to_string());
     }

@@ -295,6 +295,31 @@ pub fn is_loopback_host(host: Option<&str>) -> bool {
     }
 }
 
+/// Preferred fallback loopback port range used when default `127.0.0.1:8080` is occupied.
+pub const FALLBACK_LOCAL_PORT_RANGE: std::ops::RangeInclusive<u16> = 18420..=18499;
+
+/// Return `preferred` if it can currently be bound on TCP, otherwise pick the first
+/// available loopback address in [`FALLBACK_LOCAL_PORT_RANGE`] (falling back to an
+/// ephemeral `127.0.0.1:0` port if the entire range is busy).
+#[must_use]
+pub fn pick_free_local_listen(preferred: &str) -> String {
+    if std::net::TcpListener::bind(preferred).is_ok() {
+        return preferred.to_owned();
+    }
+    for port in FALLBACK_LOCAL_PORT_RANGE {
+        let candidate = format!("127.0.0.1:{port}");
+        if std::net::TcpListener::bind(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0")
+        && let Ok(addr) = listener.local_addr()
+    {
+        return addr.to_string();
+    }
+    preferred.to_owned()
+}
+
 /// Return `true` if a `host:port` listen string binds strictly to a loopback interface.
 #[must_use]
 pub fn is_loopback_listen(listen: &str) -> bool {
@@ -579,5 +604,22 @@ mod tests {
         assert!(!is_loopback_listen("[::]:8080"));
         assert!(!is_loopback_listen("192.168.1.10:8080"));
         assert!(!is_loopback_listen("localhost.evil.com:8080"));
+    }
+
+    #[test]
+    fn pick_free_local_listen_avoids_occupied_port() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+        let chosen = pick_free_local_listen(&occupied_addr);
+        assert_ne!(chosen, occupied_addr, "must not return an occupied address");
+        let probe = std::net::TcpListener::bind(&chosen);
+        assert!(probe.is_ok(), "chosen address {chosen} must be bindable");
+        drop(probe);
+
+        // When preferred is free, it returns preferred unchanged.
+        let free_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_addr = free_listener.local_addr().unwrap().to_string();
+        drop(free_listener);
+        assert_eq!(pick_free_local_listen(&free_addr), free_addr);
     }
 }

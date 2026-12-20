@@ -4602,13 +4602,62 @@ impl EscurelConfig {
 
         // Bind the HTTP listener BEFORE opening DuckDB/watchers so port
         // conflicts fail fast and `server.lock` never advertises an unbound port.
-        let listener = tokio::net::TcpListener::bind(&self.listen_http)
-            .await
-            .map_err(|e| ConfigError::InvalidValue {
-                var: "ESCUREL_SERVER_LISTEN_HTTP",
-                value: format!("{}: {e}", self.listen_http),
-                reason: "failed to bind local HTTP listener (is another process using this port?)",
-            })?;
+        // When using the default loopback port `127.0.0.1:8080` (with no explicit
+        // `ESCUREL_SERVER_LISTEN_HTTP` override) and another process already owns it,
+        // fall back cleanly to the first free port in `FALLBACK_LOCAL_PORT_RANGE`.
+        let explicit_listen_env = std::env::var("ESCUREL_SERVER_LISTEN_HTTP")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let (listener, actual_listen) = match tokio::net::TcpListener::bind(&self.listen_http).await
+        {
+            Ok(l) => (l, self.listen_http.clone()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && self.listen_http == escurel_local::DEFAULT_LOCAL_LISTEN_HTTP
+                    && !explicit_listen_env =>
+            {
+                let mut bound = None;
+                for port in escurel_local::FALLBACK_LOCAL_PORT_RANGE {
+                    let cand = format!("127.0.0.1:{port}");
+                    if let Ok(l) = tokio::net::TcpListener::bind(&cand).await {
+                        bound = Some((l, cand));
+                        break;
+                    }
+                }
+                let (l, chosen) = match bound {
+                    Some(pair) => pair,
+                    None => {
+                        let l =
+                            tokio::net::TcpListener::bind("127.0.0.1:0")
+                                .await
+                                .map_err(|err| ConfigError::InvalidValue {
+                                    var: "ESCUREL_SERVER_LISTEN_HTTP",
+                                    value: format!("127.0.0.1:0: {err}"),
+                                    reason: "failed to bind fallback local HTTP listener",
+                                })?;
+                        let addr = l.local_addr().map_err(|err| ConfigError::InvalidValue {
+                            var: "ESCUREL_SERVER_LISTEN_HTTP",
+                            value: format!("127.0.0.1:0: {err}"),
+                            reason: "failed to inspect bound fallback local HTTP listener",
+                        })?;
+                        (l, addr.to_string())
+                    }
+                };
+                tracing::warn!(
+                    requested = %self.listen_http,
+                    bound = %chosen,
+                    "default local port 127.0.0.1:8080 is in use by another process; bound on fallback loopback port"
+                );
+                (l, chosen)
+            }
+            Err(e) => {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_SERVER_LISTEN_HTTP",
+                    value: format!("{}: {e}", self.listen_http),
+                    reason: "failed to bind local HTTP listener (is another process using this port?)",
+                });
+            }
+        };
 
         // Refuse API key files placed inside any synced workspace folder.
         for key_file in [
@@ -4856,7 +4905,7 @@ impl EscurelConfig {
         }
 
         let local_serve_cfg = crate::local_mode::LocalServeConfig {
-            listen: self.listen_http.clone(),
+            listen: actual_listen,
             prebound_listener: Some(listener),
             version: self.version.clone(),
             default_workspace: default_ws,

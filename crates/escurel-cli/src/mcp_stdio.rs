@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
-use escurel_local::{DEFAULT_LOCAL_LISTEN_HTTP, EnvLookup, ProcessEnv, TargetOs, non_empty_env};
+use escurel_local::{EnvLookup, ProcessEnv, TargetOs, non_empty_env};
 use escurel_types::ToolProfile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -252,8 +252,7 @@ fn ensure_auto_initialized(cli_config: Option<&Path>) -> Result<()> {
         return Ok(());
     }
 
-    let listen = local::non_empty_env("ESCUREL_SERVER_LISTEN_HTTP")
-        .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN_HTTP.to_owned());
+    let listen = local::non_empty_env("ESCUREL_SERVER_LISTEN_HTTP");
     let init_res = local::cmd_init(
         InitArgs {
             workspace: "personal".to_owned(),

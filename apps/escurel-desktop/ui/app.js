@@ -1870,17 +1870,19 @@
       const syncDir = computeSelectedSyncDir();
       state.wizardInitializing = true;
       try {
-        const initRes = await runAction(
-          "Initialize workspace",
-          () =>
-            tauriInvoke("run_init_cmd", {
-              workspace: state.workspaceName,
-              pack: state.packName,
-              syncDir,
-            }),
-          { refreshAfter: false }
-        );
-        if (!initRes) return;
+        if (!state.snapshot?.status?.initialized) {
+          const initRes = await runAction(
+            "Initialize workspace",
+            () =>
+              tauriInvoke("run_init_cmd", {
+                workspace: state.workspaceName,
+                pack: state.packName,
+                syncDir,
+              }),
+            { refreshAfter: false }
+          );
+          if (!initRes) return;
+        }
         const upRes = await runAction(
           "Start daemon",
           () => tauriInvoke("run_up_cmd"),
