@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.4.schema.json",
+  "manifest_version": "0.4",
+  "name": "escurel",
+  "display_name": "Escurel",
+  "version": "2026.12.19",
+  "description": "Local-first, token-efficient Markdown knowledge base for Claude Desktop with SHA256-verified self-bootstrapping.",
+  "author": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "homepage": "https://github.com/DataZooDE/escurel",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DataZooDE/escurel.git"
+  },
+  "license": "BUSL-1.1",
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.mjs",
+        "mcp",
+        "--profile",
+        "personal",
+        "--autostart",
+        "--auto-init"
+      ],
+      "env": {
+        "ESCUREL_WORKSPACE_ROOT": "${user_config.workspace_dir}"
+      }
+    }
+  },
+  "user_config": {
+    "workspace_dir": {
+      "type": "directory",
+      "title": "Workspace Folder",
+      "description": "Folder where Escurel stores plain Markdown notes and blobs (defaults to ~/Escurel).",
+      "default": "~/Escurel",
+      "required": false,
+      "multiple": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"]
+  }
+}

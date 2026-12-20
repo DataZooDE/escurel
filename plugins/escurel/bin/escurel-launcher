@@ -1,0 +1,248 @@
+#!/bin/sh
+# Self-bootstrapping launcher for the Escurel Claude Code & Codex plugins.
+#
+# Resolution order:
+#   1. ESCUREL_BIN override (explicit user/test binary)
+#   2. Cached verified binary in OS app data (<data_dir>/escurel/bin/current/escurel)
+#   3. `escurel` on PATH (unless ESCUREL_FORCE_DOWNLOAD=1)
+#   4. Download matching release archive + SHA256SUMS from ESCUREL_RELEASE_BASE_URL
+#      (default: https://github.com/DataZooDE/escurel/releases), verify SHA-256,
+#      extract atomically into <data_dir>/escurel/bin/<version>/, and link `current`.
+#
+# Protocol safety: ALL diagnostic logs go strictly to stderr. stdout is reserved
+# exclusively for the exec'd `escurel` binary (JSON-RPC 2.0 in `escurel mcp`).
+# Passing `--prewarm` ensures the binary is cached and exits 0 with zero stdout.
+set -eu
+
+log() {
+    printf 'escurel-launcher: %s\n' "$*" >&2
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+PREWARM=0
+if [ "${1:-}" = "--prewarm" ]; then
+    PREWARM=1
+    shift
+fi
+
+cache_bin_root() {
+    os="$(uname -s)"
+    case "$os" in
+        Darwin)
+            [ -n "${HOME:-}" ] || die "HOME is not set"
+            printf '%s/Library/Application Support/escurel/bin' "$HOME"
+            ;;
+        *)
+            if [ -n "${XDG_DATA_HOME:-}" ]; then
+                printf '%s/escurel/bin' "$XDG_DATA_HOME"
+            elif [ -n "${HOME:-}" ]; then
+                printf '%s/.local/share/escurel/bin' "$HOME"
+            else
+                die "neither XDG_DATA_HOME nor HOME is set"
+            fi
+            ;;
+    esac
+}
+
+detect_target() {
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "${os}:${arch}" in
+        Linux:x86_64|Linux:amd64)
+            TARGET="linux-amd64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
+        Darwin:arm64|Darwin:aarch64)
+            TARGET="macos-arm64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
+        *)
+            die "unsupported platform '${os}/${arch}'; install escurel manually from https://github.com/DataZooDE/escurel/releases"
+            ;;
+    esac
+}
+
+http_get() {
+    url="$1"
+    out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$out" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$out" "$url"
+    else
+        die "neither curl nor wget is installed"
+    fi
+}
+
+compute_sha256() {
+    file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print tolower($1)}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$file" | awk '{print tolower($NF)}'
+    else
+        die "no SHA-256 tool found (expected sha256sum, shasum, or openssl)"
+    fi
+}
+
+finish_exec() {
+    bin="$1"
+    shift
+    if [ "$PREWARM" = "1" ]; then
+        exit 0
+    fi
+    exec "$bin" "$@"
+}
+
+# 1. Explicit ESCUREL_BIN override
+if [ -n "${ESCUREL_BIN:-}" ]; then
+    if [ ! -x "$ESCUREL_BIN" ]; then
+        die "ESCUREL_BIN='$ESCUREL_BIN' does not exist or is not executable"
+    fi
+    finish_exec "$ESCUREL_BIN" "$@"
+fi
+
+CACHE_ROOT="$(cache_bin_root)"
+CURRENT_BIN="${CACHE_ROOT}/current/escurel"
+
+# 2. Cached verified binary in OS app data
+if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" != "1" ] && [ -x "$CURRENT_BIN" ]; then
+    finish_exec "$CURRENT_BIN" "$@"
+fi
+
+# 3. Existing `escurel` on PATH
+if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" != "1" ]; then
+    if path_bin="$(command -v escurel 2>/dev/null || true)" && [ -n "$path_bin" ] && [ -x "$path_bin" ]; then
+        finish_exec "$path_bin" "$@"
+    fi
+fi
+
+# 4. Download, verify SHA256SUMS, extract atomically into cache
+detect_target
+
+BASE_URL="${ESCUREL_RELEASE_BASE_URL:-https://github.com/DataZooDE/escurel/releases}"
+BASE_URL="${BASE_URL%/}"
+if [ -n "${ESCUREL_VERSION:-}" ] && [ "${ESCUREL_VERSION}" != "latest" ]; then
+    RELEASE_URL="${BASE_URL}/download/v${ESCUREL_VERSION}"
+    PINNED_VERSION="${ESCUREL_VERSION}"
+else
+    RELEASE_URL="${BASE_URL}/latest/download"
+    PINNED_VERSION=""
+fi
+
+mkdir -p "$CACHE_ROOT"
+TMP_DIR="$(mktemp -d "${CACHE_ROOT}/.tmp.XXXXXX")"
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+SUMS_FILE="${TMP_DIR}/SHA256SUMS"
+log "downloading checksum manifest from ${RELEASE_URL}/SHA256SUMS"
+if ! http_get "${RELEASE_URL}/SHA256SUMS" "$SUMS_FILE"; then
+    die "failed to download ${RELEASE_URL}/SHA256SUMS"
+fi
+
+MATCH="$(awk -v target="$TARGET" -v ext="$ARCHIVE_EXT" -v pinned="$PINNED_VERSION" '
+    NF >= 2 {
+        sum = tolower($1)
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        if (sum !~ /^[0-9a-f]{64}$/) next
+        if (name ~ /[\/\\]/ || name ~ /\.\./) next
+        if (pinned != "") {
+            expected = "escurel-" pinned "-" target "." ext
+            if (name == expected) {
+                print sum " " name " " pinned
+                exit
+            }
+        } else {
+            prefix = "escurel-"
+            suffix = "-" target "." ext
+            pm_suffix = "-" target "-project-memory." ext
+            if (length(name) > length(prefix) + length(suffix) &&
+                substr(name, 1, length(prefix)) == prefix &&
+                substr(name, length(name) - length(suffix) + 1) == suffix &&
+                substr(name, length(name) - length(pm_suffix) + 1) != pm_suffix) {
+                ver = substr(name, length(prefix) + 1, length(name) - length(prefix) - length(suffix))
+                if (ver ~ /^[0-9A-Za-z._+-]+$/) {
+                    print sum " " name " " ver
+                    exit
+                }
+            }
+        }
+    }
+' "$SUMS_FILE")"
+
+if [ -z "$MATCH" ]; then
+    die "no matching ${TARGET}.${ARCHIVE_EXT} entry found in SHA256SUMS"
+fi
+
+EXPECTED_SHA="$(printf '%s\n' "$MATCH" | awk '{print $1}')"
+ARCHIVE_NAME="$(printf '%s\n' "$MATCH" | awk '{print $2}')"
+VERSION="$(printf '%s\n' "$MATCH" | awk '{print $3}')"
+
+ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
+log "downloading ${ARCHIVE_NAME} from ${RELEASE_URL}/${ARCHIVE_NAME}"
+if ! http_get "${RELEASE_URL}/${ARCHIVE_NAME}" "$ARCHIVE_PATH"; then
+    die "failed to download ${RELEASE_URL}/${ARCHIVE_NAME}"
+fi
+
+ACTUAL_SHA="$(compute_sha256 "$ARCHIVE_PATH")"
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    die "SHA-256 verification failed for ${ARCHIVE_NAME}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+fi
+log "verified SHA-256 digest for ${ARCHIVE_NAME}"
+
+EXTRACT_DIR="${TMP_DIR}/extract"
+mkdir -p "$EXTRACT_DIR"
+if ! tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"; then
+    die "failed to extract ${ARCHIVE_NAME}"
+fi
+
+STAGED_DIR="${EXTRACT_DIR}/escurel-${VERSION}-${TARGET}"
+if [ ! -d "$STAGED_DIR" ]; then
+    STAGED_DIR=""
+    for candidate in "$EXTRACT_DIR"/*; do
+        if [ -d "$candidate" ] && [ -f "$candidate/escurel" ]; then
+            STAGED_DIR="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$STAGED_DIR" ] || [ ! -f "${STAGED_DIR}/escurel" ]; then
+    die "archive ${ARCHIVE_NAME} does not contain an escurel binary"
+fi
+
+chmod +x "${STAGED_DIR}/escurel"
+if [ -f "${STAGED_DIR}/escurel-server" ]; then
+    chmod +x "${STAGED_DIR}/escurel-server"
+fi
+
+VERSION_DIR="${CACHE_ROOT}/${VERSION}"
+if [ ! -d "$VERSION_DIR" ]; then
+    mv "$STAGED_DIR" "$VERSION_DIR" 2>/dev/null || {
+        # Concurrent first-use race: another process already populated VERSION_DIR.
+        if [ ! -x "${VERSION_DIR}/escurel" ]; then
+            die "failed to install ${VERSION_DIR}"
+        fi
+    }
+fi
+
+ln -sfn "$VERSION" "${CACHE_ROOT}/current"
+trap - EXIT INT TERM
+rm -rf "$TMP_DIR"
+
+if [ ! -x "$CURRENT_BIN" ]; then
+    die "installed binary missing at ${CURRENT_BIN}"
+fi
+
+finish_exec "$CURRENT_BIN" "$@"

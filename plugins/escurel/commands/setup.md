@@ -1,17 +1,24 @@
 ---
-description: Initialize a local Escurel knowledge base, start the daemon, and verify health and client wiring
+description: Run the 3-step Escurel setup check (sync folders, AI clients, doctor & sample ingest)
 argument-hint: "[workspace-name] [--provider zero|gemini|openai|openrouter] [--sync-dir <path>]"
 ---
 
-Set up a local Escurel workspace for the user. Arguments: $ARGUMENTS
+Run the Escurel 3-step setup check for the user. Arguments: $ARGUMENTS
 
-Use the `escurel-setup` skill for exact flags and defaults.
+Use the `escurel-setup` skill for exact flags, OS paths, and package commands.
 
-1. Check that `escurel` is installed (`escurel --version`). If missing, show the exact install command for their OS (`brew install datazoode/tap/escurel`, `scoop install escurel`, or GitHub Release archive) and stop until installed.
-2. Check if local config already exists via `escurel status`.
-   - If not initialized, infer or ask only for what is missing: workspace name (default `personal`), starter pack (`personal-kb` default or `project-memory`), embedding provider (`zero` default for free instant BM25 FTS, or `gemini` / `openai` / `openrouter`), and optional `--sync-dir` (OneDrive / Google Drive / Obsidian folder).
-   - Run `escurel init --workspace <name> --pack <pack> --provider <provider>` (plus `--sync-dir <path>` if requested).
-   - If already initialized and the user asked for a new workspace, run `escurel workspace add <name> --pack <pack>` (plus `--sync-dir <path>` if requested) and `escurel workspace use <name>`.
-3. Start the daemon (`escurel up`) if not running. Never pass `--confirm-reembed` without asking the user first.
-4. Verify health with `escurel doctor --format table` and `escurel status --format table`.
-5. Remind the user of optional companion wiring (`escurel connect claude-desktop`, `escurel connect vscode`, or `escurel connect claude-code` if they want per-workspace entries) and next slash commands (`/escurel:remember`, `/escurel:recall`, `/escurel:ingest`, `/escurel:sync-check`).
+1. **Check installation & workspace state:**
+   - The plugin self-bootstraps via `escurel-launcher` (verifying `SHA256SUMS` and initializing `~/Escurel/personal/` with `--auto-init`).
+   - Run `escurel --version` and `escurel status --format table`. If `escurel` is not yet on `PATH` and the user wants the standalone CLI or Escurel Desktop, point them to `brew install --cask datazoode/tap/escurel` (macOS), `winget install DataZoo.Escurel` (Windows), `brew install datazoode/tap/escurel` (Linux), `uvx escurel init --pack personal-kb`, or GitHub Releases.
+   - If local config is not yet initialized, run `escurel init --workspace <name> --pack <pack> --provider <provider>` (defaulting to `personal`, `personal-kb`, and `zero` offline BM25 FTS; pass `--sync-dir <path>` if requested). If adding a second workspace, run `escurel workspace add <name> --pack <pack>` and `escurel workspace use <name>`.
+2. **Step 1 — Detect cloud sync & vault folders:**
+   - Check for existing **OneDrive**, **Google Drive**, **iCloud**, **Dropbox**, and **Obsidian** folders (ask before moving or linking any folder).
+   - Confirm `~/Escurel/personal/` contains only `markdown/` and `blobs/` while `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` remain in OS app data.
+3. **Step 2 — Detect & offer to wire AI clients:**
+   - Check for **Claude Desktop**, **Claude Code**, **Codex**, and **VS Code**.
+   - Offer the matching connector (`escurel.mcpb` or `escurel connect claude-desktop`, `escurel connect claude-code`, `codex plugin marketplace add DataZooDE/escurel && codex plugin add escurel`, `escurel connect vscode`). Preview with `--dry-run` before editing client configs.
+4. **Step 3 — Check health & run a sample ingest:**
+   - Start the daemon (`escurel up`) if stopped. Never pass `--confirm-reembed` without asking the user first.
+   - Run `escurel doctor --format table` and `escurel status --format table`.
+   - Offer to ingest a small sample folder (`escurel ingest <folder> --recursive --fail-on-error`) and verify search immediately with `escurel search "<query>" --k 5 --format table`.
+5. Summarize next slash commands (`/escurel:remember`, `/escurel:recall`, `/escurel:ingest`, `/escurel:sync-check`, `/escurel:diagnose`).

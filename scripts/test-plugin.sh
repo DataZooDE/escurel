@@ -1,27 +1,42 @@
 #!/usr/bin/env bash
-# scripts/test-plugin.sh — Offline verification for the Escurel Claude Code
-# plugin (.claude-plugin/marketplace.json + plugins/escurel/) and user-facing
+# scripts/test-plugin.sh — Offline verification for the Escurel Claude Code &
+# Codex plugins (.claude-plugin/marketplace.json, .codex-plugin/plugin.json,
+# .agents/plugins/marketplace.json, plugins/escurel/) and user-facing
 # documentation (README.md, docs/README.md, docs/guides/*.md).
 #
 # Checks:
-#   1. Marketplace, plugin, and .mcp.json manifests are valid JSON with required keys.
-#   2. Every skill SKILL.md and command *.md has valid YAML frontmatter.
+#   1. Marketplace, plugin, Codex, hooks, launcher, and .mcp.json manifests are valid.
+#   2. Every skill SKILL.md and command *.md has valid YAML frontmatter and
+#      escurel-setup / commands/setup.md cover the 3-step setup check.
 #   3. Every `escurel <subcommand>` example in the plugin, README, and guides matches
 #      the real CLI surface declared in crates/escurel-cli/src/main.rs.
 #   4. Personal/knowledge MCP tool tables match crates/escurel-server/src/mcp/profile.rs.
-#   5. Every relative Markdown link in README.md, docs/README.md, docs/guides/*,
-#      examples/README.md, editors/vscode/README.md, and plugins/escurel/** resolves
-#      to an existing file in the repository.
+#   5. Every relative Markdown link resolves to an existing file in the repository.
+#   6. End-to-end escurel-launcher tests against a local HTTP mock release server
+#      (valid download + SHA-256 + caching + clean stdout, tampered hash refusal,
+#      offline cache hit, ESCUREL_BIN override, --prewarm, remote ESCUREL_SERVER).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 python3 - "$ROOT" <<'PY'
+import functools
+import hashlib
+import http.server
+import io
 import json
 import os
+import platform
 import re
+import shutil
+import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -39,11 +54,16 @@ def fail(msg):
     print(f"FAIL: {msg}", file=sys.stderr)
 
 # ---------------------------------------------------------------------------
-# 1. Manifests (.claude-plugin/marketplace.json, plugin.json, .mcp.json)
+# 1. Manifests (.claude-plugin, .codex-plugin, .agents, hooks, launcher, .mcp.json)
 # ---------------------------------------------------------------------------
 mp_path = root / ".claude-plugin/marketplace.json"
 pj_path = root / "plugins/escurel/.claude-plugin/plugin.json"
 mcp_path = root / "plugins/escurel/.mcp.json"
+launcher_path = root / "plugins/escurel/bin/escurel-launcher"
+launcher_cmd_path = root / "plugins/escurel/bin/escurel-launcher.cmd"
+hooks_path = root / "plugins/escurel/hooks/hooks.json"
+codex_pj_path = root / ".codex-plugin/plugin.json"
+codex_mp_path = root / ".agents/plugins/marketplace.json"
 
 try:
     mp = json.loads(mp_path.read_text(encoding="utf-8"))
@@ -64,6 +84,7 @@ try:
         assert pj.get(k), f"missing required key '{k}'"
     assert pj["name"] == "escurel", "plugin.json name must be 'escurel'"
     assert pj["license"] == "BUSL-1.1", f"unexpected license: {pj['license']}"
+    assert "hooks" not in pj, "plugin.json must not declare 'hooks' (would duplicate hooks/hooks.json)"
     ok("plugins/escurel/.claude-plugin/plugin.json schema")
 except Exception as e:
     fail(f"plugin.json: {e}")
@@ -73,17 +94,87 @@ try:
     srv = mcp.get("mcpServers", {}).get("escurel")
     assert isinstance(srv, dict), "mcpServers.escurel missing"
     assert srv.get("type") == "stdio", f"expected stdio transport, got {srv.get('type')}"
-    assert srv.get("command") == "escurel", f"expected command 'escurel', got {srv.get('command')}"
-    args = srv.get("args", [])
-    assert args[0] == "mcp", "first arg must be 'mcp'"
-    assert "--autostart" in args, ".mcp.json args must include --autostart"
-    assert "--profile" in args, ".mcp.json args must include --profile"
-    ok("plugins/escurel/.mcp.json dual-mode stdio config")
+    assert srv.get("command") == "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher", (
+        f"expected command '${{CLAUDE_PLUGIN_ROOT}}/bin/escurel-launcher', got {srv.get('command')!r}"
+    )
+    expected_args = [
+        "mcp",
+        "--profile",
+        "${ESCUREL_MCP_TOOL_PROFILE:-personal}",
+        "--autostart",
+        "--auto-init",
+    ]
+    assert srv.get("args") == expected_args, f"expected args {expected_args!r}, got {srv.get('args')!r}"
+    ok("plugins/escurel/.mcp.json self-bootstrapping stdio config")
 except Exception as e:
     fail(f".mcp.json: {e}")
 
+try:
+    assert launcher_path.is_file(), "plugins/escurel/bin/escurel-launcher missing"
+    assert os.access(launcher_path, os.X_OK), "plugins/escurel/bin/escurel-launcher must be executable (+x)"
+    assert launcher_path.read_text(encoding="utf-8").startswith("#!/"), "escurel-launcher must have a shebang"
+    ok("plugins/escurel/bin/escurel-launcher exists and is executable")
+except Exception as e:
+    fail(f"escurel-launcher: {e}")
+
+try:
+    assert launcher_cmd_path.is_file(), "plugins/escurel/bin/escurel-launcher.cmd missing"
+    cmd_text = launcher_cmd_path.read_text(encoding="utf-8")
+    assert len(cmd_text.strip()) > 0, "escurel-launcher.cmd is empty"
+    assert "ESCUREL_RELEASE_BASE_URL" in cmd_text, "escurel-launcher.cmd must honor ESCUREL_RELEASE_BASE_URL"
+    assert "SHA256SUMS" in cmd_text, "escurel-launcher.cmd must verify SHA256SUMS"
+    ok("plugins/escurel/bin/escurel-launcher.cmd exists with SHA256SUMS verification")
+except Exception as e:
+    fail(f"escurel-launcher.cmd: {e}")
+
+try:
+    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    ss = hooks.get("hooks", {}).get("SessionStart")
+    assert isinstance(ss, list) and len(ss) >= 1, "hooks.SessionStart must be a non-empty list"
+    found_prewarm = False
+    for entry in ss:
+        for h in entry.get("hooks", []):
+            if h.get("type") == "command" and "escurel-launcher" in h.get("command", "") and "--prewarm" in h.get("command", ""):
+                assert '"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"' in h.get("command", ""), (
+                    "SessionStart hook must quote ${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"
+                )
+                found_prewarm = True
+    assert found_prewarm, "hooks.SessionStart must include a command hook invoking escurel-launcher --prewarm"
+    ok("plugins/escurel/hooks/hooks.json SessionStart pre-warm hook")
+except Exception as e:
+    fail(f"hooks.json: {e}")
+
+try:
+    cpj = json.loads(codex_pj_path.read_text(encoding="utf-8"))
+    for k in ("name", "version", "description", "skills", "mcpServers"):
+        assert cpj.get(k), f"missing required key '{k}'"
+    assert cpj["name"] == "escurel", f"unexpected codex plugin name: {cpj['name']!r}"
+    skills_target = (codex_pj_path.parent / cpj["skills"]).resolve()
+    mcp_target = (codex_pj_path.parent / cpj["mcpServers"]).resolve()
+    assert skills_target.is_dir(), f"codex plugin skills path missing: {cpj['skills']}"
+    assert mcp_target.is_file(), f"codex plugin mcpServers path missing: {cpj['mcpServers']}"
+    hooks_ref = cpj.get("extensions", {}).get("com.openai", {}).get("hooks") or cpj.get("hooks")
+    assert hooks_ref, "codex plugin must reference hooks/hooks.json"
+    assert (codex_pj_path.parent / hooks_ref).resolve().is_file(), f"codex plugin hooks path missing: {hooks_ref}"
+    ok(".codex-plugin/plugin.json schema and shared plugin paths")
+except Exception as e:
+    fail(f".codex-plugin/plugin.json: {e}")
+
+try:
+    cmp = json.loads(codex_mp_path.read_text(encoding="utf-8"))
+    assert cmp.get("name") == "escurel", f"codex marketplace name must be 'escurel', got {cmp.get('name')!r}"
+    assert cmp.get("owner", {}).get("name") == "DataZoo GmbH", "codex marketplace owner.name mismatch"
+    cplugins = cmp.get("plugins", [])
+    assert len(cplugins) == 1 and cplugins[0].get("name") == "escurel", "codex marketplace plugins[0].name mismatch"
+    csrc = cplugins[0].get("source")
+    assert csrc == "./plugins/escurel", f"unexpected codex plugin source: {csrc!r}"
+    assert (root / csrc).is_dir(), f"codex plugin source dir missing: {csrc}"
+    ok(".agents/plugins/marketplace.json schema and plugin source path")
+except Exception as e:
+    fail(f".agents/plugins/marketplace.json: {e}")
+
 # ---------------------------------------------------------------------------
-# 2. Frontmatter validation for skills & commands
+# 2. Frontmatter validation for skills & commands + 3-step setup check
 # ---------------------------------------------------------------------------
 def parse_frontmatter(path: Path):
     text = path.read_text(encoding="utf-8")
@@ -111,8 +202,11 @@ else:
             expected_name = sf.parent.name
             assert fm.get("name") == expected_name, f"name {fm.get('name')!r} != dir {expected_name!r}"
             assert len(fm.get("description", "")) >= 20, "description too short"
-            assert fm.get("user-invocable") == "false", "skill should set user-invocable: false"
-            ok(f"skill frontmatter: {expected_name}")
+            expected_invocable = "true" if expected_name == "escurel-setup" else "false"
+            assert fm.get("user-invocable") == expected_invocable, (
+                f"skill {expected_name} should set user-invocable: {expected_invocable}, got {fm.get('user-invocable')!r}"
+            )
+            ok(f"skill frontmatter: {expected_name} (user-invocable: {expected_invocable})")
         except Exception as e:
             fail(f"{sf.relative_to(root)}: {e}")
 
@@ -127,6 +221,34 @@ else:
             ok(f"command frontmatter: /escurel:{cf.stem}")
         except Exception as e:
             fail(f"{cf.relative_to(root)}: {e}")
+
+setup_docs = [
+    root / "plugins/escurel/skills/escurel-setup/SKILL.md",
+    root / "plugins/escurel/commands/setup.md",
+]
+required_terms = [
+    "OneDrive",
+    "Google Drive",
+    "iCloud",
+    "Dropbox",
+    "Obsidian",
+    "Claude Desktop",
+    "Claude Code",
+    "Codex",
+    "VS Code",
+    "escurel doctor",
+    "~/Escurel/personal/",
+]
+for sd in setup_docs:
+    try:
+        txt = sd.read_text(encoding="utf-8")
+        missing = [t for t in required_terms if t not in txt]
+        assert not missing, f"missing 3-step setup terms: {missing}"
+        assert re.search(r"ingest", txt, re.IGNORECASE), "must cover sample ingest check"
+        assert "scoop install escurel" not in txt, "must not retain stale Scoop-only install instruction"
+        ok(f"3-step setup check & no stale Scoop-only instructions: {sd.relative_to(root)}")
+    except Exception as e:
+        fail(f"{sd.relative_to(root)}: {e}")
 
 # ---------------------------------------------------------------------------
 # 3. CLI subcommand parity against crates/escurel-cli/src/main.rs
@@ -147,11 +269,9 @@ for enum_name in ("CliCommand", "Command"):
             variant = vm.group(1)
             if variant == "Core":
                 continue
-            # Convert CamelCase to kebab-case (matching clap default)
             kebab = re.sub(r"(?<!^)(?=[A-Z])", "-", variant).lower()
             cli_subcmds.add(kebab)
 
-# Global flags that can precede a subcommand in `escurel <flag> <val> <subcommand>`
 global_flags_with_val = {"--server", "--token", "--workspace", "--config", "--format"}
 global_bool_flags = {"--version", "--help", "-h", "-V"}
 
@@ -167,7 +287,6 @@ checked_cli = 0
 for df in doc_files_for_cli:
     text = df.read_text(encoding="utf-8")
     for lineno, line in enumerate(text.splitlines(), 1):
-        # Look for `escurel ...` shell commands in code blocks or inline code
         for m in re.finditer(r"(?:^|[`(\s])escurel\s+([a-zA-Z0-9_./:-]+(?:\s+[a-zA-Z0-9_./:-]+){0,4})", line):
             tokens = m.group(1).split()
             idx = 0
@@ -182,7 +301,6 @@ for df in doc_files_for_cli:
                 if tok.startswith("-"):
                     idx += 1
                     continue
-                # Skip prose like "escurel binary", "escurel is", "escurel server"
                 if tok in {
                     "binary", "is", "can", "will", "the", "a", "an", "to", "for", "on", "in",
                     "knowledge", "plugin", "extension", "local", "server", "client", "mcp-over-http",
@@ -191,8 +309,7 @@ for df in doc_files_for_cli:
                     "automatically", "replaced", "does", "keeps", "includes", "gives", "never",
                 } and not re.search(r"^\s*escurel\s+" + re.escape(tok), line) and "`escurel " + tok not in line:
                     break
-                # Only strictly enforce inside fenced commands or backticked `escurel <subcmd>`
-                in_backtick = f"`escurel {tok}" in line or f"`escurel --" in line
+                in_backtick = f"`escurel {tok}" in line or "`escurel --" in line
                 at_cmd_start = bool(re.match(r"^\s*(?:\$\s*)?(?:[A-Z0-9_]+=\S+\s+)*escurel\s+", line))
                 if in_backtick or at_cmd_start:
                     checked_cli += 1
@@ -283,6 +400,281 @@ elif checked_links < 30:
     fail(f"link checker parsed only {checked_links} relative links")
 else:
     ok(f"relative Markdown links ({checked_links} links across {len(link_docs)} files, 0 broken)")
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end escurel-launcher tests against local mock HTTP release server
+# ---------------------------------------------------------------------------
+def detect_host_target():
+    sysname = platform.system().lower()
+    mach = platform.machine().lower()
+    if sysname == "linux" and mach in ("x86_64", "amd64"):
+        return ("linux-amd64", "tar.gz", "libduckdb.so")
+    if sysname == "darwin" and mach in ("arm64", "aarch64"):
+        return ("macos-arm64", "tar.gz", "libduckdb.dylib")
+    raise RuntimeError(f"unsupported test host for launcher e2e: {sysname}/{mach}")
+
+def make_release_archive(dest: Path, version: str, target: str, lib_name: str, marker_path: str):
+    stage = f"escurel-{version}-{target}"
+    stub_escurel = (
+        "#!/bin/sh\n"
+        f'if [ -n "${{ESCUREL_MARKER_FILE:-}}" ]; then printf "exec" > "$ESCUREL_MARKER_FILE"; fi\n'
+        'printf \'{"ok":true,"args":["%s","%s","%s","%s","%s"],"server":"%s","token":"%s"}\\n\' '
+        '"${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${ESCUREL_SERVER:-}" "${ESCUREL_TOKEN:-}"\n'
+    ).encode("utf-8")
+    stub_server = b"#!/bin/sh\necho server\n"
+    stub_lib = b"fake-duckdb-shared-lib\n"
+    stub_pack = b"---\nkind: skill\nid: note\n---\n"
+
+    with tarfile.open(dest, "w:gz") as tf:
+        for rel, data, mode in [
+            (f"{stage}/escurel", stub_escurel, 0o755),
+            (f"{stage}/escurel-server", stub_server, 0o755),
+            (f"{stage}/{lib_name}", stub_lib, 0o644),
+            (f"{stage}/packs/personal-kb/skills/note.md", stub_pack, 0o644),
+        ]:
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = mode
+            info.mtime = int(time.time())
+            tf.addfile(info, io.BytesIO(data))
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def start_mock_server(directory: Path):
+    hits = []
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            super().do_GET()
+        def log_message(self, fmt, *args):
+            pass
+    handler = functools.partial(QuietHandler, directory=str(directory))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, hits
+
+if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
+    target, ext, lib_name = detect_host_target()
+    version = "2026.12.19"
+    with tempfile.TemporaryDirectory(prefix="escurel-launcher-test-") as td:
+        td_path = Path(td)
+        rel_dir = td_path / "releases" / "latest" / "download"
+        rel_dir.mkdir(parents=True)
+        archive_name = f"escurel-{version}-{target}.{ext}"
+        archive_path = rel_dir / archive_name
+        make_release_archive(archive_path, version, target, lib_name, "")
+        valid_hash = sha256_file(archive_path)
+        pm_decoy_name = f"escurel-{version}-{target}-project-memory.{ext}"
+        sums_path = rel_dir / "SHA256SUMS"
+        sums_path.write_text(
+            f"{'0'*64}  {pm_decoy_name}\n"
+            f"{valid_hash}  {archive_name}\n",
+            encoding="utf-8",
+        )
+
+        # (a) Valid release archive + SHA256SUMS -> downloads, verifies, caches, execs, clean stdout
+        xdg_data = td_path / "data"
+        fake_home = td_path / "home"
+        fake_home.mkdir()
+        server, hits = start_mock_server(td_path / "releases")
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fake_home),
+                "XDG_DATA_HOME": str(xdg_data),
+                "ESCUREL_RELEASE_BASE_URL": base_url,
+            }
+            if platform.system().lower() == "darwin":
+                # Isolate macOS cache path too via HOME; launcher uses ~/Library/Application Support/escurel/bin
+                cache_root = fake_home / "Library" / "Application Support" / "escurel" / "bin"
+            else:
+                cache_root = xdg_data / "escurel" / "bin"
+
+            proc = subprocess.run(
+                [str(launcher_path), "mcp", "--profile", "personal", "--autostart", "--auto-init"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"exit {proc.returncode}, stderr={proc.stderr!r}"
+            payload = json.loads(proc.stdout)
+            assert payload["ok"] is True, f"unexpected payload: {payload}"
+            assert payload["args"] == ["mcp", "--profile", "personal", "--autostart", "--auto-init"], payload["args"]
+            assert (cache_root / version / "escurel").is_file(), "cached escurel binary missing"
+            assert (cache_root / version / "escurel-server").is_file(), "cached escurel-server missing"
+            assert (cache_root / version / lib_name).is_file(), f"cached {lib_name} missing"
+            assert (cache_root / version / "packs" / "personal-kb" / "skills" / "note.md").is_file(), "cached packs/ missing"
+            assert (cache_root / "current" / "escurel").is_file(), "current/escurel missing"
+            assert any(h.endswith("/SHA256SUMS") for h in hits), f"SHA256SUMS not fetched: {hits}"
+            assert any(h.endswith(f"/{archive_name}") for h in hits), f"archive not fetched: {hits}"
+            assert not any(pm_decoy_name in h for h in hits), f"should skip project-memory decoy: {hits}"
+            ok("escurel-launcher (a) download, SHA256SUMS verify, cache, exec, clean stdout")
+        except Exception as e:
+            fail(f"escurel-launcher (a): {e}")
+        finally:
+            server.shutdown()
+
+        # (b) Tampered archive / bad SHA-256 -> exits non-zero, refuses to exec, clean cache
+        bad_dir = td_path / "bad-releases" / "latest" / "download"
+        bad_dir.mkdir(parents=True)
+        bad_archive = bad_dir / archive_name
+        shutil.copyfile(archive_path, bad_archive)
+        with bad_archive.open("ab") as fh:
+            fh.write(b"TAMPERED")
+        (bad_dir / "SHA256SUMS").write_text(f"{valid_hash}  {archive_name}\n", encoding="utf-8")
+        bad_data = td_path / "bad-data"
+        bad_home = td_path / "bad-home"
+        bad_home.mkdir()
+        marker = td_path / "should-not-exist"
+        bad_server, _ = start_mock_server(td_path / "bad-releases")
+        try:
+            bad_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(bad_home),
+                "XDG_DATA_HOME": str(bad_data),
+                "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{bad_server.server_address[1]}",
+                "ESCUREL_MARKER_FILE": str(marker),
+            }
+            if platform.system().lower() == "darwin":
+                bad_cache = bad_home / "Library" / "Application Support" / "escurel" / "bin"
+            else:
+                bad_cache = bad_data / "escurel" / "bin"
+            proc = subprocess.run(
+                [str(launcher_path), "--version"],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode != 0, "tampered archive must exit non-zero"
+            assert "SHA-256" in proc.stderr, f"expected SHA-256 mismatch error on stderr, got: {proc.stderr!r}"
+            assert proc.stdout == "", f"tampered failure must not pollute stdout: {proc.stdout!r}"
+            assert not marker.exists(), "tampered binary must never execute"
+            assert not (bad_cache / version).exists(), "corrupted version dir left in cache"
+            assert not (bad_cache / "current").exists(), "current link left in cache after failed verify"
+            ok("escurel-launcher (b) tampered archive rejected with no cache pollution")
+        except Exception as e:
+            fail(f"escurel-launcher (b): {e}")
+        finally:
+            bad_server.shutdown()
+
+        # (c) Second invocation with cached binary -> skips HTTP download and succeeds offline
+        try:
+            hits_before = 0
+            offline_server, offline_hits = start_mock_server(td_path / "releases")
+            env_offline = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fake_home),
+                "XDG_DATA_HOME": str(xdg_data),
+                "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{offline_server.server_address[1]}",
+            }
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "status", "--format", "table", "", ""],
+                    env=env_offline,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                offline_server.shutdown()
+            assert proc.returncode == 0, f"cached run failed: {proc.stderr!r}"
+            assert len(offline_hits) == hits_before, f"cached run hit network: {offline_hits}"
+            payload = json.loads(proc.stdout)
+            assert payload["args"][:3] == ["status", "--format", "table"], payload["args"]
+            ok("escurel-launcher (c) offline cache hit skips HTTP download")
+        except Exception as e:
+            fail(f"escurel-launcher (c): {e}")
+
+        # (d) ESCUREL_BIN override works cleanly without hitting network
+        try:
+            override_bin = td_path / "custom-escurel"
+            override_bin.write_text('#!/bin/sh\nprintf \'{"override":true,"arg":"%s"}\\n\' "${1:-}"\n', encoding="utf-8")
+            override_bin.chmod(0o755)
+            empty_data = td_path / "empty-data"
+            env_override = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(td_path / "override-home"),
+                "XDG_DATA_HOME": str(empty_data),
+                "ESCUREL_BIN": str(override_bin),
+                "ESCUREL_RELEASE_BASE_URL": "http://127.0.0.1:1",
+            }
+            proc = subprocess.run(
+                [str(launcher_path), "hello"],
+                env=env_override,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert proc.returncode == 0, f"override failed: {proc.stderr!r}"
+            assert json.loads(proc.stdout) == {"override": True, "arg": "hello"}, proc.stdout
+            ok("escurel-launcher (d) ESCUREL_BIN override works cleanly")
+        except Exception as e:
+            fail(f"escurel-launcher (d): {e}")
+
+        # (e) --prewarm downloads and caches silently on stdout
+        try:
+            pw_data = td_path / "prewarm-data"
+            pw_home = td_path / "prewarm-home"
+            pw_home.mkdir()
+            pw_server, pw_hits = start_mock_server(td_path / "releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--prewarm"],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": str(pw_home),
+                        "XDG_DATA_HOME": str(pw_data),
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{pw_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                pw_server.shutdown()
+            if platform.system().lower() == "darwin":
+                pw_cache = pw_home / "Library" / "Application Support" / "escurel" / "bin"
+            else:
+                pw_cache = pw_data / "escurel" / "bin"
+            assert proc.returncode == 0, f"prewarm failed: {proc.stderr!r}"
+            assert proc.stdout == "", f"--prewarm must emit zero bytes on stdout: {proc.stdout!r}"
+            assert (pw_cache / "current" / "escurel").is_file(), "--prewarm did not populate cache"
+            assert any(h.endswith(f"/{archive_name}") for h in pw_hits), f"prewarm did not download: {pw_hits}"
+            ok("escurel-launcher (e) --prewarm caches binary with zero stdout")
+        except Exception as e:
+            fail(f"escurel-launcher (e): {e}")
+
+        # (f) Remote ESCUREL_SERVER mode preserves env & clean stdout
+        try:
+            env_remote = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(fake_home),
+                "XDG_DATA_HOME": str(xdg_data),
+                "ESCUREL_SERVER": "https://escurel.example.com",
+                "ESCUREL_TOKEN": "tok-remote-test",
+                "ESCUREL_RELEASE_BASE_URL": "http://127.0.0.1:1",
+            }
+            proc = subprocess.run(
+                [str(launcher_path), "mcp", "--profile", "knowledge", "--autostart", "--auto-init"],
+                env=env_remote,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert proc.returncode == 0, f"remote mode failed: {proc.stderr!r}"
+            payload = json.loads(proc.stdout)
+            assert payload["server"] == "https://escurel.example.com", payload
+            assert payload["token"] == "tok-remote-test", payload
+            ok("escurel-launcher (f) remote ESCUREL_SERVER env preserved with clean stdout")
+        except Exception as e:
+            fail(f"escurel-launcher (f): {e}")
+else:
+    fail("escurel-launcher e2e skipped because plugins/escurel/bin/escurel-launcher is missing or not executable")
 
 print(f"plugin-tests: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
