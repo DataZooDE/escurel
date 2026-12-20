@@ -1,123 +1,160 @@
 # Getting Started with Escurel
 
-Get a local, persistent, token-efficient Markdown knowledge base running on macOS, Windows, or Linux
-in under three minutes — with zero Docker and zero server boilerplate.
+Initialize a local Solo workspace (`~/Escurel/personal/`) seeded with the 5-skill `personal-kb` pack
+and offline BM25 full-text search (`--provider zero`, no Docker, no API key required). Matches the
+live guide at [escurel.io/start/quickstart/](https://escurel.io/start/quickstart/).
 
 ---
 
-## 1. Install
+## 1. Install and Initialize
 
-### macOS (Apple Silicon) & Linux (amd64) — Homebrew
+### Option A — Inside your AI client (no separate install)
+
+- **Claude Desktop:** Download `escurel.mcpb` from
+  [GitHub Releases](https://github.com/DataZooDE/escurel/releases), double-click it (or drag into
+  **Settings → Extensions**), and confirm `~/Escurel` in the native folder picker.
+- **Claude Code:**
+  ```text
+  /plugin marketplace add DataZooDE/escurel
+  /plugin install escurel@escurel
+  ```
+- **Codex (CLI & Desktop):**
+  ```sh
+  codex plugin marketplace add DataZooDE/escurel
+  codex plugin add escurel
+  ```
+
+On first use, both plugins invoke `escurel-launcher` to fetch the latest release binary, verify
+`SHA256SUMS`, initialize `~/Escurel/personal/`, and start **Escurel Desktop**. Ask your AI client
+to set up Escurel or run `/escurel:setup` (`escurel-setup` plugin skill) to detect sync folders and
+wire other clients — see [Claude & MCP](claude-and-mcp.md).
+
+### Option B — Escurel Desktop & CLI
 
 ```sh
+# macOS (Apple Silicon)
+brew install --cask datazoode/tap/escurel
+
+# Windows (amd64)
+winget install DataZoo.Escurel
+
+# Linux (amd64)
 brew install datazoode/tap/escurel
+
+# Ephemeral CLI (no permanent install)
+uvx escurel init --pack personal-kb
 ```
 
-Optional background service (runs `escurel-server --local`):
+If you prefer alternate OS installers:
+- **macOS:** Signed, notarized `.dmg` or `.tar.gz` from [GitHub Releases](https://github.com/DataZooDE/escurel/releases).
+- **Windows:** Signed `.msi` / `.zip` from GitHub Releases, or Scoop bucket fallback:
+  ```powershell
+  scoop bucket add datazoode https://github.com/DataZooDE/scoop-bucket
+  scoop install escurel
+  ```
+- **Linux:** `.AppImage`, `.deb`, or `.tar.gz` from GitHub Releases. On headless Linux, WSL, or
+  SSH sessions without a display server, Escurel runs `escurel-server --local` and `escurel ui`
+  directly.
 
-```sh
-brew services start escurel
-```
+Prebuilt launchers and release archives target `macos-arm64`, `macos-amd64`, `linux-amd64`,
+`linux-arm64`, and `windows-amd64`. To build from source (Rust ≥ 1.91; `libduckdb` downloads
+automatically): `cargo build --release -p escurel-cli -p escurel-server`. See
+[escurel.io/start/install/](https://escurel.io/start/install/).
 
-### Windows (amd64) — Scoop
-
-```powershell
-scoop bucket add datazoode https://github.com/DataZooDE/scoop-bucket
-scoop install escurel
-```
-
-### GitHub Release Archives (macOS arm64, Linux amd64, Windows amd64)
-
-Download the matching archive from [GitHub Releases](https://github.com/DataZooDE/escurel/releases)
-and unpack it. Each archive is self-contained and ships `escurel`, `escurel-server`, `libduckdb`
-(`.dylib` / `.so` / `.dll`), and the bundled starter packs under `packs/`. Keep the unpacked
-directory intact and put it on your `PATH`.
-
-> **Platform note:** Prebuilt desktop archives cover `macos-arm64`, `linux-amd64`, and
-> `windows-amd64`. On Intel macOS or Linux `arm64`, build from source (`cargo build --release -p escurel-cli -p escurel-server`).
-
----
-
-## 2. Initialize Your First Workspace
+If you installed via the CLI rather than finishing inside Escurel Desktop, initialize the default
+workspace and start the local daemon:
 
 ```sh
 escurel init --pack personal-kb
+escurel up
 ```
 
-This creates:
-
-- **OS-local configuration (`config.toml`)** and a **`0600` local bearer token** (`token`):
-  - **Linux:** `~/.config/escurel/config.toml` and `~/.local/share/escurel/`
-  - **macOS:** `~/Library/Application Support/escurel/`
-  - **Windows:** `%APPDATA%\escurel\config.toml` and `%LOCALAPPDATA%\escurel\`
-- **A `personal` workspace** seeded with the [`personal-kb`](../../examples/personal-kb/README.md)
-  5-skill starter pack (`note`, `project`, `decision`, `person`, and `document`).
-- Want data-science provenance tracking instead? Pass `--pack project-memory`.
-- Want semantic embeddings right away? Pass `--provider gemini` (or `openai` / `openrouter`) and
-  export the matching API key; otherwise `--provider zero` (the default) gives instant, `$0` BM25
-  full-text search with zero network egress. See [Embeddings & Search](embeddings-and-search.md).
-- Want to keep your notes in OneDrive, Google Drive, or an Obsidian vault? Pass
-  `--sync-dir ~/OneDrive/Escurel`. See [Workspaces & Sync](workspaces-and-sync.md).
+Pass `--workspace`, `--pack project-memory`, `--provider`, or `--sync-dir` to customize
+initialization (see [Workspaces & Sync](workspaces-and-sync.md) and
+[Embeddings & Search](embeddings-and-search.md)).
 
 ---
 
-## 3. Start the Local Daemon & Verify Health
+## 2. Verify the Daemon and Workspace Layout
 
 ```sh
-escurel up
 escurel status --format table
 escurel doctor --format table
+ls ~/Escurel/personal/
 ```
 
-- `escurel up` launches `escurel-server --local` on loopback (`127.0.0.1:8080`), binds every
-  configured workspace at `/w/<name>/mcp`, and writes a PID lock (`server.lock`) in the OS-local
-  data directory.
-- `escurel doctor` verifies binary resolution, config validity, `0600` token permissions,
-  `/readyz` health, active retrieval mode (`fts_only` vs `hybrid`), and any sync conflict files.
-- Stop cleanly anytime with `escurel down` (authenticated loopback `POST /shutdown`; pass `--force`
-  only if a wedged process ignores graceful stop).
+- `escurel status` reports the loopback daemon (`127.0.0.1:8080`) and the `personal` workspace as
+  ready.
+- `escurel doctor` verifies the `0600` bearer token, `server.lock`, active retrieval mode
+  (`fts_only` vs `hybrid`), and zero sync conflicts.
+- **Visible workspace folder vs. OS app data:**
+
+| Platform | Visible Workspace *(plain `.md` + `blobs/` only)* | Default `config.toml` | OS App Data (`token`, `server.lock`, `workspaces/<name>/escurel.duckdb`, cached binaries) |
+|---|---|---|---|
+| **macOS** | `~/Escurel/<workspace>/` | `~/.config/escurel/config.toml` | `~/Library/Application Support/escurel/` |
+| **Linux** | `~/Escurel/<workspace>/` | `~/.config/escurel/config.toml` | `~/.local/share/escurel/` (or `$XDG_DATA_HOME/escurel/`) |
+| **Windows** | `%USERPROFILE%\Escurel\<workspace>\` | `%APPDATA%\escurel\config.toml` | `%LOCALAPPDATA%\escurel\` |
+
+Runtime state, derived DuckDB indexes, bearer tokens, and cached binaries never enter
+`~/Escurel/<workspace>/` or any `--sync-dir` cloud folder. See
+[escurel.io/deploy/local-mode/](https://escurel.io/deploy/local-mode/).
 
 ---
 
-## 4. Add Knowledge & Search
+## 3. Add Knowledge and Run `search → resolve → expand`
+
+### Write a typed decision page
+
+```sh
+escurel page update markdown/instances/decision/use-offline-bm25.md <<'EOF'
+---
+kind: instance
+skill: decision
+id: use-offline-bm25
+at: 2026-10-14T09:30:00Z
+title: Start with offline BM25 search
+status: active
+tags: "retrieval, local"
+---
+
+Use --provider zero for Solo laptops so full-text search runs offline with no API key.
+EOF
+```
 
 ### Ingest documents and folders (PDF, DOCX, PPTX, XLSX, Markdown, text)
 
 ```sh
-# Single file (MIME type inferred automatically from extension)
 escurel ingest ./reports/q4-review.pdf
-
-# Whole folder trees recursively
 escurel ingest ./notes/ ./specs/ --recursive
-
-# Fail-fast batch mode for scripts
 escurel ingest ./docs/ --recursive --fail-on-error
 ```
 
-Plain `.md` files saved directly inside your workspace's `markdown/` folder (or `--sync-dir`) are
-also picked up and re-indexed automatically by the cross-platform folder watcher.
+Plain `.md` files saved directly under `~/Escurel/personal/markdown/` (or `--sync-dir`) are also
+picked up and re-indexed automatically by the cross-platform folder watcher.
 
-### Search and browse
+### Recall and browse
 
 ```sh
-escurel search "renewal pricing" --k 5 --format table
-escurel resolve '[[project::atlas-kb]]'
-escurel page expand markdown/instances/project/atlas-kb.md
+escurel search "offline BM25" --k 5 --format table
+escurel resolve '[[decision::use-offline-bm25]]'
+escurel page expand markdown/instances/decision/use-offline-bm25.md
 ```
 
-Or open the interactive **k9s-style terminal browser**:
+Open **Escurel Desktop** for menu-bar status, workspace switching, 1-click AI client connectors, and
+conflict badges; use `escurel connect vscode` for deep Markdown/diff editing; or open the
+interactive **k9s-style terminal browser**:
 
 ```sh
 escurel ui
 ```
 
-In `escurel ui`: drill down through skills → instances → pages, inspect links and backlinks, switch
-workspaces, check health & sync conflicts, filter with `/`, press `?` for help, and quit with `q` or
-`Ctrl-C`.
+In `escurel ui`: filter with `/`, press `?` for help, and quit with `q` or `Ctrl-C`. Stop the local
+daemon cleanly anytime from Escurel Desktop or with `escurel down` (add `--force` only if a wedged
+process ignores graceful stop).
 
 ---
 
-## 5. Backups & Self-Healing Index
+## 4. Backups & Self-Healing Index
 
 Only `markdown/` and `blobs/` are canonical. Your local `escurel.duckdb` is a pure derived index
 that self-heals automatically on boot if corrupted or deleted.
@@ -134,6 +171,7 @@ escurel restore /path/to/escurel-personal-2026-12-19.tar.gz --force
 
 ## Next Steps
 
-- **Connect Claude Code, Claude Desktop, or VS Code:** [Claude & MCP Guide](claude-and-mcp.md)
+- **Connect Claude Desktop, Claude Code, Codex, or VS Code:** [Claude & MCP Guide](claude-and-mcp.md)
 - **Sync across devices or a small team (2–15 people):** [Workspaces & Sync Guide](workspaces-and-sync.md)
 - **Turn on hybrid semantic search (Gemini / OpenAI / OpenRouter):** [Embeddings & Search Guide](embeddings-and-search.md)
+- **Compare Escurel Desktop, VS Code, and `escurel ui`:** [escurel.io/deploy/vscode-and-tui/](https://escurel.io/deploy/vscode-and-tui/)

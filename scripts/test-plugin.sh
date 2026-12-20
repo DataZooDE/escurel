@@ -89,6 +89,17 @@ try:
 except Exception as e:
     fail(f"plugin.json: {e}")
 
+icon_path = root / "plugins/escurel/.claude-plugin/icon.png"
+try:
+    assert icon_path.is_file(), "plugins/escurel/.claude-plugin/icon.png missing"
+    icon_bytes = icon_path.read_bytes()
+    assert len(icon_bytes) >= 64, "icon.png unexpectedly small"
+    assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n", "icon.png missing PNG magic bytes"
+    assert len(icon_bytes) < 2 * 1024 * 1024, "icon.png exceeds 2 MB"
+    ok("plugins/escurel/.claude-plugin/icon.png valid PNG")
+except Exception as e:
+    fail(f"plugins/escurel/.claude-plugin/icon.png: {e}")
+
 try:
     mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
     srv = mcp.get("mcpServers", {}).get("escurel")
@@ -409,8 +420,12 @@ def detect_host_target():
     mach = platform.machine().lower()
     if sysname == "linux" and mach in ("x86_64", "amd64"):
         return ("linux-amd64", "tar.gz", "libduckdb.so")
+    if sysname == "linux" and mach in ("aarch64", "arm64"):
+        return ("linux-arm64", "tar.gz", "libduckdb.so")
     if sysname == "darwin" and mach in ("arm64", "aarch64"):
         return ("macos-arm64", "tar.gz", "libduckdb.dylib")
+    if sysname == "darwin" and mach in ("x86_64", "amd64"):
+        return ("macos-amd64", "tar.gz", "libduckdb.dylib")
     raise RuntimeError(f"unsupported test host for launcher e2e: {sysname}/{mach}")
 
 def make_release_archive(dest: Path, version: str, target: str, lib_name: str, marker_path: str, tag: str = ""):
@@ -523,8 +538,9 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             assert (cache_root / version / lib_name).is_file(), f"cached {lib_name} missing"
             assert (cache_root / version / "packs" / "personal-kb" / "skills" / "note.md").is_file(), "cached packs/ missing"
             assert (cache_root / "current" / "escurel").is_file(), "current/escurel missing"
-            assert any(h.endswith("/SHA256SUMS") for h in hits), f"SHA256SUMS not fetched: {hits}"
-            assert any(h.endswith(f"/{archive_name}") for h in hits), f"archive not fetched: {hits}"
+            assert any(h == "/latest/download/SHA256SUMS" for h in hits), f"expected /latest/download/SHA256SUMS when ESCUREL_VERSION unset: {hits}"
+            assert not any(h.startswith("/download/v") for h in hits), f"must not pin /download/v when ESCUREL_VERSION unset: {hits}"
+            assert any(h == f"/latest/download/{archive_name}" for h in hits), f"archive not fetched from /latest/download: {hits}"
             assert not any(pm_decoy_name in h for h in hits), f"should skip project-memory decoy: {hits}"
             ok("escurel-launcher (a) download, SHA256SUMS verify, cache, exec, clean stdout")
         except Exception as e:
@@ -813,6 +829,107 @@ if launcher_path.is_file() and os.access(launcher_path, os.X_OK):
             ok("escurel-launcher (i) rejects invalid ESCUREL_VERSION and all-zero SHA256SUMS digest")
         except Exception as e:
             fail(f"escurel-launcher (i): {e}")
+
+        # (j) Empty ESCUREL_VERSION="" resolves /latest/download/SHA256SUMS and discovers version dynamically
+        try:
+            ver_latest = "2026.12.25"
+            emp_rel = td_path / "empty-ver-releases" / "latest" / "download"
+            emp_rel.mkdir(parents=True)
+            emp_archive_name = f"escurel-{ver_latest}-{target}.{ext}"
+            emp_archive_path = emp_rel / emp_archive_name
+            make_release_archive(emp_archive_path, ver_latest, target, lib_name, "", tag="latest-empty")
+            emp_hash = sha256_file(emp_archive_path)
+            (emp_rel / "SHA256SUMS").write_text(f"{emp_hash}  {emp_archive_name}\n", encoding="utf-8")
+
+            emp_home = td_path / "empty-ver-home"
+            emp_home.mkdir()
+            emp_data = td_path / "empty-ver-data"
+            emp_server, emp_hits = start_mock_server(td_path / "empty-ver-releases")
+            try:
+                proc = subprocess.run(
+                    [str(launcher_path), "--version"],
+                    env={
+                        "PATH": clean_path,
+                        "HOME": str(emp_home),
+                        "XDG_DATA_HOME": str(emp_data),
+                        "ESCUREL_VERSION": "",
+                        "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{emp_server.server_address[1]}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                emp_server.shutdown()
+            if platform.system().lower() == "darwin":
+                emp_cache = emp_home / "Library" / "Application Support" / "escurel" / "bin"
+            else:
+                emp_cache = emp_data / "escurel" / "bin"
+            assert proc.returncode == 0, f"empty ESCUREL_VERSION failed: {proc.stderr!r}"
+            payload = json.loads(proc.stdout)
+            assert payload.get("version") == ver_latest and payload.get("tag") == "latest-empty", payload
+            assert (emp_cache / ver_latest / "escurel").is_file(), "discovered version dir missing"
+            assert (emp_cache / "current" / "escurel").is_file(), "current link missing"
+            assert "/latest/download/SHA256SUMS" in emp_hits, emp_hits
+            assert f"/latest/download/{emp_archive_name}" in emp_hits, emp_hits
+            assert not any(h.startswith("/download/v") for h in emp_hits), emp_hits
+            ok("escurel-launcher (j) empty ESCUREL_VERSION resolves /latest/download dynamically")
+        except Exception as e:
+            fail(f"escurel-launcher (j): {e}")
+
+        # (k) Platform detection supports macos-amd64 and linux-arm64
+        try:
+            for fake_os, fake_arch, expected_target, fake_lib in [
+                ("Darwin", "x86_64", "macos-amd64", "libduckdb.dylib"),
+                ("Linux", "aarch64", "linux-arm64", "libduckdb.so"),
+            ]:
+                shim_dir = td_path / f"shim-{expected_target}"
+                shim_dir.mkdir(exist_ok=True)
+                uname_shim = shim_dir / "uname"
+                uname_shim.write_text(
+                    "#!/bin/sh\n"
+                    'case "${1:-}" in\n'
+                    f'  -s) echo "{fake_os}" ;;\n'
+                    f'  -m) echo "{fake_arch}" ;;\n'
+                    f'  *) echo "{fake_os}" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                uname_shim.chmod(0o755)
+
+                arch_rel = td_path / f"rel-{expected_target}" / "latest" / "download"
+                arch_rel.mkdir(parents=True)
+                arch_ver = "2026.12.26"
+                arch_name = f"escurel-{arch_ver}-{expected_target}.tar.gz"
+                arch_path = arch_rel / arch_name
+                make_release_archive(arch_path, arch_ver, expected_target, fake_lib, "", tag=expected_target)
+                arch_hash = sha256_file(arch_path)
+                (arch_rel / "SHA256SUMS").write_text(f"{arch_hash}  {arch_name}\n", encoding="utf-8")
+
+                arch_home = td_path / f"home-{expected_target}"
+                arch_home.mkdir()
+                arch_data = td_path / f"data-{expected_target}"
+                arch_server, arch_hits = start_mock_server(td_path / f"rel-{expected_target}")
+                try:
+                    proc = subprocess.run(
+                        [str(launcher_path), "--prewarm"],
+                        env={
+                            "PATH": f"{shim_dir}{os.pathsep}{clean_path}",
+                            "HOME": str(arch_home),
+                            "XDG_DATA_HOME": str(arch_data),
+                            "ESCUREL_RELEASE_BASE_URL": f"http://127.0.0.1:{arch_server.server_address[1]}",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                finally:
+                    arch_server.shutdown()
+                assert proc.returncode == 0, f"{expected_target} failed: {proc.stderr!r}"
+                assert f"/latest/download/{arch_name}" in arch_hits, f"{expected_target} hits: {arch_hits}"
+            ok("escurel-launcher (k) supports macos-amd64 and linux-arm64 platform detection")
+        except Exception as e:
+            fail(f"escurel-launcher (k): {e}")
 else:
     fail("escurel-launcher e2e skipped because plugins/escurel/bin/escurel-launcher is missing or not executable")
 

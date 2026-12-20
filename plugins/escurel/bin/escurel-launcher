@@ -56,8 +56,16 @@ detect_target() {
             TARGET="linux-amd64"
             ARCHIVE_EXT="tar.gz"
             ;;
+        Linux:aarch64|Linux:arm64)
+            TARGET="linux-arm64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
         Darwin:arm64|Darwin:aarch64)
             TARGET="macos-arm64"
+            ARCHIVE_EXT="tar.gz"
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            TARGET="macos-amd64"
             ARCHIVE_EXT="tar.gz"
             ;;
         *)

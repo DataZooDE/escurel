@@ -34,8 +34,14 @@ function detectTarget() {
   if (process.platform === "linux" && process.arch === "x64") {
     return { target: "linux-amd64", ext: "tar.gz", lib: "libduckdb.so", exe: "" };
   }
+  if (process.platform === "linux" && process.arch === "arm64") {
+    return { target: "linux-arm64", ext: "tar.gz", lib: "libduckdb.so", exe: "" };
+  }
   if (process.platform === "darwin" && process.arch === "arm64") {
     return { target: "macos-arm64", ext: "tar.gz", lib: "libduckdb.dylib", exe: "" };
+  }
+  if (process.platform === "darwin" && process.arch === "x64") {
+    return { target: "macos-amd64", ext: "tar.gz", lib: "libduckdb.dylib", exe: "" };
   }
   throw new Error(`Unsupported test host: ${process.platform}/${process.arch}`);
 }
@@ -227,8 +233,9 @@ try {
       assert.ok(fs.existsSync(path.join(binRoot, version, host.lib)), `cached ${host.lib} missing`);
       assert.ok(fs.existsSync(path.join(binRoot, version, "packs", "personal-kb", "skills", "note.md")), "cached packs missing");
       assert.ok(fs.existsSync(path.join(binRoot, "current", "escurel")), "current/escurel missing");
-      assert.ok(srv.hits.some((h) => h.endsWith("/SHA256SUMS")), "SHA256SUMS not fetched");
-      assert.ok(srv.hits.some((h) => h.endsWith(`/${archiveName}`)), "archive not fetched");
+      assert.ok(srv.hits.includes("/latest/download/SHA256SUMS"), `expected /latest/download/SHA256SUMS when ESCUREL_VERSION unset: ${JSON.stringify(srv.hits)}`);
+      assert.ok(!srv.hits.some((h) => h.startsWith("/download/v")), `must not hit /download/v when ESCUREL_VERSION unset: ${JSON.stringify(srv.hits)}`);
+      assert.ok(srv.hits.includes(`/latest/download/${archiveName}`), `archive not fetched from /latest/download: ${JSON.stringify(srv.hits)}`);
       assert.ok(!srv.hits.some((h) => h.includes(pmDecoyName)), "must skip project-memory decoy");
     } finally {
       await srv.close();
@@ -412,6 +419,85 @@ try {
       assert.equal(res.stdout, "", `all-zero failure must not pollute stdout: ${res.stdout}`);
     } finally {
       await srv.close();
+    }
+  });
+
+  await test("server/index.mjs resolves empty ESCUREL_VERSION='' via /latest/download/SHA256SUMS", async () => {
+    const verLatest = "2026.12.25";
+    const empRelDir = path.join(tmpRoot, "empty-ver-releases", "latest", "download");
+    fs.mkdirSync(empRelDir, { recursive: true });
+    const empArchiveName = `escurel-${verLatest}-${host.target}.${host.ext}`;
+    const empArchivePath = path.join(empRelDir, empArchiveName);
+    buildMockArchive(empArchivePath, verLatest, host, "latest-empty");
+    const empHash = sha256File(empArchivePath);
+    fs.writeFileSync(path.join(empRelDir, "SHA256SUMS"), `${empHash}  ${empArchiveName}\n`);
+
+    const empHome = path.join(tmpRoot, "empty-ver-home");
+    const empData = path.join(tmpRoot, "empty-ver-data");
+    fs.mkdirSync(empHome, { recursive: true });
+    const srv = await startStaticServer(path.join(tmpRoot, "empty-ver-releases"));
+    try {
+      const res = await runNodeAsync([entryPath, "--version"], {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOME: empHome,
+        XDG_DATA_HOME: empData,
+        ESCUREL_VERSION: "",
+        ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+      });
+      assert.equal(res.status, 0, `empty ESCUREL_VERSION failed: ${res.stderr}`);
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.version, verLatest);
+      assert.equal(payload.tag, "latest-empty");
+      assert.ok(srv.hits.includes("/latest/download/SHA256SUMS"), JSON.stringify(srv.hits));
+      assert.ok(srv.hits.includes(`/latest/download/${empArchiveName}`), JSON.stringify(srv.hits));
+      assert.ok(!srv.hits.some((h) => h.startsWith("/download/v")), JSON.stringify(srv.hits));
+      const binRoot = cacheBinRoot(empHome, empData);
+      assert.ok(fs.existsSync(path.join(binRoot, verLatest, "escurel")), "discovered version dir missing");
+      assert.ok(fs.existsSync(path.join(binRoot, "current", "escurel")), "current link missing");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("server/index.mjs supports macos-amd64 and linux-arm64 platform detection", async () => {
+    for (const spec of [
+      { plat: "darwin", arch: "x64", target: "macos-amd64", lib: "libduckdb.dylib", exe: "" },
+      { plat: "linux", arch: "arm64", target: "linux-arm64", lib: "libduckdb.so", exe: "" },
+    ]) {
+      const archRelDir = path.join(tmpRoot, `arch-${spec.target}`, "latest", "download");
+      fs.mkdirSync(archRelDir, { recursive: true });
+      const archVer = "2026.12.26";
+      const archName = `escurel-${archVer}-${spec.target}.tar.gz`;
+      const archPath = path.join(archRelDir, archName);
+      buildMockArchive(archPath, archVer, spec, spec.target);
+      const archHash = sha256File(archPath);
+      fs.writeFileSync(path.join(archRelDir, "SHA256SUMS"), `${archHash}  ${archName}\n`);
+
+      const archHome = path.join(tmpRoot, `arch-home-${spec.target}`);
+      const archData = path.join(tmpRoot, `arch-data-${spec.target}`);
+      fs.mkdirSync(archHome, { recursive: true });
+      const preload = path.join(tmpRoot, `preload-${spec.target}.mjs`);
+      fs.writeFileSync(
+        preload,
+        `Object.defineProperty(process, "platform", { value: ${JSON.stringify(spec.plat)} });\n` +
+          `Object.defineProperty(process, "arch", { value: ${JSON.stringify(spec.arch)} });\n`,
+      );
+      const srv = await startStaticServer(path.join(tmpRoot, `arch-${spec.target}`));
+      try {
+        const res = await runNodeAsync(
+          ["--import", preload, entryPath, "--version"],
+          {
+            PATH: process.env.PATH || "/usr/bin:/bin",
+            HOME: archHome,
+            XDG_DATA_HOME: archData,
+            ESCUREL_RELEASE_BASE_URL: srv.baseUrl,
+          },
+        );
+        assert.equal(res.status, 0, `${spec.target} failed: ${res.stderr}`);
+        assert.ok(srv.hits.includes(`/latest/download/${archName}`), `${spec.target} hits: ${JSON.stringify(srv.hits)}`);
+      } finally {
+        await srv.close();
+      }
     }
   });
 
