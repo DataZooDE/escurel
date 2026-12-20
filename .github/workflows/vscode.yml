@@ -135,10 +135,14 @@ jobs:
           cache: npm
           cache-dependency-path: editors/vscode/package-lock.json
 
-      # Shared Lit UI kit (`packages/escurel-ui`): same command as scripts/check.sh ui.
-      - name: Test and build shared UI kit (@escurel/ui)
+      # Shared Lit UI kit (`packages/escurel-ui`): install Playwright Chromium
+      # (for @web/test-runner-playwright) before running `npm test` + `npm run build`.
+      - name: Install, test, and build shared UI kit (@escurel/ui)
         working-directory: .
-        run: scripts/check.sh ui
+        run: |
+          if [ -f packages/escurel-ui/package.json ]; then
+            (cd packages/escurel-ui && npm ci && npx playwright install --with-deps chromium && npm test && npm run build)
+          fi
 
       - run: npm ci
 

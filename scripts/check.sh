@@ -64,6 +64,9 @@ step_ui() {
 # typecheck + lint + unit + component tests (`npm test`). The Playwright
 # visual baselines, build and VSIX packaging stay in vscode.yml.
 step_vscode() {
+  if [ -f packages/escurel-ui/package.json ] && [ ! -d packages/escurel-ui/dist/esm ]; then
+    (cd packages/escurel-ui && npm ci && npm run build)
+  fi
   (cd editors/vscode && npm ci && npm test)
 }
 
