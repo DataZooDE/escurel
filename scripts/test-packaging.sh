@@ -133,26 +133,57 @@ for required_cr in (
     if required_cr not in cr_run:
         errors.append(f"create-release job missing {required_cr!r}")
 
-# New Slice 6 jobs: mcpb, pypi, desktop
-for extra_job in ("mcpb", "pypi", "desktop"):
+# New Slice 6 jobs: mcpb, pypi, desktop, publish-pypi
+for extra_job in ("mcpb", "pypi", "desktop", "publish-pypi"):
     if extra_job not in jobs:
         errors.append(f"missing job: {extra_job}")
 
 if "mcpb" in jobs:
     mcpb_run = "\n".join(s.get("run") or "" for s in jobs["mcpb"].get("steps", []))
-    for tok in ("build-mcpb.sh", "test-mcpb.mjs"):
+    for tok in ("build-mcpb.sh --version", "--out-dir dist-mcpb", "test-mcpb.mjs"):
         if tok not in mcpb_run:
             errors.append(f"mcpb job missing {tok!r}")
 
 if "pypi" in jobs:
-    pypi_run = "\n".join(s.get("run") or "" for s in jobs["pypi"].get("steps", []))
-    for tok in ("packaging/pypi/tests", "packaging/pypi"):
+    pypi_steps = jobs["pypi"].get("steps", [])
+    pypi_run = "\n".join(s.get("run") or "" for s in pypi_steps)
+    for tok in ("packaging/pypi/tests", "packaging/pypi", "re.fullmatch"):
         if tok not in pypi_run:
             errors.append(f"pypi job missing {tok!r}")
+    if any("gh-action-pypi-publish" in str(s.get("uses") or "") for s in pypi_steps):
+        errors.append("pypi job must NOT publish before create-release; use publish-pypi job")
+
+if "publish-pypi" in jobs:
+    pp = jobs["publish-pypi"]
+    pp_needs = pp.get("needs", [])
+    if isinstance(pp_needs, str):
+        pp_needs = [pp_needs]
+    if "create-release" not in pp_needs:
+        errors.append(f"publish-pypi.needs must include 'create-release', got: {pp_needs!r}")
+    if not any("gh-action-pypi-publish" in str(s.get("uses") or "") for s in pp.get("steps", [])):
+        errors.append("publish-pypi job missing pypa/gh-action-pypi-publish step")
 
 if "desktop" in jobs:
-    desktop_run = "\n".join(s.get("run") or "" for s in jobs["desktop"].get("steps", []))
-    for tok in ("apps/escurel-desktop", ".dmg", ".AppImage", ".deb", ".msi"):
+    desktop_steps = jobs["desktop"].get("steps", [])
+    desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
+    has_dl_cli = any(
+        (s.get("uses", "").startswith("actions/download-artifact") and
+         "escurel-" in str((s.get("with") or {}).get("name") or ""))
+        for s in desktop_steps
+    )
+    if not has_dl_cli:
+        errors.append("desktop job must download the matching build artifact from `build`")
+    for tok in (
+        "apps/escurel-desktop",
+        "escurel-server",
+        "packs",
+        ".dmg",
+        ".AppImage",
+        ".deb",
+        ".msi",
+        "Escurel.app/Contents/MacOS",
+        "hdiutil create",
+    ):
         if tok not in desktop_run:
             errors.append(f"desktop job missing {tok!r}")
 

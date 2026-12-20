@@ -300,6 +300,7 @@ def download_and_install(
     ext: str,
     exe_name: str,
     pinned_version: str | None = None,
+    force_download: bool = False,
 ) -> Path:
     """Download, SHA-256 verify, extract, and atomically cache a release archive."""
     base = base_url.rstrip("/")
@@ -337,7 +338,16 @@ def download_and_install(
         _set_executable(extracted_root / server_name)
 
         version_dir = cache_dir / version
-        if not version_dir.exists():
+        if version_dir.exists():
+            if force_download:
+                backup_dir = tmp_dir / f"old-{version}"
+                os.replace(version_dir, backup_dir)
+                try:
+                    os.replace(extracted_root, version_dir)
+                except Exception:
+                    os.replace(backup_dir, version_dir)
+                    raise
+        else:
             os.replace(extracted_root, version_dir)
         _update_current_pointer(cache_dir, version)
 
@@ -383,4 +393,5 @@ def resolve_binary(
         ext=ext,
         exe_name=exe_name,
         pinned_version=pinned_version,
+        force_download=force_download,
     )

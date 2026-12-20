@@ -559,23 +559,11 @@ jobs:
         run: |
           V="$(bash scripts/release-version.sh "$GITHUB_REF")"
           echo "version=$V" >> "$GITHUB_OUTPUT"
-      - name: Build and test escurel.mcpb
-        env:
-          ESCUREL_VERSION: ${{ steps.ver.outputs.version }}
+      - name: Test and build escurel.mcpb
         run: |
           set -euo pipefail
-          bash scripts/build-mcpb.sh
           node scripts/test-mcpb.mjs
-          mkdir -p dist-mcpb
-          found=0
-          while IFS= read -r mcpb_file; do
-            cp "$mcpb_file" dist-mcpb/
-            found=1
-          done < <(find . -maxdepth 4 -type f \( -name 'escurel.mcpb' -o -name 'escurel-*.mcpb' \) -not -path './dist-mcpb/*' -not -path './.git/*')
-          if [[ "$found" -ne 1 ]]; then
-            echo "ERROR: scripts/build-mcpb.sh did not produce any .mcpb archive" >&2
-            exit 1
-          fi
+          bash scripts/build-mcpb.sh --version "${{ steps.ver.outputs.version }}" --out-dir dist-mcpb
           ls -la dist-mcpb
       - uses: actions/upload-artifact@v4
         with:
@@ -589,9 +577,6 @@ jobs:
     if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -611,7 +596,7 @@ jobs:
           python3 - "$VERSION" <<'PY'
           import re, sys
           raw = sys.argv[1]
-          m = re.match(r"^([0-9]+(?:\.[0-9]+)*)(?:-(alpha|beta|rc)\.?([0-9]+))?", raw)
+          m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:-(alpha|beta|rc)\.?([0-9]+))?", raw)
           if not m:
               sys.exit(f"ERROR: unsupported PyPI version format: {raw!r}")
           core = ".".join(str(int(p)) for p in m.group(1).split("."))
@@ -639,32 +624,6 @@ jobs:
             dist-pypi/*.whl
             dist-pypi/*.tar.gz
           if-no-files-found: error
-      - name: Check PyPI publish credentials
-        id: pypi_gate
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
-          TRUSTED_OIDC: ${{ vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
-        run: |
-          if [[ "$HAS_TOKEN" == "true" ]]; then
-            echo "mode=token" >> "$GITHUB_OUTPUT"
-          elif [[ "$TRUSTED_OIDC" == "true" ]]; then
-            echo "mode=oidc" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=skip" >> "$GITHUB_OUTPUT"
-            echo "Skipping PyPI publish (neither PYPI_API_TOKEN nor PYPI_TRUSTED_PUBLISHING=true is configured)"
-          fi
-      - name: Publish to PyPI (API token)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.pypi_gate.outputs.mode == 'token'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          packages-dir: dist-pypi/
-      - name: Publish to PyPI (OIDC trusted publisher)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.pypi_gate.outputs.mode == 'oidc'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist-pypi/
 
   desktop:
     name: build desktop ${{ matrix.target_name }}
@@ -676,12 +635,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target_name: linux-amd64
+            archive: tar.gz
             bundles: appimage,deb
           - os: macos-latest
             target_name: macos-arm64
-            bundles: dmg
+            archive: tar.gz
+            bundles: app
           - os: windows-latest
             target_name: windows-amd64
+            archive: zip
             bundles: msi
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -709,6 +671,86 @@ jobs:
         run: |
           V="$(bash scripts/release-version.sh "$GITHUB_REF")"
           echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Download built CLI + server artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: escurel-${{ steps.ver.outputs.version }}-${{ matrix.target_name }}
+          path: .cli-artifact
+      - name: Unpack CLI + server artifact
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_NAME: ${{ matrix.target_name }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cli-stage
+          STAGE_NAME="escurel-${VERSION}-${TARGET_NAME}"
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            7z x ".cli-artifact/${STAGE_NAME}.zip" -o.cli-stage >/dev/null
+          else
+            tar xzf ".cli-artifact/${STAGE_NAME}.tar.gz" -C .cli-stage
+          fi
+          ls -la ".cli-stage/${STAGE_NAME}"
+      - name: Stage sidecars & packs config overlay (Linux + Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_NAME: ${{ matrix.target_name }}
+        run: |
+          set -euo pipefail
+          SRC=".cli-stage/escurel-${VERSION}-${TARGET_NAME}"
+          DEST="apps/escurel-desktop/ci-sidecars"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
+            cp "$SRC/escurel-server.exe" "$DEST/escurel-server-${TRIPLE}.exe"
+            cp "$SRC/duckdb.dll" "$DEST/duckdb.dll"
+            LIB_NAME="duckdb.dll"
+          else
+            cp "$SRC/escurel" "$DEST/escurel-${TRIPLE}"
+            cp "$SRC/escurel-server" "$DEST/escurel-server-${TRIPLE}"
+            chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}"
+            cp "$SRC/libduckdb.so" "$DEST/libduckdb.so"
+            LIB_NAME="libduckdb.so"
+          fi
+          cp -R "$SRC/packs" "$DEST/packs"
+          python3 - "$LIB_NAME" "$DEST/escurel-server-${TRIPLE}" <<'PY'
+          import json, os, subprocess, sys
+          lib_name, server_bin = sys.argv[1:3]
+          cfg_path = "apps/escurel-desktop/tauri.conf.json"
+          with open(cfg_path, encoding="utf-8") as f:
+              base_cfg = json.load(f)
+          product = base_cfg.get("productName", "Escurel")
+          if os.name != "nt" and os.path.exists(server_bin):
+              rpath = f"$ORIGIN:$ORIGIN/../lib/{product}:$ORIGIN/../lib/{product.lower()}"
+              subprocess.check_call(["patchelf", "--set-rpath", rpath, server_bin])
+          overlay = {
+              "bundle": {
+                  "externalBin": ["ci-sidecars/escurel", "ci-sidecars/escurel-server"],
+                  "resources": {
+                      f"ci-sidecars/{lib_name}": lib_name,
+                      "ci-sidecars/packs": "packs",
+                  },
+              }
+          }
+          if lib_name == "libduckdb.so":
+              overlay["bundle"]["linux"] = {
+                  "deb": {
+                      "files": {
+                          "/usr/bin/libduckdb.so": "ci-sidecars/libduckdb.so",
+                          "/usr/bin/packs": "ci-sidecars/packs",
+                      }
+                  }
+              }
+          with open("apps/escurel-desktop/tauri.ci.json", "w", encoding="utf-8") as f:
+              json.dump(overlay, f, indent=2)
+              f.write("\n")
+          PY
+          cat apps/escurel-desktop/tauri.ci.json
       - name: Inject SemVer version into Tauri config (tag builds only)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -731,49 +773,20 @@ jobs:
           PY
       - name: Build Escurel Desktop Tauri bundles
         shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           cd apps/escurel-desktop
-          npx --yes @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}"
-      - name: Collect canonical desktop bundle assets
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          TARGET_NAME: ${{ matrix.target_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist-desktop
-          bundle_root="apps/escurel-desktop/target/release/bundle"
-          case "$TARGET_NAME" in
-            macos-arm64)
-              dmg="$(find "$bundle_root/dmg" -maxdepth 2 -type f -name '*.dmg' | head -n 1 || true)"
-              [[ -n "$dmg" ]] || { echo "ERROR: .dmg bundle not found under $bundle_root/dmg" >&2; find "$bundle_root" -maxdepth 3 >&2 || true; exit 1; }
-              cp "$dmg" "dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
-              ;;
-            linux-amd64)
-              appimg="$(find "$bundle_root/appimage" -maxdepth 2 -type f -name '*.AppImage' | head -n 1 || true)"
-              deb="$(find "$bundle_root/deb" -maxdepth 2 -type f -name '*.deb' | head -n 1 || true)"
-              [[ -n "$appimg" ]] || { echo "ERROR: .AppImage bundle not found under $bundle_root/appimage" >&2; exit 1; }
-              [[ -n "$deb" ]] || { echo "ERROR: .deb bundle not found under $bundle_root/deb" >&2; exit 1; }
-              cp "$appimg" "dist-desktop/escurel-${VERSION}-linux-amd64.AppImage"
-              cp "$deb" "dist-desktop/escurel-${VERSION}-linux-amd64.deb"
-              ;;
-            windows-amd64)
-              msi="$(find "$bundle_root/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1 || true)"
-              [[ -n "$msi" ]] || { echo "ERROR: .msi bundle not found under $bundle_root/msi" >&2; find "$bundle_root" -maxdepth 3 >&2 || true; exit 1; }
-              cp "$msi" "dist-desktop/escurel-${VERSION}-windows-amd64.msi"
-              ;;
-          esac
-          ls -la dist-desktop
-      - name: Sign and notarize macOS DMG (gated on Apple secrets)
+          if [[ -f tauri.ci.json ]]; then
+            npx --yes @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}" --config tauri.ci.json
+          else
+            npx --yes @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}"
+          fi
+      - name: Bundle CLI/server/packs into Escurel.app and create DMG (macOS)
         if: runner.os == 'macOS'
         shell: bash
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_NAME: ${{ matrix.target_name }}
           APPLE_SIGNING_CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_B64 }}
           APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -782,13 +795,61 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          DMG="dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
-          if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
-            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-              echo "ERROR: APPLE_SIGNING_CERT_B64 secret is required for tagged releases (${GITHUB_REF})" >&2
-              exit 1
+          SRC=".cli-stage/escurel-${VERSION}-${TARGET_NAME}"
+          APP="$(find apps/escurel-desktop/target/release/bundle/macos -maxdepth 2 -type d -name '*.app' | head -n 1 || true)"
+          [[ -n "$APP" ]] || { echo "ERROR: .app bundle not found under apps/escurel-desktop/target/release/bundle/macos" >&2; exit 1; }
+          mkdir -p dist-desktop .dmg-stage
+          rm -rf .dmg-stage/Escurel.app .dmg-stage/Applications
+          cp -R "$APP" .dmg-stage/Escurel.app
+          APP_MACOS=".dmg-stage/Escurel.app/Contents/MacOS"
+          cp "$SRC/escurel" "$APP_MACOS/escurel"
+          cp "$SRC/escurel-server" "$APP_MACOS/escurel-server"
+          cp "$SRC/libduckdb.dylib" "$APP_MACOS/libduckdb.dylib"
+          chmod +x "$APP_MACOS/escurel" "$APP_MACOS/escurel-server"
+          rm -rf "$APP_MACOS/packs"
+          cp -R "$SRC/packs" "$APP_MACOS/packs"
+          ls -la "$APP_MACOS"
+
+          if [[ -n "${APPLE_SIGNING_CERT_B64:-}" ]]; then
+            TMP_SIGN="$(mktemp -d)"
+            KEYCHAIN="$TMP_SIGN/escurel-desktop.keychain-db"
+            KEYCHAIN_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+            CERT_P12="$TMP_SIGN/cert.p12"
+            cleanup() {
+              security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+              rm -rf "$TMP_SIGN"
+            }
+            trap cleanup EXIT
+            printf '%s' "$APPLE_SIGNING_CERT_B64" | base64 --decode > "$CERT_P12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+            security import "$CERT_P12" -k "$KEYCHAIN" -P "${APPLE_SIGNING_CERT_PASSWORD:-}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+            IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+            if [[ -z "$IDENTITY" ]]; then
+              IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
             fi
-            echo "Skipping macOS DMG signing and notarization (workflow_dispatch dry-run without APPLE_SIGNING_CERT_B64)"
+            [[ -n "$IDENTITY" ]] || { echo "ERROR: could not resolve Developer ID Application identity" >&2; exit 1; }
+            for bin in "$APP_MACOS/libduckdb.dylib" "$APP_MACOS/escurel" "$APP_MACOS/escurel-server"; do
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
+            done
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" .dmg-stage/Escurel.app
+            codesign --verify --strict --deep --verbose=2 .dmg-stage/Escurel.app
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: APPLE_SIGNING_CERT_B64 secret is required for tagged releases (${GITHUB_REF})" >&2
+            exit 1
+          else
+            echo "Skipping macOS Escurel.app signing (workflow_dispatch dry-run without APPLE_SIGNING_CERT_B64)"
+          fi
+
+          ln -s /Applications .dmg-stage/Applications
+          DMG="dist-desktop/escurel-${VERSION}-macos-arm64.dmg"
+          hdiutil create -volname "Escurel" -srcfolder .dmg-stage -ov -format UDZO "$DMG"
+
+          if [[ -z "${APPLE_SIGNING_CERT_B64:-}" ]]; then
+            echo "Skipping macOS DMG notarization (workflow_dispatch dry-run without APPLE_SIGNING_CERT_B64)"
             exit 0
           fi
           if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
@@ -810,6 +871,32 @@ jobs:
             exit 1
           fi
           xcrun stapler staple "$DMG"
+      - name: Collect canonical desktop bundle assets (Linux + Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_NAME: ${{ matrix.target_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          bundle_root="apps/escurel-desktop/target/release/bundle"
+          case "$TARGET_NAME" in
+            linux-amd64)
+              appimg="$(find "$bundle_root/appimage" -maxdepth 2 -type f -name '*.AppImage' | head -n 1 || true)"
+              deb="$(find "$bundle_root/deb" -maxdepth 2 -type f -name '*.deb' | head -n 1 || true)"
+              [[ -n "$appimg" ]] || { echo "ERROR: .AppImage bundle not found under $bundle_root/appimage" >&2; exit 1; }
+              [[ -n "$deb" ]] || { echo "ERROR: .deb bundle not found under $bundle_root/deb" >&2; exit 1; }
+              cp "$appimg" "dist-desktop/escurel-${VERSION}-linux-amd64.AppImage"
+              cp "$deb" "dist-desktop/escurel-${VERSION}-linux-amd64.deb"
+              ;;
+            windows-amd64)
+              msi="$(find "$bundle_root/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1 || true)"
+              [[ -n "$msi" ]] || { echo "ERROR: .msi bundle not found under $bundle_root/msi" >&2; find "$bundle_root" -maxdepth 3 >&2 || true; exit 1; }
+              cp "$msi" "dist-desktop/escurel-${VERSION}-windows-amd64.msi"
+              ;;
+          esac
+          ls -la dist-desktop
       - uses: actions/upload-artifact@v4
         with:
           name: escurel-desktop-${{ matrix.target_name }}
@@ -920,3 +1007,46 @@ jobs:
             --title "$TAG" \
             --notes "$MSG" \
             $PRE
+
+  # Publish the thin PyPI launcher ONLY after create-release succeeds so an
+  # immutable PyPI version is never published ahead of a failed binary/desktop
+  # release or tag creation.
+  publish-pypi:
+    name: publish pypi launcher
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: escurel-pypi
+          path: dist-pypi
+      - name: Check PyPI publish credentials
+        id: pypi_gate
+        env:
+          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+          TRUSTED_OIDC: ${{ vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
+        run: |
+          if [[ "$HAS_TOKEN" == "true" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [[ "$TRUSTED_OIDC" == "true" ]]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "Skipping PyPI publish (neither PYPI_API_TOKEN nor PYPI_TRUSTED_PUBLISHING=true is configured)"
+          fi
+      - name: Publish to PyPI (API token)
+        if: steps.pypi_gate.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist-pypi/
+      - name: Publish to PyPI (OIDC trusted publisher)
+        if: steps.pypi_gate.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi/

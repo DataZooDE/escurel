@@ -320,6 +320,43 @@ class TestLauncherEndToEnd(unittest.TestCase):
                 self.assertEqual(res2.stdout, "v1-ok|doctor --format table\n")
                 self.assertEqual(srv.hits, [], f"expected offline cache hit, got HTTP hits: {srv.hits}")
 
+    def test_force_download_replaces_existing_cached_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            server_root = tmp_path / "server"
+            xdg_data = tmp_path / "xdg-data"
+            self._prepare_mock_release(server_root, version="2026.12.19", latest=True, marker="v1-old")
+
+            with _MockReleaseServer(server_root) as srv:
+                base_env = {
+                    "HOME": str(tmp_path / "home"),
+                    "XDG_DATA_HOME": str(xdg_data),
+                    "ESCUREL_RELEASE_BASE_URL": srv.base_url,
+                }
+                res1 = self._run_launcher(["--version"], base_env)
+                self.assertEqual(res1.returncode, 0, f"stderr={res1.stderr}")
+                self.assertEqual(res1.stdout, "v1-old|--version\n")
+
+                # Replace the served archive for the same version with v2-new
+                self._prepare_mock_release(server_root, version="2026.12.19", latest=True, marker="v2-new")
+                srv.clear_hits()
+
+                # ESCUREL_FORCE_DOWNLOAD=1 must download and replace the cached version_dir
+                res2 = self._run_launcher(
+                    ["--version"],
+                    {**base_env, "ESCUREL_FORCE_DOWNLOAD": "1"},
+                )
+                self.assertEqual(res2.returncode, 0, f"stderr={res2.stderr}")
+                self.assertEqual(res2.stdout, "v2-new|--version\n")
+                self.assertTrue(any("SHA256SUMS" in p for p in srv.hits))
+
+                # Subsequent normal run must serve the newly replaced v2-new from cache
+                srv.clear_hits()
+                res3 = self._run_launcher(["--version"], base_env)
+                self.assertEqual(res3.returncode, 0, f"stderr={res3.stderr}")
+                self.assertEqual(res3.stdout, "v2-new|--version\n")
+                self.assertEqual(srv.hits, [])
+
     def test_pinned_version_uses_tag_download_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
