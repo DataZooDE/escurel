@@ -27,7 +27,7 @@
           <span id="status-badge" class="badge badge-stopped">
             <span class="badge-dot"></span>Loading...
           </span>
-          <span id="mode-badge" class="badge badge-mode hidden">fts_only</span>
+          <span id="mode-badge" class="badge badge-mode hidden">Offline keyword search</span>
           <span id="conflict-badge" class="badge badge-warning hidden">0 conflicts</span>
           <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary hidden">
             Start daemon
@@ -77,8 +77,8 @@
         <div id="wizard-step-2" class="card hidden">
           <h2 class="card-title">Name your workspace &amp; starter pack</h2>
           <p class="card-desc">
-            Initializes local config, a <code>0600</code> bearer token, and starts the local
-            loopback daemon.
+            Sets up your workspace, creates a private local access key, and starts Escurel in the
+            background on this computer.
           </p>
           <div class="field">
             <label for="wizard-workspace-input">Workspace name</label>
@@ -119,6 +119,10 @@
             Wire local MCP access in one click. You can also connect or reconnect clients later.
           </p>
           <div id="wizard-connectors" class="connector-grid"></div>
+          <div class="starter-prompts-block">
+            <div class="starter-prompts-title">Now ask Claude...</div>
+            <div id="wizard-starter-prompts" class="starter-prompts-list"></div>
+          </div>
           <div class="wizard-footer">
             <span></span>
             <button id="wizard-finish-btn" type="button" class="btn btn-primary">
@@ -139,7 +143,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">Active Workspace</h2>
-              <p class="card-desc">Switch workspaces on /w/&lt;name&gt;/mcp or open your Markdown folder.</p>
+              <p class="card-desc">Switch between your workspaces or open your Markdown folder.</p>
             </div>
             <button id="toggle-add-ws-btn" type="button" class="btn btn-sm">+ Add Workspace</button>
           </div>
@@ -277,13 +281,23 @@
         <div class="card">
           <div class="card-header">
             <div>
+              <h2 class="card-title">Now ask Claude...</h2>
+              <p class="card-desc">Copy a starter prompt into Claude, Codex, or VS Code to try your knowledge base.</p>
+            </div>
+          </div>
+          <div id="dashboard-starter-prompts" class="starter-prompts-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
               <h2 class="card-title">Operations &amp; Autostart</h2>
-              <p class="card-desc">Run diagnostics, create a canonical backup, or launch Escurel at login.</p>
+              <p class="card-desc">Run diagnostics, create a backup, or launch Escurel at login.</p>
             </div>
           </div>
           <div class="ops-row">
             <div class="ops-buttons">
-              <button id="doctor-btn" type="button" class="btn btn-sm">Run Doctor</button>
+              <button id="doctor-btn" type="button" class="btn btn-sm">Run Health Check</button>
               <button id="backup-btn" type="button" class="btn btn-sm">Create Backup</button>
             </div>
             <label class="toggle-label">
@@ -291,7 +305,13 @@
               <span>Launch at login</span>
             </label>
           </div>
-          <pre id="output-panel" class="output-panel hidden"></pre>
+          <div id="output-box" class="output-box hidden">
+            <div id="output-summary" class="output-summary"></div>
+            <details id="output-details" class="output-details">
+              <summary>Technical details</summary>
+              <pre id="output-panel" class="output-panel"></pre>
+            </details>
+          </div>
         </div>
       </section>
 
@@ -300,6 +320,8 @@
           <span id="footer-version">Escurel Desktop</span>
           <span class="footer-sep">·</span>
           <span id="footer-bin">CLI: —</span>
+          <span class="footer-sep">·</span>
+          <span class="footer-tray-hint">Closing keeps Escurel running in the tray</span>
         </div>
         <div class="footer-right">
           <span id="update-status" class="update-status hidden"></span>

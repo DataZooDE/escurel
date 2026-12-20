@@ -12,19 +12,28 @@ use escurel_desktop_lib::cli_bridge::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, WindowEvent};
+use tauri::{AppHandle, Emitter, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_opener::OpenerExt as _;
 
 #[derive(Debug, Clone, Serialize)]
 struct AppSnapshot {
     app_version: String,
+    platform_os: String,
     binary_path: Option<String>,
     status: Option<DaemonStatus>,
     detected_folders: Vec<DetectedSyncFolder>,
     default_root: Option<String>,
     autostart_enabled: bool,
     error: Option<String>,
+}
+
+fn platform_os_name() -> &'static str {
+    match TargetOs::current() {
+        TargetOs::MacOs => "macos",
+        TargetOs::Windows => "windows",
+        TargetOs::Linux => "linux",
+    }
 }
 
 fn current_exe_dir() -> Option<PathBuf> {
@@ -60,6 +69,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
             return AppSnapshot {
                 app_version: cli_bridge::CURRENT_VERSION.to_owned(),
+                platform_os: platform_os_name().to_owned(),
                 binary_path: None,
                 status: None,
                 detected_folders,
@@ -82,6 +92,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
 
         AppSnapshot {
             app_version: cli_bridge::CURRENT_VERSION.to_owned(),
+            platform_os: platform_os_name().to_owned(),
             binary_path: Some(bin.to_string_lossy().into_owned()),
             status,
             detected_folders,
@@ -109,7 +120,7 @@ async fn run_init_cmd(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv));
         cli_bridge::run_init(&bin, &workspace, &pack, sync_path.as_deref())
             .map_err(|e| e.message)
     })
@@ -159,7 +170,7 @@ async fn run_workspace_add_cmd(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv));
         cli_bridge::run_workspace_add(&bin, &name, &pack, sync_path.as_deref())
             .map_err(|e| e.message)
     })
@@ -284,7 +295,25 @@ fn main() {
             tray::setup_tray(app.handle())?;
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
+                let exe_dir = current_exe_dir();
+                let maybe_started = tauri::async_runtime::spawn_blocking(move || {
+                    let bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref())?;
+                    let st = cli_bridge::run_status(&bin).ok()?;
+                    if cli_bridge::should_autostart_daemon(Some(&st), autostart_enabled) {
+                        let _ = cli_bridge::run_up(&bin);
+                        return Some(true);
+                    }
+                    Some(false)
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
                 tray::refresh_tray_from_cli(&handle).await;
+                if maybe_started {
+                    let _ = handle.emit("escurel://status-updated", ());
+                }
             });
             Ok(())
         })
@@ -292,6 +321,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                let _ = window.emit("escurel://minimized-to-tray", ());
             }
         })
         .invoke_handler(tauri::generate_handler![

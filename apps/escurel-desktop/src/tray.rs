@@ -59,10 +59,15 @@ fn status_label(status: Option<&DaemonStatus>) -> String {
     }
     match st.state {
         DaemonState::Running => {
-            let mode = st.retrieval_mode.as_deref().unwrap_or("ready");
+            let mode = match st.retrieval_mode.as_deref() {
+                Some("hybrid") => "Semantic + keyword search",
+                Some("fts_only") => "Offline keyword search",
+                Some(other) => other,
+                None => "ready",
+            };
             format!("Status: Running ({mode})")
         }
-        DaemonState::Stale => "Status: Stale lock".to_owned(),
+        DaemonState::Stale => "Status: Needs restart".to_owned(),
         DaemonState::Stopped => "Status: Stopped".to_owned(),
     }
 }

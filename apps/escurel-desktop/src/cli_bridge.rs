@@ -245,6 +245,15 @@ pub fn should_skip_gui(os: TargetOs, env: &dyn EnvLookup) -> bool {
     }
 }
 
+/// Return `true` when launch-at-login startup should start the local daemon.
+///
+/// Starts the daemon automatically only when login autostart is enabled, a
+/// workspace is initialized, and the daemon is currently stopped or stale.
+#[must_use]
+pub fn should_autostart_daemon(status: Option<&DaemonStatus>, autostart_enabled: bool) -> bool {
+    autostart_enabled && matches!(status, Some(st) if st.initialized && !st.running)
+}
+
 /// Human-readable reason explaining why GUI startup was skipped, or `None`.
 #[must_use]
 pub fn skip_gui_reason(os: TargetOs, env: &dyn EnvLookup) -> Option<&'static str> {
@@ -2404,5 +2413,40 @@ esac
             "expected friendly fallback message, got: {}",
             err.message
         );
+    }
+
+    // --- P0-5: launch-at-login daemon autostart ---
+
+    #[test]
+    fn should_autostart_daemon_starts_only_when_initialized_enabled_and_not_running() {
+        let mk = |initialized: bool, state: DaemonState| DaemonStatus {
+            state,
+            running: state == DaemonState::Running,
+            stale_lock: state == DaemonState::Stale,
+            listen_url: None,
+            pid: None,
+            active_workspace: initialized.then(|| "personal".to_owned()),
+            retrieval_mode: None,
+            sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
+            config_path: None,
+            data_dir: None,
+            initialized,
+            workspaces: Vec::new(),
+        };
+
+        let stopped = mk(true, DaemonState::Stopped);
+        let stale = mk(true, DaemonState::Stale);
+        let running = mk(true, DaemonState::Running);
+        let uninit = mk(false, DaemonState::Stopped);
+
+        assert!(should_autostart_daemon(Some(&stopped), true));
+        assert!(should_autostart_daemon(Some(&stale), true));
+        assert!(!should_autostart_daemon(Some(&running), true));
+        assert!(!should_autostart_daemon(Some(&uninit), true));
+        assert!(!should_autostart_daemon(Some(&stopped), false));
+        assert!(!should_autostart_daemon(None, true));
     }
 }

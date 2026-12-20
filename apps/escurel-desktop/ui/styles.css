@@ -402,10 +402,41 @@ body {
   cursor: pointer;
 }
 
-/* Diagnostics output */
-.output-panel {
+/* Diagnostics summary + collapsible technical details */
+.output-box {
   margin-top: 12px;
-  padding: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.output-summary {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.output-details {
+  margin-top: 6px;
+}
+
+.output-details summary {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.output-details summary:hover {
+  color: var(--primary);
+}
+
+.output-panel {
+  margin-top: 8px;
+  margin-bottom: 0;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   background: #0F2438;
   color: #E2E8F0;
@@ -416,6 +447,47 @@ body {
   word-break: break-word;
   max-height: 220px;
   overflow: auto;
+}
+
+/* Starter prompts */
+.starter-prompts-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.starter-prompts-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+
+.starter-prompts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prompt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.prompt-text {
+  font-size: 12.5px;
+  color: var(--ink);
+  flex: 1;
+}
+
+.footer-tray-hint {
+  color: var(--ink-subtle);
 }
 
 /* Wizard */

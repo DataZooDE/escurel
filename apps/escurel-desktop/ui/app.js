@@ -21,11 +21,45 @@
       'Set <code>OPENROUTER_API_KEY</code> in your shell / launch environment before restarting the daemon. Keys are never written to <code>~/Escurel/</code>.',
   };
 
+  const STARTER_PROMPTS = [
+    "Save a decision note about choosing our next project milestone.",
+    "Search my knowledge base for recent notes and open questions.",
+    "Ingest this PDF into my personal workspace and summarize it.",
+  ];
+
+  const PROVIDER_LABELS = {
+    local: "Local",
+    onedrive: "OneDrive",
+    google_drive: "Google Drive",
+    icloud: "iCloud Drive",
+    dropbox: "Dropbox",
+    obsidian: "Obsidian",
+  };
+
+  function formatRetrievalMode(mode) {
+    if (mode === "hybrid") return "Semantic + keyword search";
+    if (mode === "fts_only") return "Offline keyword search";
+    return mode || "";
+  }
+
+  function formatProviderLabel(provider) {
+    return PROVIDER_LABELS[provider] || provider;
+  }
+
+  function osExamplePath(platformOs) {
+    if (platformOs === "windows") return "C:\\Users\\you\\Escurel\\personal";
+    if (platformOs === "macos") return "/Users/you/Escurel/personal";
+    return "/home/you/Escurel/personal";
+  }
+
+  const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
+
   const POLL_INTERVAL_MS = 10000;
 
   const state = {
     snapshot: null,
     wizardStep: 1,
+    wizardInitializing: false,
     selectedOption: { kind: "default" },
     customFolder: "",
     workspaceName: "personal",
@@ -33,10 +67,12 @@
     addWsOpen: false,
     busy: false,
     toast: null,
+    outputSummary: null,
     outputText: null,
     clientResults: {},
     ingestStatus: null,
     embeddingStatus: null,
+    embeddingDirty: false,
     updateStatus: null,
     pollTimer: null,
   };
@@ -86,19 +122,59 @@
     renderBanner();
   }
 
-  function setOutput(label, payload) {
+  function summarizePayload(label, payload) {
+    if (typeof payload === "string") return `${label}: ${payload}`;
+    if (!payload || typeof payload !== "object") return `${label} completed.`;
+    if (label.startsWith("escurel connect")) {
+      if (payload.restart_required) {
+        return payload.next_steps?.[0] || "Connected! Quit and reopen Claude Desktop so it loads Escurel.";
+      }
+      return "Client connected.";
+    }
+    if (label.startsWith("escurel doctor")) {
+      return payload.ok === false
+        ? "Health check found items needing attention."
+        : "Health check passed — your local setup looks good.";
+    }
+    if (label.startsWith("escurel backup")) {
+      return payload.archive
+        ? `Backup saved to ${payload.archive}`
+        : "Workspace backup created.";
+    }
+    if (label.startsWith("escurel ingest")) {
+      return formatIngestResult(payload).text;
+    }
+    if (label.startsWith("escurel embedding set")) {
+      const notes = [];
+      if (payload.restart_required) notes.push("Restart the daemon to apply changes.");
+      if (payload.confirm_reembed_needed) notes.push("Confirm re-embedding may be required before restarting.");
+      return `Saved embedding provider "${payload.provider || "updated"}".${notes.length ? " " + notes.join(" ") : ""}`;
+    }
+    return `${label} completed.`;
+  }
+
+  function setOutput(label, payload, summaryOverride = null) {
     if (payload == null) {
+      state.outputSummary = null;
       state.outputText = null;
     } else {
       const body = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+      state.outputSummary = summaryOverride || summarizePayload(label, payload);
       state.outputText = `# ${label}\n${body}`;
     }
+    const box = $("output-box");
+    const summaryEl = $("output-summary");
+    const detailsEl = $("output-details");
     const panel = $("output-panel");
     if (!panel) return;
     if (state.outputText) {
+      if (box) box.classList.remove("hidden");
+      if (summaryEl) summaryEl.textContent = state.outputSummary || "";
+      if (detailsEl) detailsEl.open = false;
       panel.textContent = state.outputText;
       panel.classList.remove("hidden");
     } else {
+      if (box) box.classList.add("hidden");
       panel.classList.add("hidden");
     }
   }
@@ -124,8 +200,8 @@
     }
   }
 
-  async function runAction(label, fn, { showOutput = false } = {}) {
-    if (state.busy || !invoke) return;
+  async function runAction(label, fn, { showOutput = false, refreshAfter = true } = {}) {
+    if (state.busy || !invoke) return null;
     state.busy = true;
     render();
     try {
@@ -133,17 +209,60 @@
       if (showOutput) {
         setOutput(label, result);
       }
-      await refresh();
+      if (refreshAfter) {
+        await refresh();
+      }
       return result;
     } catch (err) {
       setToast("danger", `${label} failed: ${err}`);
       if (showOutput) {
-        setOutput(`${label} (error)`, String(err));
+        setOutput(`${label} (error)`, String(err), `${label} failed — expand Technical details for more info.`);
       }
       return null;
     } finally {
       state.busy = false;
       render();
+    }
+  }
+
+  function renderStarterPrompts(container) {
+    if (!container) return;
+    container.innerHTML = "";
+    for (const prompt of STARTER_PROMPTS) {
+      const row = document.createElement("div");
+      row.className = "prompt-row";
+      const text = document.createElement("span");
+      text.className = "prompt-text";
+      text.textContent = prompt;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "Copy";
+      btn.addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(prompt);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = prompt;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+          }
+          btn.textContent = "Copied!";
+          setTimeout(() => {
+            btn.textContent = "Copy";
+          }, 1600);
+        } catch {
+          setToast("warning", "Could not copy automatically — select the prompt text to copy.");
+        }
+      });
+      row.appendChild(text);
+      row.appendChild(btn);
+      container.appendChild(row);
     }
   }
 
@@ -176,13 +295,26 @@
           state.busy = true;
           render();
           const res = await invoke("run_connect_cmd", { client: client.id });
-          state.clientResults[client.id] = { kind: "ok", message: "Connected" };
-          setToast("success", `${client.name} connected.`);
-          setOutput(`escurel connect ${client.id}`, res);
+          const needsRestart =
+            Boolean(res?.restart_required) || client.id === "claude-desktop";
+          const restartMsg =
+            res?.next_steps?.[0] ||
+            "Connected! Quit and reopen Claude Desktop so it loads Escurel.";
+          state.clientResults[client.id] = {
+            kind: "ok",
+            message: needsRestart ? "Connected — quit & reopen app" : "Connected",
+          };
+          const toastMsg = needsRestart ? restartMsg : `${client.name} connected.`;
+          setToast("success", toastMsg);
+          setOutput(`escurel connect ${client.id}`, res, toastMsg);
         } catch (err) {
-          state.clientResults[client.id] = { kind: "err", message: "See diagnostic output" };
+          state.clientResults[client.id] = { kind: "err", message: "Expand Technical details" };
           setToast("warning", `Could not connect ${client.name}: ${err}`);
-          setOutput(`escurel connect ${client.id}`, String(err));
+          setOutput(
+            `escurel connect ${client.id}`,
+            String(err),
+            `Could not connect ${client.name}. Expand Technical details to inspect.`
+          );
         } finally {
           state.busy = false;
           render();
@@ -233,7 +365,7 @@
       toggleBtn.className = "btn btn-sm btn-danger";
     } else if (st.state === "stale") {
       statusBadge.className = "badge badge-warning";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>Stale lock`;
+      statusBadge.innerHTML = `<span class="badge-dot"></span>Needs restart`;
       toggleBtn.textContent = "Start daemon";
       toggleBtn.className = "btn btn-sm btn-primary";
     } else {
@@ -244,7 +376,7 @@
     }
 
     if (st.retrieval_mode) {
-      modeBadge.textContent = st.retrieval_mode;
+      modeBadge.textContent = formatRetrievalMode(st.retrieval_mode);
       modeBadge.classList.remove("hidden");
     } else {
       modeBadge.classList.add("hidden");
@@ -325,7 +457,7 @@
       left.appendChild(path);
       const badge = document.createElement("span");
       badge.className = "badge badge-mode";
-      badge.textContent = opt.provider;
+      badge.textContent = formatProviderLabel(opt.provider);
       btn.appendChild(left);
       btn.appendChild(badge);
       btn.addEventListener("click", () => {
@@ -337,12 +469,18 @@
       folderList.appendChild(btn);
     }
 
+    const customInput = $("wizard-custom-folder");
+    if (customInput) {
+      customInput.placeholder = osExamplePath(snap.platform_os);
+    }
+
     updateWizardSummary();
 
     $("wizard-init-btn").disabled = state.busy;
     $("wizard-init-btn").textContent = state.busy ? "Initializing..." : "Initialize & Start Daemon";
 
     renderConnectors($("wizard-connectors"));
+    renderStarterPrompts($("wizard-starter-prompts"));
   }
 
   function renderInlineStatus(id, status) {
@@ -362,18 +500,33 @@
 
   function formatIngestResult(res) {
     if (res && typeof res === "object") {
+      if (typeof res.indexed === "number") {
+        const parts = [`Indexed ${res.indexed} file${res.indexed === 1 ? "" : "s"}`];
+        if (typeof res.skipped === "number" && res.skipped > 0) {
+          parts.push(`${res.skipped} skipped`);
+        }
+        if (typeof res.failed === "number" && res.failed > 0) {
+          parts.push(`${res.failed} failed`);
+          return { kind: "err", text: `${parts.join(", ")}. Expand Technical details to inspect.` };
+        }
+        return { kind: "ok", text: `${parts.join(", ")}.` };
+      }
       if (typeof res.ingested === "number") {
-        const failed = typeof res.failed === "number" && res.failed > 0 ? ` (${res.failed} failed)` : "";
-        return `Ingested ${res.ingested} file${res.ingested === 1 ? "" : "s"}${failed}.`;
+        const failed = typeof res.failed === "number" && res.failed > 0 ? res.failed : 0;
+        const text = `Indexed ${res.ingested} file${res.ingested === 1 ? "" : "s"}${failed > 0 ? `, ${failed} failed` : ""}.`;
+        return { kind: failed > 0 ? "err" : "ok", text };
       }
       if (typeof res.count === "number") {
-        return `Ingested ${res.count} file${res.count === 1 ? "" : "s"}.`;
+        return {
+          kind: "ok",
+          text: `Indexed ${res.count} file${res.count === 1 ? "" : "s"}.`,
+        };
       }
       if (typeof res.page_id === "string" || typeof res.id === "string") {
-        return "Ingested 1 file.";
+        return { kind: "ok", text: "Indexed 1 file." };
       }
     }
-    return "Ingest completed.";
+    return { kind: "ok", text: "Ingest completed." };
   }
 
   async function ingestPaths(rawPaths) {
@@ -389,11 +542,11 @@
       { showOutput: true }
     );
     if (res) {
-      const msg = formatIngestResult(res);
-      state.ingestStatus = { kind: "ok", text: msg };
-      setToast("success", msg);
+      const outcome = formatIngestResult(res);
+      state.ingestStatus = outcome;
+      setToast(outcome.kind === "err" ? "warning" : "success", outcome.text);
     } else {
-      state.ingestStatus = { kind: "err", text: "Ingest failed — see diagnostic output." };
+      state.ingestStatus = { kind: "err", text: "Ingest failed — expand Technical details." };
     }
     renderInlineStatus("ingest-status", state.ingestStatus);
   }
@@ -520,7 +673,11 @@
   function isWizardActive() {
     const snap = state.snapshot;
     if (!snap || !snap.binary_path) return false;
-    return (!snap.status?.initialized && state.wizardStep <= 3) || (state.wizardStep === 3 && snap.status?.initialized);
+    return (
+      state.wizardInitializing ||
+      (!snap.status?.initialized && state.wizardStep <= 3) ||
+      (state.wizardStep === 3 && snap.status?.initialized)
+    );
   }
 
   function startBackgroundPolling() {
@@ -575,7 +732,7 @@
     const embProvider = st.embedding_provider || (st.retrieval_mode === "hybrid" ? "hosted" : "zero");
     if (embBadge) embBadge.textContent = embProvider;
     const embSel = $("embedding-provider-select");
-    if (embSel && st.embedding_provider && !state.busy && document.activeElement !== embSel) {
+    if (embSel && st.embedding_provider && !state.busy && !state.embeddingDirty) {
       embSel.value = st.embedding_provider;
     }
     updateEmbeddingHint();
@@ -584,7 +741,13 @@
     renderInlineStatus("ingest-status", state.ingestStatus);
     renderInlineStatus("embedding-status", state.embeddingStatus);
 
+    const ingestInput = $("ingest-path-input");
+    if (ingestInput) {
+      ingestInput.placeholder = osExamplePath(snap.platform_os);
+    }
+
     renderConnectors($("dashboard-connectors"));
+    renderStarterPrompts($("dashboard-starter-prompts"));
 
     $("doctor-btn").disabled = state.busy;
     $("backup-btn").disabled = state.busy;
@@ -603,7 +766,7 @@
     if (!snap.binary_path) {
       renderMissingCli(snap);
       renderFooter(snap);
-    } else if (!snap.status?.initialized && state.wizardStep <= 3) {
+    } else if (state.wizardInitializing || (!snap.status?.initialized && state.wizardStep <= 3)) {
       renderWizard(snap);
       renderFooter(snap);
     } else if (state.wizardStep === 3 && snap.status?.initialized) {
@@ -698,18 +861,30 @@
     });
     $("wizard-init-btn").addEventListener("click", async () => {
       const syncDir = computeSelectedSyncDir(state.snapshot);
-      const initRes = await runAction("escurel init", () =>
-        invoke("run_init_cmd", {
-          workspace: state.workspaceName,
-          pack: state.packName,
-          syncDir,
-        })
-      );
-      if (!initRes) return;
-      await runAction("escurel up", () => invoke("run_up_cmd"));
-      state.wizardStep = 3;
-      setToast("success", "Workspace initialized and daemon started.");
-      render();
+      state.wizardInitializing = true;
+      try {
+        const initRes = await runAction(
+          "escurel init",
+          () =>
+            invoke("run_init_cmd", {
+              workspace: state.workspaceName,
+              pack: state.packName,
+              syncDir,
+            }),
+          { refreshAfter: false }
+        );
+        if (!initRes) return;
+        const upRes = await runAction("escurel up", () => invoke("run_up_cmd"), {
+          refreshAfter: false,
+        });
+        if (!upRes) return;
+        state.wizardStep = 3;
+        await refresh();
+        setToast("success", "Workspace initialized and daemon started.");
+      } finally {
+        state.wizardInitializing = false;
+        render();
+      }
     });
     $("wizard-finish-btn").addEventListener("click", () => {
       state.wizardStep = 4;
@@ -772,7 +947,11 @@
 
     // Embeddings Provider Switcher
     $("embedding-provider-select").addEventListener("change", () => {
+      state.embeddingDirty = true;
       updateEmbeddingHint();
+    });
+    $("embedding-model-input").addEventListener("input", () => {
+      state.embeddingDirty = true;
     });
     $("embedding-apply-btn").addEventListener("click", async () => {
       const provider = $("embedding-provider-select").value;
@@ -784,18 +963,19 @@
         { showOutput: true }
       );
       if (res) {
-        const restartNote = res.restart_required
-          ? " Restart the daemon to apply changes."
-          : "";
+        state.embeddingDirty = false;
+        const notes = [];
+        if (res.restart_required) notes.push("Restart the daemon to apply changes.");
+        if (res.confirm_reembed_needed) notes.push("Re-embedding confirmation will be needed on restart.");
         state.embeddingStatus = {
           kind: "ok",
-          text: `Saved provider "${provider}".${restartNote}`,
+          text: `Saved provider "${provider}".${notes.length ? " " + notes.join(" ") : ""}`,
         };
         setToast("success", state.embeddingStatus.text);
       } else {
         state.embeddingStatus = {
           kind: "err",
-          text: "Could not save provider — see diagnostic output.",
+          text: "Could not save provider — expand Technical details.",
         };
       }
       renderInlineStatus("embedding-status", state.embeddingStatus);
@@ -877,6 +1057,19 @@
       listen("escurel://diagnostic", (event) => {
         if (event?.payload) {
           setOutput(event.payload.label || "diagnostic", event.payload.data);
+        }
+      });
+      listen("escurel://minimized-to-tray", () => {
+        try {
+          if (!localStorage.getItem(TRAY_HINT_STORAGE_KEY)) {
+            localStorage.setItem(TRAY_HINT_STORAGE_KEY, "1");
+            setToast(
+              "success",
+              "Escurel is still running in your menu bar / system tray. Click the icon anytime to reopen."
+            );
+          }
+        } catch {
+          // Ignore storage unavailability in restricted webviews.
         }
       });
     }
