@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr as _;
 
 use escurel_desktop_lib::cli_bridge::{
-    self, ClientTarget, DaemonStatus, DetectedSyncFolder, ProcessEnv, TargetOs,
+    self, ClientTarget, DaemonStatus, DetectedSyncFolder, ProcessEnv, TargetOs, UpdateCheckResult,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -18,6 +18,7 @@ use tauri_plugin_opener::OpenerExt as _;
 
 #[derive(Debug, Clone, Serialize)]
 struct AppSnapshot {
+    app_version: String,
     binary_path: Option<String>,
     status: Option<DaemonStatus>,
     detected_folders: Vec<DetectedSyncFolder>,
@@ -58,6 +59,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
 
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
             return AppSnapshot {
+                app_version: cli_bridge::CURRENT_VERSION.to_owned(),
                 binary_path: None,
                 status: None,
                 detected_folders,
@@ -79,6 +81,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
         };
 
         AppSnapshot {
+            app_version: cli_bridge::CURRENT_VERSION.to_owned(),
             binary_path: Some(bin.to_string_lossy().into_owned()),
             status,
             detected_folders,
@@ -142,6 +145,64 @@ async fn run_workspace_use_cmd(name: String) -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_workspace_add_cmd(
+    name: String,
+    pack: String,
+    sync_dir: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        let sync_path = sync_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        cli_bridge::run_workspace_add(&bin, &name, &pack, sync_path.as_deref())
+            .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_ingest_cmd(paths: Vec<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        let expanded: Vec<PathBuf> = paths
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv))
+            .collect();
+        cli_bridge::run_ingest(&bin, &expanded).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_embedding_set_cmd(
+    provider: String,
+    model: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_embedding_set(&bin, &provider, model.as_deref())
+            .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn check_update_cmd() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || cli_bridge::check_latest_release_version(None))
+        .await
+        .map_err(|e| format!("background task failed: {e}"))
 }
 
 #[tauri::command]
@@ -211,6 +272,9 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec![]),
@@ -236,6 +300,10 @@ fn main() {
             run_up_cmd,
             run_down_cmd,
             run_workspace_use_cmd,
+            run_workspace_add_cmd,
+            run_ingest_cmd,
+            run_embedding_set_cmd,
+            check_update_cmd,
             run_doctor_cmd,
             run_backup_cmd,
             run_connect_cmd,

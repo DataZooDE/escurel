@@ -513,14 +513,195 @@ body {
 
 .footer-note {
   margin-top: 16px;
-  text-align: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   font-size: 11.5px;
   color: var(--ink-subtle);
 }
 
+.footer-left,
+.footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.footer-sep {
+  color: var(--border-strong);
+}
+
+.update-status {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ink-muted);
+}
+
+.update-status.is-ok {
+  color: var(--success);
+}
+
+.update-status.is-update {
+  color: var(--primary);
+}
+
+.update-status.is-err {
+  color: var(--warning-ink);
+}
+
+/* Inline subpanel (Add Workspace) */
+.subpanel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+}
+
+.subpanel-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  margin-bottom: 10px;
+}
+
+.form-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.select-full {
+  width: 100%;
+  min-width: 0;
+}
+
+.subpanel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Document Ingest Dropzone */
+.dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 20px 16px;
+  text-align: center;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.dropzone.is-dragover,
+.dropzone:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.dropzone-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.dropzone-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.ingest-manual-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.ingest-manual-row .input {
+  flex: 1;
+}
+
+.inline-status {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-muted);
+}
+
+.inline-status.is-ok {
+  color: var(--success);
+}
+
+.inline-status.is-err {
+  color: var(--danger);
+}
+
+/* Embedding guidance */
+.key-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  margin-top: 2px;
+}
+
+.key-hint code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+/* Clickable conflict list */
+.conflict-banner {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.conflict-summary {
+  font-weight: 600;
+}
+
+.conflict-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conflict-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid #FCD34D;
+}
+
+.conflict-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--warning-ink);
+  word-break: break-all;
+}
+
 @media (max-width: 660px) {
   .connector-grid,
-  .meta-grid {
+  .meta-grid,
+  .form-row-2 {
     grid-template-columns: 1fr;
   }
 }

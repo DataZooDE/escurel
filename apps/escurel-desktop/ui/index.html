@@ -130,7 +130,10 @@
 
       <!-- Initialized dashboard -->
       <section id="dashboard-view" class="hidden">
-        <div id="conflict-banner" class="banner banner-warning hidden"></div>
+        <div id="conflict-banner" class="banner banner-warning conflict-banner hidden">
+          <div id="conflict-summary" class="conflict-summary"></div>
+          <ul id="conflict-list" class="conflict-list hidden"></ul>
+        </div>
 
         <div class="card">
           <div class="card-header">
@@ -138,11 +141,47 @@
               <h2 class="card-title">Active Workspace</h2>
               <p class="card-desc">Switch workspaces on /w/&lt;name&gt;/mcp or open your Markdown folder.</p>
             </div>
+            <button id="toggle-add-ws-btn" type="button" class="btn btn-sm">+ Add Workspace</button>
           </div>
           <div class="ws-row">
             <select id="workspace-select" class="select" aria-label="Active workspace"></select>
             <div id="workspace-folder-path" class="path-pill">—</div>
             <button id="open-folder-btn" type="button" class="btn btn-sm">Open Folder</button>
+          </div>
+          <div id="add-workspace-panel" class="subpanel hidden">
+            <div class="subpanel-title">Add a new workspace</div>
+            <div class="form-row-2">
+              <div class="field">
+                <label for="add-ws-name">Workspace name</label>
+                <input id="add-ws-name" type="text" class="input" placeholder="work" />
+              </div>
+              <div class="field">
+                <label for="add-ws-pack">Starter pack</label>
+                <select id="add-ws-pack" class="select select-full">
+                  <option value="personal-kb" selected>personal-kb (notes, decisions, docs)</option>
+                  <option value="project-memory">project-memory (engineering specs &amp; ADRs)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="add-ws-folder-select">Folder location</label>
+              <select id="add-ws-folder-select" class="select select-full"></select>
+            </div>
+            <div class="field">
+              <label for="add-ws-custom-dir">Or custom folder path (optional)</label>
+              <input
+                id="add-ws-custom-dir"
+                type="text"
+                class="input"
+                placeholder="Leave blank to use the selected location above"
+              />
+            </div>
+            <div class="subpanel-actions">
+              <button id="add-ws-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+              <button id="add-ws-submit-btn" type="button" class="btn btn-sm btn-primary">
+                Create Workspace
+              </button>
+            </div>
           </div>
           <div class="meta-grid">
             <div>
@@ -157,6 +196,71 @@
               <div class="meta-label">Daemon PID</div>
               <div id="meta-pid" class="meta-value">—</div>
             </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Document Ingest</h2>
+              <p class="card-desc">Drop PDF, DOCX, PPTX, XLSX, or Markdown files and folders straight into your active workspace.</p>
+            </div>
+          </div>
+          <div id="ingest-dropzone" class="dropzone" tabindex="0">
+            <div class="dropzone-title">Drop files or folders here</div>
+            <div class="dropzone-sub">PDF · DOCX · PPTX · XLSX · Markdown (recursive)</div>
+          </div>
+          <div class="ingest-manual-row">
+            <input
+              id="ingest-path-input"
+              type="text"
+              class="input"
+              placeholder="/path/to/file.pdf or folder"
+              aria-label="Path to ingest"
+            />
+            <button id="ingest-path-btn" type="button" class="btn btn-sm btn-primary">
+              Ingest Path
+            </button>
+          </div>
+          <div id="ingest-status" class="inline-status hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Embeddings Provider</h2>
+              <p class="card-desc">Toggle between offline BM25 search and hosted semantic embeddings. API keys stay in environment variables, never in ~/Escurel/.</p>
+            </div>
+            <span id="embedding-current-badge" class="badge badge-mode">zero</span>
+          </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="embedding-provider-select">Provider</label>
+              <select id="embedding-provider-select" class="select select-full">
+                <option value="zero">zero — Offline BM25 only (no API key)</option>
+                <option value="gemini">gemini — Google Gemini embeddings</option>
+                <option value="openai">openai — OpenAI embeddings</option>
+                <option value="openrouter">openrouter — OpenRouter embeddings</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="embedding-model-input">Model override (optional)</label>
+              <input
+                id="embedding-model-input"
+                type="text"
+                class="input"
+                placeholder="Default for provider"
+              />
+            </div>
+          </div>
+          <div id="embedding-key-hint" class="key-hint">
+            Offline mode (<code>zero</code>) requires no API key and keeps all indexing local.
+          </div>
+          <div class="subpanel-actions">
+            <span id="embedding-status" class="inline-status hidden"></span>
+            <button id="embedding-apply-btn" type="button" class="btn btn-sm btn-primary">
+              Save Provider
+            </button>
           </div>
         </div>
 
@@ -192,7 +296,15 @@
       </section>
 
       <footer class="footer-note">
-        <span id="footer-bin">Escurel Desktop</span>
+        <div class="footer-left">
+          <span id="footer-version">Escurel Desktop</span>
+          <span class="footer-sep">·</span>
+          <span id="footer-bin">CLI: —</span>
+        </div>
+        <div class="footer-right">
+          <span id="update-status" class="update-status hidden"></span>
+          <button id="check-update-btn" type="button" class="btn btn-sm">Check for updates</button>
+        </div>
       </footer>
     </div>
     <script src="app.js"></script>

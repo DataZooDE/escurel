@@ -9,19 +9,42 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
-use crate::cli_bridge::{
-    self, DaemonState, DaemonStatus, ProcessEnv, resolve_workspace_folder,
-};
+#[cfg(any(target_os = "macos", test))]
+use crate::cli_bridge::TargetOs;
+use crate::cli_bridge::{self, DaemonState, DaemonStatus, ProcessEnv, resolve_workspace_folder};
 
 pub const TRAY_ID: &str = "escurel-main-tray";
 
 const ICON_RUNNING: &[u8] = include_bytes!("../icons/tray-running.png");
 const ICON_WARNING: &[u8] = include_bytes!("../icons/tray-warning.png");
 const ICON_STOPPED: &[u8] = include_bytes!("../icons/tray-stopped.png");
+#[cfg(any(target_os = "macos", test))]
+const ICON_TEMPLATE: &[u8] = include_bytes!("../icons/tray-template.png");
+
+fn is_warning_status(status: Option<&DaemonStatus>) -> bool {
+    matches!(
+        status,
+        Some(st) if st.state == DaemonState::Stale || st.sync_conflict_count > 0
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn tray_icon_spec(os: TargetOs, status: Option<&DaemonStatus>) -> (&'static [u8], bool) {
+    match os {
+        TargetOs::MacOs => {
+            if is_warning_status(status) {
+                (ICON_WARNING, false)
+            } else {
+                (ICON_TEMPLATE, true)
+            }
+        }
+        TargetOs::Linux | TargetOs::Windows => (pick_tray_icon(status), false),
+    }
+}
 
 fn pick_tray_icon(status: Option<&DaemonStatus>) -> &'static [u8] {
     match status {
-        Some(st) if st.state == DaemonState::Stale || st.sync_conflict_count > 0 => ICON_WARNING,
+        Some(st) if is_warning_status(Some(st)) => ICON_WARNING,
         Some(st) if st.state == DaemonState::Running => ICON_RUNNING,
         _ => ICON_STOPPED,
     }
@@ -55,14 +78,23 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 
 /// Build the initial tray icon and attach menu / click handlers.
 pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let initial_icon = Image::from_bytes(ICON_STOPPED)?;
+    #[cfg(target_os = "macos")]
+    let (initial_bytes, initial_template) = tray_icon_spec(TargetOs::current(), None);
+    #[cfg(not(target_os = "macos"))]
+    let initial_bytes = pick_tray_icon(None);
+
+    let initial_icon = Image::from_bytes(initial_bytes)?;
     let menu = build_menu(app, None, false)?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(initial_icon)
         .tooltip("Escurel Desktop")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(false);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_as_template(initial_template);
+
+    builder
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -92,8 +124,19 @@ pub fn refresh_tray<R: Runtime>(
     };
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_menu(Some(menu));
-        if let Ok(icon) = Image::from_bytes(pick_tray_icon(status)) {
-            let _ = tray.set_icon(Some(icon));
+        #[cfg(target_os = "macos")]
+        {
+            let (icon_bytes, is_template) = tray_icon_spec(TargetOs::MacOs, status);
+            if let Ok(icon) = Image::from_bytes(icon_bytes) {
+                let _ = tray.set_icon(Some(icon));
+                let _ = tray.set_icon_as_template(is_template);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(icon) = Image::from_bytes(pick_tray_icon(status)) {
+                let _ = tray.set_icon(Some(icon));
+            }
         }
         let tip = match status {
             Some(st) if st.sync_conflict_count > 0 => format!(
@@ -322,4 +365,53 @@ pub async fn refresh_tray_from_cli<R: Runtime>(app: &AppHandle<R>) {
 
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     refresh_tray(app, status.as_ref(), autostart_enabled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_status(state: DaemonState, conflicts: usize) -> DaemonStatus {
+        DaemonStatus {
+            state,
+            running: state == DaemonState::Running,
+            stale_lock: state == DaemonState::Stale,
+            listen_url: None,
+            pid: None,
+            active_workspace: None,
+            retrieval_mode: None,
+            sync_conflict_count: conflicts,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: None,
+            version: None,
+            config_path: None,
+            data_dir: None,
+            initialized: true,
+            workspaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tray_icon_spec_uses_template_on_macos_normal_and_clears_on_warning() {
+        let running = sample_status(DaemonState::Running, 0);
+        let stopped = sample_status(DaemonState::Stopped, 0);
+        let stale = sample_status(DaemonState::Stale, 0);
+        let conflict = sample_status(DaemonState::Running, 2);
+
+        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&running)), (ICON_TEMPLATE, true));
+        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&stopped)), (ICON_TEMPLATE, true));
+        assert_eq!(tray_icon_spec(TargetOs::MacOs, None), (ICON_TEMPLATE, true));
+        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&stale)), (ICON_WARNING, false));
+        assert_eq!(tray_icon_spec(TargetOs::MacOs, Some(&conflict)), (ICON_WARNING, false));
+
+        // Linux & Windows retain colored dots with template=false.
+        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&running)), (ICON_RUNNING, false));
+        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&stopped)), (ICON_STOPPED, false));
+        assert_eq!(tray_icon_spec(TargetOs::Linux, Some(&conflict)), (ICON_WARNING, false));
+        assert_eq!(tray_icon_spec(TargetOs::Windows, Some(&running)), (ICON_RUNNING, false));
+        assert_eq!(tray_icon_spec(TargetOs::Windows, Some(&stale)), (ICON_WARNING, false));
+
+        // Template PNG starts with valid PNG magic signature.
+        assert!(ICON_TEMPLATE.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }

@@ -27,6 +27,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": false,
     "category": "Productivity",
     "shortDescription": "Local-first knowledge base companion for Escurel",
     "longDescription": "Native menu-bar and system-tray interface for Escurel Solo Local Mode: daemon status, workspace switching, ~/Escurel folder access, 1-click AI client wiring, conflict badges, backups, and login autostart.",
