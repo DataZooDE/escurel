@@ -1,12 +1,13 @@
-# vscode.yml — the escurel VS Code extension (editors/vscode)
+# vscode.yml — the shared Lit UI kit (packages/escurel-ui) and the escurel VS Code extension (editors/vscode)
 #
 # Independent of the Rust ci.yml and scoped via `paths:` so a change outside
-# editors/vscode/ never sets up Node. Every push and PR touching the
-# extension: typecheck, lint (incl. the no-literal-colours check on
-# webview/), unit + component tests, build, Playwright visual checks in
-# light / dark / high-contrast, a VSIX artifact, and the Evolve extension-host
-# review path against the verifying gateway and real runner, including the
-# native refusal of an echo smoke plan for a spend-capable Evolve search.
+# the JS/TS trees never sets up Node. Every push and PR touching the shared UI
+# kit or extension runs the lean packages/escurel-ui test + build step, then
+# typecheck, lint (incl. the no-literal-colours check on webview/), unit +
+# component tests, build, Playwright visual checks in light / dark /
+# high-contrast, a VSIX artifact, and the Evolve extension-host review path
+# against the verifying gateway and real runner, including the native refusal
+# of an echo smoke plan for a spend-capable Evolve search.
 
 name: vscode
 
@@ -15,6 +16,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'packages/escurel-ui/**'
       - 'editors/vscode/**'
       - 'crates/escurel-server/**'
       - 'crates/escurel-runner/**'
@@ -26,6 +28,7 @@ on:
       - '.github/workflows/vscode.yml'
   pull_request:
     paths:
+      - 'packages/escurel-ui/**'
       - 'editors/vscode/**'
       - 'crates/escurel-server/**'
       - 'crates/escurel-runner/**'
@@ -87,6 +90,11 @@ jobs:
           node-version-file: editors/vscode/.nvmrc
           cache: npm
           cache-dependency-path: editors/vscode/package-lock.json
+      - name: Build shared UI kit (@escurel/ui)
+        run: |
+          if [ -f packages/escurel-ui/package.json ]; then
+            (cd packages/escurel-ui && npm ci && npm run build)
+          fi
       - run: npm ci
         working-directory: editors/vscode
       - name: Install VS Code host dependencies
@@ -126,6 +134,11 @@ jobs:
           node-version-file: editors/vscode/.nvmrc
           cache: npm
           cache-dependency-path: editors/vscode/package-lock.json
+
+      # Shared Lit UI kit (`packages/escurel-ui`): same command as scripts/check.sh ui.
+      - name: Test and build shared UI kit (@escurel/ui)
+        working-directory: .
+        run: scripts/check.sh ui
 
       - run: npm ci
 

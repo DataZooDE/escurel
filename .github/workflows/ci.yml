@@ -17,13 +17,15 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    # editors/vscode has its own gate (vscode.yml); an extension-only change
-    # must not spend the Rust gate's ~90 minutes.
+    # editors/vscode and packages/escurel-ui have their own gate (vscode.yml);
+    # a JS/TS-only change must not spend the Rust gate's ~90 minutes.
     paths-ignore:
       - 'editors/vscode/**'
+      - 'packages/escurel-ui/**'
   pull_request:
     paths-ignore:
       - 'editors/vscode/**'
+      - 'packages/escurel-ui/**'
 
 concurrency:
   group: ci-${{ github.ref }}
