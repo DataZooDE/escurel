@@ -199,6 +199,70 @@ pub struct DetectedClient {
     pub detail: String,
 }
 
+/// Embedding API key detected in the process environment (masked preview only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedEnvKey {
+    pub provider: String,
+    pub env_var: String,
+    pub masked_preview: String,
+}
+
+/// Ordered allowlist of standard environment variable names for a provider.
+#[must_use]
+pub fn provider_env_var_candidates(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "gemini" => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ESCUREL_EMBEDDING_GEMINI_API_KEY",
+        ],
+        "openai" => &["OPENAI_API_KEY", "ESCUREL_EMBEDDING_OPENAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Return `true` only if `env_var` is in the allowlist for `provider`.
+#[must_use]
+pub fn is_allowed_provider_env_var(provider: &str, env_var: &str) -> bool {
+    provider_env_var_candidates(provider).contains(&env_var)
+}
+
+/// Produce a masked preview string without ever leaking the middle of a secret.
+#[must_use]
+pub fn mask_secret_preview(secret: &str) -> String {
+    let chars: Vec<char> = secret.trim().chars().collect();
+    if chars.len() >= 12 {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}••••{suffix}")
+    } else if chars.len() >= 6 {
+        let prefix: String = chars[..2].iter().collect();
+        format!("{prefix}••••")
+    } else {
+        "••••".to_owned()
+    }
+}
+
+/// Detect standard provider API keys present in `env`, returning masked previews only.
+#[must_use]
+pub fn detect_provider_env_keys(env: &dyn EnvLookup) -> Vec<DetectedEnvKey> {
+    let mut out = Vec::new();
+    for provider in ["gemini", "openai", "openrouter"] {
+        for &env_var in provider_env_var_candidates(provider) {
+            if let Some(val) = non_empty_env(env, env_var) {
+                out.push(DetectedEnvKey {
+                    provider: provider.to_owned(),
+                    env_var: env_var.to_owned(),
+                    masked_preview: mask_secret_preview(&val),
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Cloud sync or Obsidian folder discovered on the user's machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedSyncFolder {
@@ -3312,5 +3376,66 @@ echo "{\"args\":\"$*\"}"
             nearest_existing_path(Path::new("nonexistent-rel/file.md")),
             None
         );
+    }
+
+    #[test]
+    fn detect_provider_env_keys_finds_standard_vars_masks_secrets_and_respects_priority() {
+        let env = map_env(&[
+            ("GEMINI_API_KEY", "AIzaSyD1234567890abcd"),
+            ("GOOGLE_API_KEY", "AIzaFallback9999999999"),
+            ("OPENAI_API_KEY", "sk-proj-1234567890xyz"),
+            ("OPENROUTER_API_KEY", "short"),
+        ]);
+        let found = detect_provider_env_keys(&env);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].provider, "gemini");
+        assert_eq!(found[0].env_var, "GEMINI_API_KEY");
+        assert_eq!(found[0].masked_preview, "AIza••••abcd");
+        assert!(!found[0].masked_preview.contains("1234567890"));
+        assert_eq!(found[1].provider, "openai");
+        assert_eq!(found[1].env_var, "OPENAI_API_KEY");
+        assert_eq!(found[1].masked_preview, "sk-p••••0xyz");
+        assert_eq!(found[2].provider, "openrouter");
+        assert_eq!(found[2].env_var, "OPENROUTER_API_KEY");
+        assert_eq!(found[2].masked_preview, "••••");
+
+        let fallback = map_env(&[("GOOGLE_API_KEY", "  AIzaOnlyGoogleKey123  ")]);
+        let found_fb = detect_provider_env_keys(&fallback);
+        assert_eq!(found_fb.len(), 1);
+        assert_eq!(found_fb[0].provider, "gemini");
+        assert_eq!(found_fb[0].env_var, "GOOGLE_API_KEY");
+        assert_eq!(found_fb[0].masked_preview, "AIza••••y123");
+
+        let medium = map_env(&[("OPENAI_API_KEY", "sk-12345")]);
+        let found_med = detect_provider_env_keys(&medium);
+        assert_eq!(found_med[0].masked_preview, "sk••••");
+
+        let blank = map_env(&[("GEMINI_API_KEY", "   "), ("OPENAI_API_KEY", "")]);
+        assert!(detect_provider_env_keys(&blank).is_empty());
+    }
+
+    #[test]
+    fn is_allowed_provider_env_var_rejects_arbitrary_or_mismatched_vars() {
+        assert!(is_allowed_provider_env_var("gemini", "GEMINI_API_KEY"));
+        assert!(is_allowed_provider_env_var("gemini", "GOOGLE_API_KEY"));
+        assert!(is_allowed_provider_env_var(
+            "gemini",
+            "ESCUREL_EMBEDDING_GEMINI_API_KEY"
+        ));
+        assert!(is_allowed_provider_env_var("openai", "OPENAI_API_KEY"));
+        assert!(is_allowed_provider_env_var(
+            "openai",
+            "ESCUREL_EMBEDDING_OPENAI_API_KEY"
+        ));
+        assert!(is_allowed_provider_env_var(
+            "openrouter",
+            "OPENROUTER_API_KEY"
+        ));
+
+        assert!(!is_allowed_provider_env_var("gemini", "OPENAI_API_KEY"));
+        assert!(!is_allowed_provider_env_var("openai", "GEMINI_API_KEY"));
+        assert!(!is_allowed_provider_env_var("gemini", "PATH"));
+        assert!(!is_allowed_provider_env_var("openrouter", "HOME"));
+        assert!(!is_allowed_provider_env_var("zero", "GEMINI_API_KEY"));
     }
 }

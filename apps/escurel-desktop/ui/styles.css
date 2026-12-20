@@ -1582,6 +1582,9 @@ code {
 }
 
 .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   height: 28px;
   padding: 0 14px;
   border-radius: 5px;
@@ -1593,6 +1596,65 @@ code {
   font-weight: 580;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.seg-env-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success-dot);
+  flex-shrink: 0;
+}
+
+.env-proposal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.env-proposal.is-muted {
+  border-color: var(--line-strong);
+  background: var(--inset-bg);
+}
+
+.env-proposal.is-overridden {
+  border-color: var(--line-strong);
+  background: #FFFFFF;
+}
+
+.env-proposal-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.env-proposal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.env-proposal-title {
+  font-size: 12.5px;
+  font-weight: 640;
+  color: var(--ink);
+}
+
+.env-preview-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.env-proposal-note {
+  margin-top: 2px;
+  font-size: 11.7px;
+  color: var(--ink-muted);
 }
 
 .seg-btn:hover {

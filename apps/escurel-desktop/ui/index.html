@@ -589,15 +589,29 @@
                 <label>Provider</label>
                 <div class="segmented" role="radiogroup" aria-label="Embedding provider">
                   <button type="button" class="seg-btn active" data-provider="gemini" role="radio" aria-checked="true">
-                    Gemini
+                    <span>Gemini</span>
+                    <span class="seg-env-dot hidden" data-env-dot="gemini" title="API key found in environment" aria-hidden="true"></span>
                   </button>
                   <button type="button" class="seg-btn" data-provider="openai" role="radio" aria-checked="false">
-                    OpenAI
+                    <span>OpenAI</span>
+                    <span class="seg-env-dot hidden" data-env-dot="openai" title="API key found in environment" aria-hidden="true"></span>
                   </button>
                   <button type="button" class="seg-btn" data-provider="openrouter" role="radio" aria-checked="false">
-                    OpenRouter
+                    <span>OpenRouter</span>
+                    <span class="seg-env-dot hidden" data-env-dot="openrouter" title="API key found in environment" aria-hidden="true"></span>
                   </button>
                 </div>
+              </div>
+
+              <div id="embedding-env-banner" class="env-proposal hidden">
+                <div class="env-proposal-body">
+                  <div class="env-proposal-head">
+                    <span id="embedding-env-title" class="env-proposal-title"></span>
+                    <span id="embedding-env-preview" class="chip chip-teal env-preview-chip"></span>
+                  </div>
+                  <div id="embedding-env-note" class="env-proposal-note"></div>
+                </div>
+                <button id="embedding-env-action-btn" type="button" class="btn btn-sm"></button>
               </div>
 
               <div class="field">

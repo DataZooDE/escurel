@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::str::FromStr as _;
 
 use escurel_desktop_lib::cli_bridge::{
-    self, ClientTarget, DaemonStatus, DetectedClient, DetectedSyncFolder, ProcessEnv, TargetOs,
-    UpdateCheckResult, WorkspaceContentCounts,
+    self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedSyncFolder,
+    EnvLookup as _, ProcessEnv, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -26,6 +26,7 @@ struct AppSnapshot {
     status: Option<DaemonStatus>,
     detected_folders: Vec<DetectedSyncFolder>,
     detected_clients: Vec<DetectedClient>,
+    detected_env_keys: Vec<DetectedEnvKey>,
     content_counts: WorkspaceContentCounts,
     data_dir: Option<String>,
     default_root: Option<String>,
@@ -80,6 +81,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
             .as_deref()
             .map(|home| cli_bridge::detect_ai_clients_for(os, &ProcessEnv, home))
             .unwrap_or_default();
+        let detected_env_keys = cli_bridge::detect_provider_env_keys(&ProcessEnv);
 
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
             return AppSnapshot {
@@ -89,6 +91,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
                 status: None,
                 detected_folders,
                 detected_clients,
+                detected_env_keys,
                 content_counts: WorkspaceContentCounts::default(),
                 data_dir: fallback_data_dir,
                 default_root,
@@ -126,6 +129,7 @@ async fn get_snapshot(app: AppHandle) -> Result<AppSnapshot, String> {
             status,
             detected_folders,
             detected_clients,
+            detected_env_keys,
             content_counts,
             data_dir,
             default_root,
@@ -351,6 +355,7 @@ async fn save_api_key_and_set_embedding_cmd(
     model: Option<String>,
     api_key: Option<String>,
     api_key_file: Option<String>,
+    use_env_var: Option<String>,
     restart_daemon: bool,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -379,30 +384,57 @@ async fn save_api_key_and_set_embedding_cmd(
             sync_dirs.push(default_root);
         }
 
-        let trimmed_key = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-        let (key_path, saved_key_file) = if let Some(secret) = trimmed_key {
-            let data_dir = status
+        let resolve_data_dir = || -> Result<PathBuf, String> {
+            status
                 .as_ref()
                 .and_then(|st| st.data_dir.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
                 .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
-                .ok_or_else(|| {
-                    "cannot resolve OS app data directory for secret storage".to_owned()
-                })?;
+                .ok_or_else(|| "cannot resolve OS app data directory for secret storage".to_owned())
+        };
+
+        let trimmed_key = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_file = api_key_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let trimmed_env = use_env_var
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (key_path, saved_key_file, imported_env_var) = if let Some(secret) = trimmed_key {
+            let data_dir = resolve_data_dir()?;
             let saved =
                 cli_bridge::save_provider_api_key_file(&data_dir, &provider, secret, &sync_dirs)
                     .map_err(|e| e.message)?;
-            (Some(saved.clone()), Some(saved))
-        } else {
-            let existing = api_key_file
-                .as_deref()
-                .map(str::trim)
+            (Some(saved.clone()), Some(saved), None)
+        } else if let Some(raw_file) = trimmed_file {
+            (
+                Some(cli_bridge::expand_tilde(raw_file, &ProcessEnv)),
+                None,
+                None,
+            )
+        } else if let Some(env_var) = trimmed_env {
+            if !cli_bridge::is_allowed_provider_env_var(&provider, env_var) {
+                return Err(format!(
+                    "environment variable '{env_var}' is not allowed for provider '{provider}'"
+                ));
+            }
+            let secret = ProcessEnv
+                .get_env(env_var)
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv));
-            (existing, None)
+                .ok_or_else(|| format!("environment variable '{env_var}' is unset or empty"))?;
+            let data_dir = resolve_data_dir()?;
+            let saved =
+                cli_bridge::save_provider_api_key_file(&data_dir, &provider, &secret, &sync_dirs)
+                    .map_err(|e| e.message)?;
+            (Some(saved.clone()), Some(saved), Some(env_var.to_owned()))
+        } else {
+            (None, None, None)
         };
 
         let mut res =
@@ -425,6 +457,9 @@ async fn save_api_key_and_set_embedding_cmd(
                     "saved_key_file".to_owned(),
                     Value::String(saved.to_string_lossy().into_owned()),
                 );
+            }
+            if let Some(env_var) = imported_env_var {
+                obj.insert("imported_env_var".to_owned(), Value::String(env_var));
             }
         }
         Ok(res)

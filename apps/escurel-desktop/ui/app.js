@@ -124,6 +124,7 @@
     embeddingModel: "",
     embeddingKeyFile: "",
     embeddingKeyVisible: false,
+    embeddingUseEnv: true,
     embeddingDirty: false,
     embeddingStatus: null,
     doctorReport: null,
@@ -1230,6 +1231,11 @@
     }
   }
 
+  function getDetectedEnvKey(snap, provider) {
+    const list = snap?.detected_env_keys || [];
+    return list.find((k) => k.provider === provider) || null;
+  }
+
   function renderSearchView(snap) {
     const st = snap.status;
     const isHybrid = state.embeddingMode === "hybrid";
@@ -1247,12 +1253,58 @@
 
     const segBtns = document.querySelectorAll("#hybrid-config-panel .seg-btn");
     for (const btn of segBtns) {
-      const active = btn.dataset.provider === state.embeddingProvider;
+      const prov = btn.dataset.provider;
+      const active = prov === state.embeddingProvider;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", String(active));
+      const dot = btn.querySelector("[data-env-dot]");
+      if (dot) dot.classList.toggle("hidden", !getDetectedEnvKey(snap, prov));
     }
 
+    const detectedEnv = getDetectedEnvKey(snap, state.embeddingProvider);
     const keyInput = $("embedding-api-key-input");
+    const customKeyTyped = keyInput.value.trim().length > 0;
+    const overridden = customKeyTyped || Boolean(state.embeddingKeyFile);
+
+    const envBanner = $("embedding-env-banner");
+    const envTitle = $("embedding-env-title");
+    const envPreview = $("embedding-env-preview");
+    const envNote = $("embedding-env-note");
+    const envActionBtn = $("embedding-env-action-btn");
+
+    if (!detectedEnv) {
+      envBanner.classList.add("hidden");
+      keyInput.placeholder = "Paste API key (stored privately in OS app data)";
+    } else {
+      envBanner.classList.remove("hidden");
+      envPreview.textContent = detectedEnv.masked_preview;
+      if (overridden) {
+        envBanner.className = "env-proposal is-overridden";
+        envTitle.textContent = `Overriding ${detectedEnv.env_var}`;
+        envNote.textContent = customKeyTyped
+          ? "Using the custom API key typed below instead."
+          : "Using the selected key file instead.";
+        envActionBtn.textContent = `Use ${detectedEnv.env_var} instead`;
+        envActionBtn.className = "btn btn-sm";
+        keyInput.placeholder = "Paste API key (stored privately in OS app data)";
+      } else if (state.embeddingUseEnv) {
+        envBanner.className = "env-proposal";
+        envTitle.textContent = `Proposed: use ${detectedEnv.env_var} from environment`;
+        envNote.textContent =
+          "Imported privately as a 0600 key file in OS app data on save. Paste a key or choose a file below to override.";
+        envActionBtn.textContent = "Don't use";
+        envActionBtn.className = "btn btn-sm btn-ghost";
+        keyInput.placeholder = `Using ${detectedEnv.env_var} — paste a key here to override`;
+      } else {
+        envBanner.className = "env-proposal is-muted";
+        envTitle.textContent = `Found ${detectedEnv.env_var} in environment`;
+        envNote.textContent = "Not selected. Paste a key below or click to use it.";
+        envActionBtn.textContent = `Use ${detectedEnv.env_var}`;
+        envActionBtn.className = "btn btn-sm btn-primary";
+        keyInput.placeholder = "Paste API key (stored privately in OS app data)";
+      }
+    }
+
     keyInput.type = state.embeddingKeyVisible ? "text" : "password";
     const keyToggle = $("embedding-key-toggle-btn");
     keyToggle.textContent = state.embeddingKeyVisible ? "Hide" : "Show";
@@ -1650,6 +1702,13 @@
       renderSearchView(state.snapshot);
     });
     $("mode-card-hybrid").addEventListener("click", () => {
+      if (state.embeddingMode === "zero" && !state.embeddingDirty) {
+        const firstEnv = state.snapshot?.detected_env_keys?.[0];
+        if (firstEnv?.provider) {
+          state.embeddingProvider = firstEnv.provider;
+        }
+        state.embeddingUseEnv = true;
+      }
       state.embeddingMode = "hybrid";
       state.embeddingDirty = true;
       renderSearchView(state.snapshot);
@@ -1657,13 +1716,31 @@
     for (const btn of document.querySelectorAll("#hybrid-config-panel .seg-btn")) {
       btn.addEventListener("click", () => {
         state.embeddingProvider = btn.dataset.provider;
+        state.embeddingUseEnv = Boolean(
+          getDetectedEnvKey(state.snapshot, state.embeddingProvider)
+        );
         state.embeddingDirty = true;
         renderSearchView(state.snapshot);
       });
     }
+    $("embedding-env-action-btn").addEventListener("click", () => {
+      const detectedEnv = getDetectedEnvKey(state.snapshot, state.embeddingProvider);
+      if (!detectedEnv) return;
+      const keyInput = $("embedding-api-key-input");
+      const overridden = keyInput.value.trim().length > 0 || Boolean(state.embeddingKeyFile);
+      if (overridden) {
+        keyInput.value = "";
+        state.embeddingKeyFile = "";
+        state.embeddingUseEnv = true;
+      } else {
+        state.embeddingUseEnv = !state.embeddingUseEnv;
+      }
+      state.embeddingDirty = true;
+      renderSearchView(state.snapshot);
+    });
     $("embedding-api-key-input").addEventListener("input", () => {
       state.embeddingDirty = true;
-      $("embedding-dirty-chip").classList.remove("hidden");
+      renderSearchView(state.snapshot);
     });
     $("embedding-key-toggle-btn").addEventListener("click", () => {
       state.embeddingKeyVisible = !state.embeddingKeyVisible;
@@ -1699,6 +1776,12 @@
       const apiKey = apiKeyRaw || null;
       const apiKeyFile =
         provider === "zero" ? null : state.embeddingKeyFile || null;
+      const detectedEnv =
+        provider === "zero" ? null : getDetectedEnvKey(state.snapshot, provider);
+      const useEnvVar =
+        !apiKey && !apiKeyFile && state.embeddingUseEnv && detectedEnv
+          ? detectedEnv.env_var
+          : null;
 
       const res = await runAction(
         "Save search settings",
@@ -1708,6 +1791,7 @@
             model,
             apiKey,
             apiKeyFile,
+            useEnvVar,
             restartDaemon: true,
           }),
         { refreshAfter: true }
@@ -1716,9 +1800,10 @@
         state.embeddingDirty = false;
         $("embedding-api-key-input").value = "";
         state.embeddingKeyVisible = false;
+        const envNote = res.imported_env_var ? ` using ${res.imported_env_var}` : "";
         const msg = res.restarted
-          ? `Saved "${provider}" and restarted daemon.`
-          : `Saved "${provider}" search settings.`;
+          ? `Saved "${provider}"${envNote} and restarted daemon.`
+          : `Saved "${provider}"${envNote} search settings.`;
         state.embeddingStatus = { kind: "ok", text: msg };
         setToast("success", msg);
       } else {
