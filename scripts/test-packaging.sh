@@ -22,11 +22,106 @@ bad()  { fail=$((fail + 1)); echo "FAIL: $1" >&2; }
 note_skip() { skip=$((skip + 1)); echo "SKIP: $1"; }
 
 RELEASE_YML="$ROOT/.github/workflows/release.yml"
+CI_YML="$ROOT/.github/workflows/ci.yml"
 BREW_RB="$ROOT/deploy/homebrew/escurel.rb"
 BREW_CASK="$ROOT/deploy/homebrew/Casks/escurel.rb"
 SCOOP_JSON="$ROOT/deploy/scoop/escurel.json"
 WINGET_YAML="$ROOT/deploy/winget/DataZoo.Escurel.yaml"
 DEPLOY_DOC="$ROOT/docs/deploy/README.md"
+
+echo "=== 0. .github/workflows/ci.yml checks ==="
+if python3 - "$CI_YML" <<'PY'
+import sys, yaml
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    doc = yaml.safe_load(f)
+
+errors = []
+if not isinstance(doc, dict) or "jobs" not in doc:
+    sys.exit("ci.yml missing top-level jobs mapping")
+
+jobs = doc["jobs"]
+on_cfg = doc.get("on") if "on" in doc else doc.get(True, {})
+if not isinstance(on_cfg, dict):
+    errors.append("ci.yml missing valid `on` trigger mapping")
+else:
+    for trig in ("push", "pull_request"):
+        if "editors/vscode/**" not in (on_cfg.get(trig, {}) or {}).get("paths-ignore", []):
+            errors.append(f"ci.yml {trig}.paths-ignore must keep editors/vscode/**")
+
+if "concurrency" not in doc:
+    errors.append("ci.yml missing concurrency configuration")
+
+# Linux ci job must run test-mcpb.mjs and packaging/pypi/tests after test-packaging.sh
+ci_steps = (jobs.get("ci") or {}).get("steps", [])
+ci_runs = [s.get("run") or "" for s in ci_steps]
+pkg_idx = next((i for i, r in enumerate(ci_runs) if "scripts/test-packaging.sh" in r), None)
+mcpb_idx = next((i for i, r in enumerate(ci_runs) if "node scripts/test-mcpb.mjs" in r), None)
+pypi_idx = next((i for i, r in enumerate(ci_runs) if "packaging/pypi/tests" in r), None)
+if pkg_idx is None:
+    errors.append("ci job missing scripts/test-packaging.sh")
+if mcpb_idx is None:
+    errors.append("ci job missing node scripts/test-mcpb.mjs")
+elif pkg_idx is not None and mcpb_idx <= pkg_idx:
+    errors.append("ci job must run node scripts/test-mcpb.mjs after scripts/test-packaging.sh")
+if pypi_idx is None:
+    errors.append("ci job missing packaging/pypi/tests unittest run")
+elif pkg_idx is not None and pypi_idx <= pkg_idx:
+    errors.append("ci job must run packaging/pypi/tests after scripts/test-packaging.sh")
+
+# desktop-linux job
+dl = jobs.get("desktop-linux")
+if not isinstance(dl, dict):
+    errors.append("ci.yml missing desktop-linux job")
+else:
+    if dl.get("runs-on") != "ubuntu-latest":
+        errors.append(f"desktop-linux must run on ubuntu-latest, got {dl.get('runs-on')!r}")
+    dl_run = "\n".join(s.get("run") or "" for s in dl.get("steps", []))
+    for pkg in (
+        "libgtk-3-dev",
+        "libwebkit2gtk-4.1-dev",
+        "libayatana-appindicator3-dev",
+        "librsvg2-dev",
+        "patchelf",
+    ):
+        if pkg not in dl_run:
+            errors.append(f"desktop-linux missing apt dependency {pkg!r}")
+    for cmd in (
+        "cargo test --manifest-path apps/escurel-desktop/Cargo.toml",
+        "cargo build --manifest-path apps/escurel-desktop/Cargo.toml",
+        "env -u DISPLAY -u WAYLAND_DISPLAY ./apps/escurel-desktop/target/debug/escurel-desktop",
+    ):
+        if cmd not in dl_run:
+            errors.append(f"desktop-linux missing command {cmd!r}")
+
+# windows-solo-smoke job
+ws = jobs.get("windows-solo-smoke")
+if not isinstance(ws, dict):
+    errors.append("ci.yml missing windows-solo-smoke job")
+else:
+    if ws.get("runs-on") != "windows-latest":
+        errors.append(f"windows-solo-smoke must run on windows-latest, got {ws.get('runs-on')!r}")
+    ws_run = "\n".join(s.get("run") or "" for s in ws.get("steps", []))
+    for cmd in (
+        "node scripts/test-mcpb.mjs",
+        "packaging/pypi/tests",
+        "cargo test -p escurel-local",
+        "cargo test --manifest-path apps/escurel-desktop/Cargo.toml",
+    ):
+        if cmd not in ws_run:
+            errors.append(f"windows-solo-smoke missing command {cmd!r}")
+
+if errors:
+    for e in errors:
+        print("ERROR:", e, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  ok "ci.yml YAML, mcpb/pypi steps, desktop-linux, and windows-solo-smoke jobs"
+else
+  bad "ci.yml validation failed"
+fi
 
 echo "=== 1. .github/workflows/release.yml checks ==="
 if python3 - "$RELEASE_YML" <<'PY'
@@ -133,10 +228,47 @@ for required_cr in (
     if required_cr not in cr_run:
         errors.append(f"create-release job missing {required_cr!r}")
 
-# New Slice 6 jobs: mcpb, pypi, desktop, publish-pypi
-for extra_job in ("mcpb", "pypi", "desktop", "publish-pypi"):
+# New Slice 6 jobs: mcpb, pypi, desktop, publish-pypi, publish-taps
+for extra_job in ("mcpb", "pypi", "desktop", "publish-pypi", "publish-taps"):
     if extra_job not in jobs:
         errors.append(f"missing job: {extra_job}")
+
+# Multi-arch build matrix: linux-amd64, linux-arm64, windows-amd64, macos-arm64, macos-amd64
+build_matrix = ((build.get("strategy") or {}).get("matrix") or {}).get("include") or []
+build_targets = {row.get("target_name"): row for row in build_matrix}
+for expected_target, expected_os in (
+    ("linux-amd64", "ubuntu-latest"),
+    ("linux-arm64", "ubuntu-24.04-arm"),
+    ("windows-amd64", "windows-latest"),
+    ("macos-arm64", "macos-latest"),
+    ("macos-amd64", "macos-15-intel"),
+):
+    row = build_targets.get(expected_target)
+    if not row:
+        errors.append(f"build matrix missing target {expected_target!r}")
+    elif row.get("os") != expected_os:
+        errors.append(f"build matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
+
+if "publish-taps" in jobs:
+    pt = jobs["publish-taps"]
+    pt_needs = pt.get("needs", [])
+    if isinstance(pt_needs, str):
+        pt_needs = [pt_needs]
+    if "create-release" not in pt_needs:
+        errors.append(f"publish-taps.needs must include 'create-release', got: {pt_needs!r}")
+    if "secrets." in str(pt.get("if") or ""):
+        errors.append("publish-taps job-level `if` must not reference secrets directly (use step env gate)")
+    pt_text = str(pt)
+    for tok in (
+        "TAP_PUBLISH_TOKEN",
+        "DataZooDE/homebrew-tap",
+        "Formula/escurel.rb",
+        "Casks/escurel.rb",
+        "DataZooDE/scoop-bucket",
+        "bucket/escurel.json",
+    ):
+        if tok not in pt_text:
+            errors.append(f"publish-taps job missing {tok!r}")
 
 if "mcpb" in jobs:
     mcpb_run = "\n".join(s.get("run") or "" for s in jobs["mcpb"].get("steps", []))
@@ -164,7 +296,21 @@ if "publish-pypi" in jobs:
         errors.append("publish-pypi job missing pypa/gh-action-pypi-publish step")
 
 if "desktop" in jobs:
-    desktop_steps = jobs["desktop"].get("steps", [])
+    desktop_job = jobs["desktop"]
+    desktop_matrix = ((desktop_job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    desktop_targets = {row.get("target_name"): row for row in desktop_matrix}
+    for expected_target, expected_os in (
+        ("linux-amd64", "ubuntu-latest"),
+        ("macos-arm64", "macos-latest"),
+        ("macos-amd64", "macos-15-intel"),
+        ("windows-amd64", "windows-latest"),
+    ):
+        row = desktop_targets.get(expected_target)
+        if not row:
+            errors.append(f"desktop matrix missing target {expected_target!r}")
+        elif row.get("os") != expected_os:
+            errors.append(f"desktop matrix {expected_target!r} expected os={expected_os!r}, got {row.get('os')!r}")
+    desktop_steps = desktop_job.get("steps", [])
     desktop_run = "\n".join(s.get("run") or "" for s in desktop_steps)
     has_dl_cli = any(
         (s.get("uses", "").startswith("actions/download-artifact") and
@@ -173,6 +319,10 @@ if "desktop" in jobs:
     )
     if not has_dl_cli:
         errors.append("desktop job must download the matching build artifact from `build`")
+    if 'DMG="dist-desktop/escurel-${VERSION}-macos-arm64.dmg"' in desktop_run:
+        errors.append("desktop job must not hardcode macos-arm64.dmg; use ${TARGET_NAME}.dmg")
+    if "${TARGET_NAME}.dmg" not in desktop_run:
+        errors.append("desktop job must name macOS DMG with ${TARGET_NAME}.dmg")
     for tok in (
         "apps/escurel-desktop",
         "escurel-server",
@@ -244,7 +394,9 @@ required = [
     "keep_alive true",
     "log_path",
     "macos-arm64",
+    "macos-amd64",
     "linux-amd64",
+    "linux-arm64",
     "libduckdb",
     "packs",
     "libexec",
@@ -265,7 +417,7 @@ for tok in ("~/Escurel/personal/", "escurel doctor"):
         sys.exit(1)
 PY
   then
-    ok "deploy/homebrew/escurel.rb structure (service, macos-arm64, linux-amd64, libduckdb, packs, caveats)"
+    ok "deploy/homebrew/escurel.rb structure (service, macos-arm64/amd64, linux-amd64/arm64, libduckdb, packs, caveats)"
   else
     bad "deploy/homebrew/escurel.rb missing required structure"
   fi
@@ -291,8 +443,10 @@ import sys
 txt = open(sys.argv[1], encoding="utf-8").read()
 required = [
     'cask "escurel"',
-    "arch: :arm64",
-    "macos-arm64.dmg",
+    'arch arm: "arm64", intel: "amd64"',
+    "arm:",
+    "intel:",
+    "macos-#{arch}.dmg",
     'app "Escurel.app"',
     "binary ",
     "escurel-server",
@@ -305,7 +459,7 @@ if missing:
     sys.exit(1)
 PY
   then
-    ok "deploy/homebrew/Casks/escurel.rb structure (arm64 .dmg, Escurel.app, binaries, caveats)"
+    ok "deploy/homebrew/Casks/escurel.rb structure (multi-arch arm64/amd64 .dmg, Escurel.app, binaries, caveats)"
   else
     bad "deploy/homebrew/Casks/escurel.rb missing required structure"
   fi
@@ -585,6 +739,109 @@ PY
     fi
   else
     bad "render-package-manifests.sh failed on valid SHA256SUMS"
+  fi
+
+  # Also prove render-package-manifests.sh renders a FULL 5-target (8-asset) SHA256SUMS.
+  FULL_MANIFEST_OUT="$TMP_STAGE/full_manifests"
+  MAC_AMD64_ARCHIVE="$TMP_STAGE/escurel-${VER}-macos-amd64.tar.gz"
+  LIN_ARM64_ARCHIVE="$TMP_STAGE/escurel-${VER}-linux-arm64.tar.gz"
+  DMG_AMD64_ARCHIVE="$TMP_STAGE/escurel-${VER}-macos-amd64.dmg"
+  cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$MAC_AMD64_ARCHIVE"
+  cp "$TMP_STAGE/${STAGE_NAME}.tar.gz" "$LIN_ARM64_ARCHIVE"
+  printf 'fake-intel-dmg-bytes' > "$DMG_AMD64_ARCHIVE"
+  (
+    cd "$TMP_STAGE"
+    sha256sum \
+      "escurel-${VER}-macos-arm64.tar.gz" \
+      "escurel-${VER}-macos-amd64.tar.gz" \
+      "escurel-${VER}-linux-amd64.tar.gz" \
+      "escurel-${VER}-linux-arm64.tar.gz" \
+      "escurel-${VER}-windows-amd64.zip" \
+      "escurel-${VER}-macos-arm64.dmg" \
+      "escurel-${VER}-macos-amd64.dmg" \
+      "escurel-${VER}-windows-amd64.msi" > FULL_SHA256SUMS
+  )
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/FULL_SHA256SUMS" --out-dir "$FULL_MANIFEST_OUT"; then
+    ok "render-package-manifests.sh generated full 5-target manifests"
+    if python3 - "$FULL_MANIFEST_OUT/escurel.rb" "$FULL_MANIFEST_OUT/Casks/escurel.rb" "$TMP_STAGE/FULL_SHA256SUMS" "$VER" <<'PY'
+import sys
+
+rb_path, cask_path, sums_path, ver = sys.argv[1:5]
+rb = open(rb_path, encoding="utf-8").read()
+cask = open(cask_path, encoding="utf-8").read()
+zero_hash = "0" * 64
+if zero_hash in rb or zero_hash in cask:
+    sys.exit("full rendered formula/cask still contains 0000...0 placeholder")
+
+sums = {}
+for line in open(sums_path, encoding="utf-8"):
+    digest, name = line.strip().split(None, 1)
+    sums[name] = digest
+
+for asset in (
+    f"escurel-{ver}-macos-arm64.tar.gz",
+    f"escurel-{ver}-macos-amd64.tar.gz",
+    f"escurel-{ver}-linux-amd64.tar.gz",
+    f"escurel-{ver}-linux-arm64.tar.gz",
+):
+    if sums[asset] not in rb:
+        sys.exit(f"full formula missing sha256 for {asset}")
+    if asset.replace(f"escurel-{ver}-", "") not in rb:
+        sys.exit(f"full formula missing asset {asset}")
+
+for arch_key, asset in (
+    ("arm:", f"escurel-{ver}-macos-arm64.dmg"),
+    ("intel:", f"escurel-{ver}-macos-amd64.dmg"),
+):
+    if arch_key not in cask or sums[asset] not in cask:
+        sys.exit(f"full cask missing {arch_key} digest for {asset}")
+PY
+    then
+      ok "full 5-target rendered formula and cask contain all real SHA-256 hashes and zero placeholders"
+    else
+      bad "full 5-target rendered formula/cask validation failed"
+    fi
+    if command -v ruby >/dev/null 2>&1; then
+      if ruby -c "$FULL_MANIFEST_OUT/escurel.rb" >/dev/null 2>&1 && ruby -c "$FULL_MANIFEST_OUT/Casks/escurel.rb" >/dev/null 2>&1; then
+        ok "ruby -c full 5-target escurel.rb and Casks/escurel.rb"
+      else
+        bad "ruby -c failed on full 5-target formula or cask"
+      fi
+    else
+      note_skip "ruby not installed (skipped ruby -c on full 5-target formula/cask)"
+    fi
+  else
+    bad "render-package-manifests.sh failed on full 5-target SHA256SUMS"
+  fi
+
+  # Minimal 5-asset fixture must omit optional macos-amd64 / linux-arm64 blocks cleanly.
+  if python3 - "$MANIFEST_OUT/escurel.rb" "$MANIFEST_OUT/Casks/escurel.rb" <<'PY'
+import sys
+rb = open(sys.argv[1], encoding="utf-8").read()
+cask = open(sys.argv[2], encoding="utf-8").read()
+for omitted in ("macos-amd64.tar.gz", "linux-arm64.tar.gz"):
+    if omitted in rb:
+        sys.exit(f"minimal rendered formula must omit absent optional asset {omitted}")
+if "intel:" in cask or "macos-#{arch}.dmg" in cask:
+    sys.exit("minimal rendered cask must be arm64-only when macos-amd64.dmg is absent")
+if "macos-arm64.dmg" not in cask:
+    sys.exit("minimal rendered cask must target macos-arm64.dmg")
+PY
+  then
+    ok "minimal 3-target render cleanly omits absent optional arch blocks"
+  else
+    bad "minimal 3-target render did not omit absent optional arch blocks"
+  fi
+
+  # Also prove render-package-manifests.sh rejects zero placeholder hashes on optional assets.
+  {
+    cat "$TMP_STAGE/SHA256SUMS"
+    echo "0000000000000000000000000000000000000000000000000000000000000000  escurel-${VER}-linux-arm64.tar.gz"
+  } > "$TMP_STAGE/BAD_OPTIONAL_SHA256SUMS"
+  if bash "$RENDER_SCRIPT" --version "$VER" --checksums "$TMP_STAGE/BAD_OPTIONAL_SHA256SUMS" --out-dir "$TMP_STAGE/bad_opt_manifests" >/dev/null 2>&1; then
+    bad "render-package-manifests.sh must reject 0000...0 hashes on optional assets"
+  else
+    ok "render-package-manifests.sh rejects 0000...0 hashes on optional assets"
   fi
 
   # Also prove render-package-manifests.sh rejects zero placeholder hashes in SHA256SUMS.

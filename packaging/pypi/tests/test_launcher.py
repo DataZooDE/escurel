@@ -152,8 +152,13 @@ class TestPlatformAndCacheResolution(unittest.TestCase):
         from escurel_launcher import resolve_platform
 
         self.assertEqual(resolve_platform("Darwin", "arm64"), ("macos-arm64", "tar.gz", "escurel"))
+        self.assertEqual(resolve_platform("Darwin", "aarch64"), ("macos-arm64", "tar.gz", "escurel"))
+        self.assertEqual(resolve_platform("Darwin", "x86_64"), ("macos-amd64", "tar.gz", "escurel"))
+        self.assertEqual(resolve_platform("Darwin", "amd64"), ("macos-amd64", "tar.gz", "escurel"))
         self.assertEqual(resolve_platform("Linux", "x86_64"), ("linux-amd64", "tar.gz", "escurel"))
         self.assertEqual(resolve_platform("Linux", "amd64"), ("linux-amd64", "tar.gz", "escurel"))
+        self.assertEqual(resolve_platform("Linux", "aarch64"), ("linux-arm64", "tar.gz", "escurel"))
+        self.assertEqual(resolve_platform("Linux", "arm64"), ("linux-arm64", "tar.gz", "escurel"))
         self.assertEqual(resolve_platform("Windows", "AMD64"), ("windows-amd64", "zip", "escurel.exe"))
         self.assertEqual(resolve_platform("Windows", "x86_64"), ("windows-amd64", "zip", "escurel.exe"))
 
@@ -161,17 +166,22 @@ class TestPlatformAndCacheResolution(unittest.TestCase):
         from escurel_launcher import LauncherError, resolve_platform
 
         for system, machine in (
-            ("Darwin", "x86_64"),
-            ("Linux", "aarch64"),
+            ("Linux", "riscv64"),
+            ("Windows", "ARM64"),
             ("FreeBSD", "amd64"),
         ):
             with self.subTest(system=system, machine=machine):
                 with self.assertRaises(LauncherError) as ctx:
                     resolve_platform(system, machine)
                 msg = str(ctx.exception)
-                self.assertIn("macos-arm64", msg)
-                self.assertIn("linux-amd64", msg)
-                self.assertIn("windows-amd64", msg)
+                for target in (
+                    "macos-arm64",
+                    "macos-amd64",
+                    "linux-amd64",
+                    "linux-arm64",
+                    "windows-amd64",
+                ):
+                    self.assertIn(target, msg)
 
     def test_resolve_cache_dir_all_os_conventions(self) -> None:
         from escurel_launcher import resolve_cache_dir
@@ -263,7 +273,7 @@ class TestLauncherEndToEnd(unittest.TestCase):
         rel_dir = server_root / ("latest/download" if latest else f"download/v{version}")
         rel_dir.mkdir(parents=True, exist_ok=True)
         archive_path = rel_dir / asset
-        lib_name = "libduckdb.dylib" if target == "macos-arm64" else "libduckdb.so"
+        lib_name = "libduckdb.dylib" if target.startswith("macos-") else "libduckdb.so"
         raw = _build_tar_gz(archive_path, version, target, marker=marker, lib_name=lib_name)
         digest = hashlib.sha256(raw).hexdigest()
         if tamper_archive:
@@ -358,6 +368,45 @@ class TestLauncherEndToEnd(unittest.TestCase):
                 self.assertEqual(res3.returncode, 0, f"stderr={res3.stderr}")
                 self.assertEqual(res3.stdout, "v2-new|--version\n")
                 self.assertEqual(srv.hits, [])
+
+    def test_default_resolves_latest_not_package_version(self) -> None:
+        pkg_ver = tomllib.loads((PYPI_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        remote_ver = "2099.01.15"
+        self.assertNotEqual(pkg_ver, remote_ver)
+
+        for label, extra_env in (
+            ("unset", {}),
+            ("empty", {"ESCUREL_VERSION": ""}),
+            ("explicit-latest", {"ESCUREL_VERSION": "latest"}),
+            ("uppercase-latest", {"ESCUREL_VERSION": " LATEST "}),
+        ):
+            with self.subTest(mode=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                server_root = tmp_path / "server"
+                xdg_data = tmp_path / "xdg-data"
+                self._prepare_mock_release(server_root, version=remote_ver, latest=True, marker=f"latest-{label}")
+
+                with _MockReleaseServer(server_root) as srv:
+                    env = {
+                        "HOME": str(tmp_path / "home"),
+                        "XDG_DATA_HOME": str(xdg_data),
+                        "ESCUREL_RELEASE_BASE_URL": srv.base_url,
+                        **extra_env,
+                    }
+                    res = self._run_launcher(["--version"], env)
+                    self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+                    self.assertEqual(res.stdout, f"latest-{label}|--version\n")
+                    self.assertTrue(
+                        any(p == "/latest/download/SHA256SUMS" for p in srv.hits),
+                        f"expected /latest/download/SHA256SUMS hit, got {srv.hits}",
+                    )
+                    self.assertFalse(
+                        any(f"/download/v{pkg_ver}/" in p for p in srv.hits),
+                        f"must not fall back to hardcoded package version {pkg_ver}: {srv.hits}",
+                    )
+                    bin_dir = resolve_cache_dir(platform.system(), env, home=tmp_path / "home")
+                    self.assertTrue((bin_dir / remote_ver / "escurel").is_file())
+                    self.assertTrue((bin_dir / "current").exists())
 
     def test_pinned_version_uses_tag_download_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
