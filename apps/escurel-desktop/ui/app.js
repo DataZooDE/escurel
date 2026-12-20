@@ -1,24 +1,68 @@
 (function () {
   "use strict";
 
-  const invoke = window.__TAURI__?.core?.invoke;
-  const listen = window.__TAURI__?.event?.listen;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
+  const POLL_INTERVAL_MS = 10000;
+  const MAX_ACTIVITY_ITEMS = 15;
+
+  const VIEW_META = {
+    overview: { title: "Overview", subtitle: null },
+    ingest: { title: "Ingest", subtitle: "Add documents and folders to your knowledge base" },
+    clients: { title: "AI Clients", subtitle: "One-click MCP setup for local assistants" },
+    search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
+    health: { title: "Backups & Health", subtitle: "Diagnostics, recovery archives, and conflict checks" },
+    settings: { title: "Settings", subtitle: "Startup, storage paths, updates, and maintenance" },
+  };
+
+  const VIEW_SHORTCUTS = ["overview", "ingest", "clients", "search", "health"];
 
   const CLIENTS = [
-    { id: "claude-desktop", name: "Claude Desktop", desc: "Updates claude_desktop_config.json" },
-    { id: "claude-code", name: "Claude Code", desc: "Registers user-scoped MCP entry" },
-    { id: "codex", name: "Codex", desc: "Wires Codex CLI MCP configuration" },
-    { id: "vscode", name: "VS Code", desc: "Installs embedded .vsix & settings" },
+    {
+      id: "claude-desktop",
+      name: "Claude Desktop",
+      desc: "Updates claude_desktop_config.json",
+    },
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      desc: "Registers user-scoped MCP server",
+    },
+    {
+      id: "codex",
+      name: "Codex",
+      desc: "Wires Codex CLI MCP configuration",
+    },
+    {
+      id: "vscode",
+      name: "VS Code",
+      desc: "Installs extension and MCP settings",
+    },
   ];
 
-  const EMBEDDING_HINTS = {
-    zero: 'Offline mode (<code>zero</code>) requires no API key and keeps all indexing local.',
-    gemini:
-      'Set <code>GEMINI_API_KEY</code> in your shell / launch environment before restarting the daemon. Keys are never written to <code>~/Escurel/</code>.',
-    openai:
-      'Set <code>OPENAI_API_KEY</code> in your shell / launch environment before restarting the daemon. Keys are never written to <code>~/Escurel/</code>.',
-    openrouter:
-      'Set <code>OPENROUTER_API_KEY</code> in your shell / launch environment before restarting the daemon. Keys are never written to <code>~/Escurel/</code>.',
+  const PROVIDER_MODEL_PLACEHOLDERS = {
+    gemini: "text-embedding-004 (default)",
+    openai: "text-embedding-3-small (default)",
+    openrouter: "openai/text-embedding-3-small (default)",
+  };
+
+  const PROVIDER_LABELS = {
+    local: "Local",
+    local_folder: "Local",
+    onedrive: "OneDrive",
+    google_drive: "Google Drive",
+    gdrive: "Google Drive",
+    icloud: "iCloud",
+    dropbox: "Dropbox",
+    obsidian: "Obsidian",
+  };
+
+  const DOCTOR_CHECK_TITLES = {
+    config: "Workspace Configuration",
+    listen: "Loopback Listener",
+    token: "Local Access Token",
+    binary: "CLI & Server Binary",
+    daemon: "Background Daemon",
   };
 
   const STARTER_PROMPTS = [
@@ -27,23 +71,208 @@
     "Ingest this PDF into my personal workspace and summarize it.",
   ];
 
-  const PROVIDER_LABELS = {
-    local: "Local",
-    onedrive: "OneDrive",
-    google_drive: "Google Drive",
-    icloud: "iCloud Drive",
-    dropbox: "Dropbox",
-    obsidian: "Obsidian",
-  };
-
-  function formatRetrievalMode(mode) {
-    if (mode === "hybrid") return "Semantic + keyword search";
-    if (mode === "fts_only") return "Offline keyword search";
-    return mode || "";
+  // Clean IPC abstraction: checks window.__ESCUREL_MOCK_TAURI__ when window.__TAURI__ is absent.
+  function tauriInvoke(cmd, args) {
+    const fn =
+      window.__TAURI__?.core?.invoke ||
+      window.__ESCUREL_MOCK_TAURI__?.invoke ||
+      null;
+    if (!fn) {
+      return Promise.reject(new Error(`Tauri IPC unavailable for "${cmd}"`));
+    }
+    return fn(cmd, args);
   }
 
-  function formatProviderLabel(provider) {
-    return PROVIDER_LABELS[provider] || provider;
+  function tauriListen(event, cb) {
+    const fn =
+      window.__TAURI__?.event?.listen ||
+      window.__ESCUREL_MOCK_TAURI__?.listen ||
+      null;
+    if (!fn) return Promise.resolve(() => {});
+    return fn(event, cb);
+  }
+
+  function hasIpc() {
+    return Boolean(
+      window.__TAURI__?.core?.invoke || window.__ESCUREL_MOCK_TAURI__?.invoke
+    );
+  }
+
+  const state = {
+    snapshot: null,
+    activeView: "overview",
+    wizardStep: 1,
+    wizardInitializing: false,
+    selectedOption: { kind: "default" },
+    customFolder: "",
+    workspaceName: "personal",
+    packName: "personal-kb",
+    addWsOpen: false,
+    addWsPack: "personal-kb",
+    addWsPickedDir: "",
+    busy: false,
+    refreshing: false,
+    toast: null,
+    clientResults: {},
+    ingestStatus: null,
+    ingestActivity: [],
+    embeddingMode: "zero",
+    embeddingProvider: "gemini",
+    embeddingModel: "",
+    embeddingKeyFile: "",
+    embeddingKeyVisible: false,
+    embeddingDirty: false,
+    embeddingStatus: null,
+    doctorReport: null,
+    doctorRaw: null,
+    lastBackup: null,
+    backupRaw: null,
+    pendingRestorePath: null,
+    uninstallPreview: null,
+    updateStatus: null,
+    pollTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // =========================================================
+  // Safe DOM & SVG Builders (zero innerHTML usage)
+  // =========================================================
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value == null || value === false) continue;
+        if (key === "class") {
+          node.className = value;
+        } else if (key === "text") {
+          node.textContent = String(value);
+        } else if (key === "disabled" || key === "checked" || key === "selected") {
+          node[key] = Boolean(value);
+        } else if (key.startsWith("on") && typeof value === "function") {
+          node.addEventListener(key.slice(2).toLowerCase(), value);
+        } else {
+          node.setAttribute(key, value === true ? "" : String(value));
+        }
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (child == null || child === false) continue;
+        if (typeof child === "string" || typeof child === "number") {
+          node.appendChild(document.createTextNode(String(child)));
+        } else {
+          node.appendChild(child);
+        }
+      }
+    }
+    return node;
+  }
+
+  function svgEl(tag, attrs, children) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v != null) node.setAttribute(k, String(v));
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (child) node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function makeIcon(kind, size = 14) {
+    const base = {
+      width: size,
+      height: size,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 2,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    };
+    if (kind === "check") {
+      return svgEl("svg", base, [svgEl("path", { d: "m5 12 5 5L20 7" })]);
+    }
+    if (kind === "alert") {
+      return svgEl("svg", base, [
+        svgEl("path", { d: "M12 8v5" }),
+        svgEl("path", { d: "M12 17h.01" }),
+      ]);
+    }
+    if (kind === "x") {
+      return svgEl("svg", base, [
+        svgEl("path", { d: "M18 6 6 18" }),
+        svgEl("path", { d: "m6 6 12 12" }),
+      ]);
+    }
+    if (kind === "copy") {
+      return svgEl("svg", { ...base, "stroke-width": 1.75 }, [
+        svgEl("rect", { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
+        svgEl("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }),
+      ]);
+    }
+    return svgEl("svg", base, []);
+  }
+
+  function makeClientMark(clientId, size = 18) {
+    const base = {
+      width: size,
+      height: size,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 1.75,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    };
+    if (clientId === "claude-desktop") {
+      return svgEl("svg", base, [
+        svgEl("rect", { x: 3, y: 4, width: 18, height: 13, rx: 2 }),
+        svgEl("path", { d: "M8 21h8" }),
+        svgEl("path", { d: "M12 17v4" }),
+        svgEl("path", { d: "m12 8 1 2.5L15.5 11 13 12l-1 2.5L11 12l-2.5-1L11 10.5z" }),
+      ]);
+    }
+    if (clientId === "claude-code") {
+      return svgEl("svg", base, [
+        svgEl("rect", { x: 3, y: 4, width: 18, height: 16, rx: 2.5 }),
+        svgEl("path", { d: "m8 10 3 2.5L8 15" }),
+        svgEl("path", { d: "M13.5 15H16.5" }),
+      ]);
+    }
+    if (clientId === "codex") {
+      return svgEl("svg", base, [
+        svgEl("path", { d: "M12 3 20 7.5v9L12 21 4 16.5v-9z" }),
+        svgEl("path", { d: "m9.5 10-2 2 2 2" }),
+        svgEl("path", { d: "m14.5 10 2 2-2 2" }),
+      ]);
+    }
+    return svgEl("svg", base, [
+      svgEl("path", { d: "m16.5 3.5-9.5 8.5 9.5 8.5 4-2V5.5z" }),
+      svgEl("path", { d: "M3.5 8.5 10 12l-6.5 3.5" }),
+    ]);
+  }
+
+  // =========================================================
+  // Formatting & Helpers
+  // =========================================================
+  function formatRetrievalMode(mode) {
+    if (mode === "hybrid") return "Hybrid semantic";
+    if (mode === "fts_only") return "Offline keyword";
+    return "Offline keyword";
+  }
+
+  function revealButtonLabel(os) {
+    if (os === "windows") return "Show in Explorer";
+    if (os === "linux") return "Show in Files";
+    return "Reveal in Finder";
   }
 
   function osExamplePath(platformOs) {
@@ -52,172 +281,240 @@
     return "/home/you/Escurel/personal";
   }
 
-  const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
-
-  const POLL_INTERVAL_MS = 10000;
-
-  const state = {
-    snapshot: null,
-    wizardStep: 1,
-    wizardInitializing: false,
-    selectedOption: { kind: "default" },
-    customFolder: "",
-    workspaceName: "personal",
-    packName: "personal-kb",
-    addWsOpen: false,
-    busy: false,
-    toast: null,
-    outputSummary: null,
-    outputText: null,
-    clientResults: {},
-    ingestStatus: null,
-    embeddingStatus: null,
-    embeddingDirty: false,
-    updateStatus: null,
-    pollTimer: null,
-  };
-
-  function computeDisplayFolder(snap) {
-    const custom = state.customFolder.trim();
-    if (custom) return custom;
-    const ws = state.workspaceName || "personal";
-    if (state.selectedOption.kind === "obsidian") {
-      return state.selectedOption.path;
-    }
-    if (state.selectedOption.kind === "cloud") {
-      return `${state.selectedOption.root}/Escurel/${ws}`;
-    }
-    return snap?.default_root ? `${snap.default_root}/${ws}` : `~/Escurel/${ws}`;
+  function basenameOf(path) {
+    if (!path) return "";
+    const parts = String(path).replace(/[\\/]+$/, "").split(/[\\/]/);
+    return parts[parts.length - 1] || path;
   }
 
-  function computeSelectedSyncDir(snap) {
-    const custom = state.customFolder.trim();
-    if (custom) return custom;
-    const ws = state.workspaceName || "personal";
-    if (state.selectedOption.kind === "default") {
-      return null;
+  function formatSyncBadge(ws) {
+    if (!ws) return "Local";
+    const kind = String(ws.sync_kind || "").toLowerCase();
+    if (kind && PROVIDER_LABELS[kind]) return PROVIDER_LABELS[kind];
+    const p = String(ws.sync_path || "").toLowerCase();
+    if (p.includes("onedrive")) return "OneDrive";
+    if (p.includes("google drive") || p.includes("googledrive") || p.includes("my drive")) {
+      return "Google Drive";
     }
-    if (state.selectedOption.kind === "obsidian") {
-      return state.selectedOption.path;
+    if (p.includes("icloud") || p.includes("mobile documents")) return "iCloud";
+    if (p.includes("dropbox")) return "Dropbox";
+    if (p.includes("obsidian")) return "Obsidian";
+    return "Local";
+  }
+
+  function getActiveWorkspace(snap) {
+    const st = snap?.status;
+    const list = st?.workspaces || [];
+    if (!list.length) return null;
+    return (
+      list.find((w) => w.name === st.active_workspace) ||
+      list.find((w) => w.is_default) ||
+      list[0]
+    );
+  }
+
+  function isHealthDegraded(snap) {
+    const st = snap?.status;
+    if (st && st.sync_conflict_count > 0) return true;
+    if (state.doctorReport) {
+      if (state.doctorReport.ok === false) return true;
+      const checks = Array.isArray(state.doctorReport.checks) ? state.doctorReport.checks : [];
+      if (checks.some((c) => c?.ok === false || c?.detail?.embedding_degraded === true)) {
+        return true;
+      }
     }
-    if (state.selectedOption.kind === "cloud") {
-      return `${state.selectedOption.root}/Escurel/${ws}`;
+    return false;
+  }
+
+  function getClientDetection(snap, clientId) {
+    const list = snap?.detected_clients;
+    if (Array.isArray(list)) {
+      const found = list.find((c) => c.id === clientId);
+      if (found) return found;
     }
     return null;
   }
 
-  function updateWizardSummary() {
-    const pathEl = $("wizard-summary-path");
-    const wsEl = $("wizard-summary-ws");
-    const packEl = $("wizard-summary-pack");
-    if (wsEl) wsEl.textContent = state.workspaceName || "personal";
-    if (packEl) packEl.textContent = state.packName;
-    if (pathEl) pathEl.textContent = computeDisplayFolder(state.snapshot);
+  function getConnectedClientCount(snap) {
+    let count = 0;
+    for (const c of CLIENTS) {
+      const detected = getClientDetection(snap, c.id);
+      const session = state.clientResults[c.id];
+      if (detected?.connected || session?.kind === "ok") {
+        count += 1;
+      }
+    }
+    return count;
   }
 
-  const $ = (id) => document.getElementById(id);
+  function formatCheckTitle(name) {
+    if (!name) return "Check";
+    if (DOCTOR_CHECK_TITLES[name]) return DOCTOR_CHECK_TITLES[name];
+    if (name.startsWith("workspace:")) {
+      return `Workspace: ${name.slice("workspace:".length)}`;
+    }
+    return name.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
 
+  function summarizeCheckDetail(check) {
+    const d = check?.detail;
+    if (d == null) return { detailText: "", fixHint: check?.fix_hint || "" };
+    if (typeof d === "string") return { detailText: d, fixHint: check?.fix_hint || "" };
+    if (typeof d === "object") {
+      const parts = [];
+      if (d.workspace_dir) parts.push(d.workspace_dir);
+      if (d.sync_kind) parts.push(`sync: ${d.sync_kind}`);
+      if (d.sync_dir_exists === false) parts.push("sync folder missing");
+      if (d.embedding_degraded === true) parts.push("embeddings degraded");
+      if (d.sync_error) parts.push(String(d.sync_error));
+      return {
+        detailText: parts.join(" · "),
+        fixHint: d.fix_hint || check?.fix_hint || "",
+      };
+    }
+    return { detailText: String(d), fixHint: check?.fix_hint || "" };
+  }
+
+  function formatIngestResult(res) {
+    if (res && typeof res === "object") {
+      if (typeof res.indexed === "number") {
+        const skipped = typeof res.skipped === "number" ? res.skipped : 0;
+        const failed = typeof res.failed === "number" ? res.failed : 0;
+        const parts = [`Indexed ${res.indexed}`];
+        if (skipped > 0) parts.push(`${skipped} skipped`);
+        if (failed > 0) parts.push(`${failed} failed`);
+        return {
+          kind: failed > 0 ? "err" : "ok",
+          indexed: res.indexed,
+          skipped,
+          failed,
+          text: parts.join(" · "),
+        };
+      }
+      if (typeof res.ingested === "number") {
+        const failed = typeof res.failed === "number" ? res.failed : 0;
+        return {
+          kind: failed > 0 ? "err" : "ok",
+          indexed: res.ingested,
+          skipped: 0,
+          failed,
+          text: failed > 0 ? `Indexed ${res.ingested} · ${failed} failed` : `Indexed ${res.ingested}`,
+        };
+      }
+      if (typeof res.count === "number") {
+        return {
+          kind: "ok",
+          indexed: res.count,
+          skipped: 0,
+          failed: 0,
+          text: `Indexed ${res.count}`,
+        };
+      }
+      if (typeof res.page_id === "string" || typeof res.id === "string") {
+        return { kind: "ok", indexed: 1, skipped: 0, failed: 0, text: "Indexed 1" };
+      }
+    }
+    return { kind: "ok", indexed: 0, skipped: 0, failed: 0, text: "Ingest completed" };
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = el("textarea", { class: "sr-copy-buffer", "aria-hidden": "true" });
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+
+  // =========================================================
+  // Toast & Notifications
+  // =========================================================
   function setToast(kind, message) {
     state.toast = message ? { kind, message } : null;
-    renderBanner();
+    renderToasts();
   }
 
-  function summarizePayload(label, payload) {
-    if (typeof payload === "string") return `${label}: ${payload}`;
-    if (!payload || typeof payload !== "object") return `${label} completed.`;
-    if (label.startsWith("escurel connect")) {
-      if (payload.restart_required) {
-        return payload.next_steps?.[0] || "Connected! Quit and reopen Claude Desktop so it loads Escurel.";
-      }
-      return "Client connected.";
+  function renderToasts() {
+    const slots = [$("toast-slot"), $("ob-toast-slot")];
+    for (const slot of slots) {
+      if (!slot) continue;
+      slot.replaceChildren();
+      if (!state.toast) continue;
+      const toast = el("div", { class: `toast toast-${state.toast.kind}`, role: "status" }, [
+        el("span", { text: state.toast.message }),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "toast-close",
+            "aria-label": "Dismiss notification",
+            onClick: () => setToast(null, null),
+          },
+          [makeIcon("x", 13)]
+        ),
+      ]);
+      slot.appendChild(toast);
     }
-    if (label.startsWith("escurel doctor")) {
-      return payload.ok === false
-        ? "Health check found items needing attention."
-        : "Health check passed — your local setup looks good.";
-    }
-    if (label.startsWith("escurel backup")) {
-      return payload.archive
-        ? `Backup saved to ${payload.archive}`
-        : "Workspace backup created.";
-    }
-    if (label.startsWith("escurel ingest")) {
-      return formatIngestResult(payload).text;
-    }
-    if (label.startsWith("escurel embedding set")) {
-      const notes = [];
-      if (payload.restart_required) notes.push("Restart the daemon to apply changes.");
-      if (payload.confirm_reembed_needed) notes.push("Confirm re-embedding may be required before restarting.");
-      return `Saved embedding provider "${payload.provider || "updated"}".${notes.length ? " " + notes.join(" ") : ""}`;
-    }
-    return `${label} completed.`;
   }
 
-  function setOutput(label, payload, summaryOverride = null) {
-    if (payload == null) {
-      state.outputSummary = null;
-      state.outputText = null;
+  // =========================================================
+  // Navigation & Actions
+  // =========================================================
+  function setView(viewId) {
+    if (!VIEW_META[viewId]) return;
+    state.activeView = viewId;
+    state.toast = null;
+    render();
+    const body = $("view-body");
+    if (body) body.scrollTop = 0;
+  }
+
+  function syncEmbeddingStateFromSnapshot(snap) {
+    if (state.embeddingDirty || !snap?.status) return;
+    const provider = snap.status.embedding_provider || (snap.status.retrieval_mode === "hybrid" ? "gemini" : "zero");
+    if (provider === "zero" || !provider) {
+      state.embeddingMode = "zero";
+    } else if (provider === "gemini" || provider === "openai" || provider === "openrouter") {
+      state.embeddingMode = "hybrid";
+      state.embeddingProvider = provider;
     } else {
-      const body = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
-      state.outputSummary = summaryOverride || summarizePayload(label, payload);
-      state.outputText = `# ${label}\n${body}`;
+      state.embeddingMode = "hybrid";
     }
-    const box = $("output-box");
-    const summaryEl = $("output-summary");
-    const detailsEl = $("output-details");
-    const panel = $("output-panel");
-    if (!panel) return;
-    if (state.outputText) {
-      if (box) box.classList.remove("hidden");
-      if (summaryEl) summaryEl.textContent = state.outputSummary || "";
-      if (detailsEl) detailsEl.open = false;
-      panel.textContent = state.outputText;
-      panel.classList.remove("hidden");
-    } else {
-      if (box) box.classList.add("hidden");
-      panel.classList.add("hidden");
-    }
-  }
-
-  function renderBanner() {
-    const el = $("banner-slot");
-    if (!el) return;
-    el.innerHTML = "";
-    if (!state.toast) return;
-    const div = document.createElement("div");
-    div.className = `banner banner-${state.toast.kind}`;
-    div.textContent = state.toast.message;
-    el.appendChild(div);
   }
 
   async function refresh() {
-    if (!invoke) return;
+    if (!hasIpc()) return;
+    state.refreshing = true;
+    renderTopbar(state.snapshot);
     try {
-      state.snapshot = await invoke("get_snapshot");
+      const snap = await tauriInvoke("get_snapshot");
+      state.snapshot = snap;
+      syncEmbeddingStateFromSnapshot(snap);
       render();
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${err}`);
+    } finally {
+      state.refreshing = false;
+      renderTopbar(state.snapshot);
     }
   }
 
-  async function runAction(label, fn, { showOutput = false, refreshAfter = true } = {}) {
-    if (state.busy || !invoke) return null;
+  async function runAction(label, fn, { refreshAfter = true } = {}) {
+    if (state.busy || !hasIpc()) return null;
     state.busy = true;
     render();
     try {
       const result = await fn();
-      if (showOutput) {
-        setOutput(label, result);
-      }
       if (refreshAfter) {
         await refresh();
       }
       return result;
     } catch (err) {
       setToast("danger", `${label} failed: ${err}`);
-      if (showOutput) {
-        setOutput(`${label} (error)`, String(err), `${label} failed — expand Technical details for more info.`);
-      }
       return null;
     } finally {
       state.busy = false;
@@ -225,194 +522,283 @@
     }
   }
 
+  async function revealPath(path) {
+    if (!path) return;
+    try {
+      await tauriInvoke("reveal_path_cmd", { path });
+    } catch (err) {
+      setToast("danger", `Could not reveal path: ${err}`);
+    }
+  }
+
+  async function runDoctorCheck() {
+    const res = await runAction("Health check", () => tauriInvoke("run_doctor_cmd"), {
+      refreshAfter: true,
+    });
+    if (res) {
+      state.doctorReport = res;
+      state.doctorRaw = JSON.stringify(res, null, 2);
+      setToast(
+        res.ok === false ? "warning" : "success",
+        res.ok === false
+          ? "Health check found items needing attention."
+          : "All health checks passed."
+      );
+      render();
+    }
+  }
+
+  async function runBackupAction() {
+    const ws = state.snapshot?.status?.active_workspace || null;
+    const res = await runAction(
+      "Create backup",
+      () => tauriInvoke("run_backup_cmd", { workspace: ws }),
+      { refreshAfter: true }
+    );
+    if (res) {
+      state.lastBackup = res;
+      state.backupRaw = JSON.stringify(res, null, 2);
+      const archive = res.archive ? basenameOf(res.archive) : "archive";
+      setToast("success", `Backup created: ${archive}`);
+      render();
+    }
+  }
+
+  function recordIngestActivity(paths, outcome) {
+    const now = new Date();
+    const time = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const first = paths[0] || "";
+    const label =
+      paths.length === 1 ? basenameOf(first) : `${paths.length} items (${basenameOf(first)}, …)`;
+    state.ingestActivity.unshift({
+      time,
+      label,
+      path: paths.join(", "),
+      indexed: outcome.indexed,
+      skipped: outcome.skipped,
+      failed: outcome.failed,
+      kind: outcome.kind,
+    });
+    if (state.ingestActivity.length > MAX_ACTIVITY_ITEMS) {
+      state.ingestActivity.length = MAX_ACTIVITY_ITEMS;
+    }
+  }
+
+  async function ingestPaths(rawPaths) {
+    const paths = (rawPaths || []).map((p) => String(p).trim()).filter(Boolean);
+    if (!paths.length) {
+      state.ingestStatus = { kind: "err", text: "Provide at least one file or folder path." };
+      renderIngestView(state.snapshot);
+      return;
+    }
+    const res = await runAction("Ingest", () => tauriInvoke("run_ingest_cmd", { paths }));
+    if (res) {
+      const outcome = formatIngestResult(res);
+      state.ingestStatus = { kind: outcome.kind, text: outcome.text };
+      recordIngestActivity(paths, outcome);
+      if (state.activeView !== "ingest") {
+        setToast(outcome.kind === "err" ? "warning" : "success", outcome.text);
+      }
+    } else {
+      state.ingestStatus = { kind: "err", text: "Ingest failed. Check your path and try again." };
+      recordIngestActivity(paths, { indexed: 0, skipped: 0, failed: paths.length, kind: "err" });
+    }
+    renderIngestView(state.snapshot);
+  }
+
+  async function pickAndIngestFiles(switchToIngest = false) {
+    if (state.busy || !hasIpc()) return;
+    const activeWs = getActiveWorkspace(state.snapshot);
+    try {
+      const picked = await tauriInvoke("pick_files_cmd", {
+        defaultPath: activeWs?.sync_path || null,
+      });
+      if (!Array.isArray(picked) || picked.length === 0) return;
+      if (switchToIngest) setView("ingest");
+      await ingestPaths(picked);
+    } catch (err) {
+      setToast("danger", `Could not open file picker: ${err}`);
+    }
+  }
+
+  async function pickAndIngestFolder() {
+    if (state.busy || !hasIpc()) return;
+    const activeWs = getActiveWorkspace(state.snapshot);
+    try {
+      const folder = await tauriInvoke("pick_folder_cmd", {
+        defaultPath: activeWs?.sync_path || null,
+      });
+      if (!folder) return;
+      await ingestPaths([folder]);
+    } catch (err) {
+      setToast("danger", `Could not open folder picker: ${err}`);
+    }
+  }
+
+  // =========================================================
+  // Shared Components
+  // =========================================================
   function renderStarterPrompts(container) {
     if (!container) return;
-    container.innerHTML = "";
+    container.replaceChildren();
     for (const prompt of STARTER_PROMPTS) {
-      const row = document.createElement("div");
-      row.className = "prompt-row";
-      const text = document.createElement("span");
-      text.className = "prompt-text";
-      text.textContent = prompt;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm";
-      btn.textContent = "Copy";
-      btn.addEventListener("click", async () => {
+      const copyBtn = el("button", { type: "button", class: "btn btn-sm" }, [
+        makeIcon("copy", 12),
+        el("span", { text: "Copy" }),
+      ]);
+      copyBtn.addEventListener("click", async () => {
         try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(prompt);
-          } else {
-            const ta = document.createElement("textarea");
-            ta.value = prompt;
-            ta.style.position = "fixed";
-            ta.style.opacity = "0";
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand("copy");
-            document.body.removeChild(ta);
-          }
-          btn.textContent = "Copied!";
+          await copyText(prompt);
+          copyBtn.replaceChildren(makeIcon("check", 12), el("span", { text: "Copied" }));
           setTimeout(() => {
-            btn.textContent = "Copy";
-          }, 1600);
+            copyBtn.replaceChildren(makeIcon("copy", 12), el("span", { text: "Copy" }));
+          }, 1500);
         } catch {
-          setToast("warning", "Could not copy automatically — select the prompt text to copy.");
+          setToast("warning", "Could not copy automatically — select the text to copy.");
         }
       });
-      row.appendChild(text);
-      row.appendChild(btn);
-      container.appendChild(row);
+      container.appendChild(
+        el("div", { class: "prompt-row" }, [
+          el("span", { class: "prompt-text", text: prompt }),
+          copyBtn,
+        ])
+      );
     }
   }
 
-  function renderConnectors(container) {
-    container.innerHTML = "";
+  async function connectClient(client) {
+    if (state.busy || !hasIpc()) return;
+    state.busy = true;
+    render();
+    try {
+      const res = await tauriInvoke("run_connect_cmd", { client: client.id });
+      const needsRestart = Boolean(res?.restart_required) || client.id === "claude-desktop";
+      const message = needsRestart
+        ? res?.next_steps?.[0] || "Quit and reopen Claude Desktop so it loads Escurel."
+        : `${client.name} connected.`;
+      state.clientResults[client.id] = {
+        kind: "ok",
+        needsRestart,
+        message,
+        raw: JSON.stringify(res, null, 2),
+      };
+      setToast("success", needsRestart ? message : `${client.name} connected.`);
+      await refresh();
+    } catch (err) {
+      state.clientResults[client.id] = {
+        kind: "err",
+        needsRestart: false,
+        message: `Could not connect ${client.name}. Expand Technical details to inspect.`,
+        raw: String(err),
+      };
+      setToast("warning", `Could not connect ${client.name}: ${err}`);
+    } finally {
+      state.busy = false;
+      render();
+    }
+  }
+
+  function renderMiniConnectors(container, snap) {
+    if (!container) return;
+    container.replaceChildren();
     for (const client of CLIENTS) {
-      const tile = document.createElement("div");
-      tile.className = "connector-tile";
+      const detected = getClientDetection(snap, client.id);
+      const session = state.clientResults[client.id];
+      const isConnected = Boolean(detected?.connected || session?.kind === "ok");
+      const subText = session?.kind === "ok"
+        ? session.needsRestart ? "Reopen app" : "Connected"
+        : session?.kind === "err"
+          ? "Failed"
+          : detected?.connected
+            ? "Connected"
+            : detected?.installed
+              ? "Installed"
+              : "Not detected";
 
-      const info = document.createElement("div");
-      const name = document.createElement("div");
-      name.className = "connector-name";
-      name.textContent = client.name;
-      const sub = document.createElement("div");
-      sub.className = "connector-sub";
-      const status = state.clientResults[client.id];
-      sub.textContent = status ? status.message : client.desc;
-      if (status?.kind === "ok") sub.classList.add("is-ok");
-      if (status?.kind === "err") sub.classList.add("is-err");
-      info.appendChild(name);
-      info.appendChild(sub);
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm";
-      btn.textContent = status?.kind === "ok" ? "Reconnect" : "Connect";
-      btn.disabled = state.busy;
-      btn.addEventListener("click", async () => {
-        try {
-          state.busy = true;
-          render();
-          const res = await invoke("run_connect_cmd", { client: client.id });
-          const needsRestart =
-            Boolean(res?.restart_required) || client.id === "claude-desktop";
-          const restartMsg =
-            res?.next_steps?.[0] ||
-            "Connected! Quit and reopen Claude Desktop so it loads Escurel.";
-          state.clientResults[client.id] = {
-            kind: "ok",
-            message: needsRestart ? "Connected — quit & reopen app" : "Connected",
-          };
-          const toastMsg = needsRestart ? restartMsg : `${client.name} connected.`;
-          setToast("success", toastMsg);
-          setOutput(`escurel connect ${client.id}`, res, toastMsg);
-        } catch (err) {
-          state.clientResults[client.id] = { kind: "err", message: "Expand Technical details" };
-          setToast("warning", `Could not connect ${client.name}: ${err}`);
-          setOutput(
-            `escurel connect ${client.id}`,
-            String(err),
-            `Could not connect ${client.name}. Expand Technical details to inspect.`
-          );
-        } finally {
-          state.busy = false;
-          render();
-        }
+      const btn = el("button", {
+        type: "button",
+        class: isConnected ? "btn btn-sm" : "btn btn-sm btn-primary",
+        text: isConnected ? "Reconnect" : "Connect",
+        disabled: state.busy,
+        onClick: () => connectClient(client),
       });
 
-      tile.appendChild(info);
-      tile.appendChild(btn);
-      container.appendChild(tile);
+      container.appendChild(
+        el("div", { class: "client-mini-card" }, [
+          el("div", { class: "client-mini-info" }, [
+            el("div", { class: "client-icon-well" }, [makeClientMark(client.id, 16)]),
+            el("div", {}, [
+              el("div", { class: "client-mini-name", text: client.name }),
+              el("div", {
+                class: `client-mini-sub${isConnected ? " is-ok" : ""}`,
+                text: subText,
+              }),
+            ]),
+          ]),
+          btn,
+        ])
+      );
     }
   }
 
-  function renderHeader(snap) {
-    const statusBadge = $("status-badge");
-    const modeBadge = $("mode-badge");
-    const conflictBadge = $("conflict-badge");
-    const toggleBtn = $("toggle-daemon-btn");
-    const refreshBtn = $("refresh-btn");
+  // =========================================================
+  // Shell Renderers
+  // =========================================================
+  function computeDisplayFolder(snap) {
+    const custom = state.customFolder.trim();
+    if (custom) return custom;
+    const ws = state.workspaceName || "personal";
+    if (state.selectedOption.kind === "obsidian") return state.selectedOption.path;
+    if (state.selectedOption.kind === "cloud") return `${state.selectedOption.root}/Escurel/${ws}`;
+    return snap?.default_root ? `${snap.default_root}/${ws}` : `~/Escurel/${ws}`;
+  }
 
-    refreshBtn.disabled = state.busy;
+  function computeSelectedSyncDir() {
+    const custom = state.customFolder.trim();
+    if (custom) return custom;
+    const ws = state.workspaceName || "personal";
+    if (state.selectedOption.kind === "default") return null;
+    if (state.selectedOption.kind === "obsidian") return state.selectedOption.path;
+    if (state.selectedOption.kind === "cloud") return `${state.selectedOption.root}/Escurel/${ws}`;
+    return null;
+  }
 
-    const st = snap?.status;
-    if (!snap?.binary_path) {
-      statusBadge.className = "badge badge-warning";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>CLI not found`;
-      modeBadge.classList.add("hidden");
-      conflictBadge.classList.add("hidden");
-      toggleBtn.classList.add("hidden");
-      return;
-    }
-
-    if (!st || !st.initialized) {
-      statusBadge.className = "badge badge-stopped";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>Setup required`;
-      modeBadge.classList.add("hidden");
-      conflictBadge.classList.add("hidden");
-      toggleBtn.classList.add("hidden");
-      return;
-    }
-
-    toggleBtn.classList.remove("hidden");
-    toggleBtn.disabled = state.busy;
-
-    if (st.state === "running") {
-      statusBadge.className = "badge badge-running";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>Running`;
-      toggleBtn.textContent = "Stop daemon";
-      toggleBtn.className = "btn btn-sm btn-danger";
-    } else if (st.state === "stale") {
-      statusBadge.className = "badge badge-warning";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>Needs restart`;
-      toggleBtn.textContent = "Start daemon";
-      toggleBtn.className = "btn btn-sm btn-primary";
-    } else {
-      statusBadge.className = "badge badge-stopped";
-      statusBadge.innerHTML = `<span class="badge-dot"></span>Stopped`;
-      toggleBtn.textContent = "Start daemon";
-      toggleBtn.className = "btn btn-sm btn-primary";
-    }
-
-    if (st.retrieval_mode) {
-      modeBadge.textContent = formatRetrievalMode(st.retrieval_mode);
-      modeBadge.classList.remove("hidden");
-    } else {
-      modeBadge.classList.add("hidden");
-    }
-
-    if (st.sync_conflict_count > 0) {
-      conflictBadge.textContent = `${st.sync_conflict_count} conflict${st.sync_conflict_count === 1 ? "" : "s"}`;
-      conflictBadge.classList.remove("hidden");
-    } else {
-      conflictBadge.classList.add("hidden");
-    }
+  function updateWizardSummary() {
+    const folder = computeDisplayFolder(state.snapshot);
+    const wsEl = $("wizard-summary-ws");
+    const packEl = $("wizard-summary-pack");
+    const pathEl = $("wizard-summary-path");
+    const selPathEl = $("wizard-selected-path");
+    if (wsEl) wsEl.textContent = state.workspaceName || "personal";
+    if (packEl) packEl.textContent = state.packName;
+    if (pathEl) pathEl.textContent = folder;
+    if (selPathEl) selPathEl.textContent = folder;
   }
 
   function renderMissingCli(snap) {
-    $("missing-cli-view").classList.remove("hidden");
-    $("wizard-view").classList.add("hidden");
-    $("dashboard-view").classList.add("hidden");
+    $("shell-missing").classList.remove("hidden");
+    $("shell-onboarding").classList.add("hidden");
+    $("shell-app").classList.add("hidden");
     $("missing-cli-detail").textContent =
       snap?.error ||
-      "Install the escurel CLI or set ESCUREL_BIN to point at the escurel executable, then click Refresh.";
+      "Install the escurel CLI or set ESCUREL_BIN to point at the escurel executable, then click Check Again.";
+    $("missing-refresh-btn").disabled = state.busy || state.refreshing;
   }
 
   function renderWizard(snap) {
-    $("missing-cli-view").classList.add("hidden");
-    $("wizard-view").classList.remove("hidden");
-    $("dashboard-view").classList.add("hidden");
+    $("shell-missing").classList.add("hidden");
+    $("shell-onboarding").classList.remove("hidden");
+    $("shell-app").classList.add("hidden");
 
     for (let i = 1; i <= 3; i++) {
-      const pill = $(`step-pill-${i}`);
-      pill.classList.toggle("active", state.wizardStep === i);
-      pill.classList.toggle("done", state.wizardStep > i);
+      const dot = $(`ob-dot-${i}`);
+      dot.classList.toggle("active", state.wizardStep === i);
+      dot.classList.toggle("done", state.wizardStep > i);
       $(`wizard-step-${i}`).classList.toggle("hidden", state.wizardStep !== i);
     }
 
     const folderList = $("wizard-folder-list");
-    folderList.innerHTML = "";
+    folderList.replaceChildren();
     const wsName = state.workspaceName || "personal";
     const options = [];
     if (snap.default_root) {
@@ -442,132 +828,611 @@
         (a.kind === "obsidian" && a.path === b.path));
 
     for (const opt of options) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const isSelected = sameSelection(state.selectedOption, opt.selection) && !state.customFolder.trim();
-      btn.className = `folder-option${isSelected ? " selected" : ""}`;
-      const left = document.createElement("div");
-      const title = document.createElement("div");
-      title.className = "folder-option-title";
-      title.textContent = opt.label;
-      const path = document.createElement("div");
-      path.className = "folder-option-path";
-      path.textContent = opt.path;
-      left.appendChild(title);
-      left.appendChild(path);
-      const badge = document.createElement("span");
-      badge.className = "badge badge-mode";
-      badge.textContent = formatProviderLabel(opt.provider);
-      btn.appendChild(left);
-      btn.appendChild(badge);
-      btn.addEventListener("click", () => {
-        state.selectedOption = opt.selection;
-        state.customFolder = "";
-        $("wizard-custom-folder").value = "";
-        renderWizard(snap);
-      });
+      const isSelected =
+        sameSelection(state.selectedOption, opt.selection) && !state.customFolder.trim();
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          class: `folder-option${isSelected ? " selected" : ""}`,
+          onClick: () => {
+            state.selectedOption = opt.selection;
+            state.customFolder = "";
+            $("wizard-custom-folder").value = "";
+            renderWizard(snap);
+          },
+        },
+        [
+          el("div", {}, [
+            el("div", { class: "folder-option-title", text: opt.label }),
+            el("div", { class: "folder-option-path", text: opt.path }),
+          ]),
+          el("span", {
+            class: "chip chip-teal",
+            text: PROVIDER_LABELS[opt.provider] || opt.provider,
+          }),
+        ]
+      );
       folderList.appendChild(btn);
     }
 
-    const customInput = $("wizard-custom-folder");
-    if (customInput) {
-      customInput.placeholder = osExamplePath(snap.platform_os);
+    $("wizard-custom-folder").placeholder = osExamplePath(snap.platform_os);
+
+    const packButtons = $("wizard-pack-cards").querySelectorAll(".choice-card");
+    for (const btn of packButtons) {
+      const active = btn.dataset.pack === state.packName;
+      btn.classList.toggle("selected", active);
+      btn.setAttribute("aria-pressed", String(active));
     }
 
     updateWizardSummary();
 
-    $("wizard-init-btn").disabled = state.busy;
-    $("wizard-init-btn").textContent = state.busy ? "Initializing..." : "Initialize & Start Daemon";
+    const initBtn = $("wizard-init-btn");
+    initBtn.disabled = state.busy;
+    initBtn.textContent = state.busy ? "Starting…" : "Initialize & Start";
 
-    renderConnectors($("wizard-connectors"));
+    renderMiniConnectors($("wizard-connectors"), snap);
     renderStarterPrompts($("wizard-starter-prompts"));
   }
 
-  function renderInlineStatus(id, status) {
-    const el = $(id);
-    if (!el) return;
-    if (!status || !status.text) {
-      el.classList.add("hidden");
-      el.textContent = "";
-      return;
-    }
-    el.textContent = status.text;
-    el.className = "inline-status";
-    if (status.kind === "ok") el.classList.add("is-ok");
-    if (status.kind === "err") el.classList.add("is-err");
-    el.classList.remove("hidden");
-  }
+  function renderSidebar(snap) {
+    const st = snap?.status;
+    const connected = getConnectedClientCount(snap);
+    $("nav-clients-count").textContent = `${connected}/${CLIENTS.length}`;
 
-  function formatIngestResult(res) {
-    if (res && typeof res === "object") {
-      if (typeof res.indexed === "number") {
-        const parts = [`Indexed ${res.indexed} file${res.indexed === 1 ? "" : "s"}`];
-        if (typeof res.skipped === "number" && res.skipped > 0) {
-          parts.push(`${res.skipped} skipped`);
-        }
-        if (typeof res.failed === "number" && res.failed > 0) {
-          parts.push(`${res.failed} failed`);
-          return { kind: "err", text: `${parts.join(", ")}. Expand Technical details to inspect.` };
-        }
-        return { kind: "ok", text: `${parts.join(", ")}.` };
-      }
-      if (typeof res.ingested === "number") {
-        const failed = typeof res.failed === "number" && res.failed > 0 ? res.failed : 0;
-        const text = `Indexed ${res.ingested} file${res.ingested === 1 ? "" : "s"}${failed > 0 ? `, ${failed} failed` : ""}.`;
-        return { kind: failed > 0 ? "err" : "ok", text };
-      }
-      if (typeof res.count === "number") {
-        return {
-          kind: "ok",
-          text: `Indexed ${res.count} file${res.count === 1 ? "" : "s"}.`,
-        };
-      }
-      if (typeof res.page_id === "string" || typeof res.id === "string") {
-        return { kind: "ok", text: "Indexed 1 file." };
-      }
-    }
-    return { kind: "ok", text: "Ingest completed." };
-  }
+    const degraded = isHealthDegraded(snap);
+    $("nav-health-dot").classList.toggle("hidden", !degraded);
 
-  async function ingestPaths(rawPaths) {
-    const paths = (rawPaths || []).map((p) => String(p).trim()).filter(Boolean);
-    if (!paths.length) {
-      state.ingestStatus = { kind: "err", text: "Provide at least one file or folder path." };
-      renderInlineStatus("ingest-status", state.ingestStatus);
-      return;
+    // Highlight active nav item
+    for (const viewId of Object.keys(VIEW_META)) {
+      const btn = $(`nav-${viewId}`);
+      if (btn) {
+        const active = state.activeView === viewId;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-current", active ? "page" : "false");
+      }
     }
-    const res = await runAction(
-      "escurel ingest",
-      () => invoke("run_ingest_cmd", { paths }),
-      { showOutput: true }
-    );
-    if (res) {
-      const outcome = formatIngestResult(res);
-      state.ingestStatus = outcome;
-      setToast(outcome.kind === "err" ? "warning" : "success", outcome.text);
+
+    // Workspaces list (1Password Vaults style)
+    const wsList = $("sidebar-workspaces-list");
+    wsList.replaceChildren();
+    const workspaces = st?.workspaces || [];
+    if (!workspaces.length) {
+      wsList.appendChild(el("div", { class: "ws-empty", text: "No workspaces" }));
     } else {
-      state.ingestStatus = { kind: "err", text: "Ingest failed — expand Technical details." };
+      const activeWs = getActiveWorkspace(snap);
+      for (const ws of workspaces) {
+        const isActive = activeWs ? ws.name === activeWs.name : ws.is_default;
+        let dotClass = "ws-dot";
+        if (ws.sync_conflict_count > 0 || st?.state === "stale") {
+          dotClass = "ws-dot is-warn";
+        } else if (isActive && st?.state === "running") {
+          dotClass = "ws-dot is-running";
+        }
+        const row = el(
+          "button",
+          {
+            type: "button",
+            class: `ws-row-item${isActive ? " active" : ""}`,
+            disabled: state.busy,
+            title: ws.sync_path || ws.name,
+            onClick: async () => {
+              if (isActive) {
+                setView("overview");
+                return;
+              }
+              const res = await runAction(`Switch to ${ws.name}`, () =>
+                tauriInvoke("run_workspace_use_cmd", { name: ws.name })
+              );
+              if (res) {
+                setToast("success", `Switched active workspace to "${ws.name}".`);
+              }
+            },
+          },
+          [
+            el("span", { class: dotClass }),
+            el("span", { class: "ws-name", text: ws.name }),
+            el("span", { class: "ws-sync-badge", text: formatSyncBadge(ws) }),
+          ]
+        );
+        wsList.appendChild(row);
+      }
     }
-    renderInlineStatus("ingest-status", state.ingestStatus);
+
+    // Status strip
+    const ver = snap?.app_version || st?.version || "";
+    const verSuffix = ver ? ` · v${ver}` : "";
+    const dotEl = $("sidebar-status-dot");
+    const txtEl = $("sidebar-status-text");
+    if (st?.state === "running") {
+      dotEl.className = "status-dot dot-running";
+      txtEl.textContent = `Running${verSuffix}`;
+    } else if (st?.state === "stale") {
+      dotEl.className = "status-dot dot-warn";
+      txtEl.textContent = `Needs restart${verSuffix}`;
+    } else {
+      dotEl.className = "status-dot dot-stopped";
+      txtEl.textContent = `Stopped${verSuffix}`;
+    }
+  }
+
+  function renderTopbar(snap) {
+    const meta = VIEW_META[state.activeView] || VIEW_META.overview;
+    const activeWs = getActiveWorkspace(snap);
+    $("topbar-title").textContent = meta.title;
+    if (state.activeView === "overview") {
+      $("topbar-subtitle").textContent = activeWs
+        ? `${activeWs.name} · ${formatSyncBadge(activeWs)}`
+        : "Local workspace";
+    } else {
+      $("topbar-subtitle").textContent = meta.subtitle || "";
+    }
+
+    const st = snap?.status;
+    const badge = $("status-badge");
+    const badgeText = $("status-badge-text");
+    const toggleBtn = $("toggle-daemon-btn");
+    const refreshBtn = $("refresh-btn");
+
+    refreshBtn.disabled = state.busy || state.refreshing;
+    refreshBtn.classList.toggle("is-spinning", state.refreshing);
+    toggleBtn.disabled = state.busy;
+
+    if (st?.state === "running") {
+      badge.className = "pill pill-running";
+      badgeText.textContent = "Running";
+      toggleBtn.textContent = "Stop";
+      toggleBtn.className = "btn btn-sm btn-danger";
+    } else if (st?.state === "stale") {
+      badge.className = "pill pill-warning";
+      badgeText.textContent = "Needs restart";
+      toggleBtn.textContent = "Start";
+      toggleBtn.className = "btn btn-sm btn-primary";
+    } else {
+      badge.className = "pill pill-stopped";
+      badgeText.textContent = "Stopped";
+      toggleBtn.textContent = "Start";
+      toggleBtn.className = "btn btn-sm btn-primary";
+    }
+  }
+
+  // =========================================================
+  // View Renderers
+  // =========================================================
+  function renderOverviewView(snap) {
+    const st = snap.status;
+    const activeWs = getActiveWorkspace(snap);
+    const folderPath = activeWs?.sync_path || "";
+    const modeLabel = formatRetrievalMode(st?.retrieval_mode);
+
+    $("overview-ws-name").textContent = activeWs?.name || "personal";
+    $("overview-pack-pill").textContent = activeWs?.pack || "personal-kb";
+    $("overview-sync-pill").textContent = formatSyncBadge(activeWs);
+    $("overview-endpoint").textContent = st?.listen_url
+      ? st.pid ? `${st.listen_url} · PID ${st.pid}` : st.listen_url
+      : st?.state === "running" ? "Running locally" : "Daemon stopped";
+    $("overview-mode-chip").textContent = modeLabel;
+
+    $("overview-folder-path").textContent = folderPath || "No synced folder configured";
+    $("overview-copy-path-btn").disabled = !folderPath;
+    $("overview-reveal-btn").disabled = !folderPath;
+    $("overview-reveal-label").textContent = revealButtonLabel(snap.platform_os);
+
+    const skills = snap.content_counts?.skills ?? 0;
+    const pages = snap.content_counts?.instances ?? 0;
+    const conflicts = st?.sync_conflict_count ?? 0;
+
+    $("metric-skills").textContent = String(skills);
+    $("metric-pages").textContent = String(pages);
+    $("metric-search").textContent = modeLabel;
+    const conflictEl = $("metric-conflicts");
+    conflictEl.textContent = String(conflicts);
+    conflictEl.classList.toggle("is-ok", conflicts === 0);
+    conflictEl.classList.toggle("is-warn", conflicts > 0);
+
+    // Conditional conflict strip
+    const conflictStrip = $("conflict-strip");
+    const conflictList = $("conflict-list");
+    conflictList.replaceChildren();
+    if (conflicts > 0) {
+      conflictStrip.classList.remove("hidden");
+      $("conflict-summary").textContent = `${conflicts} sync conflict cop${conflicts === 1 ? "y" : "ies"} detected — review and merge safely.`;
+      const paths = [...(st?.sync_conflict_paths || [])];
+      if (paths.length === 0 && folderPath) {
+        paths.push(folderPath);
+      }
+      for (const p of paths) {
+        conflictList.appendChild(
+          el("li", { class: "conflict-item" }, [
+            el("span", { class: "conflict-path", text: p }),
+            el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              text: "Reveal",
+              onClick: () => revealPath(p),
+            }),
+          ])
+        );
+      }
+    } else {
+      conflictStrip.classList.add("hidden");
+    }
+
+    $("qa-ingest").disabled = state.busy;
+    $("qa-backup").disabled = state.busy;
+    $("qa-doctor").disabled = state.busy;
+
+    renderStarterPrompts($("overview-starter-prompts"));
+  }
+
+  function renderIngestView(snap) {
+    const activeWs = getActiveWorkspace(snap);
+    $("ingest-ws-target").textContent = activeWs?.name || "personal";
+    $("ingest-pick-files-btn").disabled = state.busy;
+    $("ingest-pick-folder-btn").disabled = state.busy;
+    $("ingest-path-btn").disabled = state.busy;
+    $("ingest-path-input").placeholder = osExamplePath(snap.platform_os);
+
+    const statusEl = $("ingest-status");
+    if (state.ingestStatus?.text) {
+      statusEl.textContent = state.ingestStatus.text;
+      statusEl.className = `inline-feedback${state.ingestStatus.kind === "ok" ? " is-ok" : " is-err"}`;
+      statusEl.classList.remove("hidden");
+    } else {
+      statusEl.classList.add("hidden");
+    }
+
+    const listEl = $("ingest-activity-list");
+    listEl.replaceChildren();
+    $("ingest-clear-btn").classList.toggle("hidden", state.ingestActivity.length === 0);
+
+    if (state.ingestActivity.length === 0) {
+      listEl.appendChild(
+        el("div", {
+          class: "activity-empty",
+          text: "No files ingested in this session yet. Drop items above or choose files to get started.",
+        })
+      );
+      return;
+    }
+
+    for (const item of state.ingestActivity) {
+      const pills = [];
+      if (item.indexed > 0) {
+        pills.push(el("span", { class: "chip chip-ok tabular", text: `${item.indexed} indexed` }));
+      }
+      if (item.skipped > 0) {
+        pills.push(el("span", { class: "chip tabular", text: `${item.skipped} skipped` }));
+      }
+      if (item.failed > 0) {
+        pills.push(el("span", { class: "chip chip-danger tabular", text: `${item.failed} failed` }));
+      }
+      if (pills.length === 0) {
+        pills.push(el("span", { class: "chip", text: "done" }));
+      }
+      listEl.appendChild(
+        el("div", { class: "activity-row" }, [
+          el("div", { class: "activity-main" }, [
+            el("div", { class: "activity-target", text: item.label }),
+            el("div", { class: "activity-meta", text: `${item.time} · ${item.path}` }),
+          ]),
+          el("div", { class: "activity-pills" }, pills),
+        ])
+      );
+    }
+  }
+
+  function renderClientsView(snap) {
+    const grid = $("clients-grid");
+    grid.replaceChildren();
+    for (const client of CLIENTS) {
+      const detected = getClientDetection(snap, client.id);
+      const session = state.clientResults[client.id];
+      const installed = Boolean(detected?.installed);
+      const connected = Boolean(detected?.connected || session?.kind === "ok");
+
+      const badges = [];
+      if (detected) {
+        badges.push(
+          el("span", {
+            class: installed ? "chip" : "chip",
+            text: installed ? "Installed" : "Not detected",
+          })
+        );
+      }
+      if (connected) {
+        badges.push(el("span", { class: "chip chip-ok", text: "Connected" }));
+      }
+
+      const callout =
+        session?.kind === "ok" && session.needsRestart
+          ? el("div", {
+              class: "client-callout",
+              text: session.message || "Quit and reopen Claude Desktop so it loads Escurel.",
+            })
+          : session?.kind === "err"
+            ? el("div", { class: "client-callout is-err", text: session.message })
+            : null;
+
+      const techDetails = el("details", { class: "disclosure" }, [
+        el("summary", { text: "Technical details" }),
+        el("pre", {
+          class: "code-panel",
+          text: session?.raw
+            ? session.raw
+            : detected?.detail
+              ? `${client.id}: ${detected.detail}`
+              : `No connection output yet for ${client.id}.`,
+        }),
+      ]);
+
+      const btn = el("button", {
+        type: "button",
+        class: connected ? "btn btn-sm" : "btn btn-sm btn-primary",
+        text: connected ? "Reconnect" : "Connect",
+        disabled: state.busy,
+        onClick: () => connectClient(client),
+      });
+
+      grid.appendChild(
+        el("div", { class: "client-card" }, [
+          el("div", { class: "client-card-top" }, [
+            el("div", { class: "client-brand" }, [
+              el("div", { class: "client-icon-well" }, [makeClientMark(client.id, 18)]),
+              el("div", {}, [
+                el("div", { class: "client-name", text: client.name }),
+                el("div", { class: "client-desc", text: client.desc }),
+              ]),
+            ]),
+          ]),
+          el("div", { class: "client-badges" }, badges),
+          callout,
+          el("div", { class: "client-card-footer" }, [
+            el("span", {
+              class: "step-caption",
+              text: connected ? "MCP configured" : "Not configured",
+            }),
+            btn,
+          ]),
+          techDetails,
+        ])
+      );
+    }
+  }
+
+  function renderSearchView(snap) {
+    const st = snap.status;
+    const isHybrid = state.embeddingMode === "hybrid";
+
+    const zeroCard = $("mode-card-zero");
+    const hybridCard = $("mode-card-hybrid");
+    zeroCard.classList.toggle("selected", !isHybrid);
+    zeroCard.setAttribute("aria-checked", String(!isHybrid));
+    hybridCard.classList.toggle("selected", isHybrid);
+    hybridCard.setAttribute("aria-checked", String(isHybrid));
+
+    $("hybrid-config-panel").classList.toggle("hidden", !isHybrid);
+    $("embedding-current-chip").textContent =
+      st?.embedding_provider || (st?.retrieval_mode === "hybrid" ? "hybrid" : "zero");
+
+    const segBtns = document.querySelectorAll("#hybrid-config-panel .seg-btn");
+    for (const btn of segBtns) {
+      const active = btn.dataset.provider === state.embeddingProvider;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+    }
+
+    const keyInput = $("embedding-api-key-input");
+    keyInput.type = state.embeddingKeyVisible ? "text" : "password";
+    const keyToggle = $("embedding-key-toggle-btn");
+    keyToggle.textContent = state.embeddingKeyVisible ? "Hide" : "Show";
+    keyToggle.setAttribute("aria-pressed", String(state.embeddingKeyVisible));
+    keyToggle.setAttribute(
+      "aria-label",
+      state.embeddingKeyVisible ? "Hide API key" : "Show API key"
+    );
+
+    $("embedding-key-file-path").textContent = state.embeddingKeyFile || "None selected";
+    $("embedding-clear-key-btn").classList.toggle("hidden", !state.embeddingKeyFile);
+
+    const modelInput = $("embedding-model-input");
+    modelInput.placeholder =
+      PROVIDER_MODEL_PLACEHOLDERS[state.embeddingProvider] || "Default for provider";
+    if (!state.embeddingDirty && document.activeElement !== modelInput) {
+      modelInput.value = state.embeddingModel;
+    }
+
+    $("embedding-dirty-chip").classList.toggle("hidden", !state.embeddingDirty);
+    const statusEl = $("embedding-status");
+    if (state.embeddingStatus?.text) {
+      statusEl.textContent = state.embeddingStatus.text;
+      statusEl.className = `inline-feedback-text${
+        state.embeddingStatus.kind === "ok"
+          ? " is-ok"
+          : state.embeddingStatus.kind === "err"
+            ? " is-err"
+            : ""
+      }`;
+    } else {
+      statusEl.textContent = "";
+      statusEl.className = "inline-feedback-text";
+    }
+
+    $("embedding-apply-btn").disabled = state.busy;
+  }
+
+  function renderHealthView(snap) {
+    // Doctor checklist
+    const pill = $("doctor-status-pill");
+    const list = $("doctor-checklist");
+    const details = $("doctor-details");
+    const rawPre = $("doctor-raw");
+
+    $("doctor-btn").disabled = state.busy;
+    list.replaceChildren();
+
+    if (!state.doctorReport) {
+      pill.className = "pill pill-stopped";
+      pill.textContent = "Not checked";
+      list.appendChild(
+        el("div", {
+          class: "check-empty",
+          text: "Run a health check to inspect configuration, access tokens, sync folders, and embeddings.",
+        })
+      );
+      details.classList.add("hidden");
+    } else {
+      const ok = state.doctorReport.ok !== false;
+      pill.className = ok ? "pill pill-running" : "pill pill-warning";
+      pill.textContent = ok ? "Healthy" : "Needs attention";
+
+      const checks = Array.isArray(state.doctorReport.checks) ? state.doctorReport.checks : [];
+      if (!checks.length) {
+        list.appendChild(
+          el("div", {
+            class: "check-empty",
+            text: ok ? "No issues reported." : "See Technical details below.",
+          })
+        );
+      } else {
+        for (const c of checks) {
+          const degraded = c?.detail?.embedding_degraded === true || c?.status === "degraded";
+          const passed = c?.ok !== false && !degraded;
+          const iconKind = passed ? "check" : degraded ? "alert" : "x";
+          const iconCls = passed ? "is-ok" : degraded ? "is-warn" : "is-err";
+          const chipCls = passed ? "chip chip-ok" : degraded ? "chip chip-amber" : "chip chip-danger";
+          const { detailText, fixHint } = summarizeCheckDetail(c);
+
+          list.appendChild(
+            el("div", { class: "check-row" }, [
+              el("div", { class: `check-icon ${iconCls}` }, [makeIcon(iconKind, 12)]),
+              el("div", { class: "check-body" }, [
+                el("div", { class: "check-head" }, [
+                  el("span", { class: "check-title", text: formatCheckTitle(c?.name) }),
+                  el("span", { class: chipCls, text: c?.status || (passed ? "ok" : "error") }),
+                ]),
+                detailText ? el("div", { class: "check-detail", text: detailText }) : null,
+                fixHint ? el("div", { class: "check-hint", text: fixHint }) : null,
+              ]),
+            ])
+          );
+        }
+      }
+
+      if (state.doctorRaw) {
+        details.classList.remove("hidden");
+        rawPre.textContent = state.doctorRaw;
+      } else {
+        details.classList.add("hidden");
+      }
+    }
+
+    // Backups & Restore
+    $("backup-btn").disabled = state.busy;
+    $("restore-pick-btn").disabled = state.busy;
+    $("backup-reveal-btn").textContent = revealButtonLabel(snap.platform_os);
+
+    const backupRow = $("backup-result-row");
+    if (state.lastBackup?.archive) {
+      backupRow.classList.remove("hidden");
+      $("backup-archive-path").textContent = state.lastBackup.archive;
+    } else {
+      backupRow.classList.add("hidden");
+    }
+
+    const restoreBar = $("restore-confirm-bar");
+    if (state.pendingRestorePath) {
+      restoreBar.classList.remove("hidden");
+      $("restore-archive-path").textContent = state.pendingRestorePath;
+      $("restore-confirm-btn").disabled = state.busy;
+      $("restore-cancel-btn").disabled = state.busy;
+    } else {
+      restoreBar.classList.add("hidden");
+    }
+
+    const backupDetails = $("backup-details");
+    if (state.backupRaw) {
+      backupDetails.classList.remove("hidden");
+      $("backup-raw").textContent = state.backupRaw;
+    } else {
+      backupDetails.classList.add("hidden");
+    }
+  }
+
+  function renderSettingsView(snap) {
+    const sw = $("autostart-switch");
+    const enabled = Boolean(snap.autostart_enabled);
+    sw.setAttribute("aria-checked", String(enabled));
+    sw.disabled = state.busy;
+
+    const dataDir = snap.data_dir || snap.status?.data_dir || "";
+    $("settings-data-dir").textContent = dataDir || "Unavailable";
+    $("settings-reveal-data-btn").disabled = !dataDir;
+    $("settings-bin-path").textContent = snap.binary_path || "Not found";
+
+    const ver = snap.app_version || snap.status?.version || "";
+    $("settings-version").textContent = ver ? `Escurel Desktop v${ver}` : "Escurel Desktop";
+
+    const updateEl = $("update-status");
+    if (!state.updateStatus) {
+      updateEl.classList.add("hidden");
+      updateEl.textContent = "";
+    } else {
+      updateEl.textContent = state.updateStatus.text;
+      updateEl.className = "update-status";
+      if (state.updateStatus.kind === "ok") updateEl.classList.add("is-ok");
+      if (state.updateStatus.kind === "update") updateEl.classList.add("is-update");
+      if (state.updateStatus.kind === "err") updateEl.classList.add("is-err");
+      updateEl.classList.remove("hidden");
+    }
+
+    $("uninstall-preview-btn").disabled = state.busy;
+    const panel = $("uninstall-preview-panel");
+    const preservedList = $("uninstall-preserved-list");
+    const removedList = $("uninstall-removed-list");
+    if (!state.uninstallPreview) {
+      panel.classList.add("hidden");
+    } else {
+      panel.classList.remove("hidden");
+      preservedList.replaceChildren();
+      removedList.replaceChildren();
+      const preserved = Array.isArray(state.uninstallPreview.preserved)
+        ? state.uninstallPreview.preserved
+        : [];
+      const removed = Array.isArray(state.uninstallPreview.removed)
+        ? state.uninstallPreview.removed
+        : [];
+      if (!preserved.length) {
+        preservedList.appendChild(el("li", { text: "None detected" }));
+      } else {
+        for (const p of preserved) preservedList.appendChild(el("li", { text: String(p) }));
+      }
+      if (!removed.length) {
+        removedList.appendChild(el("li", { text: "None detected" }));
+      } else {
+        for (const r of removed) removedList.appendChild(el("li", { text: String(r) }));
+      }
+    }
   }
 
   function populateAddWorkspaceFolders(snap) {
     const sel = $("add-ws-folder-select");
-    if (!sel) return;
     const prev = sel.value;
-    sel.innerHTML = "";
-    const defaultOpt = document.createElement("option");
-    defaultOpt.value = "";
-    defaultOpt.textContent = snap.default_root
-      ? `Default: ${snap.default_root}/<name>`
-      : "Default: ~/Escurel/<name>";
-    sel.appendChild(defaultOpt);
-
-    for (const f of snap.detected_folders || []) {
-      const opt = document.createElement("option");
-      opt.value = f.provider === "obsidian" ? f.path : `${f.path}/Escurel`;
+    sel.replaceChildren();
+    sel.appendChild(
+      el("option", {
+        value: "",
+        text: snap?.default_root
+          ? `Default: ${snap.default_root}/<name>`
+          : "Default: ~/Escurel/<name>",
+      })
+    );
+    for (const f of snap?.detected_folders || []) {
+      const opt = el("option", {
+        value: f.provider === "obsidian" ? f.path : `${f.path}/Escurel`,
+        text: `${f.label} (${f.path})`,
+      });
       opt.dataset.provider = f.provider;
-      opt.textContent = `${f.label} (${f.path})`;
       sel.appendChild(opt);
     }
     if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
@@ -575,99 +1440,20 @@
     }
   }
 
-  function resolveConflictFolder(st, conflictPath) {
-    const workspaces = st.workspaces || [];
-    for (const ws of workspaces) {
-      if ((ws.sync_conflict_paths || []).includes(conflictPath) && ws.sync_path) {
-        return ws.sync_path;
-      }
-    }
-    const active =
-      workspaces.find((w) => w.name === st.active_workspace) ||
-      workspaces.find((w) => w.is_default) ||
-      workspaces[0];
-    return active?.sync_path || null;
-  }
+  function renderAddWorkspaceModal(snap) {
+    const modal = $("modal-add-ws");
+    modal.classList.toggle("hidden", !state.addWsOpen);
+    if (!state.addWsOpen) return;
 
-  function renderConflictBanner(st) {
-    const conflictBanner = $("conflict-banner");
-    const summaryEl = $("conflict-summary");
-    const listEl = $("conflict-list");
-    if (!conflictBanner || !summaryEl || !listEl) return;
-
-    if (st.sync_conflict_count <= 0) {
-      conflictBanner.classList.add("hidden");
-      listEl.classList.add("hidden");
-      listEl.innerHTML = "";
-      return;
+    populateAddWorkspaceFolders(snap);
+    const packBtns = $("add-ws-pack-cards").querySelectorAll(".choice-card");
+    for (const btn of packBtns) {
+      const active = btn.dataset.pack === state.addWsPack;
+      btn.classList.toggle("selected", active);
+      btn.setAttribute("aria-pressed", String(active));
     }
-
-    summaryEl.textContent = `${st.sync_conflict_count} sync conflict copy(ies) detected. Open the containing workspace folder to diff and merge safely.`;
-    conflictBanner.classList.remove("hidden");
-
-    const paths = st.sync_conflict_paths || [];
-    listEl.innerHTML = "";
-    if (paths.length === 0) {
-      listEl.classList.add("hidden");
-      return;
-    }
-    listEl.classList.remove("hidden");
-    for (const conflictPath of paths) {
-      const li = document.createElement("li");
-      li.className = "conflict-item";
-      const span = document.createElement("span");
-      span.className = "conflict-path";
-      span.textContent = conflictPath;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm";
-      const folder = resolveConflictFolder(st, conflictPath);
-      btn.textContent = "Open Folder";
-      btn.disabled = !folder || state.busy;
-      btn.addEventListener("click", async () => {
-        if (!folder) return;
-        try {
-          await invoke("open_workspace_folder_cmd", { path: folder });
-        } catch (err) {
-          setToast("danger", `Could not open folder: ${err}`);
-        }
-      });
-      li.appendChild(span);
-      li.appendChild(btn);
-      listEl.appendChild(li);
-    }
-  }
-
-  function updateEmbeddingHint() {
-    const sel = $("embedding-provider-select");
-    const hint = $("embedding-key-hint");
-    if (!sel || !hint) return;
-    hint.innerHTML = EMBEDDING_HINTS[sel.value] || EMBEDDING_HINTS.zero;
-  }
-
-  function renderFooter(snap) {
-    const versionEl = $("footer-version");
-    const binEl = $("footer-bin");
-    const updateEl = $("update-status");
-    const ver = snap?.app_version || snap?.status?.version || "";
-    if (versionEl) {
-      versionEl.textContent = ver ? `Escurel Desktop v${ver}` : "Escurel Desktop";
-    }
-    if (binEl) {
-      binEl.textContent = snap?.binary_path ? `CLI: ${snap.binary_path}` : "CLI: not found";
-    }
-    if (updateEl) {
-      if (!state.updateStatus) {
-        updateEl.classList.add("hidden");
-      } else {
-        updateEl.textContent = state.updateStatus.text;
-        updateEl.className = "update-status";
-        if (state.updateStatus.kind === "ok") updateEl.classList.add("is-ok");
-        if (state.updateStatus.kind === "update") updateEl.classList.add("is-update");
-        if (state.updateStatus.kind === "err") updateEl.classList.add("is-err");
-        updateEl.classList.remove("hidden");
-      }
-    }
+    $("add-ws-picked-path").textContent = state.addWsPickedDir || "Using location above";
+    $("add-ws-submit-btn").disabled = state.busy;
   }
 
   function isWizardActive() {
@@ -676,109 +1462,87 @@
     return (
       state.wizardInitializing ||
       (!snap.status?.initialized && state.wizardStep <= 3) ||
-      (state.wizardStep === 3 && snap.status?.initialized)
+      (state.wizardStep === 3 && Boolean(snap.status?.initialized))
     );
-  }
-
-  function startBackgroundPolling() {
-    if (state.pollTimer) return;
-    state.pollTimer = setInterval(() => {
-      if (document.hidden || state.busy || isWizardActive()) return;
-      refresh();
-    }, POLL_INTERVAL_MS);
-  }
-
-  function renderDashboard(snap) {
-    $("missing-cli-view").classList.add("hidden");
-    $("wizard-view").classList.add("hidden");
-    $("dashboard-view").classList.remove("hidden");
-
-    const st = snap.status;
-    const wsSelect = $("workspace-select");
-    wsSelect.innerHTML = "";
-    for (const ws of st.workspaces || []) {
-      const opt = document.createElement("option");
-      opt.value = ws.name;
-      opt.textContent = ws.is_default ? `${ws.name} (active)` : ws.name;
-      opt.selected = ws.name === st.active_workspace || ws.is_default;
-      wsSelect.appendChild(opt);
-    }
-    wsSelect.disabled = state.busy || (st.workspaces || []).length === 0;
-
-    const activeWs =
-      (st.workspaces || []).find((w) => w.name === st.active_workspace) ||
-      (st.workspaces || []).find((w) => w.is_default) ||
-      (st.workspaces || [])[0];
-
-    const folderPath = activeWs?.sync_path || null;
-    $("workspace-folder-path").textContent = folderPath || "No synced folder configured";
-    $("open-folder-btn").disabled = !folderPath || state.busy;
-
-    $("meta-url").textContent = st.listen_url || "—";
-    $("meta-pack").textContent = activeWs?.pack || "personal-kb";
-    $("meta-pid").textContent = st.pid ? String(st.pid) : "—";
-
-    const addPanel = $("add-workspace-panel");
-    if (addPanel) {
-      addPanel.classList.toggle("hidden", !state.addWsOpen);
-      populateAddWorkspaceFolders(snap);
-    }
-    $("toggle-add-ws-btn").disabled = state.busy;
-    $("add-ws-submit-btn").disabled = state.busy;
-
-    renderConflictBanner(st);
-
-    const embBadge = $("embedding-current-badge");
-    const embProvider = st.embedding_provider || (st.retrieval_mode === "hybrid" ? "hosted" : "zero");
-    if (embBadge) embBadge.textContent = embProvider;
-    const embSel = $("embedding-provider-select");
-    if (embSel && st.embedding_provider && !state.busy && !state.embeddingDirty) {
-      embSel.value = st.embedding_provider;
-    }
-    updateEmbeddingHint();
-    $("embedding-apply-btn").disabled = state.busy;
-    $("ingest-path-btn").disabled = state.busy;
-    renderInlineStatus("ingest-status", state.ingestStatus);
-    renderInlineStatus("embedding-status", state.embeddingStatus);
-
-    const ingestInput = $("ingest-path-input");
-    if (ingestInput) {
-      ingestInput.placeholder = osExamplePath(snap.platform_os);
-    }
-
-    renderConnectors($("dashboard-connectors"));
-    renderStarterPrompts($("dashboard-starter-prompts"));
-
-    $("doctor-btn").disabled = state.busy;
-    $("backup-btn").disabled = state.busy;
-    $("autostart-toggle").checked = Boolean(snap.autostart_enabled);
-    $("autostart-toggle").disabled = state.busy;
-
-    renderFooter(snap);
   }
 
   function render() {
     const snap = state.snapshot;
-    renderHeader(snap);
-    renderBanner();
     if (!snap) return;
+
+    document.body.classList.toggle("is-macos", snap.platform_os === "macos");
+    renderToasts();
 
     if (!snap.binary_path) {
       renderMissingCli(snap);
-      renderFooter(snap);
-    } else if (state.wizardInitializing || (!snap.status?.initialized && state.wizardStep <= 3)) {
-      renderWizard(snap);
-      renderFooter(snap);
-    } else if (state.wizardStep === 3 && snap.status?.initialized) {
-      // Allow finishing step 3 (client connect) right after init
-      renderWizard(snap);
-      renderFooter(snap);
-    } else {
-      renderDashboard(snap);
+      return;
     }
+    if (isWizardActive()) {
+      renderWizard(snap);
+      return;
+    }
+
+    $("shell-missing").classList.add("hidden");
+    $("shell-onboarding").classList.add("hidden");
+    $("shell-app").classList.remove("hidden");
+
+    renderSidebar(snap);
+    renderTopbar(snap);
+
+    for (const viewId of Object.keys(VIEW_META)) {
+      const panel = $(`view-${viewId}`);
+      if (panel) panel.classList.toggle("hidden", state.activeView !== viewId);
+    }
+
+    if (state.activeView === "overview") renderOverviewView(snap);
+    if (state.activeView === "ingest") renderIngestView(snap);
+    if (state.activeView === "clients") renderClientsView(snap);
+    if (state.activeView === "search") renderSearchView(snap);
+    if (state.activeView === "health") renderHealthView(snap);
+    if (state.activeView === "settings") renderSettingsView(snap);
+
+    renderAddWorkspaceModal(snap);
   }
 
+  // =========================================================
+  // Modal Helpers
+  // =========================================================
+  function openAddWorkspaceModal() {
+    state.addWsOpen = true;
+    state.addWsPickedDir = "";
+    $("add-ws-custom-dir").value = "";
+    renderAddWorkspaceModal(state.snapshot);
+    setTimeout(() => $("add-ws-name")?.focus(), 0);
+  }
+
+  function closeAddWorkspaceModal() {
+    if (!state.addWsOpen) return;
+    state.addWsOpen = false;
+    const active = document.activeElement;
+    if (active && $("modal-add-ws")?.contains(active) && typeof active.blur === "function") {
+      active.blur();
+    }
+    renderAddWorkspaceModal(state.snapshot);
+  }
+
+  // =========================================================
+  // Event Binding
+  // =========================================================
   function bindEvents() {
+    // Missing CLI
+    $("missing-refresh-btn").addEventListener("click", () => {
+      setToast(null, null);
+      refresh();
+    });
+
+    // Sidebar navigation
+    for (const viewId of Object.keys(VIEW_META)) {
+      $(`nav-${viewId}`)?.addEventListener("click", () => setView(viewId));
+    }
+
+    $("sidebar-add-ws-btn").addEventListener("click", openAddWorkspaceModal);
+
+    // Topbar
     $("refresh-btn").addEventListener("click", () => {
       setToast(null, null);
       refresh();
@@ -787,149 +1551,46 @@
     $("toggle-daemon-btn").addEventListener("click", async () => {
       const running = state.snapshot?.status?.running;
       if (running) {
-        const res = await runAction("escurel down", () => invoke("run_down_cmd"));
+        const res = await runAction("Stop daemon", () => tauriInvoke("run_down_cmd"));
         if (res) setToast("success", "Daemon stopped.");
       } else {
-        const res = await runAction("escurel up", () => invoke("run_up_cmd"));
+        const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
         if (res) setToast("success", "Daemon started.");
       }
     });
 
-    $("workspace-select").addEventListener("change", async (e) => {
-      const name = e.target.value;
-      if (!name) return;
-      const res = await runAction(`Switch to ${name}`, () =>
-        invoke("run_workspace_use_cmd", { name })
-      );
-      if (res) setToast("success", `Active workspace set to "${name}".`);
-    });
-
-    $("open-folder-btn").addEventListener("click", async () => {
-      const path = $("workspace-folder-path").textContent;
-      if (!path || path.startsWith("No synced")) return;
+    // Overview
+    $("overview-copy-path-btn").addEventListener("click", async () => {
+      const path = getActiveWorkspace(state.snapshot)?.sync_path;
+      if (!path) return;
+      const btn = $("overview-copy-path-btn");
       try {
-        await invoke("open_workspace_folder_cmd", { path });
-      } catch (err) {
-        setToast("danger", `Could not open folder: ${err}`);
+        await copyText(path);
+        btn.textContent = "Copied";
+        setTimeout(() => {
+          btn.textContent = "Copy Path";
+        }, 1500);
+      } catch {
+        setToast("warning", "Could not copy folder path.");
       }
     });
 
-    $("doctor-btn").addEventListener("click", () => {
-      runAction("escurel doctor", () => invoke("run_doctor_cmd"), { showOutput: true });
+    $("overview-reveal-btn").addEventListener("click", () => {
+      const path = getActiveWorkspace(state.snapshot)?.sync_path;
+      if (path) revealPath(path);
     });
 
-    $("backup-btn").addEventListener("click", async () => {
-      const ws = state.snapshot?.status?.active_workspace || null;
-      const res = await runAction("escurel backup", () => invoke("run_backup_cmd", { workspace: ws }), {
-        showOutput: true,
-      });
-      if (res) setToast("success", "Workspace backup created.");
+    $("qa-ingest").addEventListener("click", () => pickAndIngestFiles(true));
+    $("qa-clients").addEventListener("click", () => setView("clients"));
+    $("qa-backup").addEventListener("click", runBackupAction);
+    $("qa-doctor").addEventListener("click", () => {
+      setView("health");
+      runDoctorCheck();
     });
 
-    $("autostart-toggle").addEventListener("change", async (e) => {
-      const enabled = e.target.checked;
-      try {
-        await invoke("set_autostart_cmd", { enabled });
-        setToast("success", enabled ? "Launch at login enabled." : "Launch at login disabled.");
-        await refresh();
-      } catch (err) {
-        e.target.checked = !enabled;
-        setToast("danger", `Could not update login autostart: ${err}`);
-      }
-    });
-
-    // Wizard events
-    $("wizard-custom-folder").addEventListener("input", (e) => {
-      state.customFolder = e.target.value;
-      updateWizardSummary();
-    });
-    $("wizard-workspace-input").addEventListener("input", (e) => {
-      state.workspaceName = e.target.value.trim() || "personal";
-      updateWizardSummary();
-    });
-    $("wizard-pack-select").addEventListener("change", (e) => {
-      state.packName = e.target.value;
-      updateWizardSummary();
-    });
-    $("wizard-next-1").addEventListener("click", () => {
-      state.wizardStep = 2;
-      render();
-    });
-    $("wizard-back-2").addEventListener("click", () => {
-      state.wizardStep = 1;
-      render();
-    });
-    $("wizard-init-btn").addEventListener("click", async () => {
-      const syncDir = computeSelectedSyncDir(state.snapshot);
-      state.wizardInitializing = true;
-      try {
-        const initRes = await runAction(
-          "escurel init",
-          () =>
-            invoke("run_init_cmd", {
-              workspace: state.workspaceName,
-              pack: state.packName,
-              syncDir,
-            }),
-          { refreshAfter: false }
-        );
-        if (!initRes) return;
-        const upRes = await runAction("escurel up", () => invoke("run_up_cmd"), {
-          refreshAfter: false,
-        });
-        if (!upRes) return;
-        state.wizardStep = 3;
-        await refresh();
-        setToast("success", "Workspace initialized and daemon started.");
-      } finally {
-        state.wizardInitializing = false;
-        render();
-      }
-    });
-    $("wizard-finish-btn").addEventListener("click", () => {
-      state.wizardStep = 4;
-      setToast(null, null);
-      render();
-    });
-
-    // Add Workspace inline panel
-    $("toggle-add-ws-btn").addEventListener("click", () => {
-      state.addWsOpen = !state.addWsOpen;
-      render();
-    });
-    $("add-ws-cancel-btn").addEventListener("click", () => {
-      state.addWsOpen = false;
-      render();
-    });
-    $("add-ws-submit-btn").addEventListener("click", async () => {
-      const name = $("add-ws-name").value.trim();
-      const pack = $("add-ws-pack").value;
-      if (!name) {
-        setToast("warning", "Enter a workspace name first.");
-        return;
-      }
-      const custom = $("add-ws-custom-dir").value.trim();
-      const sel = $("add-ws-folder-select");
-      const selOpt = sel.selectedOptions[0];
-      let syncDir = null;
-      if (custom) {
-        syncDir = custom;
-      } else if (sel.value) {
-        syncDir = selOpt?.dataset?.provider === "obsidian" ? sel.value : `${sel.value}/${name}`;
-      }
-      const res = await runAction("escurel workspace add", () =>
-        invoke("run_workspace_add_cmd", { name, pack, syncDir })
-      );
-      if (res) {
-        state.addWsOpen = false;
-        $("add-ws-name").value = "";
-        $("add-ws-custom-dir").value = "";
-        setToast("success", `Workspace "${name}" created.`);
-        render();
-      }
-    });
-
-    // Document Ingest manual path + drag-drop styling fallback
+    // Ingest
+    $("ingest-pick-files-btn").addEventListener("click", () => pickAndIngestFiles(false));
+    $("ingest-pick-folder-btn").addEventListener("click", pickAndIngestFolder);
     $("ingest-path-btn").addEventListener("click", () => {
       const raw = $("ingest-path-input").value;
       const paths = raw
@@ -944,71 +1605,384 @@
         $("ingest-path-btn").click();
       }
     });
-
-    // Embeddings Provider Switcher
-    $("embedding-provider-select").addEventListener("change", () => {
-      state.embeddingDirty = true;
-      updateEmbeddingHint();
+    $("ingest-clear-btn").addEventListener("click", () => {
+      state.ingestActivity = [];
+      state.ingestStatus = null;
+      renderIngestView(state.snapshot);
     });
-    $("embedding-model-input").addEventListener("input", () => {
+
+    // Search & Models
+    $("mode-card-zero").addEventListener("click", () => {
+      state.embeddingMode = "zero";
       state.embeddingDirty = true;
+      renderSearchView(state.snapshot);
+    });
+    $("mode-card-hybrid").addEventListener("click", () => {
+      state.embeddingMode = "hybrid";
+      state.embeddingDirty = true;
+      renderSearchView(state.snapshot);
+    });
+    for (const btn of document.querySelectorAll("#hybrid-config-panel .seg-btn")) {
+      btn.addEventListener("click", () => {
+        state.embeddingProvider = btn.dataset.provider;
+        state.embeddingDirty = true;
+        renderSearchView(state.snapshot);
+      });
+    }
+    $("embedding-api-key-input").addEventListener("input", () => {
+      state.embeddingDirty = true;
+      $("embedding-dirty-chip").classList.remove("hidden");
+    });
+    $("embedding-key-toggle-btn").addEventListener("click", () => {
+      state.embeddingKeyVisible = !state.embeddingKeyVisible;
+      renderSearchView(state.snapshot);
+    });
+    $("embedding-pick-key-btn").addEventListener("click", async () => {
+      try {
+        const file = await tauriInvoke("pick_key_file_cmd", {});
+        if (!file) return;
+        state.embeddingKeyFile = file;
+        state.embeddingDirty = true;
+        renderSearchView(state.snapshot);
+      } catch (err) {
+        setToast("danger", `Could not select key file: ${err}`);
+      }
+    });
+    $("embedding-clear-key-btn").addEventListener("click", () => {
+      state.embeddingKeyFile = "";
+      state.embeddingDirty = true;
+      renderSearchView(state.snapshot);
+    });
+    $("embedding-model-input").addEventListener("input", (e) => {
+      state.embeddingModel = e.target.value;
+      state.embeddingDirty = true;
+      $("embedding-dirty-chip").classList.remove("hidden");
     });
     $("embedding-apply-btn").addEventListener("click", async () => {
-      const provider = $("embedding-provider-select").value;
-      const modelRaw = $("embedding-model-input").value.trim();
-      const model = modelRaw || null;
+      const provider = state.embeddingMode === "zero" ? "zero" : state.embeddingProvider;
+      const model =
+        provider === "zero" ? null : state.embeddingModel.trim() || null;
+      const apiKeyRaw =
+        provider === "zero" ? "" : $("embedding-api-key-input").value.trim();
+      const apiKey = apiKeyRaw || null;
+      const apiKeyFile =
+        provider === "zero" ? null : state.embeddingKeyFile || null;
+
       const res = await runAction(
-        "escurel embedding set",
-        () => invoke("run_embedding_set_cmd", { provider, model }),
-        { showOutput: true }
+        "Save search settings",
+        () =>
+          tauriInvoke("save_api_key_and_set_embedding_cmd", {
+            provider,
+            model,
+            apiKey,
+            apiKeyFile,
+            restartDaemon: true,
+          }),
+        { refreshAfter: true }
       );
       if (res) {
         state.embeddingDirty = false;
-        const notes = [];
-        if (res.restart_required) notes.push("Restart the daemon to apply changes.");
-        if (res.confirm_reembed_needed) notes.push("Re-embedding confirmation will be needed on restart.");
-        state.embeddingStatus = {
-          kind: "ok",
-          text: `Saved provider "${provider}".${notes.length ? " " + notes.join(" ") : ""}`,
-        };
-        setToast("success", state.embeddingStatus.text);
+        $("embedding-api-key-input").value = "";
+        state.embeddingKeyVisible = false;
+        const msg = res.restarted
+          ? `Saved "${provider}" and restarted daemon.`
+          : `Saved "${provider}" search settings.`;
+        state.embeddingStatus = { kind: "ok", text: msg };
+        setToast("success", msg);
       } else {
-        state.embeddingStatus = {
-          kind: "err",
-          text: "Could not save provider — expand Technical details.",
-        };
+        state.embeddingStatus = { kind: "err", text: "Could not save search settings." };
       }
-      renderInlineStatus("embedding-status", state.embeddingStatus);
+      renderSearchView(state.snapshot);
     });
 
-    // Footer Update Check
+    // Backups & Health
+    $("doctor-btn").addEventListener("click", runDoctorCheck);
+    $("backup-btn").addEventListener("click", runBackupAction);
+    $("backup-reveal-btn").addEventListener("click", () => {
+      if (state.lastBackup?.archive) revealPath(state.lastBackup.archive);
+    });
+    $("restore-pick-btn").addEventListener("click", async () => {
+      const activeWs = getActiveWorkspace(state.snapshot);
+      try {
+        const archive = await tauriInvoke("pick_backup_archive_cmd", {
+          defaultPath: activeWs?.sync_path || null,
+        });
+        if (!archive) return;
+        state.pendingRestorePath = archive;
+        renderHealthView(state.snapshot);
+      } catch (err) {
+        setToast("danger", `Could not open backup picker: ${err}`);
+      }
+    });
+    $("restore-cancel-btn").addEventListener("click", () => {
+      state.pendingRestorePath = null;
+      renderHealthView(state.snapshot);
+    });
+    $("restore-confirm-btn").addEventListener("click", async () => {
+      const archivePath = state.pendingRestorePath;
+      if (!archivePath) return;
+      const ws = state.snapshot?.status?.active_workspace || null;
+      const res = await runAction(
+        "Restore backup",
+        () => tauriInvoke("run_restore_cmd", { archivePath, workspace: ws, force: true }),
+        { refreshAfter: true }
+      );
+      if (res) {
+        state.pendingRestorePath = null;
+        state.backupRaw = JSON.stringify(res, null, 2);
+        const count = typeof res.restored_files === "number" ? res.restored_files : null;
+        setToast(
+          "success",
+          count != null
+            ? `Restored ${count} file${count === 1 ? "" : "s"} from backup.`
+            : "Workspace restored from backup."
+        );
+      }
+      renderHealthView(state.snapshot);
+    });
+
+    // Settings
+    $("autostart-switch").addEventListener("click", async () => {
+      if (state.busy) return;
+      const next = !Boolean(state.snapshot?.autostart_enabled);
+      try {
+        await tauriInvoke("set_autostart_cmd", { enabled: next });
+        setToast("success", next ? "Launch at login enabled." : "Launch at login disabled.");
+        await refresh();
+      } catch (err) {
+        setToast("danger", `Could not update login autostart: ${err}`);
+      }
+    });
+
+    $("settings-reveal-data-btn").addEventListener("click", () => {
+      const dataDir = state.snapshot?.data_dir || state.snapshot?.status?.data_dir;
+      if (dataDir) revealPath(dataDir);
+    });
+
     $("check-update-btn").addEventListener("click", async () => {
-      if (!invoke) return;
+      if (!hasIpc()) return;
       const btn = $("check-update-btn");
       btn.disabled = true;
-      state.updateStatus = { kind: "info", text: "Checking..." };
-      renderFooter(state.snapshot);
+      state.updateStatus = { kind: "info", text: "Checking…" };
+      renderSettingsView(state.snapshot);
       try {
-        const res = await invoke("check_update_cmd");
-        if (res.error) {
-          state.updateStatus = { kind: "err", text: `Offline / unavailable (${res.error})` };
-        } else if (res.update_available && res.latest_version) {
+        const res = await tauriInvoke("check_update_cmd");
+        if (res?.error) {
+          state.updateStatus = { kind: "err", text: `Offline (${res.error})` };
+        } else if (res?.update_available && res?.latest_version) {
           state.updateStatus = {
             kind: "update",
-            text: `Update available: ${res.latest_version}`,
+            text: `Update available: v${res.latest_version}`,
           };
         } else {
           state.updateStatus = { kind: "ok", text: "Up to date" };
         }
       } catch (err) {
-        state.updateStatus = { kind: "err", text: `Update check failed: ${err}` };
+        state.updateStatus = { kind: "err", text: `Check failed: ${err}` };
       } finally {
         btn.disabled = false;
-        renderFooter(state.snapshot);
+        renderSettingsView(state.snapshot);
       }
     });
 
-    // Pause/resume polling when window visibility changes
+    $("uninstall-preview-btn").addEventListener("click", async () => {
+      const res = await runAction(
+        "Preview uninstall",
+        () => tauriInvoke("run_uninstall_dry_run_cmd", {}),
+        { refreshAfter: false }
+      );
+      if (res) {
+        state.uninstallPreview = res;
+        renderSettingsView(state.snapshot);
+      }
+    });
+
+    // Onboarding wizard
+    $("wizard-pick-folder-btn").addEventListener("click", async () => {
+      try {
+        const picked = await tauriInvoke("pick_folder_cmd", {
+          defaultPath: state.snapshot?.default_root || null,
+        });
+        if (!picked) return;
+        state.customFolder = picked;
+        $("wizard-custom-folder").value = picked;
+        renderWizard(state.snapshot);
+      } catch (err) {
+        setToast("danger", `Could not open folder picker: ${err}`);
+      }
+    });
+    $("wizard-custom-folder").addEventListener("input", (e) => {
+      state.customFolder = e.target.value;
+      updateWizardSummary();
+    });
+    $("wizard-workspace-input").addEventListener("input", (e) => {
+      state.workspaceName = e.target.value.trim() || "personal";
+      updateWizardSummary();
+    });
+    for (const btn of $("wizard-pack-cards").querySelectorAll(".choice-card")) {
+      btn.addEventListener("click", () => {
+        state.packName = btn.dataset.pack;
+        renderWizard(state.snapshot);
+      });
+    }
+    $("wizard-next-1").addEventListener("click", () => {
+      state.wizardStep = 2;
+      render();
+    });
+    $("wizard-back-2").addEventListener("click", () => {
+      state.wizardStep = 1;
+      render();
+    });
+    $("wizard-init-btn").addEventListener("click", async () => {
+      const syncDir = computeSelectedSyncDir();
+      state.wizardInitializing = true;
+      try {
+        const initRes = await runAction(
+          "Initialize workspace",
+          () =>
+            tauriInvoke("run_init_cmd", {
+              workspace: state.workspaceName,
+              pack: state.packName,
+              syncDir,
+            }),
+          { refreshAfter: false }
+        );
+        if (!initRes) return;
+        const upRes = await runAction(
+          "Start daemon",
+          () => tauriInvoke("run_up_cmd"),
+          { refreshAfter: false }
+        );
+        if (!upRes) return;
+        state.wizardStep = 3;
+        await refresh();
+        setToast("success", "Workspace initialized and daemon started.");
+      } finally {
+        state.wizardInitializing = false;
+        render();
+      }
+    });
+    $("wizard-finish-btn").addEventListener("click", () => {
+      state.wizardStep = 4;
+      state.activeView = "overview";
+      setToast(null, null);
+      render();
+    });
+
+    // Add Workspace modal sheet
+    $("add-ws-close-btn").addEventListener("click", closeAddWorkspaceModal);
+    $("add-ws-cancel-btn").addEventListener("click", closeAddWorkspaceModal);
+    $("modal-add-ws").addEventListener("click", (e) => {
+      if (e.target === $("modal-add-ws")) closeAddWorkspaceModal();
+    });
+    for (const btn of $("add-ws-pack-cards").querySelectorAll(".choice-card")) {
+      btn.addEventListener("click", () => {
+        state.addWsPack = btn.dataset.pack;
+        renderAddWorkspaceModal(state.snapshot);
+      });
+    }
+    $("add-ws-pick-folder-btn").addEventListener("click", async () => {
+      try {
+        const picked = await tauriInvoke("pick_folder_cmd", {
+          defaultPath: state.snapshot?.default_root || null,
+        });
+        if (!picked) return;
+        state.addWsPickedDir = picked;
+        $("add-ws-custom-dir").value = picked;
+        renderAddWorkspaceModal(state.snapshot);
+      } catch (err) {
+        setToast("danger", `Could not open folder picker: ${err}`);
+      }
+    });
+    $("add-ws-custom-dir").addEventListener("input", (e) => {
+      state.addWsPickedDir = e.target.value.trim();
+      $("add-ws-picked-path").textContent = state.addWsPickedDir || "Using location above";
+    });
+    $("add-ws-submit-btn").addEventListener("click", async () => {
+      const name = $("add-ws-name").value.trim();
+      if (!name) {
+        setToast("warning", "Enter a workspace name first.");
+        $("add-ws-name").focus();
+        return;
+      }
+      const custom = $("add-ws-custom-dir").value.trim() || state.addWsPickedDir;
+      const sel = $("add-ws-folder-select");
+      const selOpt = sel.selectedOptions[0];
+      let syncDir = null;
+      if (custom) {
+        syncDir = custom;
+      } else if (sel.value) {
+        syncDir = selOpt?.dataset?.provider === "obsidian" ? sel.value : `${sel.value}/${name}`;
+      }
+      const res = await runAction("Create workspace", () =>
+        tauriInvoke("run_workspace_add_cmd", {
+          name,
+          pack: state.addWsPack,
+          syncDir,
+        })
+      );
+      if (res) {
+        state.addWsOpen = false;
+        state.addWsPickedDir = "";
+        $("add-ws-name").value = "";
+        $("add-ws-custom-dir").value = "";
+        setToast("success", `Workspace "${name}" created.`);
+        render();
+      }
+    });
+
+    // Global keyboard shortcuts
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (state.addWsOpen) {
+          closeAddWorkspaceModal();
+        } else if (state.pendingRestorePath) {
+          state.pendingRestorePath = null;
+          renderHealthView(state.snapshot);
+        }
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey || e.shiftKey) return;
+
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName;
+      const isVisibleField =
+        (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") &&
+        !activeEl.closest(".hidden");
+      if (isVisibleField && e.key.toLowerCase() !== "r") return;
+      if (isWizardActive() || !state.snapshot?.binary_path) return;
+
+      if (e.key >= "1" && e.key <= "5") {
+        const viewId = VIEW_SHORTCUTS[Number(e.key) - 1];
+        if (viewId) {
+          e.preventDefault();
+          setView(viewId);
+        }
+        return;
+      }
+      if (e.key === ",") {
+        e.preventDefault();
+        setView("settings");
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "o") {
+        const path = getActiveWorkspace(state.snapshot)?.sync_path;
+        if (path) {
+          e.preventDefault();
+          revealPath(path);
+        }
+      } else if (k === "i") {
+        e.preventDefault();
+        pickAndIngestFiles(true);
+      } else if (k === "r") {
+        e.preventDefault();
+        refresh();
+      }
+    });
+
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && !state.busy && !isWizardActive()) {
         refresh();
@@ -1036,43 +2010,78 @@
       });
       return;
     }
-    if (listen) {
-      listen("tauri://drag-over", () => dropzone?.classList.add("is-dragover"));
-      listen("tauri://drag-leave", () => dropzone?.classList.remove("is-dragover"));
-      listen("tauri://drag-drop", (event) => {
-        dropzone?.classList.remove("is-dragover");
-        const paths = event?.payload?.paths;
-        if (Array.isArray(paths) && paths.length > 0) {
-          ingestPaths(paths);
+    tauriListen("tauri://drag-over", () => dropzone?.classList.add("is-dragover"));
+    tauriListen("tauri://drag-leave", () => dropzone?.classList.remove("is-dragover"));
+    tauriListen("tauri://drag-drop", (event) => {
+      dropzone?.classList.remove("is-dragover");
+      const paths = event?.payload?.paths;
+      if (Array.isArray(paths) && paths.length > 0) {
+        ingestPaths(paths);
+      }
+    });
+  }
+
+  function bindTrayEvents() {
+    tauriListen("escurel://status-updated", () => refresh());
+    tauriListen("escurel://navigate", (event) => {
+      const target =
+        typeof event?.payload === "string"
+          ? event.payload
+          : event?.payload?.view;
+      if (target && VIEW_META[target]) {
+        setView(target);
+      }
+    });
+    tauriListen("escurel://diagnostic", (event) => {
+      const payload = event?.payload;
+      if (!payload) return;
+      const label = String(payload.label || "");
+      const data = payload.data;
+      if (label.startsWith("escurel doctor")) {
+        if (data && typeof data === "object") {
+          state.doctorReport = data;
+          state.doctorRaw = JSON.stringify(data, null, 2);
+        } else {
+          state.doctorReport = { ok: false, checks: [] };
+          state.doctorRaw = String(data || "");
         }
-      });
-    }
+      } else if (label.startsWith("escurel backup")) {
+        if (data && typeof data === "object") {
+          state.lastBackup = data;
+          state.backupRaw = JSON.stringify(data, null, 2);
+        } else {
+          state.backupRaw = String(data || "");
+        }
+      }
+      render();
+    });
+    tauriListen("escurel://minimized-to-tray", () => {
+      try {
+        if (!localStorage.getItem(TRAY_HINT_STORAGE_KEY)) {
+          localStorage.setItem(TRAY_HINT_STORAGE_KEY, "1");
+          setToast(
+            "success",
+            "Escurel keeps running in your menu bar or system tray. Click its icon anytime to reopen."
+          );
+        }
+      } catch {
+        // Ignore restricted storage environments.
+      }
+    });
+  }
+
+  function startBackgroundPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(() => {
+      if (document.hidden || state.busy || isWizardActive()) return;
+      refresh();
+    }, POLL_INTERVAL_MS);
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
     bindEvents();
     bindDragDrop();
-    if (listen) {
-      listen("escurel://status-updated", () => refresh());
-      listen("escurel://diagnostic", (event) => {
-        if (event?.payload) {
-          setOutput(event.payload.label || "diagnostic", event.payload.data);
-        }
-      });
-      listen("escurel://minimized-to-tray", () => {
-        try {
-          if (!localStorage.getItem(TRAY_HINT_STORAGE_KEY)) {
-            localStorage.setItem(TRAY_HINT_STORAGE_KEY, "1");
-            setToast(
-              "success",
-              "Escurel is still running in your menu bar / system tray. Click the icon anytime to reopen."
-            );
-          }
-        } catch {
-          // Ignore storage unavailability in restricted webviews.
-        }
-      });
-    }
+    bindTrayEvents();
     await refresh();
     startBackgroundPolling();
   });
