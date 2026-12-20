@@ -107,6 +107,7 @@ mod local_watch;
 mod mcp;
 mod mcp_admin_tools;
 mod mcp_agent_ux;
+mod mcp_apps;
 mod mcp_ax_round2;
 mod mcp_lifecycle;
 mod mcp_session_tools;

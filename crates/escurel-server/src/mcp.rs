@@ -91,6 +91,7 @@ pub(crate) use tools_write::announce_captured;
 mod skill_improvement;
 mod tools_read;
 mod tools_write;
+mod ui_resources;
 pub(crate) use ingest::{
     IngestRequest, IngestUploadRequest, blob_get, ingest, ingest_local_bytes, ingest_upload,
 };
@@ -553,6 +554,8 @@ async fn mcp_inner(
     let result = match req.method.as_str() {
         "initialize" => Ok(initialize_result(&req.params)),
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(ui_resources::list_resources()),
+        "resources/read" => ui_resources::read_resource(&req.params),
         "tools/list" => match agent_claim.as_deref() {
             // An agent token is offered what its `scopes.tools` lets it call,
             // read from the agent's page exactly as `tools/call` reads it — so
@@ -870,7 +873,15 @@ fn initialize_result(params: &Value) -> Value {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     json!({
         "protocolVersion": protocol_version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "extensions": {
+                ui_resources::UI_EXTENSION_ID: {
+                    "mimeTypes": [ui_resources::MCP_APP_MIME],
+                }
+            },
+        },
         "serverInfo": {
             "name": "escurel",
             "version": env!("CARGO_PKG_VERSION"),
