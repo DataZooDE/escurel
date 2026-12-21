@@ -74,6 +74,7 @@ const mcpApps = [
   { name: 'review', title: 'Escurel Draft Review', entry: 'src/mcp-apps/review-app.ts' },
   { name: 'inspector', title: 'Escurel Inspector', entry: 'src/mcp-apps/inspector-app.ts' },
   { name: 'run', title: 'Escurel Run Detail', entry: 'src/mcp-apps/run-app.ts' },
+  { name: 'inbox', title: 'Escurel Inbox', entry: 'src/mcp-apps/inbox-app.ts' },
 ];
 
 for (const app of mcpApps) {

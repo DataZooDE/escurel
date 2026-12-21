@@ -9,7 +9,7 @@ import type {
   ShownDetails,
   WebviewToHost,
 } from '../../shared/protocol';
-import type { Draft, ExpandResponse, Instance, SearchHit, Skill } from '../../shared/types';
+import type { Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
 import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
 import { theme } from '../../theme/theme.css';
 import '../overview/overview';
@@ -17,6 +17,7 @@ import '../page-as-ui/page-as-ui';
 import '../skill-page/skill-page';
 import '../details/details';
 import '../review-preview/review-preview';
+import '../shared/trigger-dialog';
 
 type ActiveView =
   | { kind: 'home' }
@@ -68,6 +69,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private statusMessage = '';
   @state() private errorMessage = '';
   @state() private loaded = false;
+  @state() private runtimes: Runtime[] = [];
+  @state() private triggerOpen = false;
+  @state() private triggerSkill = '';
+  @state() private triggerPageId = '';
+  @state() private triggerMode: 'run' | 'plan' = 'run';
 
   get activePageId(): string | undefined {
     return this.activeView.kind === 'page' ? this.activeView.pageId : undefined;
@@ -330,11 +336,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (!t) return;
     this.errorMessage = '';
     try {
-      const [tools, skills] = await Promise.all([
+      const [tools, skills, rtRes] = await Promise.all([
         t.listTools().catch(() => [] as string[]),
         t.listSkills(),
+        t.listRuntimes ? t.listRuntimes().catch(() => ({ runtimes: [] })) : Promise.resolve({ runtimes: [] }),
       ]);
       this.skills = skills;
+      this.runtimes = rtRes.runtimes ?? [];
       this.canListDrafts = tools.includes('list_drafts');
 
       const instanceEntries = await Promise.all(
@@ -583,6 +591,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
     };
   }
 
+  private openTrigger(skill: string, pageId = '', mode: 'run' | 'plan' = 'run'): void {
+    this.triggerSkill = skill;
+    this.triggerPageId = pageId;
+    this.triggerMode = mode;
+    this.triggerOpen = true;
+  }
+
   private onPageMessage(e: CustomEvent<WebviewToHost>): void {
     const m = e.detail;
     if (m.type === 'show-raw') {
@@ -595,6 +610,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
     } else if (m.type === 'view-skill') {
       const skillId = this.activePage?.page?.skill;
       if (skillId) this.openSkill(skillId);
+    } else if (m.type === 'start-skill') {
+      const mode = m.mode === 'plan' ? 'plan' : 'run';
+      const pageId = this.activePage?.page?.page_id ?? '';
+      this.openTrigger(m.skill, pageId, mode);
     }
   }
 
@@ -773,12 +792,27 @@ export class EscurelKnowledgeExplorer extends LitElement {
         : undefined;
       return html`
         <main class="pane-document">
+          <div class="doc-toolbar">
+            <span class="muted">skill/${view.skillId}</span>
+            <div class="toolbar-actions">
+              <button
+                type="button"
+                class="primary"
+                data-action="run-with-harness"
+                @click=${() => this.openTrigger(view.skillId, '', 'run')}
+              >
+                Run with Harness…
+              </button>
+            </div>
+          </div>
           ${banners}
           <escurel-skill-page
             .model=${model}
-            @escurel-message=${(e: CustomEvent<{ type: string; pageId?: string }>) => {
+            @escurel-message=${(e: CustomEvent<{ type: string; pageId?: string; skill?: string; mode?: string }>) => {
               if (e.detail.type === 'open-page' && e.detail.pageId) {
                 void this.openPage(e.detail.pageId);
+              } else if (e.detail.type === 'start-skill' && e.detail.skill) {
+                this.openTrigger(e.detail.skill, '', e.detail.mode === 'plan' ? 'plan' : 'run');
               }
             }}
           ></escurel-skill-page>
@@ -859,6 +893,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
         <div class="doc-toolbar">
           <span class="muted">${view.pageId}</span>
           <div class="toolbar-actions">
+            <button
+              type="button"
+              class="primary"
+              data-action="run-with-harness"
+              @click=${() =>
+                this.openTrigger(
+                  this.activePage?.page?.skill ?? view.pageId.split('/')[1] ?? '',
+                  view.pageId,
+                  'run',
+                )}
+            >
+              Run with Harness…
+            </button>
             <button
               class="toggle-raw"
               @click=${() => {
@@ -1026,6 +1073,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
       <div class="shell">
         ${this.renderCatalogue()} ${this.renderDocument()} ${this.renderContextRail()}
       </div>
+      <escurel-trigger-dialog
+        .open=${this.triggerOpen}
+        .transport=${this.transport}
+        .skill=${this.triggerSkill}
+        .pageId=${this.triggerPageId}
+        .mode=${this.triggerMode}
+        .skills=${this.skills}
+        .runtimes=${this.runtimes}
+        @escurel-close=${() => {
+          this.triggerOpen = false;
+        }}
+        @escurel-triggered=${(e: CustomEvent<{ eventId: string }>) => {
+          this.statusMessage = `Queued manual run event ${e.detail.eventId}.`;
+        }}
+      ></escurel-trigger-dialog>
     `;
   }
 }

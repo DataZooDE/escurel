@@ -1,6 +1,7 @@
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
+  CaptureEventRequest,
   Draft,
   EventsPage,
   ExpandResponse,
@@ -32,8 +33,11 @@ import {
   deriveCapabilities,
   normalizeNeighbours,
   normalizeToolDescriptors,
+  sendRunControlViaTransport,
   toServerNeighbourDirection,
   unwrapMcpToolResult,
+  type AssignEventResponse,
+  type CaptureEventResponse,
   type DeletePageResponse,
   type DiscardDraftResponse,
   type EscurelCapabilities,
@@ -42,12 +46,16 @@ import {
   type ListEndpointsResponse,
   type ListPacksResponse,
   type NeighboursResponse,
+  type RunControlInput,
+  type SendRunControlOptions,
   type ToolDescriptor,
   type ValidateBindingsResponse,
   type ValidateEndpointsResponse,
   type WebhookDeliveriesResponse,
   type WhoAmI,
 } from './types';
+import type { ControlResult } from '../shared/controlResult';
+import type { SendOutcome } from '../shared/controlWait';
 
 export type TauriInvokeFn = (
   cmd: string,
@@ -218,6 +226,24 @@ export class TauriTransport implements EscurelTransport {
 
   listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
     return this.callTool<EventsPage>('list_inbox', { ...req });
+  }
+
+  captureEvent(req: CaptureEventRequest): Promise<CaptureEventResponse> {
+    return this.callTool<CaptureEventResponse>('capture_event', { ...req });
+  }
+
+  assignEvent(eventId: string, instancePageId: string): Promise<AssignEventResponse> {
+    return this.callTool<AssignEventResponse>('assign_event', {
+      event_id: eventId,
+      instance_page_id: instancePageId,
+    });
+  }
+
+  sendRunControl(
+    req: RunControlInput,
+    opts?: SendRunControlOptions,
+  ): Promise<SendOutcome<ControlResult>> {
+    return sendRunControlViaTransport(this, req, opts);
   }
 
   listLineage(req: ListLineageRequest): Promise<ListLineageResponse> {
