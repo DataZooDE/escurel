@@ -10,8 +10,25 @@ export * from './components/skill-page/skill-page';
 export * from './components/overview/overview';
 export * from './components/details/details';
 export * from './components/review-preview/review-preview';
+export * from './components/run/run-transcript';
+export * from './components/run/run-detail';
+export * from './components/thread/node-icons';
+export * from './components/thread/viewport';
+export * from './components/thread/thread-canvas';
+export * from './components/chat/chat';
+export * from './components/inspector/inspector-shell';
+export * from './components/runs-panel/runs-panel';
+export * from './components/chat-panel/chat-panel';
+
 import { TauriTransport } from './transport/tauri';
 import type { EscurelKnowledgeExplorer } from './components/knowledge-explorer/knowledge-explorer';
+import type { EscurelInspectorShell, InspectorTab } from './components/inspector/inspector-shell';
+import type { EscurelRunsPanel } from './components/runs-panel/runs-panel';
+import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
+
+export function createTauriTransport(workspace: string): TauriTransport {
+  return new TauriTransport({ workspace });
+}
 
 export function mountEscurelExplorer(
   container: HTMLElement,
@@ -19,6 +36,41 @@ export function mountEscurelExplorer(
 ): EscurelKnowledgeExplorer {
   const el = document.createElement('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
   if (options.initialPageId) el.initialPageId = options.initialPageId;
+  el.transport = new TauriTransport({ workspace: options.workspace });
+  container.replaceChildren(el);
+  return el;
+}
+
+export function mountEscurelInspector(
+  container: HTMLElement,
+  options: { workspace: string; activeTab?: InspectorTab; initialQueryRef?: string },
+): EscurelInspectorShell {
+  const el = document.createElement('escurel-inspector-shell') as EscurelInspectorShell;
+  if (options.activeTab) el.activeTab = options.activeTab;
+  if (options.initialQueryRef) el.initialQueryRef = options.initialQueryRef;
+  el.transport = new TauriTransport({ workspace: options.workspace });
+  container.replaceChildren(el);
+  return el;
+}
+
+export function mountEscurelRuns(
+  container: HTMLElement,
+  options: { workspace: string; initialRunId?: string },
+): EscurelRunsPanel {
+  const el = document.createElement('escurel-runs-panel') as EscurelRunsPanel;
+  if (options.initialRunId) el.initialRunId = options.initialRunId;
+  el.transport = new TauriTransport({ workspace: options.workspace });
+  container.replaceChildren(el);
+  return el;
+}
+
+export function mountEscurelChat(
+  container: HTMLElement,
+  options: { workspace: string; channel?: string; channels?: string[] },
+): EscurelChatPanel {
+  const el = document.createElement('escurel-chat-panel') as EscurelChatPanel;
+  if (options.channel) el.channel = options.channel;
+  if (options.channels) el.channels = options.channels;
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

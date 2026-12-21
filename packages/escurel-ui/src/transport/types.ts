@@ -1,20 +1,153 @@
 import type {
+  AppendMessageRequest,
+  AppendMessageResponse,
   Draft,
+  EventsPage,
   ExpandResponse,
+  FetchRunTranscriptResponse,
+  GetRunToolCallsRequest,
+  GetRunToolCallsResponse,
+  Instance,
+  ListEventsRequest,
+  ListInboxRequest,
   ListInstancesResponse,
+  ListLineageRequest,
+  ListLineageResponse,
+  ListMessagesRequest,
+  ListMessagesResponse,
+  ListRuntimesResponse,
   PromoteDraftResponse,
+  QueryInstanceRequest,
+  QueryInstanceResponse,
   ResolveResponse,
   SearchResponse,
   Skill,
   UpdatePageResponse,
+  UsageReportRequest,
+  UsageReportResponse,
 } from '../shared/types';
 
 export interface WhoAmI {
   subject: string;
+  tenant?: string;
+  is_admin?: boolean;
+  service?: 'runner' | 'bridge';
   role?: string;
   workspace?: string;
   capabilities?: Record<string, boolean>;
   [key: string]: unknown;
+}
+
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface ToolDescriptor {
+  name: string;
+  description?: string;
+  scope?: 'agent' | 'admin' | string;
+  annotations?: ToolAnnotations;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  _meta?: {
+    escurel?: { execution?: string };
+    ui?: { resourceUri?: string };
+    [key: string]: unknown;
+  };
+}
+
+export interface EscurelCapabilities {
+  isAdmin: boolean;
+  subject: string;
+  tenant?: string;
+  workspace?: string;
+  service?: string;
+  availableTools: string[];
+  hasRuns: boolean;
+  hasChat: boolean;
+  hasAgents: boolean;
+  hasRuntimes: boolean;
+  hasBackends: boolean;
+  hasWebhooks: boolean;
+}
+
+export interface CredentialSummary {
+  name: string;
+  connector: string;
+  created_at: string | null;
+  created_by: string | null;
+}
+
+export interface ListCredentialsResponse {
+  credentials: CredentialSummary[];
+}
+
+export interface EndpointSummary {
+  name: string;
+  kind: string;
+  base_url: string;
+  auth_scheme: string;
+  secret_kind?: string | null;
+  created_at: string | null;
+  created_by: string | null;
+}
+
+export interface ListEndpointsResponse {
+  endpoints: EndpointSummary[];
+}
+
+export interface EndpointProbeResult {
+  name: string;
+  kind: string;
+  status: string;
+  detail?: string | null;
+}
+
+export interface ValidateEndpointsResponse {
+  ok: boolean;
+  unreachable: number;
+  endpoints: EndpointProbeResult[];
+}
+
+export interface BindingProbeResult {
+  page_id: string;
+  view: string;
+  status: string;
+  detail?: string | null;
+}
+
+export interface ValidateBindingsResponse {
+  ok: boolean;
+  degraded: number;
+  bindings: BindingProbeResult[];
+}
+
+export interface PackSummary {
+  pack_id: string;
+  version: string;
+  vertical?: string | null;
+  publisher?: string | null;
+  content_hash?: string | null;
+}
+
+export interface ListPacksResponse {
+  packs: PackSummary[];
+}
+
+export interface WebhookDelivery {
+  event_id: string;
+  at_ms: number;
+  ok: boolean;
+  http_status: number | null;
+  error: string | null;
+}
+
+export interface WebhookDeliveriesResponse {
+  configured: boolean;
+  deliveries: WebhookDelivery[];
 }
 
 export interface NeighbourEdge {
@@ -40,6 +173,15 @@ export interface DiscardDraftResponse {
   ok: true;
   [key: string]: unknown;
 }
+
+export interface UnavailableCapabilityHint {
+  available: false;
+  tool: string;
+  reason: string;
+}
+
+/** Canonical system skill id for agent profile instances in `escurel-server`. */
+export const AGENT_SKILL_ID = 'escurel-agent';
 
 /**
  * Host-agnostic transport contract shared by VS Code webviews, Tauri Desktop, and SEP-1865 MCP Apps.
@@ -72,6 +214,75 @@ export interface EscurelTransport {
   getDraft(draftId: string): Promise<Draft>;
   promoteDraft(draftId: string): Promise<PromoteDraftResponse>;
   discardDraft(draftId: string): Promise<DiscardDraftResponse>;
+
+  // Phase 2 capability-aware methods (all 3 concrete adapters implement these).
+  listToolDescriptors?(): Promise<ToolDescriptor[]>;
+  getCapabilities?(): Promise<EscurelCapabilities>;
+  listAgents?(): Promise<Instance[]>;
+  usageReport?(req: UsageReportRequest): Promise<UsageReportResponse>;
+  listRuntimes?(): Promise<ListRuntimesResponse>;
+  listEvents?(req: ListEventsRequest): Promise<EventsPage>;
+  listInbox?(req?: ListInboxRequest): Promise<EventsPage>;
+  listLineage?(req: ListLineageRequest): Promise<ListLineageResponse>;
+  getRunToolCalls?(req: GetRunToolCallsRequest): Promise<GetRunToolCallsResponse>;
+  fetchRunTranscript?(runId: string): Promise<FetchRunTranscriptResponse>;
+  listMessages?(req: ListMessagesRequest): Promise<ListMessagesResponse>;
+  appendMessage?(req: AppendMessageRequest): Promise<AppendMessageResponse>;
+  listCredentials?(): Promise<ListCredentialsResponse>;
+  listEndpoints?(): Promise<ListEndpointsResponse>;
+  validateEndpoints?(): Promise<ValidateEndpointsResponse>;
+  validateBindings?(): Promise<ValidateBindingsResponse>;
+  queryInstance?(req: QueryInstanceRequest): Promise<QueryInstanceResponse>;
+  listPacks?(): Promise<ListPacksResponse>;
+  listWebhookDeliveries?(limit?: number): Promise<WebhookDeliveriesResponse>;
+}
+
+/** Combine `whoami` + `tools/list` names into host-agnostic Phase 2 capability flags. */
+export function deriveCapabilities(
+  whoami: WhoAmI,
+  toolNames: readonly string[],
+): EscurelCapabilities {
+  const set = new Set(toolNames);
+  const isAdmin = Boolean(whoami.is_admin === true || whoami.role === 'admin');
+  const has = (name: string) => set.has(name);
+  return {
+    isAdmin,
+    subject: whoami.subject,
+    ...(typeof whoami.tenant === 'string' ? { tenant: whoami.tenant } : {}),
+    ...(typeof whoami.workspace === 'string' ? { workspace: whoami.workspace } : {}),
+    ...(typeof whoami.service === 'string' ? { service: whoami.service } : {}),
+    availableTools: [...set].sort((a, b) => a.localeCompare(b)),
+    hasRuns: has('list_events') || has('list_lineage') || has('get_run_tool_calls'),
+    hasChat: has('list_messages') && has('append_message'),
+    hasAgents:
+      has('list_instances') &&
+      (has('usage_report') || has('list_runtimes') || has('list_events')),
+    hasRuntimes: has('list_runtimes'),
+    hasBackends:
+      isAdmin &&
+      (has('list_credentials') ||
+        has('list_endpoints') ||
+        has('validate_bindings') ||
+        has('list_packs')),
+    hasWebhooks: isAdmin && has('admin_webhook_deliveries'),
+  };
+}
+
+/** Normalize raw `tools/list` payloads (descriptor objects or plain strings) to `ToolDescriptor[]`. */
+export function normalizeToolDescriptors(raw: unknown): ToolDescriptor[] {
+  if (Array.isArray(raw)) {
+    return raw.flatMap((item): ToolDescriptor[] => {
+      if (typeof item === 'string') return [{ name: item }];
+      if (item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string') {
+        return [item as ToolDescriptor];
+      }
+      return [];
+    });
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { tools?: unknown }).tools)) {
+    return normalizeToolDescriptors((raw as { tools: unknown[] }).tools);
+  }
+  return [];
 }
 
 /** Helper to unwrap MCP `tools/call` responses (`structuredContent` or JSON text block). */
@@ -178,4 +389,14 @@ export function normalizeNeighbours(pageId: string, raw: unknown): NeighboursRes
     return { page_id: typeof obj.page_id === 'string' ? obj.page_id : pageId, inbound, outbound };
   }
   return { page_id: pageId, inbound: [], outbound: [] };
+}
+
+/** Resolve capabilities via any transport, tolerating hosts without `whoami` or `listToolDescriptors`. */
+export async function resolveCapabilities(transport: EscurelTransport): Promise<EscurelCapabilities> {
+  if (transport.getCapabilities) return transport.getCapabilities();
+  const [me, tools] = await Promise.all([
+    transport.whoami().catch(() => ({ subject: 'local', is_admin: false })),
+    transport.listTools().catch(() => [] as string[]),
+  ]);
+  return deriveCapabilities(me, tools);
 }

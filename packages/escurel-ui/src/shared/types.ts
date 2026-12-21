@@ -513,9 +513,11 @@ export interface QueryInstanceRequest {
   params?: Record<string, string | number | boolean>;
 }
 
-/** The rows a stored query returned. The gateway names the list `rows`. */
+/** The rows a stored query returned. Matches real `escurel-server` `{ rows, schema, truncated }`. */
 export interface QueryInstanceResponse {
   rows?: Array<Record<string, unknown>>;
+  schema?: Array<{ name: string; type: string }>;
+  truncated?: boolean;
 }
 
 /** `issue_agent_token` (#829): a revocable bearer for an external agent. Admin only. */

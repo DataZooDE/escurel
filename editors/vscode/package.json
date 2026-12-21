@@ -23,6 +23,7 @@
     "onCommand:escurel.focusMode.enter",
     "onCommand:escurel.focusMode.exit",
     "onCommand:escurel.focusMode.toggle",
+    "onCommand:escurel.openInspector",
     "onCommand:escurel.openOverview",
     "onCommand:escurel.search",
     "onCommand:escurel.showDetails",
@@ -596,6 +597,12 @@
         "title": "Open overview",
         "category": "Escurel",
         "icon": "$(home)"
+      },
+      {
+        "command": "escurel.openInspector",
+        "title": "Open inspector",
+        "category": "Escurel",
+        "icon": "$(inspect)"
       },
       {
         "command": "escurel.focusMode.enter",

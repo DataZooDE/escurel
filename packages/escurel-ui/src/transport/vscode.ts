@@ -1,21 +1,50 @@
 import type {
+  AppendMessageRequest,
+  AppendMessageResponse,
   Draft,
+  EventsPage,
   ExpandResponse,
+  FetchRunTranscriptResponse,
+  GetRunToolCallsRequest,
+  GetRunToolCallsResponse,
+  Instance,
+  ListEventsRequest,
+  ListInboxRequest,
   ListInstancesResponse,
+  ListLineageRequest,
+  ListLineageResponse,
+  ListMessagesRequest,
+  ListMessagesResponse,
+  ListRuntimesResponse,
   PromoteDraftResponse,
+  QueryInstanceRequest,
+  QueryInstanceResponse,
   ResolveResponse,
   SearchResponse,
   Skill,
   UpdatePageResponse,
+  UsageReportRequest,
+  UsageReportResponse,
 } from '../shared/types';
 import {
+  AGENT_SKILL_ID,
   buildListInstancesArgs,
+  deriveCapabilities,
   normalizeNeighbours,
+  normalizeToolDescriptors,
   toServerNeighbourDirection,
   type DeletePageResponse,
   type DiscardDraftResponse,
+  type EscurelCapabilities,
   type EscurelTransport,
+  type ListCredentialsResponse,
+  type ListEndpointsResponse,
+  type ListPacksResponse,
   type NeighboursResponse,
+  type ToolDescriptor,
+  type ValidateBindingsResponse,
+  type ValidateEndpointsResponse,
+  type WebhookDeliveriesResponse,
   type WhoAmI,
 } from './types';
 
@@ -97,9 +126,20 @@ export class VsCodeTransport implements EscurelTransport {
   }
 
   async listTools(): Promise<string[]> {
-    const res = await this.request<string[] | { tools?: Array<{ name: string }> }>('tools/list');
-    if (Array.isArray(res)) return res;
-    return (res.tools ?? []).map((t) => t.name);
+    return (await this.listToolDescriptors()).map((t) => t.name);
+  }
+
+  async listToolDescriptors(): Promise<ToolDescriptor[]> {
+    const res = await this.request<unknown>('tools/list');
+    return normalizeToolDescriptors(res);
+  }
+
+  async getCapabilities(): Promise<EscurelCapabilities> {
+    const [me, tools] = await Promise.all([
+      this.whoami().catch(() => ({ subject: 'local', is_admin: false })),
+      this.listTools().catch(() => [] as string[]),
+    ]);
+    return deriveCapabilities(me, tools);
   }
 
   async listSkills(): Promise<Skill[]> {
@@ -177,5 +217,82 @@ export class VsCodeTransport implements EscurelTransport {
 
   discardDraft(draftId: string): Promise<DiscardDraftResponse> {
     return this.request<DiscardDraftResponse>('discard_draft', { draft_id: draftId });
+  }
+
+  // ── Phase 2 wire methods ─────────────────────────────────────────────────
+
+  async listAgents(): Promise<Instance[]> {
+    const res = await this.request<ListInstancesResponse>('list_instances', {
+      skill_id: AGENT_SKILL_ID,
+      limit: 100,
+    });
+    return res?.instances ?? [];
+  }
+
+  usageReport(req: UsageReportRequest): Promise<UsageReportResponse> {
+    return this.request<UsageReportResponse>('usage_report', { ...req });
+  }
+
+  listRuntimes(): Promise<ListRuntimesResponse> {
+    return this.request<ListRuntimesResponse>('list_runtimes', {});
+  }
+
+  listEvents(req: ListEventsRequest): Promise<EventsPage> {
+    return this.request<EventsPage>('list_events', { ...req });
+  }
+
+  listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+    return this.request<EventsPage>('list_inbox', { ...req });
+  }
+
+  listLineage(req: ListLineageRequest): Promise<ListLineageResponse> {
+    return this.request<ListLineageResponse>('list_lineage', { ...req });
+  }
+
+  getRunToolCalls(req: GetRunToolCallsRequest): Promise<GetRunToolCallsResponse> {
+    return this.request<GetRunToolCallsResponse>('get_run_tool_calls', { ...req });
+  }
+
+  fetchRunTranscript(runId: string): Promise<FetchRunTranscriptResponse> {
+    return this.request<FetchRunTranscriptResponse>('fetch_blob', { run_id: runId });
+  }
+
+  listMessages(req: ListMessagesRequest): Promise<ListMessagesResponse> {
+    return this.request<ListMessagesResponse>('list_messages', { ...req });
+  }
+
+  appendMessage(req: AppendMessageRequest): Promise<AppendMessageResponse> {
+    return this.request<AppendMessageResponse>('append_message', { ...req });
+  }
+
+  listCredentials(): Promise<ListCredentialsResponse> {
+    return this.request<ListCredentialsResponse>('list_credentials', {});
+  }
+
+  listEndpoints(): Promise<ListEndpointsResponse> {
+    return this.request<ListEndpointsResponse>('list_endpoints', {});
+  }
+
+  validateEndpoints(): Promise<ValidateEndpointsResponse> {
+    return this.request<ValidateEndpointsResponse>('validate_endpoints', {});
+  }
+
+  validateBindings(): Promise<ValidateBindingsResponse> {
+    return this.request<ValidateBindingsResponse>('validate_bindings', {});
+  }
+
+  queryInstance(req: QueryInstanceRequest): Promise<QueryInstanceResponse> {
+    return this.request<QueryInstanceResponse>('query_instance', { ...req });
+  }
+
+  listPacks(): Promise<ListPacksResponse> {
+    return this.request<ListPacksResponse>('list_packs', {});
+  }
+
+  listWebhookDeliveries(limit?: number): Promise<WebhookDeliveriesResponse> {
+    return this.request<WebhookDeliveriesResponse>(
+      'admin_webhook_deliveries',
+      limit !== undefined ? { limit } : {},
+    );
   }
 }

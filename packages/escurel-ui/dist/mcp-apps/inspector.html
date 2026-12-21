@@ -1,0 +1,1203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Escurel Inspector</title>
+<style>
+:root {
+  --vscode-font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vscode-font-size: 13px;
+  --vscode-editor-font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --vscode-editor-background: #FFFFFF;
+  --vscode-sideBar-background: #F8FAFC;
+  --vscode-editorWidget-background: #F8FAFC;
+  --vscode-menu-background: #FFFFFF;
+  --vscode-menu-foreground: #0F172A;
+  --vscode-menu-border: #E2E8F0;
+  --vscode-menu-selectionBackground: #F1F5F9;
+  --vscode-menu-selectionForeground: #0F172A;
+  --vscode-foreground: #0F172A;
+  --vscode-descriptionForeground: #475569;
+  --vscode-widget-border: #E2E8F0;
+  --vscode-panel-border: #E2E8F0;
+  --vscode-focusBorder: #0B4F4A;
+  --vscode-button-background: #0B4F4A;
+  --vscode-button-foreground: #FFFFFF;
+  --vscode-button-hoverBackground: #093E3A;
+  --vscode-button-secondaryBackground: #F8FAFC;
+  --vscode-button-secondaryForeground: #0F172A;
+  --vscode-button-secondaryHoverBackground: #E2E8F0;
+  --vscode-badge-background: #F1F5F9;
+  --vscode-badge-foreground: #0F172A;
+  --vscode-input-background: #FFFFFF;
+  --vscode-input-foreground: #0F172A;
+  --vscode-input-border: #CBD5E1;
+  --vscode-list-hoverBackground: #F1F5F9;
+  --vscode-editor-inactiveSelectionBackground: #E2E8F0;
+  --vscode-textLink-foreground: #0B4F4A;
+  --vscode-textLink-activeForeground: #093E3A;
+  --vscode-textBlockQuote-background: #F8FAFC;
+  --vscode-textCodeBlock-background: #F8FAFC;
+  --vscode-charts-purple: #6D28D9;
+  --vscode-charts-blue: #0B4F4A;
+  --vscode-charts-orange: #B45309;
+  --vscode-charts-green: #047857;
+  --vscode-errorForeground: #B91C1C;
+  --vscode-editorWarning-foreground: #B45309;
+  --vscode-editorInfo-foreground: #0B4F4A;
+  --vscode-widget-shadow: rgba(15, 23, 42, 0.08);
+}
+html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>"use strict";(()=>{var st=Object.defineProperty;var rt=Object.getOwnPropertyDescriptor;var m=(r,e,t,s)=>{for(var n=s>1?void 0:s?rt(e,t):e,i=r.length-1,o;i>=0;i--)(o=r[i])&&(n=(s?o(e,t,n):o(n))||n);return s&&n&&st(e,t,n),n};var H=globalThis,W=H.ShadowRoot&&(H.ShadyCSS===void 0||H.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,se=Symbol(),$e=new WeakMap,D=class{constructor(e,t,s){if(this._$cssResult$=!0,s!==se)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=e,this.t=t}get styleSheet(){let e=this.o,t=this.t;if(W&&e===void 0){let s=t!==void 0&&t.length===1;s&&(e=$e.get(t)),e===void 0&&((this.o=e=new CSSStyleSheet).replaceSync(this.cssText),s&&$e.set(t,e))}return e}toString(){return this.cssText}},xe=r=>new D(typeof r=="string"?r:r+"",void 0,se),v=(r,...e)=>{let t=r.length===1?r[0]:e.reduce((s,n,i)=>s+(o=>{if(o._$cssResult$===!0)return o.cssText;if(typeof o=="number")return o;throw Error("Value passed to 'css' function must be a 'css' function result: "+o+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(n)+r[i+1],r[0]);return new D(t,r,se)},we=(r,e)=>{if(W)r.adoptedStyleSheets=e.map(t=>t instanceof CSSStyleSheet?t:t.styleSheet);else for(let t of e){let s=document.createElement("style"),n=H.litNonce;n!==void 0&&s.setAttribute("nonce",n),s.textContent=t.cssText,r.appendChild(s)}},re=W?r=>r:r=>r instanceof CSSStyleSheet?(e=>{let t="";for(let s of e.cssRules)t+=s.cssText;return xe(t)})(r):r;var{is:nt,defineProperty:it,getOwnPropertyDescriptor:ot,getOwnPropertyNames:at,getOwnPropertySymbols:dt,getPrototypeOf:lt}=Object,z=globalThis,Re=z.trustedTypes,ct=Re?Re.emptyScript:"",pt=z.reactiveElementPolyfillSupport,M=(r,e)=>r,I={toAttribute(r,e){switch(e){case Boolean:r=r?ct:null;break;case Object:case Array:r=r==null?r:JSON.stringify(r)}return r},fromAttribute(r,e){let t=r;switch(e){case Boolean:t=r!==null;break;case Number:t=r===null?null:Number(r);break;case Object:case Array:try{t=JSON.parse(r)}catch{t=null}}return t}},V=(r,e)=>!nt(r,e),_e={attribute:!0,type:String,converter:I,reflect:!1,useDefault:!1,hasChanged:V};Symbol.metadata??=Symbol("metadata"),z.litPropertyMetadata??=new WeakMap;var y=class extends HTMLElement{static addInitializer(e){this._$Ei(),(this.l??=[]).push(e)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(e,t=_e){if(t.state&&(t.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(e)&&((t=Object.create(t)).wrapped=!0),this.elementProperties.set(e,t),!t.noAccessor){let s=Symbol(),n=this.getPropertyDescriptor(e,s,t);n!==void 0&&it(this.prototype,e,n)}}static getPropertyDescriptor(e,t,s){let{get:n,set:i}=ot(this.prototype,e)??{get(){return this[t]},set(o){this[t]=o}};return{get:n,set(o){let a=n?.call(this);i?.call(this,o),this.requestUpdate(e,a,s)},configurable:!0,enumerable:!0}}static getPropertyOptions(e){return this.elementProperties.get(e)??_e}static _$Ei(){if(this.hasOwnProperty(M("elementProperties")))return;let e=lt(this);e.finalize(),e.l!==void 0&&(this.l=[...e.l]),this.elementProperties=new Map(e.elementProperties)}static finalize(){if(this.hasOwnProperty(M("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(M("properties"))){let t=this.properties,s=[...at(t),...dt(t)];for(let n of s)this.createProperty(n,t[n])}let e=this[Symbol.metadata];if(e!==null){let t=litPropertyMetadata.get(e);if(t!==void 0)for(let[s,n]of t)this.elementProperties.set(s,n)}this._$Eh=new Map;for(let[t,s]of this.elementProperties){let n=this._$Eu(t,s);n!==void 0&&this._$Eh.set(n,t)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(e){let t=[];if(Array.isArray(e)){let s=new Set(e.flat(1/0).reverse());for(let n of s)t.unshift(re(n))}else e!==void 0&&t.push(re(e));return t}static _$Eu(e,t){let s=t.attribute;return s===!1?void 0:typeof s=="string"?s:typeof e=="string"?e.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(e=>this.enableUpdating=e),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(e=>e(this))}addController(e){(this._$EO??=new Set).add(e),this.renderRoot!==void 0&&this.isConnected&&e.hostConnected?.()}removeController(e){this._$EO?.delete(e)}_$E_(){let e=new Map,t=this.constructor.elementProperties;for(let s of t.keys())this.hasOwnProperty(s)&&(e.set(s,this[s]),delete this[s]);e.size>0&&(this._$Ep=e)}createRenderRoot(){let e=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return we(e,this.constructor.elementStyles),e}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(e=>e.hostConnected?.())}enableUpdating(e){}disconnectedCallback(){this._$EO?.forEach(e=>e.hostDisconnected?.())}attributeChangedCallback(e,t,s){this._$AK(e,s)}_$ET(e,t){let s=this.constructor.elementProperties.get(e),n=this.constructor._$Eu(e,s);if(n!==void 0&&s.reflect===!0){let i=(s.converter?.toAttribute!==void 0?s.converter:I).toAttribute(t,s.type);this._$Em=e,i==null?this.removeAttribute(n):this.setAttribute(n,i),this._$Em=null}}_$AK(e,t){let s=this.constructor,n=s._$Eh.get(e);if(n!==void 0&&this._$Em!==n){let i=s.getPropertyOptions(n),o=typeof i.converter=="function"?{fromAttribute:i.converter}:i.converter?.fromAttribute!==void 0?i.converter:I;this._$Em=n;let a=o.fromAttribute(t,i.type);this[n]=a??this._$Ej?.get(n)??a,this._$Em=null}}requestUpdate(e,t,s,n=!1,i){if(e!==void 0){let o=this.constructor;if(n===!1&&(i=this[e]),s??=o.getPropertyOptions(e),!((s.hasChanged??V)(i,t)||s.useDefault&&s.reflect&&i===this._$Ej?.get(e)&&!this.hasAttribute(o._$Eu(e,s))))return;this.C(e,t,s)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(e,t,{useDefault:s,reflect:n,wrapped:i},o){s&&!(this._$Ej??=new Map).has(e)&&(this._$Ej.set(e,o??t??this[e]),i!==!0||o!==void 0)||(this._$AL.has(e)||(this.hasUpdated||s||(t=void 0),this._$AL.set(e,t)),n===!0&&this._$Em!==e&&(this._$Eq??=new Set).add(e))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(t){Promise.reject(t)}let e=this.scheduleUpdate();return e!=null&&await e,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[n,i]of this._$Ep)this[n]=i;this._$Ep=void 0}let s=this.constructor.elementProperties;if(s.size>0)for(let[n,i]of s){let{wrapped:o}=i,a=this[n];o!==!0||this._$AL.has(n)||a===void 0||this.C(n,void 0,i,a)}}let e=!1,t=this._$AL;try{e=this.shouldUpdate(t),e?(this.willUpdate(t),this._$EO?.forEach(s=>s.hostUpdate?.()),this.update(t)):this._$EM()}catch(s){throw e=!1,this._$EM(),s}e&&this._$AE(t)}willUpdate(e){}_$AE(e){this._$EO?.forEach(t=>t.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(e)),this.updated(e)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(e){return!0}update(e){this._$Eq&&=this._$Eq.forEach(t=>this._$ET(t,this[t])),this._$EM()}updated(e){}firstUpdated(e){}};y.elementStyles=[],y.shadowRootOptions={mode:"open"},y[M("elementProperties")]=new Map,y[M("finalized")]=new Map,pt?.({ReactiveElement:y}),(z.reactiveElementVersions??=[]).push("2.1.2");var ce=globalThis,Ae=r=>r,Q=ce.trustedTypes,Te=Q?Q.createPolicy("lit-html",{createHTML:r=>r}):void 0,De="$lit$",x=`lit$${Math.random().toFixed(9).slice(2)}$`,Me="?"+x,ut=`<${Me}>`,T=document,B=()=>T.createComment(""),O=r=>r===null||typeof r!="object"&&typeof r!="function",pe=Array.isArray,ht=r=>pe(r)||typeof r?.[Symbol.iterator]=="function",ne=`[ 	
+\f\r]`,q=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,Pe=/-->/g,Ee=/>/g,_=RegExp(`>|${ne}(?:([^\\s"'>=/]+)(${ne}*=${ne}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),Se=/'/g,Ce=/"/g,Ie=/^(?:script|style|textarea|title)$/i,ue=r=>(e,...t)=>({_$litType$:r,strings:e,values:t}),d=ue(1),Ut=ue(2),jt=ue(3),P=Symbol.for("lit-noChange"),h=Symbol.for("lit-nothing"),Le=new WeakMap,A=T.createTreeWalker(T,129);function qe(r,e){if(!pe(r)||!r.hasOwnProperty("raw"))throw Error("invalid template strings array");return Te!==void 0?Te.createHTML(e):e}var gt=(r,e)=>{let t=r.length-1,s=[],n,i=e===2?"<svg>":e===3?"<math>":"",o=q;for(let a=0;a<t;a++){let l=r[a],c,p,u=-1,b=0;for(;b<l.length&&(o.lastIndex=b,p=o.exec(l),p!==null);)b=o.lastIndex,o===q?p[1]==="!--"?o=Pe:p[1]!==void 0?o=Ee:p[2]!==void 0?(Ie.test(p[2])&&(n=RegExp("</"+p[2],"g")),o=_):p[3]!==void 0&&(o=_):o===_?p[0]===">"?(o=n??q,u=-1):p[1]===void 0?u=-2:(u=o.lastIndex-p[2].length,c=p[1],o=p[3]===void 0?_:p[3]==='"'?Ce:Se):o===Ce||o===Se?o=_:o===Pe||o===Ee?o=q:(o=_,n=void 0);let $=o===_&&r[a+1].startsWith("/>")?" ":"";i+=o===q?l+ut:u>=0?(s.push(c),l.slice(0,u)+De+l.slice(u)+x+$):l+x+(u===-2?a:$)}return[qe(r,i+(r[t]||"<?>")+(e===2?"</svg>":e===3?"</math>":"")),s]},F=class r{constructor({strings:e,_$litType$:t},s){let n;this.parts=[];let i=0,o=0,a=e.length-1,l=this.parts,[c,p]=gt(e,t);if(this.el=r.createElement(c,s),A.currentNode=this.el.content,t===2||t===3){let u=this.el.content.firstChild;u.replaceWith(...u.childNodes)}for(;(n=A.nextNode())!==null&&l.length<a;){if(n.nodeType===1){if(n.hasAttributes())for(let u of n.getAttributeNames())if(u.endsWith(De)){let b=p[o++],$=n.getAttribute(u).split(x),j=/([.?@])?(.*)/.exec(b);l.push({type:1,index:i,name:j[2],strings:$,ctor:j[1]==="."?oe:j[1]==="?"?ae:j[1]==="@"?de:L}),n.removeAttribute(u)}else u.startsWith(x)&&(l.push({type:6,index:i}),n.removeAttribute(u));if(Ie.test(n.tagName)){let u=n.textContent.split(x),b=u.length-1;if(b>0){n.textContent=Q?Q.emptyScript:"";for(let $=0;$<b;$++)n.append(u[$],B()),A.nextNode(),l.push({type:2,index:++i});n.append(u[b],B())}}}else if(n.nodeType===8)if(n.data===Me)l.push({type:2,index:i});else{let u=-1;for(;(u=n.data.indexOf(x,u+1))!==-1;)l.push({type:7,index:i}),u+=x.length-1}i++}}static createElement(e,t){let s=T.createElement("template");return s.innerHTML=e,s}};function C(r,e,t=r,s){if(e===P)return e;let n=s!==void 0?t._$Co?.[s]:t._$Cl,i=O(e)?void 0:e._$litDirective$;return n?.constructor!==i&&(n?._$AO?.(!1),i===void 0?n=void 0:(n=new i(r),n._$AT(r,t,s)),s!==void 0?(t._$Co??=[])[s]=n:t._$Cl=n),n!==void 0&&(e=C(r,n._$AS(r,e.values),n,s)),e}var ie=class{constructor(e,t){this._$AV=[],this._$AN=void 0,this._$AD=e,this._$AM=t}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(e){let{el:{content:t},parts:s}=this._$AD,n=(e?.creationScope??T).importNode(t,!0);A.currentNode=n;let i=A.nextNode(),o=0,a=0,l=s[0];for(;l!==void 0;){if(o===l.index){let c;l.type===2?c=new N(i,i.nextSibling,this,e):l.type===1?c=new l.ctor(i,l.name,l.strings,this,e):l.type===6&&(c=new le(i,this,e)),this._$AV.push(c),l=s[++a]}o!==l?.index&&(i=A.nextNode(),o++)}return A.currentNode=T,n}p(e){let t=0;for(let s of this._$AV)s!==void 0&&(s.strings!==void 0?(s._$AI(e,s,t),t+=s.strings.length-2):s._$AI(e[t])),t++}},N=class r{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(e,t,s,n){this.type=2,this._$AH=h,this._$AN=void 0,this._$AA=e,this._$AB=t,this._$AM=s,this.options=n,this._$Cv=n?.isConnected??!0}get parentNode(){let e=this._$AA.parentNode,t=this._$AM;return t!==void 0&&e?.nodeType===11&&(e=t.parentNode),e}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(e,t=this){e=C(this,e,t),O(e)?e===h||e==null||e===""?(this._$AH!==h&&this._$AR(),this._$AH=h):e!==this._$AH&&e!==P&&this._(e):e._$litType$!==void 0?this.$(e):e.nodeType!==void 0?this.T(e):ht(e)?this.k(e):this._(e)}O(e){return this._$AA.parentNode.insertBefore(e,this._$AB)}T(e){this._$AH!==e&&(this._$AR(),this._$AH=this.O(e))}_(e){this._$AH!==h&&O(this._$AH)?this._$AA.nextSibling.data=e:this.T(T.createTextNode(e)),this._$AH=e}$(e){let{values:t,_$litType$:s}=e,n=typeof s=="number"?this._$AC(e):(s.el===void 0&&(s.el=F.createElement(qe(s.h,s.h[0]),this.options)),s);if(this._$AH?._$AD===n)this._$AH.p(t);else{let i=new ie(n,this),o=i.u(this.options);i.p(t),this.T(o),this._$AH=i}}_$AC(e){let t=Le.get(e.strings);return t===void 0&&Le.set(e.strings,t=new F(e)),t}k(e){pe(this._$AH)||(this._$AH=[],this._$AR());let t=this._$AH,s,n=0;for(let i of e)n===t.length?t.push(s=new r(this.O(B()),this.O(B()),this,this.options)):s=t[n],s._$AI(i),n++;n<t.length&&(this._$AR(s&&s._$AB.nextSibling,n),t.length=n)}_$AR(e=this._$AA.nextSibling,t){for(this._$AP?.(!1,!0,t);e!==this._$AB;){let s=Ae(e).nextSibling;Ae(e).remove(),e=s}}setConnected(e){this._$AM===void 0&&(this._$Cv=e,this._$AP?.(e))}},L=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(e,t,s,n,i){this.type=1,this._$AH=h,this._$AN=void 0,this.element=e,this.name=t,this._$AM=n,this.options=i,s.length>2||s[0]!==""||s[1]!==""?(this._$AH=Array(s.length-1).fill(new String),this.strings=s):this._$AH=h}_$AI(e,t=this,s,n){let i=this.strings,o=!1;if(i===void 0)e=C(this,e,t,0),o=!O(e)||e!==this._$AH&&e!==P,o&&(this._$AH=e);else{let a=e,l,c;for(e=i[0],l=0;l<i.length-1;l++)c=C(this,a[s+l],t,l),c===P&&(c=this._$AH[l]),o||=!O(c)||c!==this._$AH[l],c===h?e=h:e!==h&&(e+=(c??"")+i[l+1]),this._$AH[l]=c}o&&!n&&this.j(e)}j(e){e===h?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,e??"")}},oe=class extends L{constructor(){super(...arguments),this.type=3}j(e){this.element[this.name]=e===h?void 0:e}},ae=class extends L{constructor(){super(...arguments),this.type=4}j(e){this.element.toggleAttribute(this.name,!!e&&e!==h)}},de=class extends L{constructor(e,t,s,n,i){super(e,t,s,n,i),this.type=5}_$AI(e,t=this){if((e=C(this,e,t,0)??h)===P)return;let s=this._$AH,n=e===h&&s!==h||e.capture!==s.capture||e.once!==s.once||e.passive!==s.passive,i=e!==h&&(s===h||n);n&&this.element.removeEventListener(this.name,this,s),i&&this.element.addEventListener(this.name,this,e),this._$AH=e}handleEvent(e){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,e):this._$AH.handleEvent(e)}},le=class{constructor(e,t,s){this.element=e,this.type=6,this._$AN=void 0,this._$AM=t,this.options=s}get _$AU(){return this._$AM._$AU}_$AI(e){C(this,e)}};var mt=ce.litHtmlPolyfillSupport;mt?.(F,N),(ce.litHtmlVersions??=[]).push("3.3.3");var Be=(r,e,t)=>{let s=t?.renderBefore??e,n=s._$litPart$;if(n===void 0){let i=t?.renderBefore??null;s._$litPart$=n=new N(e.insertBefore(B(),i),i,void 0,t??{})}return n._$AI(r),n};var he=globalThis,w=class extends y{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let e=super.createRenderRoot();return this.renderOptions.renderBefore??=e.firstChild,e}update(e){let t=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(e),this._$Do=Be(t,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return P}};w._$litElement$=!0,w.finalized=!0,he.litElementHydrateSupport?.({LitElement:w});var ft=he.litElementPolyfillSupport;ft?.({LitElement:w});(he.litElementVersions??=[]).push("4.2.2");var bt={attribute:!0,type:String,converter:I,reflect:!1,hasChanged:V},vt=(r=bt,e,t)=>{let{kind:s,metadata:n}=t,i=globalThis.litPropertyMetadata.get(n);if(i===void 0&&globalThis.litPropertyMetadata.set(n,i=new Map),s==="setter"&&((r=Object.create(r)).wrapped=!0),i.set(t.name,r),s==="accessor"){let{name:o}=t;return{set(a){let l=e.get.call(this);e.set.call(this,a),this.requestUpdate(o,l,r,!0,a)},init(a){return a!==void 0&&this.C(o,void 0,r,a),a}}}if(s==="setter"){let{name:o}=t;return function(a){let l=this[o];e.call(this,a),this.requestUpdate(o,l,r,!0,a)}}throw Error("Unsupported decorator location: "+s)};function E(r){return(e,t)=>typeof t=="object"?vt(r,e,t):((s,n,i)=>{let o=n.hasOwnProperty(i);return n.constructor.createProperty(i,s),o?Object.getOwnPropertyDescriptor(n,i):void 0})(r,e,t)}function f(r){return E({...r,state:!0,attribute:!1})}var yt=/^evolve-chart:([A-Za-z0-9_.-]{1,128})\/([a-z0-9_]{1,64})$/;function Oe(r,e){return`${r}/${e}`}function J(r){return je(r.replace(/\r\n?/g,`
+`).split(`
+`),0)}var Fe=/^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/,Ne=/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,Ue=/^ {0,3}(`{3,}|~{3,})[ \t]*([\w+-]*)[ \t]*$/,me=/^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,K=/^ {0,3}>[ \t]?(.*)$/,kt=/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;function $t(r){return Fe.test(r)||Ne.test(r)||Ue.test(r)||K.test(r)||me.test(r)}function je(r,e){let t=[],s=0;for(;s<r.length;){let n=r[s];if(n.trim()===""){s+=1;continue}let i=Ue.exec(n);if(i){let c=i[1],p=[];for(s+=1;s<r.length&&!r[s].trim().startsWith(c);)p.push(r[s]),s+=1;s+=1,t.push({t:"code",...i[2]?{lang:i[2]}:{},v:p.join(`
+`)});continue}let o=Fe.exec(n);if(o){t.push({t:"h",level:o[1].length,c:R(o[2])}),s+=1;continue}if(Ne.test(n)){t.push({t:"hr"}),s+=1;continue}if(n.includes("|")&&s+1<r.length&&kt.test(r[s+1])){let c=ge(n),p=ge(r[s+1]);if(c.length===p.length&&c.length>0){let u=[];for(s+=2;s<r.length&&r[s].includes("|")&&r[s].trim()!=="";)u.push(xt(ge(r[s]),c.length).map(R)),s+=1;t.push({t:"table",align:p.map(wt),head:c.map(R),rows:u});continue}}if(K.test(n)){let c=[];for(;s<r.length&&K.test(r[s]);)c.push(K.exec(r[s])[1]),s+=1;t.push(e>=6?{t:"p",c:[{t:"text",v:c.join(" ")}]}:{t:"quote",c:je(c,e+1)});continue}let a=me.exec(n);if(a){let c=/\d/.test(a[2]),p=[];for(;s<r.length;){let u=me.exec(r[s]);if(u&&/\d/.test(u[2])===c)p.push(u[3]),s+=1;else{if(u||r[s].trim()===""||!/^\s+\S/.test(r[s]))break;p[p.length-1]+=" "+r[s].trim(),s+=1}}t.push({t:c?"ol":"ul",items:p.map(R)});continue}let l=[n.trim()];for(s+=1;s<r.length&&r[s].trim()!==""&&!$t(r[s]);)l.push(r[s].trim()),s+=1;t.push({t:"p",c:R(l.join(" "))})}return t}function ge(r){let e=[],t="";for(let s=0;s<r.length;s+=1){let n=r[s];n==="\\"&&r[s+1]==="|"?(t+="|",s+=1):n==="|"?(e.push(t),t=""):t+=n}return e.push(t),e.length>0&&e[0].trim()===""&&e.shift(),e.length>0&&e[e.length-1].trim()===""&&e.pop(),e.map(s=>s.trim())}function xt(r,e){let t=r.slice(0,e);for(;t.length<e;)t.push("");return t}function wt(r){let e=r.startsWith(":"),t=r.endsWith(":");return e&&t?"center":t?"right":e?"left":null}var Rt=/^(?:https?:\/\/|mailto:)\S+$/i;function _t(r){if(!Rt.test(r))return!1;for(let e=0;e<r.length;e+=1)if(r.charCodeAt(e)<32)return!1;return!0}function S(r,e){let t=r[r.length-1];e.t==="text"&&t?.t==="text"?t.v+=e.v:r.push(e)}function R(r){let e=[],t=0,s=n=>S(e,{t:"text",v:n});for(;t<r.length;){let n=r[t];if(n==="\\"&&t+1<r.length&&/[\\`*_[\]()#+\-.!|>~]/.test(r[t+1])){s(r[t+1]),t+=2;continue}if(n==="`"){let i=1;for(;r[t+i]==="`";)i+=1;let o="`".repeat(i),a=r.indexOf(o,t+i);if(a!==-1){S(e,{t:"code",v:r.slice(t+i,a).trim()}),t=a+i;continue}s(o),t+=i;continue}if(n==="["&&r[t+1]==="["){let i=r.indexOf("]]",t+2);if(i!==-1){let o=r.slice(t+2,i);if(o.trim()!==""&&!o.includes(`
+`)&&!o.includes("[")){let a=o.indexOf("|"),l=(a===-1?o:o.slice(0,a)).trim(),c=a===-1?void 0:o.slice(a+1).trim();if(l){S(e,{t:"wikilink",target:l,...c?{label:c}:{}}),t=i+2;continue}}}}if((n==="["||n==="!"&&r[t+1]==="[")&&!(n==="["&&r[t+1]==="[")){let i=n==="!",o=i?t+1:t,a=At(r,o);if(a!==-1&&r[a+1]==="("){let l=r.indexOf(")",a+2);if(l!==-1){let c=r.slice(o+1,a),p=r.slice(a+2,l).trim().split(/\s+/)[0]??"";if(i){let u=yt.exec(p);u?S(e,{t:"chart",comparison:u[1],chart:u[2],alt:c}):s(c),t=l+1;continue}if(_t(p)){S(e,{t:"link",href:p,c:R(c)}),t=l+1;continue}}}}if((n==="*"||n==="_")&&r[t+1]===n){let i=r.indexOf(n+n,t+2);if(i>t+2){S(e,{t:"strong",c:R(r.slice(t+2,i))}),t=i+2;continue}}if(n==="*"||n==="_"){let i=r[t-1];if((n==="*"||i===void 0||/[\s([{>,.;:!?"'-]/.test(i))&&r[t+1]!==void 0&&!/\s/.test(r[t+1])){let a=r.indexOf(n,t+1);for(;a!==-1&&(r[a+1]===n||/\s/.test(r[a-1]));)a=r[a+1]===n?r.indexOf(n,a+2):r.indexOf(n,a+1);if(a>t+1){let l=r[a+1];if(n==="*"||l===void 0||/[\s)\]}<,.;:!?"'-]/.test(l)){S(e,{t:"em",c:R(r.slice(t+1,a))}),t=a+1;continue}}}}s(n),t+=1}return e}function At(r,e){let t=0;for(let s=e;s<r.length;s+=1){let n=r[s];if(n==="\\")s+=1;else if(n==="[")t+=1;else if(n==="]"&&(t-=1,t===0))return s}return-1}var Tt=/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i;function U(r){try{return new URL(r).host.replace(/^www\./i,"").toLowerCase()}catch{return""}}function Z(r,e){if(!/^https?:/i.test(e))return!1;let t=Tt.exec(r.trim())?.[1]?.toLowerCase().replace(/^www\./,"");return t?t!==U(e):!1}var fe;function We(r,e){fe=e;try{return d`${J(r).map(Ve)}`}finally{fe=void 0}}function ze(r){return r.map(e=>{switch(e.t){case"text":case"code":return e.v;case"wikilink":return e.label??e.target;case"chart":return e.alt;default:return ze(e.c)}}).join("")}function k(r){return r.map(e=>{switch(e.t){case"text":return d`${e.v}`;case"strong":return d`<strong>${k(e.c)}</strong>`;case"em":return d`<em>${k(e.c)}</em>`;case"code":return d`<code>${e.v}</code>`;case"link":return d`<a
+          href=${e.href}
+          rel="noopener noreferrer"
+          class=${Z(ze(e.c),e.href)?"link-mismatch":""}
+          title=${`Opens ${U(e.href)||e.href}`}
+          >${k(e.c)}</a
+        >`;case"chart":{let t=fe?.get(Oe(e.comparison,e.chart));return t?d`<figure class="chart"><img src=${t.src} alt=${t.alt} /></figure>`:d`${e.alt}`}case"wikilink":return d`<button
+          type="button"
+          class="wikilink"
+          title=${e.target}
+          @click=${t=>t.currentTarget.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:`[[${e.target}]]`,bubbles:!0,composed:!0}))}
+        >
+          ${e.label??e.target}
+        </button>`}})}function Ve(r){switch(r.t){case"h":return Pt(r.level,k(r.c));case"p":return d`<p>${k(r.c)}</p>`;case"ul":return d`<ul>
+        ${r.items.map(e=>d`<li>${k(e)}</li>`)}
+      </ul>`;case"ol":return d`<ol>
+        ${r.items.map(e=>d`<li>${k(e)}</li>`)}
+      </ol>`;case"code":return d`<pre><code>${r.v}</code></pre>`;case"quote":return d`<blockquote>${r.c.map(Ve)}</blockquote>`;case"hr":return d`<hr />`;case"table":return d`<div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              ${r.head.map((e,t)=>d`<th class=${He(r.align[t])} scope="col">${k(e)}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${r.rows.map(e=>d`<tr>
+                  ${e.map((t,s)=>d`<td class=${He(r.align[s])}>${k(t)}</td>`)}
+                </tr>`)}
+          </tbody>
+        </table>
+      </div>`}}function He(r){return r?`align-${r}`:""}function Pt(r,e){switch(r){case 1:return d`<h1>${e}</h1>`;case 2:return d`<h2>${e}</h2>`;case 3:return d`<h3>${e}</h3>`;case 4:return d`<h4>${e}</h4>`;case 5:return d`<h5>${e}</h5>`;default:return d`<h6>${e}</h6>`}}var Qe=v`
+  .md > :first-child {
+    margin-top: 0;
+  }
+  .md > :last-child {
+    margin-bottom: 0;
+  }
+  .md h1,
+  .md h2,
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 1.1em 0 0.4em;
+  }
+  .md h1 {
+    font-size: 1.35em;
+  }
+  .md h2 {
+    font-size: 1.15em;
+  }
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-size: 1em;
+  }
+  .md p,
+  .md ul,
+  .md ol,
+  .md pre,
+  .md blockquote {
+    margin: 0.5em 0;
+  }
+  .md ul,
+  .md ol {
+    padding-left: 1.6em;
+  }
+  .md code {
+    font-family: var(--vscode-editor-font-family);
+    font-size: 0.95em;
+    background: var(--vscode-textCodeBlock-background);
+    padding: 0 0.3em;
+    border-radius: 2px;
+  }
+  .md pre {
+    background: var(--vscode-textCodeBlock-background);
+    padding: 8px 12px;
+    overflow-x: auto;
+  }
+  .md pre code {
+    background: none;
+    padding: 0;
+  }
+  .md blockquote {
+    border-left: 3px solid var(--escurel-border);
+    padding-left: 12px;
+    color: var(--escurel-muted);
+  }
+  .md hr {
+    border: 0;
+    border-top: 1px solid var(--escurel-border);
+  }
+  .md a {
+    color: var(--vscode-textLink-foreground);
+  }
+  .md a:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md a.link-mismatch {
+    outline: 1px dashed var(--vscode-editorWarning-foreground);
+    outline-offset: 2px;
+  }
+  .md a:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+  }
+  .md .wikilink {
+    all: unset;
+    cursor: pointer;
+    color: var(--vscode-textLink-foreground);
+    border-bottom: 1px dotted currentColor;
+  }
+  .md .wikilink:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md .wikilink:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 1px;
+  }
+  /* The one colour of its own: Evolve's SVG draws dark text on a transparent background, which is
+     unreadable on a dark theme, so the chart sits on a light panel. */
+  .md figure.chart {
+    margin: 0.6em 0;
+  }
+  .md figure.chart img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    background: white;
+    padding: 6px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 3px;
+  }
+  .md .table-wrap {
+    overflow-x: auto;
+    margin: 0.6em 0;
+  }
+  .md table {
+    border-collapse: collapse;
+    min-width: 40%;
+  }
+  .md th,
+  .md td {
+    border: 1px solid var(--escurel-border);
+    padding: 4px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .md th {
+    font-weight: 600;
+    background: var(--vscode-editorWidget-background);
+  }
+  .md .align-right {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .md .align-center {
+    text-align: center;
+  }
+`;var Ge=v`
+  :host {
+    --escurel-skill: var(--vscode-charts-purple, #6D28D9);
+    --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
+    --escurel-event: var(--vscode-charts-orange, #B45309);
+    --escurel-run: var(--vscode-charts-green, #047857);
+    --escurel-run-failed: var(--vscode-errorForeground, #B91C1C);
+    /* One colour for every rule: in high contrast that is contrastBorder, otherwise rules alternated
+       between it and the widget border. Outer leaf falls back to Nidorel Light border. */
+    --escurel-border: var(
+      --vscode-contrastBorder,
+      var(--vscode-widget-border, var(--vscode-panel-border, #E2E8F0))
+    );
+    --escurel-muted: var(--vscode-descriptionForeground, #475569);
+    color: var(--vscode-foreground, #0F172A);
+    font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+    font-size: var(--vscode-font-size, 13px);
+    background: var(--vscode-editor-background, #FFFFFF);
+    display: block;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    /* High-contrast themes paint buttons black on black and rely on this border to
+       show where one is; VS Code sets both tokens only there, so light and dark
+       stay borderless. A transparent border here made every button in every
+       webview indistinguishable from text in high contrast. */
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 2px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  button:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: 1px;
+  }
+  /* The one thing to do on a page: the filled button of the VS Code theme (Nidorel teal outside VS Code). */
+  button.primary {
+    background: var(--vscode-button-background, #0B4F4A);
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  button.primary:hover {
+    background: var(--vscode-button-hoverBackground, #093E3A);
+  }
+  .chip {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 9px;
+    font-size: 0.85em;
+    line-height: 1.6;
+    background: var(--vscode-badge-background, #F8FAFC);
+    color: var(--vscode-badge-foreground, #0F172A);
+    /* High contrast drops the fill; the outline keeps it a chip. Transparent elsewhere. */
+    border: 1px solid var(--vscode-contrastBorder, transparent);
+  }
+  .muted {
+    color: var(--escurel-muted);
+  }
+  /* For people who ask the system for less motion. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+  /* When the system forces colours, state must not rest on fills: keep every chip, badge and button
+     outlined, in the system's own colours. */
+  @media (forced-colors: active) {
+    .chip,
+    .badge,
+    button {
+      border: 1px solid ButtonText;
+      forced-color-adjust: auto;
+    }
+  }
+`,Is=v`
+  .split {
+    position: relative;
+    display: inline-flex;
+    vertical-align: middle;
+  }
+  .split .primary,
+  .split .chevron {
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    padding: 2px 10px;
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  .split .primary {
+    border-radius: 2px 0 0 2px;
+  }
+  .split .chevron {
+    border-radius: 0 2px 2px 0;
+    padding: 2px 6px;
+    border-left: 1px solid var(--vscode-editor-background, #FFFFFF);
+  }
+  .skill-button .primary,
+  .skill-button .chevron {
+    /* Dark and high-contrast themes define charts.purple as a LIGHT purple, which made the white
+       label about 3:1. Mixing in black keeps the hue and the label above 4.5:1 in every theme. */
+    background: color-mix(in srgb, var(--escurel-skill) 62%, black);
+  }
+  .instance-button .primary {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-instance);
+    font-weight: 600;
+  }
+  .instance-button .chevron {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-skill);
+  }
+  .split [role='menu'] {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 5;
+    min-width: 240px;
+    margin: 0;
+    padding: 4px 0;
+    list-style: none;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #FFFFFF));
+    color: var(--vscode-menu-foreground, var(--vscode-foreground, #0F172A));
+    border: 1px solid var(--vscode-menu-border, var(--escurel-border));
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(15, 23, 42, 0.12));
+  }
+  .split [role='menu'].up {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
+  .split [role='menuitem'] {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 4px 12px;
+    border: 0;
+    border-radius: 0;
+    color: inherit;
+  }
+  .split [role='menuitem']:hover,
+  .split [role='menuitem']:focus-visible {
+    background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground, #F8FAFC));
+    color: var(--vscode-menu-selectionForeground, inherit);
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: -1px;
+  }
+  .split .menu-header {
+    padding: 2px 12px 6px;
+    font-size: 0.85em;
+    color: var(--escurel-muted);
+  }
+`,qs=v`
+  escurel-field {
+    display: contents;
+  }
+  .field {
+    display: grid;
+    grid-template-columns: minmax(120px, 180px) 1fr;
+    gap: 4px 12px;
+    align-items: center;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--escurel-border);
+  }
+  .name {
+    color: var(--escurel-muted);
+  }
+  .required {
+    color: var(--vscode-editorWarning-foreground, #B45309);
+  }
+  .badge {
+    border: 1px solid var(--escurel-border);
+    border-radius: 9px;
+    padding: 0 8px;
+  }
+  .links {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .markdown {
+    white-space: pre-wrap;
+    font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+  }
+  input,
+  textarea {
+    font: inherit;
+    color: var(--vscode-input-foreground, #0F172A);
+    background: var(--vscode-input-background, #FFFFFF);
+    border: 1px solid var(--vscode-input-border, var(--escurel-border));
+    border-radius: 2px;
+    padding: 2px 6px;
+  }
+  input:disabled,
+  textarea:disabled {
+    opacity: 0.8;
+  }
+`;var Ke="escurel-agent";function be(r,e){let t=new Set(e),s=r.is_admin===!0||r.role==="admin",n=i=>t.has(i);return{isAdmin:s,subject:r.subject,...typeof r.tenant=="string"?{tenant:r.tenant}:{},...typeof r.workspace=="string"?{workspace:r.workspace}:{},...typeof r.service=="string"?{service:r.service}:{},availableTools:[...t].sort((i,o)=>i.localeCompare(o)),hasRuns:n("list_events")||n("list_lineage")||n("get_run_tool_calls"),hasChat:n("list_messages")&&n("append_message"),hasAgents:n("list_instances")&&(n("usage_report")||n("list_runtimes")||n("list_events")),hasRuntimes:n("list_runtimes"),hasBackends:s&&(n("list_credentials")||n("list_endpoints")||n("validate_bindings")||n("list_packs")),hasWebhooks:s&&n("admin_webhook_deliveries")}}function ve(r){return Array.isArray(r)?r.flatMap(e=>typeof e=="string"?[{name:e}]:e&&typeof e=="object"&&typeof e.name=="string"?[e]:[]):r&&typeof r=="object"&&Array.isArray(r.tools)?ve(r.tools):[]}function Je(r){if(r&&typeof r=="object"){let e=r;if(e.isError){let s=(Array.isArray(e.content)?e.content:[]).find(n=>typeof n=="object"&&n!==null&&"text"in n&&typeof n.text=="string");throw new Error(s?.text??"MCP tool call failed")}if("structuredContent"in e&&e.structuredContent!==void 0)return e.structuredContent;if(Array.isArray(e.content)){let t=e.content.find(s=>typeof s=="object"&&s!==null&&"text"in s&&typeof s.text=="string");if(t)try{return JSON.parse(t.text)}catch{return t.text}}}return r}function Ze(r,e,t){let s={skill_id:r};if(e&&(s.cursor=e),t){let n=Object.entries(t);n[0]&&(s.frontmatter_key=n[0][0],s.frontmatter_value=n[0][1])}return s}function Xe(r="both"){return r==="inbound"||r==="in"?"in":r==="outbound"||r==="out"?"out":"both"}function Ye(r,e){if(e&&typeof e=="object"){let t=e;if(Array.isArray(t.edges)){let i=[],o=[];for(let a of t.edges){if(!a||typeof a!="object")continue;let l=typeof a.src_page=="string"?a.src_page:void 0,c=typeof a.dst_page=="string"?a.dst_page:void 0,p=typeof a.link_skill=="string"?a.link_skill:void 0;c===r&&l&&l!==r?i.push({page_id:l,skill:p,direction:"inbound",link_type:"wikilink"}):l===r&&c?o.push({page_id:c,skill:p,direction:"outbound",link_type:"wikilink"}):l&&l!==r?i.push({page_id:l,skill:p,direction:"inbound",link_type:"wikilink"}):c&&c!==r&&o.push({page_id:c,skill:p,direction:"outbound",link_type:"wikilink"})}return{page_id:r,inbound:i,outbound:o}}let s=Array.isArray(t.inbound)?t.inbound:Array.isArray(t.backlinks)?t.backlinks:[],n=Array.isArray(t.outbound)?t.outbound:Array.isArray(t.links)?t.links:[];return{page_id:typeof t.page_id=="string"?t.page_id:r,inbound:s,outbound:n}}return{page_id:r,inbound:[],outbound:[]}}async function et(r){if(r.getCapabilities)return r.getCapabilities();let[e,t]=await Promise.all([r.whoami().catch(()=>({subject:"local",is_admin:!1})),r.listTools().catch(()=>[])]);return be(e,t)}var Et=`---
+kind: instance
+skill: vendor
+id: nordic-freight
+risk_tier: high
+sla_target: "99.5%"
+---
+# Nordic Freight SLA Review
+
+Linked plan: [[sop-plan::q1-2027-emea]]
+Customer impact: [[account::bavaria-medtech]]
+Reference contract: [Nordic Portal](https://portal.nordic-freight.example/sla)
+`,ye=50;function St(r){let e=/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(r);if(!e)return{entries:[],body:r};let t=e[1]??"",s=e[2]??"",n=[];for(let i of t.split(/\r?\n/)){let o=i.trim();if(!o||o.startsWith("#"))continue;let a=o.indexOf(":");a<=0||n.push({key:o.slice(0,a).trim(),value:o.slice(a+1).trim().replace(/^["']|["']$/g,"")})}return{entries:n,body:s}}function Ct(r){let e=new Set,t=[],s=n=>{for(let i of n)if(i.t==="wikilink")e.add(`[[${i.target}]]`);else if(i.t==="link"){let o=i.c.map(a=>"v"in a?a.v:"").join("");Z(o,i.href)&&t.push(`Link label "${o}" differs from destination host ${U(i.href)}`)}else"c"in i&&Array.isArray(i.c)&&s(i.c)};for(let n of J(r))if("c"in n&&Array.isArray(n.c))if(n.t==="quote")for(let i of n.c)"c"in i&&Array.isArray(i.c)&&s(i.c);else s(n.c);else if(n.t==="ul"||n.t==="ol")for(let i of n.items)s(i);else n.t==="table"&&(n.head.forEach(s),n.rows.forEach(i=>i.forEach(s)));return{wikilinks:[...e],linkWarnings:t}}function Lt(r){return Number.isFinite(r)?new Date(r).toISOString().replace(".000Z","Z"):"unknown"}function Dt(){let r=Date.now();return{since:new Date(r-30*864e5).toISOString(),until:new Date(r).toISOString()}}var g=class extends w{constructor(){super(...arguments);this.activeTab="markdown";this.markdownSource=Et;this.initialQueryRef="sop-forecast";this.loading=!1;this.resolvedLinks={};this.tools=[];this.agents=[];this.runtimes=[];this.credentials=[];this.endpoints=[];this.endpointProbes=[];this.bindingProbes=[];this.packs=[];this.queryRef="sop-forecast";this.queryParamsText="{}";this.probingEndpoints=!1;this.probingBindings=!1;this.runningQuery=!1;this.webhookConfigured=!1;this.webhookDeliveries=[];this.loadedTabs=new Set}static{this.styles=[Ge,Qe,v`
+      :host {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-height: 0;
+        container-type: inline-size;
+        background: var(--vscode-editor-background);
+        color: var(--vscode-foreground);
+        font-family: var(--vscode-font-family);
+        font-size: var(--vscode-font-size);
+      }
+
+      header.shell-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 14px;
+        background: var(--vscode-sideBar-background);
+        border-bottom: 1px solid var(--escurel-border);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+      }
+
+      .meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+
+      nav.tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 6px 14px;
+        background: var(--vscode-sideBar-background);
+        border-bottom: 1px solid var(--escurel-border);
+      }
+
+      button.tab {
+        appearance: none;
+        font: inherit;
+        background: transparent;
+        color: var(--vscode-foreground);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 5px 10px;
+        cursor: pointer;
+      }
+
+      button.tab:hover {
+        background: var(--vscode-list-hoverBackground);
+      }
+
+      button.tab[aria-selected='true'] {
+        background: var(--vscode-editor-background);
+        border-color: var(--vscode-focusBorder);
+        color: var(--vscode-textLink-foreground);
+        font-weight: 600;
+      }
+
+      button.action {
+        font: inherit;
+        background: var(--vscode-button-background);
+        color: var(--vscode-button-foreground);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 5px 10px;
+        cursor: pointer;
+      }
+
+      button.action:hover:not(:disabled) {
+        background: var(--vscode-button-hoverBackground);
+      }
+
+      button.action.secondary {
+        background: var(--vscode-button-secondaryBackground);
+        color: var(--vscode-button-secondaryForeground);
+        border-color: var(--escurel-border);
+      }
+
+      button.action.secondary:hover:not(:disabled) {
+        background: var(--vscode-button-secondaryHoverBackground);
+      }
+
+      button:focus-visible,
+      textarea:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--vscode-focusBorder);
+        outline-offset: 1px;
+      }
+
+      main.shell-body {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        padding: 14px;
+      }
+
+      .grid-two {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
+      }
+
+      @container (max-width: 860px) {
+        .grid-two {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .card {
+        background: var(--vscode-editorWidget-background);
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        padding: 12px;
+        margin-bottom: 12px;
+      }
+
+      .card h2,
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 1em;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-size: 0.8em;
+        background: var(--vscode-badge-background);
+        color: var(--vscode-badge-foreground);
+        border: 1px solid var(--escurel-border);
+      }
+
+      .badge.ok {
+        color: var(--vscode-charts-green);
+      }
+
+      .badge.warn {
+        color: var(--vscode-editorWarning-foreground);
+      }
+
+      .badge.bad {
+        color: var(--vscode-errorForeground);
+      }
+
+      .badge.accent {
+        color: var(--vscode-charts-blue);
+      }
+
+      .badge.admin {
+        color: var(--vscode-charts-purple);
+      }
+
+      .badge-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      textarea.md-input,
+      input.field,
+      textarea.field {
+        width: 100%;
+        box-sizing: border-box;
+        font-family: var(--vscode-editor-font-family);
+        font-size: 0.92em;
+        padding: 8px;
+        border-radius: 6px;
+        border: 1px solid var(--vscode-input-border);
+        background: var(--vscode-input-background);
+        color: var(--vscode-input-foreground);
+      }
+
+      textarea.md-input {
+        min-height: 240px;
+        resize: vertical;
+      }
+
+      .table-wrap {
+        overflow-x: auto;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.92em;
+      }
+
+      th,
+      td {
+        text-align: left;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--escurel-border);
+        vertical-align: top;
+      }
+
+      th {
+        color: var(--escurel-muted);
+        font-weight: 600;
+        background: var(--vscode-sideBar-background);
+      }
+
+      .mono {
+        font-family: var(--vscode-editor-font-family);
+      }
+
+      .muted {
+        color: var(--escurel-muted);
+      }
+
+      .error-box {
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--vscode-errorForeground);
+        color: var(--vscode-errorForeground);
+        margin-bottom: 10px;
+      }
+
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+
+      .query-form {
+        display: grid;
+        grid-template-columns: minmax(140px, 1fr) minmax(160px, 2fr) auto;
+        gap: 8px;
+        align-items: center;
+        margin-bottom: 10px;
+      }
+
+      @container (max-width: 720px) {
+        .query-form {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      .preview-box {
+        border: 1px solid var(--escurel-border);
+        border-radius: 6px;
+        padding: 10px;
+        background: var(--vscode-editor-background);
+      }
+
+      .empty {
+        padding: 16px;
+        text-align: center;
+        color: var(--escurel-muted);
+      }
+
+      .kv-list {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        gap: 4px 12px;
+        margin: 0;
+      }
+
+      .kv-list dt {
+        color: var(--escurel-muted);
+        font-family: var(--vscode-editor-font-family);
+      }
+
+      .kv-list dd {
+        margin: 0;
+        word-break: break-word;
+      }
+    `]}updated(t){t.has("initialQueryRef")&&this.initialQueryRef&&this.queryRef!==this.initialQueryRef&&(this.queryRef=this.initialQueryRef),t.has("transport")&&this.transport?(this.loadedTabs.clear(),queueMicrotask(()=>void this.bootstrap())):t.has("activeTab")&&this.transport&&queueMicrotask(()=>void this.loadTab(this.activeTab))}async bootstrap(){if(this.transport){this.loading=!0,this.error=void 0;try{this.caps=await et(this.transport),await this.loadTab(this.activeTab)}catch(t){this.error=t instanceof Error?t.message:String(t)}finally{this.loading=!1}}}async loadTab(t,s=!1){if(this.transport&&!(!s&&this.loadedTabs.has(t))){this.error=void 0;try{if(t==="tools")this.tools=this.transport.listToolDescriptors?await this.transport.listToolDescriptors():(await this.transport.listTools()).map(n=>({name:n})),this.loadedTabs.add(t);else if(t==="agents"&&this.caps?.hasAgents){if(this.agents=this.transport.listAgents?await this.transport.listAgents():[],this.caps.isAdmin&&this.transport.usageReport)try{this.agentUsage=await this.transport.usageReport({group_by:["agent"],...Dt()}),this.agentUsageNotice=void 0}catch(n){this.agentUsage=void 0,this.agentUsageNotice=n instanceof Error?n.message:"Run metrics require admin access."}else this.agentUsage=void 0,this.agentUsageNotice="30d run and cost metrics require an admin sign-in.";this.loadedTabs.add(t)}else if(t==="runtimes"&&this.caps?.hasRuntimes){let n=this.transport.listRuntimes?await this.transport.listRuntimes():{runtimes:[]};this.runtimes=n.runtimes??[],this.loadedTabs.add(t)}else if(t==="backends"&&this.caps?.hasBackends){let[n,i,o]=await Promise.all([this.transport.listCredentials?.().catch(()=>({credentials:[]})),this.transport.listEndpoints?.().catch(()=>({endpoints:[]})),this.transport.listPacks?.().catch(()=>({packs:[]}))]);this.credentials=n?.credentials??[],this.endpoints=i?.endpoints??[],this.packs=o?.packs??[],this.loadedTabs.add(t)}else if(t==="webhooks"&&this.caps?.hasWebhooks){let n=await this.transport.listWebhookDeliveries?.(100);this.webhookConfigured=!!n?.configured,this.webhookDeliveries=n?.deliveries??[],this.loadedTabs.add(t)}}catch(n){this.error=n instanceof Error?n.message:String(n)}}}selectTab(t){this.activeTab=t}async validateWikilinks(t){if(!this.transport||!t.length)return;let s={...this.resolvedLinks};await Promise.all(t.map(async n=>{try{let i=await this.transport.resolve(n);s[n]=i.exists?"valid":"missing"}catch{s[n]="unchecked"}})),this.resolvedLinks=s}async runEndpointProbe(){if(this.transport?.validateEndpoints){this.probingEndpoints=!0;try{let t=await this.transport.validateEndpoints();this.endpointProbes=t.endpoints??[]}catch(t){this.error=t instanceof Error?t.message:String(t)}finally{this.probingEndpoints=!1}}}async runBindingProbe(){if(this.transport?.validateBindings){this.probingBindings=!0;try{let t=await this.transport.validateBindings();this.bindingProbes=t.bindings??[]}catch(t){this.error=t instanceof Error?t.message:String(t)}finally{this.probingBindings=!1}}}async runQueryInstance(){if(this.transport?.queryInstance){this.runningQuery=!0,this.queryError=void 0;try{let t=this.queryParamsText.trim()?JSON.parse(this.queryParamsText):{};if(!t||typeof t!="object"||Array.isArray(t))throw new Error("Parameters must be a JSON object.");let s={};for(let[n,i]of Object.entries(t))typeof i=="string"||typeof i=="number"||typeof i=="boolean"?s[n]=i:s[n]=JSON.stringify(i);this.queryResult=await this.transport.queryInstance({ref:this.queryRef.trim(),params:s})}catch(t){this.queryError=t instanceof Error?t.message:String(t)}finally{this.runningQuery=!1}}}visibleTabs(){let t=[{id:"markdown",label:"Markdown"},{id:"tools",label:"Tools"}];return this.caps?.hasAgents&&t.push({id:"agents",label:"Agents"}),this.caps?.hasRuntimes&&t.push({id:"runtimes",label:"Runtimes"}),this.caps?.hasBackends&&t.push({id:"backends",label:"Backends & Packs"}),this.caps?.hasWebhooks&&t.push({id:"webhooks",label:"Webhooks & Shadow"}),t}renderMarkdownTab(){let{entries:t,body:s}=St(this.markdownSource),{wikilinks:n,linkWarnings:i}=Ct(s);return d`
+      <div class="grid-two">
+        <div class="card">
+          <h2>
+            <span>Markdown Inspector</span>
+            <button
+              type="button"
+              class="action secondary"
+              data-action="validate-links"
+              @click=${()=>void this.validateWikilinks(n)}
+            >
+              Validate wikilinks (${n.length})
+            </button>
+          </h2>
+          <textarea
+            class="md-input"
+            aria-label="Markdown source"
+            .value=${this.markdownSource}
+            @input=${o=>{this.markdownSource=o.target.value}}
+          ></textarea>
+        </div>
+        <div>
+          <div class="card">
+            <h3>Frontmatter (${t.length})</h3>
+            ${t.length?d`<dl class="kv-list">
+                  ${t.map(o=>d`<dt>${o.key}</dt><dd>${o.value}</dd>`)}
+                </dl>`:d`<div class="muted">No frontmatter block detected.</div>`}
+          </div>
+          <div class="card">
+            <h3>Wikilinks (${n.length})</h3>
+            ${n.length?d`<div class="badge-row">
+                  ${n.map(o=>{let a=this.resolvedLinks[o]??"unchecked";return d`<span class="badge mono ${a==="valid"?"ok":a==="missing"?"bad":""}">${o} · ${a}</span>`})}
+                </div>`:d`<div class="muted">No wikilinks found.</div>`}
+            ${i.map(o=>d`<div class="error-box">${o}</div>`)}
+          </div>
+          <div class="card">
+            <h3>Preview</h3>
+            <div class="preview-box md">${We(s)}</div>
+          </div>
+        </div>
+      </div>
+    `}renderToolsTab(){let t=this.tools.filter(i=>(i.scope??"agent")!=="admin"),s=this.tools.filter(i=>i.scope==="admin"),n=(i,o)=>d`
+      <div class="card">
+        <h2>
+          <span>${i}</span>
+          <span class="badge">${o.length}</span>
+        </h2>
+        ${o.length?d`<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tool</th>
+                    <th>Safety Badges</th>
+                    <th>Description</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${o.map(a=>d`
+                    <tr>
+                      <td class="mono">${a.name}</td>
+                      <td>
+                        <div class="badge-row">
+                          <span class="badge ${a.scope==="admin"?"admin":"accent"}"
+                            >${a.scope??"agent"}</span
+                          >
+                          ${a.annotations?.readOnlyHint?d`<span class="badge ok">read-only</span>`:h}
+                          ${a.annotations?.destructiveHint?d`<span class="badge bad">destructive</span>`:h}
+                          ${a.annotations?.idempotentHint?d`<span class="badge">idempotent</span>`:h}
+                          ${a._meta?.ui?.resourceUri?d`<span class="badge accent">mcp-app</span>`:h}
+                        </div>
+                      </td>
+                      <td class="muted">${a.description??""}</td>
+                    </tr>
+                  `)}
+                </tbody>
+              </table>
+            </div>`:d`<div class="muted">None exposed for this token.</div>`}
+      </div>
+    `;return d`
+      ${n("Agent Scope Tools",t)}
+      ${s.length?n("Admin Scope Tools",s):h}
+    `}renderAgentsTab(){let t=new Map((this.agentUsage?.rows??[]).map(s=>[s.group.agent??"",s]));return d`
+      <div class="card">
+        <h2>
+          <span>Agent Profiles</span>
+          <span class="badge">${this.agents.length}</span>
+        </h2>
+        ${this.agentUsageNotice?d`<p class="muted">${this.agentUsageNotice}</p>`:h}
+        ${this.agents.length?d`<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Agent</th>
+                    <th>Harness / Model</th>
+                    <th>Skills</th>
+                    <th>30d Runs</th>
+                    <th>Cost (USD)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${this.agents.map(s=>{let n=String(s.frontmatter.id??s.page_id),i=String(s.frontmatter.harness??"default"),o=String(s.frontmatter.model??""),a=Array.isArray(s.frontmatter.skills)?s.frontmatter.skills.map(String).join(", "):"",l=t.get(`agent:${n}`);return d`
+                      <tr>
+                        <td class="mono">${n}</td>
+                        <td>${[i,o].filter(Boolean).join(" \xB7 ")}</td>
+                        <td class="mono">${a}</td>
+                        <td>${l?`${l.runs} runs`:"\u2014"}</td>
+                        <td>${l?`$${l.cost_usd.toFixed(2)}`:"\u2014"}</td>
+                      </tr>
+                    `})}
+                </tbody>
+              </table>
+            </div>`:d`<div class="empty">No agent profiles configured.</div>`}
+      </div>
+    `}renderRuntimesTab(){return d`
+      <div class="card">
+        <h2>
+          <span>Registered Runtimes</span>
+          <button
+            type="button"
+            class="action secondary"
+            @click=${()=>void this.loadTab("runtimes",!0)}
+          >
+            Refresh
+          </button>
+        </h2>
+        ${this.runtimes.length?d`<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Runner</th>
+                    <th>Status</th>
+                    <th>Harnesses</th>
+                    <th>Labels</th>
+                    <th>Active Runs</th>
+                    ${this.caps?.isAdmin?d`<th>Version</th>`:h}
+                  </tr>
+                </thead>
+                <tbody>
+                  ${this.runtimes.map(t=>{let s=t.status==="online"?"ok":t.status==="stale"?"warn":"bad";return d`
+                      <tr>
+                        <td class="mono">${t.runner_id}</td>
+                        <td><span class="badge ${s}">${t.status}</span></td>
+                        <td>
+                          <div class="badge-row">
+                            ${t.harnesses.map(n=>d`<span class="badge ${n.available===!1?"bad":""}"
+                                >${n.name}${n.version?` ${n.version}`:""}${n.available===!1?" (unavailable)":""}</span
+                              >`)}
+                          </div>
+                        </td>
+                        <td class="mono">${t.labels.join(", ")}</td>
+                        <td>${t.live_runs}${t.max_concurrent?` / ${t.max_concurrent}`:""}</td>
+                        ${this.caps?.isAdmin?d`<td class="mono">${t.version??"\u2014"}</td>`:h}
+                      </tr>
+                    `})}
+                </tbody>
+              </table>
+            </div>`:d`<div class="empty">No runtimes reporting yet.</div>`}
+      </div>
+    `}renderBackendsTab(){let t=new Map(this.endpointProbes.map(o=>[o.name,o])),s=this.queryResult?.rows??[],n=s.slice(0,ye),i=this.queryResult?.schema?.map(o=>o.name)??(n[0]?Object.keys(n[0]):[]);return d`
+      <div class="grid-two">
+        <div class="card">
+          <h3>
+            <span>Credentials (names only)</span>
+            <span class="badge admin">admin</span>
+          </h3>
+          ${this.credentials.length?d`<table>
+                <thead><tr><th>Name</th><th>Connector</th><th>Created By</th></tr></thead>
+                <tbody>
+                  ${this.credentials.map(o=>d`<tr>
+                      <td class="mono">${o.name}</td>
+                      <td><span class="badge">${o.connector}</span></td>
+                      <td class="muted">${o.created_by??"\u2014"}</td>
+                    </tr>`)}
+                </tbody>
+              </table>`:d`<div class="muted">No credentials registered.</div>`}
+        </div>
+
+        <div class="card">
+          <h3>
+            <span>Subscribed Skill Packs</span>
+            <span class="badge">${this.packs.length}</span>
+          </h3>
+          ${this.packs.length?d`<table>
+                <thead><tr><th>Pack</th><th>Version</th><th>Hash</th></tr></thead>
+                <tbody>
+                  ${this.packs.map(o=>d`<tr>
+                      <td class="mono">${o.pack_id}</td>
+                      <td>${o.version}</td>
+                      <td class="mono muted">${o.content_hash??"\u2014"}</td>
+                    </tr>`)}
+                </tbody>
+              </table>`:d`<div class="muted">No packs subscribed.</div>`}
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Remote OpenAPI / MCP Endpoints</span>
+          <button
+            type="button"
+            class="action secondary"
+            data-action="probe-endpoints"
+            ?disabled=${this.probingEndpoints}
+            @click=${()=>void this.runEndpointProbe()}
+          >
+            ${this.probingEndpoints?"Probing\u2026":"Probe endpoints"}
+          </button>
+        </h3>
+        ${this.endpoints.length?d`<div class="table-wrap">
+              <table>
+                <thead><tr><th>Name</th><th>Kind</th><th>Base URL</th><th>Auth</th><th>Probe</th></tr></thead>
+                <tbody>
+                  ${this.endpoints.map(o=>{let a=t.get(o.name);return d`<tr>
+                      <td class="mono">${o.name}</td>
+                      <td><span class="badge">${o.kind}</span></td>
+                      <td class="mono">${o.base_url}</td>
+                      <td>${o.auth_scheme}${o.secret_kind?` (${o.secret_kind})`:""}</td>
+                      <td>
+                        ${a?d`<span class="badge ${a.status==="ok"?"ok":"bad"}"
+                              >${a.status}${a.detail?` \xB7 ${a.detail}`:""}</span
+                            >`:d`<span class="muted">not probed</span>`}
+                      </td>
+                    </tr>`})}
+                </tbody>
+              </table>
+            </div>`:d`<div class="muted">No remote endpoints registered.</div>`}
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>SQL View Binding Drift</span>
+          <button
+            type="button"
+            class="action secondary"
+            data-action="probe-bindings"
+            ?disabled=${this.probingBindings}
+            @click=${()=>void this.runBindingProbe()}
+          >
+            ${this.probingBindings?"Checking\u2026":"Validate bindings"}
+          </button>
+        </h3>
+        ${this.bindingProbes.length?d`<div class="table-wrap">
+              <table>
+                <thead><tr><th>Page</th><th>View</th><th>Status</th><th>Detail</th></tr></thead>
+                <tbody>
+                  ${this.bindingProbes.map(o=>d`<tr>
+                      <td class="mono">${o.page_id}</td>
+                      <td class="mono">${o.view}</td>
+                      <td><span class="badge ${o.status==="ok"?"ok":"warn"}">${o.status}</span></td>
+                      <td class="muted">${o.detail??""}</td>
+                    </tr>`)}
+                </tbody>
+              </table>
+            </div>`:d`<div class="muted">Click "Validate bindings" to check SQL view schema health.</div>`}
+      </div>
+
+      <div class="card">
+        <h3><span>Query Instance Runner</span><span class="badge">max ${ye} rows</span></h3>
+        <div class="query-form">
+          <input
+            class="field mono"
+            aria-label="Query reference"
+            placeholder="query ref (e.g. sop-forecast)"
+            .value=${this.queryRef}
+            @input=${o=>{this.queryRef=o.target.value}}
+          />
+          <input
+            class="field mono"
+            aria-label="Query parameters JSON"
+            placeholder="{}"
+            .value=${this.queryParamsText}
+            @input=${o=>{this.queryParamsText=o.target.value}}
+          />
+          <button
+            type="button"
+            class="action"
+            data-action="run-query"
+            ?disabled=${this.runningQuery}
+            @click=${()=>void this.runQueryInstance()}
+          >
+            ${this.runningQuery?"Running\u2026":"Run query"}
+          </button>
+        </div>
+        ${this.queryError?d`<div class="error-box">${this.queryError}</div>`:h}
+        ${this.queryResult?d`<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    ${i.map(o=>d`<th class="mono">${o}</th>`)}
+                  </tr>
+                </thead>
+                <tbody>
+                  ${n.map(o=>d`<tr>
+                      ${i.map(a=>d`<td class="mono">${String(o[a]??"")}</td>`)}
+                    </tr>`)}
+                </tbody>
+              </table>
+              ${s.length>ye||this.queryResult.truncated?d`<div class="muted">
+                    Showing ${n.length} of ${s.length} rows (truncated for display).
+                  </div>`:h}
+            </div>`:h}
+      </div>
+    `}renderWebhooksTab(){return d`
+      <div class="card">
+        <h2>
+          <span>Outbound Webhook Deliveries</span>
+          <span class="badge ${this.webhookConfigured?"ok":"warn"}"
+            >${this.webhookConfigured?"configured":"not configured"}</span
+          >
+        </h2>
+        ${this.webhookDeliveries.length?d`<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event ID</th>
+                    <th>Timestamp</th>
+                    <th>Status</th>
+                    <th>HTTP</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${this.webhookDeliveries.map(t=>d`<tr>
+                      <td class="mono">${t.event_id}</td>
+                      <td class="mono muted">${Lt(t.at_ms)}</td>
+                      <td><span class="badge ${t.ok?"ok":"bad"}">${t.ok?"ok":"failed"}</span></td>
+                      <td class="mono">${t.http_status??"\u2014"}</td>
+                      <td class="muted">${t.error??""}</td>
+                    </tr>`)}
+                </tbody>
+              </table>
+            </div>`:d`<div class="empty">No webhook deliveries recorded yet.</div>`}
+      </div>
+      <div class="card">
+        <h3><span>Shadow & Remote Backend Metadata</span><span class="badge">read-only</span></h3>
+        <dl class="kv-list">
+          <dt>Subject</dt>
+          <dd class="mono">${this.caps?.subject??"local"}</dd>
+          <dt>Tenant</dt>
+          <dd class="mono">${this.caps?.tenant??"default"}</dd>
+          <dt>Admin</dt>
+          <dd>${this.caps?.isAdmin?"yes":"no"}</dd>
+          <dt>Available Tools</dt>
+          <dd>${this.caps?.availableTools.length??0}</dd>
+        </dl>
+      </div>
+    `}render(){let t=this.visibleTabs(),s=t.some(n=>n.id===this.activeTab)?this.activeTab:"markdown";return d`
+      <header class="shell-header">
+        <div class="brand">
+          <span>Escurel Inspector</span>
+          ${this.caps?.isAdmin?d`<span class="badge admin">admin</span>`:d`<span class="badge">solo</span>`}
+        </div>
+        <div class="meta">
+          <span class="mono">${this.caps?.subject??"offline"}</span>
+          ${this.caps?.tenant?d`<span>· ${this.caps.tenant}</span>`:h}
+        </div>
+      </header>
+      <nav class="tabs" role="tablist" aria-label="Inspector views">
+        ${t.map(n=>d`<button
+            type="button"
+            role="tab"
+            class="tab"
+            data-tab=${n.id}
+            aria-selected=${s===n.id?"true":"false"}
+            @click=${()=>this.selectTab(n.id)}
+          >
+            ${n.label}
+          </button>`)}
+      </nav>
+      <main class="shell-body">
+        ${this.error?d`<div class="error-box">${this.error}</div>`:h}
+        ${this.loading&&!this.caps?d`<div class="empty">Loading capabilities…</div>`:s==="markdown"?this.renderMarkdownTab():s==="tools"?this.renderToolsTab():s==="agents"?this.renderAgentsTab():s==="runtimes"?this.renderRuntimesTab():s==="backends"?this.renderBackendsTab():this.renderWebhooksTab()}
+      </main>
+    `}};m([E({attribute:!1})],g.prototype,"transport",2),m([E({type:String})],g.prototype,"activeTab",2),m([E({type:String})],g.prototype,"markdownSource",2),m([E({type:String})],g.prototype,"initialQueryRef",2),m([f()],g.prototype,"caps",2),m([f()],g.prototype,"loading",2),m([f()],g.prototype,"error",2),m([f()],g.prototype,"resolvedLinks",2),m([f()],g.prototype,"tools",2),m([f()],g.prototype,"agents",2),m([f()],g.prototype,"agentUsage",2),m([f()],g.prototype,"agentUsageNotice",2),m([f()],g.prototype,"runtimes",2),m([f()],g.prototype,"credentials",2),m([f()],g.prototype,"endpoints",2),m([f()],g.prototype,"endpointProbes",2),m([f()],g.prototype,"bindingProbes",2),m([f()],g.prototype,"packs",2),m([f()],g.prototype,"queryRef",2),m([f()],g.prototype,"queryParamsText",2),m([f()],g.prototype,"queryResult",2),m([f()],g.prototype,"queryError",2),m([f()],g.prototype,"probingEndpoints",2),m([f()],g.prototype,"probingBindings",2),m([f()],g.prototype,"runningQuery",2),m([f()],g.prototype,"webhookConfigured",2),m([f()],g.prototype,"webhookDeliveries",2);customElements.get("escurel-inspector-shell")||customElements.define("escurel-inspector-shell",g);var X=class{constructor(e={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=e=>{if(e.source&&e.source!==this.win.parent)return;let t=e.data;if(!t||typeof t!="object")return;let s=t;if(s.jsonrpc==="2.0"){if(s.id!==void 0&&this.pending.has(s.id)){let n=this.pending.get(s.id);this.pending.delete(s.id),s.error?n.reject(new Error(s.error.message??"MCP App RPC error")):n.resolve(s.result);return}if(s.method==="ui/notifications/tool-input"&&s.params)for(let n of this.toolInputListeners)n(s.params);else if(s.method==="ui/notifications/tool-result"&&s.params)for(let n of this.toolResultListeners)n(s.params)}};this.win=e.targetWindow??window,this.targetOrigin=e.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,e]of this.pending)e.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(e,t={}){let s=this.nextId++;return new Promise((n,i)=>{this.pending.set(s,{resolve:o=>n(o),reject:i}),this.win.parent.postMessage({jsonrpc:"2.0",id:s,method:e,params:t},this.targetOrigin)})}rpcNotify(e,t={}){this.win.parent.postMessage({jsonrpc:"2.0",method:e,params:t},this.targetOrigin)}async initialize(e){let t=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:e,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),t}onToolInput(e){return this.toolInputListeners.add(e),()=>this.toolInputListeners.delete(e)}onToolResult(e){return this.toolResultListeners.add(e),()=>this.toolResultListeners.delete(e)}notifySizeChange(e,t){this.rpcNotify("ui/size-change",{width:e,height:t})}async callTool(e,t={}){let s=await this.rpcRequest("tools/call",{name:e,arguments:t});return Je(s)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(e=>e.name)}async listToolDescriptors(){let e=await this.rpcRequest("tools/list");return ve(e)}async getCapabilities(){let[e,t]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return be(e,t)}async listSkills(){let e=await this.callTool("list_skills");return Array.isArray(e)?e:e?.skills??[]}listInstances(e,t,s){return this.callTool("list_instances",Ze(e,t,s))}expand(e,t,s){let n={page_id:e};return t!==void 0&&(n.full=t),s!==void 0&&(n.raw=s),this.callTool("expand",n)}search(e){return this.callTool("search",{q:e})}resolve(e){return this.callTool("resolve",{wikilink:e})}async neighbours(e,t="both"){let s=await this.callTool("neighbours",{page_id:e,direction:Xe(t)});return Ye(e,s)}updatePage(e,t,s,n){return this.callTool("update_page",{page_id:e,content:t,base_sha256:s})}deletePage(e){return this.callTool("delete_page",{page_id:e})}async listDrafts(){let e=await this.callTool("list_drafts");return Array.isArray(e)?e:e?.drafts??[]}async getDraft(e){let t=await this.callTool("get_draft",{draft_id:e});return"draft"in t?t.draft:t}promoteDraft(e){return this.callTool("promote_draft",{draft_id:e})}discardDraft(e){return this.callTool("discard_draft",{draft_id:e})}async listAgents(){return(await this.callTool("list_instances",{skill_id:Ke,limit:100}))?.instances??[]}usageReport(e){return this.callTool("usage_report",{...e})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(e){return this.callTool("list_events",{...e})}listInbox(e={}){return this.callTool("list_inbox",{...e})}listLineage(e){return this.callTool("list_lineage",{...e})}getRunToolCalls(e){return this.callTool("get_run_tool_calls",{...e})}fetchRunTranscript(e){return this.callTool("fetch_blob",{run_id:e})}listMessages(e){return this.callTool("list_messages",{...e})}appendMessage(e){return this.callTool("append_message",{...e})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(e){return this.callTool("query_instance",{...e})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(e){return this.callTool("admin_webhook_deliveries",e!==void 0?{limit:e}:{})}};var ee=document.getElementById("app")??document.body,te=new X,ke,Y,Mt=new Set(["markdown","tools","agents","runtimes","backends","webhooks"]);function tt(r,e){let t=e.arguments??e;typeof t.tab=="string"&&Mt.has(t.tab)&&(r.activeTab=t.tab),typeof t.markdown=="string"&&(r.markdownSource=t.markdown),typeof t.ref=="string"&&(r.initialQueryRef=t.ref)}te.onToolInput(r=>{ke?tt(ke,r):Y=r});var It=new ResizeObserver(()=>{te.notifySizeChange(ee.scrollWidth,ee.scrollHeight)});It.observe(ee);(async()=>{await te.initialize({name:"escurel-inspector",version:"0.1.0"}).catch(()=>{});let r=document.createElement("escurel-inspector-shell");r.transport=te,ke=r,ee.replaceChildren(r),Y&&(tt(r,Y),Y=void 0)})();})();
+/*! Bundled license information:
+
+@lit/reactive-element/css-tag.js:
+  (**
+   * @license
+   * Copyright 2019 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/reactive-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/lit-html.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-element/lit-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/is-server.js:
+  (**
+   * @license
+   * Copyright 2022 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/custom-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/property.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/state.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/event-options.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/base.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-all.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-async.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-elements.js:
+  (**
+   * @license
+   * Copyright 2021 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-nodes.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+*/
+</script>
+</body>
+</html>

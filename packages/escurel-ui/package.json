@@ -55,6 +55,30 @@
     "./components/knowledge-explorer/*": {
       "types": "./src/components/knowledge-explorer/*.ts",
       "default": "./src/components/knowledge-explorer/*.ts"
+    },
+    "./components/run/*": {
+      "types": "./src/components/run/*.ts",
+      "default": "./src/components/run/*.ts"
+    },
+    "./components/thread/*": {
+      "types": "./src/components/thread/*.ts",
+      "default": "./src/components/thread/*.ts"
+    },
+    "./components/chat/*": {
+      "types": "./src/components/chat/*.ts",
+      "default": "./src/components/chat/*.ts"
+    },
+    "./components/inspector/*": {
+      "types": "./src/components/inspector/*.ts",
+      "default": "./src/components/inspector/*.ts"
+    },
+    "./components/runs-panel/*": {
+      "types": "./src/components/runs-panel/*.ts",
+      "default": "./src/components/runs-panel/*.ts"
+    },
+    "./components/chat-panel/*": {
+      "types": "./src/components/chat-panel/*.ts",
+      "default": "./src/components/chat-panel/*.ts"
     }
   },
   "files": [

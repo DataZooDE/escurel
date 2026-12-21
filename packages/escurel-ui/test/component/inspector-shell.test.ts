@@ -1,0 +1,247 @@
+import { expect, fixture, html } from '@open-wc/testing';
+import type { EscurelTransport, ToolDescriptor } from '../../src/transport/types';
+import { deriveCapabilities } from '../../src/transport/types';
+import {
+  DATAZOO_AGENTS,
+  DATAZOO_AGENT_USAGE,
+  DATAZOO_BINDING_PROBES,
+  DATAZOO_CHAT_MESSAGES,
+  DATAZOO_CREDENTIALS,
+  DATAZOO_DRAFTS,
+  DATAZOO_ENDPOINTS,
+  DATAZOO_ENDPOINT_PROBES,
+  DATAZOO_EVENTS_PAGE,
+  DATAZOO_INSTANCES,
+  DATAZOO_LINEAGE_RESPONSE,
+  DATAZOO_NEIGHBOURS,
+  DATAZOO_PACKS,
+  DATAZOO_PAGES,
+  DATAZOO_QUERY_INSTANCE_RESULT,
+  DATAZOO_RESOLVE,
+  DATAZOO_RUNTIMES,
+  DATAZOO_RUN_VIEW,
+  DATAZOO_SEARCH_HITS,
+  DATAZOO_SKILLS,
+  DATAZOO_SOLO_TOOLS,
+  DATAZOO_TOOL_DESCRIPTORS,
+  DATAZOO_WEBHOOK_DELIVERIES,
+} from '../fixtures/datazoo';
+import '../../src/components/inspector/inspector-shell';
+import '../../src/components/runs-panel/runs-panel';
+import '../../src/components/chat-panel/chat-panel';
+import type { EscurelInspectorShell } from '../../src/components/inspector/inspector-shell';
+import type { EscurelRunsPanel } from '../../src/components/runs-panel/runs-panel';
+import type { EscurelChatPanel } from '../../src/components/chat-panel/chat-panel';
+
+function makePhase2Transport(mode: 'admin' | 'solo' = 'admin'): EscurelTransport & {
+  probes: { endpoints: number; bindings: number; queries: number; messages: string[] };
+} {
+  const isAdmin = mode === 'admin';
+  const descriptors: ToolDescriptor[] = isAdmin
+    ? DATAZOO_TOOL_DESCRIPTORS
+    : DATAZOO_TOOL_DESCRIPTORS.filter((t) => DATAZOO_SOLO_TOOLS.includes(t.name));
+  const toolNames = descriptors.map((t) => t.name);
+  const whoamiData = {
+    subject: isAdmin ? 'joachim@datazoo.de' : 'solo@local',
+    is_admin: isAdmin,
+    tenant: isAdmin ? 'datazoo' : 'personal',
+  };
+  const chatLog = [...DATAZOO_CHAT_MESSAGES.messages];
+  const probes = { endpoints: 0, bindings: 0, queries: 0, messages: [] as string[] };
+
+  return {
+    probes,
+    whoami: async () => whoamiData,
+    listTools: async () => toolNames,
+    listToolDescriptors: async () => descriptors,
+    getCapabilities: async () => deriveCapabilities(whoamiData, toolNames),
+    listSkills: async () => DATAZOO_SKILLS,
+    listInstances: async (skillId) => ({ instances: DATAZOO_INSTANCES[skillId] ?? [], next_cursor: null }),
+    expand: async (pageId) => {
+      const p = DATAZOO_PAGES[pageId];
+      if (!p) throw new Error(`missing ${pageId}`);
+      return p;
+    },
+    search: async () => ({ hits: DATAZOO_SEARCH_HITS, granularity: 'block' }),
+    resolve: async (wikilink) => {
+      const found = DATAZOO_RESOLVE[wikilink];
+      if (!found?.page_id) {
+        return {
+          parsed: { skill: null, id: null, anchor: null, version: null, alias: null },
+          page: null,
+          exists: false,
+        };
+      }
+      const page = DATAZOO_PAGES[found.page_id]?.page ?? null;
+      return { parsed: found.parsed, page, exists: Boolean(page) };
+    },
+    neighbours: async (pageId) => ({
+      page_id: pageId,
+      inbound: DATAZOO_NEIGHBOURS[pageId]?.inbound ?? [],
+      outbound: DATAZOO_NEIGHBOURS[pageId]?.outbound ?? [],
+    }),
+    updatePage: async () => ({ ok: true, issues: [], new_version: 'v2' }),
+    deletePage: async () => ({ ok: true }),
+    listDrafts: async () => DATAZOO_DRAFTS,
+    getDraft: async (id) => DATAZOO_DRAFTS.find((d) => d.draft_id === id) ?? DATAZOO_DRAFTS[0]!,
+    promoteDraft: async (id) => ({ ok: true, draft_id: id, page_id: 'instances/vendor/nordic-freight' }),
+    discardDraft: async () => ({ ok: true }),
+    listAgents: async () => DATAZOO_AGENTS,
+    usageReport: async () => DATAZOO_AGENT_USAGE,
+    listRuntimes: async () => ({ runtimes: DATAZOO_RUNTIMES }),
+    listCredentials: async () => ({ credentials: DATAZOO_CREDENTIALS }),
+    listEndpoints: async () => ({ endpoints: DATAZOO_ENDPOINTS }),
+    validateEndpoints: async () => {
+      probes.endpoints += 1;
+      return DATAZOO_ENDPOINT_PROBES;
+    },
+    validateBindings: async () => {
+      probes.bindings += 1;
+      return DATAZOO_BINDING_PROBES;
+    },
+    queryInstance: async () => {
+      probes.queries += 1;
+      return DATAZOO_QUERY_INSTANCE_RESULT;
+    },
+    listPacks: async () => ({ packs: DATAZOO_PACKS }),
+    listWebhookDeliveries: async () => DATAZOO_WEBHOOK_DELIVERIES,
+    listEvents: async () => DATAZOO_EVENTS_PAGE,
+    listInbox: async () => ({ events: [], has_more: false }),
+    listLineage: async () => DATAZOO_LINEAGE_RESPONSE,
+    getRunToolCalls: async () => ({
+      run_id: DATAZOO_RUN_VIEW.runId,
+      calls: [],
+      next_after: null,
+      coverage: 'partial',
+    }),
+    fetchRunTranscript: async () => ({ blob: null }),
+    listMessages: async () => ({ messages: [...chatLog] }),
+    appendMessage: async (req) => {
+      probes.messages.push(req.content);
+      const next = {
+        chat_group_id: req.chat_group_id,
+        msg_id: `msg-${chatLog.length + 200}`,
+        ts: '2026-12-20T23:59:00Z',
+        role: req.role,
+        author: 'joachim@datazoo.de',
+        content: req.content,
+        embedded: false,
+      };
+      chatLog.push(next);
+      return { msg_id: next.msg_id, ts: next.ts };
+    },
+  };
+}
+
+describe('<escurel-inspector-shell>', () => {
+  it('renders Markdown Inspector offline in Solo mode and hides admin-only tabs cleanly', async () => {
+    const el = await fixture<EscurelInspectorShell>(html`<escurel-inspector-shell></escurel-inspector-shell>`);
+    el.transport = makePhase2Transport('solo');
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    const text = el.shadowRoot?.textContent ?? '';
+    expect(text).to.include('Markdown');
+    expect(text).to.include('Tools');
+    expect(text).to.include('[[sop-plan::q1-2027-emea]]');
+    // Admin tabs are marked unavailable or hidden
+    const backendsTab = el.shadowRoot?.querySelector('[data-tab="backends"]');
+    expect(backendsTab).to.equal(null);
+  });
+
+  it('renders all 6 capability-aware tabs in Team/Admin mode with live probes & query_instance', async () => {
+    const transport = makePhase2Transport('admin');
+    const el = await fixture<EscurelInspectorShell>(html`<escurel-inspector-shell></escurel-inspector-shell>`);
+    el.transport = transport;
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    // Tools tab
+    el.activeTab = 'tools';
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(el.shadowRoot?.textContent ?? '').to.include('usage_report');
+    expect(el.shadowRoot?.textContent ?? '').to.include('admin');
+
+    // Agents tab
+    el.activeTab = 'agents';
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(el.shadowRoot?.textContent ?? '').to.include('sla-monitor');
+    expect(el.shadowRoot?.textContent ?? '').to.include('34 runs');
+
+    // Runtimes tab
+    el.activeTab = 'runtimes';
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(el.shadowRoot?.textContent ?? '').to.include('anofox-runner-eu1');
+    expect(el.shadowRoot?.textContent ?? '').to.include('online');
+
+    // Backends & Packs tab + probes + query runner
+    el.activeTab = 'backends';
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(el.shadowRoot?.textContent ?? '').to.include('duckdb-sop-prod');
+    expect(el.shadowRoot?.textContent ?? '').to.include('anofox-forecast-api');
+    expect(el.shadowRoot?.textContent ?? '').to.include('datazoo-supply-chain');
+
+    const epBtn = el.shadowRoot?.querySelector('[data-action="probe-endpoints"]') as HTMLButtonElement | null;
+    epBtn?.click();
+    const bindBtn = el.shadowRoot?.querySelector('[data-action="probe-bindings"]') as HTMLButtonElement | null;
+    bindBtn?.click();
+    const queryBtn = el.shadowRoot?.querySelector('[data-action="run-query"]') as HTMLButtonElement | null;
+    queryBtn?.click();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(transport.probes.endpoints).to.equal(1);
+    expect(transport.probes.bindings).to.equal(1);
+    expect(transport.probes.queries).to.equal(1);
+    expect(el.shadowRoot?.textContent ?? '').to.include('MED-1042');
+
+    // Webhooks tab
+    el.activeTab = 'webhooks';
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(el.shadowRoot?.textContent ?? '').to.include('evt:supplier-risk-audit-01');
+    expect(el.shadowRoot?.textContent ?? '').to.include('503');
+  });
+});
+
+describe('<escurel-runs-panel>', () => {
+  it('mounts run detail, transcript, and thread views fed from EscurelTransport', async () => {
+    const el = await fixture<EscurelRunsPanel>(html`<escurel-runs-panel></escurel-runs-panel>`);
+    el.transport = makePhase2Transport('admin');
+    el.initialRunId = 'supplier-risk-audit';
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.textContent ?? '').to.include('supplier-risk-audit');
+    expect(el.shadowRoot?.querySelector('escurel-run-detail')).to.not.equal(null);
+  });
+});
+
+describe('<escurel-chat-panel>', () => {
+  it('loads #supply-chain messages and sends governed replies through EscurelTransport', async () => {
+    const transport = makePhase2Transport('admin');
+    const el = await fixture<EscurelChatPanel>(html`<escurel-chat-panel></escurel-chat-panel>`);
+    el.transport = transport;
+    el.channel = '#supply-chain';
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+
+    const chatEl = el.shadowRoot?.querySelector('escurel-chat');
+    expect(chatEl).to.not.equal(null);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(chatEl?.shadowRoot?.textContent ?? '').to.include('Nordic Freight');
+    const input = el.shadowRoot?.querySelector('textarea') as HTMLTextAreaElement | null;
+    expect(input).to.not.equal(null);
+    input!.value = 'Check backup supplier capacity.';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+    await el.updateComplete;
+    const send = el.shadowRoot?.querySelector('[data-action="send-chat"]') as HTMLButtonElement | null;
+    expect(send?.disabled).to.equal(false);
+    send?.click();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(transport.probes.messages).to.include('Check backup supplier capacity.');
+  });
+});

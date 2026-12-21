@@ -72,6 +72,8 @@ const mcpApps = [
   { name: 'page', title: 'Escurel Page', entry: 'src/mcp-apps/page-app.ts' },
   { name: 'skill', title: 'Escurel Skill', entry: 'src/mcp-apps/skill-app.ts' },
   { name: 'review', title: 'Escurel Draft Review', entry: 'src/mcp-apps/review-app.ts' },
+  { name: 'inspector', title: 'Escurel Inspector', entry: 'src/mcp-apps/inspector-app.ts' },
+  { name: 'run', title: 'Escurel Run Detail', entry: 'src/mcp-apps/run-app.ts' },
 ];
 
 for (const app of mcpApps) {

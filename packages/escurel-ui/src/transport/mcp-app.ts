@@ -1,22 +1,51 @@
 import type {
+  AppendMessageRequest,
+  AppendMessageResponse,
   Draft,
+  EventsPage,
   ExpandResponse,
+  FetchRunTranscriptResponse,
+  GetRunToolCallsRequest,
+  GetRunToolCallsResponse,
+  Instance,
+  ListEventsRequest,
+  ListInboxRequest,
   ListInstancesResponse,
+  ListLineageRequest,
+  ListLineageResponse,
+  ListMessagesRequest,
+  ListMessagesResponse,
+  ListRuntimesResponse,
   PromoteDraftResponse,
+  QueryInstanceRequest,
+  QueryInstanceResponse,
   ResolveResponse,
   SearchResponse,
   Skill,
   UpdatePageResponse,
+  UsageReportRequest,
+  UsageReportResponse,
 } from '../shared/types';
 import {
+  AGENT_SKILL_ID,
   buildListInstancesArgs,
+  deriveCapabilities,
   normalizeNeighbours,
+  normalizeToolDescriptors,
   toServerNeighbourDirection,
   unwrapMcpToolResult,
   type DeletePageResponse,
   type DiscardDraftResponse,
+  type EscurelCapabilities,
   type EscurelTransport,
+  type ListCredentialsResponse,
+  type ListEndpointsResponse,
+  type ListPacksResponse,
   type NeighboursResponse,
+  type ToolDescriptor,
+  type ValidateBindingsResponse,
+  type ValidateEndpointsResponse,
+  type WebhookDeliveriesResponse,
   type WhoAmI,
 } from './types';
 
@@ -158,9 +187,20 @@ export class McpAppTransport implements EscurelTransport {
   }
 
   async listTools(): Promise<string[]> {
-    const raw = await this.rpcRequest<{ tools?: Array<{ name: string }> } | string[]>('tools/list');
-    if (Array.isArray(raw)) return raw;
-    return (raw?.tools ?? []).map((t) => t.name);
+    return (await this.listToolDescriptors()).map((t) => t.name);
+  }
+
+  async listToolDescriptors(): Promise<ToolDescriptor[]> {
+    const raw = await this.rpcRequest<unknown>('tools/list');
+    return normalizeToolDescriptors(raw);
+  }
+
+  async getCapabilities(): Promise<EscurelCapabilities> {
+    const [me, tools] = await Promise.all([
+      this.whoami().catch(() => ({ subject: 'local', is_admin: false })),
+      this.listTools().catch(() => [] as string[]),
+    ]);
+    return deriveCapabilities(me, tools);
   }
 
   async listSkills(): Promise<Skill[]> {
@@ -238,5 +278,82 @@ export class McpAppTransport implements EscurelTransport {
 
   discardDraft(draftId: string): Promise<DiscardDraftResponse> {
     return this.callTool<DiscardDraftResponse>('discard_draft', { draft_id: draftId });
+  }
+
+  // ── Phase 2 wire methods ─────────────────────────────────────────────────
+
+  async listAgents(): Promise<Instance[]> {
+    const res = await this.callTool<ListInstancesResponse>('list_instances', {
+      skill_id: AGENT_SKILL_ID,
+      limit: 100,
+    });
+    return res?.instances ?? [];
+  }
+
+  usageReport(req: UsageReportRequest): Promise<UsageReportResponse> {
+    return this.callTool<UsageReportResponse>('usage_report', { ...req });
+  }
+
+  listRuntimes(): Promise<ListRuntimesResponse> {
+    return this.callTool<ListRuntimesResponse>('list_runtimes', {});
+  }
+
+  listEvents(req: ListEventsRequest): Promise<EventsPage> {
+    return this.callTool<EventsPage>('list_events', { ...req });
+  }
+
+  listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+    return this.callTool<EventsPage>('list_inbox', { ...req });
+  }
+
+  listLineage(req: ListLineageRequest): Promise<ListLineageResponse> {
+    return this.callTool<ListLineageResponse>('list_lineage', { ...req });
+  }
+
+  getRunToolCalls(req: GetRunToolCallsRequest): Promise<GetRunToolCallsResponse> {
+    return this.callTool<GetRunToolCallsResponse>('get_run_tool_calls', { ...req });
+  }
+
+  fetchRunTranscript(runId: string): Promise<FetchRunTranscriptResponse> {
+    return this.callTool<FetchRunTranscriptResponse>('fetch_blob', { run_id: runId });
+  }
+
+  listMessages(req: ListMessagesRequest): Promise<ListMessagesResponse> {
+    return this.callTool<ListMessagesResponse>('list_messages', { ...req });
+  }
+
+  appendMessage(req: AppendMessageRequest): Promise<AppendMessageResponse> {
+    return this.callTool<AppendMessageResponse>('append_message', { ...req });
+  }
+
+  listCredentials(): Promise<ListCredentialsResponse> {
+    return this.callTool<ListCredentialsResponse>('list_credentials', {});
+  }
+
+  listEndpoints(): Promise<ListEndpointsResponse> {
+    return this.callTool<ListEndpointsResponse>('list_endpoints', {});
+  }
+
+  validateEndpoints(): Promise<ValidateEndpointsResponse> {
+    return this.callTool<ValidateEndpointsResponse>('validate_endpoints', {});
+  }
+
+  validateBindings(): Promise<ValidateBindingsResponse> {
+    return this.callTool<ValidateBindingsResponse>('validate_bindings', {});
+  }
+
+  queryInstance(req: QueryInstanceRequest): Promise<QueryInstanceResponse> {
+    return this.callTool<QueryInstanceResponse>('query_instance', { ...req });
+  }
+
+  listPacks(): Promise<ListPacksResponse> {
+    return this.callTool<ListPacksResponse>('list_packs', {});
+  }
+
+  listWebhookDeliveries(limit?: number): Promise<WebhookDeliveriesResponse> {
+    return this.callTool<WebhookDeliveriesResponse>(
+      'admin_webhook_deliveries',
+      limit !== undefined ? { limit } : {},
+    );
   }
 }

@@ -490,3 +490,548 @@ export const DATAZOO_RESOLVE: Record<string, { parsed: WikilinkParsed; page_id: 
     page_id: 'instances/vendor/rhine-packaging',
   },
 };
+
+// ── Phase 2 realistic DataZoo / Anofox fixtures ──────────────────────────────
+
+export const DATAZOO_TOOL_DESCRIPTORS = [
+  {
+    name: 'whoami',
+    description: 'Verified caller identity, tenant, and admin flag.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_skills',
+    description: 'List knowledge-base types (skills) and their fields.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/explorer.html' } },
+  },
+  {
+    name: 'list_instances',
+    description: 'List pages of a skill with optional cursor pagination or frontmatter filter.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/explorer.html' } },
+  },
+  {
+    name: 'expand',
+    description: 'Read frontmatter, body, blocks, and outbound wikilinks.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/page.html' } },
+  },
+  {
+    name: 'update_page',
+    description: 'Create or overwrite a markdown page with CAS protection.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/review.html' } },
+  },
+  {
+    name: 'delete_page',
+    description: 'Archive (soft-delete) a markdown page.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_runtimes',
+    description: 'Registered runners joined with live heartbeat status.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'query_instance',
+    description: 'Run a parameterized query over one sql_view instance.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_messages',
+    description: 'Read governed chat messages for a chat group.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'append_message',
+    description: 'Append a governed message to a chat group.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_events',
+    description: 'List events and run lifecycle rows.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_lineage',
+    description: 'Read the causal event/run/draft graph under a root event.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'get_run_tool_calls',
+    description: 'Read ordered MCP calls made by a run.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'fetch_blob',
+    description: 'Fetch a document original or finished run transcript.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'usage_report',
+    description: 'Admin: run counts, tokens, and cost grouped by skill/agent/page/model/day.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_credentials',
+    description: 'Admin: registered SQL/storage credential names (never secrets).',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_endpoints',
+    description: 'Admin: registered remote OpenAPI/MCP endpoints.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'validate_endpoints',
+    description: 'Admin: probe registered remote endpoints.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'validate_bindings',
+    description: 'Admin: check SQL view binding health and schema drift.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'list_packs',
+    description: 'Admin: subscribed skill packs and content hashes.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'admin_webhook_deliveries',
+    description: 'Admin: recent outbound webhook delivery outcomes.',
+    scope: 'admin' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+];
+
+export const DATAZOO_TEAM_TOOLS: string[] = DATAZOO_TOOL_DESCRIPTORS.map((t) => t.name);
+
+export const DATAZOO_SOLO_TOOLS: string[] = [
+  'list_skills',
+  'list_instances',
+  'search',
+  'resolve',
+  'expand',
+  'neighbours',
+  'update_page',
+  'delete_page',
+  'ingest_upload',
+  'provenance_ancestry',
+];
+
+export const DATAZOO_AGENTS: Instance[] = [
+  {
+    page_id: 'markdown/instances/escurel-agent/sla-monitor.md',
+    skill: 'escurel-agent',
+    at: '2026-12-01T09:00:00Z',
+    frontmatter: {
+      id: 'sla-monitor',
+      kind: 'instance',
+      skill: 'escurel-agent',
+      harness: 'claude-code',
+      model: 'claude-sonnet-4-5',
+      skills: ['[[skill::vendor]]', '[[skill::sop-plan]]'],
+      scopes: { tools: ['expand', 'neighbours', 'update_page'], write: ['markdown/instances/vendor/*'] },
+      max_concurrent: 2,
+    },
+  },
+  {
+    page_id: 'markdown/instances/escurel-agent/sop-analyst.md',
+    skill: 'escurel-agent',
+    at: '2026-12-10T11:30:00Z',
+    frontmatter: {
+      id: 'sop-analyst',
+      kind: 'instance',
+      skill: 'escurel-agent',
+      harness: 'codex',
+      model: 'gpt-5',
+      skills: ['[[skill::sop-plan]]'],
+      max_concurrent: 1,
+    },
+  },
+];
+
+export const DATAZOO_AGENT_USAGE = {
+  group_by: ['agent' as const],
+  since: '2026-11-21T00:00:00Z',
+  until: '2026-12-21T00:00:00Z',
+  total: {
+    runs: 48,
+    by_status: { processed: 44, failed: 3, cancelled: 1 } as Record<string, number>,
+    input_tokens: 184200,
+    output_tokens: 52100,
+    cost_usd: 4.82,
+    unpriced_runs: 0,
+  },
+  rows: [
+    {
+      group: { agent: 'agent:sla-monitor' },
+      runs: 34,
+      by_status: { processed: 32, failed: 2 } as Record<string, number>,
+      input_tokens: 129400,
+      output_tokens: 36800,
+      cost_usd: 3.41,
+      unpriced_runs: 0,
+    },
+    {
+      group: { agent: 'agent:sop-analyst' },
+      runs: 14,
+      by_status: { processed: 12, failed: 1, cancelled: 1 } as Record<string, number>,
+      input_tokens: 54800,
+      output_tokens: 15300,
+      cost_usd: 1.41,
+      unpriced_runs: 0,
+    },
+  ],
+};
+
+export const DATAZOO_RUNTIMES = [
+  {
+    runner_id: 'anofox-runner-eu1',
+    page_id: 'markdown/instances/escurel-runtime/anofox-runner-eu1.md',
+    status: 'online',
+    last_seen: '2026-12-20T23:54:00Z',
+    age_s: 12,
+    stale_after_s: 90,
+    version: '0.14.2',
+    role: 'runner' as const,
+    live_runs: 1,
+    max_concurrent: 4,
+    labels: ['eu-central', 'duckdb', 'anofox'],
+    claim_holder: 'escurel-runner#eu1-a',
+    harnesses: [
+      { name: 'claude-code', version: '2.1.4', available: true, supports_inject: true },
+      { name: 'codex', version: '0.42.0', available: true, supports_inject: false },
+    ],
+  },
+  {
+    runner_id: 'anofox-runner-batch',
+    page_id: 'markdown/instances/escurel-runtime/anofox-runner-batch.md',
+    status: 'stale',
+    last_seen: '2026-12-20T23:41:00Z',
+    age_s: 792,
+    stale_after_s: 90,
+    version: '0.13.9',
+    role: 'runner' as const,
+    live_runs: 0,
+    max_concurrent: 2,
+    labels: ['batch', 'gpu'],
+    claim_holder: null,
+    harnesses: [
+      { name: 'claude-code', available: false, probe_error: 'CLI binary missing on PATH' },
+    ],
+  },
+];
+
+export const DATAZOO_CREDENTIALS = [
+  {
+    name: 'duckdb-sop-prod',
+    connector: 'duckdb',
+    created_at: '2026-10-01T08:15:00Z',
+    created_by: 'joachim@datazoo.de',
+  },
+  {
+    name: 'sap-erp-ro',
+    connector: 'postgres',
+    created_at: '2026-10-12T14:30:00Z',
+    created_by: 'ops@datazoo.de',
+  },
+];
+
+export const DATAZOO_ENDPOINTS = [
+  {
+    name: 'anofox-forecast-api',
+    kind: 'openapi',
+    base_url: 'https://forecast.datazoo.internal/v2',
+    auth_scheme: 'bearer',
+    secret_kind: 'gsm',
+    created_at: '2026-11-01T09:00:00Z',
+    created_by: 'joachim@datazoo.de',
+  },
+  {
+    name: 'sap-mm-mcp',
+    kind: 'mcp',
+    base_url: 'https://sap-mcp.datazoo.internal/mcp',
+    auth_scheme: 'api_key',
+    secret_kind: 'env',
+    created_at: '2026-11-15T11:20:00Z',
+    created_by: 'ops@datazoo.de',
+  },
+];
+
+export const DATAZOO_ENDPOINT_PROBES = {
+  ok: false,
+  unreachable: 1,
+  endpoints: [
+    { name: 'anofox-forecast-api', kind: 'openapi', status: 'ok', detail: '200 OK in 42ms' },
+    { name: 'sap-mm-mcp', kind: 'mcp', status: 'unreachable', detail: 'TCP timeout after 3000ms' },
+  ],
+};
+
+export const DATAZOO_BINDING_PROBES = {
+  ok: false,
+  degraded: 1,
+  bindings: [
+    {
+      page_id: 'markdown/instances/sql_view/sop-forecast.md',
+      view: 'analytics.v_sop_forecast_q1',
+      status: 'ok',
+      detail: '6 columns verified',
+    },
+    {
+      page_id: 'markdown/instances/sql_view/vendor-sla-history.md',
+      view: 'analytics.v_vendor_sla_rollup',
+      status: 'drift',
+      detail: 'Missing column: breach_penalty_eur',
+    },
+  ],
+};
+
+export const DATAZOO_QUERY_INSTANCE_RESULT = {
+  schema: [
+    { name: 'sku', type: 'VARCHAR' },
+    { name: 'supplier', type: 'VARCHAR' },
+    { name: 'p50_demand', type: 'DOUBLE' },
+    { name: 'mape_pct', type: 'DOUBLE' },
+    { name: 'risk_tier', type: 'VARCHAR' },
+  ],
+  rows: [
+    { sku: 'MED-1042', supplier: 'nordic-freight', p50_demand: 4200, mape_pct: 6.4, risk_tier: 'high' },
+    { sku: 'PKG-3308', supplier: 'rhine-packaging', p50_demand: 11800, mape_pct: 3.1, risk_tier: 'low' },
+    { sku: 'MED-2091', supplier: 'nordic-freight', p50_demand: 1950, mape_pct: 8.9, risk_tier: 'medium' },
+  ],
+  truncated: false,
+};
+
+export const DATAZOO_PACKS = [
+  {
+    pack_id: 'datazoo-supply-chain',
+    version: '1.4.0',
+    vertical: 'supply-chain',
+    publisher: 'datazoo',
+    content_hash: 'sha256:9f84b2c7d10e',
+  },
+  {
+    pack_id: 'anofox-forecasting',
+    version: '2.1.3',
+    vertical: 'analytics',
+    publisher: 'anofox',
+    content_hash: 'sha256:41a7e8f02b99',
+  },
+];
+
+export const DATAZOO_WEBHOOK_DELIVERIES = {
+  configured: true,
+  deliveries: [
+    {
+      event_id: 'evt:supplier-risk-audit-01',
+      at_ms: 1797810840000,
+      ok: true,
+      http_status: 202,
+      error: null,
+    },
+    {
+      event_id: 'evt:sop-forecast-drift-02',
+      at_ms: 1797810510000,
+      ok: false,
+      http_status: 503,
+      error: 'runner queue saturated',
+    },
+  ],
+};
+
+export const DATAZOO_RUN_VIEW = {
+  runId: 'supplier-risk-audit',
+  skill: 'vendor',
+  triggerEventId: 'evt:supplier-risk-audit-01',
+  pageId: 'instances/vendor/nordic-freight',
+  status: 'processed',
+  startedAt: '2026-12-20T23:40:00Z',
+  finishedAt: '2026-12-20T23:40:48Z',
+  durationMs: 48_000,
+  attempts: 1,
+  usage: {
+    input_tokens: 4120,
+    output_tokens: 1380,
+    cost_usd: 0.08,
+    model: 'claude-sonnet-4-5',
+  },
+  steps: [
+    { id: 's1', label: 'Load Nordic Freight SLA', status: 'completed' as const },
+    { id: 's2', label: 'Query sop-forecast demand exposure', status: 'completed' as const },
+    { id: 's3', label: 'Draft updated risk tier', status: 'completed' as const },
+  ],
+  calls: [
+    {
+      seq: 1,
+      tool: 'expand',
+      status: 'ok' as const,
+      errorCode: null,
+      durationMs: 42,
+      requestBytes: 128,
+      responseBytes: 2480,
+      at: '2026-12-20T23:40:04Z',
+      argsSummary: 'page_id=instances/vendor/nordic-freight',
+      resultSummary: 'ok (2.4 KiB)',
+    },
+    {
+      seq: 2,
+      tool: 'query_instance',
+      status: 'ok' as const,
+      errorCode: null,
+      durationMs: 118,
+      requestBytes: 210,
+      responseBytes: 1840,
+      at: '2026-12-20T23:40:12Z',
+      argsSummary: 'ref=sop-forecast',
+      resultSummary: '3 rows returned',
+    },
+  ],
+  nextAfter: null,
+  coverage: 'partial' as const,
+  controls: [],
+  drafts: [],
+  skillRevision: undefined,
+};
+
+export const DATAZOO_RUN_TRANSCRIPT = {
+  status: 'ready' as const,
+  records: [
+    {
+      index: 0,
+      kind: 'tool_call' as const,
+      atMs: 4000,
+      offsetMs: 4000,
+      summary: 'expand instances/vendor/nordic-freight',
+      detail: '{"page_id":"instances/vendor/nordic-freight"}',
+    },
+    {
+      index: 1,
+      kind: 'tool_result' as const,
+      atMs: 4042,
+      offsetMs: 4042,
+      summary: 'Loaded SLA target 99.5%, risk_tier=high',
+      detail: '{"risk_tier":"high","sla_target":"99.5%"}',
+    },
+    {
+      index: 2,
+      kind: 'message' as const,
+      atMs: 46000,
+      offsetMs: 46000,
+      summary: 'Proposed SLA renewal buffer due to Q1 demand surge.',
+      detail: 'Proposed SLA renewal buffer due to Q1 demand surge.',
+    },
+  ],
+  truncated: false,
+  total: 3,
+};
+
+export const DATAZOO_EVENTS_PAGE = {
+  events: [
+    {
+      event_id: 'evt:supplier-risk-audit-01',
+      label_skill: 'vendor',
+      title: 'supplier-risk-audit',
+      status: 'processed',
+      at: '2026-12-20T23:40:00Z',
+      root_event_id: 'evt:supplier-risk-audit-01',
+      run_id: 'supplier-risk-audit',
+      source: 'runner',
+      mime: 'text/plain',
+      instance_page_id: 'instances/vendor/nordic-freight',
+      kind: 'event',
+      body: 'Weekly SLA breach review for [[vendor::nordic-freight]].',
+      provenance: { runner: { harness: 'claude-code', model: 'claude-sonnet-4-5' } },
+    },
+  ],
+  has_more: false,
+};
+
+export const DATAZOO_LINEAGE_RESPONSE = {
+  root_event_id: 'evt:supplier-risk-audit-01',
+  nodes: [
+    {
+      id: 'evt:supplier-risk-audit-01',
+      type: 'event' as const,
+      parent: null,
+      state: 'processed',
+      title: 'supplier-risk-audit',
+      at: '2026-12-20T23:40:00Z',
+    },
+    {
+      id: 'supplier-risk-audit',
+      type: 'run' as const,
+      parent: 'evt:supplier-risk-audit-01',
+      state: 'processed',
+      title: 'supplier-risk-audit',
+      at: '2026-12-20T23:40:02Z',
+      skill: 'vendor',
+      page_id: 'instances/vendor/nordic-freight',
+      tool_call_count: 2,
+    },
+  ],
+};
+
+export const DATAZOO_CHAT_MESSAGES = {
+  messages: [
+    {
+      chat_group_id: '#supply-chain',
+      msg_id: 'msg-101',
+      ts: '2026-12-20T23:30:00Z',
+      role: 'user',
+      author: 'joachim@datazoo.de',
+      content: 'Summarize Q1 SLA exposure for [[vendor::nordic-freight]].',
+      embedded: true,
+    },
+    {
+      chat_group_id: '#supply-chain',
+      msg_id: 'msg-102',
+      ts: '2026-12-20T23:30:18Z',
+      role: 'assistant',
+      author: 'agent:sla-monitor',
+      content: 'Nordic Freight shows **6.4% MAPE** on MED-1042 and remains `high` risk tier.',
+      embedded: true,
+      metadata: { run_id: 'supplier-risk-audit', event_id: 'evt:supplier-risk-audit-01' },
+    },
+  ],
+};
+

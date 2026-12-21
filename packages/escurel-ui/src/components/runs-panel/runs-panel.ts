@@ -1,0 +1,318 @@
+import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
+import { property, state } from 'lit/decorators.js';
+import '../run/run-detail';
+import '../thread/thread-canvas';
+import { theme } from '../../theme/theme.css';
+import type { EscurelTransport } from '../../transport/types';
+import type { Event as EscurelEvent, LineageNode } from '../../shared/types';
+import type {
+  RunView,
+  ThreadLayout,
+  ThreadNode,
+  ThreadView,
+  TranscriptState,
+} from '../../shared/protocol';
+
+function toRunView(runId: string, events: EscurelEvent[], nodes: LineageNode[]): RunView {
+  const started = events.find((e) => e.title === 'run-started') ?? events[0];
+  const finished = events.find((e) => e.title === 'run-finished');
+  const node = nodes.find((n) => n.id === runId && n.type === 'run');
+  const skill = typeof node?.skill === 'string' ? node.skill : started?.label_skill;
+  const nodeAt = typeof node?.at === 'string' ? node.at : undefined;
+  const status = node?.state ?? finished?.status ?? started?.status ?? 'unknown';
+  return {
+    runId,
+    skill,
+    status,
+    tone: status === 'processed' ? 'ok' : status === 'failed' || status === 'dead_letter' ? 'error' : status === 'running' ? 'active' : 'muted',
+    ...(started?.at ?? nodeAt ? { startedAt: started?.at ?? nodeAt } : {}),
+    ...(finished?.at ? { finishedAt: finished.at } : {}),
+    attempts: [],
+    plan: [],
+    calls: [],
+    nextAfter: null,
+    coverage: 'partial',
+    controls: [],
+    outputs: [],
+  } as unknown as RunView;
+}
+
+function toThreadView(rootEventId: string, nodes: LineageNode[]): { view: ThreadView; layout: ThreadLayout } {
+  const threadNodes: ThreadNode[] = nodes.map((n) => ({
+    id: n.id,
+    kind: (n.type === 'run' ? 'run' : n.type === 'draft' ? 'draft' : 'event') as ThreadNode['kind'],
+    title: typeof n.title === 'string' ? n.title : n.id,
+    state: n.state ?? null,
+    skill: typeof n.skill === 'string' ? n.skill : undefined,
+    at: typeof n.at === 'string' ? n.at : null,
+  })) as unknown as ThreadNode[];
+
+  const laidOut = threadNodes.map((node, i) => ({
+    nodeId: node.id,
+    x: 40 + i * 240,
+    y: 48,
+    width: 200,
+    height: 92,
+  }));
+
+  const view = {
+    rootEventId,
+    title: rootEventId,
+    nodes: threadNodes,
+    edges: [],
+    truncated: false,
+  } as unknown as ThreadView;
+
+  const layout = {
+    nodes: laidOut,
+    edges: [],
+    lanes: [],
+    columns: [],
+    bounds: { width: Math.max(400, laidOut.length * 240 + 80), height: 220 },
+  } as unknown as ThreadLayout;
+
+  return { view, layout };
+}
+
+export class EscurelRunsPanel extends LitElement {
+  @property({ attribute: false })
+  transport?: EscurelTransport;
+
+  @property({ type: String })
+  initialRunId = '';
+
+  @state() private runView?: RunView;
+  @state() private transcript?: TranscriptState;
+  @state() private threadView?: ThreadView;
+  @state() private threadLayout?: ThreadLayout;
+  @state() private subTab: 'detail' | 'thread' = 'detail';
+  @state() private loading = false;
+  @state() private error?: string;
+  @state() private runIdInput = '';
+
+  static override styles = [
+    theme,
+    css`
+      :host {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-height: 0;
+        container-type: inline-size;
+        background: var(--vscode-editor-background);
+        color: var(--vscode-foreground);
+        font-family: var(--vscode-font-family);
+      }
+
+      header.runs-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 14px;
+        background: var(--vscode-sideBar-background);
+        border-bottom: 1px solid var(--escurel-border);
+      }
+
+      .title {
+        font-weight: 600;
+        margin-right: auto;
+      }
+
+      input.run-input {
+        font-family: var(--vscode-editor-font-family);
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--vscode-input-border);
+        background: var(--vscode-input-background);
+        color: var(--vscode-input-foreground);
+      }
+
+      button {
+        font: inherit;
+        padding: 4px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-button-secondaryBackground);
+        color: var(--vscode-button-secondaryForeground);
+        cursor: pointer;
+      }
+
+      button.primary {
+        background: var(--vscode-button-background);
+        color: var(--vscode-button-foreground);
+        border-color: transparent;
+      }
+
+      button[aria-pressed='true'] {
+        border-color: var(--vscode-focusBorder);
+        color: var(--vscode-textLink-foreground);
+        font-weight: 600;
+      }
+
+      main.runs-body {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        padding: 10px 14px;
+      }
+
+      .error-box {
+        padding: 8px 10px;
+        border: 1px solid var(--vscode-errorForeground);
+        color: var(--vscode-errorForeground);
+        border-radius: 6px;
+        margin-bottom: 10px;
+      }
+
+      .muted {
+        color: var(--escurel-muted);
+      }
+
+      @container (max-width: 720px) {
+        header.runs-header {
+          padding: 8px 10px;
+        }
+      }
+    `,
+  ];
+
+  protected override willUpdate(changed: PropertyValues): void {
+    if (changed.has('initialRunId') && this.initialRunId && this.runIdInput !== this.initialRunId) {
+      this.runIdInput = this.initialRunId;
+    }
+  }
+
+  protected override updated(changed: PropertyValues): void {
+    if ((changed.has('transport') || changed.has('initialRunId')) && this.transport && this.initialRunId) {
+      queueMicrotask(() => void this.loadRun(this.initialRunId));
+    }
+  }
+
+  async loadRun(runId: string): Promise<void> {
+    if (!this.transport || !runId.trim()) return;
+    this.loading = true;
+    this.error = undefined;
+    try {
+      const eventsPage = (await this.transport.listEvents?.({ run_id: runId })) ?? {
+        events: [],
+        has_more: false,
+      };
+      const rootEventId = eventsPage.events.find((e) => e.root_event_id)?.root_event_id ?? eventsPage.events[0]?.event_id;
+      const lineage = rootEventId && this.transport.listLineage
+        ? await this.transport.listLineage({ root_event_id: rootEventId }).catch(() => ({ root_event_id: rootEventId, nodes: [] }))
+        : { root_event_id: rootEventId ?? runId, nodes: [] };
+
+      this.runView = toRunView(runId, eventsPage.events, lineage.nodes ?? []);
+      if (rootEventId && (lineage.nodes ?? []).length) {
+        const built = toThreadView(rootEventId, lineage.nodes);
+        this.threadView = built.view;
+        this.threadLayout = built.layout;
+      } else {
+        this.threadView = undefined;
+        this.threadLayout = undefined;
+      }
+
+      if (this.transport.fetchRunTranscript) {
+        try {
+          const res = await this.transport.fetchRunTranscript(runId);
+          if (res?.blob?.bytes_base64) {
+            const decoded = atob(res.blob.bytes_base64);
+            const lines = decoded.split(/\r?\n/).filter((l) => l.trim().length > 0);
+            const records = lines.map((line, index) => {
+              let parsed: Record<string, unknown> = {};
+              try {
+                parsed = JSON.parse(line) as Record<string, unknown>;
+              } catch {
+                parsed = { summary: line };
+              }
+              return {
+                index,
+                kind: typeof parsed.kind === 'string' ? parsed.kind : 'message',
+                atMs: typeof parsed.at_ms === 'number' ? parsed.at_ms : index * 1000,
+                offsetMs: index * 1000,
+                summary: typeof parsed.summary === 'string' ? parsed.summary : line.slice(0, 140),
+                detail: line,
+              };
+            });
+            this.transcript = {
+              status: 'ready',
+              records,
+              truncated: false,
+              total: records.length,
+            } as unknown as TranscriptState;
+          } else {
+            this.transcript = undefined;
+          }
+        } catch {
+          this.transcript = undefined;
+        }
+      }
+    } catch (e) {
+      this.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  override render() {
+    return html`
+      <header class="runs-header">
+        <span class="title">Runs ${this.runIdInput ? `· ${this.runIdInput}` : ''}</span>
+        <input
+          class="run-input"
+          aria-label="Run ID"
+          placeholder="supplier-risk-audit"
+          .value=${this.runIdInput}
+          @input=${(e: Event) => {
+            this.runIdInput = (e.target as HTMLInputElement).value;
+          }}
+        />
+        <button
+          type="button"
+          class="primary"
+          @click=${() => void this.loadRun(this.runIdInput)}
+        >
+          Refresh
+        </button>
+        <button
+          type="button"
+          aria-pressed=${this.subTab === 'detail' ? 'true' : 'false'}
+          @click=${() => {
+            this.subTab = 'detail';
+          }}
+        >
+          Detail & Transcript
+        </button>
+        <button
+          type="button"
+          aria-pressed=${this.subTab === 'thread' ? 'true' : 'false'}
+          @click=${() => {
+            this.subTab = 'thread';
+          }}
+        >
+          Thread Graph
+        </button>
+      </header>
+      <main class="runs-body">
+        ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
+        ${this.loading
+          ? html`<div class="muted">Loading run ${this.runIdInput}…</div>`
+          : nothing}
+        ${this.subTab === 'detail'
+          ? html`<escurel-run-detail
+              .view=${this.runView}
+              .transcript=${this.transcript}
+            ></escurel-run-detail>`
+          : html`<escurel-thread-canvas
+              .view=${this.threadView}
+              .layout=${this.threadLayout}
+            ></escurel-thread-canvas>`}
+      </main>
+    `;
+  }
+}
+
+if (!customElements.get('escurel-runs-panel')) {
+  customElements.define('escurel-runs-panel', EscurelRunsPanel);
+}
