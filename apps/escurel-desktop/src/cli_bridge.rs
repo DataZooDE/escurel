@@ -1759,6 +1759,531 @@ fn extract_sse_json_value(body: &str) -> Result<Value, String> {
     last_json.ok_or_else(|| "SSE MCP response contained no JSON-RPC data event".to_owned())
 }
 
+/// Metadata-only remote gateway profile safe to send to WebView JS.
+/// NEVER includes `token_file` path or raw bearer token contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGatewayMetadata {
+    pub name: String,
+    pub url: String,
+    pub workspace: Option<String>,
+    pub has_token_file: bool,
+}
+
+/// Persisted remote Team / Org gateway profile stored in `<data_dir>/remote_gateways.json` (0600).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGatewayProfile {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<String>,
+}
+
+impl RemoteGatewayProfile {
+    /// Convert to WebView-safe metadata without any token secret or file path.
+    #[must_use]
+    pub fn to_metadata(&self) -> RemoteGatewayMetadata {
+        RemoteGatewayMetadata {
+            name: self.name.clone(),
+            url: self.url.clone(),
+            workspace: self.workspace.clone(),
+            has_token_file: self
+                .token_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+/// Active MCP routing target (local Solo daemon vs remote Team/Org gateway).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayTarget {
+    Local,
+    Remote(RemoteGatewayProfile),
+}
+
+/// Return `<data_dir>/remote_gateways.json`.
+#[must_use]
+pub fn remote_gateways_config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("remote_gateways.json")
+}
+
+fn split_url_authority_and_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    }
+}
+
+/// Validate a remote Team / Org gateway URL:
+/// - Allows `https://` for any valid host (optional port and path prefix).
+/// - Allows `http://` ONLY for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
+/// - Rejects userinfo (`user@host`), whitespace, control characters, query strings, and fragments.
+pub fn validate_remote_gateway_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("gateway URL must not be empty".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        return Err(
+            "gateway URL must not contain whitespace, control characters, query, or fragment"
+                .to_owned(),
+        );
+    }
+
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("gateway URL must start with https:// (or loopback http://)".to_owned());
+    };
+
+    let (authority, path_prefix) = split_url_authority_and_path(rest);
+    if authority.is_empty() {
+        return Err("gateway URL is missing host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("gateway URL must not contain userinfo (user@host)".to_owned());
+    }
+
+    if !is_https {
+        let loopback_check = format!("http://{authority}");
+        if parse_loopback_http_host_port(&loopback_check).is_none() {
+            return Err(
+                "plain http:// gateway URLs are only allowed for loopback hosts (127.0.0.1, [::1], localhost)"
+                    .to_owned(),
+            );
+        }
+    } else {
+        // Basic host[:port] sanity check for https://
+        let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+            let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+                return Err("malformed IPv6 host in gateway URL".to_owned());
+            };
+            let port = if tail.is_empty() {
+                None
+            } else if let Some(p) = tail.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err("malformed authority in gateway URL".to_owned());
+            };
+            (ipv6, port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if host.is_empty() {
+            return Err("gateway URL is missing host".to_owned());
+        }
+        if let Some(p) = port_opt {
+            let parsed: u16 = p
+                .parse()
+                .map_err(|_| "invalid port number in gateway URL".to_owned())?;
+            if parsed == 0 {
+                return Err("port number must be > 0 in gateway URL".to_owned());
+            }
+        }
+    }
+
+    let clean_path = path_prefix.trim_end_matches('/');
+    let scheme = if is_https { "https" } else { "http" };
+    Ok(format!("{scheme}://{authority}{clean_path}"))
+}
+
+fn validate_remote_gateway_profile(
+    mut profile: RemoteGatewayProfile,
+) -> Result<RemoteGatewayProfile, String> {
+    profile.name = profile.name.trim().to_owned();
+    validate_workspace_name(&profile.name)
+        .map_err(|_| format!("invalid gateway profile name: {:?}", profile.name))?;
+    profile.url = validate_remote_gateway_url(&profile.url)?;
+    profile.workspace = profile
+        .workspace
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref ws) = profile.workspace {
+        validate_workspace_name(ws)?;
+    }
+    profile.token_file = profile
+        .token_file
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref tf) = profile.token_file
+        && tf.chars().any(char::is_control)
+    {
+        return Err("token file path must not contain control characters".to_owned());
+    }
+    Ok(profile)
+}
+
+/// Load persisted remote gateway profiles from `<data_dir>/remote_gateways.json`.
+pub fn load_remote_gateways(data_dir: &Path) -> Result<Vec<RemoteGatewayProfile>, String> {
+    let path = remote_gateways_config_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read remote_gateways.json: {e}"))?;
+    let profiles: Vec<RemoteGatewayProfile> =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid remote_gateways.json: {e}"))?;
+    Ok(profiles)
+}
+
+/// Atomically persist remote gateway profiles to `<data_dir>/remote_gateways.json` (0600 on Unix).
+pub fn save_remote_gateways(
+    data_dir: &Path,
+    profiles: &[RemoteGatewayProfile],
+) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("failed to create app data directory: {e}"))?;
+    let target = remote_gateways_config_path(data_dir);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = data_dir.join(format!(
+        ".remote_gateways.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let json = serde_json::to_string_pretty(profiles)
+        .map_err(|e| format!("failed to serialize remote gateways: {e}"))?;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to create temp remote_gateways.json: {e}"))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write remote_gateways.json: {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(&tmp) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(&tmp, perms);
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to finalize remote_gateways.json: {e}"));
+    }
+    Ok(())
+}
+
+/// Validate and insert or update a remote gateway profile in `<data_dir>/remote_gateways.json`.
+pub fn upsert_remote_gateway(
+    data_dir: &Path,
+    profile: RemoteGatewayProfile,
+) -> Result<Vec<RemoteGatewayProfile>, String> {
+    let valid = validate_remote_gateway_profile(profile)?;
+    let mut profiles = load_remote_gateways(data_dir)?;
+    if let Some(existing) = profiles.iter_mut().find(|p| p.name == valid.name) {
+        *existing = valid;
+    } else {
+        profiles.push(valid);
+    }
+    save_remote_gateways(data_dir, &profiles)?;
+    Ok(profiles)
+}
+
+/// Remove a named remote gateway profile from `<data_dir>/remote_gateways.json`.
+pub fn remove_remote_gateway(
+    data_dir: &Path,
+    name: &str,
+) -> Result<Vec<RemoteGatewayProfile>, String> {
+    let trimmed = name.trim();
+    let mut profiles = load_remote_gateways(data_dir)?;
+    profiles.retain(|p| p.name != trimmed);
+    save_remote_gateways(data_dir, &profiles)?;
+    Ok(profiles)
+}
+
+/// Resolve a target identifier (`"local"`, `"remote:<name>"`, or `"<name>"`).
+pub fn resolve_gateway_target(
+    target_id: &str,
+    profiles: &[RemoteGatewayProfile],
+) -> Result<GatewayTarget, String> {
+    let trimmed = target_id.trim();
+    if trimmed.is_empty() || trimmed == "local" {
+        return Ok(GatewayTarget::Local);
+    }
+    let name = trimmed.strip_prefix("remote:").unwrap_or(trimmed);
+    profiles
+        .iter()
+        .find(|p| p.name == name)
+        .cloned()
+        .map(GatewayTarget::Remote)
+        .ok_or_else(|| format!("unknown remote gateway target: {name}"))
+}
+
+fn send_loopback_mcp_post(
+    host: &str,
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    req_body: &str,
+) -> Result<Value, String> {
+    let redact = |s: &str| match token {
+        Some(t) => redact_token(s, t),
+        None => s.to_owned(),
+    };
+
+    let connect_timeout = Duration::from_secs(3);
+    let io_timeout = Duration::from_secs(30);
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| redact(&format!("failed to resolve loopback server: {e}")))?;
+    let mut stream = connect_first_loopback(addrs, connect_timeout)
+        .ok_or_else(|| "could not connect to Escurel daemon on loopback".to_owned())?;
+    stream
+        .set_read_timeout(Some(io_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
+        .map_err(|e| redact(&format!("failed to configure socket timeout: {e}")))?;
+
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let auth_header = match token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let http_req = format!(
+        "POST {path} HTTP/1.1\r\n\
+Host: {host_header}\r\n\
+{auth_header}Content-Type: application/json\r\n\
+Accept: application/json, text/event-stream\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\
+\r\n\
+{req_body}",
+        req_body.len()
+    );
+    stream
+        .write_all(http_req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| redact(&format!("failed to send MCP request: {e}")))?;
+
+    let mut raw_buf = Vec::new();
+    stream
+        .take(MCP_MAX_RESPONSE_BYTES)
+        .read_to_end(&mut raw_buf)
+        .map_err(|e| redact(&format!("failed to read MCP response: {e}")))?;
+
+    let (hdr_end, sep_len) = find_header_end(&raw_buf)
+        .ok_or_else(|| "malformed HTTP response from Escurel server".to_owned())?;
+    let header_text = std::str::from_utf8(&raw_buf[..hdr_end])
+        .map_err(|_| "malformed HTTP headers from Escurel server".to_owned())?;
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "malformed HTTP status line from Escurel server".to_owned())?;
+
+    let mut content_type = "";
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-type") {
+                content_type = val;
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().ok();
+            }
+        }
+    }
+
+    let raw_body = &raw_buf[hdr_end + sep_len..];
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body).map_err(|e| redact(&e))?
+    } else if let Some(len) = content_length {
+        raw_body[..raw_body.len().min(len)].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    let body_text = String::from_utf8(decoded_body)
+        .map_err(|_| "MCP response body was not valid UTF-8".to_owned())?;
+
+    parse_mcp_http_response(status_code, content_type, &body_text, token)
+}
+
+fn parse_mcp_http_response(
+    status_code: u16,
+    content_type: &str,
+    body_text: &str,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let redact = |s: &str| match token {
+        Some(t) => redact_token(s, t),
+        None => s.to_owned(),
+    };
+
+    if !(200..300).contains(&status_code) {
+        let snippet: String = body_text.trim().chars().take(400).collect();
+        let msg = if snippet.is_empty() {
+            format!("MCP HTTP {status_code}")
+        } else {
+            format!("MCP HTTP {status_code}: {snippet}")
+        };
+        return Err(redact(&msg));
+    }
+
+    let envelope = if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        extract_sse_json_value(body_text)
+    } else {
+        serde_json::from_str::<Value>(body_text)
+            .map_err(|e| format!("invalid JSON-RPC response from Escurel server: {e}"))
+    }
+    .map_err(|e| redact(&e))?;
+
+    if let Some(err_val) = envelope.get("error").filter(|v| !v.is_null()) {
+        let code = err_val
+            .get("code")
+            .and_then(Value::as_i64)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let message = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown MCP error");
+        return Err(redact(&format!("MCP error{code}: {message}")));
+    }
+
+    envelope
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned())
+}
+
+fn curl_escape_config_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn send_https_mcp_post(
+    full_url: &str,
+    token: Option<&str>,
+    req_body: &str,
+) -> Result<Value, String> {
+    use std::process::Stdio;
+    let redact = |s: &str| match token {
+        Some(t) => redact_token(s, t),
+        None => s.to_owned(),
+    };
+
+    // Pass URL and Authorization header through stdin (--config -) so the bearer
+    // token is never exposed in process command-line arguments.
+    let mut cfg = format!("url = \"{}\"\n", curl_escape_config_value(full_url));
+    if let Some(t) = token
+        && !t.is_empty()
+    {
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_escape_config_value(t)
+        ));
+    }
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "30",
+            "--max-redirs",
+            "0",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json, text/event-stream",
+            "--data-raw",
+            req_body,
+            "-w",
+            "\n__ESCUREL_META__%{http_code}\t%{content_type}",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| redact(&format!("HTTPS MCP request unavailable (curl error: {e})")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| redact(&format!("HTTPS MCP request failed: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            "remote gateway unreachable".to_owned()
+        } else {
+            format!("remote gateway request failed: {detail}")
+        };
+        return Err(redact(&msg));
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "MCP response body was not valid UTF-8".to_owned())?;
+    let (body_text, meta) = stdout
+        .rsplit_once("\n__ESCUREL_META__")
+        .ok_or_else(|| "malformed HTTPS MCP response metadata".to_owned())?;
+    let (code_str, content_type) = meta.split_once('\t').unwrap_or((meta, ""));
+    let status_code: u16 = code_str
+        .trim()
+        .parse()
+        .map_err(|_| "invalid HTTP status code from remote gateway".to_owned())?;
+
+    parse_mcp_http_response(status_code, content_type.trim(), body_text, token)
+}
+
 /// Send a JSON-RPC 2.0 MCP call strictly to the local loopback daemon using
 /// the `server.lock` URL and local `0600` bearer token read inside Rust.
 /// Never returns or leaks the raw bearer token in errors or output.
@@ -1805,126 +2330,156 @@ pub fn call_local_mcp(
     let req_body = serde_json::to_string(&rpc_req)
         .map_err(|e| format!("failed to serialize MCP request: {e}"))?;
 
-    let connect_timeout = Duration::from_secs(3);
-    let io_timeout = Duration::from_secs(30);
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| redact_token(&format!("failed to resolve loopback daemon: {e}"), token))?;
-    let mut stream = connect_first_loopback(addrs, connect_timeout)
-        .ok_or_else(|| "could not connect to local Escurel daemon on loopback".to_owned())?;
-    stream
-        .set_read_timeout(Some(io_timeout))
-        .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
-        .map_err(|e| redact_token(&format!("failed to configure socket timeout: {e}"), token))?;
+    send_loopback_mcp_post(&host, port, &path, Some(token), &req_body)
+}
 
-    let host_header = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
+/// Send a JSON-RPC 2.0 MCP call to a validated remote Team / Org gateway.
+/// Reads the optional bearer token strictly inside Rust from `profile.token_file`
+/// and redacts it from all error strings.
+pub fn call_remote_mcp(
+    profile: &RemoteGatewayProfile,
+    workspace_override: Option<&str>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let trimmed_method = method.trim();
+    if trimmed_method.is_empty() || trimmed_method.chars().any(char::is_control) {
+        return Err("invalid MCP method".to_owned());
+    }
+
+    let base_url = validate_remote_gateway_url(&profile.url)?;
+    let effective_ws = profile
+        .workspace
+        .as_deref()
+        .or(workspace_override)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mcp_suffix = match effective_ws {
+        Some(ws) => {
+            validate_workspace_name(ws)?;
+            format!("/w/{ws}/mcp")
+        }
+        None => "/mcp".to_owned(),
     };
-    let http_req = format!(
-        "POST {path} HTTP/1.1\r\n\
-Host: {host_header}\r\n\
-Authorization: Bearer {token}\r\n\
-Content-Type: application/json\r\n\
-Accept: application/json, text/event-stream\r\n\
-Content-Length: {}\r\n\
-Connection: close\r\n\
-\r\n\
-{req_body}",
-        req_body.len()
-    );
-    stream
-        .write_all(http_req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| redact_token(&format!("failed to send MCP request: {e}"), token))?;
 
-    let mut raw_buf = Vec::new();
-    stream
-        .take(MCP_MAX_RESPONSE_BYTES)
-        .read_to_end(&mut raw_buf)
-        .map_err(|e| redact_token(&format!("failed to read MCP response: {e}"), token))?;
+    let token_owned = if let Some(tf) = profile
+        .token_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = std::fs::read_to_string(tf)
+            .map_err(|_| "remote gateway bearer token file is missing or unreadable".to_owned())?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("remote gateway bearer token file is empty".to_owned());
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
 
-    let (hdr_end, sep_len) = find_header_end(&raw_buf)
-        .ok_or_else(|| "malformed HTTP response from local daemon".to_owned())?;
-    let header_text = std::str::from_utf8(&raw_buf[..hdr_end])
-        .map_err(|_| "malformed HTTP headers from local daemon".to_owned())?;
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "malformed HTTP status line from local daemon".to_owned())?;
+    let rpc_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": trimmed_method,
+        "params": params.unwrap_or_else(|| serde_json::json!({})),
+    });
+    let req_body = serde_json::to_string(&rpc_req)
+        .map_err(|e| format!("failed to serialize MCP request: {e}"))?;
 
-    let mut content_type = "";
-    let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-type") {
-                content_type = val;
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            } else if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().ok();
-            }
+    if let Some(rest) = base_url.strip_prefix("http://") {
+        let (authority, path_prefix) = split_url_authority_and_path(rest);
+        let (host, port) = parse_loopback_http_host_port(&format!("http://{authority}"))
+            .ok_or_else(|| {
+                "refusing plain http:// remote gateway on non-loopback host".to_owned()
+            })?;
+        let full_path = format!("{}{mcp_suffix}", path_prefix.trim_end_matches('/'));
+        send_loopback_mcp_post(&host, port, &full_path, token_owned.as_deref(), &req_body)
+    } else {
+        let full_url = format!("{base_url}{mcp_suffix}");
+        send_https_mcp_post(&full_url, token_owned.as_deref(), &req_body)
+    }
+}
+
+/// Route an MCP call to either the Local Solo daemon or a Remote Team / Org gateway.
+pub fn call_mcp_for_target(
+    data_dir: &Path,
+    local_token_override: Option<&Path>,
+    target: &GatewayTarget,
+    workspace: Option<&str>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    match target {
+        GatewayTarget::Local => {
+            call_local_mcp(data_dir, local_token_override, workspace, method, params)
+        }
+        GatewayTarget::Remote(profile) => call_remote_mcp(profile, workspace, method, params),
+    }
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// Compute a lightweight deterministic digest over optional `list_events` and `list_drafts`
+/// payloads. Returns `None` when neither payload is available.
+#[must_use]
+pub fn compute_live_digest(
+    events_result: Option<&Value>,
+    drafts_result: Option<&Value>,
+) -> Option<String> {
+    if events_result.is_none() && drafts_result.is_none() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(ev) = events_result {
+        hash = fnv1a_64_update(hash, b"E:");
+        if let Ok(bytes) = serde_json::to_vec(ev) {
+            hash = fnv1a_64_update(hash, &bytes);
         }
     }
-
-    let raw_body = &raw_buf[hdr_end + sep_len..];
-    let decoded_body = if is_chunked {
-        decode_chunked_body(raw_body).map_err(|e| redact_token(&e, token))?
-    } else if let Some(len) = content_length {
-        raw_body[..raw_body.len().min(len)].to_vec()
-    } else {
-        raw_body.to_vec()
-    };
-    let body_text = String::from_utf8(decoded_body)
-        .map_err(|_| "MCP response body was not valid UTF-8".to_owned())?;
-
-    if !(200..300).contains(&status_code) {
-        let snippet: String = body_text.trim().chars().take(400).collect();
-        let msg = if snippet.is_empty() {
-            format!("MCP HTTP {status_code}")
-        } else {
-            format!("MCP HTTP {status_code}: {snippet}")
-        };
-        return Err(redact_token(&msg, token));
+    if let Some(dr) = drafts_result {
+        hash = fnv1a_64_update(hash, b"|D:");
+        if let Ok(bytes) = serde_json::to_vec(dr) {
+            hash = fnv1a_64_update(hash, &bytes);
+        }
     }
+    Some(format!("{hash:016x}"))
+}
 
-    let envelope = if content_type
-        .to_ascii_lowercase()
-        .contains("text/event-stream")
-    {
-        extract_sse_json_value(&body_text)
-    } else {
-        serde_json::from_str::<Value>(&body_text)
-            .map_err(|e| format!("invalid JSON-RPC response from local daemon: {e}"))
-    }
-    .map_err(|e| redact_token(&e, token))?;
-
-    if let Some(err_val) = envelope.get("error").filter(|v| !v.is_null()) {
-        let code = err_val
-            .get("code")
-            .and_then(Value::as_i64)
-            .map(|c| format!(" ({c})"))
-            .unwrap_or_default();
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown MCP error");
-        return Err(redact_token(&format!("MCP error{code}: {message}"), token));
-    }
-
-    envelope
-        .get("result")
-        .cloned()
-        .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned())
+/// Poll lightweight `list_events` + `list_drafts` digest strictly in Rust for live UI updates.
+#[must_use]
+pub fn poll_live_digest_for_target(
+    data_dir: &Path,
+    local_token_override: Option<&Path>,
+    target: &GatewayTarget,
+    workspace: Option<&str>,
+) -> Option<String> {
+    let events = call_mcp_for_target(
+        data_dir,
+        local_token_override,
+        target,
+        workspace,
+        "tools/call",
+        Some(serde_json::json!({ "name": "list_events", "arguments": { "limit": 10 } })),
+    )
+    .ok();
+    let drafts = call_mcp_for_target(
+        data_dir,
+        local_token_override,
+        target,
+        workspace,
+        "tools/call",
+        Some(serde_json::json!({ "name": "list_drafts", "arguments": {} })),
+    )
+    .ok();
+    compute_live_digest(events.as_ref(), drafts.as_ref())
 }
 
 fn connect_first_loopback(
@@ -4054,5 +4609,256 @@ echo "{\"args\":\"$*\"}"
         handle2.join().unwrap();
         assert!(err2.contains("401"), "missing status code: {err2}");
         assert!(!err2.contains(token), "token leaked in http error: {err2}");
+    }
+
+    // --- Phase 2B: Remote gateways & unified MCP routing (RED tests) ---
+
+    #[test]
+    fn validate_remote_gateway_url_accepts_https_and_loopback_http_only() {
+        assert!(validate_remote_gateway_url("https://escurel.team.internal").is_ok());
+        assert!(validate_remote_gateway_url("https://escurel.team.internal:8443/api").is_ok());
+        assert!(validate_remote_gateway_url("http://127.0.0.1:18420").is_ok());
+        assert!(validate_remote_gateway_url("http://localhost:8080").is_ok());
+        assert!(validate_remote_gateway_url("http://[::1]:18420").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "http://evil.example.com",
+            "http://10.0.0.5:8080",
+            "https://user@escurel.team.internal",
+            "https://user:pass@escurel.team.internal",
+            "http://localhost@evil.example.com:8080",
+            "https://escurel.team.internal/has space",
+            "https://escurel.team.internal/\nbad",
+            "ftp://escurel.team.internal",
+            "escurel.team.internal",
+            "https://escurel.team.internal?x=1",
+            "https://escurel.team.internal#frag",
+        ] {
+            assert!(
+                validate_remote_gateway_url(bad).is_err(),
+                "expected remote URL {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_gateway_config_saves_loads_0600_and_hides_token_in_metadata() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let token_file = dir.path().join("team.token");
+        write_test_token_0600(&token_file, "tok_team_secret_never_expose\n");
+
+        // Initially empty config.
+        let empty = load_remote_gateways(&data_dir).unwrap();
+        assert!(empty.is_empty());
+
+        let profile = RemoteGatewayProfile {
+            name: "acme-org".to_owned(),
+            url: "https://escurel.team.internal".to_owned(),
+            workspace: Some("ops".to_owned()),
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        };
+        let saved = upsert_remote_gateway(&data_dir, profile).expect("save remote gateway");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "acme-org");
+
+        let cfg_path = remote_gateways_config_path(&data_dir);
+        assert!(cfg_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "remote_gateways.json must be 0600");
+        }
+
+        // Raw file must NOT contain the token string.
+        let raw_json = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw_json.contains("tok_team_secret_never_expose"));
+
+        // Metadata conversion MUST NOT contain token_file contents or path secret.
+        let meta = saved[0].to_metadata();
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(meta.name, "acme-org");
+        assert_eq!(meta.url, "https://escurel.team.internal");
+        assert_eq!(meta.workspace.as_deref(), Some("ops"));
+        assert!(meta.has_token_file);
+        assert!(!meta_json.contains("tok_team_secret_never_expose"));
+        assert!(!meta_json.contains("\"token_file\""));
+        assert!(!meta_json.contains("team.token"));
+
+        // Round-trip reload & remove.
+        let loaded = load_remote_gateways(&data_dir).unwrap();
+        assert_eq!(loaded, saved);
+        let after_remove = remove_remote_gateway(&data_dir, "acme-org").unwrap();
+        assert!(after_remove.is_empty());
+        assert!(load_remote_gateways(&data_dir).unwrap().is_empty());
+
+        // Rejects invalid URL or name.
+        assert!(
+            upsert_remote_gateway(
+                &data_dir,
+                RemoteGatewayProfile {
+                    name: "bad-http".to_owned(),
+                    url: "http://evil.example.com".to_owned(),
+                    workspace: None,
+                    token_file: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            upsert_remote_gateway(
+                &data_dir,
+                RemoteGatewayProfile {
+                    name: "../bad".to_owned(),
+                    url: "https://escurel.team.internal".to_owned(),
+                    workspace: None,
+                    token_file: None,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn call_mcp_for_target_routes_remote_loopback_with_bearer_and_redacts_errors() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let token = "tok_remote_loopback_445566";
+        let token_file = dir.path().join("remote.token");
+        write_test_token_0600(&token_file, &format!("{token}\n"));
+
+        // 1. /w/<ws>/mcp roundtrip
+        let rpc_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": { "subject": "admin@team", "is_admin": true }
+            }
+        });
+        let resp_body = serde_json::to_string(&rpc_resp).unwrap();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (url, rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        let remote_target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "team-dev".to_owned(),
+            url: url.clone(),
+            workspace: Some("ops".to_owned()),
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        });
+
+        let result = call_mcp_for_target(
+            &data_dir,
+            None,
+            &remote_target,
+            None,
+            "tools/call",
+            Some(serde_json::json!({ "name": "whoami", "arguments": {} })),
+        )
+        .expect("remote loopback mcp succeeds");
+        handle.join().unwrap();
+
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /w/ops/mcp HTTP/1.1\r\n"),
+            "unexpected path in request: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {token}")),
+            "missing bearer header in request: {req}"
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({ "structuredContent": { "subject": "admin@team", "is_admin": true } })
+        );
+
+        // 2. Fallback to /mcp when no workspace is specified on profile or call
+        let raw_resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (url2, rx2, handle2) = spawn_mock_mcp_server(raw_resp2.into_bytes());
+        let root_target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "team-root".to_owned(),
+            url: url2,
+            workspace: None,
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        });
+        call_mcp_for_target(&data_dir, None, &root_target, None, "tools/list", None)
+            .expect("remote /mcp succeeds");
+        handle2.join().unwrap();
+        let req2 = rx2.recv().unwrap();
+        assert!(
+            req2.starts_with("POST /mcp HTTP/1.1\r\n"),
+            "expected /mcp path: {req2}"
+        );
+
+        // 3. Redacts bearer token on remote HTTP error
+        let err_body = format!("denied for {token}");
+        let raw_err = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let (url3, _rx3, handle3) = spawn_mock_mcp_server(raw_err.into_bytes());
+        let err_target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "team-err".to_owned(),
+            url: url3,
+            workspace: Some("ops".to_owned()),
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+        });
+        let err = call_mcp_for_target(&data_dir, None, &err_target, None, "tools/list", None)
+            .expect_err("expected 403 error");
+        handle3.join().unwrap();
+        assert!(err.contains("403"));
+        assert!(!err.contains(token), "token leaked in remote error: {err}");
+    }
+
+    #[test]
+    fn compute_live_digest_changes_on_event_or_draft_updates_and_ignores_errors() {
+        let e1 = serde_json::json!({ "events": [{ "event_id": "evt-1", "status": "running" }] });
+        let e2 = serde_json::json!({ "events": [{ "event_id": "evt-1", "status": "succeeded" }] });
+        let d1 = serde_json::json!({ "drafts": [{ "id": "drf-1" }] });
+        let d2 = serde_json::json!({ "drafts": [{ "id": "drf-1" }, { "id": "drf-2" }] });
+
+        let a = compute_live_digest(Some(&e1), Some(&d1));
+        let b = compute_live_digest(Some(&e1), Some(&d1));
+        let c = compute_live_digest(Some(&e2), Some(&d1));
+        let d = compute_live_digest(Some(&e1), Some(&d2));
+
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(compute_live_digest(None, None), None);
+    }
+
+    #[test]
+    fn resolve_target_id_supports_local_and_remote_profiles() {
+        let profiles = vec![RemoteGatewayProfile {
+            name: "acme".to_owned(),
+            url: "https://escurel.team.internal".to_owned(),
+            workspace: Some("ops".to_owned()),
+            token_file: None,
+        }];
+        assert_eq!(
+            resolve_gateway_target("local", &profiles).unwrap(),
+            GatewayTarget::Local
+        );
+        assert_eq!(
+            resolve_gateway_target("remote:acme", &profiles).unwrap(),
+            GatewayTarget::Remote(profiles[0].clone())
+        );
+        assert_eq!(
+            resolve_gateway_target("acme", &profiles).unwrap(),
+            GatewayTarget::Remote(profiles[0].clone())
+        );
+        assert!(resolve_gateway_target("remote:missing", &profiles).is_err());
     }
 }

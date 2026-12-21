@@ -6,10 +6,13 @@ mod tray;
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use escurel_desktop_lib::cli_bridge::{
     self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedSyncFolder,
-    EnvLookup as _, ProcessEnv, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
+    EnvLookup as _, GatewayTarget, ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile,
+    TargetOs, UpdateCheckResult, WorkspaceContentCounts,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +23,20 @@ use tauri_plugin_opener::OpenerExt as _;
 
 #[derive(Default)]
 struct LocalDataDirCache(std::sync::Mutex<Option<PathBuf>>);
+
+struct ActiveTargetState(std::sync::Mutex<String>);
+
+impl Default for ActiveTargetState {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new("local".to_owned()))
+    }
+}
+
+#[derive(Default)]
+struct LivePollState {
+    running: AtomicBool,
+    generation: AtomicU64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct AppSnapshot {
@@ -34,6 +51,8 @@ struct AppSnapshot {
     data_dir: Option<String>,
     default_root: Option<String>,
     autostart_enabled: bool,
+    remote_gateways: Vec<RemoteGatewayMetadata>,
+    active_target: String,
     error: Option<String>,
 }
 
@@ -68,9 +87,16 @@ fn resolve_bin() -> Result<PathBuf, String> {
 async fn get_snapshot(
     app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
 ) -> Result<AppSnapshot, String> {
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     let exe_dir = current_exe_dir();
+    let current_target = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
 
     let snap = tauri::async_runtime::spawn_blocking(move || {
         let os = TargetOs::current();
@@ -89,7 +115,28 @@ async fn get_snapshot(
             .unwrap_or_default();
         let detected_env_keys = cli_bridge::detect_provider_env_keys(&ProcessEnv);
 
+        let load_remote_meta = |dd: Option<&str>| -> (Vec<RemoteGatewayMetadata>, String) {
+            let Some(dd_path) = dd
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv))
+            else {
+                return (Vec::new(), "local".to_owned());
+            };
+            let profiles = cli_bridge::load_remote_gateways(&dd_path).unwrap_or_default();
+            let active = if cli_bridge::resolve_gateway_target(&current_target, &profiles).is_ok() {
+                current_target.clone()
+            } else {
+                "local".to_owned()
+            };
+            let meta = profiles
+                .iter()
+                .map(RemoteGatewayProfile::to_metadata)
+                .collect();
+            (meta, active)
+        };
+
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
+            let (remote_gateways, active_target) = load_remote_meta(fallback_data_dir.as_deref());
             return AppSnapshot {
                 app_version: cli_bridge::CURRENT_VERSION.to_owned(),
                 platform_os: platform_os_name().to_owned(),
@@ -102,6 +149,8 @@ async fn get_snapshot(
                 data_dir: fallback_data_dir,
                 default_root,
                 autostart_enabled,
+                remote_gateways,
+                active_target,
                 error: Some(
                     "escurel CLI binary not found. Set ESCUREL_BIN or install escurel first."
                         .to_owned(),
@@ -127,6 +176,7 @@ async fn get_snapshot(
             .and_then(|st| st.data_dir.clone())
             .filter(|s| !s.trim().is_empty())
             .or(fallback_data_dir);
+        let (remote_gateways, active_target) = load_remote_meta(data_dir.as_deref());
 
         AppSnapshot {
             app_version: cli_bridge::CURRENT_VERSION.to_owned(),
@@ -140,6 +190,8 @@ async fn get_snapshot(
             data_dir,
             default_root,
             autostart_enabled,
+            remote_gateways,
+            active_target,
             error,
         }
     })
@@ -151,31 +203,54 @@ async fn get_snapshot(
     {
         *guard = Some(cli_bridge::expand_tilde(dd, &ProcessEnv));
     }
+    if let Ok(mut t_guard) = target_state.0.lock()
+        && *t_guard != snap.active_target
+    {
+        *t_guard = snap.active_target.clone();
+    }
 
     tray::refresh_tray(&app, snap.status.as_ref(), snap.autostart_enabled);
     Ok(snap)
 }
 
+fn resolve_data_dir_from_cache(cached_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    cached_dir
+        .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
+        .ok_or_else(|| "cannot resolve OS app data directory".to_owned())
+}
+
+fn local_token_override_path() -> Option<PathBuf> {
+    ProcessEnv
+        .get_env("ESCUREL_LOCAL_TOKEN_FILE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|raw| cli_bridge::expand_tilde(&raw, &ProcessEnv))
+}
+
 #[tauri::command]
 async fn mcp_call_cmd(
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
     workspace: Option<String>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let target_id = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
     tauri::async_runtime::spawn_blocking(move || {
-        let data_dir = cached_dir
-            .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
-            .ok_or_else(|| "cannot resolve OS app data directory for local MCP".to_owned())?;
-        let token_override = ProcessEnv
-            .get_env("ESCUREL_LOCAL_TOKEN_FILE")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(|raw| cli_bridge::expand_tilde(&raw, &ProcessEnv));
-        cli_bridge::call_local_mcp(
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let token_override = local_token_override_path();
+        let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
+        let target = cli_bridge::resolve_gateway_target(&target_id, &profiles)?;
+        cli_bridge::call_mcp_for_target(
             &data_dir,
             token_override.as_deref(),
+            &target,
             workspace.as_deref(),
             &method,
             params,
@@ -183,6 +258,206 @@ async fn mcp_call_cmd(
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_remote_gateway_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    name: String,
+    url: String,
+    workspace: Option<String>,
+    token_file: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let profile = RemoteGatewayProfile {
+        name: name.trim().to_owned(),
+        url,
+        workspace,
+        token_file: token_file.map(|tf| {
+            cli_bridge::expand_tilde(&tf, &ProcessEnv)
+                .to_string_lossy()
+                .into_owned()
+        }),
+    };
+    let (meta, active_id) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let target_name = profile.name.clone();
+        let saved = cli_bridge::upsert_remote_gateway(&data_dir, profile)?;
+        let meta: Vec<RemoteGatewayMetadata> = saved
+            .iter()
+            .map(RemoteGatewayProfile::to_metadata)
+            .collect();
+        Ok::<_, String>((meta, format!("remote:{target_name}")))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    if let Ok(mut guard) = target_state.0.lock() {
+        *guard = active_id.clone();
+    }
+    Ok(serde_json::json!({
+        "active_target": active_id,
+        "remote_gateways": meta,
+    }))
+}
+
+#[tauri::command]
+async fn clear_remote_gateway_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    name: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let current_target = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let (meta, next_target) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let remaining = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target_name) => cli_bridge::remove_remote_gateway(&data_dir, target_name)?,
+            None => {
+                cli_bridge::save_remote_gateways(&data_dir, &[])?;
+                Vec::new()
+            }
+        };
+        let next = if cli_bridge::resolve_gateway_target(&current_target, &remaining).is_ok() {
+            current_target
+        } else {
+            "local".to_owned()
+        };
+        let meta: Vec<RemoteGatewayMetadata> = remaining
+            .iter()
+            .map(RemoteGatewayProfile::to_metadata)
+            .collect();
+        Ok::<_, String>((meta, next))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    if let Ok(mut guard) = target_state.0.lock() {
+        *guard = next_target.clone();
+    }
+    Ok(serde_json::json!({
+        "active_target": next_target,
+        "remote_gateways": meta,
+    }))
+}
+
+#[tauri::command]
+async fn set_active_target_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    target_id: String,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let canonical = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
+        let resolved = cli_bridge::resolve_gateway_target(&target_id, &profiles)?;
+        let canonical = match resolved {
+            GatewayTarget::Local => "local".to_owned(),
+            GatewayTarget::Remote(p) => format!("remote:{}", p.name),
+        };
+        Ok::<_, String>(canonical)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    if let Ok(mut guard) = target_state.0.lock() {
+        *guard = canonical.clone();
+    }
+    Ok(serde_json::json!({ "active_target": canonical }))
+}
+
+fn spawn_live_poller(app: AppHandle) {
+    let poll_state = app.state::<LivePollState>();
+    let poll_gen = poll_state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    poll_state.running.store(true, Ordering::SeqCst);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_digest: Option<String> = None;
+        let mut last_target = String::new();
+        loop {
+            tokio_sleep_fallback(Duration::from_secs(5)).await;
+            let state = handle.state::<LivePollState>();
+            if !state.running.load(Ordering::SeqCst)
+                || state.generation.load(Ordering::SeqCst) != poll_gen
+            {
+                break;
+            }
+            let cached_dir = handle
+                .state::<LocalDataDirCache>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let target_id = handle
+                .state::<ActiveTargetState>()
+                .0
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_else(|| "local".to_owned());
+            if target_id != last_target {
+                last_target.clone_from(&target_id);
+                last_digest = None;
+            }
+            let maybe_digest = tauri::async_runtime::spawn_blocking(move || {
+                let data_dir = resolve_data_dir_from_cache(cached_dir).ok()?;
+                let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
+                let target = cli_bridge::resolve_gateway_target(&target_id, &profiles).ok()?;
+                let token_override = local_token_override_path();
+                let digest = cli_bridge::poll_live_digest_for_target(
+                    &data_dir,
+                    token_override.as_deref(),
+                    &target,
+                    None,
+                )?;
+                Some((target_id, digest))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((tid, digest)) = maybe_digest {
+                let changed = last_digest.as_deref() != Some(digest.as_str());
+                last_digest = Some(digest.clone());
+                if changed {
+                    let _ = handle.emit(
+                        "escurel://live-update",
+                        serde_json::json!({
+                            "target": tid,
+                            "digest": digest,
+                        }),
+                    );
+                }
+            }
+        }
+    });
+}
+
+async fn tokio_sleep_fallback(dur: Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(dur);
+    })
+    .await;
+}
+
+#[tauri::command]
+fn start_live_poll_cmd(app: AppHandle) -> Result<bool, String> {
+    spawn_live_poller(app);
+    Ok(true)
+}
+
+#[tauri::command]
+fn stop_live_poll_cmd(poll_state: tauri::State<'_, LivePollState>) -> Result<bool, String> {
+    poll_state.running.store(false, Ordering::SeqCst);
+    poll_state.generation.fetch_add(1, Ordering::SeqCst);
+    Ok(false)
 }
 
 #[tauri::command]
@@ -637,6 +912,8 @@ fn main() {
 
     tauri::Builder::default()
         .manage(LocalDataDirCache::default())
+        .manage(ActiveTargetState::default())
+        .manage(LivePollState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
         }))
@@ -651,6 +928,7 @@ fn main() {
                 let _ = window.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
             }
             tray::setup_tray(app.handle())?;
+            spawn_live_poller(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
@@ -685,6 +963,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             mcp_call_cmd,
+            set_remote_gateway_cmd,
+            clear_remote_gateway_cmd,
+            set_active_target_cmd,
+            start_live_poll_cmd,
+            stop_live_poll_cmd,
             run_init_cmd,
             run_up_cmd,
             run_down_cmd,

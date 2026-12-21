@@ -266,6 +266,35 @@
             </nav>
           </div>
 
+          <div id="sidebar-workbench-section" class="sidebar-section hidden">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Workbench</span>
+            </div>
+            <nav class="nav-list" aria-label="Workbench views">
+              <button type="button" id="nav-runs" class="nav-item hidden" data-view="runs">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                </svg>
+                <span class="nav-label">Runs &amp; Threads</span>
+              </button>
+
+              <button type="button" id="nav-chat" class="nav-item hidden" data-view="chat">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+                <span class="nav-label">Chat</span>
+              </button>
+
+              <button type="button" id="nav-inspector" class="nav-item hidden" data-view="inspector">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                </svg>
+                <span class="nav-label">Inspector</span>
+              </button>
+            </nav>
+          </div>
+
           <div class="sidebar-section">
             <div class="sidebar-section-header">
               <span class="sidebar-section-label">Workspaces</span>
@@ -519,6 +548,60 @@
               </div>
             </div>
             <div id="explore-mount" class="explore-mount hidden"></div>
+          </section>
+
+          <!-- View: Runs & Threads (Full-bleed shared <escurel-runs-panel>) -->
+          <section id="view-runs" class="view-panel view-panel-fullbleed hidden">
+            <div id="runs-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="runs-unavailable-desc" class="explore-empty-desc">
+                  Runs &amp; Threads needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="runs-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="runs-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Chat (Full-bleed shared <escurel-chat-panel>) -->
+          <section id="view-chat" class="view-panel view-panel-fullbleed hidden">
+            <div id="chat-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="chat-unavailable-desc" class="explore-empty-desc">
+                  Chat needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="chat-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="chat-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Inspector (Full-bleed shared <escurel-inspector-shell>) -->
+          <section id="view-inspector" class="view-panel view-panel-fullbleed hidden">
+            <div id="inspector-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="inspector-unavailable-desc" class="explore-empty-desc">
+                  Inspector needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="inspector-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="inspector-mount" class="workbench-mount hidden"></div>
           </section>
 
           <!-- View 3: Ingest -->
@@ -845,6 +928,111 @@
                   <button id="check-update-btn" type="button" class="btn btn-sm">
                     Check for updates
                   </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Developer Tools</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Developer Inspector</div>
+                    <div class="pref-row-desc">
+                      Show the Inspector view in Solo mode (Markdown preview and MCP Tools catalog).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="dev-inspector-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Developer Inspector"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Remote Team / Org Gateway</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Active Target</div>
+                    <div id="remote-active-target-desc" class="pref-row-desc">
+                      Local Solo daemon
+                    </div>
+                  </div>
+                  <div class="header-btn-group">
+                    <span id="remote-active-target-pill" class="chip chip-teal">Local</span>
+                    <button id="remote-use-local-btn" type="button" class="btn btn-sm hidden">
+                      Use Local
+                    </button>
+                  </div>
+                </div>
+
+                <div id="remote-gateways-list" class="gw-list"></div>
+
+                <div class="gw-form">
+                  <div class="gw-form-grid">
+                    <div class="field">
+                      <label for="remote-gw-name">Profile name</label>
+                      <input
+                        id="remote-gw-name"
+                        type="text"
+                        class="input"
+                        placeholder="team-prod"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="remote-gw-workspace">Workspace (optional)</label>
+                      <input
+                        id="remote-gw-workspace"
+                        type="text"
+                        class="input"
+                        placeholder="ops"
+                        spellcheck="false"
+                      />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="remote-gw-url">Gateway URL</label>
+                    <input
+                      id="remote-gw-url"
+                      type="text"
+                      class="input"
+                      placeholder="https://escurel.team.internal"
+                      spellcheck="false"
+                    />
+                    <p class="field-hint">
+                      Requires <code>https://</code> (or loopback <code>http://</code> for local testing).
+                    </p>
+                  </div>
+                  <div class="field">
+                    <label>Bearer token file (optional)</label>
+                    <div class="picker-inline">
+                      <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
+                        Choose Token File…
+                      </button>
+                      <span id="remote-gw-token-label" class="path-inline">None selected</span>
+                      <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                        Clear
+                      </button>
+                    </div>
+                    <p class="field-hint">
+                      Read strictly inside Rust; tokens never enter the WebView.
+                    </p>
+                  </div>
+                  <div class="gw-form-actions">
+                    <span id="remote-gw-status" class="inline-feedback-text"></span>
+                    <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
+                      Save &amp; Connect
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
