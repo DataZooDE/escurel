@@ -200,7 +200,7 @@ jobs:
         shell: bash
         env:
           ESCUREL_EMBED_VSIX: ${{ steps.vsix.outputs.path }}
-        run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server
+        run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server --bin escurel-runner
 
       # Stage both binaries, bundle the dynamic libduckdb next to the server,
       # and fix the rpath so the server loads libduckdb from its own dir.
@@ -217,6 +217,7 @@ jobs:
           [[ "$RUNNER_OS" == "Windows" ]] && EXE=".exe"
           cp "target/release/escurel${EXE}"        "$STAGE/"
           cp "target/release/escurel-server${EXE}" "$STAGE/"
+          cp "target/release/escurel-runner${EXE}" "$STAGE/"
 
           # Locate the downloaded shared libduckdb (copied next to the build
           # artifacts by libduckdb-sys; name differs per platform).
@@ -314,10 +315,10 @@ jobs:
             exit 1
           fi
 
-          for bin in "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server"; do
+          for bin in "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner"; do
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
           done
-          codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server"
+          codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner"
 
           if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
             if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
@@ -815,8 +816,9 @@ jobs:
           mkdir -p "$APP_HELPERS"
           cp "$SRC/escurel" "$APP_HELPERS/escurel"
           cp "$SRC/escurel-server" "$APP_HELPERS/escurel-server"
+          cp "$SRC/escurel-runner" "$APP_HELPERS/escurel-runner"
           cp "$SRC/libduckdb.dylib" "$APP_HELPERS/libduckdb.dylib"
-          chmod +x "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server"
+          chmod +x "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner"
           rm -rf "$APP_HELPERS/packs"
           cp -R "$SRC/packs" "$APP_HELPERS/packs"
           ls -la "$APP_HELPERS"
@@ -843,7 +845,7 @@ jobs:
               IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
             fi
             [[ -n "$IDENTITY" ]] || { echo "ERROR: could not resolve Developer ID Application identity" >&2; exit 1; }
-            for bin in "$APP_HELPERS/libduckdb.dylib" "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server"; do
+            for bin in "$APP_HELPERS/libduckdb.dylib" "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner"; do
               codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
             done
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" .dmg-stage/Escurel.app

@@ -65,6 +65,9 @@ struct Cli {
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Json, global = true)]
     format: Format,
+    /// Shorthand for `--format json`.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: CliCommand,
 }
@@ -76,6 +79,9 @@ enum CliCommand {
     /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `codex`, `vscode`).
     #[command(subcommand)]
     Connect(connect::ConnectCmd),
+    /// Manage the opt-in local Solo `escurel-runner` (`up | down | status | detect`).
+    #[command(subcommand)]
+    Runner(local::RunnerCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -175,7 +181,7 @@ enum Command {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let fmt = cli.format;
+    let fmt = if cli.json { Format::Json } else { cli.format };
     if let Err(e) = run(cli).await {
         // JSON-on-stderr error contract: an agent parses this; a human
         // still reads it. Always non-zero exit.
@@ -189,7 +195,7 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let fmt = cli.format;
+    let fmt = if cli.json { Format::Json } else { cli.format };
     let config_path = cli.config.as_deref();
 
     let cmd = match cli.cmd {
@@ -210,6 +216,11 @@ async fn run(cli: Cli) -> Result<()> {
                 cli.workspace.as_deref(),
                 config_path,
             )?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        CliCommand::Runner(cmd) => {
+            let value = local::cmd_runner(cmd, cli.workspace.as_deref(), config_path).await?;
             output::emit(&value, fmt)?;
             return Ok(());
         }

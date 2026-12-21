@@ -16,11 +16,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_client::SecretString;
 pub(crate) use escurel_local::{
-    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_SECS, EmbeddingSection, LocalConfig,
-    LocalInstanceLock, LockState, ProcessEnv, ServerLockInfo, ServerSection, SyncSection,
-    WorkspaceLayout, WorkspaceSection, WorkspaceSyncKind, default_token_path, generate_hex_token,
-    inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap,
-    process_non_empty_env as non_empty_env, server_log_path, validate_sync_section,
+    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_SECS, DetectedHarness,
+    EmbeddingSection, LocalConfig, LocalInstanceLock, LockState, ProcessEnv, RunnerLockInfo,
+    RunnerLockState, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout, WorkspaceSection,
+    WorkspaceSyncKind, default_token_path, detect_local_harnesses, generate_hex_token,
+    inspect_lock, inspect_runner_lock, is_loopback_host, is_loopback_listen, paths_overlap,
+    pick_free_runner_listen, process_non_empty_env as non_empty_env, runner_ledger_path,
+    runner_lock_path, runner_log_path, server_log_path, validate_sync_section,
     verify_token_permissions, write_file_atomic, write_secret_0600, write_secret_0600_if_absent,
 };
 use escurel_storage::remote::device_oauth::{
@@ -189,6 +191,47 @@ pub struct MirrorLoginArgs {
 
 #[derive(Args, Debug)]
 pub struct DownArgs {
+    /// Force kill (`SIGKILL` / `taskkill /F`) if graceful stop times out.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RunnerCmd {
+    /// Start the opt-in local Solo `escurel-runner` daemon.
+    Up(RunnerUpArgs),
+    /// Stop the local Solo `escurel-runner` daemon.
+    Down(RunnerDownArgs),
+    /// Show local Solo `escurel-runner` status and detected harnesses.
+    Status,
+    /// Detect locally installed agent CLI harnesses (`claude`, `codex`, `gemini`, `agy`).
+    Detect,
+}
+
+#[derive(Args, Debug)]
+pub struct RunnerUpArgs {
+    /// Default harness to execute (`claude`, `codex`, `gemini`, `agy`, `echo`).
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// Comma-separated allowed harnesses (defaults to default harness plus detected CLIs).
+    #[arg(long)]
+    pub allow_harness: Option<String>,
+    /// Loopback HTTP listen address (defaults to a free port in 127.0.0.1:18520-18599).
+    #[arg(long)]
+    pub listen: Option<String>,
+    /// Path to the `escurel-runner` binary.
+    #[arg(long, env = "ESCUREL_RUNNER_BIN")]
+    pub runner_bin: Option<PathBuf>,
+    /// Poll interval in seconds (default: 2).
+    #[arg(long)]
+    pub poll_interval_secs: Option<u64>,
+    /// Seconds to wait for `/healthz` to return 200 OK.
+    #[arg(long, default_value_t = 15)]
+    pub timeout_secs: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct RunnerDownArgs {
     /// Force kill (`SIGKILL` / `taskkill /F`) if graceful stop times out.
     #[arg(long)]
     pub force: bool,
@@ -412,6 +455,457 @@ pub(crate) fn find_server_binary(explicit: Option<&Path>) -> Result<PathBuf> {
         }
     }
     bail!("could not locate `escurel-server` next to `escurel` or on PATH (pass --server-bin)")
+}
+
+pub(crate) fn find_runner_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if p.exists() {
+            return Ok(p.to_path_buf());
+        }
+        bail!("escurel-runner binary not found at {}", p.display());
+    }
+    if let Some(p) = non_empty_env("ESCUREL_RUNNER_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+        bail!("ESCUREL_RUNNER_BIN does not exist: {}", pb.display());
+    }
+    let exe_name = if cfg!(windows) {
+        "escurel-runner.exe"
+    } else {
+        "escurel-runner"
+    };
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.exists() {
+            return Ok(sibling);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join(exe_name);
+            if up.exists() {
+                return Ok(up);
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(exe_name);
+        if cand.exists() {
+            return Ok(cand);
+        }
+    }
+    bail!("could not locate `escurel-runner` next to `escurel` or on PATH (pass --runner-bin)")
+}
+
+fn solo_runner_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Some(val) = non_empty_env(key) {
+            return val;
+        }
+    }
+    if let Ok(out) = Command::new("hostname").output()
+        && out.status.success()
+    {
+        let h = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    "local".to_owned()
+}
+
+fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
+    let detected = detect_local_harnesses();
+    let lock = inspect_runner_lock(data_dir);
+    let log_file = runner_log_path(data_dir).display().to_string();
+    match lock {
+        RunnerLockState::Running(info) => {
+            let ledger = runner_ledger_path(data_dir, &info.workspace)
+                .display()
+                .to_string();
+            json!({
+                "running": true,
+                "stale_lock": false,
+                "pid": info.pid,
+                "url": info.url,
+                "workspace": info.workspace,
+                "default_harness": info.default_harness,
+                "allowed_harnesses": info.allowed_harnesses,
+                "runner_id": info.runner_id,
+                "started_at": info.started_at,
+                "log_file": log_file,
+                "ledger_path": ledger,
+                "detected_harnesses": detected,
+            })
+        }
+        RunnerLockState::Stale(info) => {
+            let ws = info
+                .as_ref()
+                .map(|i| i.workspace.clone())
+                .or_else(|| cfg.and_then(|c| c.runner.workspace.clone()))
+                .or_else(|| cfg.and_then(|c| c.server.default_workspace.clone()));
+            let ledger = ws
+                .as_deref()
+                .map(|w| runner_ledger_path(data_dir, w).display().to_string());
+            json!({
+                "running": false,
+                "stale_lock": true,
+                "pid": Value::Null,
+                "url": Value::Null,
+                "workspace": ws,
+                "default_harness": info.as_ref().map(|i| i.default_harness.clone()).or_else(|| cfg.and_then(|c| c.runner.default_harness.clone())),
+                "allowed_harnesses": info.as_ref().map(|i| i.allowed_harnesses.clone()).or_else(|| cfg.and_then(|c| c.runner.allowed_harnesses.clone())).unwrap_or_default(),
+                "runner_id": info.as_ref().map(|i| i.runner_id.clone()),
+                "started_at": info.as_ref().map(|i| i.started_at.clone()),
+                "log_file": log_file,
+                "ledger_path": ledger,
+                "detected_harnesses": detected,
+            })
+        }
+        RunnerLockState::NotRunning => {
+            let ws = cfg
+                .and_then(|c| c.runner.workspace.clone())
+                .or_else(|| cfg.and_then(|c| c.server.default_workspace.clone()));
+            let ledger = ws
+                .as_deref()
+                .map(|w| runner_ledger_path(data_dir, w).display().to_string());
+            json!({
+                "running": false,
+                "stale_lock": false,
+                "pid": Value::Null,
+                "url": Value::Null,
+                "workspace": ws,
+                "default_harness": cfg.and_then(|c| c.runner.default_harness.clone()),
+                "allowed_harnesses": cfg.and_then(|c| c.runner.allowed_harnesses.clone()).unwrap_or_default(),
+                "runner_id": Value::Null,
+                "started_at": Value::Null,
+                "log_file": log_file,
+                "ledger_path": ledger,
+                "detected_harnesses": detected,
+            })
+        }
+    }
+}
+
+async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Result<Value> {
+    let lock_path = runner_lock_path(data_dir);
+    let info = match inspect_runner_lock(data_dir) {
+        RunnerLockState::NotRunning => {
+            return Ok(json!({
+                "status": "stopped",
+                "was_running": false,
+            }));
+        }
+        RunnerLockState::Stale(_) => {
+            let _ = std::fs::remove_file(&lock_path);
+            return Ok(json!({
+                "status": "stopped",
+                "was_running": false,
+                "stale_lock_removed": true,
+            }));
+        }
+        RunnerLockState::Running(info) => info,
+    };
+
+    let fallback_force = cfg!(windows);
+    let _ = stop_pid(info.pid, fallback_force);
+    let graceful_deadline = Instant::now() + Duration::from_secs(8);
+    let mut exited = false;
+    while Instant::now() < graceful_deadline {
+        if !matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_)) {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    if !exited {
+        if !force {
+            bail!(
+                "escurel-runner (pid={}) did not exit within 8s; retry with `--force`",
+                info.pid
+            );
+        }
+        let _ = stop_pid(info.pid, true);
+        let force_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < force_deadline {
+            if !matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_)) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !exited {
+            bail!(
+                "escurel-runner (pid={}) is still running after --force kill",
+                info.pid
+            );
+        }
+    }
+
+    let _ = std::fs::remove_file(&lock_path);
+    Ok(json!({
+        "status": "stopped",
+        "was_running": true,
+        "pid": info.pid,
+        "url": info.url,
+        "workspace": info.workspace,
+    }))
+}
+
+fn push_unique_harness(list: &mut Vec<String>, name: &str) {
+    let trimmed = name.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && !list.iter().any(|h| h == &trimmed) {
+        list.push(trimmed);
+    }
+}
+
+pub async fn cmd_runner(
+    cmd: RunnerCmd,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    match cmd {
+        RunnerCmd::Detect => {
+            let detected: Vec<DetectedHarness> = detect_local_harnesses();
+            Ok(serde_json::to_value(detected)?)
+        }
+        RunnerCmd::Status => {
+            let config_path = resolve_config_path(cli_config)?;
+            let cfg = config_path
+                .exists()
+                .then(|| load_config(&config_path))
+                .transpose()?;
+            let data_dir = resolve_data_dir(cfg.as_ref())?;
+            Ok(runner_status_json(cfg.as_ref(), &data_dir))
+        }
+        RunnerCmd::Down(args) => {
+            let config_path = resolve_config_path(cli_config)?;
+            let cfg = config_path
+                .exists()
+                .then(|| load_config(&config_path))
+                .transpose()?;
+            let data_dir = resolve_data_dir(cfg.as_ref())?;
+            stop_runner_if_running(&data_dir, args.force).await
+        }
+        RunnerCmd::Up(args) => cmd_runner_up(args, cli_workspace, cli_config).await,
+    }
+}
+
+async fn cmd_runner_up(
+    args: RunnerUpArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    let config_path = resolve_config_path(cli_config)?;
+    let cfg = load_config(&config_path)?;
+    let data_dir = resolve_data_dir(Some(&cfg))?;
+    create_dir_0700(&data_dir)?;
+
+    let server_info = match inspect_lock(&data_dir)? {
+        LockState::Running(info) => info,
+        LockState::NotRunning | LockState::Stale => {
+            bail!(
+                "escurel-server is not running (run `escurel up` first before starting the Solo runner)"
+            );
+        }
+    };
+
+    if let RunnerLockState::Running(holder) = inspect_runner_lock(&data_dir) {
+        bail!(
+            "escurel-runner is already running (pid={}, url={}, workspace={})",
+            holder.pid,
+            holder.url,
+            holder.workspace
+        );
+    }
+
+    let workspace = cli_workspace
+        .map(str::to_owned)
+        .or_else(|| cfg.runner.workspace.clone())
+        .or_else(|| cfg.server.default_workspace.clone())
+        .or_else(|| cfg.workspaces.keys().next().cloned())
+        .context("no workspace configured (run `escurel init` first)")?;
+    validate_workspace_name(&workspace)?;
+    if !cfg.workspaces.contains_key(&workspace) {
+        let available: Vec<&str> = cfg.workspaces.keys().map(String::as_str).collect();
+        bail!(
+            "workspace `{workspace}` is not declared in config.toml (available: {})",
+            available.join(", ")
+        );
+    }
+
+    // `escurel-runner` refuses to retain private instructions unless the ledger
+    // directory is mode 0700 inside OS app data.
+    let ws_dir = WorkspaceLayout::new(&data_dir, &workspace).ws_dir();
+    create_dir_0700(&ws_dir)?;
+    let ledger_path = runner_ledger_path(&data_dir, &workspace);
+
+    let token_path = local_token_path(Some(&cfg), &data_dir);
+    if !token_path.is_file() {
+        bail!(
+            "local bearer token file not found at {} (run `escurel init` first)",
+            token_path.display()
+        );
+    }
+
+    let runner_bin = find_runner_binary(args.runner_bin.as_deref())?;
+    let detected = detect_local_harnesses();
+
+    let default_harness = args
+        .harness
+        .as_deref()
+        .or(cfg.runner.default_harness.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| detected.first().map(|h| h.name.clone()))
+        .unwrap_or_else(|| "echo".to_owned());
+
+    let mut allowed_harnesses: Vec<String> = Vec::new();
+    push_unique_harness(&mut allowed_harnesses, &default_harness);
+    if let Some(csv) = args.allow_harness.as_deref() {
+        for item in csv.split(',') {
+            push_unique_harness(&mut allowed_harnesses, item);
+        }
+    } else if let Some(list) = cfg.runner.allowed_harnesses.as_ref() {
+        for item in list {
+            push_unique_harness(&mut allowed_harnesses, item);
+        }
+    } else {
+        for h in &detected {
+            push_unique_harness(&mut allowed_harnesses, &h.name);
+        }
+    }
+
+    let preferred_listen = args.listen.as_deref().or(cfg.runner.listen_http.as_deref());
+    if let Some(pref) = preferred_listen.map(str::trim).filter(|s| !s.is_empty())
+        && !is_loopback_listen(pref)
+    {
+        bail!(
+            "refusing non-loopback runner listen address `{pref}` (must bind strictly to 127.0.0.1 / [::1] / localhost)"
+        );
+    }
+    let listen = pick_free_runner_listen(preferred_listen);
+    let poll_secs = args
+        .poll_interval_secs
+        .or(cfg.runner.poll_interval_secs)
+        .unwrap_or(2)
+        .max(1);
+    let runner_id = format!("solo:{}", solo_runner_hostname());
+    let gateway_url = format!("{}/w/{workspace}", server_info.url.trim_end_matches('/'));
+    let runner_url = format!("http://{listen}");
+
+    let log_path = runner_log_path(&data_dir);
+    let _ = rotate_log_if_large(&log_path, MAX_SERVER_LOG_BYTES);
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        log_opts.mode(0o600);
+    }
+    let log_out = log_opts
+        .open(&log_path)
+        .with_context(|| format!("open {}", log_path.display()))?;
+    let log_err = log_out.try_clone()?;
+
+    let mut cmd = Command::new(&runner_bin);
+    // Never pass raw bearer tokens in env or CLI argv; authenticate strictly via token file.
+    cmd.env_remove("ESCUREL_RUNNER_TOKEN")
+        .env("ESCUREL_RUNNER_LISTEN", &listen)
+        .env("ESCUREL_RUNNER_GATEWAY_URL", &gateway_url)
+        .env("ESCUREL_RUNNER_TENANT", &workspace)
+        .env("ESCUREL_RUNNER_TOKEN_FILE", &token_path)
+        .env("ESCUREL_RUNNER_LEDGER_PATH", &ledger_path)
+        .env("ESCUREL_RUNNER_HARNESS", &default_harness)
+        .env("ESCUREL_RUNNER_HARNESS_ALLOW", allowed_harnesses.join(","))
+        .env("ESCUREL_RUNNER_POLL_INTERVAL", format!("{poll_secs}s"))
+        .env("ESCUREL_RUNNER_STATUS_INTERVAL", "30s")
+        .env("ESCUREL_RUNNER_ID", &runner_id);
+
+    for h in &detected {
+        match h.name.as_str() {
+            "claude" => {
+                cmd.env("ESCUREL_RUNNER_CLAUDE_BIN", &h.path);
+            }
+            "codex" => {
+                cmd.env("ESCUREL_RUNNER_CODEX_BIN", &h.path);
+            }
+            "agy" => {
+                cmd.env("ESCUREL_RUNNER_AGY_BIN", &h.path);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .with_context(|| format!("spawn {}", runner_bin.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(args.timeout_secs.max(1));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let health_url = format!("{runner_url}/healthz");
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let tail = read_log_tail(&log_path);
+            bail!("escurel-runner exited prematurely ({status}):\n{tail}");
+        }
+        if let Ok(resp) = http.get(&health_url).send().await
+            && resp.status().is_success()
+        {
+            let info = RunnerLockInfo {
+                pid: child.id(),
+                url: runner_url.clone(),
+                workspace: workspace.clone(),
+                default_harness: default_harness.clone(),
+                allowed_harnesses: allowed_harnesses.clone(),
+                runner_id: runner_id.clone(),
+                started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            };
+            let lock_path = runner_lock_path(&data_dir);
+            let body = serde_json::to_string_pretty(&info)? + "\n";
+            if let Err(err) = write_secret_0600(&lock_path, &body) {
+                let _ = stop_pid(child.id(), true);
+                return Err(err).with_context(|| format!("write {}", lock_path.display()));
+            }
+            return Ok(json!({
+                "status": "running",
+                "pid": info.pid,
+                "url": info.url,
+                "workspace": info.workspace,
+                "default_harness": info.default_harness,
+                "allowed_harnesses": info.allowed_harnesses,
+                "runner_id": info.runner_id,
+                "ledger_path": ledger_path.display().to_string(),
+                "log_file": log_path.display().to_string(),
+                "gateway_url": gateway_url,
+            }));
+        }
+        if Instant::now() >= deadline {
+            let _ = stop_pid(child.id(), true);
+            let tail = read_log_tail(&log_path);
+            bail!(
+                "timed out waiting {}s for escurel-runner /healthz:\n{tail}",
+                args.timeout_secs
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Resolve the endpoint URL and bearer token for CLI RPC commands.
@@ -1107,11 +1601,15 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
         .transpose()?;
     let data_dir = resolve_data_dir(cfg.as_ref())?;
 
+    // Stop any active Solo runner cleanly before stopping escurel-server.
+    let runner_stopped = stop_runner_if_running(&data_dir, args.force).await?;
+
     let info = match inspect_lock(&data_dir)? {
         LockState::NotRunning | LockState::Stale => {
             return Ok(json!({
                 "status": "stopped",
                 "was_running": false,
+                "runner": runner_stopped,
             }));
         }
         LockState::Running(info) => info,
@@ -1134,6 +1632,7 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
         "was_running": true,
         "pid": info.pid,
         "url": info.url,
+        "runner": runner_stopped,
     }))
 }
 
@@ -1222,6 +1721,7 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
         "data_dir": data_dir.display().to_string(),
         "default_workspace": cfg.as_ref().and_then(|c| c.server.default_workspace.clone()),
         "workspaces": workspaces,
+        "runner": runner_status_json(cfg.as_ref(), &data_dir),
     }))
 }
 
@@ -1750,9 +2250,35 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
         }
     }
 
+    let runner = runner_status_json(cfg.as_ref(), &data_dir);
+    if runner["running"].as_bool() == Some(true)
+        && let Some(rurl) = runner["url"].as_str()
+    {
+        let runner_health_ok = http
+            .get(format!("{rurl}/healthz"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !runner_health_ok {
+            all_ok = false;
+        }
+        checks.push(json!({
+            "name": "runner_status",
+            "ok": runner_health_ok,
+            "status": if runner_health_ok { "running" } else { "unreachable" },
+            "detail": format!(
+                "pid={} url={} harness={}",
+                runner["pid"],
+                rurl,
+                runner["default_harness"].as_str().unwrap_or("unknown")
+            ),
+        }));
+    }
+
     Ok(json!({
         "ok": all_ok,
         "checks": checks,
+        "runner": runner,
     }))
 }
 

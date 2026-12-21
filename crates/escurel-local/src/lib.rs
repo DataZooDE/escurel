@@ -11,9 +11,9 @@ pub mod token;
 
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,
-    EmbeddingSection, LocalConfig, ServerSection, SyncSection, ValidatedWorkspaceSync,
-    WorkspaceSection, WorkspaceSyncKind, default_device_name, validate_sync_section,
-    validate_sync_section_with_env,
+    EmbeddingSection, LocalConfig, RunnerSection, ServerSection, SyncSection,
+    ValidatedWorkspaceSync, WorkspaceSection, WorkspaceSyncKind, default_device_name,
+    validate_sync_section, validate_sync_section_with_env,
 };
 pub use fs::{
     atomic_replace_file, create_dir_0700, create_randomized_temp_file, random_hex,
@@ -22,12 +22,14 @@ pub use fs::{
 };
 pub use lock::{LocalInstanceLock, LockError, LockState, ServerLockInfo, inspect_lock};
 pub use paths::{
-    EnvLookup, FALLBACK_LOCAL_PORT_RANGE, ProcessEnv, REBUILD_CORPUS_MARKER, TargetOs,
-    WorkspaceLayout, backups_dir, default_config_path, default_config_path_for, default_data_dir,
-    default_data_dir_for, default_escurel_root, default_escurel_root_for, default_token_path,
-    default_workspace_sync_dir, default_workspace_sync_dir_for, expand_tilde, is_loopback_host,
-    is_loopback_listen, non_empty_env, paths_overlap, pick_free_local_listen,
-    process_non_empty_env, rebuild_corpus_marker_path, server_lock_path, server_log_path,
-    validate_workspace_name, workspace_dir,
+    DetectedHarness, EnvLookup, FALLBACK_LOCAL_PORT_RANGE, FALLBACK_RUNNER_PORT_RANGE, ProcessEnv,
+    REBUILD_CORPUS_MARKER, RunnerLockInfo, RunnerLockState, TargetOs, WorkspaceLayout, backups_dir,
+    default_config_path, default_config_path_for, default_data_dir, default_data_dir_for,
+    default_escurel_root, default_escurel_root_for, default_token_path, default_workspace_sync_dir,
+    default_workspace_sync_dir_for, detect_local_harnesses, detect_local_harnesses_for,
+    expand_tilde, inspect_runner_lock, is_loopback_host, is_loopback_listen, non_empty_env,
+    paths_overlap, pick_free_local_listen, pick_free_runner_listen, process_non_empty_env,
+    rebuild_corpus_marker_path, runner_ledger_path, runner_lock_path, runner_log_path,
+    server_lock_path, server_log_path, validate_workspace_name, workspace_dir,
 };
 pub use token::{LocalBearerToken, TokenError, generate_hex_token, verify_token_permissions};

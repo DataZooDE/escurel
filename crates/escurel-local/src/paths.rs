@@ -435,6 +435,225 @@ pub fn server_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("server.log")
 }
 
+/// Preferred fallback loopback port range used by the opt-in Solo `escurel-runner`.
+pub const FALLBACK_RUNNER_PORT_RANGE: std::ops::RangeInclusive<u16> = 18520..=18599;
+
+/// Return `preferred` if it is loopback and currently bindable on TCP, otherwise
+/// pick the first available loopback address in [`FALLBACK_RUNNER_PORT_RANGE`]
+/// (falling back to an ephemeral `127.0.0.1:0` port if the entire range is busy).
+#[must_use]
+pub fn pick_free_runner_listen(preferred: Option<&str>) -> String {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && is_loopback_listen(pref)
+        && std::net::TcpListener::bind(pref).is_ok()
+    {
+        return pref.to_owned();
+    }
+    for port in FALLBACK_RUNNER_PORT_RANGE {
+        let candidate = format!("127.0.0.1:{port}");
+        if std::net::TcpListener::bind(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0")
+        && let Ok(addr) = listener.local_addr()
+    {
+        return addr.to_string();
+    }
+    format!("127.0.0.1:{}", FALLBACK_RUNNER_PORT_RANGE.start())
+}
+
+/// `<data_dir>/runner.lock`
+#[must_use]
+pub fn runner_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("runner.lock")
+}
+
+/// `<data_dir>/runner.log`
+#[must_use]
+pub fn runner_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("runner.log")
+}
+
+/// `<data_dir>/workspaces/<workspace>/runner-ledger.sqlite`
+#[must_use]
+pub fn runner_ledger_path(data_dir: &Path, workspace: &str) -> PathBuf {
+    workspace_dir(data_dir, workspace).join("runner-ledger.sqlite")
+}
+
+/// Metadata written inside `<data_dir>/runner.lock`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RunnerLockInfo {
+    pub pid: u32,
+    pub url: String,
+    pub workspace: String,
+    pub default_harness: String,
+    pub allowed_harnesses: Vec<String>,
+    pub runner_id: String,
+    pub started_at: String,
+}
+
+/// Result of probing `<data_dir>/runner.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerLockState {
+    NotRunning,
+    Stale(Option<RunnerLockInfo>),
+    Running(RunnerLockInfo),
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let pid_str = pid.to_string();
+        std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .any(|tok| tok == pid_str)
+            })
+    }
+}
+
+/// Probe `<data_dir>/runner.lock` without modifying it.
+#[must_use]
+pub fn inspect_runner_lock(data_dir: &Path) -> RunnerLockState {
+    let lock_path = runner_lock_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&lock_path) else {
+        return RunnerLockState::NotRunning;
+    };
+    let Ok(info) = serde_json::from_str::<RunnerLockInfo>(&raw) else {
+        return RunnerLockState::Stale(None);
+    };
+    if is_pid_alive(info.pid) {
+        RunnerLockState::Running(info)
+    } else {
+        RunnerLockState::Stale(Some(info))
+    }
+}
+
+/// A locally installed agent CLI harness discovered on this machine.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DetectedHarness {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Discover installed local agent CLI harnesses (`claude`, `codex`, `gemini`, `agy`)
+/// on the current host, including well-known package-manager directories when `PATH`
+/// is minimal (e.g. macOS GUI launches).
+#[must_use]
+pub fn detect_local_harnesses() -> Vec<DetectedHarness> {
+    detect_local_harnesses_for(TargetOs::current(), &ProcessEnv, &[], |p| p.is_file())
+}
+
+/// Deterministic, testable harness discovery parameterized by OS, env, extra search
+/// directories, and a file-existence predicate.
+#[must_use]
+pub fn detect_local_harnesses_for<F>(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    extra_dirs: &[PathBuf],
+    is_file: F,
+) -> Vec<DetectedHarness>
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    for dir in extra_dirs {
+        push_unique(dir.clone());
+    }
+
+    if let Some(path_var) = non_empty_env(env, "PATH") {
+        let sep = match os {
+            TargetOs::Windows => ';',
+            TargetOs::MacOs | TargetOs::Linux => ':',
+        };
+        for seg in path_var.split(sep) {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    match os {
+        TargetOs::MacOs => {
+            push_unique(PathBuf::from("/opt/homebrew/bin"));
+            push_unique(PathBuf::from("/usr/local/bin"));
+            if let Some(home) = non_empty_env(env, "HOME") {
+                push_unique(PathBuf::from(&home).join(".local").join("bin"));
+                push_unique(PathBuf::from(&home).join(".npm-global").join("bin"));
+                push_unique(PathBuf::from(&home).join(".cargo").join("bin"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(home) = non_empty_env(env, "HOME") {
+                push_unique(PathBuf::from(&home).join(".local").join("bin"));
+                push_unique(PathBuf::from(&home).join(".npm-global").join("bin"));
+                push_unique(PathBuf::from(&home).join(".cargo").join("bin"));
+            }
+            push_unique(PathBuf::from("/usr/local/bin"));
+        }
+        TargetOs::Windows => {
+            if let Some(profile) = non_empty_env(env, "USERPROFILE") {
+                push_unique(PathBuf::from(&profile).join(".local").join("bin"));
+                push_unique(PathBuf::from(&profile).join(".cargo").join("bin"));
+            }
+            if let Some(appdata) = non_empty_env(env, "APPDATA") {
+                push_unique(PathBuf::from(appdata).join("npm"));
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for name in ["claude", "codex", "gemini", "agy"] {
+        let candidates: Vec<String> = match os {
+            TargetOs::Windows => vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                name.to_owned(),
+            ],
+            TargetOs::MacOs | TargetOs::Linux => vec![name.to_owned()],
+        };
+        'search: for dir in &dirs {
+            for cand in &candidates {
+                let candidate_path = dir.join(cand);
+                if is_file(&candidate_path) {
+                    found.push(DetectedHarness {
+                        name: name.to_owned(),
+                        path: candidate_path,
+                    });
+                    break 'search;
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Marker written in `<data_dir>/workspaces/<workspace>/` by `escurel restore`
 /// when preserving a healthy `escurel.duckdb` so the next server boot runs
 /// a scoped corpus rebuild (`pages`/`links`/`blocks`) without wiping `drafts`,
@@ -621,5 +840,104 @@ mod tests {
         let free_addr = free_listener.local_addr().unwrap().to_string();
         drop(free_listener);
         assert_eq!(pick_free_local_listen(&free_addr), free_addr);
+    }
+
+    #[test]
+    fn runner_port_range_and_paths_stay_inside_data_dir() {
+        assert_eq!(FALLBACK_RUNNER_PORT_RANGE, 18520..=18599);
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+        let chosen = pick_free_runner_listen(Some(&occupied_addr));
+        assert_ne!(chosen, occupied_addr);
+        assert!(is_loopback_listen(&chosen));
+        let port: u16 = chosen.rsplit_once(':').unwrap().1.parse().unwrap();
+        assert!(
+            FALLBACK_RUNNER_PORT_RANGE.contains(&port) || port > 0,
+            "unexpected runner port: {chosen}"
+        );
+        drop(occupied);
+
+        // Non-loopback preference is ignored and replaced with loopback.
+        let safe = pick_free_runner_listen(Some("0.0.0.0:18520"));
+        assert!(is_loopback_listen(&safe), "must bind loopback: {safe}");
+
+        let data_dir = Path::new("/tmp/escurel-app-data");
+        assert_eq!(
+            runner_lock_path(data_dir),
+            PathBuf::from("/tmp/escurel-app-data/runner.lock")
+        );
+        assert_eq!(
+            runner_log_path(data_dir),
+            PathBuf::from("/tmp/escurel-app-data/runner.log")
+        );
+        assert_eq!(
+            runner_ledger_path(data_dir, "personal"),
+            PathBuf::from("/tmp/escurel-app-data/workspaces/personal/runner-ledger.sqlite")
+        );
+    }
+
+    #[test]
+    fn detect_local_harnesses_finds_macos_well_known_dirs_when_path_minimal() {
+        use std::collections::HashSet;
+
+        let mac_env = map_env(&[("HOME", "/Users/alice"), ("PATH", "/usr/bin:/bin")]);
+        let files: HashSet<PathBuf> = [
+            PathBuf::from("/opt/homebrew/bin/claude"),
+            PathBuf::from("/usr/local/bin/codex"),
+            PathBuf::from("/Users/alice/.local/bin/gemini"),
+            PathBuf::from("/Users/alice/.npm-global/bin/agy"),
+        ]
+        .into_iter()
+        .collect();
+
+        let found =
+            detect_local_harnesses_for(TargetOs::MacOs, &mac_env, &[], |p| files.contains(p));
+        let names_and_paths: Vec<(&str, &Path)> = found
+            .iter()
+            .map(|h| (h.name.as_str(), h.path.as_path()))
+            .collect();
+        assert_eq!(
+            names_and_paths,
+            vec![
+                ("claude", Path::new("/opt/homebrew/bin/claude")),
+                ("codex", Path::new("/usr/local/bin/codex")),
+                ("gemini", Path::new("/Users/alice/.local/bin/gemini")),
+                ("agy", Path::new("/Users/alice/.npm-global/bin/agy")),
+            ]
+        );
+
+        // extra_dirs takes precedence and deduplicates per harness name.
+        let extra = vec![PathBuf::from("/custom/bin")];
+        let mut with_custom = files.clone();
+        with_custom.insert(PathBuf::from("/custom/bin/claude"));
+        let found2 = detect_local_harnesses_for(TargetOs::MacOs, &mac_env, &extra, |p| {
+            with_custom.contains(p)
+        });
+        assert_eq!(found2[0].name, "claude");
+        assert_eq!(found2[0].path, PathBuf::from("/custom/bin/claude"));
+        assert_eq!(found2.len(), 4);
+
+        // Windows checks `.exe`/`.cmd` and USERPROFILE/APPDATA.
+        let win_env = map_env(&[
+            ("USERPROFILE", "C:\\Users\\bob"),
+            ("APPDATA", "C:\\Users\\bob\\AppData\\Roaming"),
+            ("PATH", "C:\\Windows\\System32"),
+        ]);
+        let win_files: HashSet<PathBuf> = [
+            PathBuf::from("C:\\Users\\bob")
+                .join(".local")
+                .join("bin")
+                .join("claude.exe"),
+            PathBuf::from("C:\\Users\\bob\\AppData\\Roaming")
+                .join("npm")
+                .join("codex.cmd"),
+        ]
+        .into_iter()
+        .collect();
+        let win_found =
+            detect_local_harnesses_for(TargetOs::Windows, &win_env, &[], |p| win_files.contains(p));
+        let win_names: Vec<&str> = win_found.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(win_names, vec!["claude", "codex"]);
     }
 }

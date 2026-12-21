@@ -1130,3 +1130,282 @@ fn up_auto_heals_taken_managed_port_and_updates_config() {
     cli.run_json(&["down"]);
     drop(squatter);
 }
+
+/// Locate the real `escurel-runner` binary (and ensure its sibling `escurel-echo-harness`
+/// exists so `--harness echo` works end-to-end).
+fn escurel_runner_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("ESCUREL_RUNNER_BIN")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    let cli = escurel_bin();
+    let dir = cli.parent().expect("escurel binary parent dir");
+    let exe_name = if cfg!(windows) {
+        "escurel-runner.exe"
+    } else {
+        "escurel-runner"
+    };
+    let echo_name = if cfg!(windows) {
+        "escurel-echo-harness.exe"
+    } else {
+        "escurel-echo-harness"
+    };
+    for d in [Some(dir), dir.parent()].into_iter().flatten() {
+        let runner = d.join(exe_name);
+        let echo = d.join(echo_name);
+        if runner.exists() && echo.exists() {
+            return runner;
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.join("../..");
+    let status = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "-p",
+            "escurel-runner",
+            "--bin",
+            "escurel-runner",
+            "--bin",
+            "escurel-echo-harness",
+        ])
+        .current_dir(&workspace_root)
+        .status()
+        .expect("build escurel-runner and escurel-echo-harness");
+    assert!(
+        status.success(),
+        "cargo build -p escurel-runner --bin escurel-runner --bin escurel-echo-harness failed"
+    );
+    for d in [Some(dir), dir.parent()].into_iter().flatten() {
+        let runner = d.join(exe_name);
+        if runner.exists() {
+            return runner;
+        }
+    }
+    panic!("escurel-runner binary missing after cargo build");
+}
+
+#[tokio::test]
+async fn solo_runner_up_processes_captured_event_and_stops_cleanly() {
+    let cli = IsolatedCli::new();
+    let runner_bin = escurel_runner_bin();
+
+    // 1. Init Solo personal-kb workspace and start escurel-server.
+    cli.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let up = cli.run_json(&["up"]);
+    assert_eq!(up["status"], "running");
+    let server_url = up["url"].as_str().expect("server url").to_owned();
+    let token = std::fs::read_to_string(cli.data_dir().join("token"))
+        .expect("read local token")
+        .trim()
+        .to_owned();
+
+    // 2. `escurel runner detect --json` exits 0 and returns a valid JSON array.
+    let detect = cli.run_json(&["runner", "detect", "--json"]);
+    assert!(
+        detect.is_array(),
+        "expected JSON array from `escurel runner detect --json`, got: {detect}"
+    );
+
+    // 3. `escurel runner up --harness echo --json` starts escurel-runner cleanly.
+    let out = Command::new(escurel_bin())
+        .args(["runner", "up", "--harness", "echo", "--json"])
+        .env("HOME", cli._root.path())
+        .env("XDG_CONFIG_HOME", &cli.config_home)
+        .env("XDG_DATA_HOME", &cli.data_home)
+        .env("ESCUREL_SERVER_BIN", &cli.server_bin)
+        .env("ESCUREL_RUNNER_BIN", &runner_bin)
+        .env_remove("ESCUREL_SERVER")
+        .env_remove("ESCUREL_TOKEN")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_SERVER_DATA_DIR")
+        .env_remove("ESCUREL_RUNNER_TOKEN")
+        .output()
+        .expect("run escurel runner up");
+    assert!(
+        out.status.success(),
+        "escurel runner up failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let runner_up: Value = serde_json::from_slice(&out.stdout).expect("runner up JSON");
+    assert_eq!(runner_up["status"], "running", "runner_up: {runner_up}");
+    assert_eq!(runner_up["default_harness"], "echo");
+    let runner_url = runner_up["url"].as_str().expect("runner url").to_owned();
+    assert!(
+        runner_url.starts_with("http://127.0.0.1:"),
+        "runner must bind loopback: {runner_url}"
+    );
+
+    // Verify runner.lock + runner.log + ledger live strictly inside OS app data.
+    let runner_lock = cli.data_dir().join("runner.lock");
+    assert!(runner_lock.is_file(), "runner.lock must exist in data_dir");
+    assert!(
+        cli.data_dir()
+            .join("workspaces/personal/runner-ledger.sqlite")
+            .exists(),
+        "runner ledger must live inside data_dir/workspaces/personal/"
+    );
+    let visible_personal = cli._root.path().join("Escurel").join("personal");
+    assert_no_internal_files_recursive(&visible_personal);
+
+    // Verify runner /healthz returns 200 OK.
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let health = http
+        .get(format!("{runner_url}/healthz"))
+        .send()
+        .await
+        .expect("GET runner /healthz");
+    assert!(health.status().is_success(), "runner /healthz failed");
+
+    // Verify `escurel runner status --json` and `escurel status --json` both surface it.
+    let rstatus = cli.run_json(&["runner", "status", "--json"]);
+    assert_eq!(rstatus["running"], true, "runner status: {rstatus}");
+    assert_eq!(rstatus["default_harness"], "echo");
+
+    let sstatus = cli.run_json(&["status", "--json"]);
+    assert_eq!(sstatus["runner"]["running"], true, "status: {sstatus}");
+    assert_eq!(sstatus["runner"]["default_harness"], "echo");
+
+    // 4. Helper for MCP tool calls against /w/personal/mcp.
+    let mcp_url = format!("{server_url}/w/personal/mcp");
+    let call_mcp = |name: &'static str, arguments: Value| {
+        let http = http.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.clone();
+        async move {
+            let resp = http
+                .post(&mcp_url)
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments },
+                }))
+                .send()
+                .await
+                .expect("MCP POST");
+            let status = resp.status();
+            let body: Value = resp.json().await.expect("MCP JSON");
+            assert!(status.is_success(), "{name} HTTP {status}: {body}");
+            assert!(body.get("error").is_none(), "{name} RPC error: {body}");
+            if let Some(sc) = body["result"].get("structuredContent") {
+                return sc.clone();
+            }
+            let text = body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("{}");
+            serde_json::from_str::<Value>(text).unwrap_or(body)
+        }
+    };
+
+    // Wait for the Solo runner to register itself via list_runtimes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut registered = false;
+    let mut last_runtimes = Value::Null;
+    while std::time::Instant::now() < deadline {
+        last_runtimes = call_mcp("list_runtimes", serde_json::json!({})).await;
+        let runtimes = last_runtimes["runtimes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !runtimes.is_empty() {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(
+        registered,
+        "Solo escurel-runner did not register in list_runtimes within 20s: {last_runtimes}"
+    );
+
+    // Capture a real event on a valid skill (`note`) and verify the runner produces an `escurel:run` event.
+    let captured = call_mcp(
+        "capture_event",
+        serde_json::json!({
+            "event_id": "solo-runner-smoke-1",
+            "source": "solo-smoke-test",
+            "mime": "text/plain",
+            "label_skill": "note",
+            "title": "Solo runner smoke test",
+            "body": "Verify Solo echo runner processes captured events.",
+        }),
+    )
+    .await;
+    assert!(
+        captured.get("event_id").is_some() || captured.to_string().contains("event"),
+        "unexpected capture_event result: {captured}"
+    );
+
+    let run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut run_event_seen = false;
+    let mut last_events = Value::Null;
+    while std::time::Instant::now() < run_deadline {
+        last_events = call_mcp(
+            "list_events",
+            serde_json::json!({ "label_skill": "escurel:run", "limit": 20 }),
+        )
+        .await;
+        if last_events["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty())
+        {
+            run_event_seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert!(
+        run_event_seen,
+        "Solo escurel-runner did not emit an escurel:run event within 25s: {last_events}"
+    );
+
+    // 5. `escurel runner down --json` stops the runner cleanly and removes runner.lock.
+    let rdown = cli.run_json(&["runner", "down", "--json"]);
+    assert_eq!(rdown["status"], "stopped", "runner down: {rdown}");
+    assert_eq!(rdown["was_running"], true);
+    assert!(!runner_lock.exists(), "runner.lock must be removed on down");
+
+    // 6. Start runner again and verify `escurel down` stops BOTH runner and server cleanly.
+    let out2 = Command::new(escurel_bin())
+        .args(["runner", "up", "--harness", "echo", "--json"])
+        .env("HOME", cli._root.path())
+        .env("XDG_CONFIG_HOME", &cli.config_home)
+        .env("XDG_DATA_HOME", &cli.data_home)
+        .env("ESCUREL_SERVER_BIN", &cli.server_bin)
+        .env("ESCUREL_RUNNER_BIN", &runner_bin)
+        .env_remove("ESCUREL_SERVER")
+        .env_remove("ESCUREL_TOKEN")
+        .env_remove("ESCUREL_CONFIG")
+        .env_remove("ESCUREL_SERVER_DATA_DIR")
+        .env_remove("ESCUREL_RUNNER_TOKEN")
+        .output()
+        .expect("restart escurel runner up");
+    assert!(out2.status.success(), "second runner up failed");
+    assert!(runner_lock.exists());
+
+    let down = cli.run_json(&["down"]);
+    assert_eq!(down["status"], "stopped");
+    assert!(
+        !runner_lock.exists(),
+        "`escurel down` must stop active Solo runner and remove runner.lock"
+    );
+    let rstatus_after = cli.run_json(&["runner", "status", "--json"]);
+    assert_eq!(rstatus_after["running"], false);
+}

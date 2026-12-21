@@ -194,6 +194,7 @@ else:
         "--timestamp",
         "libduckdb.dylib",
         "escurel-server",
+        "escurel-runner",
         "xcrun notarytool submit",
         "APPLE_SIGNING_CERT_B64",
         "APPLE_ID",
@@ -330,6 +331,7 @@ if "desktop" in jobs:
     for tok in (
         "apps/escurel-desktop",
         "escurel-server",
+        "escurel-runner",
         "packs",
         ".dmg",
         ".AppImage",
@@ -455,6 +457,7 @@ required = [
     "binary ",
     "Contents/Helpers/escurel",
     "Contents/Helpers/escurel-server",
+    "Contents/Helpers/escurel-runner",
     "~/Escurel/personal/",
     "escurel doctor",
 ]

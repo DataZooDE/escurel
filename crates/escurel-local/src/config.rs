@@ -95,6 +95,8 @@ pub struct LocalConfig {
     #[serde(default)]
     pub auth: AuthSection,
     #[serde(default)]
+    pub runner: RunnerSection,
+    #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceSection>,
     #[serde(flatten)]
     pub extra: toml::Table,
@@ -140,6 +142,24 @@ pub struct EmbeddingSection {
 pub struct AuthSection {
     #[serde(default)]
     pub local_token_file: Option<String>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+pub struct RunnerSection {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub default_harness: Option<String>,
+    #[serde(default)]
+    pub allowed_harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub listen_http: Option<String>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub workspace: Option<String>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -438,6 +458,9 @@ impl Serialize for LocalConfig {
         if !self.auth.is_empty() {
             map.serialize_entry("auth", &self.auth)?;
         }
+        if !self.runner.is_empty() {
+            map.serialize_entry("runner", &self.runner)?;
+        }
         map.serialize_entry("workspaces", &self.workspaces)?;
         emit_extra(&mut map, &self.extra, true)?;
         map.end()
@@ -447,6 +470,18 @@ impl Serialize for LocalConfig {
 impl AuthSection {
     fn is_empty(&self) -> bool {
         self.local_token_file.is_none() && self.extra.is_empty()
+    }
+}
+
+impl RunnerSection {
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.default_harness.is_none()
+            && self.allowed_harnesses.is_none()
+            && self.listen_http.is_none()
+            && self.poll_interval_secs.is_none()
+            && self.workspace.is_none()
+            && self.extra.is_empty()
     }
 }
 
@@ -488,6 +523,21 @@ impl Serialize for AuthSection {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         emit_opt(&mut map, "local_token_file", &self.local_token_file)?;
+        emit_extra(&mut map, &self.extra, false)?;
+        emit_extra(&mut map, &self.extra, true)?;
+        map.end()
+    }
+}
+
+impl Serialize for RunnerSection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        emit_opt(&mut map, "enabled", &self.enabled)?;
+        emit_opt(&mut map, "default_harness", &self.default_harness)?;
+        emit_opt(&mut map, "allowed_harnesses", &self.allowed_harnesses)?;
+        emit_opt(&mut map, "listen_http", &self.listen_http)?;
+        emit_opt(&mut map, "poll_interval_secs", &self.poll_interval_secs)?;
+        emit_opt(&mut map, "workspace", &self.workspace)?;
         emit_extra(&mut map, &self.extra, false)?;
         emit_extra(&mut map, &self.extra, true)?;
         map.end()
@@ -788,6 +838,71 @@ api_base = "http://127.0.0.1:9001"
                 .server
                 .listen_explicit,
             Some(true)
+        );
+    }
+
+    #[test]
+    fn runner_section_lossless_toml_roundtrip_preserves_unknown_keys() {
+        let raw = r#"
+[server]
+mode = "local"
+data_dir = "/tmp/escurel-data"
+listen_http = "127.0.0.1:18420"
+default_workspace = "personal"
+
+[runner]
+enabled = true
+default_harness = "claude"
+allowed_harnesses = ["claude", "codex", "echo"]
+listen_http = "127.0.0.1:18520"
+poll_interval_secs = 3
+workspace = "personal"
+custom_runner_opt = "keep-me"
+
+[runner.custom_nested]
+flag = true
+
+[workspaces.personal]
+pack = "personal-kb"
+"#;
+
+        let cfg = LocalConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.runner.enabled, Some(true));
+        assert_eq!(cfg.runner.default_harness.as_deref(), Some("claude"));
+        assert_eq!(
+            cfg.runner.allowed_harnesses,
+            Some(vec![
+                "claude".to_owned(),
+                "codex".to_owned(),
+                "echo".to_owned()
+            ])
+        );
+        assert_eq!(cfg.runner.listen_http.as_deref(), Some("127.0.0.1:18520"));
+        assert_eq!(cfg.runner.poll_interval_secs, Some(3));
+        assert_eq!(cfg.runner.workspace.as_deref(), Some("personal"));
+
+        let serialized = cfg.to_toml_pretty().unwrap();
+        let reparsed: toml::Value = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed["runner"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            reparsed["runner"]["default_harness"].as_str(),
+            Some("claude")
+        );
+        assert_eq!(
+            reparsed["runner"]["custom_runner_opt"].as_str(),
+            Some("keep-me")
+        );
+        assert_eq!(
+            reparsed["runner"]["custom_nested"]["flag"].as_bool(),
+            Some(true)
+        );
+
+        // Omitted when empty so legacy configs stay untouched.
+        let empty = LocalConfig::default();
+        let empty_toml = empty.to_toml_pretty().unwrap();
+        assert!(
+            !empty_toml.contains("[runner]"),
+            "empty RunnerSection must be omitted:\n{empty_toml}"
         );
     }
 }
