@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use escurel_desktop_lib::cli_bridge::{
-    self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedSyncFolder,
-    EnvLookup as _, GatewayTarget, ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile,
-    TargetOs, UpdateCheckResult, WorkspaceContentCounts,
+    self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedHarness,
+    DetectedSyncFolder, EnvLookup as _, GatewayTarget, ProcessEnv, RemoteGatewayMetadata,
+    RemoteGatewayProfile, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -47,6 +47,7 @@ struct AppSnapshot {
     detected_folders: Vec<DetectedSyncFolder>,
     detected_clients: Vec<DetectedClient>,
     detected_env_keys: Vec<DetectedEnvKey>,
+    detected_harnesses: Vec<DetectedHarness>,
     content_counts: WorkspaceContentCounts,
     data_dir: Option<String>,
     default_root: Option<String>,
@@ -145,6 +146,7 @@ async fn get_snapshot(
                 detected_folders,
                 detected_clients,
                 detected_env_keys,
+                detected_harnesses: Vec::new(),
                 content_counts: WorkspaceContentCounts::default(),
                 data_dir: fallback_data_dir,
                 default_root,
@@ -158,13 +160,30 @@ async fn get_snapshot(
             };
         };
 
-        let (status, error) = match cli_bridge::run_status(&bin) {
+        let (mut status, error) = match cli_bridge::run_status(&bin) {
             Ok(mut st) => {
                 cli_bridge::enrich_status_with_readyz(&mut st);
                 (Some(st), None)
             }
             Err(e) => (None, Some(e.message)),
         };
+
+        let detected_harnesses = status
+            .as_ref()
+            .and_then(|st| st.runner.as_ref())
+            .filter(|r| !r.detected_harnesses.is_empty())
+            .map(|r| r.detected_harnesses.clone())
+            .unwrap_or_else(|| cli_bridge::run_runner_detect(&bin).unwrap_or_default());
+
+        if let Some(st) = status.as_mut()
+            && st.runner.is_none()
+            && !detected_harnesses.is_empty()
+        {
+            st.runner = Some(cli_bridge::RunnerStatus {
+                detected_harnesses: detected_harnesses.clone(),
+                ..Default::default()
+            });
+        }
 
         let content_counts = status
             .as_ref()
@@ -186,6 +205,7 @@ async fn get_snapshot(
             detected_folders,
             detected_clients,
             detected_env_keys,
+            detected_harnesses,
             content_counts,
             data_dir,
             default_root,
@@ -494,6 +514,39 @@ async fn run_down_cmd() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
         cli_bridge::run_down(&bin).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn start_runner_cmd(
+    workspace: Option<String>,
+    harness: Option<String>,
+    allowed: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let exe_dir = current_exe_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        let runner_bin = cli_bridge::find_runner_binary(&ProcessEnv, exe_dir.as_deref());
+        cli_bridge::run_runner_start(
+            &bin,
+            runner_bin.as_deref(),
+            workspace.as_deref(),
+            harness.as_deref(),
+            allowed.as_deref(),
+        )
+        .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn stop_runner_cmd(force: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_runner_stop(&bin, force.unwrap_or(false)).map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
@@ -971,6 +1024,8 @@ fn main() {
             run_init_cmd,
             run_up_cmd,
             run_down_cmd,
+            start_runner_cmd,
+            stop_runner_cmd,
             run_workspace_use_cmd,
             run_workspace_add_cmd,
             run_ingest_cmd,

@@ -395,6 +395,7 @@ mod tests {
             data_dir: None,
             initialized: true,
             workspaces: Vec::new(),
+            runner: None,
         }
     }
 

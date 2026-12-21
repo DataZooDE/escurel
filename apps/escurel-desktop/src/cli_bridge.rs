@@ -46,6 +46,13 @@ impl TargetOs {
         }
     }
 
+    const fn runner_exe_name(self) -> &'static str {
+        match self {
+            Self::Windows => "escurel-runner.exe",
+            Self::MacOs | Self::Linux => "escurel-runner",
+        }
+    }
+
     const fn path_sep(self) -> char {
         match self {
             Self::Windows => ';',
@@ -133,6 +140,40 @@ pub struct WorkspaceSummary {
     pub sync_conflict_paths: Vec<String>,
 }
 
+/// Local agent harness CLI discovered on the user's machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedHarness {
+    pub name: String,
+    pub path: String,
+}
+
+/// Running and configuration status of the opt-in Solo `escurel-runner`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerStatus {
+    pub running: bool,
+    pub stale_lock: bool,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub default_harness: Option<String>,
+    #[serde(default)]
+    pub allowed_harnesses: Vec<String>,
+    #[serde(default)]
+    pub runner_id: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default)]
+    pub ledger_path: Option<String>,
+    #[serde(default)]
+    pub detected_harnesses: Vec<DetectedHarness>,
+}
+
 /// Parsed output of `escurel status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -154,6 +195,8 @@ pub struct DaemonStatus {
     pub data_dir: Option<String>,
     pub initialized: bool,
     pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(default)]
+    pub runner: Option<RunnerStatus>,
 }
 
 /// Parsed subset of `GET /w/<name>/readyz`.
@@ -405,11 +448,6 @@ pub fn default_data_dir_for(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf
     }
 }
 
-fn app_data_bin_current(os: TargetOs, env: &dyn EnvLookup) -> Option<PathBuf> {
-    let base = default_data_dir_for(os, env)?;
-    Some(base.join("bin").join("current").join(os.exe_name()))
-}
-
 /// Resolve the `escurel` CLI binary for the current OS.
 ///
 /// Priority order:
@@ -423,25 +461,23 @@ pub fn find_escurel_binary(env: &dyn EnvLookup, exe_dir: Option<&Path>) -> Optio
     find_escurel_binary_for(TargetOs::current(), env, exe_dir, |p| p.is_file())
 }
 
-/// Resolve the `escurel` CLI binary for a specific [`TargetOs`] and file predicate.
-#[must_use]
-pub fn find_escurel_binary_for(
+fn find_binary_for(
     os: TargetOs,
     env: &dyn EnvLookup,
     exe_dir: Option<&Path>,
+    override_env_var: &str,
+    exe_name: &str,
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // 1. Explicit ESCUREL_BIN override.
-    if let Some(explicit) = non_empty_env(env, "ESCUREL_BIN") {
+    // 1. Explicit env override.
+    if let Some(explicit) = non_empty_env(env, override_env_var) {
         let p = PathBuf::from(explicit);
         if is_file(&p) {
             return Some(p);
         }
     }
 
-    let exe_name = os.exe_name();
-
-    // 2. macOS app bundle Helpers directory (avoids case-insensitive Escurel/escurel collision in Contents/MacOS).
+    // 2. macOS app bundle Helpers directory (avoids case-insensitive collision in Contents/MacOS).
     // 3. Sibling binary next to escurel-desktop.
     if let Some(dir) = exe_dir {
         if os == TargetOs::MacOs
@@ -461,10 +497,11 @@ pub fn find_escurel_binary_for(
     }
 
     // 4. OS app-data cached binary.
-    if let Some(cached) = app_data_bin_current(os, env)
-        && is_file(&cached)
-    {
-        return Some(cached);
+    if let Some(base) = default_data_dir_for(os, env) {
+        let cached = base.join("bin").join("current").join(exe_name);
+        if is_file(&cached) {
+            return Some(cached);
+        }
     }
 
     // 5. PATH fallback.
@@ -482,6 +519,48 @@ pub fn find_escurel_binary_for(
     }
 
     None
+}
+
+/// Resolve the `escurel` CLI binary for a specific [`TargetOs`] and file predicate.
+#[must_use]
+pub fn find_escurel_binary_for(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    exe_dir: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    find_binary_for(os, env, exe_dir, "ESCUREL_BIN", os.exe_name(), is_file)
+}
+
+/// Resolve the `escurel-runner` sidecar binary for the current OS.
+///
+/// Priority order:
+/// 1. `ESCUREL_RUNNER_BIN` environment variable
+/// 2. Bundled macOS helper (`<app>/Contents/Helpers/escurel-runner`) when running from `<app>/Contents/MacOS`
+/// 3. Sibling binary beside `escurel-desktop` (`exe_dir`)
+/// 4. OS app-data cache (`<data_dir>/bin/current/escurel-runner[.exe]`)
+/// 5. `PATH`
+#[must_use]
+pub fn find_runner_binary(env: &dyn EnvLookup, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    find_runner_binary_for(TargetOs::current(), env, exe_dir, |p| p.is_file())
+}
+
+/// Resolve the `escurel-runner` binary for a specific [`TargetOs`] and file predicate.
+#[must_use]
+pub fn find_runner_binary_for(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    exe_dir: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    find_binary_for(
+        os,
+        env,
+        exe_dir,
+        "ESCUREL_RUNNER_BIN",
+        os.runner_exe_name(),
+        is_file,
+    )
 }
 
 fn count_conflict_value(v: &Value) -> Option<usize> {
@@ -570,6 +649,134 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
         sync_conflict_count,
         sync_conflict_paths,
     })
+}
+
+fn parse_detected_harnesses_value(v: &Value) -> Vec<DetectedHarness> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let name = obj.get("name")?.as_str()?.trim();
+            let path = obj.get("path")?.as_str()?.trim();
+            if name.is_empty() || path.is_empty() {
+                return None;
+            }
+            Some(DetectedHarness {
+                name: name.to_owned(),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn parse_runner_status_value(v: &Value) -> Option<RunnerStatus> {
+    let obj = v.as_object()?;
+    let running = obj.get("running").and_then(Value::as_bool).unwrap_or(false);
+    let stale_lock = obj
+        .get("stale_lock")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok());
+    let str_field = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+    };
+    let allowed_harnesses = obj
+        .get("allowed_harnesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let detected_harnesses = obj
+        .get("detected_harnesses")
+        .map(parse_detected_harnesses_value)
+        .unwrap_or_default();
+
+    Some(RunnerStatus {
+        running,
+        stale_lock,
+        pid,
+        url: str_field("url"),
+        workspace: str_field("workspace"),
+        default_harness: str_field("default_harness"),
+        allowed_harnesses,
+        runner_id: str_field("runner_id"),
+        started_at: str_field("started_at"),
+        log_file: str_field("log_file"),
+        ledger_path: str_field("ledger_path"),
+        detected_harnesses,
+    })
+}
+
+/// Parse JSON emitted by `escurel runner detect --json`.
+pub fn parse_runner_detect_json(raw: &str) -> Result<Vec<DetectedHarness>, CliError> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| CliError::new(format!("invalid runner detect JSON: {e}")))?;
+    if val.is_array() {
+        return Ok(parse_detected_harnesses_value(&val));
+    }
+    if let Some(arr) = val.get("detected_harnesses") {
+        return Ok(parse_detected_harnesses_value(arr));
+    }
+    Err(CliError::new(
+        "expected JSON array from `escurel runner detect --json`",
+    ))
+}
+
+/// Build CLI arguments for `escurel [--workspace <ws>] runner up --json [--harness <h>] [--allow-harness <csv>]`.
+#[must_use]
+pub fn build_runner_start_args(
+    workspace: Option<&str>,
+    harness: Option<&str>,
+    allowed: Option<&[String]>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--workspace".to_owned());
+        args.push(ws.to_owned());
+    }
+    args.push("runner".to_owned());
+    args.push("up".to_owned());
+    args.push("--json".to_owned());
+    if let Some(h) = harness.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--harness".to_owned());
+        args.push(h.to_owned());
+    }
+    if let Some(list) = allowed {
+        let cleaned: Vec<String> = list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            args.push("--allow-harness".to_owned());
+            args.push(cleaned.join(","));
+        }
+    }
+    args
+}
+
+/// Build CLI arguments for `escurel runner down --json [--force]`.
+#[must_use]
+pub fn build_runner_stop_args(force: bool) -> Vec<String> {
+    let mut args = vec!["runner".to_owned(), "down".to_owned(), "--json".to_owned()];
+    if force {
+        args.push("--force".to_owned());
+    }
+    args
 }
 
 /// Parse JSON emitted by `escurel status`.
@@ -673,6 +880,7 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         .get("version")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let runner = obj.get("runner").and_then(parse_runner_status_value);
 
     let initialized = !workspaces.is_empty() || resolved_active.is_some();
 
@@ -692,6 +900,7 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         data_dir,
         initialized,
         workspaces,
+        runner,
     })
 }
 
@@ -1455,10 +1664,18 @@ pub fn resolve_workspace_folder_for(
         .map(|raw| expand_tilde_for(raw, os, env))
 }
 
-/// Invoke `escurel` with the given arguments and return its stdout.
-pub fn run_cli(bin: &Path, args: &[String]) -> Result<String, CliError> {
-    let output = Command::new(bin)
-        .args(args)
+/// Invoke `escurel` with the given arguments and extra environment variables.
+pub fn run_cli_with_env(
+    bin: &Path,
+    args: &[String],
+    extra_env: &[(&str, &str)],
+) -> Result<String, CliError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd
         .output()
         .map_err(|e| CliError::new(format!("failed to execute {}: {e}", bin.display())))?;
 
@@ -1477,6 +1694,11 @@ pub fn run_cli(bin: &Path, args: &[String]) -> Result<String, CliError> {
     Ok(stdout)
 }
 
+/// Invoke `escurel` with the given arguments and return its stdout.
+pub fn run_cli(bin: &Path, args: &[String]) -> Result<String, CliError> {
+    run_cli_with_env(bin, args, &[])
+}
+
 fn run_cli_json_value(bin: &Path, args: &[String]) -> Result<Value, CliError> {
     let stdout = run_cli(bin, args)?;
     serde_json::from_str(&stdout).map_err(|e| {
@@ -1485,6 +1707,56 @@ fn run_cli_json_value(bin: &Path, args: &[String]) -> Result<Value, CliError> {
             args.join(" ")
         ))
     })
+}
+
+fn run_cli_json_value_with_env(
+    bin: &Path,
+    args: &[String],
+    extra_env: &[(&str, &str)],
+) -> Result<Value, CliError> {
+    let stdout = run_cli_with_env(bin, args, extra_env)?;
+    serde_json::from_str(&stdout).map_err(|e| {
+        CliError::new(format!(
+            "invalid JSON from `escurel {}`: {e}",
+            args.join(" ")
+        ))
+    })
+}
+
+/// Invoke `escurel runner detect --json`.
+pub fn run_runner_detect(bin: &Path) -> Result<Vec<DetectedHarness>, CliError> {
+    let stdout = run_cli(
+        bin,
+        &[
+            "runner".to_owned(),
+            "detect".to_owned(),
+            "--json".to_owned(),
+        ],
+    )?;
+    parse_runner_detect_json(&stdout)
+}
+
+/// Invoke `escurel [--workspace <ws>] runner up --json` (passing `ESCUREL_RUNNER_BIN` when resolved).
+pub fn run_runner_start(
+    bin: &Path,
+    runner_bin: Option<&Path>,
+    workspace: Option<&str>,
+    harness: Option<&str>,
+    allowed: Option<&[String]>,
+) -> Result<Value, CliError> {
+    let args = build_runner_start_args(workspace, harness, allowed);
+    let runner_bin_str = runner_bin.map(|p| p.to_string_lossy().into_owned());
+    let extra_env: Vec<(&str, &str)> = match runner_bin_str.as_deref() {
+        Some(path) => vec![("ESCUREL_RUNNER_BIN", path)],
+        None => Vec::new(),
+    };
+    run_cli_json_value_with_env(bin, &args, &extra_env)
+}
+
+/// Invoke `escurel runner down --json [--force]`.
+pub fn run_runner_stop(bin: &Path, force: bool) -> Result<Value, CliError> {
+    let args = build_runner_stop_args(force);
+    run_cli_json_value(bin, &args)
 }
 
 /// Invoke `escurel status` and parse the resulting [`DaemonStatus`].
@@ -2451,7 +2723,16 @@ pub fn compute_live_digest(
     events_result: Option<&Value>,
     drafts_result: Option<&Value>,
 ) -> Option<String> {
-    if events_result.is_none() && drafts_result.is_none() {
+    compute_live_digest_with_inbox(events_result, drafts_result, None)
+}
+
+/// Compute a stable FNV-1a digest over `list_events`, `list_drafts`, and `list_inbox` responses.
+pub fn compute_live_digest_with_inbox(
+    events_result: Option<&Value>,
+    drafts_result: Option<&Value>,
+    inbox_result: Option<&Value>,
+) -> Option<String> {
+    if events_result.is_none() && drafts_result.is_none() && inbox_result.is_none() {
         return None;
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2467,10 +2748,16 @@ pub fn compute_live_digest(
             hash = fnv1a_64_update(hash, &bytes);
         }
     }
+    if let Some(ib) = inbox_result {
+        hash = fnv1a_64_update(hash, b"|I:");
+        if let Ok(bytes) = serde_json::to_vec(ib) {
+            hash = fnv1a_64_update(hash, &bytes);
+        }
+    }
     Some(format!("{hash:016x}"))
 }
 
-/// Poll lightweight `list_events` + `list_drafts` digest strictly in Rust for live UI updates.
+/// Poll lightweight `list_events` + `list_drafts` + `list_inbox` digest strictly in Rust for live UI updates.
 #[must_use]
 pub fn poll_live_digest_for_target(
     data_dir: &Path,
@@ -2503,7 +2790,19 @@ pub fn poll_live_digest_for_target(
         Some(serde_json::json!({ "name": "list_drafts", "arguments": {} })),
     )
     .ok();
-    compute_live_digest(events.as_ref(), drafts.as_ref())
+    let inbox = call_mcp_for_target(
+        data_dir,
+        local_token_override,
+        target,
+        workspace,
+        "tools/call",
+        Some(serde_json::json!({
+            "name": "list_inbox",
+            "arguments": { "limit": 10 }
+        })),
+    )
+    .ok();
+    compute_live_digest_with_inbox(events.as_ref(), drafts.as_ref(), inbox.as_ref())
 }
 
 fn connect_first_loopback(
@@ -3371,6 +3670,7 @@ mod tests {
             config_path: None,
             data_dir: None,
             initialized: true,
+            runner: None,
             workspaces: vec![
                 WorkspaceSummary {
                     name: "personal".to_owned(),
@@ -3594,6 +3894,7 @@ esac
             config_path: None,
             data_dir: None,
             initialized: true,
+            runner: None,
             workspaces: vec![WorkspaceSummary {
                 name: "personal".to_owned(),
                 is_default: true,
@@ -3785,6 +4086,7 @@ esac
             config_path: None,
             data_dir: None,
             initialized: true,
+            runner: None,
             workspaces: vec![WorkspaceSummary {
                 name: "personal".to_owned(),
                 is_default: true,
@@ -3962,6 +4264,7 @@ esac
             data_dir: None,
             initialized,
             workspaces: Vec::new(),
+            runner: None,
         };
 
         let stopped = mk(true, DaemonState::Stopped);
@@ -4950,7 +5253,7 @@ echo "{\"args\":\"$*\"}"
         let (tx, rx) = std::sync::mpsc::channel::<String>();
 
         let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4986,5 +5289,226 @@ echo "{\"args\":\"$*\"}"
         assert_eq!(parsed["params"]["arguments"]["label_skill"], "escurel:run");
         assert_eq!(parsed["params"]["arguments"]["newest_first"], true);
         assert_eq!(parsed["params"]["arguments"]["limit"], 10);
+    }
+
+    #[test]
+    fn parse_status_json_parses_runner_running_stopped_and_absent() {
+        let running_raw = r#"{
+            "running": true,
+            "stale_lock": false,
+            "url": "http://127.0.0.1:18420",
+            "pid": 4201,
+            "default_workspace": "personal",
+            "workspaces": [{"name": "personal", "default": true}],
+            "runner": {
+                "running": true,
+                "stale_lock": false,
+                "pid": 4302,
+                "url": "http://127.0.0.1:18520",
+                "workspace": "personal",
+                "default_harness": "claude",
+                "allowed_harnesses": ["claude", "codex"],
+                "runner_id": "solo:workstation",
+                "started_at": "2026-12-21T10:00:00Z",
+                "log_file": "/data/escurel/runner.log",
+                "ledger_path": "/data/escurel/workspaces/personal/runner-ledger.sqlite",
+                "detected_harnesses": [
+                    {"name": "claude", "path": "/opt/homebrew/bin/claude"},
+                    {"name": "codex", "path": "/usr/local/bin/codex"}
+                ]
+            }
+        }"#;
+        let running = parse_status_json(running_raw).unwrap();
+        let runner: RunnerStatus = running.runner.expect("runner status present");
+        assert!(runner.running);
+        assert!(!runner.stale_lock);
+        assert_eq!(runner.pid, Some(4302));
+        assert_eq!(runner.url.as_deref(), Some("http://127.0.0.1:18520"));
+        assert_eq!(runner.workspace.as_deref(), Some("personal"));
+        assert_eq!(runner.default_harness.as_deref(), Some("claude"));
+        assert_eq!(runner.allowed_harnesses, vec!["claude", "codex"]);
+        assert_eq!(runner.runner_id.as_deref(), Some("solo:workstation"));
+        assert_eq!(runner.detected_harnesses.len(), 2);
+        assert_eq!(runner.detected_harnesses[0].name, "claude");
+        assert_eq!(
+            runner.detected_harnesses[0].path,
+            "/opt/homebrew/bin/claude"
+        );
+
+        let stopped_raw = r#"{
+            "running": true,
+            "stale_lock": false,
+            "default_workspace": "personal",
+            "workspaces": [{"name": "personal", "default": true}],
+            "runner": {
+                "running": false,
+                "stale_lock": true,
+                "pid": null,
+                "url": null,
+                "workspace": "personal",
+                "default_harness": null,
+                "allowed_harnesses": [],
+                "detected_harnesses": [
+                    {"name": "agy", "path": "/Users/me/.local/bin/agy"}
+                ]
+            }
+        }"#;
+        let stopped = parse_status_json(stopped_raw).unwrap();
+        let stopped_runner = stopped.runner.expect("stopped runner present");
+        assert!(!stopped_runner.running);
+        assert!(stopped_runner.stale_lock);
+        assert_eq!(stopped_runner.pid, None);
+        assert_eq!(stopped_runner.detected_harnesses.len(), 1);
+        assert_eq!(stopped_runner.detected_harnesses[0].name, "agy");
+
+        let absent_raw = r#"{
+            "running": false,
+            "stale_lock": false,
+            "workspaces": []
+        }"#;
+        let absent = parse_status_json(absent_raw).unwrap();
+        assert!(absent.runner.is_none());
+    }
+
+    #[test]
+    fn find_runner_binary_macos_prefers_helpers_then_sibling_and_override() {
+        let macos_dir = PathBuf::from("/Applications/Escurel.app/Contents/MacOS");
+        let helper = PathBuf::from("/Applications/Escurel.app/Contents/Helpers/escurel-runner");
+        let sibling = macos_dir.join("escurel-runner");
+        let override_bin = PathBuf::from("/custom/bin/escurel-runner");
+        let empty_env = |_k: &str| None;
+
+        // 1. Prefers Contents/Helpers/escurel-runner over sibling in Contents/MacOS.
+        let found_helper =
+            find_runner_binary_for(TargetOs::MacOs, &empty_env, Some(&macos_dir), |p| {
+                p == helper || p == sibling
+            });
+        assert_eq!(found_helper, Some(helper.clone()));
+
+        // 2. Falls back to sibling if Helpers binary is absent.
+        let found_sibling =
+            find_runner_binary_for(TargetOs::MacOs, &empty_env, Some(&macos_dir), |p| {
+                p == sibling
+            });
+        assert_eq!(found_sibling, Some(sibling));
+
+        // 3. Explicit ESCUREL_RUNNER_BIN overrides Helpers & sibling.
+        let override_env = |k: &str| {
+            if k == "ESCUREL_RUNNER_BIN" {
+                Some("/custom/bin/escurel-runner".to_owned())
+            } else {
+                None
+            }
+        };
+        let found_override =
+            find_runner_binary_for(TargetOs::MacOs, &override_env, Some(&macos_dir), |p| {
+                p == helper || p == override_bin
+            });
+        assert_eq!(found_override, Some(override_bin));
+    }
+
+    #[test]
+    fn build_runner_start_and_stop_args_and_detect_parser() {
+        let start_args = build_runner_start_args(
+            Some(" personal "),
+            Some("claude"),
+            Some(&["claude".to_owned(), " codex ".to_owned(), "".to_owned()]),
+        );
+        assert_eq!(
+            start_args,
+            vec![
+                "--workspace",
+                "personal",
+                "runner",
+                "up",
+                "--json",
+                "--harness",
+                "claude",
+                "--allow-harness",
+                "claude,codex",
+            ]
+        );
+
+        let minimal_start = build_runner_start_args(None, None, Some(&[]));
+        assert_eq!(minimal_start, vec!["runner", "up", "--json"]);
+
+        let stop_graceful = build_runner_stop_args(false);
+        assert_eq!(stop_graceful, vec!["runner", "down", "--json"]);
+        let stop_forced = build_runner_stop_args(true);
+        assert_eq!(stop_forced, vec!["runner", "down", "--json", "--force"]);
+
+        let detected = parse_runner_detect_json(
+            r#"[{"name":"claude","path":"/usr/local/bin/claude"},{"name":"echo","path":"/bin/echo"}]"#,
+        )
+        .unwrap();
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].name, "claude");
+        assert_eq!(detected[1].name, "echo");
+    }
+
+    #[test]
+    fn poll_live_digest_includes_list_inbox_and_changes_on_new_inbox_item() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let events = serde_json::json!({"events": []});
+        let drafts = serde_json::json!({"drafts": []});
+        let inbox_empty = serde_json::json!({"events": []});
+        let inbox_one = serde_json::json!({"events": [{"event_id": "evt_inbox_1"}]});
+
+        let d0 = compute_live_digest_with_inbox(Some(&events), Some(&drafts), Some(&inbox_empty));
+        let d1 = compute_live_digest_with_inbox(Some(&events), Some(&drafts), Some(&inbox_one));
+        assert!(d0.is_some());
+        assert_ne!(d0, d1, "digest must change when an inbox item arrives");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                tx.send(req).unwrap();
+                let body = if idx == 2 {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"events":[{"event_id":"evt_inbox_1"}]}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"events":[],"drafts":[]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "poll-inbox-test".to_owned(),
+            url: format!("http://{addr}"),
+            workspace: None,
+            token_file: None,
+        });
+        let digest = poll_live_digest_for_target(&data_dir, None, &target, None);
+        handle.join().unwrap();
+        assert!(digest.is_some());
+
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let req = rx.recv().unwrap();
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: Value = serde_json::from_str(body_str).unwrap();
+            let tool = parsed["params"]["name"].as_str().unwrap_or("").to_owned();
+            if tool == "list_inbox" {
+                assert_eq!(parsed["params"]["arguments"]["limit"], 10);
+            }
+            names.push(tool);
+        }
+        assert_eq!(names, vec!["list_events", "list_drafts", "list_inbox"]);
     }
 }

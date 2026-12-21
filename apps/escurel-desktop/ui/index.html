@@ -271,11 +271,19 @@
               <span class="sidebar-section-label">Workbench</span>
             </div>
             <nav class="nav-list" aria-label="Workbench views">
+              <button type="button" id="nav-inbox" class="nav-item hidden" data-view="inbox">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                  <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                </svg>
+                <span class="nav-label">Inbox &amp; Events</span>
+              </button>
+
               <button type="button" id="nav-runs" class="nav-item hidden" data-view="runs">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
                 </svg>
-                <span class="nav-label">Runs &amp; Threads</span>
+                <span class="nav-label">Runs &amp; Harnesses</span>
               </button>
 
               <button type="button" id="nav-chat" class="nav-item hidden" data-view="chat">
@@ -424,6 +432,26 @@
                   <div id="metric-conflicts" class="metric-value tabular is-ok">0</div>
                 </div>
               </div>
+
+              <div id="overview-runner-strip" class="runner-strip">
+                <div class="runner-strip-info">
+                  <span id="overview-runner-pill" class="pill pill-stopped">
+                    <span class="pill-dot"></span>
+                    <span id="overview-runner-pill-text">Runner Off</span>
+                  </span>
+                  <span id="overview-runner-detail" class="runner-strip-detail">
+                    Opt-in local harness runner (off by default)
+                  </span>
+                </div>
+                <div class="runner-strip-actions">
+                  <button id="overview-runner-configure-btn" type="button" class="btn btn-sm btn-ghost">
+                    Configure
+                  </button>
+                  <button id="overview-runner-toggle-btn" type="button" class="btn btn-sm">
+                    Start Runner
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div id="conflict-strip" class="conflict-card hidden">
@@ -550,13 +578,31 @@
             <div id="explore-mount" class="explore-mount hidden"></div>
           </section>
 
-          <!-- View: Runs & Threads (Full-bleed shared <escurel-runs-panel>) -->
+          <!-- View: Inbox & Events (Full-bleed shared <escurel-inbox-panel>) -->
+          <section id="view-inbox" class="view-panel view-panel-fullbleed hidden">
+            <div id="inbox-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="inbox-unavailable-desc" class="explore-empty-desc">
+                  Inbox &amp; Events needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="inbox-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="inbox-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Runs & Harnesses (Full-bleed shared <escurel-runs-panel>) -->
           <section id="view-runs" class="view-panel view-panel-fullbleed hidden">
             <div id="runs-unavailable-state" class="explore-empty-state hidden">
               <div class="explore-empty-card">
                 <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
                 <p id="runs-unavailable-desc" class="explore-empty-desc">
-                  Runs &amp; Threads needs an active local daemon or remote Team/Org gateway.
+                  Runs &amp; Harnesses needs an active local daemon or remote Team/Org gateway.
                 </p>
                 <div class="explore-empty-actions">
                   <button id="runs-start-daemon-btn" type="button" class="btn btn-primary">
@@ -952,6 +998,60 @@
                   >
                     <span class="switch-thumb"></span>
                   </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="settings-runner-card" class="pref-group">
+              <div class="pref-group-label">Local Runner (Opt-In)</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title-row">
+                      <span class="pref-row-title">Solo Harness Runner</span>
+                      <span id="runner-status-pill" class="pill pill-stopped">
+                        <span class="pill-dot"></span>
+                        <span id="runner-status-pill-text">Off</span>
+                      </span>
+                    </div>
+                    <div id="runner-status-desc" class="pref-row-desc">
+                      Runs local agent CLIs against captured events in this workspace. Stays off by default and binds strictly to loopback.
+                    </div>
+                  </div>
+                  <div class="header-btn-group">
+                    <button id="runner-toggle-btn" type="button" class="btn btn-sm btn-primary">
+                      Start Local Runner
+                    </button>
+                  </div>
+                </div>
+
+                <div class="runner-controls-body">
+                  <div class="field">
+                    <label>Detected Harness CLIs</label>
+                    <div id="runner-harnesses-list" class="runner-harness-grid"></div>
+                  </div>
+
+                  <div class="runner-config-grid">
+                    <div class="field">
+                      <label for="runner-default-harness">Default harness</label>
+                      <div class="select-wrap">
+                        <select id="runner-default-harness" class="select select-full"></select>
+                        <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label>Allowed harnesses</label>
+                      <div id="runner-allowed-list" class="runner-allow-list"></div>
+                    </div>
+                  </div>
+
+                  <p class="field-hint">
+                    State, logs, and run ledgers stay inside OS app data with owner-only permissions. Starting the runner unlocks <strong>Inbox &amp; Events</strong> and <strong>Runs &amp; Harnesses</strong> in the sidebar.
+                  </p>
+                  <div id="runner-status-feedback" class="inline-feedback-text"></div>
                 </div>
               </div>
             </div>
