@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use escurel_desktop_lib::cli_bridge::{
     self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedHarness,
-    DetectedSyncFolder, EnvLookup as _, GatewayTarget, ProcessEnv, RemoteGatewayMetadata,
-    RemoteGatewayProfile, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
+    DetectedSyncFolder, EnvLookup as _, GatewayTarget, LogTailResponse, ProcessEnv,
+    RemoteGatewayMetadata, RemoteGatewayProfile, RuntimeDetails, TargetOs, UpdateCheckResult,
+    WorkspaceContentCounts,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -867,6 +868,101 @@ async fn run_uninstall_dry_run_cmd() -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn get_runtime_details_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    workspace: Option<String>,
+) -> Result<RuntimeDetails, String> {
+    if let Some(ws) = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cli_bridge::validate_workspace_name(ws)?;
+    }
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let exe_dir = current_exe_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        let server_bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref());
+        let runner_bin = cli_bridge::find_runner_binary(&ProcessEnv, exe_dir.as_deref());
+        let status = server_bin.as_deref().and_then(|bin| {
+            let mut st = cli_bridge::run_status(bin).ok()?;
+            cli_bridge::enrich_status_with_readyz(&mut st);
+            Some(st)
+        });
+        let data_dir = status
+            .as_ref()
+            .and_then(|st| st.data_dir.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
+            .or_else(|| resolve_data_dir_from_cache(cached_dir).ok())
+            .ok_or_else(|| "cannot resolve OS app data directory".to_owned())?;
+        let mut details = cli_bridge::collect_runtime_details(
+            &data_dir,
+            status.as_ref(),
+            workspace.as_deref(),
+            server_bin.as_deref(),
+            runner_bin.as_deref(),
+        );
+        let server_running = details.processes.first().is_some_and(|p| p.running);
+        if server_running {
+            let token_override = local_token_override_path();
+            let mut errors = Vec::new();
+            match cli_bridge::call_local_mcp(
+                &data_dir,
+                token_override.as_deref(),
+                details.workspace.as_deref(),
+                "tools/list",
+                None,
+            ) {
+                Ok(val) => {
+                    if let Some(arr) = val.get("tools").and_then(Value::as_array) {
+                        details.mcp_tools = arr.clone();
+                    }
+                }
+                Err(err) => errors.push(format!("tools/list: {err}")),
+            }
+            match cli_bridge::call_local_mcp(
+                &data_dir,
+                token_override.as_deref(),
+                details.workspace.as_deref(),
+                "resources/list",
+                None,
+            ) {
+                Ok(val) => {
+                    if let Some(arr) = val.get("resources").and_then(Value::as_array) {
+                        details.mcp_resources = arr.clone();
+                    }
+                }
+                Err(err) => errors.push(format!("resources/list: {err}")),
+            }
+            if !errors.is_empty() {
+                details.mcp_error = Some(errors.join(" · "));
+            }
+        }
+        Ok(details)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn read_log_tail_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    kind: String,
+    max_lines: Option<usize>,
+) -> Result<LogTailResponse, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let token_override = local_token_override_path();
+        cli_bridge::read_plain_log_tail(&data_dir, token_override.as_deref(), &kind, max_lines)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
 fn reveal_path_cmd(app: AppHandle, path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -1037,6 +1133,8 @@ fn main() {
             pick_backup_archive_cmd,
             run_restore_cmd,
             run_uninstall_dry_run_cmd,
+            get_runtime_details_cmd,
+            read_log_tail_cmd,
             reveal_path_cmd,
             check_update_cmd,
             run_doctor_cmd,

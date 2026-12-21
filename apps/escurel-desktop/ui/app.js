@@ -19,11 +19,12 @@
     search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
     health: { title: "Backups & Health", subtitle: "Diagnostics, recovery archives, and conflict checks" },
     settings: { title: "Settings", subtitle: "Startup, local runner, storage paths, updates, and maintenance" },
+    runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and plain output logs" },
   };
 
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
 
-  const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector"]);
+  const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector", "runtime"]);
 
   const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
 
@@ -176,6 +177,17 @@
     runnerFeedback: null,
     remoteTokenFile: "",
     remoteGwStatus: null,
+    runtimeTab: "processes",
+    runtimePreviousView: "overview",
+    runtimeDetails: null,
+    runtimeError: null,
+    runtimeLoading: false,
+    runtimeToolsFilter: "",
+    runtimeLogs: { server: null, runner: null },
+    runtimeLogLoading: { server: false, runner: false },
+    runtimeLogErrors: { server: null, runner: null },
+    runtimeAutoRefresh: { server: false, runner: false },
+    runtimeLogTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -536,11 +548,307 @@
   // =========================================================
   function setView(viewId) {
     if (!VIEW_META[viewId]) return;
+    if (viewId !== "runtime") {
+      stopRuntimeLogPolling();
+    }
     state.activeView = viewId;
     state.toast = null;
     render();
+    syncRuntimeLogPolling();
     const body = $("view-body");
     if (body) body.scrollTop = 0;
+  }
+
+  function openRuntimeDetails(tab) {
+    if (state.activeView !== "runtime") {
+      state.runtimePreviousView = state.activeView || "overview";
+    }
+    if (tab) {
+      state.runtimeTab = tab;
+    }
+    setView("runtime");
+    void loadRuntimeDetails();
+    if (state.runtimeTab === "server-log") void loadRuntimeLog("server");
+    if (state.runtimeTab === "runner-log") void loadRuntimeLog("runner");
+  }
+
+  function stopRuntimeLogPolling() {
+    if (state.runtimeLogTimer != null) {
+      clearInterval(state.runtimeLogTimer);
+      state.runtimeLogTimer = null;
+    }
+  }
+
+  function syncRuntimeLogPolling() {
+    stopRuntimeLogPolling();
+    if (state.activeView !== "runtime") return;
+    let activeKind = null;
+    if (state.runtimeTab === "server-log" && state.runtimeAutoRefresh.server) {
+      activeKind = "server";
+    } else if (state.runtimeTab === "runner-log" && state.runtimeAutoRefresh.runner) {
+      activeKind = "runner";
+    }
+    if (!activeKind) return;
+    state.runtimeLogTimer = setInterval(() => {
+      if (document.hidden || state.activeView !== "runtime") {
+        stopRuntimeLogPolling();
+        return;
+      }
+      void loadRuntimeLog(activeKind, { quiet: true });
+    }, 3000);
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function buildMockRuntimeDetails(snap) {
+    const st = snap?.status;
+    const activeWs = getActiveWorkspace(snap);
+    const ws = activeWs?.name || "personal";
+    const dataDir = snap?.data_dir || st?.data_dir || "~/.local/share/escurel";
+    const baseUrl = st?.listen_url || "http://127.0.0.1:18420";
+    const running = st?.state === "running";
+    const runner = st?.runner;
+    return {
+      workspace: ws,
+      data_dir: dataDir,
+      processes: [
+        {
+          name: "escurel-server",
+          running,
+          stale_lock: st?.state === "stale",
+          pid: st?.pid || (running ? 4201 : null),
+          url: running ? baseUrl : null,
+          binary_path: snap?.binary_path || "/usr/local/bin/escurel",
+          lock_path: `${dataDir}/server.lock`,
+          log_path: `${dataDir}/server.log`,
+          embedding_provider: st?.embedding_provider || "zero",
+          default_harness: null,
+          allowed_harnesses: [],
+          workspace: ws,
+          started_at: running ? "2026-12-21T10:00:00Z" : null,
+        },
+        {
+          name: "escurel-runner",
+          running: Boolean(runner?.running),
+          stale_lock: Boolean(runner?.stale_lock),
+          pid: runner?.pid || null,
+          url: runner?.url || null,
+          binary_path: "/usr/local/bin/escurel-runner",
+          lock_path: `${dataDir}/runner.lock`,
+          log_path: runner?.log_file || `${dataDir}/runner.log`,
+          embedding_provider: null,
+          default_harness: runner?.default_harness || "claude",
+          allowed_harnesses: runner?.allowed_harnesses || ["claude", "codex"],
+          workspace: runner?.workspace || ws,
+          started_at: runner?.started_at || null,
+        },
+      ],
+      databases: [
+        {
+          workspace: null,
+          label: "config.toml",
+          path: st?.config_path || `${dataDir}/config.toml`,
+          exists: true,
+          bytes: 842,
+          kind: "config",
+        },
+        {
+          workspace: ws,
+          label: "escurel.duckdb",
+          path: `${dataDir}/workspaces/${ws}/escurel.duckdb`,
+          exists: true,
+          bytes: 4_823_040,
+          kind: "duckdb",
+        },
+        {
+          workspace: ws,
+          label: "escurel.duckdb.wal",
+          path: `${dataDir}/workspaces/${ws}/escurel.duckdb.wal`,
+          exists: true,
+          bytes: 65_536,
+          kind: "duckdb_wal",
+        },
+        {
+          workspace: ws,
+          label: "runner-ledger.sqlite",
+          path: `${dataDir}/workspaces/${ws}/runner-ledger.sqlite`,
+          exists: true,
+          bytes: 24_576,
+          kind: "sqlite",
+        },
+        {
+          workspace: ws,
+          label: "Markdown Folder",
+          path: activeWs?.sync_path || `~/Escurel/${ws}`,
+          exists: true,
+          bytes: 184_320,
+          kind: "folder",
+        },
+        {
+          workspace: null,
+          label: "server.log",
+          path: `${dataDir}/server.log`,
+          exists: true,
+          bytes: 2_048,
+          kind: "log",
+        },
+        {
+          workspace: null,
+          label: "runner.log",
+          path: `${dataDir}/runner.log`,
+          exists: Boolean(runner?.running),
+          bytes: runner?.running ? 1_024 : 0,
+          kind: "log",
+        },
+      ],
+      mcp_endpoints: [
+        { label: "Workspace MCP", url: `${baseUrl}/w/${ws}/mcp`, profile: null },
+        {
+          label: "Personal Profile MCP",
+          url: `${baseUrl}/w/${ws}/mcp?profile=personal`,
+          profile: "personal",
+        },
+      ],
+      mcp_resources: running
+        ? [
+            { name: "escurel-explorer", title: "Knowledge Explorer", uri: "ui://escurel/explorer" },
+            { name: "escurel-inbox", title: "Inbox & Events", uri: "ui://escurel/inbox" },
+            { name: "escurel-runs", title: "Runs & Harnesses", uri: "ui://escurel/runs" },
+            { name: "escurel-chat", title: "Chat", uri: "ui://escurel/chat" },
+            { name: "escurel-search", title: "Search", uri: "ui://escurel/search" },
+            { name: "escurel-drafts", title: "Draft Review", uri: "ui://escurel/drafts" },
+            { name: "escurel-graph", title: "Link Graph", uri: "ui://escurel/graph" },
+          ]
+        : [],
+      mcp_tools: running
+        ? [
+            {
+              name: "search",
+              description: "Hybrid or keyword search across workspace skills and pages.",
+              annotations: { readOnlyHint: true },
+              _meta: { scope: "agent", ui: { resourceUri: "ui://escurel/search" } },
+            },
+            {
+              name: "expand",
+              description: "Read full Markdown content and links for a page or skill.",
+              annotations: { readOnlyHint: true },
+              _meta: { scope: "agent", ui: { resourceUri: "ui://escurel/explorer" } },
+            },
+            {
+              name: "list_inbox",
+              description: "List captured events awaiting triage or runner dispatch.",
+              annotations: { readOnlyHint: true },
+              _meta: { scope: "agent", ui: { resourceUri: "ui://escurel/inbox" } },
+            },
+            {
+              name: "write_instance",
+              description: "Create or update a canonical Markdown page in the workspace.",
+              annotations: { readOnlyHint: false },
+              _meta: { scope: "agent" },
+            },
+            {
+              name: "purge_page",
+              description: "Permanently remove a page and its indexed versions.",
+              annotations: { readOnlyHint: false },
+              _meta: { scope: "admin" },
+            },
+          ]
+        : [],
+      mcp_error: null,
+    };
+  }
+
+  function buildMockLogTail(kind, snap) {
+    const dataDir = snap?.data_dir || snap?.status?.data_dir || "~/.local/share/escurel";
+    const file = kind === "runner" ? "runner.log" : "server.log";
+    if (kind === "runner" && !snap?.status?.runner?.running) {
+      return {
+        kind: "runner",
+        path: `${dataDir}/${file}`,
+        exists: false,
+        bytes: 0,
+        total_lines_returned: 0,
+        truncated: false,
+        content: "",
+      };
+    }
+    const content =
+      kind === "runner"
+        ? [
+            "2026-12-21T10:02:10Z INFO escurel_runner: runner starting workspace=personal harness=claude",
+            "2026-12-21T10:02:11Z INFO escurel_runner: listening on http://127.0.0.1:18520",
+            "2026-12-21T10:02:12Z INFO escurel_runner: registered with local server auth=Bearer [REDACTED]",
+          ].join("\n")
+        : [
+            "2026-12-21T10:00:01Z INFO escurel_server: opening workspace=personal db=escurel.duckdb",
+            "2026-12-21T10:00:02Z INFO escurel_server: retrieval_mode=fts_only embedding_provider=zero",
+            "2026-12-21T10:00:02Z INFO escurel_server: listening on http://127.0.0.1:18420",
+            "2026-12-21T10:00:05Z INFO escurel_server: POST /w/personal/mcp 200 OK (tools/list) token=[REDACTED]",
+          ].join("\n");
+    return {
+      kind,
+      path: `${dataDir}/${file}`,
+      exists: true,
+      bytes: content.length,
+      total_lines_returned: content.split("\n").length,
+      truncated: false,
+      content,
+    };
+  }
+
+  async function loadRuntimeDetails() {
+    if (state.runtimeLoading) return;
+    state.runtimeLoading = true;
+    state.runtimeError = null;
+    if (state.activeView === "runtime") renderRuntimeView(state.snapshot);
+    try {
+      const ws = getActiveWorkspace(state.snapshot)?.name || null;
+      if (hasIpc()) {
+        state.runtimeDetails = await tauriInvoke("get_runtime_details_cmd", { workspace: ws });
+      } else if (!window.__TAURI__) {
+        state.runtimeDetails = buildMockRuntimeDetails(state.snapshot);
+      } else {
+        throw new Error("Tauri IPC unavailable");
+      }
+    } catch (err) {
+      state.runtimeError = String(err);
+    } finally {
+      state.runtimeLoading = false;
+      if (state.activeView === "runtime") renderRuntimeView(state.snapshot);
+    }
+  }
+
+  async function loadRuntimeLog(kind, { quiet = false } = {}) {
+    if (kind !== "server" && kind !== "runner") return;
+    if (state.runtimeLogLoading[kind]) return;
+    state.runtimeLogLoading[kind] = true;
+    if (!quiet) {
+      state.runtimeLogErrors[kind] = null;
+      if (state.activeView === "runtime") renderRuntimeLogPanel(kind);
+    }
+    try {
+      let resp;
+      if (hasIpc()) {
+        resp = await tauriInvoke("read_log_tail_cmd", { kind, maxLines: 300 });
+      } else if (!window.__TAURI__) {
+        resp = buildMockLogTail(kind, state.snapshot);
+      } else {
+        throw new Error("Tauri IPC unavailable");
+      }
+      state.runtimeLogs[kind] = resp;
+      state.runtimeLogErrors[kind] = null;
+    } catch (err) {
+      state.runtimeLogErrors[kind] = String(err);
+    } finally {
+      state.runtimeLogLoading[kind] = false;
+      if (state.activeView === "runtime") renderRuntimeLogPanel(kind);
+    }
   }
 
   function syncEmbeddingStateFromSnapshot(snap) {
@@ -1497,6 +1805,12 @@
     const verSuffix = ver ? ` · v${ver}` : "";
     const dotEl = $("sidebar-status-dot");
     const txtEl = $("sidebar-status-text");
+    const stripEl = $("sidebar-status-strip");
+    if (stripEl) {
+      const isRuntimeActive = state.activeView === "runtime";
+      stripEl.classList.toggle("is-active", isRuntimeActive);
+      stripEl.setAttribute("aria-pressed", String(isRuntimeActive));
+    }
     if (st?.state === "running") {
       dotEl.className = "status-dot dot-running";
       txtEl.textContent = `Running${verSuffix}`;
@@ -1547,18 +1861,22 @@
     refreshBtn.classList.toggle("is-spinning", state.refreshing);
     toggleBtn.disabled = state.busy;
 
+    const isRuntimeActive = state.activeView === "runtime";
+    badge.classList.toggle("is-active", isRuntimeActive);
+    badge.setAttribute("aria-pressed", String(isRuntimeActive));
+
     if (st?.state === "running") {
-      badge.className = "pill pill-running";
+      badge.className = `pill pill-running pill-interactive${isRuntimeActive ? " is-active" : ""}`;
       badgeText.textContent = "Running";
       toggleBtn.textContent = "Stop";
       toggleBtn.className = "btn btn-sm btn-danger";
     } else if (st?.state === "stale") {
-      badge.className = "pill pill-warning";
+      badge.className = `pill pill-warning pill-interactive${isRuntimeActive ? " is-active" : ""}`;
       badgeText.textContent = "Needs restart";
       toggleBtn.textContent = "Start";
       toggleBtn.className = "btn btn-sm btn-primary";
     } else {
-      badge.className = "pill pill-stopped";
+      badge.className = `pill pill-stopped pill-interactive${isRuntimeActive ? " is-active" : ""}`;
       badgeText.textContent = "Stopped";
       toggleBtn.textContent = "Start";
       toggleBtn.className = "btn btn-sm btn-primary";
@@ -2562,6 +2880,509 @@
     }
   }
 
+  function makeCopyButton(value, idleLabel = "Copy") {
+    const btn = el("button", { type: "button", class: "btn btn-sm" }, [
+      makeIcon("copy", 12),
+      el("span", { text: idleLabel }),
+    ]);
+    btn.addEventListener("click", async () => {
+      try {
+        await copyText(String(value || ""));
+        btn.replaceChildren(makeIcon("check", 12), el("span", { text: "Copied" }));
+        setTimeout(() => {
+          btn.replaceChildren(makeIcon("copy", 12), el("span", { text: idleLabel }));
+        }, 1500);
+      } catch {
+        setToast("warning", "Could not copy automatically.");
+      }
+    });
+    return btn;
+  }
+
+  function renderRuntimeLogPanel(kind) {
+    const prefix = kind === "runner" ? "rt-runner-log" : "rt-server-log";
+    const pathEl = $(`${prefix}-path`);
+    const metaEl = $(`${prefix}-meta`);
+    const autoBtn = $(`${prefix}-auto`);
+    const copyBtn = $(`${prefix}-copy`);
+    const revealBtn = $(`${prefix}-reveal`);
+    const emptyEl = $(`${prefix}-empty`);
+    const preEl = $(`${prefix}-pre`);
+    if (!pathEl || !metaEl || !preEl || !emptyEl) return;
+
+    const log = state.runtimeLogs[kind];
+    const err = state.runtimeLogErrors[kind];
+    const loading = Boolean(state.runtimeLogLoading[kind]);
+    const autoOn = Boolean(state.runtimeAutoRefresh[kind]);
+
+    if (autoBtn) {
+      autoBtn.setAttribute("aria-pressed", String(autoOn));
+      autoBtn.classList.toggle("is-toggled", autoOn);
+      autoBtn.textContent = autoOn ? "Auto-refresh: On" : "Auto-refresh (3s)";
+    }
+
+    if (err) {
+      pathEl.textContent = log?.path || `${kind}.log`;
+      metaEl.textContent = "Error";
+      metaEl.className = "chip chip-danger";
+      emptyEl.classList.add("hidden");
+      preEl.classList.remove("hidden");
+      preEl.textContent = `Could not load ${kind}.log: ${err}`;
+      if (copyBtn) copyBtn.disabled = true;
+      if (revealBtn) revealBtn.disabled = !log?.path;
+      return;
+    }
+
+    if (!log) {
+      pathEl.textContent = `${kind}.log`;
+      metaEl.textContent = loading ? "Loading…" : "No data";
+      metaEl.className = "chip";
+      emptyEl.classList.toggle("hidden", loading);
+      preEl.classList.toggle("hidden", !loading);
+      preEl.textContent = loading ? "Loading plain log output…" : "";
+      if (copyBtn) copyBtn.disabled = true;
+      if (revealBtn) revealBtn.disabled = true;
+      return;
+    }
+
+    pathEl.textContent = log.path || `${kind}.log`;
+    pathEl.title = log.path || "";
+    if (revealBtn) revealBtn.disabled = !log.path || !log.exists;
+
+    if (!log.exists || !log.content) {
+      metaEl.textContent = log.exists ? "0 bytes" : "Not created yet";
+      metaEl.className = "chip";
+      emptyEl.classList.remove("hidden");
+      preEl.classList.add("hidden");
+      preEl.textContent = "";
+      if (copyBtn) copyBtn.disabled = true;
+      return;
+    }
+
+    const parts = [formatBytes(log.bytes), `${log.total_lines_returned} lines`];
+    if (log.truncated) parts.push("tail");
+    metaEl.textContent = parts.join(" · ");
+    metaEl.className = "chip chip-teal";
+    emptyEl.classList.add("hidden");
+    preEl.classList.remove("hidden");
+    preEl.textContent = log.content;
+    if (copyBtn) copyBtn.disabled = false;
+  }
+
+  function renderRuntimeToolsTable(details) {
+    const tbody = $("rt-tools-tbody");
+    const countEl = $("rt-tools-count");
+    if (!tbody || !countEl) return;
+    tbody.replaceChildren();
+    const allTools = Array.isArray(details?.mcp_tools) ? details.mcp_tools : [];
+    const q = state.runtimeToolsFilter.trim().toLowerCase();
+    const tools = q
+      ? allTools.filter((t) => {
+          const name = String(t?.name || "").toLowerCase();
+          const desc = String(t?.description || "").toLowerCase();
+          const scope = String(t?._meta?.scope || t?.scope || t?.role || "").toLowerCase();
+          return name.includes(q) || desc.includes(q) || scope.includes(q);
+        })
+      : allTools;
+
+    countEl.textContent = q
+      ? `${tools.length} of ${allTools.length} tools`
+      : `${allTools.length} tool${allTools.length === 1 ? "" : "s"}`;
+
+    if (!tools.length) {
+      const msg = allTools.length
+        ? `No tools matching "${state.runtimeToolsFilter}".`
+        : details?.processes?.[0]?.running
+          ? "No MCP tools reported by the server."
+          : "Start the local daemon to inspect live MCP tools.";
+      tbody.appendChild(
+        el("tr", {}, [el("td", { class: "runtime-cell-empty", colspan: 3, text: msg })])
+      );
+      return;
+    }
+
+    for (const tool of tools) {
+      const name = String(tool?.name || "—");
+      const desc = String(tool?.description || "—");
+      const rawScope = String(
+        tool?._meta?.scope || tool?.scope || tool?.annotations?.scope || tool?.role || "agent"
+      ).toLowerCase();
+      const isAdmin = rawScope === "admin";
+      const isReadOnly = tool?.annotations?.readOnlyHint === true;
+      const hasUiApp = Boolean(
+        tool?._meta?.ui?.resourceUri || tool?.meta?.ui?.resourceUri || tool?.ui?.resourceUri
+      );
+
+      const flags = [
+        el("span", {
+          class: `chip ${isAdmin ? "chip-amber" : "chip-teal"}`,
+          text: isAdmin ? "admin" : "agent",
+        }),
+      ];
+      if (isReadOnly) {
+        flags.push(el("span", { class: "chip chip-ok", text: "read-only" }));
+      }
+      if (hasUiApp) {
+        flags.push(el("span", { class: "chip chip-muted", text: "mcp-app" }));
+      }
+
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", { class: "runtime-cell-tool", text: name }),
+          el("td", {}, [el("div", { class: "runtime-cell-flags" }, flags)]),
+          el("td", { class: "runtime-cell-desc", text: desc }),
+        ])
+      );
+    }
+  }
+
+  function renderRuntimeView(snap) {
+    const details = state.runtimeDetails;
+    const refreshBtn = $("runtime-refresh-btn");
+    if (refreshBtn) refreshBtn.disabled = state.busy || state.runtimeLoading;
+
+    const subtitleEl = $("runtime-subtitle");
+    if (subtitleEl) {
+      const ws = details?.workspace || getActiveWorkspace(snap)?.name || "personal";
+      const runningCount = (details?.processes || []).filter((p) => p.running).length;
+      const procText = details
+        ? `${runningCount}/${details.processes.length} running`
+        : snap?.status?.state === "running"
+          ? "Daemon running"
+          : "Daemon stopped";
+      subtitleEl.textContent = `${ws} · ${procText}`;
+    }
+
+    const errBanner = $("rt-error-banner");
+    const errText = $("rt-error-text");
+    if (errBanner && errText) {
+      errBanner.classList.toggle("hidden", !state.runtimeError);
+      errText.textContent = state.runtimeError || "";
+    }
+
+    // Active tab & panels
+    const tabMap = {
+      processes: "rt-panel-processes",
+      mcp: "rt-panel-mcp",
+      "server-log": "rt-panel-server-log",
+      "runner-log": "rt-panel-runner-log",
+    };
+    for (const [tabId, panelId] of Object.entries(tabMap)) {
+      const tabBtn = $(`rt-tab-${tabId}`);
+      const panel = $(panelId);
+      const active = state.runtimeTab === tabId;
+      if (tabBtn) {
+        tabBtn.classList.toggle("active", active);
+        tabBtn.setAttribute("aria-selected", String(active));
+      }
+      if (panel) panel.classList.toggle("hidden", !active);
+    }
+
+    const mcpCountBadge = $("rt-tab-mcp-count");
+    if (mcpCountBadge) {
+      const total =
+        (details?.mcp_tools?.length || 0) + (details?.mcp_resources?.length || 0);
+      mcpCountBadge.textContent = String(total);
+    }
+
+    // Tab 1: Processes
+    const procGrid = $("rt-processes-grid");
+    if (procGrid) {
+      procGrid.replaceChildren();
+      const procs = details?.processes || [];
+      if (!procs.length) {
+        procGrid.appendChild(
+          el("div", {
+            class: "panel-card runtime-card",
+            text: state.runtimeLoading ? "Loading process details…" : "No process metadata available.",
+          })
+        );
+      } else {
+        for (const p of procs) {
+          const isServer = p.name === "escurel-server";
+          const pillClass = p.running
+            ? "pill pill-running"
+            : p.stale_lock
+              ? "pill pill-warning"
+              : "pill pill-stopped";
+          const pillLabel = p.running ? "Running" : p.stale_lock ? "Stale lock" : "Stopped";
+
+          const actions = [];
+          if (isServer) {
+            if (p.running) {
+              actions.push(
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm",
+                  text: "Restart",
+                  disabled: state.busy,
+                  onClick: async () => {
+                    const res = await runAction("Restart daemon", async () => {
+                      await tauriInvoke("run_down_cmd");
+                      return tauriInvoke("run_up_cmd");
+                    });
+                    if (res) {
+                      setToast("success", "Daemon restarted.");
+                      void loadRuntimeDetails();
+                    }
+                  },
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm btn-danger",
+                  text: "Stop",
+                  disabled: state.busy,
+                  onClick: async () => {
+                    const res = await runAction("Stop daemon", () => tauriInvoke("run_down_cmd"));
+                    if (res) {
+                      setToast("success", "Daemon stopped.");
+                      void loadRuntimeDetails();
+                    }
+                  },
+                })
+              );
+            } else {
+              actions.push(
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm btn-primary",
+                  text: "Start",
+                  disabled: state.busy,
+                  onClick: async () => {
+                    const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
+                    if (res) {
+                      setToast("success", "Daemon started.");
+                      void loadRuntimeDetails();
+                    }
+                  },
+                })
+              );
+            }
+          } else {
+            actions.push(
+              el("button", {
+                type: "button",
+                class: p.running ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary",
+                text: p.running ? "Stop" : "Start",
+                disabled: state.busy || (!p.running && !snap?.status?.running),
+                onClick: async () => {
+                  await toggleLocalRunner();
+                  void loadRuntimeDetails();
+                },
+              })
+            );
+          }
+
+          const kvItems = [
+            el("div", { class: "runtime-kv" }, [
+              el("div", { class: "runtime-kv-label", text: "PID" }),
+              el("div", { class: "runtime-kv-val tabular", text: p.pid ? String(p.pid) : "—" }),
+            ]),
+            el("div", { class: "runtime-kv" }, [
+              el("div", { class: "runtime-kv-label", text: "URL" }),
+              el("div", { class: "runtime-kv-val", title: p.url || "", text: p.url || "—" }),
+            ]),
+          ];
+          if (isServer) {
+            kvItems.push(
+              el("div", { class: "runtime-kv" }, [
+                el("div", { class: "runtime-kv-label", text: "Embedding" }),
+                el("div", { class: "runtime-kv-val", text: p.embedding_provider || "zero" }),
+              ]),
+              el("div", { class: "runtime-kv" }, [
+                el("div", { class: "runtime-kv-label", text: "Workspace" }),
+                el("div", { class: "runtime-kv-val", text: p.workspace || "—" }),
+              ])
+            );
+          } else {
+            const allowed = Array.isArray(p.allowed_harnesses) ? p.allowed_harnesses : [];
+            kvItems.push(
+              el("div", { class: "runtime-kv" }, [
+                el("div", { class: "runtime-kv-label", text: "Default Harness" }),
+                el("div", { class: "runtime-kv-val", text: p.default_harness || "—" }),
+              ]),
+              el("div", { class: "runtime-kv" }, [
+                el("div", { class: "runtime-kv-label", text: "Allowed Harnesses" }),
+                el(
+                  "div",
+                  { class: "runtime-kv-pills" },
+                  allowed.length
+                    ? allowed.map((h) => el("span", { class: "chip", text: h }))
+                    : [el("span", { class: "runtime-kv-val", text: "—" })]
+                ),
+              ])
+            );
+          }
+          kvItems.push(
+            el("div", { class: "runtime-kv runtime-kv-wide" }, [
+              el("div", { class: "runtime-kv-label", text: "Binary" }),
+              el("div", {
+                class: "runtime-kv-val",
+                title: p.binary_path || "",
+                text: p.binary_path || "Not found",
+              }),
+            ]),
+            el("div", { class: "runtime-kv runtime-kv-wide" }, [
+              el("div", { class: "runtime-kv-label", text: "Lock File" }),
+              el("div", {
+                class: "runtime-kv-val",
+                title: p.lock_path || "",
+                text: p.lock_path || "—",
+              }),
+            ])
+          );
+
+          procGrid.appendChild(
+            el("div", { class: "runtime-proc-card" }, [
+              el("div", { class: "runtime-proc-head" }, [
+                el("div", { class: "runtime-proc-title-group" }, [
+                  el("h3", { class: "runtime-proc-name", text: p.name }),
+                  el("span", { class: pillClass }, [
+                    el("span", { class: "pill-dot" }),
+                    el("span", { text: pillLabel }),
+                  ]),
+                ]),
+                el("div", { class: "runtime-proc-actions" }, actions),
+              ]),
+              el("div", { class: "runtime-kv-grid" }, kvItems),
+            ])
+          );
+        }
+      }
+    }
+
+    // Tab 1: Databases & Storage table
+    const dbTbody = $("rt-databases-tbody");
+    const dbCount = $("rt-db-count");
+    if (dbTbody && dbCount) {
+      dbTbody.replaceChildren();
+      const dbs = details?.databases || [];
+      dbCount.textContent = `${dbs.length} item${dbs.length === 1 ? "" : "s"}`;
+      if (!dbs.length) {
+        dbTbody.appendChild(
+          el("tr", {}, [
+            el("td", {
+              class: "runtime-cell-empty",
+              colspan: 5,
+              text: state.runtimeLoading ? "Loading storage metadata…" : "No storage entries found.",
+            }),
+          ])
+        );
+      } else {
+        for (const entry of dbs) {
+          const kindClass =
+            entry.kind === "duckdb" || entry.kind === "sqlite"
+              ? "chip chip-teal"
+              : entry.kind === "duckdb_wal"
+                ? "chip chip-amber"
+                : "chip";
+          dbTbody.appendChild(
+            el("tr", {}, [
+              el("td", {}, [
+                el("div", { class: "runtime-cell-item" }, [
+                  el("span", { text: entry.label }),
+                  el("span", { class: kindClass, text: entry.kind }),
+                ]),
+              ]),
+              el("td", { text: entry.workspace || "global" }),
+              el("td", {}, [
+                el("div", {
+                  class: "runtime-cell-path",
+                  title: entry.path || "",
+                  text: entry.path || "—",
+                }),
+              ]),
+              el("td", {
+                class: "runtime-col-num",
+                text: entry.exists ? formatBytes(entry.bytes) : "Missing",
+              }),
+              el("td", { class: "runtime-col-action" }, [
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm",
+                  text: "Reveal",
+                  disabled: !entry.path || !entry.exists,
+                  onClick: () => revealPath(entry.path),
+                }),
+              ]),
+            ])
+          );
+        }
+      }
+    }
+
+    // Tab 2: MCP Error, Endpoints, Apps, Tools
+    const mcpErrEl = $("rt-mcp-error");
+    if (mcpErrEl) {
+      const msg = details?.mcp_error || "";
+      mcpErrEl.classList.toggle("hidden", !msg);
+      mcpErrEl.textContent = msg;
+    }
+
+    const epList = $("rt-endpoints-list");
+    const epCount = $("rt-endpoints-count");
+    if (epList && epCount) {
+      epList.replaceChildren();
+      const eps = details?.mcp_endpoints || [];
+      epCount.textContent = String(eps.length);
+      if (!eps.length) {
+        epList.appendChild(
+          el("div", { class: "runtime-cell-empty", text: "No MCP endpoints configured yet." })
+        );
+      } else {
+        for (const ep of eps) {
+          epList.appendChild(
+            el("div", { class: "runtime-endpoint-row" }, [
+              el("div", { class: "runtime-endpoint-meta" }, [
+                el("span", { class: "runtime-endpoint-label", text: ep.label }),
+                el("span", {
+                  class: "runtime-endpoint-url",
+                  title: ep.url,
+                  text: ep.url,
+                }),
+              ]),
+              makeCopyButton(ep.url, "Copy"),
+            ])
+          );
+        }
+      }
+    }
+
+    const appsEl = $("rt-apps-pills");
+    const appsCount = $("rt-apps-count");
+    if (appsEl && appsCount) {
+      appsEl.replaceChildren();
+      const resources = Array.isArray(details?.mcp_resources) ? details.mcp_resources : [];
+      const uiApps = resources.filter((r) => String(r?.uri || "").startsWith("ui://"));
+      appsCount.textContent = `${uiApps.length} app${uiApps.length === 1 ? "" : "s"}`;
+      if (!uiApps.length) {
+        appsEl.appendChild(
+          el("span", {
+            class: "inline-feedback-text",
+            text: details?.processes?.[0]?.running
+              ? "No ui:// MCP App resources returned."
+              : "Start the local daemon to inspect live MCP Apps.",
+          })
+        );
+      } else {
+        for (const appRes of uiApps) {
+          appsEl.appendChild(
+            el("span", { class: "runtime-app-pill", title: String(appRes.uri || "") }, [
+              el("span", { text: String(appRes.title || appRes.name || "App") }),
+              el("span", { class: "runtime-app-uri", text: String(appRes.uri || "") }),
+            ])
+          );
+        }
+      }
+    }
+
+    renderRuntimeToolsTable(details);
+
+    // Tabs 3 & 4: Plain output logs
+    renderRuntimeLogPanel("server");
+    renderRuntimeLogPanel("runner");
+  }
+
   function populateAddWorkspaceFolders(snap) {
     const sel = $("add-ws-folder-select");
     const prev = sel.value;
@@ -2666,6 +3487,7 @@
     if (state.activeView === "search") renderSearchView(snap);
     if (state.activeView === "health") renderHealthView(snap);
     if (state.activeView === "settings") renderSettingsView(snap);
+    if (state.activeView === "runtime") renderRuntimeView(snap);
 
     renderAddWorkspaceModal(snap);
   }
@@ -2704,6 +3526,66 @@
     // Sidebar navigation
     for (const viewId of Object.keys(VIEW_META)) {
       $(`nav-${viewId}`)?.addEventListener("click", () => setView(viewId));
+    }
+
+    // Status pill & sidebar footer open Runtime Details
+    $("status-badge")?.addEventListener("click", () => openRuntimeDetails());
+    $("sidebar-status-strip")?.addEventListener("click", () => openRuntimeDetails());
+
+    // Runtime Details controls
+    $("runtime-back-btn")?.addEventListener("click", () => {
+      setView(state.runtimePreviousView || "overview");
+    });
+    $("runtime-refresh-btn")?.addEventListener("click", () => {
+      void loadRuntimeDetails();
+      if (state.runtimeTab === "server-log") void loadRuntimeLog("server");
+      if (state.runtimeTab === "runner-log") void loadRuntimeLog("runner");
+    });
+    for (const btn of document.querySelectorAll("[data-rt-tab]")) {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.dataset.rtTab;
+        if (!nextTab) return;
+        state.runtimeTab = nextTab;
+        renderRuntimeView(state.snapshot);
+        syncRuntimeLogPolling();
+        if (nextTab === "server-log") void loadRuntimeLog("server");
+        if (nextTab === "runner-log") void loadRuntimeLog("runner");
+      });
+    }
+    $("rt-tools-search")?.addEventListener("input", (e) => {
+      state.runtimeToolsFilter = String(e.target.value || "");
+      renderRuntimeToolsTable(state.runtimeDetails);
+    });
+    for (const kind of ["server", "runner"]) {
+      const prefix = kind === "runner" ? "rt-runner-log" : "rt-server-log";
+      $(`${prefix}-refresh`)?.addEventListener("click", () => {
+        void loadRuntimeLog(kind);
+      });
+      $(`${prefix}-auto`)?.addEventListener("click", () => {
+        state.runtimeAutoRefresh[kind] = !state.runtimeAutoRefresh[kind];
+        renderRuntimeLogPanel(kind);
+        syncRuntimeLogPolling();
+      });
+      $(`${prefix}-copy`)?.addEventListener("click", async () => {
+        const content = state.runtimeLogs[kind]?.content;
+        if (!content) return;
+        const btn = $(`${prefix}-copy`);
+        try {
+          await copyText(content);
+          if (btn) {
+            btn.textContent = "Copied";
+            setTimeout(() => {
+              btn.textContent = "Copy";
+            }, 1500);
+          }
+        } catch {
+          setToast("warning", "Could not copy log output.");
+        }
+      });
+      $(`${prefix}-reveal`)?.addEventListener("click", () => {
+        const p = state.runtimeLogs[kind]?.path;
+        if (p) revealPath(p);
+      });
     }
 
     $("sidebar-add-ws-btn").addEventListener("click", openAddWorkspaceModal);
@@ -3263,6 +4145,8 @@
         } else if (state.pendingRestorePath) {
           state.pendingRestorePath = null;
           renderHealthView(state.snapshot);
+        } else if (state.activeView === "runtime") {
+          setView(state.runtimePreviousView || "overview");
         }
         return;
       }

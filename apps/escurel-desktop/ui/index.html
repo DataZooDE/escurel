@@ -332,10 +332,16 @@
             <span class="nav-label">Settings</span>
             <span class="nav-kbd" aria-hidden="true">,</span>
           </button>
-          <div id="sidebar-status-strip" class="sidebar-status-strip">
+          <button
+            type="button"
+            id="sidebar-status-strip"
+            class="sidebar-status-strip"
+            title="Inspect running processes, databases, MCP tools, and logs"
+            aria-label="Inspect running processes, databases, MCP tools, and logs"
+          >
             <span id="sidebar-status-dot" class="status-dot dot-stopped"></span>
             <span id="sidebar-status-text">Stopped</span>
-          </div>
+          </button>
         </div>
       </aside>
 
@@ -347,10 +353,16 @@
             <p id="topbar-subtitle" class="topbar-subtitle">—</p>
           </div>
           <div class="topbar-actions">
-            <span id="status-badge" class="pill pill-stopped">
+            <button
+              type="button"
+              id="status-badge"
+              class="pill pill-stopped pill-interactive"
+              title="Inspect running processes, databases, MCP tools, and logs"
+              aria-label="Inspect running processes, databases, MCP tools, and logs"
+            >
               <span class="pill-dot"></span>
               <span id="status-badge-text">Loading</span>
-            </span>
+            </button>
             <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary">
               Start
             </button>
@@ -1162,6 +1174,191 @@
                     <ul id="uninstall-removed-list" class="uninstall-list"></ul>
                   </div>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- View 7: Runtime Details & Plain Output Logs (Full-bleed) -->
+          <section id="view-runtime" class="view-panel view-panel-fullbleed runtime-view hidden" aria-label="Runtime Details">
+            <div class="runtime-header">
+              <div class="runtime-header-left">
+                <button id="runtime-back-btn" type="button" class="btn btn-sm btn-ghost">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6" />
+                  </svg>
+                  <span>Back</span>
+                </button>
+                <div class="runtime-heading">
+                  <h2 class="runtime-title">Runtime Details</h2>
+                  <p id="runtime-subtitle" class="runtime-subtitle">Inspecting local runtime…</p>
+                </div>
+              </div>
+              <div class="runtime-header-right">
+                <button id="runtime-refresh-btn" type="button" class="btn btn-sm">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <path d="M21 3v6h-6" />
+                  </svg>
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="runtime-tabs" role="tablist" aria-label="Runtime Inspector sections">
+              <button type="button" id="rt-tab-processes" class="runtime-tab active" role="tab" aria-selected="true" aria-controls="rt-panel-processes" data-rt-tab="processes">
+                <span>Processes &amp; Databases</span>
+              </button>
+              <button type="button" id="rt-tab-mcp" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-mcp" data-rt-tab="mcp">
+                <span>MCP Tools &amp; Apps</span>
+                <span id="rt-tab-mcp-count" class="runtime-tab-badge">0</span>
+              </button>
+              <button type="button" id="rt-tab-server-log" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-server-log" data-rt-tab="server-log">
+                <span>Server Log</span>
+              </button>
+              <button type="button" id="rt-tab-runner-log" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-runner-log" data-rt-tab="runner-log">
+                <span>Runner Log</span>
+              </button>
+            </div>
+
+            <div class="runtime-body">
+              <div id="rt-error-banner" class="conflict-card hidden">
+                <div class="conflict-card-header">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                    <path d="M12 9v4" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                  <span id="rt-error-text"></span>
+                </div>
+              </div>
+
+              <!-- Tab 1: Processes & Databases -->
+              <div id="rt-panel-processes" class="runtime-tab-panel" role="tabpanel" aria-labelledby="rt-tab-processes">
+                <div id="rt-processes-grid" class="runtime-process-grid"></div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">Databases &amp; Storage</h3>
+                      <span id="rt-db-count" class="chip">0 items</span>
+                    </div>
+                  </div>
+                  <div class="runtime-table-wrap">
+                    <table class="runtime-table">
+                      <thead>
+                        <tr>
+                          <th>Item</th>
+                          <th>Workspace</th>
+                          <th>Path</th>
+                          <th class="runtime-col-num">Size</th>
+                          <th class="runtime-col-action">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody id="rt-databases-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: MCP Tools & Apps -->
+              <div id="rt-panel-mcp" class="runtime-tab-panel hidden" role="tabpanel" aria-labelledby="rt-tab-mcp">
+                <div id="rt-mcp-error" class="inline-feedback is-err hidden"></div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">Active MCP Endpoints</h3>
+                      <span id="rt-endpoints-count" class="chip">0</span>
+                    </div>
+                  </div>
+                  <div id="rt-endpoints-list" class="runtime-endpoint-list"></div>
+                </div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">MCP Apps (ui://)</h3>
+                      <span id="rt-apps-count" class="chip chip-teal">0 apps</span>
+                    </div>
+                  </div>
+                  <div id="rt-apps-pills" class="runtime-app-pills"></div>
+                </div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header runtime-tools-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">MCP Tools</h3>
+                      <span id="rt-tools-count" class="chip">0 tools</span>
+                    </div>
+                    <div class="runtime-search-wrap">
+                      <input
+                        id="rt-tools-search"
+                        type="search"
+                        class="input runtime-search-input"
+                        placeholder="Filter tools by name or description…"
+                        aria-label="Filter MCP tools"
+                      />
+                    </div>
+                  </div>
+                  <div class="runtime-table-wrap">
+                    <table class="runtime-table">
+                      <thead>
+                        <tr>
+                          <th>Tool</th>
+                          <th>Scopes &amp; Flags</th>
+                          <th>Description</th>
+                        </tr>
+                      </thead>
+                      <tbody id="rt-tools-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Server Log -->
+              <div id="rt-panel-server-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-server-log">
+                <div class="runtime-log-toolbar">
+                  <div class="runtime-log-info">
+                    <span id="rt-server-log-path" class="runtime-log-path">—</span>
+                    <span id="rt-server-log-meta" class="chip">No data</span>
+                  </div>
+                  <div class="runtime-log-actions">
+                    <button id="rt-server-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                    <button id="rt-server-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                      Auto-refresh (3s)
+                    </button>
+                    <button id="rt-server-log-copy" type="button" class="btn btn-sm">Copy</button>
+                    <button id="rt-server-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                  </div>
+                </div>
+                <div id="rt-server-log-empty" class="runtime-log-empty hidden">
+                  <div class="runtime-log-empty-title">No server log output yet</div>
+                  <div class="runtime-log-empty-desc">Start the local daemon to begin recording <code>server.log</code>.</div>
+                </div>
+                <pre id="rt-server-log-pre" class="runtime-log-pre"></pre>
+              </div>
+
+              <!-- Tab 4: Runner Log -->
+              <div id="rt-panel-runner-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-runner-log">
+                <div class="runtime-log-toolbar">
+                  <div class="runtime-log-info">
+                    <span id="rt-runner-log-path" class="runtime-log-path">—</span>
+                    <span id="rt-runner-log-meta" class="chip">No data</span>
+                  </div>
+                  <div class="runtime-log-actions">
+                    <button id="rt-runner-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                    <button id="rt-runner-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                      Auto-refresh (3s)
+                    </button>
+                    <button id="rt-runner-log-copy" type="button" class="btn btn-sm">Copy</button>
+                    <button id="rt-runner-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                  </div>
+                </div>
+                <div id="rt-runner-log-empty" class="runtime-log-empty hidden">
+                  <div class="runtime-log-empty-title">No runner log output yet</div>
+                  <div class="runtime-log-empty-desc">The optional Solo harness runner is off or has not written <code>runner.log</code> yet.</div>
+                </div>
+                <pre id="rt-runner-log-pre" class="runtime-log-pre"></pre>
               </div>
             </div>
           </section>
