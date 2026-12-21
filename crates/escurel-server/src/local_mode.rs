@@ -966,6 +966,7 @@ pub(crate) async fn serve_local(
     let mut built_states = BTreeMap::new();
     for (name, ws_cfg) in &config.workspaces {
         let mut state = build_app_state(ws_cfg, Arc::clone(&metrics_registry)).await?;
+        state.local_mode = true;
         state.local_token = config.local_token.clone();
         if let Some(peer_cfg) = peer_sync_map.get(name) {
             state.peer_mirror = Some(Arc::clone(&peer_cfg.peer_mirror));

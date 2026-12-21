@@ -655,6 +655,9 @@ pub(crate) struct AppState {
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
     /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
     pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
+    /// `true` when serving in `ServerMode::Local` (`ESCUREL_MODE=local`, Solo Local Mode).
+    /// Controls hiding and refusing cloud/multi-tenant-only MCP tools.
+    pub(crate) local_mode: bool,
     /// The gateway's signing identity for `mint_agent_token` (P2-6).
     pub(crate) signer: Option<Arc<escurel_auth::Signer>>,
     /// `mint_user_token`'s template and group directories (#830).
@@ -871,6 +874,7 @@ pub(crate) async fn build_app_state(
         peer_sync_status: None,
         verifier: config.verifier.clone(),
         local_token: None,
+        local_mode: false,
         signer: config.signer.clone(),
         bridge_mint,
         quota: config.quota.clone(),

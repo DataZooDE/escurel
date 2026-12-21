@@ -1250,3 +1250,240 @@ fn tool_profile_ord_and_parsing_invariants() {
     assert!(ToolProfile::parse("   ").is_err());
     assert!(ToolProfile::parse("unknown").is_err());
 }
+
+const EXPECTED_LOCAL_EXCLUDED_TOOLS: &[&str] = &[
+    // Multi-tenant control plane
+    "tenant_create",
+    "tenant_list",
+    "tenant_get",
+    "tenant_update",
+    "tenant_delete",
+    "tenant_export",
+    "tenant_import",
+    // Cloud OIDC / chat-bridge / external agent tokens
+    "mint_agent_token",
+    "mint_user_token",
+    "issue_agent_token",
+    "revoke_agent_tokens",
+    // Cloud RBAC group membership directory
+    "add_group_member",
+    "remove_group_member",
+    "list_group_members",
+    // Cloud quota / webhook / DuckLake / operator-only admin tools
+    "admin_quota",
+    "admin_audit",
+    "admin_webhook_deliveries",
+    "admin_index_query",
+    "admin_delete_chat_history",
+    "admin_purge_events",
+    "admin_list_lanes",
+    "admin_lane_keys",
+    "admin_lane_blob",
+    "publish_snapshot",
+    // Owned remote store mirror
+    "store_status",
+    "store_sync",
+    "store_seed",
+    "store_resume",
+    "store_restore_page",
+    "store_adopt",
+    "store_take_over",
+    "store_original_ack",
+    "store_detach",
+    "file_store_proposal",
+];
+
+fn spawn_local_server_for_mcp() -> (tempfile::TempDir, std::process::Child, String, String) {
+    use assert_cmd::cargo::CommandCargoExt as _;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let token_path = root.path().join("token");
+    let token_value = "solo-local-tools-test-token";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::cargo_bin("escurel-server")
+        .expect("locate escurel-server")
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn escurel-server --local");
+
+    let stdout = child.stdout.take().expect("child stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read child stdout");
+        assert!(
+            n != 0,
+            "escurel-server exited before printing its listen address"
+        );
+        if let Some(rest) = line.trim().strip_prefix("escurel-server listening http=") {
+            break rest.to_owned();
+        }
+    };
+    let mcp_url = format!("http://{addr}/w/personal/mcp");
+    (root, child, mcp_url, token_value.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mode_excludes_cloud_tools_on_list_and_call_while_server_mode_keeps_all() {
+    // 1. Default server mode keeps the full cloud + local tool surface unchanged.
+    let cloud = EscurelProcess::spawn(Opts {
+        auth: AuthMode::Disabled,
+        ..Default::default()
+    })
+    .await;
+    let cloud_list = tools_list(&cloud.mcp_url(), None, None).await;
+    let cloud_names: std::collections::HashSet<String> =
+        tool_names(&cloud_list).into_iter().collect();
+    for name in EXPECTED_LOCAL_EXCLUDED_TOOLS {
+        assert!(
+            cloud_names.contains(*name),
+            "default ServerMode::Server must still expose `{name}`"
+        );
+    }
+    cloud.shutdown().await;
+
+    // 2. Local mode (`escurel-server --local`) omits all excluded cloud/multi-tenant tools.
+    let (_root, mut child, local_url, token) = spawn_local_server_for_mcp();
+    let local_list = tools_list(&local_url, Some(&token), None).await;
+    let local_names: std::collections::HashSet<String> =
+        tool_names(&local_list).into_iter().collect();
+
+    assert!(
+        local_names.len() < cloud_names.len(),
+        "local mode tool count ({}) must be strictly smaller than server mode ({})",
+        local_names.len(),
+        cloud_names.len()
+    );
+    assert_eq!(
+        local_names.len(),
+        cloud_names.len() - EXPECTED_LOCAL_EXCLUDED_TOOLS.len(),
+        "local mode should remove exactly the {} excluded tools (cloud={}, local={})",
+        EXPECTED_LOCAL_EXCLUDED_TOOLS.len(),
+        cloud_names.len(),
+        local_names.len()
+    );
+    for excluded in EXPECTED_LOCAL_EXCLUDED_TOOLS {
+        assert!(
+            !local_names.contains(*excluded),
+            "local mode tools/list must omit cloud-only tool `{excluded}`"
+        );
+    }
+
+    // Essential Solo, Knowledge, Drafts, Packs, and Runner tools MUST remain.
+    for required in PERSONAL_TOOLS
+        .iter()
+        .chain(KNOWLEDGE_EXTRA_TOOLS.iter())
+        .chain(
+            [
+                "whoami",
+                "list_drafts",
+                "get_draft",
+                "create_draft",
+                "promote_draft",
+                "discard_draft",
+                "list_inbox",
+                "assign_event",
+                "list_lineage",
+                "get_run_tool_calls",
+                "list_runtimes",
+                "claim_event",
+                "renew_claim",
+                "mint_run_token",
+                "report_runner_status",
+                "report_progress",
+                "put_run_transcript",
+                "list_packs",
+                "provenance_report",
+                "move_page",
+                "list_messages",
+                "append_message",
+            ]
+            .iter(),
+        )
+    {
+        assert!(
+            local_names.contains(*required),
+            "local mode must retain required Solo/runner tool `{required}`"
+        );
+    }
+
+    // 3. tools/call on excluded tools (including courtesy aliases) is refused cleanly.
+    for blocked in [
+        "tenant_create",
+        "create_tenant",
+        "tenant_list",
+        "list_tenants",
+        "mint_user_token",
+        "mint_agent_token",
+        "admin_quota",
+        "admin_webhook_deliveries",
+        "admin_audit",
+        "admin_delete_chat_history",
+        "store_status",
+        "file_store_proposal",
+    ] {
+        let resp = tools_call(&local_url, Some(&token), None, blocked, json!({})).await;
+        assert_eq!(
+            resp["error"]["code"].as_i64(),
+            Some(-32001),
+            "local mode tools/call `{blocked}` must be refused with -32001: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["data"]["code"], "local_mode_restricted",
+            "local mode tools/call `{blocked}` must return local_mode_restricted: {resp}"
+        );
+    }
+
+    // 4. ?profile=personal in local mode remains 10 tools, strictly < 8,192 bytes.
+    let personal_url = format!("{local_url}?profile=personal");
+    let personal_list = tools_list(&personal_url, Some(&token), None).await;
+    let personal_names = tool_names(&personal_list);
+    assert_eq!(personal_names.len(), 10);
+    let personal_bytes = serde_json::to_vec(&personal_list).unwrap().len();
+    assert!(
+        personal_bytes < 8 * 1024,
+        "local mode ?profile=personal must stay < 8192 bytes, got {personal_bytes}"
+    );
+
+    // Clean shutdown.
+    let _ = reqwest::Client::new()
+        .post(local_url.replace("/w/personal/mcp", "/shutdown"))
+        .bearer_auth(&token)
+        .send()
+        .await;
+    let _ = child.wait();
+}

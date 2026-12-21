@@ -34,6 +34,69 @@ pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
     "query_instance",
 ];
 
+/// Cloud, multi-tenant, OIDC-bridge, owned remote-store-mirror, and
+/// operator-only admin tools hidden and refused when `ServerMode::Local`
+/// (`ESCUREL_MODE=local`, Solo Local Mode) is active.
+///
+/// Solo Local Mode keeps all 10 [`PERSONAL_PROFILE_TOOLS`], all 5
+/// [`KNOWLEDGE_EXTRA_TOOLS`], drafts/changesets/branches, Solo runner and
+/// workbench tools (`mint_run_token`, `claim_event`, `renew_claim`,
+/// `report_runner_status`, `report_progress`, `put_run_transcript`,
+/// `list_runtimes`, `list_inbox`, `assign_event`, `list_lineage`,
+/// `get_run_tool_calls`, `whoami`), local packs, chat, sessions,
+/// provenance, and local maintenance (`rebuild`, `compact_lanes`,
+/// `migrate_kind`, `embedding_reload`, `purge_page`, `usage_report`,
+/// external SQL/remote-backend bindings, and `attach_external`).
+pub(crate) const LOCAL_MODE_EXCLUDED_TOOLS: &[&str] = &[
+    // Multi-tenant control plane (workspaces live in config.toml in Local mode).
+    "tenant_create",
+    "tenant_list",
+    "tenant_get",
+    "tenant_update",
+    "tenant_delete",
+    "tenant_export",
+    "tenant_import",
+    // Cloud OIDC / chat-bridge / external agent token minting.
+    // (`mint_run_token` is intentionally KEPT for Solo `escurel-runner`.)
+    "mint_agent_token",
+    "mint_user_token",
+    "issue_agent_token",
+    "revoke_agent_tokens",
+    // Cloud RBAC group membership directory (no OIDC groups in Local mode).
+    "add_group_member",
+    "remove_group_member",
+    "list_group_members",
+    // Cloud quota, outbound webhook delivery, DuckLake snapshot publishing,
+    // and operator-only storage/index inspection/purge tools.
+    "admin_quota",
+    "admin_audit",
+    "admin_webhook_deliveries",
+    "admin_index_query",
+    "admin_delete_chat_history",
+    "admin_purge_events",
+    "admin_list_lanes",
+    "admin_lane_keys",
+    "admin_lane_blob",
+    "publish_snapshot",
+    // Owned remote store mirror (`state.mirror` is never configured in Local mode;
+    // peer sync uses ownerless `peer_mirror` in the background instead).
+    "store_status",
+    "store_sync",
+    "store_seed",
+    "store_resume",
+    "store_restore_page",
+    "store_adopt",
+    "store_take_over",
+    "store_original_ack",
+    "store_detach",
+    "file_store_proposal",
+];
+
+/// Whether `name` (canonical tool name) is excluded in `ServerMode::Local`.
+pub(crate) fn is_excluded_in_local_mode(name: &str) -> bool {
+    LOCAL_MODE_EXCLUDED_TOOLS.contains(&name)
+}
+
 /// Whether `name` is permitted by `profile` (independent of caller role/ACL).
 pub(crate) fn profile_allows_tool(profile: ToolProfile, name: &str, scope: &str) -> bool {
     match profile {
@@ -139,14 +202,15 @@ fn compact_personal_entry(mut entry: Value) -> Value {
     entry
 }
 
-pub(crate) fn tools_list_payload_for(
+pub(crate) fn tools_list_payload_for_mode(
     role: Option<escurel_auth::Role>,
     service: Option<escurel_auth::ServiceRole>,
     profile: ToolProfile,
+    local_mode: bool,
 ) -> Value {
     let payload = schema::tools_list_payload();
     let is_agent_role = matches!(role, Some(escurel_auth::Role::Agent));
-    if !is_agent_role && profile == ToolProfile::Full {
+    if !is_agent_role && profile == ToolProfile::Full && !local_mode {
         return payload;
     }
     let tools: Vec<Value> = payload["tools"]
@@ -159,7 +223,8 @@ pub(crate) fn tools_list_payload_for(
             let name = t["name"].as_str().unwrap_or_default();
             let role_ok =
                 !is_agent_role || scope == "agent" || schema::service_grants(service, name);
-            role_ok && profile_allows_tool(profile, name, scope)
+            let local_ok = !local_mode || !is_excluded_in_local_mode(name);
+            role_ok && local_ok && profile_allows_tool(profile, name, scope)
         })
         .map(|t| {
             if profile == ToolProfile::Personal {
@@ -170,6 +235,15 @@ pub(crate) fn tools_list_payload_for(
         })
         .collect();
     json!({ "tools": tools })
+}
+
+#[cfg(test)]
+pub(crate) fn tools_list_payload_for(
+    role: Option<escurel_auth::Role>,
+    service: Option<escurel_auth::ServiceRole>,
+    profile: ToolProfile,
+) -> Value {
+    tools_list_payload_for_mode(role, service, profile, false)
 }
 
 #[cfg(test)]
@@ -209,6 +283,71 @@ mod tests {
         assert!(
             bytes < 8192,
             "personal tools/list payload must stay < 8192 bytes, got {bytes}"
+        );
+    }
+
+    #[test]
+    fn local_mode_excluded_tools_are_valid_disjoint_and_shrink_full_and_agent() {
+        let full = names_for(ToolProfile::Full);
+        let agent = names_for(ToolProfile::Agent);
+        let knowledge = names_for(ToolProfile::Knowledge);
+        let personal = names_for(ToolProfile::Personal);
+
+        let mut excluded = HashSet::new();
+        for &name in LOCAL_MODE_EXCLUDED_TOOLS {
+            assert!(
+                excluded.insert(name),
+                "duplicate entry `{name}` in LOCAL_MODE_EXCLUDED_TOOLS"
+            );
+            assert!(
+                full.contains(name),
+                "LOCAL_MODE_EXCLUDED_TOOLS entry `{name}` is not a real tool in schema::tools_list_payload()"
+            );
+            assert!(
+                !PERSONAL_PROFILE_TOOLS.contains(&name),
+                "LOCAL_MODE_EXCLUDED_TOOLS must not exclude personal tool `{name}`"
+            );
+            assert!(
+                !KNOWLEDGE_EXTRA_TOOLS.contains(&name),
+                "LOCAL_MODE_EXCLUDED_TOOLS must not exclude knowledge tool `{name}`"
+            );
+            assert!(
+                !schema::RUNNER_ADMIN_TOOLS.contains(&name),
+                "LOCAL_MODE_EXCLUDED_TOOLS must not exclude runner tool `{name}`"
+            );
+        }
+
+        let local_names_for = |profile: ToolProfile| -> HashSet<String> {
+            tools_list_payload_for_mode(None, None, profile, true)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let local_full = local_names_for(ToolProfile::Full);
+        let local_agent = local_names_for(ToolProfile::Agent);
+        let local_knowledge = local_names_for(ToolProfile::Knowledge);
+        let local_personal = local_names_for(ToolProfile::Personal);
+
+        assert_eq!(local_full.len(), full.len() - excluded.len());
+        assert!(local_full.is_subset(&full));
+        for &name in LOCAL_MODE_EXCLUDED_TOOLS {
+            assert!(!local_full.contains(name));
+            assert!(!local_agent.contains(name));
+        }
+        assert!(local_agent.len() < agent.len());
+        assert_eq!(local_knowledge, knowledge);
+        assert_eq!(local_personal, personal);
+        assert_eq!(local_personal.len(), 10);
+
+        let local_personal_payload =
+            tools_list_payload_for_mode(None, None, ToolProfile::Personal, true);
+        let bytes = serde_json::to_vec(&local_personal_payload).unwrap().len();
+        assert!(
+            bytes < 8192,
+            "local personal tools/list payload must stay < 8192 bytes, got {bytes}"
         );
     }
 }

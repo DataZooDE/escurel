@@ -420,6 +420,23 @@ async fn mcp_inner(
         req.params["name"] = json!(canonical);
     }
 
+    // Local-mode gate BEFORE profile/quota gates: cloud/multi-tenant-only tools
+    // (checked against the canonical tool name) are neither advertised nor
+    // callable in `ServerMode::Local`.
+    if req.method == "tools/call"
+        && state.local_mode
+        && let Some(name) = req.params.get("name").and_then(Value::as_str)
+        && profile::is_excluded_in_local_mode(name)
+    {
+        return JsonRpcError {
+            code: -32001,
+            message: format!("tool `{name}` is not available in local mode"),
+            data: None,
+        }
+        .with_code("local_mode_restricted", false)
+        .into_response(req.id);
+    }
+
     // Profile gate BEFORE quota gate: out-of-profile calls (checked against the
     // canonical tool name) must never debit tenant rate-limit quota.
     if req.method == "tools/call"
@@ -566,7 +583,12 @@ async fn mcp_inner(
                     .await
                     .map(|agent| {
                         filter_tools_list(
-                            profile::tools_list_payload_for(role, service, profile),
+                            profile::tools_list_payload_for_mode(
+                                role,
+                                service,
+                                profile,
+                                state.local_mode,
+                            ),
                             |name| {
                                 restriction.as_ref().is_none_or(|r| r.contains(name))
                                     && agent.allows_tool(name)
@@ -575,7 +597,7 @@ async fn mcp_inner(
                     })
             }
             None => Ok(filter_tools_list(
-                profile::tools_list_payload_for(role, service, profile),
+                profile::tools_list_payload_for_mode(role, service, profile, state.local_mode),
                 |name| {
                     restriction.as_ref().is_none_or(|r| r.contains(name))
                         && (!bridge || crate::bridge_gate::BRIDGE_TOOLS.contains(&name))
