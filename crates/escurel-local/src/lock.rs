@@ -94,33 +94,25 @@ impl LocalInstanceLock {
             source,
         })?;
 
-        match guard_file.try_lock() {
-            Ok(()) => {
-                let info = ServerLockInfo {
-                    pid: std::process::id(),
-                    url: url.to_owned(),
-                    workspaces: workspaces.to_vec(),
-                    started_at: utc_rfc3339_now(),
-                };
-                if let Err(source) = write_lock_info(path, &info) {
-                    let _ = guard_file.unlock();
-                    return Err(LockError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-                Ok(Self {
-                    guard_file,
-                    path: path.to_path_buf(),
-                    info,
-                })
-            }
-            Err(TryLockError::WouldBlock) => Err(held_lock_error(path)),
-            Err(TryLockError::Error(source)) => Err(LockError::Io {
-                path: guard_path,
+        try_lock_exclusive_with_probe_retry(&guard_file, &guard_path, path)?;
+        let info = ServerLockInfo {
+            pid: std::process::id(),
+            url: url.to_owned(),
+            workspaces: workspaces.to_vec(),
+            started_at: utc_rfc3339_now(),
+        };
+        if let Err(source) = write_lock_info(path, &info) {
+            let _ = guard_file.unlock();
+            return Err(LockError::Io {
+                path: path.to_path_buf(),
                 source,
-            }),
+            });
         }
+        Ok(Self {
+            guard_file,
+            path: path.to_path_buf(),
+            info,
+        })
     }
 
     /// Acquire the advisory `<data_dir>/server.lock` for offline maintenance
@@ -171,7 +163,7 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
 
     let guard_path = lock_guard_path(&lock_path);
     match open_guard_file(&guard_path, false) {
-        Ok(guard_file) => match guard_file.try_lock() {
+        Ok(guard_file) => match guard_file.try_lock_shared() {
             Ok(()) => {
                 let _ = guard_file.unlock();
                 inspect_unlocked_metadata(&lock_path)
@@ -203,7 +195,7 @@ fn inspect_held_metadata(
     lock_path: &Path,
 ) -> Result<LockState, LockError> {
     for attempt in 0..=HELD_EOF_RETRY_ATTEMPTS {
-        let raw = match std::fs::read_to_string(lock_path) {
+        let raw = match read_metadata_file(lock_path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(LockState::NotRunning);
@@ -231,7 +223,7 @@ fn inspect_held_metadata(
                 // daemon). Sleep briefly and re-check the guard lock in case
                 // the holder finished dropping meanwhile.
                 std::thread::sleep(HELD_EOF_RETRY_DELAY);
-                match guard_file.try_lock() {
+                match guard_file.try_lock_shared() {
                     Ok(()) => {
                         let _ = guard_file.unlock();
                         return inspect_unlocked_metadata(lock_path);
@@ -257,7 +249,7 @@ fn inspect_held_metadata(
 }
 
 fn inspect_unlocked_metadata(lock_path: &Path) -> Result<LockState, LockError> {
-    let raw = match std::fs::read_to_string(lock_path) {
+    let raw = match read_metadata_file(lock_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(LockState::NotRunning);
@@ -285,7 +277,7 @@ fn inspect_legacy_lock_without_guard(lock_path: &Path) -> Result<LockState, Lock
             path: lock_path.to_path_buf(),
             source,
         })?;
-        match file.try_lock() {
+        match file.try_lock_shared() {
             Ok(()) => {
                 let _ = file.unlock();
                 inspect_unlocked_metadata(lock_path)
@@ -303,8 +295,48 @@ fn inspect_legacy_lock_without_guard(lock_path: &Path) -> Result<LockState, Lock
     }
 }
 
+const ACQUIRE_PROBE_RETRY_ATTEMPTS: usize = 5;
+const ACQUIRE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Acquire an exclusive OS lock on `lock_file`.
+///
+/// Because `inspect_lock` takes a brief shared lock on the guard file, a
+/// concurrent `acquire` can observe `WouldBlock` even when `server.lock` is
+/// missing, empty, or holds the clean-stopped sentinel. Retry briefly in that
+/// case; fail fast when `metadata_path` names an active holder.
+fn try_lock_exclusive_with_probe_retry(
+    lock_file: &File,
+    lock_file_path: &Path,
+    metadata_path: &Path,
+) -> Result<(), LockError> {
+    for attempt in 0..=ACQUIRE_PROBE_RETRY_ATTEMPTS {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                let is_transient = match read_metadata_file(metadata_path) {
+                    Ok(raw) => raw.trim().is_empty() || is_stopped_sentinel(&raw),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
+                if is_transient && attempt < ACQUIRE_PROBE_RETRY_ATTEMPTS {
+                    std::thread::sleep(ACQUIRE_PROBE_RETRY_DELAY);
+                    continue;
+                }
+                return Err(held_lock_error(metadata_path));
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(LockError::Io {
+                    path: lock_file_path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Err(held_lock_error(metadata_path))
+}
+
 fn held_lock_error(path: &Path) -> LockError {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let raw = read_metadata_file(path).unwrap_or_default();
     let detail = match serde_json::from_str::<ServerLockInfo>(&raw) {
         Ok(holder) => format!(
             "another escurel process holds {} (pid={}, url={}, workspaces={:?}); wait for it or run `escurel down` / `escurel status`",
@@ -343,14 +375,8 @@ fn check_legacy_unix_lock(path: &Path, guard_path: &Path) -> Result<Option<File>
             });
         }
     };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Err(held_lock_error(path)),
-        Err(TryLockError::Error(source)) => Err(LockError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    try_lock_exclusive_with_probe_retry(&file, path, path)?;
+    Ok(Some(file))
 }
 
 fn lock_guard_path(lock_path: &Path) -> PathBuf {
@@ -370,29 +396,61 @@ fn open_guard_file(path: &Path, create: bool) -> std::io::Result<File> {
     opts.open(path)
 }
 
+#[cfg(not(unix))]
+const SHARING_RETRY_ATTEMPTS: usize = 10;
+#[cfg(not(unix))]
+const SHARING_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+#[cfg(not(unix))]
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn read_metadata_file(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut attempt = 0;
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => return Ok(raw),
+                Err(err)
+                    if is_transient_sharing_error(&err) && attempt < SHARING_RETRY_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(SHARING_RETRY_DELAY);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
 fn write_metadata_file(path: &Path, body: &str) -> std::io::Result<()> {
     // Atomic randomized temp + sync_all + 0600 + cross-platform rename
     // eliminates the 0-byte / partial-write window that caused concurrent
     // `inspect_lock` readers (e.g. `escurel uninstall --yes`) to fail with
     // EOF parse errors. On Windows, retry briefly if an open reader causes a
-    // transient sharing/permission error during replacement.
+    // transient sharing/permission/lock error (OS errors 5, 32, 33).
     #[cfg(unix)]
     {
         write_secret_0600(path, body)
     }
     #[cfg(not(unix))]
     {
-        const RETRIES: usize = 5;
-        const BACKOFF: Duration = Duration::from_millis(10);
         let mut attempt = 0;
         loop {
             match write_secret_0600(path, body) {
                 Ok(()) => return Ok(()),
                 Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < RETRIES =>
+                    if is_transient_sharing_error(&err) && attempt < SHARING_RETRY_ATTEMPTS =>
                 {
                     attempt += 1;
-                    std::thread::sleep(BACKOFF);
+                    std::thread::sleep(SHARING_RETRY_DELAY);
                 }
                 Err(err) => return Err(err),
             }
