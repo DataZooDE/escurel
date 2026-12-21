@@ -2201,6 +2201,23 @@ fn curl_escape_config_value(value: &str) -> String {
     out
 }
 
+fn build_curl_mcp_config(full_url: &str, token: Option<&str>, req_body: &str) -> String {
+    let mut cfg = format!("url = \"{}\"\n", curl_escape_config_value(full_url));
+    if let Some(t) = token
+        && !t.is_empty()
+    {
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_escape_config_value(t)
+        ));
+    }
+    cfg.push_str(&format!(
+        "data-raw = \"{}\"\n",
+        curl_escape_config_value(req_body)
+    ));
+    cfg
+}
+
 fn send_https_mcp_post(
     full_url: &str,
     token: Option<&str>,
@@ -2212,17 +2229,9 @@ fn send_https_mcp_post(
         None => s.to_owned(),
     };
 
-    // Pass URL and Authorization header through stdin (--config -) so the bearer
-    // token is never exposed in process command-line arguments.
-    let mut cfg = format!("url = \"{}\"\n", curl_escape_config_value(full_url));
-    if let Some(t) = token
-        && !t.is_empty()
-    {
-        cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            curl_escape_config_value(t)
-        ));
-    }
+    // Pass URL, Authorization header, and JSON body through stdin (--config -)
+    // so neither bearer tokens nor user page/chat content appear in process argv.
+    let cfg = build_curl_mcp_config(full_url, token, req_body);
 
     let mut child = Command::new("curl")
         .args([
@@ -2239,8 +2248,6 @@ fn send_https_mcp_post(
             "Content-Type: application/json",
             "-H",
             "Accept: application/json, text/event-stream",
-            "--data-raw",
-            req_body,
             "-w",
             "\n__ESCUREL_META__%{http_code}\t%{content_type}",
             "--config",
@@ -2333,6 +2340,22 @@ pub fn call_local_mcp(
     send_loopback_mcp_post(&host, port, &path, Some(token), &req_body)
 }
 
+fn normalize_remote_base_and_suffix(
+    validated_base: &str,
+    effective_ws: Option<&str>,
+) -> Result<(String, String), String> {
+    let trimmed = validated_base.trim_end_matches('/');
+    let stripped = trimmed.strip_suffix("/mcp").unwrap_or(trimmed);
+    let mcp_suffix = match effective_ws {
+        Some(ws) => {
+            validate_workspace_name(ws)?;
+            format!("/w/{ws}/mcp")
+        }
+        None => "/mcp".to_owned(),
+    };
+    Ok((stripped.to_owned(), mcp_suffix))
+}
+
 /// Send a JSON-RPC 2.0 MCP call to a validated remote Team / Org gateway.
 /// Reads the optional bearer token strictly inside Rust from `profile.token_file`
 /// and redacts it from all error strings.
@@ -2347,20 +2370,14 @@ pub fn call_remote_mcp(
         return Err("invalid MCP method".to_owned());
     }
 
-    let base_url = validate_remote_gateway_url(&profile.url)?;
+    let validated_base = validate_remote_gateway_url(&profile.url)?;
     let effective_ws = profile
         .workspace
         .as_deref()
         .or(workspace_override)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mcp_suffix = match effective_ws {
-        Some(ws) => {
-            validate_workspace_name(ws)?;
-            format!("/w/{ws}/mcp")
-        }
-        None => "/mcp".to_owned(),
-    };
+    let (base_url, mcp_suffix) = normalize_remote_base_and_suffix(&validated_base, effective_ws)?;
 
     let token_owned = if let Some(tf) = profile
         .token_file
@@ -4860,5 +4877,60 @@ echo "{\"args\":\"$*\"}"
             GatewayTarget::Remote(profiles[0].clone())
         );
         assert!(resolve_gateway_target("remote:missing", &profiles).is_err());
+    }
+
+    #[test]
+    fn normalize_remote_mcp_url_avoids_double_mcp_suffix_and_curl_config_hides_body() {
+        let (base1, suf1) =
+            normalize_remote_base_and_suffix("https://team.example/mcp", None).unwrap();
+        assert_eq!(format!("{base1}{suf1}"), "https://team.example/mcp");
+
+        let (base2, suf2) =
+            normalize_remote_base_and_suffix("https://team.example/mcp", Some("ops")).unwrap();
+        assert_eq!(format!("{base2}{suf2}"), "https://team.example/w/ops/mcp");
+
+        let (base3, suf3) =
+            normalize_remote_base_and_suffix("https://team.example/api", Some("ops")).unwrap();
+        assert_eq!(
+            format!("{base3}{suf3}"),
+            "https://team.example/api/w/ops/mcp"
+        );
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"text":"a\"b\\c"}}"#;
+        let cfg = build_curl_mcp_config("https://team.example/mcp", Some("tok_abc"), body);
+        assert!(cfg.contains("url = \"https://team.example/mcp\""));
+        assert!(cfg.contains("header = \"Authorization: Bearer tok_abc\""));
+        assert!(cfg.contains("data-raw = \""));
+        assert!(cfg.contains(r#"\\\"b\\\\c"#));
+
+        // Loopback round-trip with trailing /mcp on profile URL must NOT send /mcp/mcp.
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let rpc_resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [] }
+        });
+        let resp_body = serde_json::to_string(&rpc_resp).unwrap();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (url, rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        let target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "trailing-mcp".to_owned(),
+            url: format!("{url}/mcp"),
+            workspace: None,
+            token_file: None,
+        });
+        call_mcp_for_target(&data_dir, None, &target, None, "tools/list", None)
+            .expect("trailing /mcp roundtrip succeeds");
+        handle.join().unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /mcp HTTP/1.1\r\n"),
+            "double /mcp appended: {req}"
+        );
     }
 }

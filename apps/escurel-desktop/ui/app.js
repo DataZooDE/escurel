@@ -582,13 +582,22 @@
 
   function computeWorkbenchVisibility(snap) {
     const remoteActive = isRemoteTargetActive(snap);
+    if (!remoteActive) {
+      // Solo Local daemon returns anonymous is_admin=true and full tool list;
+      // keep Solo default clean and reveal Inspector only via opt-in toggle.
+      return {
+        showRuns: false,
+        showChat: false,
+        showInspector: Boolean(state.devInspectorEnabled),
+        showSection: Boolean(state.devInspectorEnabled),
+      };
+    }
     const caps = state.capabilities;
-    const isAdminOrTeam = remoteActive || Boolean(caps?.isAdmin);
-    const showRuns = Boolean(isAdminOrTeam || caps?.hasRuns);
-    const showChat = Boolean(isAdminOrTeam || caps?.hasChat);
+    const showRuns = Boolean(caps?.isAdmin || caps?.hasRuns);
+    const showChat = Boolean(caps?.isAdmin || caps?.hasChat);
     const showInspector = Boolean(
       state.devInspectorEnabled ||
-        isAdminOrTeam ||
+        caps?.isAdmin ||
         caps?.hasAgents ||
         caps?.hasRuntimes ||
         caps?.hasBackends ||
@@ -678,8 +687,9 @@
         });
         const unwrapped =
           typeof mod.unwrapMcpToolResult === "function" ? mod.unwrapMcpToolResult(res) : res;
-        if (unwrapped && typeof unwrapped.page_id === "string") {
-          pageId = unwrapped.page_id;
+        const resolvedPageId = unwrapped?.page?.page_id || unwrapped?.page_id;
+        if (typeof resolvedPageId === "string" && resolvedPageId) {
+          pageId = resolvedPageId;
         }
       } catch {
         // Fallback: open Explore without forcing an unresolved pageId.
@@ -1352,7 +1362,6 @@
   function renderExploreView(snap) {
     const st = snap?.status;
     const reachable = isTargetReachable(snap);
-    const remote = getActiveRemoteGateway(snap);
     const wsName = getEffectiveWorkspaceName(snap);
     const targetKey = `${getActiveTargetId(snap)}::${wsName}::${state.exploreInitialPageId}`;
     const stoppedEl = $("explore-stopped-state");
@@ -1415,7 +1424,7 @@
           mountEl.replaceChildren(el);
         }
         bindWorkbenchElementEvents(el);
-        if (remote) state.exploreInitialPageId = "";
+        state.exploreInitialPageId = "";
       })
       .catch((err) => {
         if (token !== state.exploreMountToken) return;
