@@ -322,6 +322,15 @@ export class EscurelInspectorShell extends LitElement {
         border: 1px solid var(--escurel-border);
       }
 
+      .badge.ok,
+      .badge.warn,
+      .badge.bad,
+      .badge.accent,
+      .badge.admin {
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      }
+
       .badge.ok {
         color: var(--vscode-charts-green);
       }

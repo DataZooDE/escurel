@@ -2484,7 +2484,14 @@ pub fn poll_live_digest_for_target(
         target,
         workspace,
         "tools/call",
-        Some(serde_json::json!({ "name": "list_events", "arguments": { "limit": 10 } })),
+        Some(serde_json::json!({
+            "name": "list_events",
+            "arguments": {
+                "label_skill": "escurel:run",
+                "newest_first": true,
+                "limit": 10
+            }
+        })),
     )
     .ok();
     let drafts = call_mcp_for_target(
@@ -4932,5 +4939,52 @@ echo "{\"args\":\"$*\"}"
             req.starts_with("POST /mcp HTTP/1.1\r\n"),
             "double /mcp appended: {req}"
         );
+    }
+
+    #[test]
+    fn poll_live_digest_sends_label_skill_escurel_run_selector() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                tx.send(req).unwrap();
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"events":[],"drafts":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let target = GatewayTarget::Remote(RemoteGatewayProfile {
+            name: "poll-test".to_owned(),
+            url: format!("http://{addr}"),
+            workspace: None,
+            token_file: None,
+        });
+        let digest = poll_live_digest_for_target(&data_dir, None, &target, None);
+        handle.join().unwrap();
+        assert!(digest.is_some());
+
+        let events_req = rx.recv().unwrap();
+        let body_str = events_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(parsed["params"]["name"], "list_events");
+        assert_eq!(parsed["params"]["arguments"]["label_skill"], "escurel:run");
+        assert_eq!(parsed["params"]["arguments"]["newest_first"], true);
+        assert_eq!(parsed["params"]["arguments"]["limit"], 10);
     }
 }

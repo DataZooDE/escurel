@@ -224,11 +224,16 @@ describe('<escurel-runs-panel>', () => {
   });
 
   it('auto-discovers runs, populates tool calls, and decodes UTF-8 transcripts cleanly', async () => {
+    const listEventReqs: Array<Record<string, unknown>> = [];
     const utf8Line = JSON.stringify({ kind: 'message', summary: 'SLA €420 — Prüfung bestanden' });
     const bytes = new TextEncoder().encode(utf8Line);
     const b64 = btoa(String.fromCharCode(...bytes));
     const transport = {
       ...makePhase2Transport('admin'),
+      listEvents: async (req: Record<string, unknown>) => {
+        listEventReqs.push(req);
+        return DATAZOO_EVENTS_PAGE;
+      },
       getRunToolCalls: async () => ({
         run_id: 'supplier-risk-audit',
         calls: [
@@ -274,6 +279,11 @@ describe('<escurel-runs-panel>', () => {
     expect(detail?.transcript?.status).to.equal('ready');
     expect(detail?.transcript?.records?.[0]?.summary).to.equal('SLA €420 — Prüfung bestanden');
     expect(el.shadowRoot?.textContent ?? '').to.include('supplier-risk-audit');
+    expect(listEventReqs[0]).to.deep.equal({
+      label_skill: 'escurel:run',
+      newest_first: true,
+      limit: 25,
+    });
 
     // Click the inner Transcript tab and verify it renders records instead of hanging on "Loading the transcript…"
     const transcriptTab = Array.from(

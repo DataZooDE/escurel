@@ -393,6 +393,7 @@ export class EscurelRunsPanel extends LitElement {
       }
 
       input.run-input {
+        min-width: 240px;
         font-family: var(--vscode-editor-font-family);
         padding: 4px 8px;
         border-radius: 6px;
@@ -490,10 +491,12 @@ export class EscurelRunsPanel extends LitElement {
     try {
       let events: EscurelEvent[] = [];
       if (this.transport.listEvents) {
-        const res = await this.transport.listEvents({ limit: 25 }).catch(() => ({
-          events: [],
-          has_more: false,
-        }));
+        const res = await this.transport
+          .listEvents({ label_skill: 'escurel:run', newest_first: true, limit: 25 })
+          .catch(() => ({
+            events: [],
+            has_more: false,
+          }));
         events = res.events ?? [];
       }
       if (!events.length && this.transport.listInbox) {
