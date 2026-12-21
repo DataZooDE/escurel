@@ -3,18 +3,24 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
+  const DEV_INSPECTOR_STORAGE_KEY = "escurel_dev_inspector";
   const POLL_INTERVAL_MS = 10000;
   const MAX_ACTIVITY_ITEMS = 15;
 
   const VIEW_META = {
     overview: { title: "Overview", subtitle: null },
     explore: { title: "Explore", subtitle: null },
+    runs: { title: "Runs & Threads", subtitle: null },
+    chat: { title: "Chat", subtitle: null },
+    inspector: { title: "Inspector", subtitle: null },
     ingest: { title: "Ingest", subtitle: "Add documents and folders to your knowledge base" },
     clients: { title: "AI Clients", subtitle: "One-click MCP setup for local assistants" },
     search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
     health: { title: "Backups & Health", subtitle: "Diagnostics, recovery archives, and conflict checks" },
     settings: { title: "Settings", subtitle: "Startup, storage paths, updates, and maintenance" },
   };
+
+  const FULLBLEED_VIEWS = new Set(["explore", "runs", "chat", "inspector"]);
 
   const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
 
@@ -137,7 +143,28 @@
     updateStatus: null,
     pollTimer: null,
     exploreMountedWorkspace: null,
+    exploreMountedTargetKey: null,
+    exploreInitialPageId: "",
     exploreMountToken: 0,
+    runsMountedKey: null,
+    runsInitialRunId: "",
+    runsMountToken: 0,
+    chatMountedKey: null,
+    chatMountToken: 0,
+    inspectorMountedKey: null,
+    inspectorMountToken: 0,
+    devInspectorEnabled: (() => {
+      try {
+        return localStorage.getItem(DEV_INSPECTOR_STORAGE_KEY) === "1";
+      } catch {
+        return false;
+      }
+    })(),
+    capabilities: null,
+    capabilitiesTargetKey: null,
+    capabilitiesProbing: false,
+    remoteTokenFile: "",
+    remoteGwStatus: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -518,6 +545,208 @@
     }
   }
 
+  function getActiveTargetId(snap) {
+    return snap?.active_target || "local";
+  }
+
+  function getActiveRemoteGateway(snap) {
+    const id = getActiveTargetId(snap);
+    if (!id || id === "local") return null;
+    const name = id.startsWith("remote:") ? id.slice("remote:".length) : id;
+    const list = Array.isArray(snap?.remote_gateways) ? snap.remote_gateways : [];
+    return list.find((g) => g.name === name) || null;
+  }
+
+  function isRemoteTargetActive(snap) {
+    const id = getActiveTargetId(snap);
+    return Boolean(id && id !== "local");
+  }
+
+  function getEffectiveWorkspaceName(snap) {
+    const remote = getActiveRemoteGateway(snap);
+    if (remote && remote.workspace) return remote.workspace;
+    return getActiveWorkspace(snap)?.name || "personal";
+  }
+
+  function isTargetReachable(snap) {
+    if (isRemoteTargetActive(snap)) return true;
+    return snap?.status?.state === "running";
+  }
+
+  function getTargetKey(snap) {
+    const id = getActiveTargetId(snap);
+    const ws = getEffectiveWorkspaceName(snap);
+    const reachable = isTargetReachable(snap) ? "1" : "0";
+    return `${id}::${ws}::${reachable}`;
+  }
+
+  function computeWorkbenchVisibility(snap) {
+    const remoteActive = isRemoteTargetActive(snap);
+    if (!remoteActive) {
+      // Solo Local daemon returns anonymous is_admin=true and full tool list;
+      // keep Solo default clean and reveal Inspector only via opt-in toggle.
+      return {
+        showRuns: false,
+        showChat: false,
+        showInspector: Boolean(state.devInspectorEnabled),
+        showSection: Boolean(state.devInspectorEnabled),
+      };
+    }
+    const caps = state.capabilities;
+    const showRuns = Boolean(caps?.isAdmin || caps?.hasRuns);
+    const showChat = Boolean(caps?.isAdmin || caps?.hasChat);
+    const showInspector = Boolean(
+      state.devInspectorEnabled ||
+        caps?.isAdmin ||
+        caps?.hasAgents ||
+        caps?.hasRuntimes ||
+        caps?.hasBackends ||
+        caps?.hasWebhooks
+    );
+    return {
+      showRuns,
+      showChat,
+      showInspector,
+      showSection: showRuns || showChat || showInspector,
+    };
+  }
+
+  function resetMountedViews() {
+    state.exploreMountToken += 1;
+    state.exploreMountedWorkspace = null;
+    state.exploreMountedTargetKey = null;
+    state.runsMountToken += 1;
+    state.runsMountedKey = null;
+    state.chatMountToken += 1;
+    state.chatMountedKey = null;
+    state.inspectorMountToken += 1;
+    state.inspectorMountedKey = null;
+    for (const id of ["explore-mount", "runs-mount", "chat-mount", "inspector-mount"]) {
+      $(id)?.replaceChildren();
+    }
+  }
+
+  async function probeCapabilitiesIfNeeded(snap) {
+    if (!snap || !hasIpc()) return;
+    const key = getTargetKey(snap);
+    if (state.capabilitiesTargetKey === key || state.capabilitiesProbing) return;
+    if (!isTargetReachable(snap)) {
+      state.capabilitiesTargetKey = key;
+      state.capabilities = null;
+      return;
+    }
+
+    state.capabilitiesProbing = true;
+    const ws = getEffectiveWorkspaceName(snap);
+    try {
+      const mod = await loadExplorerModule();
+      const transport =
+        window.__TAURI__?.core?.invoke && typeof mod.createTauriTransport === "function"
+          ? mod.createTauriTransport(ws)
+          : new mod.TauriTransport({
+              workspace: ws,
+              invoke: (cmd, args) => tauriInvoke(cmd, args),
+            });
+      const [me, tools] = await Promise.all([
+        transport.whoami().catch(() => ({ subject: "local", is_admin: false })),
+        transport.listTools().catch(() => []),
+      ]);
+      if (getTargetKey(state.snapshot) !== key) return;
+      state.capabilities =
+        typeof mod.deriveCapabilities === "function"
+          ? mod.deriveCapabilities(me, tools)
+          : null;
+      state.capabilitiesTargetKey = key;
+      renderSidebar(state.snapshot);
+    } catch {
+      if (getTargetKey(state.snapshot) === key) {
+        state.capabilities = null;
+        state.capabilitiesTargetKey = key;
+      }
+    } finally {
+      state.capabilitiesProbing = false;
+    }
+  }
+
+  async function handleOpenWikilink(detail) {
+    const rawLink =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail.wikilink === "string"
+          ? detail.wikilink
+          : "";
+    let pageId = "";
+    if (rawLink && isTargetReachable(state.snapshot)) {
+      const ws = getEffectiveWorkspaceName(state.snapshot);
+      try {
+        const mod = await loadExplorerModule();
+        const res = await tauriInvoke("mcp_call_cmd", {
+          workspace: ws,
+          method: "tools/call",
+          params: { name: "resolve", arguments: { wikilink: rawLink } },
+        });
+        const unwrapped =
+          typeof mod.unwrapMcpToolResult === "function" ? mod.unwrapMcpToolResult(res) : res;
+        const resolvedPageId = unwrapped?.page?.page_id || unwrapped?.page_id;
+        if (typeof resolvedPageId === "string" && resolvedPageId) {
+          pageId = resolvedPageId;
+        }
+      } catch {
+        // Fallback: open Explore without forcing an unresolved pageId.
+      }
+    }
+    state.exploreInitialPageId = pageId;
+    state.exploreMountedTargetKey = null;
+    setView("explore");
+  }
+
+  function handleOpenRun(detail) {
+    const runId =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail.runId === "string"
+          ? detail.runId
+          : "";
+    if (!runId) return;
+    state.runsInitialRunId = runId;
+    const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+    if (runsEl && typeof runsEl.loadRun === "function") {
+      setView("runs");
+      runsEl.loadRun(runId);
+      return;
+    }
+    state.runsMountedKey = null;
+    setView("runs");
+  }
+
+  function handleReviewDraft() {
+    setView("explore");
+  }
+
+  function bindWorkbenchElementEvents(el) {
+    if (!el || el.dataset.escurelEventsBound === "1") return;
+    el.dataset.escurelEventsBound = "1";
+    el.addEventListener("escurel-open-run", (e) => handleOpenRun(e.detail));
+    el.addEventListener("escurel-wikilink", (e) => {
+      void handleOpenWikilink(e.detail);
+    });
+    el.addEventListener("escurel-review-draft", () => handleReviewDraft());
+  }
+
+  function refreshActiveLiveViews() {
+    if (state.activeView === "runs") {
+      const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+      if (runsEl && typeof runsEl.discoverRuns === "function") {
+        runsEl.discoverRuns();
+      }
+    } else if (state.activeView === "chat") {
+      const chatEl = $("chat-mount")?.querySelector("escurel-chat-panel");
+      if (chatEl && typeof chatEl.loadMessages === "function") {
+        chatEl.loadMessages();
+      }
+    }
+  }
+
   async function refresh() {
     if (!hasIpc()) return;
     state.refreshing = true;
@@ -527,6 +756,7 @@
       state.snapshot = snap;
       syncEmbeddingStateFromSnapshot(snap);
       render();
+      void probeCapabilitiesIfNeeded(snap);
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${err}`);
     } finally {
@@ -916,6 +1146,13 @@
     $("nav-health-dot").classList.toggle("hidden", !degraded);
     $("nav-health-kbd").classList.toggle("hidden", degraded);
 
+    // Capability-gated Workbench sidebar section (hidden in Solo default)
+    const wb = computeWorkbenchVisibility(snap);
+    $("sidebar-workbench-section")?.classList.toggle("hidden", !wb.showSection);
+    $("nav-runs")?.classList.toggle("hidden", !wb.showRuns);
+    $("nav-chat")?.classList.toggle("hidden", !wb.showChat);
+    $("nav-inspector")?.classList.toggle("hidden", !wb.showInspector);
+
     // Highlight active nav item
     for (const viewId of Object.keys(VIEW_META)) {
       const btn = $(`nav-${viewId}`);
@@ -998,9 +1235,16 @@
         ? `${activeWs.name} · ${formatSyncBadge(activeWs)}`
         : "Local workspace";
     } else if (state.activeView === "explore") {
-      $("topbar-subtitle").textContent = activeWs
-        ? `${activeWs.name} · Knowledge explorer`
-        : "Knowledge explorer";
+      const remote = getActiveRemoteGateway(snap);
+      $("topbar-subtitle").textContent = remote
+        ? `${remote.name} · ${getEffectiveWorkspaceName(snap)} · Knowledge explorer`
+        : activeWs
+          ? `${activeWs.name} · Knowledge explorer`
+          : "Knowledge explorer";
+    } else if (state.activeView === "runs" || state.activeView === "chat" || state.activeView === "inspector") {
+      const remote = getActiveRemoteGateway(snap);
+      const targetLabel = remote ? `${remote.name} (${remote.url})` : "Local daemon";
+      $("topbar-subtitle").textContent = `${getEffectiveWorkspaceName(snap)} · ${targetLabel}`;
     } else {
       $("topbar-subtitle").textContent = meta.subtitle || "";
     }
@@ -1117,9 +1361,9 @@
 
   function renderExploreView(snap) {
     const st = snap?.status;
-    const running = st?.state === "running";
-    const activeWs = getActiveWorkspace(snap);
-    const wsName = activeWs?.name || "personal";
+    const reachable = isTargetReachable(snap);
+    const wsName = getEffectiveWorkspaceName(snap);
+    const targetKey = `${getActiveTargetId(snap)}::${wsName}::${state.exploreInitialPageId}`;
     const stoppedEl = $("explore-stopped-state");
     const mountEl = $("explore-mount");
     const startBtn = $("explore-start-daemon-btn");
@@ -1127,9 +1371,10 @@
 
     if (!stoppedEl || !mountEl) return;
 
-    if (!running) {
+    if (!reachable) {
       state.exploreMountToken += 1;
       state.exploreMountedWorkspace = null;
+      state.exploreMountedTargetKey = null;
       mountEl.replaceChildren();
       mountEl.classList.add("hidden");
       stoppedEl.classList.remove("hidden");
@@ -1149,30 +1394,146 @@
     stoppedEl.classList.add("hidden");
     mountEl.classList.remove("hidden");
 
-    if (state.exploreMountedWorkspace === wsName && mountEl.querySelector("escurel-knowledge-explorer")) {
+    if (
+      state.exploreMountedTargetKey === targetKey &&
+      mountEl.querySelector("escurel-knowledge-explorer")
+    ) {
       return;
     }
 
     const token = ++state.exploreMountToken;
     state.exploreMountedWorkspace = wsName;
+    state.exploreMountedTargetKey = targetKey;
+    const initialPageId = state.exploreInitialPageId || undefined;
     loadExplorerModule()
       .then((mod) => {
         if (token !== state.exploreMountToken) return;
+        let el;
         if (window.__TAURI__?.core?.invoke && typeof mod.mountEscurelExplorer === "function") {
-          mod.mountEscurelExplorer(mountEl, { workspace: wsName });
+          el = mod.mountEscurelExplorer(mountEl, {
+            workspace: wsName,
+            ...(initialPageId ? { initialPageId } : {}),
+          });
         } else {
-          const el = document.createElement("escurel-knowledge-explorer");
+          el = document.createElement("escurel-knowledge-explorer");
+          if (initialPageId) el.initialPageId = initialPageId;
           el.transport = new mod.TauriTransport({
             workspace: wsName,
             invoke: (cmd, args) => tauriInvoke(cmd, args),
           });
           mountEl.replaceChildren(el);
         }
+        bindWorkbenchElementEvents(el);
+        state.exploreInitialPageId = "";
       })
       .catch((err) => {
         if (token !== state.exploreMountToken) return;
         state.exploreMountedWorkspace = null;
+        state.exploreMountedTargetKey = null;
         setToast("danger", `Failed to load Knowledge Explorer: ${err}`);
+      });
+  }
+
+  function renderWorkbenchView(viewId, snap) {
+    const reachable = isTargetReachable(snap);
+    const wsName = getEffectiveWorkspaceName(snap);
+    const targetId = getActiveTargetId(snap);
+    const stoppedEl = $(`${viewId}-unavailable-state`);
+    const mountEl = $(`${viewId}-mount`);
+    const startBtn = $(`${viewId}-start-daemon-btn`);
+    if (!stoppedEl || !mountEl) return;
+
+    if (!reachable) {
+      if (viewId === "runs") {
+        state.runsMountToken += 1;
+        state.runsMountedKey = null;
+      } else if (viewId === "chat") {
+        state.chatMountToken += 1;
+        state.chatMountedKey = null;
+      } else {
+        state.inspectorMountToken += 1;
+        state.inspectorMountedKey = null;
+      }
+      mountEl.replaceChildren();
+      mountEl.classList.add("hidden");
+      stoppedEl.classList.remove("hidden");
+      if (startBtn) startBtn.disabled = state.busy;
+      return;
+    }
+
+    stoppedEl.classList.add("hidden");
+    mountEl.classList.remove("hidden");
+
+    const tagName =
+      viewId === "runs"
+        ? "escurel-runs-panel"
+        : viewId === "chat"
+          ? "escurel-chat-panel"
+          : "escurel-inspector-shell";
+    const mountKey =
+      viewId === "runs"
+        ? `${targetId}::${wsName}::${state.runsInitialRunId}`
+        : `${targetId}::${wsName}`;
+    const mountedKeyField = `${viewId}MountedKey`;
+    const tokenField = `${viewId}MountToken`;
+
+    if (state[mountedKeyField] === mountKey && mountEl.querySelector(tagName)) {
+      return;
+    }
+
+    const token = ++state[tokenField];
+    state[mountedKeyField] = mountKey;
+    const runId = viewId === "runs" ? state.runsInitialRunId || undefined : undefined;
+
+    loadExplorerModule()
+      .then((mod) => {
+        if (token !== state[tokenField]) return;
+        let el;
+        const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
+        if (viewId === "runs") {
+          if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
+            el = mod.mountEscurelRuns(mountEl, {
+              workspace: wsName,
+              ...(runId ? { initialRunId: runId } : {}),
+            });
+          } else {
+            el = document.createElement("escurel-runs-panel");
+            if (runId) el.initialRunId = runId;
+            el.transport = new mod.TauriTransport({
+              workspace: wsName,
+              invoke: (cmd, args) => tauriInvoke(cmd, args),
+            });
+            mountEl.replaceChildren(el);
+          }
+        } else if (viewId === "chat") {
+          if (hasRealTauri && typeof mod.mountEscurelChat === "function") {
+            el = mod.mountEscurelChat(mountEl, { workspace: wsName });
+          } else {
+            el = document.createElement("escurel-chat-panel");
+            el.transport = new mod.TauriTransport({
+              workspace: wsName,
+              invoke: (cmd, args) => tauriInvoke(cmd, args),
+            });
+            mountEl.replaceChildren(el);
+          }
+        } else {
+          if (hasRealTauri && typeof mod.mountEscurelInspector === "function") {
+            el = mod.mountEscurelInspector(mountEl, { workspace: wsName });
+          } else {
+            el = document.createElement("escurel-inspector-shell");
+            el.transport = new mod.TauriTransport({
+              workspace: wsName,
+              invoke: (cmd, args) => tauriInvoke(cmd, args),
+            });
+            mountEl.replaceChildren(el);
+          }
+        }
+        bindWorkbenchElementEvents(el);
+      })
+      .catch((err) => {
+        if (token !== state[tokenField]) return;
+        state[mountedKeyField] = null;
+        setToast("danger", `Failed to load ${VIEW_META[viewId]?.title || viewId}: ${err}`);
       });
   }
 
@@ -1550,6 +1911,127 @@
       updateEl.classList.remove("hidden");
     }
 
+    const devSw = $("dev-inspector-switch");
+    if (devSw) {
+      devSw.setAttribute("aria-checked", String(Boolean(state.devInspectorEnabled)));
+    }
+
+    // Remote Team / Org Gateway card
+    const activeTarget = getActiveTargetId(snap);
+    const activeRemote = getActiveRemoteGateway(snap);
+    const targetDesc = $("remote-active-target-desc");
+    const targetPill = $("remote-active-target-pill");
+    const useLocalBtn = $("remote-use-local-btn");
+    if (targetDesc) {
+      targetDesc.textContent = activeRemote
+        ? `${activeRemote.name} · ${activeRemote.url}${activeRemote.workspace ? ` · /w/${activeRemote.workspace}` : ""}`
+        : "Local Solo daemon";
+    }
+    if (targetPill) {
+      targetPill.textContent = activeRemote ? "Remote" : "Local";
+      targetPill.className = activeRemote ? "chip chip-ok" : "chip chip-teal";
+    }
+    if (useLocalBtn) {
+      useLocalBtn.classList.toggle("hidden", !activeRemote);
+      useLocalBtn.disabled = state.busy;
+    }
+
+    const gwList = $("remote-gateways-list");
+    if (gwList) {
+      gwList.replaceChildren();
+      const gateways = Array.isArray(snap.remote_gateways) ? snap.remote_gateways : [];
+      for (const gw of gateways) {
+        const isCurrent = activeTarget === `remote:${gw.name}` || activeTarget === gw.name;
+        const badges = [];
+        if (gw.workspace) {
+          badges.push(el("span", { class: "chip", text: gw.workspace }));
+        }
+        if (gw.has_token_file) {
+          badges.push(el("span", { class: "chip chip-ok", text: "Token file" }));
+        }
+        if (isCurrent) {
+          badges.push(el("span", { class: "chip chip-teal", text: "Active" }));
+        }
+        gwList.appendChild(
+          el("div", { class: "gw-row" }, [
+            el("div", { class: "gw-row-main" }, [
+              el("div", { class: "gw-row-head" }, [
+                el("span", { class: "gw-row-name", text: gw.name }),
+                ...badges,
+              ]),
+              el("div", { class: "gw-row-url", text: gw.url }),
+            ]),
+            el("div", { class: "gw-row-actions" }, [
+              el("button", {
+                type: "button",
+                class: isCurrent ? "btn btn-sm" : "btn btn-sm btn-primary",
+                text: isCurrent ? "Connected" : "Connect",
+                disabled: state.busy || isCurrent,
+                onClick: async () => {
+                  const res = await runAction(
+                    `Switch to ${gw.name}`,
+                    () => tauriInvoke("set_active_target_cmd", { targetId: `remote:${gw.name}` }),
+                    { refreshAfter: false }
+                  );
+                  if (res) {
+                    state.capabilitiesTargetKey = null;
+                    resetMountedViews();
+                    await refresh();
+                    setToast("success", `Connected to gateway "${gw.name}".`);
+                  }
+                },
+              }),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm btn-ghost",
+                text: "Remove",
+                disabled: state.busy,
+                onClick: async () => {
+                  const res = await runAction(
+                    `Remove ${gw.name}`,
+                    () => tauriInvoke("clear_remote_gateway_cmd", { name: gw.name }),
+                    { refreshAfter: false }
+                  );
+                  if (res) {
+                    state.capabilitiesTargetKey = null;
+                    resetMountedViews();
+                    await refresh();
+                    setToast("success", `Removed gateway "${gw.name}".`);
+                  }
+                },
+              }),
+            ]),
+          ])
+        );
+      }
+    }
+
+    const tokenLabel = $("remote-gw-token-label");
+    if (tokenLabel) {
+      tokenLabel.textContent = state.remoteTokenFile
+        ? basenameOf(state.remoteTokenFile)
+        : "None selected";
+    }
+    $("remote-gw-clear-token-btn")?.classList.toggle("hidden", !state.remoteTokenFile);
+    const gwStatus = $("remote-gw-status");
+    if (gwStatus) {
+      if (state.remoteGwStatus?.text) {
+        gwStatus.textContent = state.remoteGwStatus.text;
+        gwStatus.className = `inline-feedback-text${
+          state.remoteGwStatus.kind === "ok"
+            ? " is-ok"
+            : state.remoteGwStatus.kind === "err"
+              ? " is-err"
+              : ""
+        }`;
+      } else {
+        gwStatus.textContent = "";
+        gwStatus.className = "inline-feedback-text";
+      }
+    }
+    const gwSaveBtn = $("remote-gw-save-btn");
+    if (gwSaveBtn) gwSaveBtn.disabled = state.busy;
+
     $("uninstall-preview-btn").disabled = state.busy;
     const panel = $("uninstall-preview-panel");
     const preservedList = $("uninstall-preserved-list");
@@ -1653,8 +2135,8 @@
     renderSidebar(snap);
     renderTopbar(snap);
 
-    const isExplore = state.activeView === "explore";
-    $("view-body")?.classList.toggle("view-body-fullbleed", isExplore);
+    const isFullbleed = FULLBLEED_VIEWS.has(state.activeView);
+    $("view-body")?.classList.toggle("view-body-fullbleed", isFullbleed);
 
     for (const viewId of Object.keys(VIEW_META)) {
       const panel = $(`view-${viewId}`);
@@ -1663,6 +2145,9 @@
 
     if (state.activeView === "overview") renderOverviewView(snap);
     if (state.activeView === "explore") renderExploreView(snap);
+    if (state.activeView === "runs") renderWorkbenchView("runs", snap);
+    if (state.activeView === "chat") renderWorkbenchView("chat", snap);
+    if (state.activeView === "inspector") renderWorkbenchView("inspector", snap);
     if (state.activeView === "ingest") renderIngestView(snap);
     if (state.activeView === "clients") renderClientsView(snap);
     if (state.activeView === "search") renderSearchView(snap);
@@ -1751,6 +2236,12 @@
       const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
       if (res) setToast("success", "Daemon started.");
     });
+    for (const id of ["runs-start-daemon-btn", "chat-start-daemon-btn", "inspector-start-daemon-btn"]) {
+      $(id)?.addEventListener("click", async () => {
+        const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
+        if (res) setToast("success", "Daemon started.");
+      });
+    }
 
     $("overview-reveal-btn").addEventListener("click", () => {
       const path = getActiveWorkspace(state.snapshot)?.sync_path;
@@ -1961,6 +2452,89 @@
         await refresh();
       } catch (err) {
         setToast("danger", `Could not update login autostart: ${err}`);
+      }
+    });
+
+    $("dev-inspector-switch")?.addEventListener("click", () => {
+      state.devInspectorEnabled = !state.devInspectorEnabled;
+      try {
+        localStorage.setItem(DEV_INSPECTOR_STORAGE_KEY, state.devInspectorEnabled ? "1" : "0");
+      } catch {
+        // Ignore restricted storage environments.
+      }
+      if (!state.devInspectorEnabled && state.activeView === "inspector") {
+        const wb = computeWorkbenchVisibility(state.snapshot);
+        if (!wb.showInspector) {
+          state.activeView = "settings";
+        }
+      }
+      render();
+    });
+
+    $("remote-use-local-btn")?.addEventListener("click", async () => {
+      const res = await runAction(
+        "Switch to local daemon",
+        () => tauriInvoke("set_active_target_cmd", { targetId: "local" }),
+        { refreshAfter: false }
+      );
+      if (res) {
+        state.capabilitiesTargetKey = null;
+        resetMountedViews();
+        await refresh();
+        setToast("success", "Switched back to local Solo daemon.");
+      }
+    });
+
+    $("remote-gw-pick-token-btn")?.addEventListener("click", async () => {
+      try {
+        const file = await tauriInvoke("pick_key_file_cmd", {});
+        if (!file) return;
+        state.remoteTokenFile = file;
+        renderSettingsView(state.snapshot);
+      } catch (err) {
+        setToast("danger", `Could not select token file: ${err}`);
+      }
+    });
+
+    $("remote-gw-clear-token-btn")?.addEventListener("click", () => {
+      state.remoteTokenFile = "";
+      renderSettingsView(state.snapshot);
+    });
+
+    $("remote-gw-save-btn")?.addEventListener("click", async () => {
+      const name = ($("remote-gw-name")?.value || "").trim();
+      const url = ($("remote-gw-url")?.value || "").trim();
+      const workspace = ($("remote-gw-workspace")?.value || "").trim() || null;
+      const tokenFile = state.remoteTokenFile || null;
+      if (!name || !url) {
+        state.remoteGwStatus = { kind: "err", text: "Profile name and gateway URL are required." };
+        renderSettingsView(state.snapshot);
+        return;
+      }
+      const res = await runAction(
+        "Save remote gateway",
+        () =>
+          tauriInvoke("set_remote_gateway_cmd", {
+            name,
+            url,
+            workspace,
+            tokenFile,
+          }),
+        { refreshAfter: false }
+      );
+      if (res) {
+        state.remoteTokenFile = "";
+        if ($("remote-gw-name")) $("remote-gw-name").value = "";
+        if ($("remote-gw-url")) $("remote-gw-url").value = "";
+        if ($("remote-gw-workspace")) $("remote-gw-workspace").value = "";
+        state.remoteGwStatus = { kind: "ok", text: `Saved and connected to "${name}".` };
+        state.capabilitiesTargetKey = null;
+        resetMountedViews();
+        await refresh();
+        setToast("success", `Connected to remote gateway "${name}".`);
+      } else {
+        state.remoteGwStatus = { kind: "err", text: "Could not save gateway (check URL and name)." };
+        renderSettingsView(state.snapshot);
       }
     });
 
@@ -2236,6 +2810,7 @@
 
   function bindTrayEvents() {
     tauriListen("escurel://status-updated", () => refresh());
+    tauriListen("escurel://live-update", () => refreshActiveLiveViews());
     tauriListen("escurel://navigate", (event) => {
       const target =
         typeof event?.payload === "string"

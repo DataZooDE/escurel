@@ -506,7 +506,8 @@ code {
   overflow: hidden;
 }
 
-.explore-mount {
+.explore-mount,
+.workbench-mount {
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -517,6 +518,17 @@ code {
 
 .explore-mount > escurel-knowledge-explorer {
   display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workbench-mount > escurel-runs-panel,
+.workbench-mount > escurel-chat-panel,
+.workbench-mount > escurel-inspector-shell {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
   min-width: 0;
@@ -2138,6 +2150,76 @@ code {
 
 .uninstall-col-title.is-ok {
   color: var(--success);
+}
+
+/* Remote Team / Org Gateway Card */
+.gw-list:empty {
+  display: none;
+}
+
+.gw-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--line);
+  background: #FFFFFF;
+}
+
+.gw-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.gw-row-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.gw-row-name {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--ink);
+}
+
+.gw-row-url {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  color: var(--ink-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gw-form {
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+  background: #FFFFFF;
+}
+
+.gw-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.gw-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
 }
 
 .uninstall-col-title.is-warn {
