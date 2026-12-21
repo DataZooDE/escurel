@@ -17,6 +17,7 @@ pub(super) const SKILL_URI: &str = "ui://escurel/skill.html";
 pub(super) const REVIEW_URI: &str = "ui://escurel/review.html";
 pub(super) const INSPECTOR_URI: &str = "ui://escurel/inspector.html";
 pub(super) const RUN_URI: &str = "ui://escurel/run.html";
+pub(super) const INBOX_URI: &str = "ui://escurel/inbox.html";
 
 /// JSON-RPC / MCP error code for "Resource not found".
 const RESOURCE_NOT_FOUND_CODE: i32 = -32002;
@@ -65,6 +66,12 @@ const UI_RESOURCES: &[UiResource] = &[
         description: "Inspect run tool calls, lineage, and events.",
         html: include_str!("../../../../packages/escurel-ui/dist/mcp-apps/run.html"),
     },
+    UiResource {
+        uri: INBOX_URI,
+        name: "Escurel Inbox",
+        description: "Triage, capture, and assign inbox events.",
+        html: include_str!("../../../../packages/escurel-ui/dist/mcp-apps/inbox.html"),
+    },
 ];
 
 /// Return the MCP Apps `ui://` resource URI associated with a tool, if any.
@@ -80,6 +87,7 @@ pub(super) fn tool_ui_resource_uri(tool_name: &str) -> Option<&'static str> {
         | "list_endpoints"
         | "admin_webhook_deliveries" => INSPECTOR_URI,
         "get_run_tool_calls" | "list_lineage" | "list_events" => RUN_URI,
+        "list_inbox" | "capture_event" | "assign_event" => INBOX_URI,
         _ => return None,
     })
 }

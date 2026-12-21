@@ -46,6 +46,11 @@ const EXPECTED_RESOURCES: &[(&str, &str, &str)] = &[
         "Escurel Run View",
         "escurel-runs-panel",
     ),
+    (
+        "ui://escurel/inbox.html",
+        "Escurel Inbox",
+        "escurel-inbox-panel",
+    ),
 ];
 
 const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
@@ -65,6 +70,9 @@ const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
     ("get_run_tool_calls", "ui://escurel/run.html"),
     ("list_lineage", "ui://escurel/run.html"),
     ("list_events", "ui://escurel/run.html"),
+    ("list_inbox", "ui://escurel/inbox.html"),
+    ("capture_event", "ui://escurel/inbox.html"),
+    ("assign_event", "ui://escurel/inbox.html"),
 ];
 
 async fn post_mcp_raw(url: &str, token: Option<&str>, body: Value) -> (reqwest::StatusCode, Value) {
