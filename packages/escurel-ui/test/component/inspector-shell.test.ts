@@ -264,14 +264,41 @@ describe('<escurel-runs-panel>', () => {
     await el.updateComplete;
 
     const detail = el.shadowRoot?.querySelector('escurel-run-detail') as (HTMLElement & {
+      updateComplete?: Promise<boolean>;
       view?: { calls: Array<{ tool: string }> };
-      transcript?: { records: Array<{ summary: string }> };
+      transcript?: { status: string; records?: Array<{ summary: string }> };
     }) | null;
     expect(detail).to.not.equal(null);
     expect(detail?.view?.calls).to.have.length(1);
     expect(detail?.view?.calls[0]?.tool).to.equal('query_instance');
-    expect(detail?.transcript?.records[0]?.summary).to.equal('SLA €420 — Prüfung bestanden');
+    expect(detail?.transcript?.status).to.equal('ready');
+    expect(detail?.transcript?.records?.[0]?.summary).to.equal('SLA €420 — Prüfung bestanden');
     expect(el.shadowRoot?.textContent ?? '').to.include('supplier-risk-audit');
+
+    // Click the inner Transcript tab and verify it renders records instead of hanging on "Loading the transcript…"
+    const transcriptTab = Array.from(
+      detail?.shadowRoot?.querySelectorAll('button[role="tab"]') ?? [],
+    ).find((b) => b.textContent?.includes('Transcript')) as HTMLButtonElement | undefined;
+    expect(transcriptTab).to.not.equal(undefined);
+    transcriptTab!.click();
+    await new Promise((r) => setTimeout(r, 60));
+    await detail?.updateComplete;
+    const txText =
+      detail?.shadowRoot?.querySelector('escurel-run-transcript')?.shadowRoot?.textContent ?? '';
+    expect(txText).to.include('SLA €420 — Prüfung bestanden');
+    expect(detail?.shadowRoot?.textContent ?? '').to.not.include('Loading the transcript');
+
+    // Click Thread Graph tab and verify nodes render instead of hanging on "Loading thread…"
+    const threadBtn = el.shadowRoot?.querySelector('[data-subtab="thread"]') as HTMLButtonElement | null;
+    expect(threadBtn).to.not.equal(null);
+    threadBtn!.click();
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+    const canvas = el.shadowRoot?.querySelector('escurel-thread-canvas');
+    expect(canvas).to.not.equal(null);
+    expect(canvas?.shadowRoot?.textContent ?? '').to.not.include('Loading thread');
+    const treeItems = canvas?.shadowRoot?.querySelectorAll('[role="treeitem"]') ?? [];
+    expect(treeItems.length).to.equal(2);
   });
 });
 

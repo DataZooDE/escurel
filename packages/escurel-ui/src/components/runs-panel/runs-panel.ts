@@ -6,12 +6,22 @@ import { theme } from '../../theme/theme.css';
 import type { EscurelTransport } from '../../transport/types';
 import type { Event as EscurelEvent, LineageNode, RunToolCall } from '../../shared/types';
 import type {
+  FocusGraph,
+  FocusStep,
+  LaidOutNode,
+  NodeTarget,
+  NodeTone,
   RunView,
+  RunWebviewToHost,
   ThreadLayout,
   ThreadNode,
+  ThreadNodeKind,
   ThreadView,
   ToolCallRow,
+  TranscriptKind,
+  TranscriptRecord,
   TranscriptState,
+  Wire,
 } from '../../shared/protocol';
 
 interface RecentRunEntry {
@@ -21,10 +31,66 @@ interface RecentRunEntry {
   at?: string;
 }
 
+const VALID_TRANSCRIPT_KINDS = new Set<TranscriptKind>([
+  'tool_call',
+  'tool_result',
+  'message',
+  'error',
+  'command',
+]);
+
+function normalizeTranscriptKind(raw: unknown): TranscriptKind {
+  if (typeof raw === 'string' && VALID_TRANSCRIPT_KINDS.has(raw as TranscriptKind)) {
+    return raw as TranscriptKind;
+  }
+  return 'message';
+}
+
 function decodeBase64Utf8(b64: string): string {
   const binary = atob(b64);
   const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
   return new TextDecoder('utf-8').decode(bytes);
+}
+
+function parseTranscriptJsonl(raw: string): TranscriptRecord[] {
+  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  let firstAtMs: number | undefined;
+  return lines.map((line, i): TranscriptRecord => {
+    let parsed: Record<string, unknown> = {};
+    try {
+      const val = JSON.parse(line) as unknown;
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        parsed = val as Record<string, unknown>;
+      }
+    } catch {
+      return { i, kind: 'message', attempt: 1, summary: line.slice(0, 200) };
+    }
+    const atMs = typeof parsed.at_ms === 'number' ? parsed.at_ms : undefined;
+    if (atMs !== undefined && firstAtMs === undefined) firstAtMs = atMs;
+    const offsetMs =
+      atMs !== undefined && firstAtMs !== undefined ? Math.max(0, atMs - firstAtMs) : undefined;
+    const name =
+      typeof parsed.name === 'string'
+        ? parsed.name
+        : typeof parsed.tool === 'string'
+          ? parsed.tool
+          : undefined;
+    const summary =
+      typeof parsed.summary === 'string'
+        ? parsed.summary
+        : typeof parsed.text === 'string'
+          ? parsed.text
+          : line.slice(0, 200);
+    return {
+      i,
+      kind: normalizeTranscriptKind(parsed.kind),
+      attempt: typeof parsed.attempt === 'number' && parsed.attempt >= 1 ? parsed.attempt : 1,
+      ...(name ? { name } : {}),
+      ...(typeof parsed.digest === 'string' ? { digest: parsed.digest } : {}),
+      summary,
+      ...(offsetMs !== undefined ? { offsetMs } : {}),
+    };
+  });
 }
 
 function mapToolCalls(calls: readonly RunToolCall[]): ToolCallRow[] {
@@ -59,6 +125,13 @@ function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEntry[] {
   return out;
 }
 
+function toneForStatus(kind: ThreadNodeKind, state: string | null): NodeTone {
+  if (state === 'failed' || state === 'dead_letter' || state === 'error') return 'failed';
+  if (kind === 'run') return 'run';
+  if (kind === 'event') return 'event';
+  return 'neutral';
+}
+
 function toRunView(
   runId: string,
   events: EscurelEvent[],
@@ -74,66 +147,184 @@ function toRunView(
   const status = node?.state ?? finished?.status ?? started?.status ?? 'unknown';
   return {
     runId,
-    skill,
+    ...(skill ? { skill } : {}),
     status,
-    tone:
-      status === 'processed'
-        ? 'ok'
-        : status === 'failed' || status === 'dead_letter'
-          ? 'error'
-          : status === 'running'
-            ? 'active'
-            : 'muted',
+    tone: toneForStatus('run', status),
     ...(started?.at ?? nodeAt ? { startedAt: started?.at ?? nodeAt } : {}),
     ...(finished?.at ? { finishedAt: finished.at } : {}),
     attempts: [],
     plan: [],
     calls,
     nextAfter,
-    coverage: 'partial',
     controls: [],
     injections: [],
-  } as unknown as RunView;
+  };
 }
 
-function toThreadView(
+function nodeKindOf(type: string): ThreadNodeKind {
+  if (type === 'run') return 'run';
+  if (type === 'changeset') return 'changeset';
+  if (type === 'draft') return 'draft';
+  return 'event';
+}
+
+function nodeTargetOf(kind: ThreadNodeKind, n: LineageNode, rootEventId: string): NodeTarget {
+  if (kind === 'run') return { open: 'run', runId: n.id };
+  if (kind === 'draft') return { open: 'review', draftId: n.id };
+  if (kind === 'changeset') return { open: 'review', changesetId: n.id };
+  return { open: 'thread', rootEventId };
+}
+
+function buildThreadGraph(
   rootEventId: string,
-  nodes: LineageNode[],
-): { view: ThreadView; layout: ThreadLayout } {
-  const threadNodes: ThreadNode[] = nodes.map((n) => ({
-    id: n.id,
-    kind: (n.type === 'run' ? 'run' : n.type === 'draft' ? 'draft' : 'event') as ThreadNode['kind'],
-    title: typeof n.title === 'string' ? n.title : n.id,
-    state: n.state ?? null,
-    skill: typeof n.skill === 'string' ? n.skill : undefined,
-    at: typeof n.at === 'string' ? n.at : null,
-  })) as unknown as ThreadNode[];
+  rawNodes: readonly LineageNode[],
+): { view: ThreadView; layout: ThreadLayout; focus: FocusGraph } {
+  const byId = new Map<string, LineageNode>();
+  for (const n of rawNodes) byId.set(n.id, n);
 
-  const laidOut = threadNodes.map((node, i) => ({
-    nodeId: node.id,
-    x: 40 + i * 240,
-    y: 48,
-    width: 200,
-    height: 92,
-  }));
+  const childrenMap = new Map<string, string[]>();
+  for (const n of rawNodes) {
+    const parentId = n.parent && byId.has(n.parent) ? n.parent : null;
+    if (parentId) {
+      const list = childrenMap.get(parentId) ?? [];
+      list.push(n.id);
+      childrenMap.set(parentId, list);
+    }
+  }
 
-  const view = {
+  const depthMap = new Map<string, number>();
+  const getDepth = (id: string, seen = new Set<string>()): number => {
+    if (depthMap.has(id)) return depthMap.get(id)!;
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const parentId = byId.get(id)?.parent;
+    const d = parentId && byId.has(parentId) ? getDepth(parentId, seen) + 1 : 0;
+    depthMap.set(id, d);
+    return d;
+  };
+
+  const threadNodes: ThreadNode[] = rawNodes.map((n) => {
+    const kind = nodeKindOf(n.type);
+    const parent = n.parent && byId.has(n.parent) ? n.parent : null;
+    const children = childrenMap.get(n.id) ?? [];
+    const skill = typeof n.skill === 'string' ? n.skill : undefined;
+    const at = typeof n.at === 'string' ? n.at : undefined;
+    const title = typeof n.title === 'string' && n.title.trim() ? n.title : n.id;
+    const meta: string[] = [];
+    if (skill) meta.push(skill);
+    if (at) meta.push(at);
+    return {
+      id: n.id,
+      kind,
+      parent,
+      children,
+      state: n.state ?? null,
+      tone: toneForStatus(kind, n.state ?? null),
+      title,
+      meta,
+      chips: n.state ? [{ text: n.state, tone: toneForStatus(kind, n.state) }] : [],
+      target: nodeTargetOf(kind, n, rootEventId),
+      collapsible: children.length > 0,
+    };
+  });
+
+  const colBuckets = new Map<number, ThreadNode[]>();
+  for (const node of threadNodes) {
+    const col = getDepth(node.id);
+    const list = colBuckets.get(col) ?? [];
+    list.push(node);
+    colBuckets.set(col, list);
+  }
+
+  const sortedCols = [...colBuckets.keys()].sort((a, b) => a - b);
+  const colWidth = 220;
+  const colGap = 48;
+  const rowHeight = 96;
+  const rowGap = 24;
+  const padX = 32;
+  const padY = 48;
+
+  const laidOutNodes: LaidOutNode[] = [];
+  const laidOutById = new Map<string, LaidOutNode>();
+  const columnHeaders: { label: string; x: number }[] = [];
+  let maxBottom = padY + rowHeight;
+
+  for (const colIdx of sortedCols) {
+    const bucket = colBuckets.get(colIdx) ?? [];
+    const x = padX + colIdx * (colWidth + colGap);
+    const label = colIdx === 0 ? 'Event' : colIdx === 1 ? 'Run' : `Step ${colIdx}`;
+    columnHeaders.push({ label, x });
+    bucket.forEach((node, rowIdx) => {
+      const y = padY + rowIdx * (rowHeight + rowGap);
+      const laid: LaidOutNode = {
+        id: node.id,
+        column: colIdx,
+        x,
+        y,
+        width: colWidth,
+        height: rowHeight,
+        hidden: false,
+      };
+      laidOutNodes.push(laid);
+      laidOutById.set(node.id, laid);
+      if (y + rowHeight > maxBottom) maxBottom = y + rowHeight;
+    });
+  }
+
+  const wires: Wire[] = [];
+  for (const node of threadNodes) {
+    if (!node.parent) continue;
+    const from = laidOutById.get(node.parent);
+    const to = laidOutById.get(node.id);
+    if (!from || !to) continue;
+    const x1 = from.x + from.width;
+    const y1 = from.y + from.height / 2;
+    const x2 = to.x;
+    const y2 = to.y + to.height / 2;
+    const mx = (x1 + x2) / 2;
+    wires.push({
+      from: from.id,
+      to: to.id,
+      path: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+      style: node.kind === 'draft' ? 'promoted' : 'solid',
+    });
+  }
+
+  const steps: Record<string, FocusStep> = {};
+  for (const node of threadNodes) {
+    const col = getDepth(node.id);
+    const bucket = colBuckets.get(col) ?? [];
+    const idx = bucket.findIndex((n) => n.id === node.id);
+    const step: FocusStep = {};
+    if (node.parent) step.back = node.parent;
+    if (node.children[0]) step.next = node.children[0];
+    if (idx > 0 && bucket[idx - 1]) step.up = bucket[idx - 1]!.id;
+    if (idx >= 0 && idx + 1 < bucket.length && bucket[idx + 1]) step.down = bucket[idx + 1]!.id;
+    steps[node.id] = step;
+  }
+
+  const boundsWidth = Math.max(
+    420,
+    padX * 2 + sortedCols.length * colWidth + Math.max(0, sortedCols.length - 1) * colGap,
+  );
+  const first = laidOutNodes[0]?.id ?? rootEventId;
+
+  const view: ThreadView = {
     rootEventId,
-    title: rootEventId,
     nodes: threadNodes,
-    edges: [],
-    truncated: false,
-  } as unknown as ThreadView;
+    columns: columnHeaders.map((c) => c.label),
+    loadingMore: false,
+  };
 
-  const layout = {
-    nodes: laidOut,
-    edges: [],
-    lanes: [],
-    columns: [],
-    bounds: { width: Math.max(400, laidOut.length * 240 + 80), height: 220 },
-  } as unknown as ThreadLayout;
+  const layout: ThreadLayout = {
+    nodes: laidOutNodes,
+    wires,
+    bounds: { width: boundsWidth, height: Math.max(220, maxBottom + 32) },
+    columnHeaders,
+    lanes: [{ index: 0, y: padY, height: Math.max(rowHeight, maxBottom - padY) }],
+  };
 
-  return { view, layout };
+  return { view, layout, focus: { first, steps } };
 }
 
 export class EscurelRunsPanel extends LitElement {
@@ -148,11 +339,14 @@ export class EscurelRunsPanel extends LitElement {
   @state() private transcript?: TranscriptState;
   @state() private threadView?: ThreadView;
   @state() private threadLayout?: ThreadLayout;
+  @state() private threadFocus?: FocusGraph;
   @state() private subTab: 'detail' | 'thread' = 'detail';
   @state() private loading = false;
   @state() private discovered = false;
   @state() private error?: string;
   @state() private runIdInput = '';
+
+  private cachedTranscript: TranscriptState | undefined;
 
   static override styles = [
     theme,
@@ -234,6 +428,13 @@ export class EscurelRunsPanel extends LitElement {
         min-height: 0;
         overflow: auto;
         padding: 10px 14px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      escurel-thread-canvas {
+        flex: 1;
+        min-height: 360px;
       }
 
       .error-box {
@@ -312,7 +513,9 @@ export class EscurelRunsPanel extends LitElement {
         this.runView = undefined;
         this.threadView = undefined;
         this.threadLayout = undefined;
+        this.threadFocus = undefined;
         this.transcript = undefined;
+        this.cachedTranscript = undefined;
       }
     } catch (e) {
       this.error = e instanceof Error ? e.message : String(e);
@@ -322,11 +525,39 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
+  private async fetchTranscriptState(runId: string): Promise<TranscriptState> {
+    if (!this.transport?.fetchRunTranscript) {
+      return { status: 'absent', message: 'Transcripts are not exposed by this server.' };
+    }
+    try {
+      const res = await this.transport.fetchRunTranscript(runId);
+      if (res?.blob?.bytes_base64) {
+        const decoded = decodeBase64Utf8(res.blob.bytes_base64);
+        const records = parseTranscriptJsonl(decoded);
+        return { status: 'ready', records };
+      }
+      return { status: 'absent', message: 'No transcript stored for this run.' };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes('transcript_absent')) {
+        return { status: 'absent', message: 'No transcript stored for this run.' };
+      }
+      if (msg.includes('transcript_expired')) {
+        return { status: 'expired', message: 'This run transcript is past its retention window.' };
+      }
+      if (msg.includes('run_not_found')) {
+        return { status: 'not-found', message: 'Transcript unavailable for this run.' };
+      }
+      return { status: 'error', message: msg };
+    }
+  }
+
   async loadRun(runId: string): Promise<void> {
     if (!this.transport || !runId.trim()) return;
     this.loading = true;
     this.error = undefined;
     this.runIdInput = runId;
+    this.cachedTranscript = undefined;
     try {
       const eventsPage = (await this.transport.listEvents?.({ run_id: runId })) ?? {
         events: [],
@@ -357,49 +588,19 @@ export class EscurelRunsPanel extends LitElement {
         callsRes.next_after ?? null,
       );
       if (rootEventId && (lineage.nodes ?? []).length) {
-        const built = toThreadView(rootEventId, lineage.nodes);
+        const built = buildThreadGraph(rootEventId, lineage.nodes);
         this.threadView = built.view;
         this.threadLayout = built.layout;
+        this.threadFocus = built.focus;
       } else {
         this.threadView = undefined;
         this.threadLayout = undefined;
+        this.threadFocus = undefined;
       }
 
-      if (this.transport.fetchRunTranscript) {
-        try {
-          const res = await this.transport.fetchRunTranscript(runId);
-          if (res?.blob?.bytes_base64) {
-            const decoded = decodeBase64Utf8(res.blob.bytes_base64);
-            const lines = decoded.split(/\r?\n/).filter((l) => l.trim().length > 0);
-            const records = lines.map((line, index) => {
-              let parsed: Record<string, unknown> = {};
-              try {
-                parsed = JSON.parse(line) as Record<string, unknown>;
-              } catch {
-                parsed = { summary: line };
-              }
-              return {
-                index,
-                kind: typeof parsed.kind === 'string' ? parsed.kind : 'message',
-                atMs: typeof parsed.at_ms === 'number' ? parsed.at_ms : index * 1000,
-                offsetMs: index * 1000,
-                summary: typeof parsed.summary === 'string' ? parsed.summary : line.slice(0, 140),
-                detail: line,
-              };
-            });
-            this.transcript = {
-              status: 'ready',
-              records,
-              truncated: false,
-              total: records.length,
-            } as unknown as TranscriptState;
-          } else {
-            this.transcript = undefined;
-          }
-        } catch {
-          this.transcript = undefined;
-        }
-      }
+      const tx = await this.fetchTranscriptState(runId);
+      this.cachedTranscript = tx;
+      this.transcript = tx;
       this.discovered = true;
     } catch (e) {
       this.error = e instanceof Error ? e.message : String(e);
@@ -408,8 +609,43 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
+  private async handleRunMessage(msg: RunWebviewToHost): Promise<void> {
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.type) {
+      case 'load-transcript': {
+        if (this.cachedTranscript && this.cachedTranscript.status !== 'error') {
+          // Emit a fresh object reference so Lit re-renders even after run-detail set `loading`.
+          this.transcript = { ...this.cachedTranscript };
+        } else if (this.runIdInput.trim()) {
+          const tx = await this.fetchTranscriptState(this.runIdInput.trim());
+          this.cachedTranscript = tx;
+          this.transcript = tx;
+        } else {
+          this.transcript = { status: 'absent', message: 'No run selected.' };
+        }
+        return;
+      }
+      case 'open-thread':
+        this.subTab = 'thread';
+        return;
+      case 'refresh':
+        if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
+        else await this.discoverRuns();
+        return;
+      case 'copy-run-id':
+        if (this.runIdInput) await navigator.clipboard?.writeText(this.runIdInput).catch(() => undefined);
+        return;
+      case 'copy-trace-id':
+        await navigator.clipboard?.writeText(msg.traceId).catch(() => undefined);
+        return;
+      default:
+        return;
+    }
+  }
+
   override render() {
     const showEmpty = !this.loading && !this.runView && this.discovered;
+    const hasThread = Boolean(this.threadView && this.threadLayout && this.threadFocus);
     return html`
       <header class="runs-header">
         <span class="title">Runs ${this.runIdInput ? `· ${this.runIdInput}` : ''}</span>
@@ -432,6 +668,7 @@ export class EscurelRunsPanel extends LitElement {
         </button>
         <button
           type="button"
+          data-subtab="detail"
           aria-pressed=${this.subTab === 'detail' ? 'true' : 'false'}
           @click=${() => {
             this.subTab = 'detail';
@@ -441,6 +678,7 @@ export class EscurelRunsPanel extends LitElement {
         </button>
         <button
           type="button"
+          data-subtab="thread"
           aria-pressed=${this.subTab === 'thread' ? 'true' : 'false'}
           @click=${() => {
             this.subTab = 'thread';
@@ -476,12 +714,19 @@ export class EscurelRunsPanel extends LitElement {
               ? html`<escurel-run-detail
                   .view=${this.runView}
                   .transcript=${this.transcript}
+                  @escurel-message=${(e: CustomEvent<RunWebviewToHost>) =>
+                    void this.handleRunMessage(e.detail)}
                 ></escurel-run-detail>`
               : nothing
-            : html`<escurel-thread-canvas
-                .view=${this.threadView}
-                .layout=${this.threadLayout}
-              ></escurel-thread-canvas>`}
+            : hasThread
+              ? html`<escurel-thread-canvas
+                  .view=${this.threadView}
+                  .layout=${this.threadLayout}
+                  .focus=${this.threadFocus}
+                ></escurel-thread-canvas>`
+              : html`<div class="empty-state" role="status">
+                  No lineage graph available for this run yet.
+                </div>`}
       </main>
     `;
   }

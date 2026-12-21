@@ -53,10 +53,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
 </head>
 <body>
 <div id="app"></div>
-<script>"use strict";(()=>{var Jt=Object.defineProperty;var er=Object.getOwnPropertyDescriptor;var g=(s,t,e,r)=>{for(var o=r>1?void 0:r?er(t,e):t,n=s.length-1,i;n>=0;n--)(i=s[n])&&(o=(r?i(t,e,o):i(o))||o);return r&&o&&Jt(t,e,o),o};var Q=globalThis,J=Q.ShadowRoot&&(Q.ShadyCSS===void 0||Q.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,ge=Symbol(),De=new WeakMap,F=class{constructor(t,e,r){if(this._$cssResult$=!0,r!==ge)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=t,this.t=e}get styleSheet(){let t=this.o,e=this.t;if(J&&t===void 0){let r=e!==void 0&&e.length===1;r&&(t=De.get(e)),t===void 0&&((this.o=t=new CSSStyleSheet).replaceSync(this.cssText),r&&De.set(e,t))}return t}toString(){return this.cssText}},qe=s=>new F(typeof s=="string"?s:s+"",void 0,ge),w=(s,...t)=>{let e=s.length===1?s[0]:t.reduce((r,o,n)=>r+(i=>{if(i._$cssResult$===!0)return i.cssText;if(typeof i=="number")return i;throw Error("Value passed to 'css' function must be a 'css' function result: "+i+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(o)+s[n+1],s[0]);return new F(e,s,ge)},Fe=(s,t)=>{if(J)s.adoptedStyleSheets=t.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of t){let r=document.createElement("style"),o=Q.litNonce;o!==void 0&&r.setAttribute("nonce",o),r.textContent=e.cssText,s.appendChild(r)}},fe=J?s=>s:s=>s instanceof CSSStyleSheet?(t=>{let e="";for(let r of t.cssRules)e+=r.cssText;return qe(e)})(s):s;var{is:tr,defineProperty:rr,getOwnPropertyDescriptor:sr,getOwnPropertyNames:or,getOwnPropertySymbols:nr,getPrototypeOf:ir}=Object,ee=globalThis,He=ee.trustedTypes,ar=He?He.emptyScript:"",dr=ee.reactiveElementPolyfillSupport,H=(s,t)=>s,U={toAttribute(s,t){switch(t){case Boolean:s=s?ar:null;break;case Object:case Array:s=s==null?s:JSON.stringify(s)}return s},fromAttribute(s,t){let e=s;switch(t){case Boolean:e=s!==null;break;case Number:e=s===null?null:Number(s);break;case Object:case Array:try{e=JSON.parse(s)}catch{e=null}}return e}},te=(s,t)=>!tr(s,t),Ue={attribute:!0,type:String,converter:U,reflect:!1,useDefault:!1,hasChanged:te};Symbol.metadata??=Symbol("metadata"),ee.litPropertyMetadata??=new WeakMap;var E=class extends HTMLElement{static addInitializer(t){this._$Ei(),(this.l??=[]).push(t)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(t,e=Ue){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(t)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(t,e),!e.noAccessor){let r=Symbol(),o=this.getPropertyDescriptor(t,r,e);o!==void 0&&rr(this.prototype,t,o)}}static getPropertyDescriptor(t,e,r){let{get:o,set:n}=sr(this.prototype,t)??{get(){return this[e]},set(i){this[e]=i}};return{get:o,set(i){let d=o?.call(this);n?.call(this,i),this.requestUpdate(t,d,r)},configurable:!0,enumerable:!0}}static getPropertyOptions(t){return this.elementProperties.get(t)??Ue}static _$Ei(){if(this.hasOwnProperty(H("elementProperties")))return;let t=ir(this);t.finalize(),t.l!==void 0&&(this.l=[...t.l]),this.elementProperties=new Map(t.elementProperties)}static finalize(){if(this.hasOwnProperty(H("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(H("properties"))){let e=this.properties,r=[...or(e),...nr(e)];for(let o of r)this.createProperty(o,e[o])}let t=this[Symbol.metadata];if(t!==null){let e=litPropertyMetadata.get(t);if(e!==void 0)for(let[r,o]of e)this.elementProperties.set(r,o)}this._$Eh=new Map;for(let[e,r]of this.elementProperties){let o=this._$Eu(e,r);o!==void 0&&this._$Eh.set(o,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(t){let e=[];if(Array.isArray(t)){let r=new Set(t.flat(1/0).reverse());for(let o of r)e.unshift(fe(o))}else t!==void 0&&e.push(fe(t));return e}static _$Eu(t,e){let r=e.attribute;return r===!1?void 0:typeof r=="string"?r:typeof t=="string"?t.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(t=>this.enableUpdating=t),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(t=>t(this))}addController(t){(this._$EO??=new Set).add(t),this.renderRoot!==void 0&&this.isConnected&&t.hostConnected?.()}removeController(t){this._$EO?.delete(t)}_$E_(){let t=new Map,e=this.constructor.elementProperties;for(let r of e.keys())this.hasOwnProperty(r)&&(t.set(r,this[r]),delete this[r]);t.size>0&&(this._$Ep=t)}createRenderRoot(){let t=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return Fe(t,this.constructor.elementStyles),t}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(t=>t.hostConnected?.())}enableUpdating(t){}disconnectedCallback(){this._$EO?.forEach(t=>t.hostDisconnected?.())}attributeChangedCallback(t,e,r){this._$AK(t,r)}_$ET(t,e){let r=this.constructor.elementProperties.get(t),o=this.constructor._$Eu(t,r);if(o!==void 0&&r.reflect===!0){let n=(r.converter?.toAttribute!==void 0?r.converter:U).toAttribute(e,r.type);this._$Em=t,n==null?this.removeAttribute(o):this.setAttribute(o,n),this._$Em=null}}_$AK(t,e){let r=this.constructor,o=r._$Eh.get(t);if(o!==void 0&&this._$Em!==o){let n=r.getPropertyOptions(o),i=typeof n.converter=="function"?{fromAttribute:n.converter}:n.converter?.fromAttribute!==void 0?n.converter:U;this._$Em=o;let d=i.fromAttribute(e,n.type);this[o]=d??this._$Ej?.get(o)??d,this._$Em=null}}requestUpdate(t,e,r,o=!1,n){if(t!==void 0){let i=this.constructor;if(o===!1&&(n=this[t]),r??=i.getPropertyOptions(t),!((r.hasChanged??te)(n,e)||r.useDefault&&r.reflect&&n===this._$Ej?.get(t)&&!this.hasAttribute(i._$Eu(t,r))))return;this.C(t,e,r)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(t,e,{useDefault:r,reflect:o,wrapped:n},i){r&&!(this._$Ej??=new Map).has(t)&&(this._$Ej.set(t,i??e??this[t]),n!==!0||i!==void 0)||(this._$AL.has(t)||(this.hasUpdated||r||(e=void 0),this._$AL.set(t,e)),o===!0&&this._$Em!==t&&(this._$Eq??=new Set).add(t))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let t=this.scheduleUpdate();return t!=null&&await t,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[o,n]of this._$Ep)this[o]=n;this._$Ep=void 0}let r=this.constructor.elementProperties;if(r.size>0)for(let[o,n]of r){let{wrapped:i}=n,d=this[o];i!==!0||this._$AL.has(o)||d===void 0||this.C(o,void 0,n,d)}}let t=!1,e=this._$AL;try{t=this.shouldUpdate(e),t?(this.willUpdate(e),this._$EO?.forEach(r=>r.hostUpdate?.()),this.update(e)):this._$EM()}catch(r){throw t=!1,this._$EM(),r}t&&this._$AE(e)}willUpdate(t){}_$AE(t){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(t)),this.updated(t)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(t){return!0}update(t){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(t){}firstUpdated(t){}};E.elementStyles=[],E.shadowRootOptions={mode:"open"},E[H("elementProperties")]=new Map,E[H("finalized")]=new Map,dr?.({ReactiveElement:E}),(ee.reactiveElementVersions??=[]).push("2.1.2");var $e=globalThis,je=s=>s,re=$e.trustedTypes,Ve=re?re.createPolicy("lit-html",{createHTML:s=>s}):void 0,Ze="$lit$",P=`lit$${Math.random().toFixed(9).slice(2)}$`,Qe="?"+P,lr=`<${Qe}>`,L=document,V=()=>L.createComment(""),W=s=>s===null||typeof s!="object"&&typeof s!="function",ke=Array.isArray,cr=s=>ke(s)||typeof s?.[Symbol.iterator]=="function",me=`[ 	
-\f\r]`,j=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,We=/-->/g,Ke=/>/g,C=RegExp(`>|${me}(?:([^\\s"'>=/]+)(${me}*=${me}*(?:[^ 	
-\f\r"'\`<>=]|("|')|))|$)`,"g"),Ge=/'/g,Ye=/"/g,Je=/^(?:script|style|textarea|title)$/i,Re=s=>(t,...e)=>({_$litType$:s,strings:t,values:e}),l=Re(1),x=Re(2),Zr=Re(3),A=Symbol.for("lit-noChange"),c=Symbol.for("lit-nothing"),Xe=new WeakMap,z=L.createTreeWalker(L,129);function et(s,t){if(!ke(s)||!s.hasOwnProperty("raw"))throw Error("invalid template strings array");return Ve!==void 0?Ve.createHTML(t):t}var pr=(s,t)=>{let e=s.length-1,r=[],o,n=t===2?"<svg>":t===3?"<math>":"",i=j;for(let d=0;d<e;d++){let a=s[d],p,u,h=-1,m=0;for(;m<a.length&&(i.lastIndex=m,u=i.exec(a),u!==null);)m=i.lastIndex,i===j?u[1]==="!--"?i=We:u[1]!==void 0?i=Ke:u[2]!==void 0?(Je.test(u[2])&&(o=RegExp("</"+u[2],"g")),i=C):u[3]!==void 0&&(i=C):i===C?u[0]===">"?(i=o??j,h=-1):u[1]===void 0?h=-2:(h=i.lastIndex-u[2].length,p=u[1],i=u[3]===void 0?C:u[3]==='"'?Ye:Ge):i===Ye||i===Ge?i=C:i===We||i===Ke?i=j:(i=C,o=void 0);let b=i===C&&s[d+1].startsWith("/>")?" ":"";n+=i===j?a+lr:h>=0?(r.push(p),a.slice(0,h)+Ze+a.slice(h)+P+b):a+P+(h===-2?d:b)}return[et(s,n+(s[e]||"<?>")+(t===2?"</svg>":t===3?"</math>":"")),r]},K=class s{constructor({strings:t,_$litType$:e},r){let o;this.parts=[];let n=0,i=0,d=t.length-1,a=this.parts,[p,u]=pr(t,e);if(this.el=s.createElement(p,r),z.currentNode=this.el.content,e===2||e===3){let h=this.el.content.firstChild;h.replaceWith(...h.childNodes)}for(;(o=z.nextNode())!==null&&a.length<d;){if(o.nodeType===1){if(o.hasAttributes())for(let h of o.getAttributeNames())if(h.endsWith(Ze)){let m=u[i++],b=o.getAttribute(h).split(P),f=/([.?@])?(.*)/.exec(m);a.push({type:1,index:n,name:f[2],strings:b,ctor:f[1]==="."?be:f[1]==="?"?ye:f[1]==="@"?xe:O}),o.removeAttribute(h)}else h.startsWith(P)&&(a.push({type:6,index:n}),o.removeAttribute(h));if(Je.test(o.tagName)){let h=o.textContent.split(P),m=h.length-1;if(m>0){o.textContent=re?re.emptyScript:"";for(let b=0;b<m;b++)o.append(h[b],V()),z.nextNode(),a.push({type:2,index:++n});o.append(h[m],V())}}}else if(o.nodeType===8)if(o.data===Qe)a.push({type:2,index:n});else{let h=-1;for(;(h=o.data.indexOf(P,h+1))!==-1;)a.push({type:7,index:n}),h+=P.length-1}n++}}static createElement(t,e){let r=L.createElement("template");return r.innerHTML=t,r}};function B(s,t,e=s,r){if(t===A)return t;let o=r!==void 0?e._$Co?.[r]:e._$Cl,n=W(t)?void 0:t._$litDirective$;return o?.constructor!==n&&(o?._$AO?.(!1),n===void 0?o=void 0:(o=new n(s),o._$AT(s,e,r)),r!==void 0?(e._$Co??=[])[r]=o:e._$Cl=o),o!==void 0&&(t=B(s,o._$AS(s,t.values),o,r)),t}var ve=class{constructor(t,e){this._$AV=[],this._$AN=void 0,this._$AD=t,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(t){let{el:{content:e},parts:r}=this._$AD,o=(t?.creationScope??L).importNode(e,!0);z.currentNode=o;let n=z.nextNode(),i=0,d=0,a=r[0];for(;a!==void 0;){if(i===a.index){let p;a.type===2?p=new G(n,n.nextSibling,this,t):a.type===1?p=new a.ctor(n,a.name,a.strings,this,t):a.type===6&&(p=new we(n,this,t)),this._$AV.push(p),a=r[++d]}i!==a?.index&&(n=z.nextNode(),i++)}return z.currentNode=L,o}p(t){let e=0;for(let r of this._$AV)r!==void 0&&(r.strings!==void 0?(r._$AI(t,r,e),e+=r.strings.length-2):r._$AI(t[e])),e++}},G=class s{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(t,e,r,o){this.type=2,this._$AH=c,this._$AN=void 0,this._$AA=t,this._$AB=e,this._$AM=r,this.options=o,this._$Cv=o?.isConnected??!0}get parentNode(){let t=this._$AA.parentNode,e=this._$AM;return e!==void 0&&t?.nodeType===11&&(t=e.parentNode),t}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(t,e=this){t=B(this,t,e),W(t)?t===c||t==null||t===""?(this._$AH!==c&&this._$AR(),this._$AH=c):t!==this._$AH&&t!==A&&this._(t):t._$litType$!==void 0?this.$(t):t.nodeType!==void 0?this.T(t):cr(t)?this.k(t):this._(t)}O(t){return this._$AA.parentNode.insertBefore(t,this._$AB)}T(t){this._$AH!==t&&(this._$AR(),this._$AH=this.O(t))}_(t){this._$AH!==c&&W(this._$AH)?this._$AA.nextSibling.data=t:this.T(L.createTextNode(t)),this._$AH=t}$(t){let{values:e,_$litType$:r}=t,o=typeof r=="number"?this._$AC(t):(r.el===void 0&&(r.el=K.createElement(et(r.h,r.h[0]),this.options)),r);if(this._$AH?._$AD===o)this._$AH.p(e);else{let n=new ve(o,this),i=n.u(this.options);n.p(e),this.T(i),this._$AH=n}}_$AC(t){let e=Xe.get(t.strings);return e===void 0&&Xe.set(t.strings,e=new K(t)),e}k(t){ke(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,r,o=0;for(let n of t)o===e.length?e.push(r=new s(this.O(V()),this.O(V()),this,this.options)):r=e[o],r._$AI(n),o++;o<e.length&&(this._$AR(r&&r._$AB.nextSibling,o),e.length=o)}_$AR(t=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);t!==this._$AB;){let r=je(t).nextSibling;je(t).remove(),t=r}}setConnected(t){this._$AM===void 0&&(this._$Cv=t,this._$AP?.(t))}},O=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(t,e,r,o,n){this.type=1,this._$AH=c,this._$AN=void 0,this.element=t,this.name=e,this._$AM=o,this.options=n,r.length>2||r[0]!==""||r[1]!==""?(this._$AH=Array(r.length-1).fill(new String),this.strings=r):this._$AH=c}_$AI(t,e=this,r,o){let n=this.strings,i=!1;if(n===void 0)t=B(this,t,e,0),i=!W(t)||t!==this._$AH&&t!==A,i&&(this._$AH=t);else{let d=t,a,p;for(t=n[0],a=0;a<n.length-1;a++)p=B(this,d[r+a],e,a),p===A&&(p=this._$AH[a]),i||=!W(p)||p!==this._$AH[a],p===c?t=c:t!==c&&(t+=(p??"")+n[a+1]),this._$AH[a]=p}i&&!o&&this.j(t)}j(t){t===c?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,t??"")}},be=class extends O{constructor(){super(...arguments),this.type=3}j(t){this.element[this.name]=t===c?void 0:t}},ye=class extends O{constructor(){super(...arguments),this.type=4}j(t){this.element.toggleAttribute(this.name,!!t&&t!==c)}},xe=class extends O{constructor(t,e,r,o,n){super(t,e,r,o,n),this.type=5}_$AI(t,e=this){if((t=B(this,t,e,0)??c)===A)return;let r=this._$AH,o=t===c&&r!==c||t.capture!==r.capture||t.once!==r.once||t.passive!==r.passive,n=t!==c&&(r===c||o);o&&this.element.removeEventListener(this.name,this,r),n&&this.element.addEventListener(this.name,this,t),this._$AH=t}handleEvent(t){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,t):this._$AH.handleEvent(t)}},we=class{constructor(t,e,r){this.element=t,this.type=6,this._$AN=void 0,this._$AM=e,this.options=r}get _$AU(){return this._$AM._$AU}_$AI(t){B(this,t)}};var ur=$e.litHtmlPolyfillSupport;ur?.(K,G),($e.litHtmlVersions??=[]).push("3.3.3");var tt=(s,t,e)=>{let r=e?.renderBefore??t,o=r._$litPart$;if(o===void 0){let n=e?.renderBefore??null;r._$litPart$=o=new G(t.insertBefore(V(),n),n,void 0,e??{})}return o._$AI(s),o};var _e=globalThis,k=class extends E{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let t=super.createRenderRoot();return this.renderOptions.renderBefore??=t.firstChild,t}update(t){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(t),this._$Do=tt(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return A}};k._$litElement$=!0,k.finalized=!0,_e.litElementHydrateSupport?.({LitElement:k});var hr=_e.litElementPolyfillSupport;hr?.({LitElement:k});(_e.litElementVersions??=[]).push("4.2.2");var gr={attribute:!0,type:String,converter:U,reflect:!1,hasChanged:te},fr=(s=gr,t,e)=>{let{kind:r,metadata:o}=e,n=globalThis.litPropertyMetadata.get(o);if(n===void 0&&globalThis.litPropertyMetadata.set(o,n=new Map),r==="setter"&&((s=Object.create(s)).wrapped=!0),n.set(e.name,s),r==="accessor"){let{name:i}=e;return{set(d){let a=t.get.call(this);t.set.call(this,d),this.requestUpdate(i,a,s,!0,d)},init(d){return d!==void 0&&this.C(i,void 0,s,d),d}}}if(r==="setter"){let{name:i}=e;return function(d){let a=this[i];t.call(this,d),this.requestUpdate(i,a,s,!0,d)}}throw Error("Unsupported decorator location: "+r)};function y(s){return(t,e)=>typeof e=="object"?fr(s,t,e):((r,o,n)=>{let i=o.hasOwnProperty(n);return o.constructor.createProperty(n,r),i?Object.getOwnPropertyDescriptor(o,n):void 0})(s,t,e)}function v(s){return y({...s,state:!0,attribute:!1})}var mr=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function S(s){if(typeof s!="string")return;let t=mr.exec(s.trim());if(!t)return;let[,e,r,o,n]=t,i=(o??"").slice(0,3).padEnd(3,"0"),d=new Date(`${e}T${r}.${i}${n??"Z"}`);return Number.isNaN(d.getTime())?void 0:d}var Te=s=>String(s).padStart(2,"0");function Ae(s){let t=S(s);return t?`${Te(t.getUTCHours())}:${Te(t.getUTCMinutes())}:${Te(t.getUTCSeconds())}`:""}function oe(s){let t=S(s);return t?`${t.toISOString().slice(0,10)} ${Ae(s)} UTC`:""}function rt(s,t){let e=S(s),r=S(t);return!e||!r?"":Se(r.getTime()-e.getTime())}function Se(s,t={}){let e=Math.max(0,Math.round(s));if(e<1e3)return`${e} ms`;if(t.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let r=Math.round(e/1e3);if(r<60)return`${r} s`;let o=r%60;return o?`${Math.floor(r/60)} min ${o} s`:`${Math.floor(r/60)} min`}function st(s,t=new Date){let e=S(s);if(!e)return"";let r=Math.max(0,Math.floor((t.getTime()-e.getTime())/6e4));if(r<1)return"just now";if(r<60)return`${r} min ago`;let o=Math.floor(r/60);return o<24?`${o} h ago`:`${Math.floor(o/24)} d ago`}function ot(s){if(s<1024)return`${s} B`;let t=e=>String(Math.round(e*10)/10);return s<1024*1024?`${t(s/1024)} KB`:`${t(s/(1024*1024))} MB`}function nt(s){if(s<1)return"< 1 ms";if(s<1e3)return`${Math.round(s)} ms`;let t=s/1e3;if(t<60)return`${Math.round(t*10)/10} s`;let e=Math.round(t);return`${Math.floor(e/60)} min ${e%60} s`}var vr={list_inbox:"Read the inbox",list_events:"Read events",list_instances:"Looked up records",list_skills:"Read the skills",query_instance:"Queried records",expand:"Opened a page",read_page:"Read a page",search:"Searched",resolve:"Followed a link",neighbours:"Looked at related pages",create_draft:"Proposed a change",update_page:"Changed a page",capture_event:"Filed an event",assign_event:"Handed an event on",apply_op:"Edited a page",close_session:"Saved its edits",report_progress:"Reported progress"};function br(s){let t=vr[s];if(t)return t;let e=s.replace(/[_-]+/g," ").trim();return e?e.charAt(0).toUpperCase()+e.slice(1):"Tool call"}var yr="The gateway records the size and timing of each call, not its arguments or its result.",xr="Open a step to see what it asked and what came back. Both are shortened, and credentials are removed.";function lt(s){return s.some(t=>t.argsSummary||t.resultSummary)?xr:yr}function it(s){if(!s)return"";try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}function at(s){if(s<=0)return"0";if(s<1e3)return`${Math.round(s)} ms`;if(s<6e4)return`${Math.round(s/100)/10} s`;let t=Math.round(s/1e3),e=Math.floor(t/60),r=t%60;return r===0?`${e} min`:`${e} min ${r} s`}var wr=1,$r=90,dt=[1,2,5,10,20,50,100,200,500,1e3,2e3,5e3,1e4,15e3,3e4,6e4,12e4,3e5,6e5,18e5,36e5],kr=1e4,Rr=5;function Ee(s){let t=s.map(e=>S(e.at)?.getTime());if(!(s.length===0||t.some(e=>e===void 0)))return t}function Pe(s){return s.length>1&&s.every(t=>t===s[0])}function ct(s,t,e){let r=Math.min(...s),o=S(e)?.getTime();if(o===void 0||o>=r)return r;let n=Math.max(...t.map((d,a)=>s[a]+d.durationMs));return r-o>Math.max(kr,(n-r)*Rr)?r:o}function pt(s,t){let e=Ee(s);if(!e||Pe(e))return;let r=ct(e,s,t),o=Math.max(...s.map((n,i)=>e[i]+n.durationMs));return{zero:r,totalMs:Math.max(o-r,1)}}function ut(s){let t=Ee(s);return t&&Pe(t)?`All ${s.length} steps ran within the same second.`:void 0}function ht(s,t){let e=pt(s,t);if(!e)return;let r=dt.find(n=>e.totalMs/n<=5)??dt.at(-1),o=[];for(let n=0;n<=e.totalMs;n+=r){let i=n/e.totalMs*100;i<=$r&&o.push({percent:i,label:at(n)})}return{totalMs:e.totalMs,ticks:o,endLabel:at(e.totalMs)}}function gt(s,t){let e=Ee(s),r=S(t)?.getTime(),o=r!==void 0&&e&&!Pe(e)?ct(e,s,t):r,n=s.reduce((d,a)=>Math.max(d,a.durationMs),0),i=pt(s,t);return s.map(d=>{let a=S(d.at)?.getTime(),p=d.status==="error"||d.status==="rejected",u=n>0?Math.round(d.durationMs/n*100):0,h=0,m=u;return i&&a!==void 0&&(m=Math.min(100,Math.max(d.durationMs/i.totalMs*100,wr)),h=Math.min((a-i.zero)/i.totalMs*100,100-m)),{seq:d.seq,tool:d.tool,label:br(d.tool),outcome:d.status==="error"?"failed":d.status,failed:p,detail:d.errorCode??"",offset:o!==void 0&&a!==void 0?`+${nt(Math.max(0,a-o))}`.replace("+< 1 ms","+0 ms"):"",duration:nt(d.durationMs),barPercent:u,leftPercent:h,widthPercent:m,sizes:`sent ${ot(d.bytes.request)} \xB7 received ${ot(d.bytes.response)}`,args:it(d.argsSummary),result:it(d.resultSummary)}})}var ft={review:"Its changes need your approval.",auto:"Its changes are applied without review.",confirm:"It asks you to confirm before it acts."};function mt(s){let t=[];return s.harness&&t.push(`Run by the ${s.harness} agent${s.model?` (${s.model})`:""}.`),s.autonomy&&ft[s.autonomy]&&t.push(ft[s.autonomy]),typeof s.depth=="number"&&s.depth>0&&t.push(`Follow-up level ${s.depth}.`),t.join(" ")}var _r=new Set(["running","planned"]);function vt(s){return _r.has(s)?"Starting\u2026":"No attempts were recorded."}function bt(s){return s==="running"||s==="planned"?"The agent has not reported a plan yet.":"No plan was recorded."}function yt(s){switch(s){case"processed":return"check";case"running":return"sync";case"failed":case"dead_letter":return"cross";default:return"warn"}}function xt(s){switch(s){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return s.replaceAll("_"," ")}}function Tr(s,t){return t&&(s===9||s===10)?!1:s<=31||s>=127&&s<=159||s>=8203&&s<=8207||s>=8234&&s<=8238||s>=8288&&s<=8292||s>=8294&&s<=8297||s===65279}function Ar(s,t){let e="";for(let r of s)Tr(r.codePointAt(0),t)||(e+=r);return e}function Ie(s,t=400){s.length>t*8&&(s=s.slice(0,t*8));let e=Ar(s.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),r=[...e];return r.length<=t?e:`${r.slice(0,t-1).join("")}\u2026`}function Sr(s){return s.split("/").pop().replace(/\.md$/,"")}function N(s,t){let e=Sr(s);if(t)return Ie(e.startsWith(`${t}__`)?e.slice(t.length+2):e,160);let r=e.indexOf("__");return Ie(r>=0?e.slice(r+2):e,160)}var Y=(s,t)=>x`<svg class=${t} viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor"
-    stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${s}</svg>`;var ne=()=>Y(x`<path d="M3 8.5l3.2 3L13 4.5" />`,"check"),ie=()=>Y(x`<path d="M4 4l8 8M12 4l-8 8" />`,"cross"),wt=()=>Y(x`<path d="M8 2.5l6 10.5H2z" /><path d="M8 7v3M8 11.6v.1" />`,"warn"),ae=()=>Y(x`<path d="M13 8a5 5 0 0 1-8.6 3.4M3 8a5 5 0 0 1 8.6-3.4" /><path d="M11.6 2v2.6H9M4.4 14v-2.6H7" />`,"sync"),$t=()=>Y(x`<circle cx="8" cy="8" r="5.5" /><path d="M8 5v3.2l2 1.3" />`,"clock");var kt={ATTRIBUTE:1,CHILD:2,PROPERTY:3,BOOLEAN_ATTRIBUTE:4,EVENT:5,ELEMENT:6},Rt=s=>(...t)=>({_$litDirective$:s,values:t}),de=class{constructor(t){}get _$AU(){return this._$AM._$AU}_$AT(t,e,r){this._$Ct=t,this._$AM=e,this._$Ci=r}_$AS(t,e){return this.update(t,e)}update(t,e){return this.render(...e)}};var Me=class extends de{constructor(e){super(e);this.prev=new Map;if(e.type!==kt.ELEMENT)throw new Error("cspStyle() can only be used in element position (<div ${cspStyle(...)}>).")}render(e){return A}update(e,[r]){let n=e.element.style,i=new Map;for(let[d,a]of Object.entries(r))a==null||a===""||i.set(d,String(a));for(let d of this.prev.keys())i.has(d)||n.removeProperty(d);for(let[d,a]of i)this.prev.get(d)!==a&&n.setProperty(d,a);return this.prev=i,A}},T=Rt(Me);var Er=s=>s.slice(-6);function _t(s){let t=s.targetPageId?N(s.targetPageId):"";return{title:s.skill&&t?`${s.skill} on ${t}`:s.skill||`Run ${Er(s.runId)}`,id:s.runId}}var Pr=new Set(["processed","failed","dead_letter","cancelled"]);function Tt(s,t){return s==="in_progress"&&Pr.has(t)?"unfinished":s}var le=s=>Math.round(s).toLocaleString("en-US");function At(s){let t=(e,r)=>`${e.toFixed(1).replace(/\.0$/,"")}${r}`;return s<1e3?String(Math.round(s)):s<1e6?t(s/1e3,"k"):t(s/1e6,"M")}function Ir(s){return s===0?"$0":s>=1?`$${s.toFixed(2)}`:`$${Number(s.toPrecision(2))}`}var Mr="cost unavailable";function St(s){let t=s.costUsd!==void 0?Ir(s.costUsd):Mr,e=s.model?`model ${s.model}`:void 0,r=`${le(s.inputTokens)} input tokens`,o=`${le(s.outputTokens)} output tokens`;return{text:[`${At(s.inputTokens)} in`,`${At(s.outputTokens)} out`,t].filter(Boolean).join(" \xB7 "),label:`Cost: ${[r,o,t,e].filter(Boolean).join(", ")}`,title:[`Input ${le(s.inputTokens)} tokens`,`output ${le(s.outputTokens)} tokens`,t,e].filter(Boolean).join(" \xB7 ")}}var Ce=8192;function ze(s){if(!s.trim())return"Write a message first.";if(new TextEncoder().encode(s).length>Ce)return"The message is too long: at most 8 KiB."}var I=w`
+<script>"use strict";(()=>{var mr=Object.defineProperty;var vr=Object.getOwnPropertyDescriptor;var f=(s,t,e,r)=>{for(var n=r>1?void 0:r?vr(t,e):t,o=s.length-1,i;o>=0;o--)(i=s[o])&&(n=(r?i(t,e,n):i(n))||n);return r&&n&&mr(t,e,n),n};var ae=globalThis,de=ae.ShadowRoot&&(ae.ShadyCSS===void 0||ae.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,Re=Symbol(),Qe=new WeakMap,X=class{constructor(t,e,r){if(this._$cssResult$=!0,r!==Re)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=t,this.t=e}get styleSheet(){let t=this.o,e=this.t;if(de&&t===void 0){let r=e!==void 0&&e.length===1;r&&(t=Qe.get(e)),t===void 0&&((this.o=t=new CSSStyleSheet).replaceSync(this.cssText),r&&Qe.set(e,t))}return t}toString(){return this.cssText}},Je=s=>new X(typeof s=="string"?s:s+"",void 0,Re),_=(s,...t)=>{let e=s.length===1?s[0]:t.reduce((r,n,o)=>r+(i=>{if(i._$cssResult$===!0)return i.cssText;if(typeof i=="number")return i;throw Error("Value passed to 'css' function must be a 'css' function result: "+i+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(n)+s[o+1],s[0]);return new X(e,s,Re)},et=(s,t)=>{if(de)s.adoptedStyleSheets=t.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of t){let r=document.createElement("style"),n=ae.litNonce;n!==void 0&&r.setAttribute("nonce",n),r.textContent=e.cssText,s.appendChild(r)}},Te=de?s=>s:s=>s instanceof CSSStyleSheet?(t=>{let e="";for(let r of t.cssRules)e+=r.cssText;return Je(e)})(s):s;var{is:br,defineProperty:yr,getOwnPropertyDescriptor:xr,getOwnPropertyNames:wr,getOwnPropertySymbols:$r,getPrototypeOf:kr}=Object,le=globalThis,tt=le.trustedTypes,Rr=tt?tt.emptyScript:"",Tr=le.reactiveElementPolyfillSupport,Z=(s,t)=>s,Q={toAttribute(s,t){switch(t){case Boolean:s=s?Rr:null;break;case Object:case Array:s=s==null?s:JSON.stringify(s)}return s},fromAttribute(s,t){let e=s;switch(t){case Boolean:e=s!==null;break;case Number:e=s===null?null:Number(s);break;case Object:case Array:try{e=JSON.parse(s)}catch{e=null}}return e}},ce=(s,t)=>!br(s,t),rt={attribute:!0,type:String,converter:Q,reflect:!1,useDefault:!1,hasChanged:ce};Symbol.metadata??=Symbol("metadata"),le.litPropertyMetadata??=new WeakMap;var B=class extends HTMLElement{static addInitializer(t){this._$Ei(),(this.l??=[]).push(t)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(t,e=rt){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(t)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(t,e),!e.noAccessor){let r=Symbol(),n=this.getPropertyDescriptor(t,r,e);n!==void 0&&yr(this.prototype,t,n)}}static getPropertyDescriptor(t,e,r){let{get:n,set:o}=xr(this.prototype,t)??{get(){return this[e]},set(i){this[e]=i}};return{get:n,set(i){let a=n?.call(this);o?.call(this,i),this.requestUpdate(t,a,r)},configurable:!0,enumerable:!0}}static getPropertyOptions(t){return this.elementProperties.get(t)??rt}static _$Ei(){if(this.hasOwnProperty(Z("elementProperties")))return;let t=kr(this);t.finalize(),t.l!==void 0&&(this.l=[...t.l]),this.elementProperties=new Map(t.elementProperties)}static finalize(){if(this.hasOwnProperty(Z("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(Z("properties"))){let e=this.properties,r=[...wr(e),...$r(e)];for(let n of r)this.createProperty(n,e[n])}let t=this[Symbol.metadata];if(t!==null){let e=litPropertyMetadata.get(t);if(e!==void 0)for(let[r,n]of e)this.elementProperties.set(r,n)}this._$Eh=new Map;for(let[e,r]of this.elementProperties){let n=this._$Eu(e,r);n!==void 0&&this._$Eh.set(n,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(t){let e=[];if(Array.isArray(t)){let r=new Set(t.flat(1/0).reverse());for(let n of r)e.unshift(Te(n))}else t!==void 0&&e.push(Te(t));return e}static _$Eu(t,e){let r=e.attribute;return r===!1?void 0:typeof r=="string"?r:typeof t=="string"?t.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(t=>this.enableUpdating=t),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(t=>t(this))}addController(t){(this._$EO??=new Set).add(t),this.renderRoot!==void 0&&this.isConnected&&t.hostConnected?.()}removeController(t){this._$EO?.delete(t)}_$E_(){let t=new Map,e=this.constructor.elementProperties;for(let r of e.keys())this.hasOwnProperty(r)&&(t.set(r,this[r]),delete this[r]);t.size>0&&(this._$Ep=t)}createRenderRoot(){let t=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return et(t,this.constructor.elementStyles),t}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(t=>t.hostConnected?.())}enableUpdating(t){}disconnectedCallback(){this._$EO?.forEach(t=>t.hostDisconnected?.())}attributeChangedCallback(t,e,r){this._$AK(t,r)}_$ET(t,e){let r=this.constructor.elementProperties.get(t),n=this.constructor._$Eu(t,r);if(n!==void 0&&r.reflect===!0){let o=(r.converter?.toAttribute!==void 0?r.converter:Q).toAttribute(e,r.type);this._$Em=t,o==null?this.removeAttribute(n):this.setAttribute(n,o),this._$Em=null}}_$AK(t,e){let r=this.constructor,n=r._$Eh.get(t);if(n!==void 0&&this._$Em!==n){let o=r.getPropertyOptions(n),i=typeof o.converter=="function"?{fromAttribute:o.converter}:o.converter?.fromAttribute!==void 0?o.converter:Q;this._$Em=n;let a=i.fromAttribute(e,o.type);this[n]=a??this._$Ej?.get(n)??a,this._$Em=null}}requestUpdate(t,e,r,n=!1,o){if(t!==void 0){let i=this.constructor;if(n===!1&&(o=this[t]),r??=i.getPropertyOptions(t),!((r.hasChanged??ce)(o,e)||r.useDefault&&r.reflect&&o===this._$Ej?.get(t)&&!this.hasAttribute(i._$Eu(t,r))))return;this.C(t,e,r)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(t,e,{useDefault:r,reflect:n,wrapped:o},i){r&&!(this._$Ej??=new Map).has(t)&&(this._$Ej.set(t,i??e??this[t]),o!==!0||i!==void 0)||(this._$AL.has(t)||(this.hasUpdated||r||(e=void 0),this._$AL.set(t,e)),n===!0&&this._$Em!==t&&(this._$Eq??=new Set).add(t))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let t=this.scheduleUpdate();return t!=null&&await t,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[n,o]of this._$Ep)this[n]=o;this._$Ep=void 0}let r=this.constructor.elementProperties;if(r.size>0)for(let[n,o]of r){let{wrapped:i}=o,a=this[n];i!==!0||this._$AL.has(n)||a===void 0||this.C(n,void 0,o,a)}}let t=!1,e=this._$AL;try{t=this.shouldUpdate(e),t?(this.willUpdate(e),this._$EO?.forEach(r=>r.hostUpdate?.()),this.update(e)):this._$EM()}catch(r){throw t=!1,this._$EM(),r}t&&this._$AE(e)}willUpdate(t){}_$AE(t){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(t)),this.updated(t)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(t){return!0}update(t){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(t){}firstUpdated(t){}};B.elementStyles=[],B.shadowRootOptions={mode:"open"},B[Z("elementProperties")]=new Map,B[Z("finalized")]=new Map,Tr?.({ReactiveElement:B}),(le.reactiveElementVersions??=[]).push("2.1.2");var Me=globalThis,st=s=>s,ue=Me.trustedTypes,nt=ue?ue.createPolicy("lit-html",{createHTML:s=>s}):void 0,ct="$lit$",F=`lit$${Math.random().toFixed(9).slice(2)}$`,ut="?"+F,_r=`<${ut}>`,j=document,ee=()=>j.createComment(""),te=s=>s===null||typeof s!="object"&&typeof s!="function",Ce=Array.isArray,Sr=s=>Ce(s)||typeof s?.[Symbol.iterator]=="function",_e=`[ 	
+\f\r]`,J=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,ot=/-->/g,it=/>/g,H=RegExp(`>|${_e}(?:([^\\s"'>=/]+)(${_e}*=${_e}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),at=/'/g,dt=/"/g,pt=/^(?:script|style|textarea|title)$/i,ze=s=>(t,...e)=>({_$litType$:s,strings:t,values:e}),l=ze(1),R=ze(2),ys=ze(3),C=Symbol.for("lit-noChange"),u=Symbol.for("lit-nothing"),lt=new WeakMap,U=j.createTreeWalker(j,129);function ht(s,t){if(!Ce(s)||!s.hasOwnProperty("raw"))throw Error("invalid template strings array");return nt!==void 0?nt.createHTML(t):t}var Ar=(s,t)=>{let e=s.length-1,r=[],n,o=t===2?"<svg>":t===3?"<math>":"",i=J;for(let a=0;a<e;a++){let d=s[a],c,h,g=-1,x=0;for(;x<d.length&&(i.lastIndex=x,h=i.exec(d),h!==null);)x=i.lastIndex,i===J?h[1]==="!--"?i=ot:h[1]!==void 0?i=it:h[2]!==void 0?(pt.test(h[2])&&(n=RegExp("</"+h[2],"g")),i=H):h[3]!==void 0&&(i=H):i===H?h[0]===">"?(i=n??J,g=-1):h[1]===void 0?g=-2:(g=i.lastIndex-h[2].length,c=h[1],i=h[3]===void 0?H:h[3]==='"'?dt:at):i===dt||i===at?i=H:i===ot||i===it?i=J:(i=H,n=void 0);let w=i===H&&s[a+1].startsWith("/>")?" ":"";o+=i===J?d+_r:g>=0?(r.push(c),d.slice(0,g)+ct+d.slice(g)+F+w):d+F+(g===-2?a:w)}return[ht(s,o+(s[e]||"<?>")+(t===2?"</svg>":t===3?"</math>":"")),r]},re=class s{constructor({strings:t,_$litType$:e},r){let n;this.parts=[];let o=0,i=0,a=t.length-1,d=this.parts,[c,h]=Ar(t,e);if(this.el=s.createElement(c,r),U.currentNode=this.el.content,e===2||e===3){let g=this.el.content.firstChild;g.replaceWith(...g.childNodes)}for(;(n=U.nextNode())!==null&&d.length<a;){if(n.nodeType===1){if(n.hasAttributes())for(let g of n.getAttributeNames())if(g.endsWith(ct)){let x=h[i++],w=n.getAttribute(g).split(F),m=/([.?@])?(.*)/.exec(x);d.push({type:1,index:o,name:m[2],strings:w,ctor:m[1]==="."?Ae:m[1]==="?"?Ee:m[1]==="@"?Pe:K}),n.removeAttribute(g)}else g.startsWith(F)&&(d.push({type:6,index:o}),n.removeAttribute(g));if(pt.test(n.tagName)){let g=n.textContent.split(F),x=g.length-1;if(x>0){n.textContent=ue?ue.emptyScript:"";for(let w=0;w<x;w++)n.append(g[w],ee()),U.nextNode(),d.push({type:2,index:++o});n.append(g[x],ee())}}}else if(n.nodeType===8)if(n.data===ut)d.push({type:2,index:o});else{let g=-1;for(;(g=n.data.indexOf(F,g+1))!==-1;)d.push({type:7,index:o}),g+=F.length-1}o++}}static createElement(t,e){let r=j.createElement("template");return r.innerHTML=t,r}};function W(s,t,e=s,r){if(t===C)return t;let n=r!==void 0?e._$Co?.[r]:e._$Cl,o=te(t)?void 0:t._$litDirective$;return n?.constructor!==o&&(n?._$AO?.(!1),o===void 0?n=void 0:(n=new o(s),n._$AT(s,e,r)),r!==void 0?(e._$Co??=[])[r]=n:e._$Cl=n),n!==void 0&&(t=W(s,n._$AS(s,t.values),n,r)),t}var Se=class{constructor(t,e){this._$AV=[],this._$AN=void 0,this._$AD=t,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(t){let{el:{content:e},parts:r}=this._$AD,n=(t?.creationScope??j).importNode(e,!0);U.currentNode=n;let o=U.nextNode(),i=0,a=0,d=r[0];for(;d!==void 0;){if(i===d.index){let c;d.type===2?c=new se(o,o.nextSibling,this,t):d.type===1?c=new d.ctor(o,d.name,d.strings,this,t):d.type===6&&(c=new Ie(o,this,t)),this._$AV.push(c),d=r[++a]}i!==d?.index&&(o=U.nextNode(),i++)}return U.currentNode=j,n}p(t){let e=0;for(let r of this._$AV)r!==void 0&&(r.strings!==void 0?(r._$AI(t,r,e),e+=r.strings.length-2):r._$AI(t[e])),e++}},se=class s{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(t,e,r,n){this.type=2,this._$AH=u,this._$AN=void 0,this._$AA=t,this._$AB=e,this._$AM=r,this.options=n,this._$Cv=n?.isConnected??!0}get parentNode(){let t=this._$AA.parentNode,e=this._$AM;return e!==void 0&&t?.nodeType===11&&(t=e.parentNode),t}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(t,e=this){t=W(this,t,e),te(t)?t===u||t==null||t===""?(this._$AH!==u&&this._$AR(),this._$AH=u):t!==this._$AH&&t!==C&&this._(t):t._$litType$!==void 0?this.$(t):t.nodeType!==void 0?this.T(t):Sr(t)?this.k(t):this._(t)}O(t){return this._$AA.parentNode.insertBefore(t,this._$AB)}T(t){this._$AH!==t&&(this._$AR(),this._$AH=this.O(t))}_(t){this._$AH!==u&&te(this._$AH)?this._$AA.nextSibling.data=t:this.T(j.createTextNode(t)),this._$AH=t}$(t){let{values:e,_$litType$:r}=t,n=typeof r=="number"?this._$AC(t):(r.el===void 0&&(r.el=re.createElement(ht(r.h,r.h[0]),this.options)),r);if(this._$AH?._$AD===n)this._$AH.p(e);else{let o=new Se(n,this),i=o.u(this.options);o.p(e),this.T(i),this._$AH=o}}_$AC(t){let e=lt.get(t.strings);return e===void 0&&lt.set(t.strings,e=new re(t)),e}k(t){Ce(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,r,n=0;for(let o of t)n===e.length?e.push(r=new s(this.O(ee()),this.O(ee()),this,this.options)):r=e[n],r._$AI(o),n++;n<e.length&&(this._$AR(r&&r._$AB.nextSibling,n),e.length=n)}_$AR(t=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);t!==this._$AB;){let r=st(t).nextSibling;st(t).remove(),t=r}}setConnected(t){this._$AM===void 0&&(this._$Cv=t,this._$AP?.(t))}},K=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(t,e,r,n,o){this.type=1,this._$AH=u,this._$AN=void 0,this.element=t,this.name=e,this._$AM=n,this.options=o,r.length>2||r[0]!==""||r[1]!==""?(this._$AH=Array(r.length-1).fill(new String),this.strings=r):this._$AH=u}_$AI(t,e=this,r,n){let o=this.strings,i=!1;if(o===void 0)t=W(this,t,e,0),i=!te(t)||t!==this._$AH&&t!==C,i&&(this._$AH=t);else{let a=t,d,c;for(t=o[0],d=0;d<o.length-1;d++)c=W(this,a[r+d],e,d),c===C&&(c=this._$AH[d]),i||=!te(c)||c!==this._$AH[d],c===u?t=u:t!==u&&(t+=(c??"")+o[d+1]),this._$AH[d]=c}i&&!n&&this.j(t)}j(t){t===u?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,t??"")}},Ae=class extends K{constructor(){super(...arguments),this.type=3}j(t){this.element[this.name]=t===u?void 0:t}},Ee=class extends K{constructor(){super(...arguments),this.type=4}j(t){this.element.toggleAttribute(this.name,!!t&&t!==u)}},Pe=class extends K{constructor(t,e,r,n,o){super(t,e,r,n,o),this.type=5}_$AI(t,e=this){if((t=W(this,t,e,0)??u)===C)return;let r=this._$AH,n=t===u&&r!==u||t.capture!==r.capture||t.once!==r.once||t.passive!==r.passive,o=t!==u&&(r===u||n);n&&this.element.removeEventListener(this.name,this,r),o&&this.element.addEventListener(this.name,this,t),this._$AH=t}handleEvent(t){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,t):this._$AH.handleEvent(t)}},Ie=class{constructor(t,e,r){this.element=t,this.type=6,this._$AN=void 0,this._$AM=e,this.options=r}get _$AU(){return this._$AM._$AU}_$AI(t){W(this,t)}};var Er=Me.litHtmlPolyfillSupport;Er?.(re,se),(Me.litHtmlVersions??=[]).push("3.3.3");var gt=(s,t,e)=>{let r=e?.renderBefore??t,n=r._$litPart$;if(n===void 0){let o=e?.renderBefore??null;r._$litPart$=n=new se(t.insertBefore(ee(),o),o,void 0,e??{})}return n._$AI(s),n};var Le=globalThis,A=class extends B{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let t=super.createRenderRoot();return this.renderOptions.renderBefore??=t.firstChild,t}update(t){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(t),this._$Do=gt(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return C}};A._$litElement$=!0,A.finalized=!0,Le.litElementHydrateSupport?.({LitElement:A});var Pr=Le.litElementPolyfillSupport;Pr?.({LitElement:A});(Le.litElementVersions??=[]).push("4.2.2");var Ir={attribute:!0,type:String,converter:Q,reflect:!1,hasChanged:ce},Mr=(s=Ir,t,e)=>{let{kind:r,metadata:n}=e,o=globalThis.litPropertyMetadata.get(n);if(o===void 0&&globalThis.litPropertyMetadata.set(n,o=new Map),r==="setter"&&((s=Object.create(s)).wrapped=!0),o.set(e.name,s),r==="accessor"){let{name:i}=e;return{set(a){let d=t.get.call(this);t.set.call(this,a),this.requestUpdate(i,d,s,!0,a)},init(a){return a!==void 0&&this.C(i,void 0,s,a),a}}}if(r==="setter"){let{name:i}=e;return function(a){let d=this[i];t.call(this,a),this.requestUpdate(i,d,s,!0,a)}}throw Error("Unsupported decorator location: "+r)};function k(s){return(t,e)=>typeof e=="object"?Mr(s,t,e):((r,n,o)=>{let i=n.hasOwnProperty(o);return n.constructor.createProperty(o,r),i?Object.getOwnPropertyDescriptor(n,o):void 0})(s,t,e)}function v(s){return k({...s,state:!0,attribute:!1})}var Cr=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function z(s){if(typeof s!="string")return;let t=Cr.exec(s.trim());if(!t)return;let[,e,r,n,o]=t,i=(n??"").slice(0,3).padEnd(3,"0"),a=new Date(`${e}T${r}.${i}${o??"Z"}`);return Number.isNaN(a.getTime())?void 0:a}var Ne=s=>String(s).padStart(2,"0");function Be(s){let t=z(s);return t?`${Ne(t.getUTCHours())}:${Ne(t.getUTCMinutes())}:${Ne(t.getUTCSeconds())}`:""}function he(s){let t=z(s);return t?`${t.toISOString().slice(0,10)} ${Be(s)} UTC`:""}function ft(s,t){let e=z(s),r=z(t);return!e||!r?"":Oe(r.getTime()-e.getTime())}function Oe(s,t={}){let e=Math.max(0,Math.round(s));if(e<1e3)return`${e} ms`;if(t.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let r=Math.round(e/1e3);if(r<60)return`${r} s`;let n=r%60;return n?`${Math.floor(r/60)} min ${n} s`:`${Math.floor(r/60)} min`}function mt(s,t=new Date){let e=z(s);if(!e)return"";let r=Math.max(0,Math.floor((t.getTime()-e.getTime())/6e4));if(r<1)return"just now";if(r<60)return`${r} min ago`;let n=Math.floor(r/60);return n<24?`${n} h ago`:`${Math.floor(n/24)} d ago`}function vt(s){if(s<1024)return`${s} B`;let t=e=>String(Math.round(e*10)/10);return s<1024*1024?`${t(s/1024)} KB`:`${t(s/(1024*1024))} MB`}function bt(s){if(s<1)return"< 1 ms";if(s<1e3)return`${Math.round(s)} ms`;let t=s/1e3;if(t<60)return`${Math.round(t*10)/10} s`;let e=Math.round(t);return`${Math.floor(e/60)} min ${e%60} s`}var zr={list_inbox:"Read the inbox",list_events:"Read events",list_instances:"Looked up records",list_skills:"Read the skills",query_instance:"Queried records",expand:"Opened a page",read_page:"Read a page",search:"Searched",resolve:"Followed a link",neighbours:"Looked at related pages",create_draft:"Proposed a change",update_page:"Changed a page",capture_event:"Filed an event",assign_event:"Handed an event on",apply_op:"Edited a page",close_session:"Saved its edits",report_progress:"Reported progress"};function Lr(s){let t=zr[s];if(t)return t;let e=s.replace(/[_-]+/g," ").trim();return e?e.charAt(0).toUpperCase()+e.slice(1):"Tool call"}var Nr="The gateway records the size and timing of each call, not its arguments or its result.",Br="Open a step to see what it asked and what came back. Both are shortened, and credentials are removed.";function $t(s){return s.some(t=>t.argsSummary||t.resultSummary)?Br:Nr}function yt(s){if(!s)return"";try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}function xt(s){if(s<=0)return"0";if(s<1e3)return`${Math.round(s)} ms`;if(s<6e4)return`${Math.round(s/100)/10} s`;let t=Math.round(s/1e3),e=Math.floor(t/60),r=t%60;return r===0?`${e} min`:`${e} min ${r} s`}var Or=1,Dr=90,wt=[1,2,5,10,20,50,100,200,500,1e3,2e3,5e3,1e4,15e3,3e4,6e4,12e4,3e5,6e5,18e5,36e5],Fr=1e4,qr=5;function De(s){let t=s.map(e=>z(e.at)?.getTime());if(!(s.length===0||t.some(e=>e===void 0)))return t}function Fe(s){return s.length>1&&s.every(t=>t===s[0])}function kt(s,t,e){let r=Math.min(...s),n=z(e)?.getTime();if(n===void 0||n>=r)return r;let o=Math.max(...t.map((a,d)=>s[d]+a.durationMs));return r-n>Math.max(Fr,(o-r)*qr)?r:n}function Rt(s,t){let e=De(s);if(!e||Fe(e))return;let r=kt(e,s,t),n=Math.max(...s.map((o,i)=>e[i]+o.durationMs));return{zero:r,totalMs:Math.max(n-r,1)}}function Tt(s){let t=De(s);return t&&Fe(t)?`All ${s.length} steps ran within the same second.`:void 0}function _t(s,t){let e=Rt(s,t);if(!e)return;let r=wt.find(o=>e.totalMs/o<=5)??wt.at(-1),n=[];for(let o=0;o<=e.totalMs;o+=r){let i=o/e.totalMs*100;i<=Dr&&n.push({percent:i,label:xt(o)})}return{totalMs:e.totalMs,ticks:n,endLabel:xt(e.totalMs)}}function St(s,t){let e=De(s),r=z(t)?.getTime(),n=r!==void 0&&e&&!Fe(e)?kt(e,s,t):r,o=s.reduce((a,d)=>Math.max(a,d.durationMs),0),i=Rt(s,t);return s.map(a=>{let d=z(a.at)?.getTime(),c=a.status==="error"||a.status==="rejected",h=o>0?Math.round(a.durationMs/o*100):0,g=0,x=h;return i&&d!==void 0&&(x=Math.min(100,Math.max(a.durationMs/i.totalMs*100,Or)),g=Math.min((d-i.zero)/i.totalMs*100,100-x)),{seq:a.seq,tool:a.tool,label:Lr(a.tool),outcome:a.status==="error"?"failed":a.status,failed:c,detail:a.errorCode??"",offset:n!==void 0&&d!==void 0?`+${bt(Math.max(0,d-n))}`.replace("+< 1 ms","+0 ms"):"",duration:bt(a.durationMs),barPercent:h,leftPercent:g,widthPercent:x,sizes:`sent ${vt(a.bytes.request)} \xB7 received ${vt(a.bytes.response)}`,args:yt(a.argsSummary),result:yt(a.resultSummary)}})}var At={review:"Its changes need your approval.",auto:"Its changes are applied without review.",confirm:"It asks you to confirm before it acts."};function Et(s){let t=[];return s.harness&&t.push(`Run by the ${s.harness} agent${s.model?` (${s.model})`:""}.`),s.autonomy&&At[s.autonomy]&&t.push(At[s.autonomy]),typeof s.depth=="number"&&s.depth>0&&t.push(`Follow-up level ${s.depth}.`),t.join(" ")}var Hr=new Set(["running","planned"]);function Pt(s){return Hr.has(s)?"Starting\u2026":"No attempts were recorded."}function It(s){return s==="running"||s==="planned"?"The agent has not reported a plan yet.":"No plan was recorded."}function Mt(s){switch(s){case"processed":return"check";case"running":return"sync";case"failed":case"dead_letter":return"cross";default:return"warn"}}function Ct(s){switch(s){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return s.replaceAll("_"," ")}}function Ur(s,t){return t&&(s===9||s===10)?!1:s<=31||s>=127&&s<=159||s>=8203&&s<=8207||s>=8234&&s<=8238||s>=8288&&s<=8292||s>=8294&&s<=8297||s===65279}function jr(s,t){let e="";for(let r of s)Ur(r.codePointAt(0),t)||(e+=r);return e}function qe(s,t=400){s.length>t*8&&(s=s.slice(0,t*8));let e=jr(s.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),r=[...e];return r.length<=t?e:`${r.slice(0,t-1).join("")}\u2026`}function Vr(s){return s.split("/").pop().replace(/\.md$/,"")}function V(s,t){let e=Vr(s);if(t)return qe(e.startsWith(`${t}__`)?e.slice(t.length+2):e,160);let r=e.indexOf("__");return qe(r>=0?e.slice(r+2):e,160)}var ne=(s,t)=>R`<svg class=${t} viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor"
+    stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${s}</svg>`;var ge=()=>ne(R`<path d="M3 8.5l3.2 3L13 4.5" />`,"check"),fe=()=>ne(R`<path d="M4 4l8 8M12 4l-8 8" />`,"cross"),zt=()=>ne(R`<path d="M8 2.5l6 10.5H2z" /><path d="M8 7v3M8 11.6v.1" />`,"warn"),me=()=>ne(R`<path d="M13 8a5 5 0 0 1-8.6 3.4M3 8a5 5 0 0 1 8.6-3.4" /><path d="M11.6 2v2.6H9M4.4 14v-2.6H7" />`,"sync"),Lt=()=>ne(R`<circle cx="8" cy="8" r="5.5" /><path d="M8 5v3.2l2 1.3" />`,"clock");var Nt={ATTRIBUTE:1,CHILD:2,PROPERTY:3,BOOLEAN_ATTRIBUTE:4,EVENT:5,ELEMENT:6},Bt=s=>(...t)=>({_$litDirective$:s,values:t}),ve=class{constructor(t){}get _$AU(){return this._$AM._$AU}_$AT(t,e,r){this._$Ct=t,this._$AM=e,this._$Ci=r}_$AS(t,e){return this.update(t,e)}update(t,e){return this.render(...e)}};var He=class extends ve{constructor(e){super(e);this.prev=new Map;if(e.type!==Nt.ELEMENT)throw new Error("cspStyle() can only be used in element position (<div ${cspStyle(...)}>).")}render(e){return C}update(e,[r]){let o=e.element.style,i=new Map;for(let[a,d]of Object.entries(r))d==null||d===""||i.set(a,String(d));for(let a of this.prev.keys())i.has(a)||o.removeProperty(a);for(let[a,d]of i)this.prev.get(a)!==d&&o.setProperty(a,d);return this.prev=i,C}},I=Bt(He);var Wr=s=>s.slice(-6);function Ot(s){let t=s.targetPageId?V(s.targetPageId):"";return{title:s.skill&&t?`${s.skill} on ${t}`:s.skill||`Run ${Wr(s.runId)}`,id:s.runId}}var Kr=new Set(["processed","failed","dead_letter","cancelled"]);function Dt(s,t){return s==="in_progress"&&Kr.has(t)?"unfinished":s}var be=s=>Math.round(s).toLocaleString("en-US");function Ft(s){let t=(e,r)=>`${e.toFixed(1).replace(/\.0$/,"")}${r}`;return s<1e3?String(Math.round(s)):s<1e6?t(s/1e3,"k"):t(s/1e6,"M")}function Gr(s){return s===0?"$0":s>=1?`$${s.toFixed(2)}`:`$${Number(s.toPrecision(2))}`}var Yr="cost unavailable";function qt(s){let t=s.costUsd!==void 0?Gr(s.costUsd):Yr,e=s.model?`model ${s.model}`:void 0,r=`${be(s.inputTokens)} input tokens`,n=`${be(s.outputTokens)} output tokens`;return{text:[`${Ft(s.inputTokens)} in`,`${Ft(s.outputTokens)} out`,t].filter(Boolean).join(" \xB7 "),label:`Cost: ${[r,n,t,e].filter(Boolean).join(", ")}`,title:[`Input ${be(s.inputTokens)} tokens`,`output ${be(s.outputTokens)} tokens`,t,e].filter(Boolean).join(" \xB7 ")}}var Ue=8192;function je(s){if(!s.trim())return"Write a message first.";if(new TextEncoder().encode(s).length>Ue)return"The message is too long: at most 8 KiB."}var q=_`
   :host {
     --escurel-skill: var(--vscode-charts-purple, #6D28D9);
     --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
@@ -135,7 +135,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       forced-color-adjust: auto;
     }
   }
-`,io=w`
+`,En=_`
   .split {
     position: relative;
     display: inline-flex;
@@ -209,7 +209,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
     font-size: 0.85em;
     color: var(--escurel-muted);
   }
-`,ao=w`
+`,Pn=_`
   escurel-field {
     display: contents;
   }
@@ -254,7 +254,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
   textarea:disabled {
     opacity: 0.8;
   }
-`;var Pt=[{kind:"tool_call",glyph:"\u2192",word:"Tool call",plural:"Tool calls"},{kind:"tool_result",glyph:"\u2190",word:"Result",plural:"Results"},{kind:"message",glyph:"\xB6",word:"Message",plural:"Messages"},{kind:"error",glyph:"!",word:"Error",plural:"Errors"},{kind:"command",glyph:"$",word:"Command",plural:"Commands"}],Et=new Map(Pt.map(s=>[s.kind,s])),D=class extends k{constructor(){super(...arguments);this.hiddenKinds=new Set}static{this.styles=[I,w`
+`;var Ut=[{kind:"tool_call",glyph:"\u2192",word:"Tool call",plural:"Tool calls"},{kind:"tool_result",glyph:"\u2190",word:"Result",plural:"Results"},{kind:"message",glyph:"\xB6",word:"Message",plural:"Messages"},{kind:"error",glyph:"!",word:"Error",plural:"Errors"},{kind:"command",glyph:"$",word:"Command",plural:"Commands"}],Ht=new Map(Ut.map(s=>[s.kind,s])),G=class extends A{constructor(){super(...arguments);this.hiddenKinds=new Set}static{this.styles=[q,_`
       :host {
         display: block;
       }
@@ -374,33 +374,33 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       .transcript-empty.failed {
         color: var(--vscode-errorForeground);
       }
-    `]}willUpdate(e){e.has("state")&&this.state?.status!=="ready"&&(this.cursor=void 0)}shown(e){return e.filter(r=>!this.hiddenKinds.has(r.kind))}toggle(e){let r=new Set(this.hiddenKinds);r.has(e)?r.delete(e):r.add(e),this.hiddenKinds=r,this.cursor=void 0}step(e,r){r!==0&&(this.cursor=Math.min(Math.max(0,e),r-1))}async begin(e){this.step(0,e),await this.updateComplete,this.renderRoot.querySelector(".step-next")?.focus()}onKey(e,r){if(this.cursor===void 0)return;let n={ArrowRight:this.cursor+1,ArrowDown:this.cursor+1,ArrowLeft:this.cursor-1,ArrowUp:this.cursor-1,Home:0,End:r-1}[e.key];n!==void 0&&(e.preventDefault(),this.step(n,r))}render(){let e=this.state;if(!e||e.status==="loading")return l`<p class="note" role="status">Loading the transcript…</p>`;if(e.status!=="ready")return l`<p
+    `]}willUpdate(e){e.has("state")&&this.state?.status!=="ready"&&(this.cursor=void 0)}shown(e){return e.filter(r=>!this.hiddenKinds.has(r.kind))}toggle(e){let r=new Set(this.hiddenKinds);r.has(e)?r.delete(e):r.add(e),this.hiddenKinds=r,this.cursor=void 0}step(e,r){r!==0&&(this.cursor=Math.min(Math.max(0,e),r-1))}async begin(e){this.step(0,e),await this.updateComplete,this.renderRoot.querySelector(".step-next")?.focus()}onKey(e,r){if(this.cursor===void 0)return;let o={ArrowRight:this.cursor+1,ArrowDown:this.cursor+1,ArrowLeft:this.cursor-1,ArrowUp:this.cursor-1,Home:0,End:r-1}[e.key];o!==void 0&&(e.preventDefault(),this.step(o,r))}render(){let e=this.state;if(!e||e.status==="loading")return l`<p class="note" role="status">Loading the transcript…</p>`;if(e.status!=="ready")return l`<p
         class="transcript-empty ${e.status==="error"?"failed":""}"
         role=${e.status==="error"?"alert":"status"}
       >
         ${e.message}
-      </p>`;if(e.records.length===0)return l`<p class="transcript-empty" role="status">The transcript is empty.</p>`;let r=this.shown(e.records),o=this.cursor!==void 0,n=o?r.slice(0,this.cursor+1):r,i=o?r[this.cursor]:void 0,d=new Set(e.records.map(a=>a.attempt)).size;return l`
+      </p>`;if(e.records.length===0)return l`<p class="transcript-empty" role="status">The transcript is empty.</p>`;let r=this.shown(e.records),n=this.cursor!==void 0,o=n?r.slice(0,this.cursor+1):r,i=n?r[this.cursor]:void 0,a=new Set(e.records.map(d=>d.attempt)).size;return l`
       <div class="toolbar">
         <div class="kinds" role="group" aria-label="Show kinds">
-          ${Pt.map(({kind:a,plural:p})=>{let u=e.records.filter(h=>h.kind===a).length;return u?l`<button
+          ${Ut.map(({kind:d,plural:c})=>{let h=e.records.filter(g=>g.kind===d).length;return h?l`<button
                   class="kind-filter"
-                  aria-pressed=${this.hiddenKinds.has(a)?"false":"true"}
-                  @click=${()=>this.toggle(a)}
+                  aria-pressed=${this.hiddenKinds.has(d)?"false":"true"}
+                  @click=${()=>this.toggle(d)}
                 >
-                  ${p} (${u})
-                </button>`:c})}
+                  ${c} (${h})
+                </button>`:u})}
         </div>
         <div class="stepper" role="group" aria-label="Replay">
-          ${o?l`
+          ${n?l`
                   <button
-                    aria-disabled=${this.cursor===0?"true":c}
+                    aria-disabled=${this.cursor===0?"true":u}
                     @click=${()=>this.step(this.cursor-1,r.length)}
                   >
                     Previous
                   </button>
                   <button
                     class="step-next"
-                    aria-disabled=${this.cursor===r.length-1?"true":c}
+                    aria-disabled=${this.cursor===r.length-1?"true":u}
                     @click=${()=>this.step(this.cursor+1,r.length)}
                   >
                     Next
@@ -408,10 +408,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                   <button @click=${()=>this.cursor=void 0}>Show all</button>
                   <span class="step-status" role="status" aria-live="polite"
                     >Step ${this.cursor+1} of ${r.length}:
-                    ${Et.get(i.kind).word}</span
+                    ${Ht.get(i.kind).word}</span
                   >
                 `:l`<button
-                  aria-disabled=${r.length===0?"true":c}
+                  aria-disabled=${r.length===0?"true":u}
                   @click=${()=>void this.begin(r.length)}
                 >
                   Step through
@@ -421,26 +421,26 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       ${r.length===0?l`<p class="transcript-empty">Every kind is hidden. Turn one back on above.</p>`:l`<ol
               class="records"
               aria-label="Transcript"
-              tabindex=${o?"0":c}
-              @keydown=${a=>this.onKey(a,r.length)}
+              tabindex=${n?"0":u}
+              @keydown=${d=>this.onKey(d,r.length)}
             >
-              ${n.map(a=>{let p=Et.get(a.kind);return l`<li
-                  class="record ${a.kind==="error"?"error":""}"
-                  data-kind=${a.kind}
-                  aria-current=${i&&i.i===a.i?"step":c}
+              ${o.map(d=>{let c=Ht.get(d.kind);return l`<li
+                  class="record ${d.kind==="error"?"error":""}"
+                  data-kind=${d.kind}
+                  aria-current=${i&&i.i===d.i?"step":u}
                 >
                   <span class="offset"
-                    >${a.offsetMs!==void 0?`+${Se(a.offsetMs,{tenths:!0})}`:""}</span
+                    >${d.offsetMs!==void 0?`+${Oe(d.offsetMs,{tenths:!0})}`:""}</span
                   >
                   <span class="kind"
-                    ><span class="glyph" aria-hidden="true">${p.glyph}</span>${p.word}</span
+                    ><span class="glyph" aria-hidden="true">${c.glyph}</span>${c.word}</span
                   >
-                  ${a.name?l`<span class="name" title=${a.digest??""}>${a.name}</span>`:c}
-                  ${d>1||a.attempt>1?l`<span class="when">attempt ${a.attempt}</span>`:c}
-                  <span class="summary">${a.summary}</span>
+                  ${d.name?l`<span class="name" title=${d.digest??""}>${d.name}</span>`:u}
+                  ${a>1||d.attempt>1?l`<span class="when">attempt ${d.attempt}</span>`:u}
+                  <span class="summary">${d.summary}</span>
                 </li>`})}
             </ol>`}
-    `}};g([y({attribute:!1})],D.prototype,"state",2),g([v()],D.prototype,"hiddenKinds",2),g([v()],D.prototype,"cursor",2);customElements.define("escurel-run-transcript",D);var It=w`
+    `}};f([k({attribute:!1})],G.prototype,"state",2),f([v()],G.prototype,"hiddenKinds",2),f([v()],G.prototype,"cursor",2);customElements.define("escurel-run-transcript",G);var jt=_`
   .confirm {
     flex-basis: 100%;
     display: flex;
@@ -460,12 +460,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
     background: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
   }
-`;function Mt(s,t,e){return l`<div class="confirm" role="alertdialog" aria-label=${s.message}>
+`;function Vt(s,t,e){return l`<div class="confirm" role="alertdialog" aria-label=${s.message}>
     <strong>${s.message}</strong>
     <button class="danger confirm-yes" @click=${t}>${s.button}</button>
     <button class="confirm-no" @click=${e}>Keep it</button>
     <span class="detail">${s.detail}</span>
-  </div>`}function ce(s){switch(s){case"cancel":return{message:"Cancel this run?",detail:"Work already done is kept. The run stops and shows as cancelled.",button:"Cancel run"};case"pause":return{message:"Pause agents for the whole tenant?",detail:"New work waits until an admin resumes them. Runs in progress finish.",button:"Pause agents"};default:return}}var Cr={completed:"\u2713",in_progress:"\u25D0",pending:"\u25CB",blocked:"!",unfinished:"\u25CC"},zr=s=>{switch(yt(s)){case"check":return ne();case"sync":return ae();case"cross":return ie();default:return wt()}},_=class extends k{constructor(){super(...arguments);this.tab="details";this.steerText="";this.steerPending=!1;this.transcriptAsked=!1;this.loadingMore=!1;this.controlPending=!1}static{this.styles=[I,It,w`
+  </div>`}function ye(s){switch(s){case"cancel":return{message:"Cancel this run?",detail:"Work already done is kept. The run stops and shows as cancelled.",button:"Cancel run"};case"pause":return{message:"Pause agents for the whole tenant?",detail:"New work waits until an admin resumes them. Runs in progress finish.",button:"Pause agents"};default:return}}var Xr={completed:"\u2713",in_progress:"\u25D0",pending:"\u25CB",blocked:"!",unfinished:"\u25CC"},Zr=s=>{switch(Mt(s)){case"check":return ge();case"sync":return me();case"cross":return fe();default:return zt()}},P=class extends A{constructor(){super(...arguments);this.tab="details";this.steerText="";this.steerPending=!1;this.transcriptAsked=!1;this.loadingMore=!1;this.controlPending=!1}static{this.styles=[q,jt,_`
       :host {
         padding: 12px 20px 40px;
       }
@@ -882,7 +882,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       .load-more:hover {
         background: var(--vscode-button-hoverBackground);
       }
-    `]}willUpdate(e){e.has("view")&&(this.loadingMore=!1,this.confirming=void 0,this.releaseControls(),this.transcriptAsked&&this.transcript?.status==="pending"&&this.view&&this.view.status!=="running"&&this.send({type:"load-transcript"})),e.has("steerReply")&&this.steerReply&&(this.steerPending=!1,this.steerReply.sent&&(this.steerText=""))}openTab(e,r=!1){this.tab=e,e==="transcript"&&!this.transcriptAsked&&(this.transcriptAsked=!0,this.transcript={status:"loading"},this.send({type:"load-transcript"})),r&&this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${e}`)?.focus())}onTabKey(e){let r=e.key==="ArrowRight"||e.key==="ArrowLeft"?this.tab==="details"?"transcript":"details":e.key==="Home"?"details":e.key==="End"?"transcript":void 0;r&&(e.preventDefault(),this.openTab(r,!0))}sendSteer(){if(this.steerPending)return;let e=ze(this.steerText);this.steerProblem=e,!e&&(this.steerPending=!0,this.steerReply=void 0,this.send({type:"steer",text:this.steerText}))}heldBySection(e){let r=e.heldBy;if(!r)return c;let o=Ae(r.until);return l`<div data-testid="run-held-by">
+    `]}willUpdate(e){e.has("view")&&(this.loadingMore=!1,this.confirming=void 0,this.releaseControls(),this.transcriptAsked&&this.transcript?.status==="pending"&&this.view&&this.view.status!=="running"&&this.send({type:"load-transcript"})),e.has("steerReply")&&this.steerReply&&(this.steerPending=!1,this.steerReply.sent&&(this.steerText=""))}openTab(e,r=!1){this.tab=e,e==="transcript"&&!this.transcriptAsked&&(this.transcriptAsked=!0,this.transcript={status:"loading"},this.send({type:"load-transcript"})),r&&this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${e}`)?.focus())}onTabKey(e){let r=e.key==="ArrowRight"||e.key==="ArrowLeft"?this.tab==="details"?"transcript":"details":e.key==="Home"?"details":e.key==="End"?"transcript":void 0;r&&(e.preventDefault(),this.openTab(r,!0))}sendSteer(){if(this.steerPending)return;let e=je(this.steerText);this.steerProblem=e,!e&&(this.steerPending=!0,this.steerReply=void 0,this.send({type:"steer",text:this.steerText}))}heldBySection(e){let r=e.heldBy;if(!r)return u;let n=Be(r.until);return l`<div data-testid="run-held-by">
       Taken by
       ${r.runtime===void 0?"a runtime (an admin sees which)":r.pageId?l`runtime
                 <button
@@ -892,35 +892,35 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                 >
                   ${r.runtime}
                 </button>`:l`runtime ${r.runtime}`}
-      ${o?l`· lease until ${o}`:c}
-    </div>`}steerSection(e){let r=e.steer;if(!r||e.status!=="running")return c;if(!r.available)return l`<section class="steer" aria-label="Steer this run">
+      ${n?l`· lease until ${n}`:u}
+    </div>`}steerSection(e){let r=e.steer;if(!r||e.status!=="running")return u;if(!r.available)return l`<section class="steer" aria-label="Steer this run">
         <p class="steer-unavailable">${r.reason}</p>
-      </section>`;let o=new TextEncoder().encode(this.steerText).length;return l`<section class="steer" aria-label="Steer this run">
+      </section>`;let n=new TextEncoder().encode(this.steerText).length;return l`<section class="steer" aria-label="Steer this run">
       <label for="steer-text">Steer this run</label>
       <p class="steer-hint" id="steer-hint">
         The agent reads your message as its next turn, without starting over. Ctrl+Enter sends.
       </p>
-      ${r.hint?l`<p class="steer-unknown">${r.hint}</p>`:c}
+      ${r.hint?l`<p class="steer-unknown">${r.hint}</p>`:u}
       <textarea
         id="steer-text"
         class="steer-text"
         aria-label="Message for the running agent"
         aria-describedby="steer-hint${this.steerProblem?" steer-problem":""}"
-        aria-invalid=${this.steerProblem?"true":c}
+        aria-invalid=${this.steerProblem?"true":u}
         .value=${this.steerText}
-        @input=${n=>{this.steerText=n.target.value,this.steerProblem&&(this.steerProblem=ze(this.steerText))}}
-        @keydown=${n=>{n.key==="Enter"&&(n.ctrlKey||n.metaKey)&&(n.preventDefault(),this.sendSteer())}}
+        @input=${o=>{this.steerText=o.target.value,this.steerProblem&&(this.steerProblem=je(this.steerText))}}
+        @keydown=${o=>{o.key==="Enter"&&(o.ctrlKey||o.metaKey)&&(o.preventDefault(),this.sendSteer())}}
       ></textarea>
       <div class="steer-row">
         <button
           class="steer-send"
-          aria-disabled=${this.steerPending?"true":c}
+          aria-disabled=${this.steerPending?"true":u}
           @click=${()=>this.sendSteer()}
         >
           ${this.steerPending?"Sending\u2026":"Send to the agent"}
         </button>
         <span class="steer-count"
-          >${o.toLocaleString("en-US")} / ${Ce.toLocaleString("en-US")}
+          >${n.toLocaleString("en-US")} / ${Ue.toLocaleString("en-US")}
           bytes</span
         >
         ${this.steerProblem?l`<span class="steer-problem" id="steer-problem" role="alert"
@@ -929,22 +929,22 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                   class="steer-reply ${this.steerReply.sent?"":"failed"}"
                   role=${this.steerReply.sent?"status":"alert"}
                   >${this.steerReply.message}</span
-                >`:c}
+                >`:u}
       </div>
     </section>`}injectionsSection(e){return e.injections?.length?l`<section aria-label="Messages sent to the run">
       <h2>Messages sent to the run</h2>
       ${e.injections.map(r=>l`<div class="injection">
             <div class="injection-meta">
-              #${r.n}${r.requestedBy?l` · from ${r.requestedBy}`:c}${r.at?l` · ${oe(r.at)}`:c}
+              #${r.n}${r.requestedBy?l` · from ${r.requestedBy}`:u}${r.at?l` · ${he(r.at)}`:u}
             </div>
             <pre class="injection-text">${r.text}</pre>
           </div>`)}
-    </section>`:c}disconnectedCallback(){clearTimeout(this.pendingTimer),super.disconnectedCallback()}releaseControls(){clearTimeout(this.pendingTimer),this.controlPending=!1}axis(e){let r=ht(e.calls,e.startedAt);if(!r){let o=ut(e.calls);return o?l`<p class="trace-same-time">${o}</p>`:c}return l`<div class="trace-axis" aria-hidden="true">
-      ${r.ticks.map((o,n)=>l`<span class="tick ${n===0?"first":""}" ${T({left:`${o.percent}%`})}
-            >${o.label}</span
+    </section>`:u}disconnectedCallback(){clearTimeout(this.pendingTimer),super.disconnectedCallback()}releaseControls(){clearTimeout(this.pendingTimer),this.controlPending=!1}axis(e){let r=_t(e.calls,e.startedAt);if(!r){let n=Tt(e.calls);return n?l`<p class="trace-same-time">${n}</p>`:u}return l`<div class="trace-axis" aria-hidden="true">
+      ${r.ticks.map((n,o)=>l`<span class="tick ${o===0?"first":""}" ${I({left:`${n.percent}%`})}
+            >${n.label}</span
           >`)}
       <span class="axis-end">${r.endLabel}</span>
-    </div>`}onControl(e,r){if(!(!r.enabled||this.controlPending)){if(ce(r.action)&&this.confirming!==r.action){this.confirming=r.action;return}this.confirming=void 0,this.controlPending=!0,clearTimeout(this.pendingTimer),this.pendingTimer=setTimeout(()=>this.releaseControls(),5e3),r.action==="fix-skill"&&e.skill?this.send({type:"view-skill",skill:e.skill}):this.send({type:"run-control",action:r.action,runId:e.runId})}}loadMore(e){this.loadingMore||(this.loadingMore=!0,this.requestUpdate(),this.send({type:"load-more-calls",after:e}))}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}controlHint(e){let r=(e.controls??[]).find(o=>!o.enabled&&o.disabledReason)?.disabledReason;return r?l`<p class="control-hint" id="control-hint">${r}</p>`:c}render(){if(this.error)return l`
+    </div>`}onControl(e,r){if(!(!r.enabled||this.controlPending)){if(ye(r.action)&&this.confirming!==r.action){this.confirming=r.action;return}this.confirming=void 0,this.controlPending=!0,clearTimeout(this.pendingTimer),this.pendingTimer=setTimeout(()=>this.releaseControls(),5e3),r.action==="fix-skill"&&e.skill?this.send({type:"view-skill",skill:e.skill}):this.send({type:"run-control",action:r.action,runId:e.runId})}}loadMore(e){this.loadingMore||(this.loadingMore=!0,this.requestUpdate(),this.send({type:"load-more-calls",after:e}))}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}controlHint(e){let r=(e.controls??[]).find(n=>!n.enabled&&n.disabledReason)?.disabledReason;return r?l`<p class="control-hint" id="control-hint">${r}</p>`:u}render(){if(this.error)return l`
         <div class="status-message error" role="alert">
           ${this.error.message}
           ${this.error.canReconnect?l`<button class="reconnect" @click=${()=>this.send({type:"refresh"})}>
@@ -953,44 +953,44 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         </div>
       `;let e=this.view;return e?l`
       <header>
-        <h1>${_t(e).title}</h1>
+        <h1>${Ot(e).title}</h1>
         <span class="chip status-chip ${e.tone}"
-          >${zr(e.status)}${xt(e.status)}</span
+          >${Zr(e.status)}${Ct(e.status)}</span
         >
-        ${e.usage?(()=>{let r=St(e.usage);return l`<span
+        ${e.usage?(()=>{let r=qt(e.usage);return l`<span
                   class="chip cost-chip"
                   aria-label=${r.label}
                   title=${r.title}
                   >${r.text}</span
-                >`})():c}
+                >`})():u}
         ${(e.controls??[]).length>0?l`<div class="controls" role="group" aria-label="Run controls">
                 ${(e.controls??[]).map(r=>l`
                     <button
                       class="run-control ${r.action==="approve"?"primary":""}"
-                      aria-disabled=${!r.enabled||this.controlPending?"true":c}
+                      aria-disabled=${!r.enabled||this.controlPending?"true":u}
                       title=${r.disabledReason??r.hint??""}
-                      aria-describedby=${!r.enabled&&r.disabledReason?"control-hint":c}
+                      aria-describedby=${!r.enabled&&r.disabledReason?"control-hint":u}
                       @click=${()=>this.onControl(e,r)}
                     >
                       ${r.label}
                     </button>
                   `)}
-              </div>`:c}
+              </div>`:u}
         ${this.controlHint(e)}
-        ${this.confirming&&ce(this.confirming)?Mt(ce(this.confirming),()=>{let r=(e.controls??[]).find(o=>o.action===this.confirming);r&&this.onControl(e,r)},()=>this.confirming=void 0):c}
+        ${this.confirming&&ye(this.confirming)?Vt(ye(this.confirming),()=>{let r=(e.controls??[]).find(n=>n.action===this.confirming);r&&this.onControl(e,r)},()=>this.confirming=void 0):u}
       </header>
       ${e.failure?l`<div class="failure-banner" role="alert">
               <strong>${e.status==="dead_letter"?"Gave up:":"Failed:"}</strong>
               ${e.failure}
-            </div>`:c}
+            </div>`:u}
       <div class="meta">
-        <span>${mt(e)}</span>
+        <span>${Et(e)}</span>
         ${e.skill?l`<button
                 class="jump view-skill"
                 @click=${()=>this.send({type:"view-skill",skill:e.skill})}
               >
                 View skill: ${e.skill}
-              </button>`:c}
+              </button>`:u}
         <button
           class="jump open-thread"
           @click=${()=>this.send({type:"open-thread",rootEventId:""})}
@@ -1011,10 +1011,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                 ${e.skillRevision.pageId} ·
                 ${e.skillRevision.version??"Version unavailable"}<br />SHA-256:
                 ${e.skillRevision.sha256}
-              </p>`:c}
-        ${e.skillChanged?l`<p>Skill has changed since this run.</p>`:c}
+              </p>`:u}
+        ${e.skillChanged?l`<p>Skill has changed since this run.</p>`:u}
         <p>${e.skillRevisionUnavailable}</p>
-        ${e.skillImprovement?.available?l`<button class="jump propose-improvement" @click=${()=>this.send({type:"propose-skill-improvement"})}>Propose skill improvement</button>`:e.skillImprovement?l`<p>${e.skillImprovement.reason}</p>`:c}
+        ${e.skillImprovement?.available?l`<button class="jump propose-improvement" @click=${()=>this.send({type:"propose-skill-improvement"})}>Propose skill improvement</button>`:e.skillImprovement?l`<p>${e.skillImprovement.reason}</p>`:u}
       </section>
       ${e.traceId?l`<div class="trace">
               Trace id ${e.traceId}
@@ -1025,7 +1025,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
               >
                 Copy trace id
               </button>
-            </div>`:c}
+            </div>`:u}
       ${e.targetPageId?l`<div>
               Worked on
               <button
@@ -1033,9 +1033,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                 title=${`Open ${e.targetPageId}`}
                 @click=${()=>this.send({type:"open-page",pageId:e.targetPageId})}
               >
-                ${N(e.targetPageId)}
+                ${V(e.targetPageId)}
               </button>
-            </div>`:c}
+            </div>`:u}
       ${this.heldBySection(e)}
       ${e.producedPageId?l`<div>
               <button
@@ -1044,7 +1044,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
               >
                 Open what this run produced
               </button>
-            </div>`:c}
+            </div>`:u}
       ${this.outputsSection(e)} ${this.steerSection(e)}
       <div
         class="tabs"
@@ -1066,24 +1066,24 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       ${this.tab==="transcript"?l`<div role="tabpanel" id="panel-transcript" aria-labelledby="tab-transcript">
               <escurel-run-transcript .state=${this.transcript}></escurel-run-transcript>
             </div>`:this.detailsPanel(e)}
-    `:l`<div class="status-message" role="status">Loading run…</div>`}outputsSection(e){let r=new Set,o=[...e.calls].reverse().filter(p=>{let u=p.output;return u?!u.draftId||u.disposition==="unconfirmed"?!0:r.has(u.draftId)?!1:(r.add(u.draftId),!0):!1}).reverse(),n=o.filter(p=>p.output?.disposition==="committed").length,i=o.filter(p=>p.output?.disposition==="proposed"&&!p.output.currentUnavailable).length,d=o.filter(p=>p.output?.disposition==="discarded").length,a=o.filter(p=>p.output?.disposition==="unconfirmed").length;return l`<section class="outputs" aria-label="Outputs">
+    `:l`<div class="status-message" role="status">Loading run…</div>`}outputsSection(e){let r=new Set,n=[...e.calls].reverse().filter(c=>{let h=c.output;return h?!h.draftId||h.disposition==="unconfirmed"?!0:r.has(h.draftId)?!1:(r.add(h.draftId),!0):!1}).reverse(),o=n.filter(c=>c.output?.disposition==="committed").length,i=n.filter(c=>c.output?.disposition==="proposed"&&!c.output.currentUnavailable).length,a=n.filter(c=>c.output?.disposition==="discarded").length,d=n.filter(c=>c.output?.disposition==="unconfirmed").length;return l`<section class="outputs" aria-label="Outputs">
       <h2>Outputs</h2>
       <p>
-        ${o.length?l`Recorded: ${n} committed ${n===1?"change":"changes"};
-              ${i} ${i===1?"draft":"drafts"} awaiting review; ${d}
-              discarded; ${a} unconfirmed`:"No recorded outputs \u2014 outcome unknown"}
+        ${n.length?l`Recorded: ${o} committed ${o===1?"change":"changes"};
+              ${i} ${i===1?"draft":"drafts"} awaiting review; ${a}
+              discarded; ${d} unconfirmed`:"No recorded outputs \u2014 outcome unknown"}
       </p>
-      ${o.map(p=>l`<div>
-            ${p.output.disposition} ·
-            ${p.output.draftId||(p.output.branch?p.output.basePageId:p.output.pageId)?l`<button
+      ${n.map(c=>l`<div>
+            ${c.output.disposition} ·
+            ${c.output.draftId||(c.output.branch?c.output.basePageId:c.output.pageId)?l`<button
                     class="link output-link"
-                    @click=${()=>this.send({type:"open-output",seq:p.seq})}
+                    @click=${()=>this.send({type:"open-output",seq:c.seq})}
                   >
-                    ${p.output.draftId?"Review":p.output.branch?"Open current base page":"Open current page"}
-                    ${N((p.output.branch?p.output.basePageId:p.output.pageId)??p.output.draftId)}
-                  </button>`:p.output.currentUnavailable?"Recorded outcome; current page or draft unavailable":p.output.branch?"Current base page unavailable":"Unconfirmed tool outcome"}
-            ${p.output.branch?l`<span>Overlay: ${p.output.pageId} (${p.output.branch})</span>`:c}
-            ${p.output.version?l`<span> @ ${p.output.version}</span>`:c}
+                    ${c.output.draftId?"Review":c.output.branch?"Open current base page":"Open current page"}
+                    ${V((c.output.branch?c.output.basePageId:c.output.pageId)??c.output.draftId)}
+                  </button>`:c.output.currentUnavailable?"Recorded outcome; current page or draft unavailable":c.output.branch?"Current base page unavailable":"Unconfirmed tool outcome"}
+            ${c.output.branch?l`<span>Overlay: ${c.output.pageId} (${c.output.branch})</span>`:u}
+            ${c.output.version?l`<span> @ ${c.output.version}</span>`:u}
           </div>`)}
       <p>
         Coverage is partial: missing or expired records mean unknown, never no changes.
@@ -1102,69 +1102,69 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                     <div class="attempt-line">
                       <strong>#${r.n}</strong
                       ><span
-                        >${oe(r.startedAt)||"\u2014"} →
-                        ${oe(r.endedAt)||"\u2014"}</span
-                      ><span>· ${rt(r.startedAt,r.endedAt)||"\u2014"}</span
+                        >${he(r.startedAt)||"\u2014"} →
+                        ${he(r.endedAt)||"\u2014"}</span
+                      ><span>· ${ft(r.startedAt,r.endedAt)||"\u2014"}</span
                       ><span>· ${r.outcome}</span>
                     </div>
-                    ${r.error?l`<div class="attempt-error">${r.error}</div>`:c}
+                    ${r.error?l`<div class="attempt-error">${r.error}</div>`:u}
                   </div>
-                `):l`<p class="muted">${vt(e.status)}</p>`}
+                `):l`<p class="muted">${Pt(e.status)}</p>`}
       </section>
       ${this.injectionsSection(e)}
       <section aria-label="Plan">
         <h2>Plan</h2>
-        ${e.plan.length?e.plan.map(r=>{let o=Tt(r.status,e.status);return l`
-                  <div class="plan-step ${o}">
-                    <span class="glyph" aria-hidden="true">${Cr[o]}</span
+        ${e.plan.length?e.plan.map(r=>{let n=Dt(r.status,e.status);return l`
+                  <div class="plan-step ${n}">
+                    <span class="glyph" aria-hidden="true">${Xr[n]}</span
                     ><span>${r.step}</span
                     ><span class="step-status"
-                      >${o==="unfinished"?"not finished":o.replace("_"," ")}</span
+                      >${n==="unfinished"?"not finished":n.replace("_"," ")}</span
                     >
                   </div>
-                `}):l`<p class="muted">${bt(e.status)}</p>`}
+                `}):l`<p class="muted">${It(e.status)}</p>`}
       </section>
       <section aria-label="What the agent did">
         <h2>What the agent did</h2>
         ${e.calls.length?l`<p class="timeline-note">
-                Each bar shows when a step ran and how long it took. ${lt(e.calls)}
-              </p>`:c}
+                Each bar shows when a step ran and how long it took. ${$t(e.calls)}
+              </p>`:u}
         ${this.axis(e)}
-        ${e.calls.length?gt(e.calls,e.startedAt).map(r=>l`
+        ${e.calls.length?St(e.calls,e.startedAt).map(r=>l`
                   <details class="tool-call ${r.failed?"failed":""}">
                     <summary>
                       <span class="call-seq">${r.seq}</span>
                       <span class="call-tool" title=${r.tool}>${r.label}</span>
                       <span class="call-outcome ${r.failed?"call-error":""}"
-                        >${r.failed?"\u2715 ":"\u2713 "}${r.outcome}${r.detail?l` · ${r.detail}`:c}</span
+                        >${r.failed?"\u2715 ":"\u2713 "}${r.outcome}${r.detail?l` · ${r.detail}`:u}</span
                       >
                       <span class="call-duration">${r.duration}</span>
-                      ${r.offset?l`<span class="call-offset">${r.offset}</span>`:c}
+                      ${r.offset?l`<span class="call-offset">${r.offset}</span>`:u}
                       <span class="call-bar" aria-hidden="true"
-                        ><span ${T({left:`${r.leftPercent}%`,width:`${r.widthPercent}%`})}></span
+                        ><span ${I({left:`${r.leftPercent}%`,width:`${r.widthPercent}%`})}></span
                       ></span>
                     </summary>
                     <div class="call-sizes">${r.sizes}</div>
                     ${r.args||r.result?l`<div class="call-detail">
                             ${r.args?l`<div class="call-detail-label">Asked</div>
-                                    <pre class="call-detail-text">${r.args}</pre>`:c}
+                                    <pre class="call-detail-text">${r.args}</pre>`:u}
                             ${r.result?l`<div class="call-detail-label">
                                       ${r.failed?"Failed with":"Got back"}
                                     </div>
-                                    <pre class="call-detail-text">${r.result}</pre>`:c}
-                          </div>`:c}
+                                    <pre class="call-detail-text">${r.result}</pre>`:u}
+                          </div>`:u}
                   </details>
                 `):e.toolCallCount&&e.toolCallCount>0?l`<p class="calls-unavailable">
                   The agent made ${e.toolCallCount} calls; the details are not available for this
                   run
                 </p>`:l`<p class="muted">The agent has not reported any steps.</p>`}
-        ${typeof e.nextAfter=="number"?l`<button class="load-more" ?disabled=${this.loadingMore} @click=${()=>this.loadMore(e.nextAfter)}>Load more</button>`:c}
+        ${typeof e.nextAfter=="number"?l`<button class="load-more" ?disabled=${this.loadingMore} @click=${()=>this.loadMore(e.nextAfter)}>Load more</button>`:u}
       </section>
       ${e.summary?l`<section>
               <h2>Summary</h2>
               <div class="summary">${e.summary}</div>
-            </section>`:c}
-    </div>`}};g([y({attribute:!1})],_.prototype,"view",2),g([y({attribute:!1})],_.prototype,"error",2),g([y({attribute:!1})],_.prototype,"transcript",2),g([y({attribute:!1})],_.prototype,"steerReply",2),g([v()],_.prototype,"tab",2),g([v()],_.prototype,"steerText",2),g([v()],_.prototype,"steerProblem",2),g([v()],_.prototype,"steerPending",2),g([v()],_.prototype,"controlPending",2),g([v()],_.prototype,"confirming",2);customElements.define("escurel-run-detail",_);var Lr={event:x`<path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" />`,cascade:x`<path d="M3 2.5v4.5a2.5 2.5 0 0 0 2.5 2.5H12" /><path d="m9.5 7 2.5 2.5-2.5 2.5" />`,run:x`<circle cx="8" cy="8" r="6" /><path d="M6.8 5.6v4.8L10.6 8z" />`,changeset:x`<circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 11V6.5A2 2 0 0 0 9.5 4.5H7.5" />`,page:x`<path d="M4 1.5h5l3 3v10H4z" /><path d="M9 1.5v3h3M6 8h4M6 10.5h4" />`};function Ct(s){return x`<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${Lr[s]}</svg>`}function zt(){return x`<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="5" r="2.6" /><path d="M2.8 14c.6-3 2.7-4.4 5.2-4.4s4.6 1.4 5.2 4.4" /></svg>`}function Lt(s,t){let e;s.kind==="run"?e="run":s.kind==="changeset"?e="changeset":s.kind==="draft"?e="page":e=s.id===t?"event":"cascade";let r=e==="page"?s.skill:e==="run"&&s.pageId?`on ${N(s.pageId,s.skill)}`:void 0;return{type:e,label:e,icon:e,accent:e,...r?{qualifier:r}:{}}}function Nt(s){return Math.min(2.5,Math.max(.4,s))}function Le(s,t,e){let r=Nt(e);if(s.zoom===0)return{x:s.x,y:s.y,zoom:r};let o=r/s.zoom;return{x:t.x-(t.x-s.x)*o,y:t.y-(t.y-s.y)*o,zoom:r}}function Bt(s,t,e=0,r=2.5){if(s.width<=0||s.height<=0||t.width<=0||t.height<=0)return{x:0,y:0,zoom:1};let o=Math.max(1,t.width-e*2),n=Math.max(1,t.height-e*2),i=o/s.width,d=n/s.height,a=Math.min(r,Nt(Math.min(i,d))),p=s.width*a,u=s.height*a;return{x:(t.width-p)/2,y:(t.height-u)/2,zoom:a}}function Ot(s,t,e,r=0){let o=t.x*s.zoom+s.x,n=(t.x+t.width)*s.zoom+s.x,i=t.y*s.zoom+s.y,d=(t.y+t.height)*s.zoom+s.y,a=r,p=e.width-r,u=r,h=e.height-r,m=s.x,b=s.y;return o<a?m=s.x+(a-o):n>p&&(m=s.x-(n-p)),i<u?b=s.y+(u-i):d>h&&(b=s.y-(d-h)),{x:m,y:b,zoom:s.zoom}}function Dt(s){switch(s){case"processed":return{text:"done",icon:"check"};case"promoted":return{text:"applied",icon:"check"};case"inbox":return{text:"waiting",icon:"clock"};case"open":return{text:"open",icon:"clock"};case"planned":return{text:"plan ready",icon:"clock"};case"running":return{text:"running",icon:"sync"};case"failed":return{text:"failed",icon:"cross"};case"dead_letter":return{text:"gave up",icon:"cross"};case"cancelled":return{text:"cancelled",icon:"cross"};case"discarded":return{text:"discarded",icon:"cross"};default:return{text:s.replaceAll("_"," "),icon:"none"}}}function qt(s){switch(s){case"processed":case"promoted":return"ok";case"failed":case"dead_letter":case"cancelled":case"discarded":return"bad";case"inbox":case"open":case"planned":case"running":return"wait";default:return"neutral"}}var Ft=s=>s<.85;function Nr(s){let t=s.lanes.map(r=>r.y).sort((r,o)=>r-o),e=r=>{let o=0;return t.forEach((n,i)=>{r.y+r.height/2>=n&&(o=i)}),o};return s.nodes.filter(r=>!r.hidden).map(r=>({n:r,lane:e(r)})).sort((r,o)=>r.lane-o.lane||r.n.x-o.n.x||r.n.y-o.n.y).map(r=>r.n)}function Ht(s,t){let e=Nr(t);if(e.length===0)return;let r=new Map(s.nodes.map(i=>[i.id,i])),o=e.find(i=>r.get(i.id)?.needsYou);return o?o.id:(e.find(i=>i.id===s.rootEventId)??e[0])?.id}var Be=(s,t,e)=>Math.min(e,Math.max(t,s)),Ne=24;function Ut(s,t,e){let{width:r,height:o}=s.bounds,n=r>e.width,i=e.height>0&&o>e.height,d=t?s.nodes.find(h=>h.id===t):void 0;if(!d||!n&&!i)return{x:0,y:0,zoom:1};let a=0;if(n){let h=s.nodes.filter(M=>!M.hidden&&M.x<d.x).reduce((M,Z)=>M===void 0||Z.x>M?Z.x:M,void 0),m=d.x-Ne,b=h!==void 0?h-Ne:void 0,f=b!==void 0&&d.x+d.width+Ne-b<=e.width;a=Be(-(f?b:m),e.width-r,0)}let p=d.y+d.height/2,u=i?Be(e.height/2-p,e.height-o,0):0;return{x:a,y:u,zoom:1}}function jt(s,t,e){let r=(o,n,i)=>{let d=o*s.zoom;if(n<=0||d<=n)return;let a=n/d;return{size:a,pos:Be(-i/d,0,1-a)}};return{h:r(t.width,e.width,s.x),v:r(t.height,e.height,s.y)}}function Vt(s,t,e){if(e<=0)return 0;let r=new Set(s.nodes.filter(n=>!n.hidden).map(n=>n.x)),o=0;for(let n of r)n*t.zoom+t.x>=e&&(o+=1);return o}var Dr=40,R=class extends k{constructor(){super(...arguments);this.clock=()=>new Date;this.focusedNodeId="";this.selectedNodeId="";this.hoveredNodeId="";this.viewport={x:0,y:0,zoom:1};this.isPanning=!1;this.firstViewApplied=!1;this.areaSize={width:0,height:0};this.panStart={x:0,y:0};this.viewportStart={x:0,y:0}}static{this.styles=[I,w`
+            </section>`:u}
+    </div>`}};f([k({attribute:!1})],P.prototype,"view",2),f([k({attribute:!1})],P.prototype,"error",2),f([k({attribute:!1})],P.prototype,"transcript",2),f([k({attribute:!1})],P.prototype,"steerReply",2),f([v()],P.prototype,"tab",2),f([v()],P.prototype,"steerText",2),f([v()],P.prototype,"steerProblem",2),f([v()],P.prototype,"steerPending",2),f([v()],P.prototype,"controlPending",2),f([v()],P.prototype,"confirming",2);customElements.define("escurel-run-detail",P);var Qr={event:R`<path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" />`,cascade:R`<path d="M3 2.5v4.5a2.5 2.5 0 0 0 2.5 2.5H12" /><path d="m9.5 7 2.5 2.5-2.5 2.5" />`,run:R`<circle cx="8" cy="8" r="6" /><path d="M6.8 5.6v4.8L10.6 8z" />`,changeset:R`<circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 11V6.5A2 2 0 0 0 9.5 4.5H7.5" />`,page:R`<path d="M4 1.5h5l3 3v10H4z" /><path d="M9 1.5v3h3M6 8h4M6 10.5h4" />`};function Wt(s){return R`<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${Qr[s]}</svg>`}function Kt(){return R`<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="5" r="2.6" /><path d="M2.8 14c.6-3 2.7-4.4 5.2-4.4s4.6 1.4 5.2 4.4" /></svg>`}function Gt(s,t){let e;s.kind==="run"?e="run":s.kind==="changeset"?e="changeset":s.kind==="draft"?e="page":e=s.id===t?"event":"cascade";let r=e==="page"?s.skill:e==="run"&&s.pageId?`on ${V(s.pageId,s.skill)}`:void 0;return{type:e,label:e,icon:e,accent:e,...r?{qualifier:r}:{}}}function Yt(s){return Math.min(2.5,Math.max(.4,s))}function Ve(s,t,e){let r=Yt(e);if(s.zoom===0)return{x:s.x,y:s.y,zoom:r};let n=r/s.zoom;return{x:t.x-(t.x-s.x)*n,y:t.y-(t.y-s.y)*n,zoom:r}}function Xt(s,t,e=0,r=2.5){if(s.width<=0||s.height<=0||t.width<=0||t.height<=0)return{x:0,y:0,zoom:1};let n=Math.max(1,t.width-e*2),o=Math.max(1,t.height-e*2),i=n/s.width,a=o/s.height,d=Math.min(r,Yt(Math.min(i,a))),c=s.width*d,h=s.height*d;return{x:(t.width-c)/2,y:(t.height-h)/2,zoom:d}}function Zt(s,t,e,r=0){let n=t.x*s.zoom+s.x,o=(t.x+t.width)*s.zoom+s.x,i=t.y*s.zoom+s.y,a=(t.y+t.height)*s.zoom+s.y,d=r,c=e.width-r,h=r,g=e.height-r,x=s.x,w=s.y;return n<d?x=s.x+(d-n):o>c&&(x=s.x-(o-c)),i<h?w=s.y+(h-i):a>g&&(w=s.y-(a-g)),{x,y:w,zoom:s.zoom}}function Qt(s){switch(s){case"processed":return{text:"done",icon:"check"};case"promoted":return{text:"applied",icon:"check"};case"inbox":return{text:"waiting",icon:"clock"};case"open":return{text:"open",icon:"clock"};case"planned":return{text:"plan ready",icon:"clock"};case"running":return{text:"running",icon:"sync"};case"failed":return{text:"failed",icon:"cross"};case"dead_letter":return{text:"gave up",icon:"cross"};case"cancelled":return{text:"cancelled",icon:"cross"};case"discarded":return{text:"discarded",icon:"cross"};default:return{text:s.replaceAll("_"," "),icon:"none"}}}function Jt(s){switch(s){case"processed":case"promoted":return"ok";case"failed":case"dead_letter":case"cancelled":case"discarded":return"bad";case"inbox":case"open":case"planned":case"running":return"wait";default:return"neutral"}}var er=s=>s<.85;function Jr(s){let t=s.lanes.map(r=>r.y).sort((r,n)=>r-n),e=r=>{let n=0;return t.forEach((o,i)=>{r.y+r.height/2>=o&&(n=i)}),n};return s.nodes.filter(r=>!r.hidden).map(r=>({n:r,lane:e(r)})).sort((r,n)=>r.lane-n.lane||r.n.x-n.n.x||r.n.y-n.n.y).map(r=>r.n)}function tr(s,t){let e=Jr(t);if(e.length===0)return;let r=new Map(s.nodes.map(i=>[i.id,i])),n=e.find(i=>r.get(i.id)?.needsYou);return n?n.id:(e.find(i=>i.id===s.rootEventId)??e[0])?.id}var Ke=(s,t,e)=>Math.min(e,Math.max(t,s)),We=24;function rr(s,t,e){let{width:r,height:n}=s.bounds,o=r>e.width,i=e.height>0&&n>e.height,a=t?s.nodes.find(g=>g.id===t):void 0;if(!a||!o&&!i)return{x:0,y:0,zoom:1};let d=0;if(o){let g=s.nodes.filter(M=>!M.hidden&&M.x<a.x).reduce((M,O)=>M===void 0||O.x>M?O.x:M,void 0),x=a.x-We,w=g!==void 0?g-We:void 0,m=w!==void 0&&a.x+a.width+We-w<=e.width;d=Ke(-(m?w:x),e.width-r,0)}let c=a.y+a.height/2,h=i?Ke(e.height/2-c,e.height-n,0):0;return{x:d,y:h,zoom:1}}function sr(s,t,e){let r=(n,o,i)=>{let a=n*s.zoom;if(o<=0||a<=o)return;let d=o/a;return{size:d,pos:Ke(-i/a,0,1-d)}};return{h:r(t.width,e.width,s.x),v:r(t.height,e.height,s.y)}}function nr(s,t,e){if(e<=0)return 0;let r=new Set(s.nodes.filter(o=>!o.hidden).map(o=>o.x)),n=0;for(let o of r)o*t.zoom+t.x>=e&&(n+=1);return n}var rs=40,E=class extends A{constructor(){super(...arguments);this.clock=()=>new Date;this.focusedNodeId="";this.selectedNodeId="";this.hoveredNodeId="";this.viewport={x:0,y:0,zoom:1};this.isPanning=!1;this.firstViewApplied=!1;this.areaSize={width:0,height:0};this.panStart={x:0,y:0};this.viewportStart={x:0,y:0}}static{this.styles=[q,_`
       :host {
         display: flex;
         flex-direction: column;
@@ -1872,140 +1872,140 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       .reconnect:hover {
         background: var(--vscode-button-hoverBackground);
       }
-    `]}willUpdate(e){if(this.selectedNodeId&&(e.has("view")||e.has("layout"))&&!this.view?.nodes.some(r=>r.id===this.selectedNodeId)&&(this.selectedNodeId=""),e.has("focus")||e.has("layout")){let r=this.layout?.nodes.filter(n=>!n.hidden)??[];r.some(n=>n.id===this.focusedNodeId)||(this.focusedNodeId=this.focus?.first&&r.some(n=>n.id===this.focus?.first)?this.focus.first:r[0]?.id??"")}}updated(){let e=this.shadowRoot?.querySelector(".canvas-area")??void 0;if(this.observeArea(e),this.firstViewApplied||!this.layout||!this.view||!e||!e.clientWidth)return;this.firstViewApplied=!0;let r=Ut(this.layout,Ht(this.view,this.layout),{width:e.clientWidth,height:e.clientHeight});queueMicrotask(()=>{this.viewport=r})}observeArea(e){if(e===this.observedArea||(this.resizeObserver?.disconnect(),this.observedArea=e,!e))return;let r=()=>{let o=this.observedArea;o&&(o.clientWidth!==this.areaSize.width||o.clientHeight!==this.areaSize.height)&&(this.areaSize={width:o.clientWidth,height:o.clientHeight})};queueMicrotask(r),typeof ResizeObserver<"u"&&(this.resizeObserver=new ResizeObserver(r),this.resizeObserver.observe(e))}disconnectedCallback(){this.resizeObserver?.disconnect(),this.resizeObserver=void 0,this.observedArea=void 0,super.disconnectedCallback()}selectNode(e){this.selectedNodeId=e,this.focusedNodeId=e,this.panToFocusedNode()}focusNode(e){this.focusedNodeId=e,this.panToFocusedNode(),this.updateComplete.then(()=>{this.shadowRoot?.querySelector(`.card[data-node-id="${e}"]`)?.focus()})}panToFocusedNode(){let e=this.layout?.nodes.find(o=>o.id===this.focusedNodeId),r=this.shadowRoot?.querySelector(".canvas-area");if(e&&r){let o={width:r.clientWidth||800,height:r.clientHeight||600};this.viewport=Ot(this.viewport,e,o,20)}}renderChip(e){let r=Dt(e.text),o=r.icon==="check"?ne():r.icon==="cross"?ie():r.icon==="sync"?ae():r.icon==="clock"?$t():c;return l`<span class="chip ${e.tone} state-${qt(e.text)}" title=${e.text}
-      >${o}${r.text}</span
-    >`}fit(){if(!this.layout)return;let e=this.shadowRoot?.querySelector(".canvas-area"),r={width:e?.clientWidth||800,height:e?.clientHeight||600},o=Bt(this.layout.bounds,r,20,1);this.viewport={...o,y:Math.min(o.y,Dr)}}zoomBy(e){let r=this.shadowRoot?.querySelector(".canvas-area"),o={x:(r?.clientWidth||800)/2,y:(r?.clientHeight||600)/2};this.viewport=Le(this.viewport,o,this.viewport.zoom*e)}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}handlePointerDown(e){let r=e.target;r.closest(".card")||r.closest(".toolbar")||r.closest("button")||(this.isPanning=!0,this.panStart={x:e.clientX,y:e.clientY},this.viewportStart={x:this.viewport.x,y:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId))}handlePointerMove(e){if(!this.isPanning)return;let r=e.clientX-this.panStart.x,o=e.clientY-this.panStart.y;this.viewport={...this.viewport,x:this.viewportStart.x+r,y:this.viewportStart.y+o}}handlePointerUp(e){if(this.isPanning){this.isPanning=!1;try{e.currentTarget.releasePointerCapture(e.pointerId)}catch{}}}handleWheel(e){e.preventDefault();let r=e.currentTarget.getBoundingClientRect(),o={x:e.clientX-r.left,y:e.clientY-r.top},n=e.deltaY<0?1.1:.9;this.viewport=Le(this.viewport,o,this.viewport.zoom*n)}handleCardKeydown(e,r){if(e.target===e.currentTarget)switch(e.key){case"ArrowRight":{let o=this.focus?.steps[r]?.next;o&&(e.preventDefault(),this.focusNode(o));break}case"ArrowLeft":{let o=this.focus?.steps[r]?.back;o&&(e.preventDefault(),this.focusNode(o));break}case"ArrowUp":{let o=this.focus?.steps[r]?.up;o&&(e.preventDefault(),this.focusNode(o));break}case"ArrowDown":{let o=this.focus?.steps[r]?.down;o&&(e.preventDefault(),this.focusNode(o));break}case"Enter":{e.preventDefault(),this.send({type:"open-node",nodeId:r});break}case" ":{e.preventDefault(),this.selectNode(r),this.send({type:"select-node",nodeId:r});break}case"Escape":{e.preventDefault(),this.shadowRoot?.querySelector(".toolbar button")?.focus();break}case"+":case"=":{e.preventDefault(),this.zoomBy(1.25);break}case"-":case"_":{e.preventDefault(),this.zoomBy(.8);break}case"0":{e.preventDefault(),this.fit();break}}}treeLevel(e){let r=new Map(this.view?.nodes.map(i=>[i.id,i.parent])),o=1,n=new Set;for(let i=r.get(e);i&&!n.has(i);i=r.get(i))n.add(i),o+=1;return o}renderChangesetDetails(e){let r=e.changeset;if(!r||e.emphasis!=="needs-you")return c;let o=st(r.at,this.clock()),n=[r.author,o].filter(Boolean).join(" \xB7 "),i=r.drafts.slice(0,4),d=r.drafts.length-i.length;return l`
-      ${n?l`<div class="changeset-author" title="${r.at??""}">${n}</div>`:c}
+    `]}willUpdate(e){if(this.selectedNodeId&&(e.has("view")||e.has("layout"))&&!this.view?.nodes.some(r=>r.id===this.selectedNodeId)&&(this.selectedNodeId=""),e.has("focus")||e.has("layout")){let r=this.layout?.nodes.filter(o=>!o.hidden)??[];r.some(o=>o.id===this.focusedNodeId)||(this.focusedNodeId=this.focus?.first&&r.some(o=>o.id===this.focus?.first)?this.focus.first:r[0]?.id??"")}}updated(){let e=this.shadowRoot?.querySelector(".canvas-area")??void 0;if(this.observeArea(e),this.firstViewApplied||!this.layout||!this.view||!e||!e.clientWidth)return;this.firstViewApplied=!0;let r=rr(this.layout,tr(this.view,this.layout),{width:e.clientWidth,height:e.clientHeight});queueMicrotask(()=>{this.viewport=r})}observeArea(e){if(e===this.observedArea||(this.resizeObserver?.disconnect(),this.observedArea=e,!e))return;let r=()=>{let n=this.observedArea;n&&(n.clientWidth!==this.areaSize.width||n.clientHeight!==this.areaSize.height)&&(this.areaSize={width:n.clientWidth,height:n.clientHeight})};queueMicrotask(r),typeof ResizeObserver<"u"&&(this.resizeObserver=new ResizeObserver(r),this.resizeObserver.observe(e))}disconnectedCallback(){this.resizeObserver?.disconnect(),this.resizeObserver=void 0,this.observedArea=void 0,super.disconnectedCallback()}selectNode(e){this.selectedNodeId=e,this.focusedNodeId=e,this.panToFocusedNode()}focusNode(e){this.focusedNodeId=e,this.panToFocusedNode(),this.updateComplete.then(()=>{this.shadowRoot?.querySelector(`.card[data-node-id="${e}"]`)?.focus()})}panToFocusedNode(){let e=this.layout?.nodes.find(n=>n.id===this.focusedNodeId),r=this.shadowRoot?.querySelector(".canvas-area");if(e&&r){let n={width:r.clientWidth||800,height:r.clientHeight||600};this.viewport=Zt(this.viewport,e,n,20)}}renderChip(e){let r=Qt(e.text),n=r.icon==="check"?ge():r.icon==="cross"?fe():r.icon==="sync"?me():r.icon==="clock"?Lt():u;return l`<span class="chip ${e.tone} state-${Jt(e.text)}" title=${e.text}
+      >${n}${r.text}</span
+    >`}fit(){if(!this.layout)return;let e=this.shadowRoot?.querySelector(".canvas-area"),r={width:e?.clientWidth||800,height:e?.clientHeight||600},n=Xt(this.layout.bounds,r,20,1);this.viewport={...n,y:Math.min(n.y,rs)}}zoomBy(e){let r=this.shadowRoot?.querySelector(".canvas-area"),n={x:(r?.clientWidth||800)/2,y:(r?.clientHeight||600)/2};this.viewport=Ve(this.viewport,n,this.viewport.zoom*e)}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}handlePointerDown(e){let r=e.target;r.closest(".card")||r.closest(".toolbar")||r.closest("button")||(this.isPanning=!0,this.panStart={x:e.clientX,y:e.clientY},this.viewportStart={x:this.viewport.x,y:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId))}handlePointerMove(e){if(!this.isPanning)return;let r=e.clientX-this.panStart.x,n=e.clientY-this.panStart.y;this.viewport={...this.viewport,x:this.viewportStart.x+r,y:this.viewportStart.y+n}}handlePointerUp(e){if(this.isPanning){this.isPanning=!1;try{e.currentTarget.releasePointerCapture(e.pointerId)}catch{}}}handleWheel(e){e.preventDefault();let r=e.currentTarget.getBoundingClientRect(),n={x:e.clientX-r.left,y:e.clientY-r.top},o=e.deltaY<0?1.1:.9;this.viewport=Ve(this.viewport,n,this.viewport.zoom*o)}handleCardKeydown(e,r){if(e.target===e.currentTarget)switch(e.key){case"ArrowRight":{let n=this.focus?.steps[r]?.next;n&&(e.preventDefault(),this.focusNode(n));break}case"ArrowLeft":{let n=this.focus?.steps[r]?.back;n&&(e.preventDefault(),this.focusNode(n));break}case"ArrowUp":{let n=this.focus?.steps[r]?.up;n&&(e.preventDefault(),this.focusNode(n));break}case"ArrowDown":{let n=this.focus?.steps[r]?.down;n&&(e.preventDefault(),this.focusNode(n));break}case"Enter":{e.preventDefault(),this.send({type:"open-node",nodeId:r});break}case" ":{e.preventDefault(),this.selectNode(r),this.send({type:"select-node",nodeId:r});break}case"Escape":{e.preventDefault(),this.shadowRoot?.querySelector(".toolbar button")?.focus();break}case"+":case"=":{e.preventDefault(),this.zoomBy(1.25);break}case"-":case"_":{e.preventDefault(),this.zoomBy(.8);break}case"0":{e.preventDefault(),this.fit();break}}}treeLevel(e){let r=new Map(this.view?.nodes.map(i=>[i.id,i.parent])),n=1,o=new Set;for(let i=r.get(e);i&&!o.has(i);i=r.get(i))o.add(i),n+=1;return n}renderChangesetDetails(e){let r=e.changeset;if(!r||e.emphasis!=="needs-you")return u;let n=mt(r.at,this.clock()),o=[r.author,n].filter(Boolean).join(" \xB7 "),i=r.drafts.slice(0,4),a=r.drafts.length-i.length;return l`
+      ${o?l`<div class="changeset-author" title="${r.at??""}">${o}</div>`:u}
       <div class="draft-list">
-        ${i.map(a=>l`<button
+        ${i.map(d=>l`<button
               class="draft-entry"
-              title="Open ${a.title}"
-              @click=${p=>{p.stopPropagation(),this.send({type:"open-node",nodeId:a.id})}}
+              title="Open ${d.title}"
+              @click=${c=>{c.stopPropagation(),this.send({type:"open-node",nodeId:d.id})}}
             >
-              ${a.title}
+              ${d.title}
             </button>`)}
-        ${d>0?l`<button
+        ${a>0?l`<button
                 class="draft-more"
                 title="Open the whole changeset"
-                @click=${a=>{a.stopPropagation(),this.send({type:"open-node",nodeId:e.id})}}
+                @click=${d=>{d.stopPropagation(),this.send({type:"open-node",nodeId:e.id})}}
               >
-                +${d} more
-              </button>`:c}
+                +${a} more
+              </button>`:u}
       </div>
-    `}renderScrollbars(){if(!this.layout)return c;let e=jt(this.viewport,this.layout.bounds,this.areaSize),r=(n,i)=>{let d=n==="h"?{left:`${i.pos*100}%`,width:`${i.size*100}%`}:{top:`${i.pos*100}%`,height:`${i.size*100}%`};return l`<div
-        class="scroll-track ${n}"
+    `}renderScrollbars(){if(!this.layout)return u;let e=sr(this.viewport,this.layout.bounds,this.areaSize),r=(o,i)=>{let a=o==="h"?{left:`${i.pos*100}%`,width:`${i.size*100}%`}:{top:`${i.pos*100}%`,height:`${i.size*100}%`};return l`<div
+        class="scroll-track ${o}"
         aria-hidden="true"
-        @pointerdown=${a=>a.stopPropagation()}
+        @pointerdown=${d=>d.stopPropagation()}
       >
         <div
-          class="scroll-thumb ${n}"
-          ${T(d)}
-          @pointerdown=${a=>this.startThumbDrag(a,n)}
-          @pointermove=${a=>this.moveThumbDrag(a)}
+          class="scroll-thumb ${o}"
+          ${I(a)}
+          @pointerdown=${d=>this.startThumbDrag(d,o)}
+          @pointermove=${d=>this.moveThumbDrag(d)}
           @pointerup=${()=>this.thumbDrag=void 0}
           @pointercancel=${()=>this.thumbDrag=void 0}
         ></div>
-      </div>`},o=Vt(this.layout,this.viewport,this.areaSize.width);return l`${e.h?r("h",e.h):c}${e.v?r("v",e.v):c}${o>0?l`<div class="edge-fade" aria-hidden="true"></div>
+      </div>`},n=nr(this.layout,this.viewport,this.areaSize.width);return l`${e.h?r("h",e.h):u}${e.v?r("v",e.v):u}${n>0?l`<div class="edge-fade" aria-hidden="true"></div>
             <button
               class="edge-more"
               title="Show the rest of the thread"
-              @pointerdown=${n=>n.stopPropagation()}
+              @pointerdown=${o=>o.stopPropagation()}
               @click=${()=>this.panRight()}
             >
-              ${o} more ${o===1?"stage":"stages"} →
-            </button>`:c}`}panRight(){if(!this.layout)return;let e=this.areaSize.width||800,r=e-this.layout.bounds.width*this.viewport.zoom;this.viewport={...this.viewport,x:Math.max(r,this.viewport.x-Math.round(e*.8))}}startThumbDrag(e,r){e.stopPropagation(),this.thumbDrag={axis:r,start:r==="h"?e.clientX:e.clientY,origin:r==="h"?this.viewport.x:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId)}moveThumbDrag(e){let r=this.thumbDrag;if(!r||!this.layout)return;let o=r.axis==="h"?this.areaSize.width:this.areaSize.height,n=(r.axis==="h"?this.layout.bounds.width:this.layout.bounds.height)*this.viewport.zoom;if(o<=0)return;let i=((r.axis==="h"?e.clientX:e.clientY)-r.start)*(n/o),d=Math.min(0,o-n),a=Math.max(d,Math.min(0,r.origin-i));this.viewport=r.axis==="h"?{...this.viewport,x:a}:{...this.viewport,y:a}}renderCard(e,r,o){let n=e.id===this.focusedNodeId,i=e.id===this.selectedNodeId,d=Lt(e,this.view?.rootEventId??""),a=e.emphasis==="compact",p=e.needsYou,u=[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,p?`needs you: ${p.text}`:void 0].filter(Boolean).join(", "),h=a||o?[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,p?.text,...e.meta].filter(Boolean).join(`
-`):c,m=e.subtitle&&e.subtitle!==d.label?e.subtitle:void 0,b=e.children.some(f=>this.layout?.nodes.find(Z=>Z.id===f)?.hidden===!0);return l`
+              ${n} more ${n===1?"stage":"stages"} →
+            </button>`:u}`}panRight(){if(!this.layout)return;let e=this.areaSize.width||800,r=e-this.layout.bounds.width*this.viewport.zoom;this.viewport={...this.viewport,x:Math.max(r,this.viewport.x-Math.round(e*.8))}}startThumbDrag(e,r){e.stopPropagation(),this.thumbDrag={axis:r,start:r==="h"?e.clientX:e.clientY,origin:r==="h"?this.viewport.x:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId)}moveThumbDrag(e){let r=this.thumbDrag;if(!r||!this.layout)return;let n=r.axis==="h"?this.areaSize.width:this.areaSize.height,o=(r.axis==="h"?this.layout.bounds.width:this.layout.bounds.height)*this.viewport.zoom;if(n<=0)return;let i=((r.axis==="h"?e.clientX:e.clientY)-r.start)*(o/n),a=Math.min(0,n-o),d=Math.max(a,Math.min(0,r.origin-i));this.viewport=r.axis==="h"?{...this.viewport,x:d}:{...this.viewport,y:d}}renderCard(e,r,n){let o=e.id===this.focusedNodeId,i=e.id===this.selectedNodeId,a=Gt(e,this.view?.rootEventId??""),d=e.emphasis==="compact",c=e.needsYou,h=[`${a.label}: ${e.title}${a.qualifier?` (${a.qualifier})`:""}`,e.subtitle,e.state,c?`needs you: ${c.text}`:void 0].filter(Boolean).join(", "),g=d||n?[`${a.label}: ${e.title}${a.qualifier?` (${a.qualifier})`:""}`,e.subtitle,e.state,c?.text,...e.meta].filter(Boolean).join(`
+`):u,x=e.subtitle&&e.subtitle!==a.label?e.subtitle:void 0,w=e.children.some(m=>this.layout?.nodes.find(O=>O.id===m)?.hidden===!0);return l`
       <div
-        class="card type-${d.type} ${a?"compact":""} ${p?"needs-you":""} ${i?"selected":""}"
+        class="card type-${a.type} ${d?"compact":""} ${c?"needs-you":""} ${i?"selected":""}"
         data-node-id="${e.id}"
         role="treeitem"
         aria-level="${this.treeLevel(e.id)}"
         aria-selected="${i?"true":"false"}"
-        aria-label="${u}"
-        title=${h}
-        aria-expanded="${e.collapsible?b?"false":"true":c}"
-        tabindex="${n?"0":"-1"}"
-        ${T({left:`${r.x}px`,top:`${r.y}px`,width:`${r.width}px`,height:`${r.height}px`})}
+        aria-label="${h}"
+        title=${g}
+        aria-expanded="${e.collapsible?w?"false":"true":u}"
+        tabindex="${o?"0":"-1"}"
+        ${I({left:`${r.x}px`,top:`${r.y}px`,width:`${r.width}px`,height:`${r.height}px`})}
         @click=${()=>{this.selectNode(e.id),this.send({type:"select-node",nodeId:e.id})}}
         @dblclick=${()=>this.send({type:"open-node",nodeId:e.id})}
         @pointerenter=${()=>this.hoveredNodeId=e.id}
         @pointerleave=${()=>{this.hoveredNodeId===e.id&&(this.hoveredNodeId="")}}
-        @keydown=${f=>this.handleCardKeydown(f,e.id)}
+        @keydown=${m=>this.handleCardKeydown(m,e.id)}
       >
         <div class="card-header">
-          <span class="type-icon">${Ct(d.type)}</span>
+          <span class="type-icon">${Wt(a.type)}</span>
           <span class="card-title" title="${e.title}">${e.title}</span>
           ${e.collapsible?l`<button
                   class="collapse-toggle"
                   aria-label="Toggle collapse ${e.title}"
-                  @click=${f=>{f.stopPropagation(),this.send({type:"toggle-collapse",nodeId:e.id})}}
+                  @click=${m=>{m.stopPropagation(),this.send({type:"toggle-collapse",nodeId:e.id})}}
                 >
-                  ${b?"\u25B6":"\u25BC"}
-                </button>`:c}
+                  ${w?"\u25B6":"\u25BC"}
+                </button>`:u}
         </div>
-        ${a?l`<div class="compact-line">
-                <span class="type-label">${d.label}</span>
-                ${d.qualifier?l`<span class="type-qualifier" title=${d.qualifier}
-                        >${d.qualifier}</span
-                      >`:c}
-                ${e.chips.map(f=>this.renderChip(f))}
+        ${d?l`<div class="compact-line">
+                <span class="type-label">${a.label}</span>
+                ${a.qualifier?l`<span class="type-qualifier" title=${a.qualifier}
+                        >${a.qualifier}</span
+                      >`:u}
+                ${e.chips.map(m=>this.renderChip(m))}
               </div>`:l`<div class="type-line">
-                  <span class="type-label">${d.label}</span>
-                  ${d.qualifier?l`<span class="type-qualifier" title=${d.qualifier}
-                          >${d.qualifier}</span
-                        >`:c}
-                  ${m?l`<span class="card-subtitle" title="${m}">${m}</span>`:c}
+                  <span class="type-label">${a.label}</span>
+                  ${a.qualifier?l`<span class="type-qualifier" title=${a.qualifier}
+                          >${a.qualifier}</span
+                        >`:u}
+                  ${x?l`<span class="card-subtitle" title="${x}">${x}</span>`:u}
                 </div>
-                ${p?l`<div class="needs-row">
+                ${c?l`<div class="needs-row">
                         <span class="needs-badge"
-                          >${zt()}<span class="needs-text">Needs you</span></span
+                          >${Kt()}<span class="needs-text">Needs you</span></span
                         >
-                        <span class="needs-reason" title="${p.text}">${p.text}</span>
-                      </div>`:c}
+                        <span class="needs-reason" title="${c.text}">${c.text}</span>
+                      </div>`:u}
                 ${this.renderChangesetDetails(e)}
                 ${e.meta.length&&!e.changeset?.drafts.length?l`<div class="meta-lines">
-                        ${e.meta.slice(0,4).map(f=>l`<div class="meta-line">${f}</div>`)}
-                      </div>`:c}`}
-        ${a?c:l`<div class="card-footer">
-                ${e.chips.map(f=>this.renderChip(f))}
-                ${p?.reason==="approve-plan"?l`<div class="gate-actions">
+                        ${e.meta.slice(0,4).map(m=>l`<div class="meta-line">${m}</div>`)}
+                      </div>`:u}`}
+        ${d?u:l`<div class="card-footer">
+                ${e.chips.map(m=>this.renderChip(m))}
+                ${c?.reason==="approve-plan"?l`<div class="gate-actions">
                         <button
                           class="approve-btn"
-                          @click=${f=>{f.stopPropagation(),this.send({type:"run-control",action:"approve",runId:e.id})}}
+                          @click=${m=>{m.stopPropagation(),this.send({type:"run-control",action:"approve",runId:e.id})}}
                         >
                           Approve plan
                         </button>
-                      </div>`:p?.reason==="failed"?l`<div class="gate-actions">
+                      </div>`:c?.reason==="failed"?l`<div class="gate-actions">
                           <button
                             class="retry-btn"
-                            @click=${f=>{f.stopPropagation(),this.send({type:"run-control",action:"retry",runId:e.id})}}
+                            @click=${m=>{m.stopPropagation(),this.send({type:"run-control",action:"retry",runId:e.id})}}
                           >
                             Retry
                           </button>
-                        </div>`:c}
+                        </div>`:u}
                 ${e.gate?l`<div class="gate-actions">
                         <button
                           class="promote-btn"
-                          aria-disabled=${e.gate.disabledReason?"true":c}
-                          @click=${f=>{f.stopPropagation(),!e.gate?.disabledReason&&this.send({type:"promote",changesetId:e.gate?.changesetId,draftId:e.gate?.draftId})}}
+                          aria-disabled=${e.gate.disabledReason?"true":u}
+                          @click=${m=>{m.stopPropagation(),!e.gate?.disabledReason&&this.send({type:"promote",changesetId:e.gate?.changesetId,draftId:e.gate?.draftId})}}
                         >
                           ${e.kind==="changeset"?`Promote all ${e.gate.drafts}`:"Promote"}
                         </button>
                         <button
                           class="discard-btn"
-                          aria-disabled=${e.gate.disabledReason?"true":c}
-                          @click=${f=>{f.stopPropagation(),!e.gate?.disabledReason&&this.send({type:"discard",changesetId:e.gate?.changesetId,draftId:e.gate?.draftId})}}
+                          aria-disabled=${e.gate.disabledReason?"true":u}
+                          @click=${m=>{m.stopPropagation(),!e.gate?.disabledReason&&this.send({type:"discard",changesetId:e.gate?.changesetId,draftId:e.gate?.draftId})}}
                         >
                           Discard
                         </button>
                         ${e.kind==="changeset"?l`<button
                                 class="review-btn"
-                                @click=${f=>{f.stopPropagation(),this.send({type:"open-node",nodeId:e.id})}}
+                                @click=${m=>{m.stopPropagation(),this.send({type:"open-node",nodeId:e.id})}}
                               >
                                 Review changes
-                              </button>`:c}
-                        ${e.gate.disabledReason?l`<span class="gate-reason">${e.gate.disabledReason}</span>`:c}
-                      </div>`:c}
+                              </button>`:u}
+                        ${e.gate.disabledReason?l`<span class="gate-reason">${e.gate.disabledReason}</span>`:u}
+                      </div>`:u}
               </div>`}
       </div>
     `}render(){if(this.error)return l`
@@ -2015,11 +2015,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                   Reconnect
                 </button>`:l`<span class="muted">Close this panel and open the thread again.</span>`}
         </div>
-      `;if(!this.view||!this.layout||!this.focus)return l`<div class="status-message" role="status">Loading thread…</div>`;if(this.view.nodes.length===0)return l`<div class="status-message empty" role="status">No events in this thread.</div>`;let e=Ft(this.viewport.zoom),r=new Map(this.view.nodes.map(n=>[n.id,n])),o=this.layout.nodes.filter(n=>!n.hidden);return l`
+      `;if(!this.view||!this.layout||!this.focus)return l`<div class="status-message" role="status">Loading thread…</div>`;if(this.view.nodes.length===0)return l`<div class="status-message empty" role="status">No events in this thread.</div>`;let e=er(this.viewport.zoom),r=new Map(this.view.nodes.map(o=>[o.id,o])),n=this.layout.nodes.filter(o=>!o.hidden);return l`
       <div class="toolbar" role="group" aria-label="Thread canvas controls">
         <button aria-label="Zoom out" @click=${()=>this.zoomBy(.8)}>−</button>
         <span class="zoom-level" aria-live="polite">${Math.round(this.viewport.zoom*100)}%</span>
-        ${e?l`<span class="zoom-hint" title="Zoomed out: cards show icon, type, title and state, without their details. Zoom in to 85% for the details.">overview</span>`:c}
+        ${e?l`<span class="zoom-hint" title="Zoomed out: cards show icon, type, title and state, without their details. Zoom in to 85% for the details.">overview</span>`:u}
         <button aria-label="Zoom in" @click=${()=>this.zoomBy(1.25)}>+</button>
         <button aria-label="Fit graph to view" data-action="fit" @click=${()=>this.fit()}>
           Fit
@@ -2036,7 +2036,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       <div class="main-split">
         <div
           class="canvas-area ${this.isPanning?"panning":""} ${e?"low-zoom":""}"
-          ${T({"--zoom":String(this.viewport.zoom)})}
+          ${I({"--zoom":String(this.viewport.zoom)})}
           role="tree"
           aria-label="Thread execution tree"
           @pointerdown=${this.handlePointerDown}
@@ -2048,23 +2048,23 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           <div class="header-pinned-strip">
             <div
               class="header-transformed-track"
-              ${T({transform:`translateX(${this.viewport.x}px)`})}
+              ${I({transform:`translateX(${this.viewport.x}px)`})}
             >
-              ${this.layout.columnHeaders.map(n=>l`<div
+              ${this.layout.columnHeaders.map(o=>l`<div
                     class="column-header"
                     role="heading"
                     aria-level="2"
-                    aria-label=${n.label}
-                    ${T({left:`${n.x*this.viewport.zoom}px`})}
+                    aria-label=${o.label}
+                    ${I({left:`${o.x*this.viewport.zoom}px`})}
                   >
-                    ${e?n.label.split("\xB7")[0].trim():n.label}
+                    ${e?o.label.split("\xB7")[0].trim():o.label}
                   </div>`)}
             </div>
           </div>
 
           <div
             class="transformed-viewport"
-            ${T({transform:`translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom})`})}
+            ${I({transform:`translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom})`})}
           >
             <svg
               class="wires-layer"
@@ -2096,33 +2096,33 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                   <path class="wire-head emphasised" d="M0 1 L10 5 L0 9 z" />
                 </marker>
               </defs>
-              ${this.layout.wires.map(n=>{let i=n.from===this.selectedNodeId||n.to===this.selectedNodeId||n.from===this.hoveredNodeId||n.to===this.hoveredNodeId;return x`<path
-                  d="${n.path}"
-                  class="wire ${n.style} ${i?"emphasised":""}"
+              ${this.layout.wires.map(o=>{let i=o.from===this.selectedNodeId||o.to===this.selectedNodeId||o.from===this.hoveredNodeId||o.to===this.hoveredNodeId;return R`<path
+                  d="${o.path}"
+                  class="wire ${o.style} ${i?"emphasised":""}"
                   marker-end="url(#${i?"wire-head-emphasised":"wire-head"})"
                 />`})}
             </svg>
 
-            ${this.layout.lanes.filter(n=>n.index>0).map(n=>l`
+            ${this.layout.lanes.filter(o=>o.index>0).map(o=>l`
                   <div
                     class="lane-divider"
                     aria-hidden="true"
-                    ${T({top:`${n.y-6}px`,width:`${this.layout.bounds.width}px`})}
+                    ${I({top:`${o.y-6}px`,width:`${this.layout.bounds.width}px`})}
                   ></div>
                   <div
                     class="lane-caption"
                     aria-hidden="true"
-                    ${T({top:`${n.y-24}px`,left:`${32}px`})}
+                    ${I({top:`${o.y-24}px`,left:`${32}px`})}
                   >
-                    follow-up${n.title?l` · ${n.title}`:c}
+                    follow-up${o.title?l` · ${o.title}`:u}
                   </div>
                 `)}
-            ${o.map(n=>{let i=r.get(n.id);return i?this.renderCard(i,n,e):c})}
+            ${n.map(o=>{let i=r.get(o.id);return i?this.renderCard(i,o,e):u})}
           </div>
           ${this.renderScrollbars()}
         </div>
       </div>
-    `}};g([y({attribute:!1})],R.prototype,"view",2),g([y({attribute:!1})],R.prototype,"layout",2),g([y({attribute:!1})],R.prototype,"focus",2),g([y({attribute:!1})],R.prototype,"error",2),g([y({attribute:!1})],R.prototype,"clock",2),g([v()],R.prototype,"focusedNodeId",2),g([v()],R.prototype,"selectedNodeId",2),g([v()],R.prototype,"hoveredNodeId",2),g([v()],R.prototype,"viewport",2),g([v()],R.prototype,"isPanning",2),g([v()],R.prototype,"areaSize",2);customElements.get("escurel-thread-canvas")||customElements.define("escurel-thread-canvas",R);function qr(s){let t=atob(s),e=Uint8Array.from(t,r=>r.charCodeAt(0));return new TextDecoder("utf-8").decode(e)}function Fr(s){return s.map(t=>({seq:t.seq,tool:t.tool,status:t.status,errorCode:t.error_code,durationMs:t.duration_ms,bytes:{request:t.request_bytes,response:t.response_bytes},at:t.at,...t.args_summary?{argsSummary:t.args_summary}:{},...t.result_summary?{resultSummary:t.result_summary}:{},...t.output?{output:t.output}:{}}))}function Hr(s){let t=new Set,e=[];for(let r of s){let o=typeof r.run_id=="string"&&r.run_id.trim()?r.run_id.trim():void 0;!o||t.has(o)||(t.add(o),e.push({runId:o,title:r.title||o,status:r.status||"unknown",...r.at?{at:r.at}:{}}))}return e}function Ur(s,t,e,r,o){let n=t.find(h=>h.title==="run-started")??t[0],i=t.find(h=>h.title==="run-finished"),d=e.find(h=>h.id===s&&h.type==="run"),a=typeof d?.skill=="string"?d.skill:n?.label_skill,p=typeof d?.at=="string"?d.at:void 0,u=d?.state??i?.status??n?.status??"unknown";return{runId:s,skill:a,status:u,tone:u==="processed"?"ok":u==="failed"||u==="dead_letter"?"error":u==="running"?"active":"muted",...n?.at??p?{startedAt:n?.at??p}:{},...i?.at?{finishedAt:i.at}:{},attempts:[],plan:[],calls:r,nextAfter:o,coverage:"partial",controls:[],injections:[]}}function jr(s,t){let e=t.map(i=>({id:i.id,kind:i.type==="run"?"run":i.type==="draft"?"draft":"event",title:typeof i.title=="string"?i.title:i.id,state:i.state??null,skill:typeof i.skill=="string"?i.skill:void 0,at:typeof i.at=="string"?i.at:null})),r=e.map((i,d)=>({nodeId:i.id,x:40+d*240,y:48,width:200,height:92})),o={rootEventId:s,title:s,nodes:e,edges:[],truncated:!1},n={nodes:r,edges:[],lanes:[],columns:[],bounds:{width:Math.max(400,r.length*240+80),height:220}};return{view:o,layout:n}}var $=class extends k{constructor(){super(...arguments);this.initialRunId="";this.recentRuns=[];this.subTab="detail";this.loading=!1;this.discovered=!1;this.runIdInput=""}static{this.styles=[I,w`
+    `}};f([k({attribute:!1})],E.prototype,"view",2),f([k({attribute:!1})],E.prototype,"layout",2),f([k({attribute:!1})],E.prototype,"focus",2),f([k({attribute:!1})],E.prototype,"error",2),f([k({attribute:!1})],E.prototype,"clock",2),f([v()],E.prototype,"focusedNodeId",2),f([v()],E.prototype,"selectedNodeId",2),f([v()],E.prototype,"hoveredNodeId",2),f([v()],E.prototype,"viewport",2),f([v()],E.prototype,"isPanning",2),f([v()],E.prototype,"areaSize",2);customElements.get("escurel-thread-canvas")||customElements.define("escurel-thread-canvas",E);var ss=new Set(["tool_call","tool_result","message","error","command"]);function ns(s){return typeof s=="string"&&ss.has(s)?s:"message"}function os(s){let t=atob(s),e=Uint8Array.from(t,r=>r.charCodeAt(0));return new TextDecoder("utf-8").decode(e)}function is(s){let t=s.split(/\r?\n/).filter(r=>r.trim().length>0),e;return t.map((r,n)=>{let o={};try{let h=JSON.parse(r);h&&typeof h=="object"&&!Array.isArray(h)&&(o=h)}catch{return{i:n,kind:"message",attempt:1,summary:r.slice(0,200)}}let i=typeof o.at_ms=="number"?o.at_ms:void 0;i!==void 0&&e===void 0&&(e=i);let a=i!==void 0&&e!==void 0?Math.max(0,i-e):void 0,d=typeof o.name=="string"?o.name:typeof o.tool=="string"?o.tool:void 0,c=typeof o.summary=="string"?o.summary:typeof o.text=="string"?o.text:r.slice(0,200);return{i:n,kind:ns(o.kind),attempt:typeof o.attempt=="number"&&o.attempt>=1?o.attempt:1,...d?{name:d}:{},...typeof o.digest=="string"?{digest:o.digest}:{},summary:c,...a!==void 0?{offsetMs:a}:{}}})}function as(s){return s.map(t=>({seq:t.seq,tool:t.tool,status:t.status,errorCode:t.error_code,durationMs:t.duration_ms,bytes:{request:t.request_bytes,response:t.response_bytes},at:t.at,...t.args_summary?{argsSummary:t.args_summary}:{},...t.result_summary?{resultSummary:t.result_summary}:{},...t.output?{output:t.output}:{}}))}function ds(s){let t=new Set,e=[];for(let r of s){let n=typeof r.run_id=="string"&&r.run_id.trim()?r.run_id.trim():void 0;!n||t.has(n)||(t.add(n),e.push({runId:n,title:r.title||n,status:r.status||"unknown",...r.at?{at:r.at}:{}}))}return e}function Ge(s,t){return t==="failed"||t==="dead_letter"||t==="error"?"failed":s==="run"?"run":s==="event"?"event":"neutral"}function ls(s,t,e,r,n){let o=t.find(g=>g.title==="run-started")??t[0],i=t.find(g=>g.title==="run-finished"),a=e.find(g=>g.id===s&&g.type==="run"),d=typeof a?.skill=="string"?a.skill:o?.label_skill,c=typeof a?.at=="string"?a.at:void 0,h=a?.state??i?.status??o?.status??"unknown";return{runId:s,...d?{skill:d}:{},status:h,tone:Ge("run",h),...o?.at??c?{startedAt:o?.at??c}:{},...i?.at?{finishedAt:i.at}:{},attempts:[],plan:[],calls:r,nextAfter:n,controls:[],injections:[]}}function cs(s){return s==="run"?"run":s==="changeset"?"changeset":s==="draft"?"draft":"event"}function us(s,t,e){return s==="run"?{open:"run",runId:t.id}:s==="draft"?{open:"review",draftId:t.id}:s==="changeset"?{open:"review",changesetId:t.id}:{open:"thread",rootEventId:e}}function ps(s,t){let e=new Map;for(let p of t)e.set(p.id,p);let r=new Map;for(let p of t){let b=p.parent&&e.has(p.parent)?p.parent:null;if(b){let y=r.get(b)??[];y.push(p.id),r.set(b,y)}}let n=new Map,o=(p,b=new Set)=>{if(n.has(p))return n.get(p);if(b.has(p))return 0;b.add(p);let y=e.get(p)?.parent,$=y&&e.has(y)?o(y,b)+1:0;return n.set(p,$),$},i=t.map(p=>{let b=cs(p.type),y=p.parent&&e.has(p.parent)?p.parent:null,$=r.get(p.id)??[],S=typeof p.skill=="string"?p.skill:void 0,L=typeof p.at=="string"?p.at:void 0,D=typeof p.title=="string"&&p.title.trim()?p.title:p.id,N=[];return S&&N.push(S),L&&N.push(L),{id:p.id,kind:b,parent:y,children:$,state:p.state??null,tone:Ge(b,p.state??null),title:D,meta:N,chips:p.state?[{text:p.state,tone:Ge(b,p.state)}]:[],target:us(b,p,s),collapsible:$.length>0}}),a=new Map;for(let p of i){let b=o(p.id),y=a.get(b)??[];y.push(p),a.set(b,y)}let d=[...a.keys()].sort((p,b)=>p-b),c=220,h=48,g=96,x=24,w=32,m=48,M=[],O=new Map,ke=[],ie=m+g;for(let p of d){let b=a.get(p)??[],y=w+p*(c+h),$=p===0?"Event":p===1?"Run":`Step ${p}`;ke.push({label:$,x:y}),b.forEach((S,L)=>{let D=m+L*(g+x),N={id:S.id,column:p,x:y,y:D,width:c,height:g,hidden:!1};M.push(N),O.set(S.id,N),D+g>ie&&(ie=D+g)})}let Xe=[];for(let p of i){if(!p.parent)continue;let b=O.get(p.parent),y=O.get(p.id);if(!b||!y)continue;let $=b.x+b.width,S=b.y+b.height/2,L=y.x,D=y.y+y.height/2,N=($+L)/2;Xe.push({from:b.id,to:y.id,path:`M ${$} ${S} C ${N} ${S}, ${N} ${D}, ${L} ${D}`,style:p.kind==="draft"?"promoted":"solid"})}let Ze={};for(let p of i){let b=o(p.id),y=a.get(b)??[],$=y.findIndex(L=>L.id===p.id),S={};p.parent&&(S.back=p.parent),p.children[0]&&(S.next=p.children[0]),$>0&&y[$-1]&&(S.up=y[$-1].id),$>=0&&$+1<y.length&&y[$+1]&&(S.down=y[$+1].id),Ze[p.id]=S}let pr=Math.max(420,w*2+d.length*c+Math.max(0,d.length-1)*h),hr=M[0]?.id??s,gr={rootEventId:s,nodes:i,columns:ke.map(p=>p.label),loadingMore:!1},fr={nodes:M,wires:Xe,bounds:{width:pr,height:Math.max(220,ie+32)},columnHeaders:ke,lanes:[{index:0,y:m,height:Math.max(g,ie-m)}]};return{view:gr,layout:fr,focus:{first:hr,steps:Ze}}}var T=class extends A{constructor(){super(...arguments);this.initialRunId="";this.recentRuns=[];this.subTab="detail";this.loading=!1;this.discovered=!1;this.runIdInput=""}static{this.styles=[q,_`
       :host {
         display: flex;
         flex-direction: column;
@@ -2200,6 +2200,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         min-height: 0;
         overflow: auto;
         padding: 10px 14px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      escurel-thread-canvas {
+        flex: 1;
+        min-height: 360px;
       }
 
       .error-box {
@@ -2228,7 +2235,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           padding: 8px 10px;
         }
       }
-    `]}willUpdate(e){e.has("initialRunId")&&this.initialRunId&&this.runIdInput!==this.initialRunId&&(this.runIdInput=this.initialRunId)}updated(e){this.transport&&(e.has("transport")||e.has("initialRunId"))&&(this.initialRunId?queueMicrotask(()=>void this.loadRun(this.initialRunId)):e.has("transport")&&queueMicrotask(()=>void this.discoverRuns()))}async discoverRuns(){if(this.transport){this.loading=!0,this.error=void 0;try{let e=[];this.transport.listEvents&&(e=(await this.transport.listEvents({limit:25}).catch(()=>({events:[],has_more:!1}))).events??[]),!e.length&&this.transport.listInbox&&(e=(await this.transport.listInbox({limit:25}).catch(()=>({events:[],has_more:!1}))).events??[]),this.recentRuns=Hr(e),this.discovered=!0;let r=this.recentRuns[0]?.runId;r?(this.runIdInput=r,await this.loadRun(r)):(this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.transcript=void 0)}catch(e){this.error=e instanceof Error?e.message:String(e),this.discovered=!0}finally{this.loading=!1}}}async loadRun(e){if(!(!this.transport||!e.trim())){this.loading=!0,this.error=void 0,this.runIdInput=e;try{let r=await this.transport.listEvents?.({run_id:e})??{events:[],has_more:!1},o=r.events.find(a=>a.root_event_id)?.root_event_id??r.events[0]?.event_id,n=o&&this.transport.listLineage?await this.transport.listLineage({root_event_id:o}).catch(()=>({root_event_id:o,nodes:[]})):{root_event_id:o??e,nodes:[]},i=this.transport.getRunToolCalls?await this.transport.getRunToolCalls({run_id:e,limit:100}).catch(()=>({calls:[],next_after:null})):{calls:[],next_after:null},d=Fr(i.calls??[]);if(this.runView=Ur(e,r.events,n.nodes??[],d,i.next_after??null),o&&(n.nodes??[]).length){let a=jr(o,n.nodes);this.threadView=a.view,this.threadLayout=a.layout}else this.threadView=void 0,this.threadLayout=void 0;if(this.transport.fetchRunTranscript)try{let a=await this.transport.fetchRunTranscript(e);if(a?.blob?.bytes_base64){let h=qr(a.blob.bytes_base64).split(/\r?\n/).filter(m=>m.trim().length>0).map((m,b)=>{let f={};try{f=JSON.parse(m)}catch{f={summary:m}}return{index:b,kind:typeof f.kind=="string"?f.kind:"message",atMs:typeof f.at_ms=="number"?f.at_ms:b*1e3,offsetMs:b*1e3,summary:typeof f.summary=="string"?f.summary:m.slice(0,140),detail:m}});this.transcript={status:"ready",records:h,truncated:!1,total:h.length}}else this.transcript=void 0}catch{this.transcript=void 0}this.discovered=!0}catch(r){this.error=r instanceof Error?r.message:String(r)}finally{this.loading=!1}}}render(){let e=!this.loading&&!this.runView&&this.discovered;return l`
+    `]}willUpdate(e){e.has("initialRunId")&&this.initialRunId&&this.runIdInput!==this.initialRunId&&(this.runIdInput=this.initialRunId)}updated(e){this.transport&&(e.has("transport")||e.has("initialRunId"))&&(this.initialRunId?queueMicrotask(()=>void this.loadRun(this.initialRunId)):e.has("transport")&&queueMicrotask(()=>void this.discoverRuns()))}async discoverRuns(){if(this.transport){this.loading=!0,this.error=void 0;try{let e=[];this.transport.listEvents&&(e=(await this.transport.listEvents({limit:25}).catch(()=>({events:[],has_more:!1}))).events??[]),!e.length&&this.transport.listInbox&&(e=(await this.transport.listInbox({limit:25}).catch(()=>({events:[],has_more:!1}))).events??[]),this.recentRuns=ds(e),this.discovered=!0;let r=this.recentRuns[0]?.runId;r?(this.runIdInput=r,await this.loadRun(r)):(this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0,this.transcript=void 0,this.cachedTranscript=void 0)}catch(e){this.error=e instanceof Error?e.message:String(e),this.discovered=!0}finally{this.loading=!1}}}async fetchTranscriptState(e){if(!this.transport?.fetchRunTranscript)return{status:"absent",message:"Transcripts are not exposed by this server."};try{let r=await this.transport.fetchRunTranscript(e);if(r?.blob?.bytes_base64){let n=os(r.blob.bytes_base64);return{status:"ready",records:is(n)}}return{status:"absent",message:"No transcript stored for this run."}}catch(r){let n=r instanceof Error?r.message:String(r);return n.includes("transcript_absent")?{status:"absent",message:"No transcript stored for this run."}:n.includes("transcript_expired")?{status:"expired",message:"This run transcript is past its retention window."}:n.includes("run_not_found")?{status:"not-found",message:"Transcript unavailable for this run."}:{status:"error",message:n}}}async loadRun(e){if(!(!this.transport||!e.trim())){this.loading=!0,this.error=void 0,this.runIdInput=e,this.cachedTranscript=void 0;try{let r=await this.transport.listEvents?.({run_id:e})??{events:[],has_more:!1},n=r.events.find(c=>c.root_event_id)?.root_event_id??r.events[0]?.event_id,o=n&&this.transport.listLineage?await this.transport.listLineage({root_event_id:n}).catch(()=>({root_event_id:n,nodes:[]})):{root_event_id:n??e,nodes:[]},i=this.transport.getRunToolCalls?await this.transport.getRunToolCalls({run_id:e,limit:100}).catch(()=>({calls:[],next_after:null})):{calls:[],next_after:null},a=as(i.calls??[]);if(this.runView=ls(e,r.events,o.nodes??[],a,i.next_after??null),n&&(o.nodes??[]).length){let c=ps(n,o.nodes);this.threadView=c.view,this.threadLayout=c.layout,this.threadFocus=c.focus}else this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0;let d=await this.fetchTranscriptState(e);this.cachedTranscript=d,this.transcript=d,this.discovered=!0}catch(r){this.error=r instanceof Error?r.message:String(r)}finally{this.loading=!1}}}async handleRunMessage(e){if(!(!e||typeof e!="object"))switch(e.type){case"load-transcript":{if(this.cachedTranscript&&this.cachedTranscript.status!=="error")this.transcript={...this.cachedTranscript};else if(this.runIdInput.trim()){let r=await this.fetchTranscriptState(this.runIdInput.trim());this.cachedTranscript=r,this.transcript=r}else this.transcript={status:"absent",message:"No run selected."};return}case"open-thread":this.subTab="thread";return;case"refresh":this.runIdInput.trim()?await this.loadRun(this.runIdInput.trim()):await this.discoverRuns();return;case"copy-run-id":this.runIdInput&&await navigator.clipboard?.writeText(this.runIdInput).catch(()=>{});return;case"copy-trace-id":await navigator.clipboard?.writeText(e.traceId).catch(()=>{});return;default:return}}render(){let e=!this.loading&&!this.runView&&this.discovered,r=!!(this.threadView&&this.threadLayout&&this.threadFocus);return l`
       <header class="runs-header">
         <span class="title">Runs ${this.runIdInput?`\xB7 ${this.runIdInput}`:""}</span>
         <input
@@ -2236,7 +2243,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           aria-label="Run ID"
           placeholder="supplier-risk-audit"
           .value=${this.runIdInput}
-          @input=${r=>{this.runIdInput=r.target.value}}
+          @input=${n=>{this.runIdInput=n.target.value}}
         />
         <button
           type="button"
@@ -2247,6 +2254,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         </button>
         <button
           type="button"
+          data-subtab="detail"
           aria-pressed=${this.subTab==="detail"?"true":"false"}
           @click=${()=>{this.subTab="detail"}}
         >
@@ -2254,6 +2262,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         </button>
         <button
           type="button"
+          data-subtab="thread"
           aria-pressed=${this.subTab==="thread"?"true":"false"}
           @click=${()=>{this.subTab="thread"}}
         >
@@ -2262,29 +2271,33 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       </header>
       ${this.recentRuns.length?l`<nav class="recent-runs" aria-label="Recent runs">
             <span class="recent-label">Recent:</span>
-            ${this.recentRuns.map(r=>l`<button
+            ${this.recentRuns.map(n=>l`<button
                 type="button"
-                data-run-id=${r.runId}
-                aria-pressed=${this.runIdInput===r.runId?"true":"false"}
-                @click=${()=>void this.loadRun(r.runId)}
+                data-run-id=${n.runId}
+                aria-pressed=${this.runIdInput===n.runId?"true":"false"}
+                @click=${()=>void this.loadRun(n.runId)}
               >
-                ${r.title} (${r.status})
+                ${n.title} (${n.status})
               </button>`)}
-          </nav>`:c}
+          </nav>`:u}
       <main class="runs-body">
-        ${this.error?l`<div class="error-box">${this.error}</div>`:c}
-        ${this.loading?l`<div class="muted">Loading run ${this.runIdInput}…</div>`:c}
+        ${this.error?l`<div class="error-box">${this.error}</div>`:u}
+        ${this.loading?l`<div class="muted">Loading run ${this.runIdInput}…</div>`:u}
         ${e?l`<div class="empty-state" role="status">
               No runs recorded yet. Trigger a skill or enter a run ID above.
             </div>`:this.subTab==="detail"?this.runView?l`<escurel-run-detail
                   .view=${this.runView}
                   .transcript=${this.transcript}
-                ></escurel-run-detail>`:c:l`<escurel-thread-canvas
-                .view=${this.threadView}
-                .layout=${this.threadLayout}
-              ></escurel-thread-canvas>`}
+                  @escurel-message=${n=>void this.handleRunMessage(n.detail)}
+                ></escurel-run-detail>`:u:r?l`<escurel-thread-canvas
+                  .view=${this.threadView}
+                  .layout=${this.threadLayout}
+                  .focus=${this.threadFocus}
+                ></escurel-thread-canvas>`:l`<div class="empty-state" role="status">
+                  No lineage graph available for this run yet.
+                </div>`}
       </main>
-    `}};g([y({attribute:!1})],$.prototype,"transport",2),g([y({type:String})],$.prototype,"initialRunId",2),g([v()],$.prototype,"recentRuns",2),g([v()],$.prototype,"runView",2),g([v()],$.prototype,"transcript",2),g([v()],$.prototype,"threadView",2),g([v()],$.prototype,"threadLayout",2),g([v()],$.prototype,"subTab",2),g([v()],$.prototype,"loading",2),g([v()],$.prototype,"discovered",2),g([v()],$.prototype,"error",2),g([v()],$.prototype,"runIdInput",2);customElements.get("escurel-runs-panel")||customElements.define("escurel-runs-panel",$);var Wt="escurel-agent";function Kt(s,t){let e=new Set(t),r=s.is_admin===!0||s.role==="admin",o=n=>e.has(n);return{isAdmin:r,subject:s.subject,...typeof s.tenant=="string"?{tenant:s.tenant}:{},...typeof s.workspace=="string"?{workspace:s.workspace}:{},...typeof s.service=="string"?{service:s.service}:{},availableTools:[...e].sort((n,i)=>n.localeCompare(i)),hasRuns:o("list_events")||o("list_lineage")||o("get_run_tool_calls"),hasChat:o("list_messages")&&o("append_message"),hasAgents:o("list_instances")&&(o("usage_report")||o("list_runtimes")||o("list_events")),hasRuntimes:o("list_runtimes"),hasBackends:r&&(o("list_credentials")||o("list_endpoints")||o("validate_bindings")||o("list_packs")),hasWebhooks:r&&o("admin_webhook_deliveries")}}function Oe(s){return Array.isArray(s)?s.flatMap(t=>typeof t=="string"?[{name:t}]:t&&typeof t=="object"&&typeof t.name=="string"?[t]:[]):s&&typeof s=="object"&&Array.isArray(s.tools)?Oe(s.tools):[]}function Gt(s){if(s&&typeof s=="object"){let t=s;if(t.isError){let r=(Array.isArray(t.content)?t.content:[]).find(o=>typeof o=="object"&&o!==null&&"text"in o&&typeof o.text=="string");throw new Error(r?.text??"MCP tool call failed")}if("structuredContent"in t&&t.structuredContent!==void 0)return t.structuredContent;if(Array.isArray(t.content)){let e=t.content.find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return s}function Yt(s,t,e){let r={skill_id:s};if(t&&(r.cursor=t),e){let o=Object.entries(e);o[0]&&(r.frontmatter_key=o[0][0],r.frontmatter_value=o[0][1])}return r}function Xt(s="both"){return s==="inbound"||s==="in"?"in":s==="outbound"||s==="out"?"out":"both"}function Zt(s,t){if(t&&typeof t=="object"){let e=t;if(Array.isArray(e.edges)){let n=[],i=[];for(let d of e.edges){if(!d||typeof d!="object")continue;let a=typeof d.src_page=="string"?d.src_page:void 0,p=typeof d.dst_page=="string"?d.dst_page:void 0,u=typeof d.link_skill=="string"?d.link_skill:void 0;p===s&&a&&a!==s?n.push({page_id:a,skill:u,direction:"inbound",link_type:"wikilink"}):a===s&&p?i.push({page_id:p,skill:u,direction:"outbound",link_type:"wikilink"}):a&&a!==s?n.push({page_id:a,skill:u,direction:"inbound",link_type:"wikilink"}):p&&p!==s&&i.push({page_id:p,skill:u,direction:"outbound",link_type:"wikilink"})}return{page_id:s,inbound:n,outbound:i}}let r=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],o=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:s,inbound:r,outbound:o}}return{page_id:s,inbound:[],outbound:[]}}var pe=class{constructor(t={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=t=>{if(t.source&&t.source!==this.win.parent)return;let e=t.data;if(!e||typeof e!="object")return;let r=e;if(r.jsonrpc==="2.0"){if(r.id!==void 0&&this.pending.has(r.id)){let o=this.pending.get(r.id);this.pending.delete(r.id),r.error?o.reject(new Error(r.error.message??"MCP App RPC error")):o.resolve(r.result);return}if(r.method==="ui/notifications/tool-input"&&r.params)for(let o of this.toolInputListeners)o(r.params);else if(r.method==="ui/notifications/tool-result"&&r.params)for(let o of this.toolResultListeners)o(r.params)}};this.win=t.targetWindow??window,this.targetOrigin=t.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,t]of this.pending)t.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(t,e={}){let r=this.nextId++;return new Promise((o,n)=>{this.pending.set(r,{resolve:i=>o(i),reject:n}),this.win.parent.postMessage({jsonrpc:"2.0",id:r,method:t,params:e},this.targetOrigin)})}rpcNotify(t,e={}){this.win.parent.postMessage({jsonrpc:"2.0",method:t,params:e},this.targetOrigin)}async initialize(t){let e=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:t,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),e}onToolInput(t){return this.toolInputListeners.add(t),()=>this.toolInputListeners.delete(t)}onToolResult(t){return this.toolResultListeners.add(t),()=>this.toolResultListeners.delete(t)}notifySizeChange(t,e){this.rpcNotify("ui/size-change",{width:t,height:e})}async callTool(t,e={}){let r=await this.rpcRequest("tools/call",{name:t,arguments:e});return Gt(r)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(t=>t.name)}async listToolDescriptors(){let t=await this.rpcRequest("tools/list");return Oe(t)}async getCapabilities(){let[t,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return Kt(t,e)}async listSkills(){let t=await this.callTool("list_skills");return Array.isArray(t)?t:t?.skills??[]}listInstances(t,e,r){return this.callTool("list_instances",Yt(t,e,r))}expand(t,e,r){let o={page_id:t};return e!==void 0&&(o.full=e),r!==void 0&&(o.raw=r),this.callTool("expand",o)}search(t){return this.callTool("search",{q:t})}resolve(t){return this.callTool("resolve",{wikilink:t})}async neighbours(t,e="both"){let r=await this.callTool("neighbours",{page_id:t,direction:Xt(e)});return Zt(t,r)}updatePage(t,e,r,o){return this.callTool("update_page",{page_id:t,content:e,base_sha256:r})}deletePage(t){return this.callTool("delete_page",{page_id:t})}async listDrafts(){let t=await this.callTool("list_drafts");return Array.isArray(t)?t:t?.drafts??[]}async getDraft(t){let e=await this.callTool("get_draft",{draft_id:t});return"draft"in e?e.draft:e}promoteDraft(t){return this.callTool("promote_draft",{draft_id:t})}discardDraft(t){return this.callTool("discard_draft",{draft_id:t})}async listAgents(){return(await this.callTool("list_instances",{skill_id:Wt,limit:100}))?.instances??[]}usageReport(t){return this.callTool("usage_report",{...t})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(t){return this.callTool("list_events",{...t})}listInbox(t={}){return this.callTool("list_inbox",{...t})}listLineage(t){return this.callTool("list_lineage",{...t})}getRunToolCalls(t){return this.callTool("get_run_tool_calls",{...t})}fetchRunTranscript(t){return this.callTool("fetch_blob",{run_id:t})}listMessages(t){return this.callTool("list_messages",{...t})}appendMessage(t){return this.callTool("append_message",{...t})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(t){return this.callTool("query_instance",{...t})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(t){return this.callTool("admin_webhook_deliveries",t!==void 0?{limit:t}:{})}};var he=document.getElementById("app")??document.body,X=new pe,q,ue;function Qt(s,t){let e=t.arguments??t;typeof e.run_id=="string"&&e.run_id.trim()&&(s.initialRunId=e.run_id,s.loadRun(e.run_id))}X.onToolInput(s=>{q?Qt(q,s):ue=s});X.onToolResult(s=>{q&&typeof s.run_id=="string"&&s.run_id.trim()&&(q.initialRunId=s.run_id,q.loadRun(s.run_id))});var Vr=new ResizeObserver(()=>{X.notifySizeChange(he.scrollWidth,he.scrollHeight)});Vr.observe(he);(async()=>{await X.initialize({name:"escurel-run",version:"0.1.0"}).catch(()=>{});let s=document.createElement("escurel-runs-panel");s.transport=X,q=s,he.replaceChildren(s),ue&&(Qt(s,ue),ue=void 0)})();})();
+    `}};f([k({attribute:!1})],T.prototype,"transport",2),f([k({type:String})],T.prototype,"initialRunId",2),f([v()],T.prototype,"recentRuns",2),f([v()],T.prototype,"runView",2),f([v()],T.prototype,"transcript",2),f([v()],T.prototype,"threadView",2),f([v()],T.prototype,"threadLayout",2),f([v()],T.prototype,"threadFocus",2),f([v()],T.prototype,"subTab",2),f([v()],T.prototype,"loading",2),f([v()],T.prototype,"discovered",2),f([v()],T.prototype,"error",2),f([v()],T.prototype,"runIdInput",2);customElements.get("escurel-runs-panel")||customElements.define("escurel-runs-panel",T);var or="escurel-agent";function ir(s,t){let e=new Set(t),r=s.is_admin===!0||s.role==="admin",n=o=>e.has(o);return{isAdmin:r,subject:s.subject,...typeof s.tenant=="string"?{tenant:s.tenant}:{},...typeof s.workspace=="string"?{workspace:s.workspace}:{},...typeof s.service=="string"?{service:s.service}:{},availableTools:[...e].sort((o,i)=>o.localeCompare(i)),hasRuns:n("list_events")||n("list_lineage")||n("get_run_tool_calls"),hasChat:n("list_messages")&&n("append_message"),hasAgents:n("list_instances")&&(n("usage_report")||n("list_runtimes")||n("list_events")),hasRuntimes:n("list_runtimes"),hasBackends:r&&(n("list_credentials")||n("list_endpoints")||n("validate_bindings")||n("list_packs")),hasWebhooks:r&&n("admin_webhook_deliveries")}}function Ye(s){return Array.isArray(s)?s.flatMap(t=>typeof t=="string"?[{name:t}]:t&&typeof t=="object"&&typeof t.name=="string"?[t]:[]):s&&typeof s=="object"&&Array.isArray(s.tools)?Ye(s.tools):[]}function ar(s){if(s&&typeof s=="object"){let t=s;if(t.isError){let r=(Array.isArray(t.content)?t.content:[]).find(n=>typeof n=="object"&&n!==null&&"text"in n&&typeof n.text=="string");throw new Error(r?.text??"MCP tool call failed")}if("structuredContent"in t&&t.structuredContent!==void 0)return t.structuredContent;if(Array.isArray(t.content)){let e=t.content.find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return s}function dr(s,t,e){let r={skill_id:s};if(t&&(r.cursor=t),e){let n=Object.entries(e);n[0]&&(r.frontmatter_key=n[0][0],r.frontmatter_value=n[0][1])}return r}function lr(s="both"){return s==="inbound"||s==="in"?"in":s==="outbound"||s==="out"?"out":"both"}function cr(s,t){if(t&&typeof t=="object"){let e=t;if(Array.isArray(e.edges)){let o=[],i=[];for(let a of e.edges){if(!a||typeof a!="object")continue;let d=typeof a.src_page=="string"?a.src_page:void 0,c=typeof a.dst_page=="string"?a.dst_page:void 0,h=typeof a.link_skill=="string"?a.link_skill:void 0;c===s&&d&&d!==s?o.push({page_id:d,skill:h,direction:"inbound",link_type:"wikilink"}):d===s&&c?i.push({page_id:c,skill:h,direction:"outbound",link_type:"wikilink"}):d&&d!==s?o.push({page_id:d,skill:h,direction:"inbound",link_type:"wikilink"}):c&&c!==s&&i.push({page_id:c,skill:h,direction:"outbound",link_type:"wikilink"})}return{page_id:s,inbound:o,outbound:i}}let r=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],n=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:s,inbound:r,outbound:n}}return{page_id:s,inbound:[],outbound:[]}}var xe=class{constructor(t={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=t=>{if(t.source&&t.source!==this.win.parent)return;let e=t.data;if(!e||typeof e!="object")return;let r=e;if(r.jsonrpc==="2.0"){if(r.id!==void 0&&this.pending.has(r.id)){let n=this.pending.get(r.id);this.pending.delete(r.id),r.error?n.reject(new Error(r.error.message??"MCP App RPC error")):n.resolve(r.result);return}if(r.method==="ui/notifications/tool-input"&&r.params)for(let n of this.toolInputListeners)n(r.params);else if(r.method==="ui/notifications/tool-result"&&r.params)for(let n of this.toolResultListeners)n(r.params)}};this.win=t.targetWindow??window,this.targetOrigin=t.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,t]of this.pending)t.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(t,e={}){let r=this.nextId++;return new Promise((n,o)=>{this.pending.set(r,{resolve:i=>n(i),reject:o}),this.win.parent.postMessage({jsonrpc:"2.0",id:r,method:t,params:e},this.targetOrigin)})}rpcNotify(t,e={}){this.win.parent.postMessage({jsonrpc:"2.0",method:t,params:e},this.targetOrigin)}async initialize(t){let e=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:t,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),e}onToolInput(t){return this.toolInputListeners.add(t),()=>this.toolInputListeners.delete(t)}onToolResult(t){return this.toolResultListeners.add(t),()=>this.toolResultListeners.delete(t)}notifySizeChange(t,e){this.rpcNotify("ui/size-change",{width:t,height:e})}async callTool(t,e={}){let r=await this.rpcRequest("tools/call",{name:t,arguments:e});return ar(r)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(t=>t.name)}async listToolDescriptors(){let t=await this.rpcRequest("tools/list");return Ye(t)}async getCapabilities(){let[t,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return ir(t,e)}async listSkills(){let t=await this.callTool("list_skills");return Array.isArray(t)?t:t?.skills??[]}listInstances(t,e,r){return this.callTool("list_instances",dr(t,e,r))}expand(t,e,r){let n={page_id:t};return e!==void 0&&(n.full=e),r!==void 0&&(n.raw=r),this.callTool("expand",n)}search(t){return this.callTool("search",{q:t})}resolve(t){return this.callTool("resolve",{wikilink:t})}async neighbours(t,e="both"){let r=await this.callTool("neighbours",{page_id:t,direction:lr(e)});return cr(t,r)}updatePage(t,e,r,n){return this.callTool("update_page",{page_id:t,content:e,base_sha256:r})}deletePage(t){return this.callTool("delete_page",{page_id:t})}async listDrafts(){let t=await this.callTool("list_drafts");return Array.isArray(t)?t:t?.drafts??[]}async getDraft(t){let e=await this.callTool("get_draft",{draft_id:t});return"draft"in e?e.draft:e}promoteDraft(t){return this.callTool("promote_draft",{draft_id:t})}discardDraft(t){return this.callTool("discard_draft",{draft_id:t})}async listAgents(){return(await this.callTool("list_instances",{skill_id:or,limit:100}))?.instances??[]}usageReport(t){return this.callTool("usage_report",{...t})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(t){return this.callTool("list_events",{...t})}listInbox(t={}){return this.callTool("list_inbox",{...t})}listLineage(t){return this.callTool("list_lineage",{...t})}getRunToolCalls(t){return this.callTool("get_run_tool_calls",{...t})}fetchRunTranscript(t){return this.callTool("fetch_blob",{run_id:t})}listMessages(t){return this.callTool("list_messages",{...t})}appendMessage(t){return this.callTool("append_message",{...t})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(t){return this.callTool("query_instance",{...t})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(t){return this.callTool("admin_webhook_deliveries",t!==void 0?{limit:t}:{})}};var $e=document.getElementById("app")??document.body,oe=new xe,Y,we;function ur(s,t){let e=t.arguments??t;typeof e.run_id=="string"&&e.run_id.trim()&&(s.initialRunId=e.run_id,s.loadRun(e.run_id))}oe.onToolInput(s=>{Y?ur(Y,s):we=s});oe.onToolResult(s=>{Y&&typeof s.run_id=="string"&&s.run_id.trim()&&(Y.initialRunId=s.run_id,Y.loadRun(s.run_id))});var hs=new ResizeObserver(()=>{oe.notifySizeChange($e.scrollWidth,$e.scrollHeight)});hs.observe($e);(async()=>{await oe.initialize({name:"escurel-run",version:"0.1.0"}).catch(()=>{});let s=document.createElement("escurel-runs-panel");s.transport=oe,Y=s,$e.replaceChildren(s),we&&(ur(s,we),we=void 0)})();})();
 /*! Bundled license information:
 
 @lit/reactive-element/css-tag.js:
