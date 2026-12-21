@@ -719,12 +719,14 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
             cp "$SRC/escurel-server.exe" "$DEST/escurel-server-${TRIPLE}.exe"
+            cp "$SRC/escurel-runner.exe" "$DEST/escurel-runner-${TRIPLE}.exe"
             cp "$SRC/duckdb.dll" "$DEST/duckdb.dll"
             LIB_NAME="duckdb.dll"
           else
             cp "$SRC/escurel" "$DEST/escurel-${TRIPLE}"
             cp "$SRC/escurel-server" "$DEST/escurel-server-${TRIPLE}"
-            chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}"
+            cp "$SRC/escurel-runner" "$DEST/escurel-runner-${TRIPLE}"
+            chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}"
             cp "$SRC/libduckdb.so" "$DEST/libduckdb.so"
             LIB_NAME="libduckdb.so"
           fi
@@ -741,7 +743,11 @@ jobs:
               subprocess.check_call(["patchelf", "--set-rpath", rpath, server_bin])
           overlay = {
               "bundle": {
-                  "externalBin": ["ci-sidecars/escurel", "ci-sidecars/escurel-server"],
+                  "externalBin": [
+                      "ci-sidecars/escurel",
+                      "ci-sidecars/escurel-server",
+                      "ci-sidecars/escurel-runner",
+                  ],
                   "resources": {
                       f"ci-sidecars/{lib_name}": lib_name,
                       "ci-sidecars/packs": "packs",

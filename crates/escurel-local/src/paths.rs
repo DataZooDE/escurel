@@ -445,9 +445,10 @@ pub const FALLBACK_RUNNER_PORT_RANGE: std::ops::RangeInclusive<u16> = 18520..=18
 pub fn pick_free_runner_listen(preferred: Option<&str>) -> String {
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
         && is_loopback_listen(pref)
-        && std::net::TcpListener::bind(pref).is_ok()
+        && let Ok(listener) = std::net::TcpListener::bind(pref)
+        && let Ok(addr) = listener.local_addr()
     {
-        return pref.to_owned();
+        return addr.to_string();
     }
     for port in FALLBACK_RUNNER_PORT_RANGE {
         let candidate = format!("127.0.0.1:{port}");
@@ -861,6 +862,18 @@ mod tests {
         // Non-loopback preference is ignored and replaced with loopback.
         let safe = pick_free_runner_listen(Some("0.0.0.0:18520"));
         assert!(is_loopback_listen(&safe), "must bind loopback: {safe}");
+
+        // Ephemeral `:0` resolves to a concrete non-zero loopback port.
+        let resolved = pick_free_runner_listen(Some("127.0.0.1:0"));
+        assert!(
+            is_loopback_listen(&resolved),
+            "must bind loopback: {resolved}"
+        );
+        let resolved_port: u16 = resolved.rsplit_once(':').unwrap().1.parse().unwrap();
+        assert_ne!(
+            resolved_port, 0,
+            "127.0.0.1:0 must resolve to a concrete port, got {resolved}"
+        );
 
         let data_dir = Path::new("/tmp/escurel-app-data");
         assert_eq!(

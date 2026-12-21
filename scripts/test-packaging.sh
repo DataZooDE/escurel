@@ -332,6 +332,7 @@ if "desktop" in jobs:
         "apps/escurel-desktop",
         "escurel-server",
         "escurel-runner",
+        "ci-sidecars/escurel-runner",
         "packs",
         ".dmg",
         ".AppImage",
