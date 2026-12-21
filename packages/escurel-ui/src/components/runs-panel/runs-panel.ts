@@ -5,6 +5,7 @@ import '../thread/thread-canvas';
 import '../shared/trigger-dialog';
 import { theme } from '../../theme/theme.css';
 import {
+  buildApprovalEvent,
   sendRunControlViaTransport,
   summarizeOnlineRuntimes,
   type EscurelTransport,
@@ -171,6 +172,27 @@ function harnessFromEvents(events: readonly EscurelEvent[]): string | undefined 
   return undefined;
 }
 
+function skillFromEventsAndNode(
+  node: LineageNode | undefined,
+  events: readonly EscurelEvent[],
+): string | undefined {
+  if (typeof node?.skill === 'string' && node.skill.trim() && !node.skill.startsWith('escurel:')) {
+    return node.skill.trim();
+  }
+  for (const e of events) {
+    const runner = e.provenance?.runner as { skill?: unknown } | undefined;
+    if (typeof runner?.skill === 'string' && runner.skill.trim() && !runner.skill.startsWith('escurel:')) {
+      return runner.skill.trim();
+    }
+  }
+  for (const e of events) {
+    if (e.label_skill && !e.label_skill.startsWith('escurel:')) {
+      return e.label_skill;
+    }
+  }
+  return undefined;
+}
+
 function toRunView(
   runId: string,
   events: EscurelEvent[],
@@ -182,7 +204,7 @@ function toRunView(
   const started = events.find((e) => e.title === 'run-started') ?? events[0];
   const finished = events.find((e) => e.title === 'run-finished');
   const node = nodes.find((n) => n.id === runId && n.type === 'run');
-  const skill = typeof node?.skill === 'string' ? node.skill : started?.label_skill;
+  const skill = skillFromEventsAndNode(node, events);
   const nodeAt = typeof node?.at === 'string' ? node.at : undefined;
   const status = node?.state ?? finished?.status ?? started?.status ?? 'unknown';
   const harness = harnessFromEvents(events);
@@ -395,6 +417,7 @@ export class EscurelRunsPanel extends LitElement {
   @state() private error?: string;
   @state() private runIdInput = '';
   @state() private rootEventId?: string;
+  @state() private runPageId?: string;
   @state() private runtimes: Runtime[] = [];
   @state() private skills: Skill[] = [];
   @state() private controlBanner?: { tone: 'ok' | 'warn' | 'error'; text: string; newRunId?: string };
@@ -723,6 +746,11 @@ export class EscurelRunsPanel extends LitElement {
         eventsPage.events.find((e) => e.root_event_id)?.root_event_id ??
         eventsPage.events[0]?.event_id;
       this.rootEventId = rootEventId;
+      const startedEv = eventsPage.events.find((e) => e.title === 'run-started') ?? eventsPage.events[0];
+      this.runPageId =
+        startedEv?.instance_page_id ??
+        eventsPage.events.find((e) => e.instance_page_id)?.instance_page_id ??
+        undefined;
       const lineage =
         rootEventId && this.transport.listLineage
           ? await this.transport
@@ -850,6 +878,51 @@ export class EscurelRunsPanel extends LitElement {
       }
       case 'run-control': {
         const runId = msg.runId || this.runView?.runId || this.runIdInput.trim();
+        if (msg.action === 'approve') {
+          if (!this.transport?.captureEvent) {
+            this.controlBanner = {
+              tone: 'error',
+              text: 'This transport does not support approving plans.',
+            };
+            return;
+          }
+          const skill = this.runView?.skill;
+          if (!skill || skill.startsWith('escurel:')) {
+            this.controlBanner = {
+              tone: 'error',
+              text: 'Cannot approve plan: skill name is unavailable for this run.',
+            };
+            return;
+          }
+          if (!runId) {
+            this.controlBanner = {
+              tone: 'error',
+              text: 'Cannot approve plan: run id is unavailable.',
+            };
+            return;
+          }
+          try {
+            const payload = buildApprovalEvent({
+              skill,
+              ...(this.runPageId ? { pageId: this.runPageId } : {}),
+              planRunId: runId,
+              ...(this.runView?.harness ? { harness: this.runView.harness } : {}),
+            });
+            const res = await this.transport.captureEvent(payload);
+            this.controlBanner = {
+              tone: 'ok',
+              text: `Plan approved; queued event ${res.event_id}.`,
+              ...(res.run_id ? { newRunId: res.run_id } : {}),
+            };
+            if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
+          } catch (err) {
+            this.controlBanner = {
+              tone: 'error',
+              text: err instanceof Error ? err.message : String(err),
+            };
+          }
+          return;
+        }
         let req: RunControlInput | undefined;
         if (msg.action === 'cancel' && runId) {
           req = { action: 'cancel', runId };

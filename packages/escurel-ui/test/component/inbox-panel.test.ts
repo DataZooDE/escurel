@@ -235,4 +235,72 @@ describe('<escurel-inbox-panel>', () => {
     btn!.click();
     expect(started).to.equal(true);
   });
+
+  it('maps real server diagnostic states accurately and clears stale lastCaptured after assign', async () => {
+    const transport = createInboxTransport(true);
+    let includeDiag = true;
+    transport.listInbox = async () => ({
+      events: [
+        { ...DATAZOO_INBOX_PAGE.events[0]!, event_id: 'evt-elig' },
+        { ...DATAZOO_INBOX_PAGE.events[1]!, event_id: 'evt-claim' },
+        { ...DATAZOO_INBOX_PAGE.events[2]!, event_id: 'evt-unmet' },
+        { ...DATAZOO_INBOX_PAGE.events[2]!, event_id: 'evt-inc' },
+      ],
+      has_more: false,
+      ...(includeDiag
+        ? {
+            diagnostics: {
+              checked_at: '2026-12-21T09:00:00Z',
+              complete: true,
+              events: {
+                'evt-elig': { state: 'eligible', reason: 'ready' },
+                'evt-claim': { state: 'claimed', reason: 'leased' },
+                'evt-unmet': { state: 'requirements_unmet', reason: 'missing harness' },
+                'evt-inc': { state: 'incomplete', reason: 'budget exceeded' },
+              },
+            },
+          }
+        : {}),
+    });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await el.updateComplete;
+
+    expect(
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-elig"] .badge.ok') ?? [])].map((n) => n.textContent),
+    ).to.include('eligible');
+    expect(
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-claim"] .badge.accent') ?? [])].map((n) => n.textContent),
+    ).to.include('claimed');
+    expect(
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-unmet"] .badge.bad') ?? [])].map((n) => n.textContent),
+    ).to.include('requirements_unmet');
+    expect(
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-inc"] .badge.warn') ?? [])].map((n) => n.textContent),
+    ).to.include('incomplete');
+
+    // Trigger a capture so lastCaptured is set, then assign and verify the stale Open run link clears.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();
+    await el.updateComplete;
+    const skillInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[name="capture-skill"]')!;
+    skillInput.value = 'vendor';
+    skillInput.dispatchEvent(new Event('input', { bubbles: true }));
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="submit-capture"]')?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+    expect(el.shadowRoot?.textContent).to.include('Open run →');
+
+    includeDiag = false;
+    const assignInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[data-assign-input="evt-unmet"]')!;
+    assignInput.value = 'instances/workshop/anofox-kickoff';
+    assignInput.dispatchEvent(new Event('input', { bubbles: true }));
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assign-btn="evt-unmet"]')?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.textContent).to.not.include('Open run →');
+    expect(el.shadowRoot?.querySelector('[data-event-id="evt-elig"]')?.textContent).to.not.include('eligible');
+  });
 });

@@ -186,6 +186,36 @@ export function buildManualTriggerEvent(req: {
   };
 }
 
+/** Build a plan-approval `capture_event` payload matching `editors/vscode/src/start/startEvent.ts`. */
+export function buildApprovalEvent(req: {
+  skill: string;
+  pageId?: string;
+  planRunId: string;
+  harness?: string;
+}): CaptureEventRequest {
+  const skill = req.skill.trim();
+  const planRunId = req.planRunId.trim();
+  if (!skill) throw new Error('A skill name is required to approve a plan.');
+  if (!planRunId) throw new Error('Approving a plan needs the plan run id.');
+  const target = req.pageId?.trim();
+  const harness = req.harness?.trim();
+  return {
+    label_skill: skill,
+    ...(target ? { instance_page_id: target } : {}),
+    source: 'workbench',
+    mime: 'text/plain',
+    title: target ? pageSlug(target) : 'Started from the workbench',
+    body: 'Started from the workbench.',
+    provenance: {
+      manual: {
+        mode: 'run',
+        ...(harness ? { harness } : {}),
+        approved_plan_run_id: planRunId,
+      },
+    },
+  };
+}
+
 /** Build an `escurel:run-control` event matching `crates/escurel-server/src/mcp/tools_control.rs`. */
 export function buildRunControlEvent(req: RunControlInput): CaptureEventRequest {
   const body: Record<string, string> = { action: req.action };

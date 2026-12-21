@@ -391,7 +391,7 @@ export class EscurelInboxPanel extends LitElement {
       ...(append && this.inboxCursor ? { cursor: this.inboxCursor } : {}),
     });
     this.inboxEvents = append ? [...this.inboxEvents, ...(res.events ?? [])] : (res.events ?? []);
-    this.diagnostics = res.diagnostics ?? this.diagnostics;
+    this.diagnostics = append ? (res.diagnostics ?? this.diagnostics) : res.diagnostics;
     this.inboxCursor = res.next_cursor;
     this.inboxHasMore = Boolean(res.has_more && res.next_cursor);
   }
@@ -436,6 +436,7 @@ export class EscurelInboxPanel extends LitElement {
     this.errorMessage = '';
     try {
       await this.transport.assignEvent(eventId, target);
+      this.lastCaptured = undefined;
       this.statusMessage = `Assigned ${eventId} to ${target}.`;
       this.assignDrafts = { ...this.assignDrafts, [eventId]: '' };
       await this.loadInbox(false);
@@ -508,9 +509,24 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   private diagTone(state: string): string {
-    if (state === 'ready' || state === 'processed') return 'ok';
-    if (state === 'awaiting_assignment' || state === 'queued') return 'warn';
-    if (state === 'rejected' || state === 'error' || state === 'dead_letter') return 'bad';
+    if (state === 'eligible' || state === 'ready' || state === 'processed') return 'ok';
+    if (state === 'claimed') return 'accent';
+    if (
+      state === 'incomplete' ||
+      state === 'unavailable' ||
+      state === 'awaiting_assignment' ||
+      state === 'queued'
+    ) {
+      return 'warn';
+    }
+    if (
+      state === 'requirements_unmet' ||
+      state === 'rejected' ||
+      state === 'error' ||
+      state === 'dead_letter'
+    ) {
+      return 'bad';
+    }
     return 'accent';
   }
 

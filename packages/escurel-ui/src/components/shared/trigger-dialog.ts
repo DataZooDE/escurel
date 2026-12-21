@@ -29,7 +29,7 @@ export class EscurelTriggerDialog extends LitElement {
   @property({ attribute: false }) skills: Skill[] = [];
   @property({ attribute: false }) runtimes?: Runtime[];
 
-  @state() private loadedRuntimes: Runtime[] = [];
+  @state() private loadedRuntimes?: Runtime[];
   @state() private selectedSkill = '';
   @state() private selectedPageId = '';
   @state() private selectedHarness = '';
@@ -245,7 +245,7 @@ export class EscurelTriggerDialog extends LitElement {
   ];
 
   private get effectiveRuntimes(): Runtime[] {
-    return this.runtimes ?? this.loadedRuntimes;
+    return this.loadedRuntimes ?? this.runtimes ?? [];
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -257,10 +257,10 @@ export class EscurelTriggerDialog extends LitElement {
       this.confirmation = undefined;
       this.titleInput = '';
       this.bodyInput = '';
-      if (!this.runtimes) {
+      this.loadedRuntimes = undefined;
+      this.syncDefaultHarness();
+      if (this.transport?.listRuntimes) {
         void this.refreshRuntimes();
-      } else {
-        this.syncDefaultHarness();
       }
     }
     if (changed.has('skill') && this.open) this.selectedSkill = this.skill;
@@ -288,7 +288,7 @@ export class EscurelTriggerDialog extends LitElement {
       this.loadedRuntimes = res.runtimes ?? [];
       this.syncDefaultHarness();
     } catch {
-      this.loadedRuntimes = [];
+      this.loadedRuntimes = this.runtimes ?? [];
     } finally {
       this.loadingRuntimes = false;
     }
@@ -428,9 +428,17 @@ export class EscurelTriggerDialog extends LitElement {
                     this.selectedSkill = (e.target as HTMLSelectElement).value;
                   }}
                 >
-                  <option value="">Select a skill…</option>
+                  <option value="" ?selected=${this.selectedSkill === ''}>Select a skill…</option>
+                  ${this.selectedSkill && !this.skills.some((s) => s.id === this.selectedSkill)
+                    ? html`<option value=${this.selectedSkill} ?selected=${true}>
+                        ${this.selectedSkill}
+                      </option>`
+                    : nothing}
                   ${this.skills.map(
-                    (s) => html`<option value=${s.id}>${s.title ?? s.id}</option>`,
+                    (s) =>
+                      html`<option value=${s.id} ?selected=${s.id === this.selectedSkill}>
+                        ${s.title ?? s.id}
+                      </option>`,
                   )}
                 </select>`
               : html`<input

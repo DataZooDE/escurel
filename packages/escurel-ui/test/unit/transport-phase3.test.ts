@@ -3,6 +3,7 @@ import { McpAppTransport } from '../../src/transport/mcp-app';
 import { TauriTransport } from '../../src/transport/tauri';
 import { VsCodeTransport } from '../../src/transport/vscode';
 import {
+  buildApprovalEvent,
   buildManualTriggerEvent,
   buildRunControlEvent,
   deriveCapabilities,
@@ -58,6 +59,29 @@ describe('Phase 3B wire contracts', () => {
     expect(unassigned.instance_page_id).toBeUndefined();
     expect(unassigned.title).toBe('Started from the workbench');
     expect(unassigned.provenance).toEqual({ manual: { mode: 'run' } });
+
+    const approved = buildApprovalEvent({
+      skill: 'vendor',
+      pageId: 'instances/vendor/nordic-freight',
+      planRunId: 'run-plan-7',
+      harness: 'claude-code',
+    });
+    expect(approved).toEqual({
+      label_skill: 'vendor',
+      instance_page_id: 'instances/vendor/nordic-freight',
+      source: 'workbench',
+      mime: 'text/plain',
+      title: 'nordic-freight',
+      body: 'Started from the workbench.',
+      provenance: {
+        manual: {
+          mode: 'run',
+          harness: 'claude-code',
+          approved_plan_run_id: 'run-plan-7',
+        },
+      },
+    });
+    expect(() => buildApprovalEvent({ skill: 'vendor', planRunId: '' })).toThrow();
   });
 
   it('builds escurel:run-control events matching tools_control.rs verbatim and validates inputs', () => {

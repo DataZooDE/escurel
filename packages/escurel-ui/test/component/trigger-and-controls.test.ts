@@ -238,7 +238,7 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     expect(started).to.equal(true);
   });
 
-  it('opens trigger dialog from Run with Harness button inside <escurel-knowledge-explorer>', async () => {
+  it('opens trigger dialog from Run with Harness button inside <escurel-knowledge-explorer> with skill pre-selected', async () => {
     const transport = createControlTransport({ online: true });
     const el = await fixture<EscurelKnowledgeExplorer>(
       html`<escurel-knowledge-explorer .transport=${transport} initialPageId="instances/vendor/nordic-freight"></escurel-knowledge-explorer>`,
@@ -250,10 +250,51 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     expect(runBtn).to.exist;
     runBtn!.click();
     await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
 
     const dlg = el.shadowRoot?.querySelector<EscurelTriggerDialog>('escurel-trigger-dialog');
     expect(dlg?.open).to.equal(true);
     expect(dlg?.skill).to.equal('vendor');
+    const select = dlg?.shadowRoot?.querySelector<HTMLSelectElement>('select[name="skill"]');
+    expect(select?.value).to.equal('vendor');
+  });
+
+  it('refreshes live runtimes on reopen even when parent passes a stale runtimes array', async () => {
+    let online = false;
+    const base = createControlTransport({ online: false });
+    const transport: EscurelTransport = {
+      ...base,
+      async listRuntimes() {
+        return {
+          runtimes: online
+            ? DATAZOO_RUNTIMES
+            : DATAZOO_RUNTIMES.map((r) => ({ ...r, status: 'stopped' })),
+        };
+      },
+    };
+    const dlg = await fixture<EscurelTriggerDialog>(html`
+      <escurel-trigger-dialog
+        .open=${true}
+        .transport=${transport}
+        .runtimes=${[]}
+        .skills=${DATAZOO_SKILLS}
+        skill="custom-unlisted"
+      ></escurel-trigger-dialog>
+    `);
+    await new Promise((r) => setTimeout(r, 20));
+    await dlg.updateComplete;
+    expect(dlg.shadowRoot?.textContent).to.include('No runner online right now.');
+    expect(dlg.shadowRoot?.querySelector<HTMLSelectElement>('select[name="skill"]')?.value).to.equal('custom-unlisted');
+
+    dlg.open = false;
+    await dlg.updateComplete;
+    online = true;
+    dlg.open = true;
+    await new Promise((r) => setTimeout(r, 20));
+    await dlg.updateComplete;
+    expect(dlg.shadowRoot?.textContent).to.include('1 runner online');
+    expect(dlg.shadowRoot?.textContent).to.include('claude-code');
   });
 });
 
@@ -339,5 +380,67 @@ describe('<escurel-runs-panel> runner status bar and live run controls', () => {
       action: 'requeue',
       eventId: 'evt:root-live-1',
     });
+  });
+
+  it('wires Approve plan on a planned run via captureEvent with approved_plan_run_id and never uses escurel:run as skill', async () => {
+    const transport = createControlTransport({ online: true, runStatus: 'planned' });
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport} initialRunId="run-live-1"></escurel-runs-panel>`,
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+
+    const detail = el.shadowRoot?.querySelector('escurel-run-detail');
+    expect(detail).to.exist;
+    detail!.dispatchEvent(
+      new CustomEvent('escurel-message', {
+        detail: { type: 'run-control', action: 'approve', runId: 'run-live-1' },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const cap = transport.calls.find((c) => c.method === 'captureEvent');
+    expect(cap).to.exist;
+    const req = cap!.args[0] as Record<string, unknown>;
+    expect(req.label_skill).to.equal('vendor');
+    expect(req.instance_page_id).to.equal('instances/vendor/nordic-freight');
+    expect(req.provenance).to.deep.equal({
+      manual: {
+        mode: 'run',
+        harness: 'claude-code',
+        approved_plan_run_id: 'run-live-1',
+      },
+    });
+    expect(el.shadowRoot?.textContent).to.include('Plan approved');
+
+    // Verify escurel:run is never used as skill when lineage node lacks skill.
+    const noSkillTransport = createControlTransport({ online: true, runStatus: 'planned' });
+    const origLineage = noSkillTransport.listLineage!;
+    noSkillTransport.listLineage = async (r) => {
+      const res = await origLineage(r);
+      return {
+        ...res,
+        nodes: res.nodes.map((n) => (n.type === 'run' ? { ...n, skill: undefined } : n)),
+      };
+    };
+    const el2 = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${noSkillTransport} initialRunId="run-live-1"></escurel-runs-panel>`,
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    await el2.updateComplete;
+    el2.shadowRoot?.querySelector('escurel-run-detail')?.dispatchEvent(
+      new CustomEvent('escurel-message', {
+        detail: { type: 'run-control', action: 'approve', runId: 'run-live-1' },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el2.updateComplete;
+    expect(noSkillTransport.calls.some((c) => c.method === 'captureEvent')).to.equal(false);
+    expect(el2.shadowRoot?.textContent).to.include('skill name is unavailable');
   });
 });
