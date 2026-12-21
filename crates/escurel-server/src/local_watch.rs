@@ -139,6 +139,37 @@ enum WatchedKind {
     Document(&'static str),
 }
 
+fn is_canonical_markdown_path(rel_path: &str) -> bool {
+    rel_path.starts_with("markdown/")
+}
+
+fn is_canonical_skill_path(rel_path: &str) -> bool {
+    rel_path.starts_with("markdown/skills/")
+}
+
+fn is_archived_markdown(raw: &str) -> bool {
+    escurel_md::parse(raw)
+        .ok()
+        .and_then(|p| p.frontmatter.fields.get("archived").cloned())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn external_owned_page_ids(files: &BTreeMap<String, TrackedFileState>) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter(|(rel, _)| !is_canonical_markdown_path(rel))
+        .filter_map(|(_, st)| st.page_id.clone())
+        .collect()
+}
+
+fn count_indexed_files(files: &BTreeMap<String, TrackedFileState>) -> usize {
+    files
+        .iter()
+        .filter(|(rel, st)| st.page_id.is_some() && !is_canonical_skill_path(rel))
+        .count()
+}
+
 fn classify_watched_file(path: &Path) -> Option<WatchedKind> {
     match escurel_types::mime::infer_mime_from_path(path)? {
         escurel_types::mime::MIME_MARKDOWN => Some(WatchedKind::Markdown),
@@ -549,6 +580,13 @@ impl WatchWorker {
                         return false;
                     }
                 };
+                if is_canonical_markdown_path(rel_path) && is_archived_markdown(&raw) {
+                    // Archived husks written by `delete_page` (or edited directly
+                    // to `archived: true`) must never be re-indexed or double-tracked.
+                    self.clear_error_for(rel_path);
+                    self.state.files.remove(rel_path);
+                    return false;
+                }
                 let (page_id, content) = prepare_markdown_page(rel_path, &raw, is_conflict);
                 if indexer.page_content_matches_index(&page_id, &content).await {
                     // Self-write from MCP / CLI `page update` (or initial boot seed)
@@ -643,12 +681,7 @@ impl WatchWorker {
             guard.conflicts.clone()
         };
         let conflicts = compute_conflicts(&self.state.files, &prev_conflicts);
-        let indexed_files = self
-            .state
-            .files
-            .values()
-            .filter(|f| f.page_id.is_some())
-            .count();
+        let indexed_files = count_indexed_files(&self.state.files);
         let mut guard = self.status.write().await;
         guard.indexed_files = indexed_files;
         guard.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
@@ -750,18 +783,34 @@ impl WatchWorker {
             self.record_error(&err_path, msg);
         }
 
+        // Process external user files BEFORE canonical `markdown/` files so
+        // external sources claim ownership of their canonical store mirrors
+        // regardless of filesystem traversal order.
+        let mut files = scan.files;
+        files.sort_by_key(|(_, rel)| (is_canonical_markdown_path(rel), rel.clone()));
+
         // Classify conflicts BEFORE indexing any file so conflict copies carrying
         // explicit frontmatter `id: foo` receive a path-derived conflict page_id
         // regardless of traversal order.
+        let mut owned_page_ids = external_owned_page_ids(&self.state.files);
         let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
-        for (_, rel) in &scan.files {
-            known_paths.insert(rel.clone());
+        for (_, rel) in &files {
+            if !owned_page_ids.contains(rel) {
+                known_paths.insert(rel.clone());
+            }
         }
 
         let mut seen = BTreeSet::new();
         let mut mutated = false;
 
-        for (abs, rel) in scan.files {
+        for (abs, rel) in files {
+            if is_canonical_markdown_path(&rel) && owned_page_ids.contains(&rel) {
+                // Canonical output written by `FsStore::new_direct_with_internal`
+                // for a tracked external user file — skip so we never double-track
+                // it or block soft-archiving when the external source is deleted.
+                self.state.files.remove(&rel);
+                continue;
+            }
             seen.insert(rel.clone());
             let is_conflict = classify_conflict(&rel, &known_paths).is_some();
             if self
@@ -769,6 +818,15 @@ impl WatchWorker {
                 .await
             {
                 mutated = true;
+            }
+            if !is_canonical_markdown_path(&rel)
+                && let Some(pid) = self
+                    .state
+                    .files
+                    .get(&rel)
+                    .and_then(|st| st.page_id.as_deref())
+            {
+                owned_page_ids.insert(pid.to_owned());
             }
         }
 
@@ -851,19 +909,39 @@ impl WatchWorker {
             }
         }
 
+        // Process external user files BEFORE canonical `markdown/` files so
+        // store self-writes in the same debounce batch are recognized as owned
+        // mirrors and never double-tracked.
+        to_index.sort_by_key(|(_, rel)| (is_canonical_markdown_path(rel), rel.clone()));
+        let mut owned_page_ids = external_owned_page_ids(&self.state.files);
         let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
         for (_, rel) in &to_index {
-            known_paths.insert(rel.clone());
+            if !owned_page_ids.contains(rel) {
+                known_paths.insert(rel.clone());
+            }
         }
 
         let mut mutated = false;
         for (abs, rel) in to_index {
+            if is_canonical_markdown_path(&rel) && owned_page_ids.contains(&rel) {
+                self.state.files.remove(&rel);
+                continue;
+            }
             let is_conflict = classify_conflict(&rel, &known_paths).is_some();
             if self
                 .process_existing_file(&abs, &rel, false, is_conflict)
                 .await
             {
                 mutated = true;
+            }
+            if !is_canonical_markdown_path(&rel)
+                && let Some(pid) = self
+                    .state
+                    .files
+                    .get(&rel)
+                    .and_then(|st| st.page_id.as_deref())
+            {
+                owned_page_ids.insert(pid.to_owned());
             }
         }
 
@@ -1034,11 +1112,7 @@ pub(crate) fn spawn_workspace_watcher(
 
     let initial_status = WatchStatus {
         path: abs_sync_path.display().to_string(),
-        indexed_files: persisted
-            .files
-            .values()
-            .filter(|f| f.page_id.is_some())
-            .count(),
+        indexed_files: count_indexed_files(&persisted.files),
         last_sync_at: None,
         conflicts: compute_conflicts(&persisted.files, &[]),
         errors: init_errors.clone(),
