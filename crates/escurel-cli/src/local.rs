@@ -2609,23 +2609,10 @@ pack = "personal-kb"
     async fn wait_for_unlock_bounded_bails_instead_of_looping_on_force() {
         let dir = tempfile::TempDir::new().unwrap();
         let lock_path = dir.path().join("server.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)
-            .unwrap();
-        file.try_lock().unwrap();
-        std::fs::write(
+        let lock = LocalInstanceLock::acquire(
             &lock_path,
-            serde_json::to_string(&ServerLockInfo {
-                pid: 99999,
-                url: "http://127.0.0.1:8080".to_owned(),
-                workspaces: vec!["personal".to_owned()],
-                started_at: "2026-12-19T00:00:00Z".to_owned(),
-            })
-            .unwrap(),
+            "http://127.0.0.1:8080",
+            &["personal".to_owned()],
         )
         .unwrap();
 
@@ -2648,7 +2635,7 @@ pack = "personal-kb"
             err.to_string().contains("still holds server.lock"),
             "unexpected error: {err}"
         );
-        let _ = file.unlock();
+        drop(lock);
     }
 
     #[tokio::test]
@@ -2898,23 +2885,10 @@ path = "{}"
         std::fs::write(acme_dir.join("sentinel.txt"), "keep").unwrap();
 
         let lock_path = data_dir.join("server.lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)
-            .unwrap();
-        lock_file.try_lock().unwrap();
-        std::fs::write(
+        let lock = LocalInstanceLock::acquire(
             &lock_path,
-            serde_json::to_string(&ServerLockInfo {
-                pid: std::process::id(),
-                url: "http://127.0.0.1:8080".to_owned(),
-                workspaces: vec!["personal".into(), "acme".into()],
-                started_at: "2026-12-19T00:00:00Z".to_owned(),
-            })
-            .unwrap(),
+            "http://127.0.0.1:8080",
+            &["personal".into(), "acme".into()],
         )
         .unwrap();
 
@@ -2955,7 +2929,7 @@ pack = "personal-kb"
             acme_dir.join("sentinel.txt").exists(),
             "purged despite held lock!"
         );
-        let _ = lock_file.unlock();
+        drop(lock);
     }
 
     #[test]

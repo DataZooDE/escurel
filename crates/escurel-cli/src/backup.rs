@@ -132,6 +132,7 @@ fn is_excluded_name(rel: &Path) -> bool {
         || file_name.ends_with(".token")
         || file_name == "token"
         || file_name == "server.lock"
+        || file_name == "server.lock.guard"
         || file_name == "server.log"
         || file_name == "watch-state.json"
         || file_name == "peer-state.json"
@@ -1008,6 +1009,7 @@ mod tests {
         assert!(is_excluded_name(Path::new("markdown/.env")));
         assert!(is_excluded_name(Path::new("escurel.duckdb")));
         assert!(is_excluded_name(Path::new("server.lock")));
+        assert!(is_excluded_name(Path::new("server.lock.guard")));
     }
 
     #[test]
