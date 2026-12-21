@@ -3101,6 +3101,680 @@ pub fn check_latest_release_version(base_url: Option<&str>) -> UpdateCheckResult
     check_latest_release_version_with_current(CURRENT_VERSION, base_url)
 }
 
+/// Maximum number of bytes read from the tail of a runtime log file (64 KiB).
+pub const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// Default maximum number of lines returned by [`read_plain_log_tail`].
+pub const DEFAULT_LOG_TAIL_LINES: usize = 300;
+/// Hard upper cap on lines returned by [`read_plain_log_tail`].
+pub const MAX_LOG_TAIL_LINES: usize = 2000;
+
+/// Metadata for a database, config, log, or workspace folder shown in Runtime Details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseFileInfo {
+    pub workspace: Option<String>,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+    pub bytes: u64,
+    pub kind: String,
+}
+
+/// Process runtime metadata for `escurel-server` or `escurel-runner`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRuntimeInfo {
+    pub name: String,
+    pub running: bool,
+    pub stale_lock: bool,
+    pub pid: Option<u32>,
+    pub url: Option<String>,
+    pub binary_path: Option<String>,
+    pub lock_path: Option<String>,
+    pub log_path: Option<String>,
+    pub embedding_provider: Option<String>,
+    pub default_harness: Option<String>,
+    #[serde(default)]
+    pub allowed_harnesses: Vec<String>,
+    pub workspace: Option<String>,
+    pub started_at: Option<String>,
+}
+
+/// Active MCP HTTP endpoint descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEndpointInfo {
+    pub label: String,
+    pub url: String,
+    pub profile: Option<String>,
+}
+
+/// Structured runtime inspector payload for processes, storage, MCP endpoints,
+/// and live MCP tool/resource metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDetails {
+    pub workspace: Option<String>,
+    pub data_dir: String,
+    pub processes: Vec<ProcessRuntimeInfo>,
+    pub databases: Vec<DatabaseFileInfo>,
+    pub mcp_endpoints: Vec<McpEndpointInfo>,
+    #[serde(default)]
+    pub mcp_tools: Vec<Value>,
+    #[serde(default)]
+    pub mcp_resources: Vec<Value>,
+    #[serde(default)]
+    pub mcp_error: Option<String>,
+}
+
+/// Plain-text, ANSI-stripped, secret-redacted tail of an allow-listed runtime log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogTailResponse {
+    pub kind: String,
+    pub path: String,
+    pub exists: bool,
+    pub bytes: u64,
+    pub total_lines_returned: usize,
+    pub truncated: bool,
+    pub content: String,
+}
+
+fn read_lock_json(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn lock_str_field(lock: Option<&Value>, key: &str) -> Option<String> {
+    lock?
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn lock_u32_field(lock: Option<&Value>, key: &str) -> Option<u32> {
+    lock?
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn lock_string_vec(lock: Option<&Value>, key: &str) -> Vec<String> {
+    lock.and_then(|v| v.get(key))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn file_info_entry(
+    workspace: Option<&str>,
+    label: &str,
+    path: &Path,
+    kind: &str,
+) -> DatabaseFileInfo {
+    let meta = std::fs::metadata(path).ok();
+    let exists = meta.as_ref().is_some_and(|m| m.is_file());
+    let bytes = if exists {
+        meta.map_or(0, |m| m.len())
+    } else {
+        0
+    };
+    DatabaseFileInfo {
+        workspace: workspace.map(str::to_owned),
+        label: label.to_owned(),
+        path: path.to_string_lossy().into_owned(),
+        exists,
+        bytes,
+        kind: kind.to_owned(),
+    }
+}
+
+fn dir_size_capped(root: &Path, max_files: usize) -> u64 {
+    let mut total = 0u64;
+    let mut seen = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                seen += 1;
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+                if seen >= max_files {
+                    return total;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Collect structured runtime details for processes, database files, logs, and MCP endpoints.
+#[must_use]
+pub fn collect_runtime_details(
+    data_dir: &Path,
+    status: Option<&DaemonStatus>,
+    workspace_override: Option<&str>,
+    server_bin: Option<&Path>,
+    runner_bin: Option<&Path>,
+) -> RuntimeDetails {
+    let server_lock_path = data_dir.join("server.lock");
+    let server_log_path = data_dir.join("server.log");
+    let runner_lock_path = data_dir.join("runner.lock");
+    let default_runner_log_path = data_dir.join("runner.log");
+
+    let server_lock = read_lock_json(&server_lock_path);
+    let runner_lock = read_lock_json(&runner_lock_path);
+
+    let mut workspace_names: Vec<String> = Vec::new();
+    if let Some(st) = status {
+        for ws in &st.workspaces {
+            push_unique_string(&mut workspace_names, &ws.name);
+        }
+    }
+    for ws_name in lock_string_vec(server_lock.as_ref(), "workspaces") {
+        push_unique_string(&mut workspace_names, &ws_name);
+    }
+    let workspaces_root = data_dir.join("workspaces");
+    if let Ok(entries) = std::fs::read_dir(&workspaces_root) {
+        let mut disk_names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| validate_workspace_name(name).is_ok())
+            .collect();
+        disk_names.sort();
+        for name in disk_names {
+            push_unique_string(&mut workspace_names, &name);
+        }
+    }
+
+    let active_workspace = workspace_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            status
+                .and_then(|st| st.active_workspace.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| workspace_names.first().cloned());
+
+    if let Some(ref ws) = active_workspace {
+        push_unique_string(&mut workspace_names, ws);
+    }
+
+    let server_url = status
+        .and_then(|st| st.listen_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| lock_str_field(server_lock.as_ref(), "url"));
+    let server_pid = status
+        .and_then(|st| st.pid)
+        .or_else(|| lock_u32_field(server_lock.as_ref(), "pid"));
+    let server_running = status.map_or_else(
+        || {
+            server_lock.is_some()
+                && lock_str_field(server_lock.as_ref(), "state").as_deref() != Some("stopped")
+        },
+        |st| st.running,
+    );
+    let server_stale = status.is_some_and(|st| st.stale_lock);
+
+    let server_proc = ProcessRuntimeInfo {
+        name: "escurel-server".to_owned(),
+        running: server_running,
+        stale_lock: server_stale,
+        pid: server_pid,
+        url: server_url.clone(),
+        binary_path: server_bin.map(|p| p.to_string_lossy().into_owned()),
+        lock_path: Some(server_lock_path.to_string_lossy().into_owned()),
+        log_path: Some(server_log_path.to_string_lossy().into_owned()),
+        embedding_provider: status
+            .and_then(|st| st.embedding_provider.clone())
+            .or_else(|| {
+                status.and_then(|st| {
+                    st.retrieval_mode.as_deref().map(|m| {
+                        if m == "hybrid" {
+                            "hybrid".to_owned()
+                        } else {
+                            "zero".to_owned()
+                        }
+                    })
+                })
+            }),
+        default_harness: None,
+        allowed_harnesses: Vec::new(),
+        workspace: active_workspace.clone(),
+        started_at: lock_str_field(server_lock.as_ref(), "started_at"),
+    };
+
+    let runner_st = status.and_then(|st| st.runner.as_ref());
+    let runner_running = runner_st.map_or_else(
+        || {
+            runner_lock.is_some()
+                && lock_str_field(runner_lock.as_ref(), "state").as_deref() != Some("stopped")
+        },
+        |r| r.running,
+    );
+    let runner_stale = runner_st.is_some_and(|r| r.stale_lock);
+    let runner_log_path = runner_st
+        .and_then(|r| r.log_file.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_runner_log_path.to_string_lossy().into_owned());
+    let runner_allowed = runner_st
+        .filter(|r| !r.allowed_harnesses.is_empty())
+        .map(|r| r.allowed_harnesses.clone())
+        .unwrap_or_else(|| lock_string_vec(runner_lock.as_ref(), "allowed_harnesses"));
+
+    let runner_proc = ProcessRuntimeInfo {
+        name: "escurel-runner".to_owned(),
+        running: runner_running,
+        stale_lock: runner_stale,
+        pid: runner_st
+            .and_then(|r| r.pid)
+            .or_else(|| lock_u32_field(runner_lock.as_ref(), "pid")),
+        url: runner_st
+            .and_then(|r| r.url.clone())
+            .or_else(|| lock_str_field(runner_lock.as_ref(), "url")),
+        binary_path: runner_bin.map(|p| p.to_string_lossy().into_owned()),
+        lock_path: Some(runner_lock_path.to_string_lossy().into_owned()),
+        log_path: Some(runner_log_path),
+        embedding_provider: None,
+        default_harness: runner_st
+            .and_then(|r| r.default_harness.clone())
+            .or_else(|| lock_str_field(runner_lock.as_ref(), "default_harness")),
+        allowed_harnesses: runner_allowed,
+        workspace: runner_st
+            .and_then(|r| r.workspace.clone())
+            .or_else(|| lock_str_field(runner_lock.as_ref(), "workspace"))
+            .or_else(|| active_workspace.clone()),
+        started_at: runner_st
+            .and_then(|r| r.started_at.clone())
+            .or_else(|| lock_str_field(runner_lock.as_ref(), "started_at")),
+    };
+
+    let mut databases = Vec::new();
+    let config_path = status
+        .and_then(|st| st.config_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("config.toml"));
+    databases.push(file_info_entry(None, "config.toml", &config_path, "config"));
+
+    for ws_name in &workspace_names {
+        if validate_workspace_name(ws_name).is_err() {
+            continue;
+        }
+        let ws_dir = workspaces_root.join(ws_name);
+        let duckdb = ws_dir.join("escurel.duckdb");
+        let duckdb_wal = ws_dir.join("escurel.duckdb.wal");
+        let ledger = ws_dir.join("runner-ledger.sqlite");
+
+        databases.push(file_info_entry(
+            Some(ws_name),
+            "escurel.duckdb",
+            &duckdb,
+            "duckdb",
+        ));
+        if duckdb_wal.is_file() {
+            databases.push(file_info_entry(
+                Some(ws_name),
+                "escurel.duckdb.wal",
+                &duckdb_wal,
+                "duckdb_wal",
+            ));
+        }
+        databases.push(file_info_entry(
+            Some(ws_name),
+            "runner-ledger.sqlite",
+            &ledger,
+            "sqlite",
+        ));
+
+        if let Some(ws_meta) =
+            status.and_then(|st| st.workspaces.iter().find(|w| w.name == *ws_name))
+            && let Some(sync_raw) = ws_meta
+                .sync_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let sync_path = Path::new(sync_raw);
+            let exists = sync_path.is_dir();
+            let bytes = if exists {
+                dir_size_capped(sync_path, 5000)
+            } else {
+                0
+            };
+            databases.push(DatabaseFileInfo {
+                workspace: Some(ws_name.clone()),
+                label: "Markdown Folder".to_owned(),
+                path: sync_raw.to_owned(),
+                exists,
+                bytes,
+                kind: "folder".to_owned(),
+            });
+        }
+    }
+
+    databases.push(file_info_entry(None, "server.log", &server_log_path, "log"));
+    databases.push(file_info_entry(
+        None,
+        "runner.log",
+        &default_runner_log_path,
+        "log",
+    ));
+
+    let mut mcp_endpoints = Vec::new();
+    if let Some(ref ws) = active_workspace
+        && validate_workspace_name(ws).is_ok()
+    {
+        let base = server_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/'))
+            .unwrap_or("");
+        mcp_endpoints.push(McpEndpointInfo {
+            label: "Workspace MCP".to_owned(),
+            url: format!("{base}/w/{ws}/mcp"),
+            profile: None,
+        });
+        mcp_endpoints.push(McpEndpointInfo {
+            label: "Personal Profile MCP".to_owned(),
+            url: format!("{base}/w/{ws}/mcp?profile=personal"),
+            profile: Some("personal".to_owned()),
+        });
+    }
+
+    RuntimeDetails {
+        workspace: active_workspace,
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        processes: vec![server_proc, runner_proc],
+        databases,
+        mcp_endpoints,
+        mcp_tools: Vec::new(),
+        mcp_resources: Vec::new(),
+        mcp_error: None,
+    }
+}
+
+/// Strip ANSI CSI, OSC, and simple 2-byte ESC escape sequences from log text.
+#[must_use]
+pub fn strip_ansi_escape_sequences(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                // CSI: ESC [ ... final byte 0x40..=0x7E
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Other 2-byte escape sequence.
+                0x40..=0x5a | 0x5c..=0x5f => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
+}
+
+fn is_key_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn redact_bearer_values(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_word_start && i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut ws_end = i + 6;
+            while ws_end < bytes.len() && (bytes[ws_end] == b' ' || bytes[ws_end] == b'\t') {
+                ws_end += 1;
+            }
+            if ws_end > i + 6 && ws_end < bytes.len() && is_bearer_token_char(bytes[ws_end]) {
+                let mut tok_end = ws_end;
+                while tok_end < bytes.len() && is_bearer_token_char(bytes[tok_end]) {
+                    tok_end += 1;
+                }
+                out.push_str(&input[i..ws_end]);
+                out.push_str("[REDACTED]");
+                i = tok_end;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_prefixed_api_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+        let at_alnum_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric());
+        if at_alnum_boundary && input[i..].starts_with("AIza") {
+            let mut end = i + 4;
+            while end < bytes.len() && is_key_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end - (i + 4) >= 10 {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let at_sk_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-');
+        if at_sk_boundary && input[i..].starts_with("sk-") {
+            let mut end = i + 3;
+            while end < bytes.len() && is_key_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end - (i + 3) >= 8 {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redact exact known secrets plus common bearer tokens and provider API key shapes.
+#[must_use]
+pub fn redact_log_secrets(text: &str, extra_secrets: &[String]) -> String {
+    let mut cleaned = text.to_owned();
+    for secret in extra_secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            cleaned = cleaned.replace(trimmed, "[REDACTED]");
+        }
+    }
+    let cleaned = redact_bearer_values(&cleaned);
+    redact_prefixed_api_keys(&cleaned)
+}
+
+/// Read an allow-listed runtime log tail (`"server"` or `"runner"`), strip ANSI escapes,
+/// cap bytes (`<= 64 KiB`) and line count (default `300`), and redact secrets.
+pub fn read_plain_log_tail(
+    data_dir: &Path,
+    token_path_override: Option<&Path>,
+    kind: &str,
+    max_lines: Option<usize>,
+) -> Result<LogTailResponse, String> {
+    let (canonical_kind, filename) = match kind {
+        "server" => ("server", "server.log"),
+        "runner" => ("runner", "runner.log"),
+        _ => {
+            return Err(format!(
+                "unsupported log kind {kind:?}: expected \"server\" or \"runner\""
+            ));
+        }
+    };
+
+    let log_path = data_dir.join(filename);
+    let path_str = log_path.to_string_lossy().into_owned();
+
+    let symlink_meta = match std::fs::symlink_metadata(&log_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogTailResponse {
+                kind: canonical_kind.to_owned(),
+                path: path_str,
+                exists: false,
+                bytes: 0,
+                total_lines_returned: 0,
+                truncated: false,
+                content: String::new(),
+            });
+        }
+        Err(err) => return Err(format!("failed to inspect {filename}: {err}")),
+    };
+    if symlink_meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlinked log file {filename}"));
+    }
+    if !symlink_meta.is_file() {
+        return Err(format!("log path {filename} is not a regular file"));
+    }
+
+    let total_bytes = symlink_meta.len();
+    let mut file = std::fs::File::open(&log_path)
+        .map_err(|err| format!("failed to open {filename}: {err}"))?;
+    let mut byte_truncated = false;
+    if total_bytes > MAX_LOG_TAIL_BYTES {
+        use std::io::Seek as _;
+        byte_truncated = true;
+        file.seek(std::io::SeekFrom::Start(total_bytes - MAX_LOG_TAIL_BYTES))
+            .map_err(|err| format!("failed to seek {filename}: {err}"))?;
+    }
+
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_LOG_TAIL_BYTES)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|err| format!("failed to read {filename}: {err}"))?;
+
+    let mut text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    if byte_truncated && let Some(idx) = text.find('\n') {
+        text = text[idx + 1..].to_owned();
+    }
+
+    let stripped = strip_ansi_escape_sequences(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "");
+
+    let mut lines: Vec<&str> = stripped.lines().collect();
+    let limit = max_lines
+        .unwrap_or(DEFAULT_LOG_TAIL_LINES)
+        .clamp(1, MAX_LOG_TAIL_LINES);
+    let mut line_truncated = false;
+    if lines.len() > limit {
+        line_truncated = true;
+        let start = lines.len() - limit;
+        lines = lines[start..].to_vec();
+    }
+
+    let mut extra_secrets = Vec::new();
+    let token_path = token_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.join("token"));
+    if let Ok(raw_token) = std::fs::read_to_string(token_path) {
+        let trimmed = raw_token.trim();
+        if !trimmed.is_empty() {
+            extra_secrets.push(trimmed.to_owned());
+        }
+        for line in raw_token.lines() {
+            let l = line.trim();
+            if !l.is_empty() && l != trimmed {
+                extra_secrets.push(l.to_owned());
+            }
+        }
+    }
+
+    let joined = lines.join("\n");
+    let content = redact_log_secrets(&joined, &extra_secrets);
+    let total_lines_returned = lines.len();
+
+    Ok(LogTailResponse {
+        kind: canonical_kind.to_owned(),
+        path: path_str,
+        exists: true,
+        bytes: total_bytes,
+        total_lines_returned,
+        truncated: byte_truncated || line_truncated,
+        content,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5510,5 +6184,227 @@ echo "{\"args\":\"$*\"}"
             names.push(tool);
         }
         assert_eq!(names, vec!["list_events", "list_drafts", "list_inbox"]);
+    }
+
+    #[test]
+    fn collect_runtime_details_reports_processes_databases_and_mcp_endpoints() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("escurel");
+        let ws_dir = data_dir.join("workspaces").join("personal");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let duckdb_path = ws_dir.join("escurel.duckdb");
+        let wal_path = ws_dir.join("escurel.duckdb.wal");
+        let ledger_path = ws_dir.join("runner-ledger.sqlite");
+        let config_path = data_dir.join("config.toml");
+        let server_log_path = data_dir.join("server.log");
+        let runner_log_path = data_dir.join("runner.log");
+
+        std::fs::write(&duckdb_path, vec![b'd'; 2048]).unwrap();
+        std::fs::write(&wal_path, vec![b'w'; 512]).unwrap();
+        std::fs::write(&ledger_path, vec![b'l'; 1024]).unwrap();
+        std::fs::write(&config_path, "default_workspace = \"personal\"\n").unwrap();
+        std::fs::write(&server_log_path, "server boot\n").unwrap();
+        std::fs::write(&runner_log_path, "runner boot\n").unwrap();
+
+        let server_lock = serde_json::json!({
+            "pid": 4201,
+            "url": "http://127.0.0.1:18420",
+            "workspaces": ["personal"],
+            "started_at": "2026-12-21T09:00:00Z"
+        });
+        std::fs::write(
+            data_dir.join("server.lock"),
+            serde_json::to_string(&server_lock).unwrap(),
+        )
+        .unwrap();
+
+        let status = DaemonStatus {
+            state: DaemonState::Running,
+            running: true,
+            stale_lock: false,
+            listen_url: Some("http://127.0.0.1:18420".to_owned()),
+            pid: Some(4201),
+            active_workspace: Some("personal".to_owned()),
+            retrieval_mode: Some("fts_only".to_owned()),
+            sync_conflict_count: 0,
+            sync_conflict_paths: Vec::new(),
+            embedding_provider: Some("zero".to_owned()),
+            version: Some("1.0.0".to_owned()),
+            config_path: Some(config_path.to_string_lossy().into_owned()),
+            data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            initialized: true,
+            workspaces: vec![WorkspaceSummary {
+                name: "personal".to_owned(),
+                is_default: true,
+                sync_path: Some(
+                    dir.path()
+                        .join("Escurel/personal")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                sync_kind: Some("local".to_owned()),
+                pack: Some("personal-kb".to_owned()),
+                db_exists: true,
+                ready: Some(true),
+                retrieval_mode: Some("fts_only".to_owned()),
+                sync_conflict_count: 0,
+                sync_conflict_paths: Vec::new(),
+            }],
+            runner: Some(RunnerStatus {
+                running: true,
+                stale_lock: false,
+                pid: Some(4302),
+                url: Some("http://127.0.0.1:18520".to_owned()),
+                workspace: Some("personal".to_owned()),
+                default_harness: Some("claude".to_owned()),
+                allowed_harnesses: vec!["claude".to_owned(), "codex".to_owned()],
+                runner_id: Some("solo:dev".to_owned()),
+                started_at: Some("2026-12-21T09:05:00Z".to_owned()),
+                log_file: Some(runner_log_path.to_string_lossy().into_owned()),
+                ledger_path: Some(ledger_path.to_string_lossy().into_owned()),
+                detected_harnesses: Vec::new(),
+            }),
+        };
+
+        let server_bin = dir.path().join("escurel");
+        let runner_bin = dir.path().join("escurel-runner");
+        let details = collect_runtime_details(
+            &data_dir,
+            Some(&status),
+            None,
+            Some(&server_bin),
+            Some(&runner_bin),
+        );
+
+        assert_eq!(details.workspace.as_deref(), Some("personal"));
+        assert_eq!(details.processes.len(), 2);
+
+        let srv = &details.processes[0];
+        assert_eq!(srv.name, "escurel-server");
+        assert!(srv.running);
+        assert_eq!(srv.pid, Some(4201));
+        assert_eq!(srv.url.as_deref(), Some("http://127.0.0.1:18420"));
+        assert_eq!(srv.embedding_provider.as_deref(), Some("zero"));
+        assert_eq!(
+            srv.binary_path.as_deref(),
+            Some(server_bin.to_string_lossy().as_ref())
+        );
+
+        let run = &details.processes[1];
+        assert_eq!(run.name, "escurel-runner");
+        assert!(run.running);
+        assert_eq!(run.pid, Some(4302));
+        assert_eq!(run.url.as_deref(), Some("http://127.0.0.1:18520"));
+        assert_eq!(run.default_harness.as_deref(), Some("claude"));
+        assert_eq!(run.allowed_harnesses, vec!["claude", "codex"]);
+        assert_eq!(
+            run.binary_path.as_deref(),
+            Some(runner_bin.to_string_lossy().as_ref())
+        );
+
+        let find_db = |expected_path: &Path| {
+            details
+                .databases
+                .iter()
+                .find(|d| d.path == expected_path.to_string_lossy())
+                .unwrap_or_else(|| panic!("missing database entry for {}", expected_path.display()))
+        };
+        let db = find_db(&duckdb_path);
+        assert!(db.exists);
+        assert_eq!(db.bytes, 2048);
+        let wal = find_db(&wal_path);
+        assert!(wal.exists);
+        assert_eq!(wal.bytes, 512);
+        let ledger = find_db(&ledger_path);
+        assert!(ledger.exists);
+        assert_eq!(ledger.bytes, 1024);
+        let cfg = find_db(&config_path);
+        assert!(cfg.exists);
+        assert_eq!(cfg.bytes, "default_workspace = \"personal\"\n".len() as u64);
+        let srv_log = find_db(&server_log_path);
+        assert!(srv_log.exists);
+        assert_eq!(srv_log.bytes, "server boot\n".len() as u64);
+        let run_log = find_db(&runner_log_path);
+        assert!(run_log.exists);
+        assert_eq!(run_log.bytes, "runner boot\n".len() as u64);
+
+        let urls: Vec<&str> = details
+            .mcp_endpoints
+            .iter()
+            .map(|e| e.url.as_str())
+            .collect();
+        assert!(
+            urls.contains(&"http://127.0.0.1:18420/w/personal/mcp"),
+            "missing workspace MCP endpoint: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"http://127.0.0.1:18420/w/personal/mcp?profile=personal"),
+            "missing personal profile MCP endpoint: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn read_log_tail_strips_ansi_caps_lines_and_redacts_secrets() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("escurel");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let local_secret = "super-secret-local-bearer-token-998877";
+        std::fs::write(data_dir.join("token"), format!("{local_secret}\n")).unwrap();
+
+        let log_lines = [
+            "\x1b[32mINFO\x1b[0m line-1 old entry",
+            "\x1b[33mWARN\x1b[0m line-2 older entry",
+            "\x1b[1;31mERROR\x1b[0m line-3 auth=Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig",
+            &format!(
+                "\x1b[36mDEBUG\x1b[0m line-4 gemini=AIzaSyDummySecretKey1234567890 openai=sk-proj-abc123456789 openrouter=sk-or-v1-xyz987654321 tok={local_secret}"
+            ),
+            "INFO line-5 plain newest line",
+        ];
+        std::fs::write(data_dir.join("server.log"), log_lines.join("\n")).unwrap();
+
+        let resp = read_plain_log_tail(&data_dir, None, "server", Some(3)).unwrap();
+        assert_eq!(resp.kind, "server");
+        assert!(resp.exists);
+        assert!(resp.truncated);
+        assert_eq!(resp.total_lines_returned, 3);
+        assert!(
+            !resp.content.contains("\x1b["),
+            "ANSI leaked: {:?}",
+            resp.content
+        );
+        assert!(
+            !resp.content.contains("line-1"),
+            "line cap failed: {:?}",
+            resp.content
+        );
+        assert!(
+            !resp.content.contains("line-2"),
+            "line cap failed: {:?}",
+            resp.content
+        );
+        assert!(resp.content.contains("line-3"));
+        assert!(resp.content.contains("line-4"));
+        assert!(resp.content.contains("line-5"));
+        assert!(!resp.content.contains("eyJhbGciOiJIUzI1NiJ9.secret.sig"));
+        assert!(!resp.content.contains("AIzaSyDummySecretKey1234567890"));
+        assert!(!resp.content.contains("sk-proj-abc123456789"));
+        assert!(!resp.content.contains("sk-or-v1-xyz987654321"));
+        assert!(!resp.content.contains(local_secret));
+        assert!(resp.content.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn read_log_tail_rejects_unknown_log_kind() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("escurel");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("token"), "secret").unwrap();
+
+        for bad in ["../token", "", "etc", "server.log", "/etc/passwd", "Server"] {
+            let err = read_plain_log_tail(&data_dir, None, bad, Some(50));
+            assert!(err.is_err(), "expected Err for log kind {bad:?}");
+        }
     }
 }
