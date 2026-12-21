@@ -32,6 +32,9 @@ export const DATAZOO_TOOLS: string[] = [
   'get_draft',
   'promote_draft',
   'discard_draft',
+  'list_inbox',
+  'capture_event',
+  'assign_event',
 ];
 
 export const DATAZOO_SKILLS: Skill[] = [
@@ -572,6 +575,27 @@ export const DATAZOO_TOOL_DESCRIPTORS = [
     _meta: { escurel: { execution: 'deterministic' } },
   },
   {
+    name: 'list_inbox',
+    description: 'List unassigned and pending inbox events with optional diagnostics.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/inbox.html' } },
+  },
+  {
+    name: 'capture_event',
+    description: 'Capture a user event, manual skill trigger, or run-control event.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
+    name: 'assign_event',
+    description: 'Assign an inbox event to an instance page.',
+    scope: 'agent' as const,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { escurel: { execution: 'deterministic' } },
+  },
+  {
     name: 'list_lineage',
     description: 'Read the causal event/run/draft graph under a root event.',
     scope: 'agent' as const,
@@ -741,6 +765,7 @@ export const DATAZOO_RUNTIMES = [
     harnesses: [
       { name: 'claude-code', version: '2.1.4', available: true, supports_inject: true },
       { name: 'codex', version: '0.42.0', available: true, supports_inject: false },
+      { name: 'echo', version: '0.1.0', available: true, supports_inject: true },
     ],
   },
   {
@@ -963,6 +988,66 @@ export const DATAZOO_RUN_TRANSCRIPT = {
   ],
   truncated: false,
   total: 3,
+};
+
+export const DATAZOO_INBOX_PAGE = {
+  events: [
+    {
+      event_id: 'evt:gothenburg-sla-01',
+      label_skill: 'vendor',
+      title: 'Gothenburg SLA breach',
+      status: 'inbox',
+      at: '2026-12-21T07:55:00Z',
+      root_event_id: 'evt:gothenburg-sla-01',
+      run_id: 'supplier-risk-audit',
+      source: 'webhook:carrier',
+      mime: 'text/plain',
+      instance_page_id: 'instances/vendor/nordic-freight',
+      kind: 'user',
+      body: 'Q4 OTD dipped to 96.4% (-2.8pp vs 99.2% SLA target).',
+      provenance: { source: 'carrier-telemetry' },
+    },
+    {
+      event_id: 'evt:sop-demand-shock-02',
+      label_skill: 'sop-plan',
+      title: 'S&OP demand shock',
+      status: 'inbox',
+      at: '2026-12-21T08:12:00Z',
+      root_event_id: 'evt:sop-demand-shock-02',
+      run_id: null,
+      source: 'anofox:monitor',
+      mime: 'text/plain',
+      instance_page_id: 'instances/sop-plan/q1-2027-emea',
+      kind: 'user',
+      body: 'MED-1042 forecast shifted +14% above baseline P50.',
+      provenance: { model: 'anofox-ensemble-v2' },
+    },
+    {
+      event_id: 'evt:workshop-action-03',
+      label_skill: 'workshop',
+      title: 'Unassigned workshop action',
+      status: 'inbox',
+      at: '2026-12-21T08:30:00Z',
+      root_event_id: 'evt:workshop-action-03',
+      run_id: null,
+      source: 'workbench',
+      mime: 'text/plain',
+      instance_page_id: null,
+      kind: 'user',
+      body: 'Assign fallback carrier evaluation notes to the right workshop record.',
+      provenance: {},
+    },
+  ],
+  has_more: false,
+  diagnostics: {
+    checked_at: '2026-12-21T08:31:00Z',
+    complete: true,
+    events: {
+      'evt:gothenburg-sla-01': { state: 'ready', reason: 'matched skill vendor' },
+      'evt:sop-demand-shock-02': { state: 'queued', reason: 'waiting for runner slot' },
+      'evt:workshop-action-03': { state: 'awaiting_assignment', reason: 'no target instance_page_id set' },
+    },
+  },
 };
 
 export const DATAZOO_EVENTS_PAGE = {

@@ -79,6 +79,10 @@
     "./components/chat-panel/*": {
       "types": "./src/components/chat-panel/*.ts",
       "default": "./src/components/chat-panel/*.ts"
+    },
+    "./components/inbox-panel/*": {
+      "types": "./src/components/inbox-panel/*.ts",
+      "default": "./src/components/inbox-panel/*.ts"
     }
   },
   "files": [

@@ -21,6 +21,8 @@ export const ALLOWED_INSPECTOR_METHODS: ReadonlySet<string> = new Set([
   'admin_webhook_deliveries',
   'list_events',
   'list_inbox',
+  'capture_event',
+  'assign_event',
   'list_lineage',
   'get_run_tool_calls',
   'fetch_blob',
