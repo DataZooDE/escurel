@@ -65,4 +65,22 @@ describe('InspectorController transport dispatcher', () => {
     expect(res?.error?.code).toBe(-32601);
     expect(client.callTool).not.toHaveBeenCalled();
   });
+
+  it('allows list_inbox, capture_event, and assign_event through the shared dispatcher', async () => {
+    const client = {
+      listTools: vi.fn(async () => []),
+      callTool: vi.fn(async (tool: string) => ({ ok: true, tool })),
+    };
+    for (const [idx, method] of ['list_inbox', 'capture_event', 'assign_event'].entries()) {
+      const res = await dispatchInspectorRequest(client, {
+        type: 'escurel-transport-request',
+        requestId: `p3-${idx}`,
+        method,
+        params: method === 'list_inbox' ? { include_diagnostics: true } : {},
+      });
+      expect(res?.error).toBeUndefined();
+      expect(res?.result).toEqual({ ok: true, tool: method });
+    }
+    expect(client.callTool).toHaveBeenCalledTimes(3);
+  });
 });

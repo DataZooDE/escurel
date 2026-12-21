@@ -1,6 +1,7 @@
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
+  CaptureEventRequest,
   Draft,
   EventsPage,
   ExpandResponse,
@@ -20,12 +21,18 @@ import type {
   QueryInstanceRequest,
   QueryInstanceResponse,
   ResolveResponse,
+  Runtime,
+  RuntimeHarness,
   SearchResponse,
   Skill,
   UpdatePageResponse,
   UsageReportRequest,
   UsageReportResponse,
 } from '../shared/types';
+import { findControlResult, type ControlResult } from '../shared/controlResult';
+import { pollControlResult, type SendOutcome } from '../shared/controlWait';
+import { pageSlug } from '../shared/pageId';
+import { injectTextProblem } from '../shared/steer';
 
 export interface WhoAmI {
   subject: string;
@@ -72,6 +79,180 @@ export interface EscurelCapabilities {
   hasRuntimes: boolean;
   hasBackends: boolean;
   hasWebhooks: boolean;
+  hasInbox: boolean;
+  hasCaptureEvent: boolean;
+  hasAssignEvent: boolean;
+  hasRunControl: boolean;
+}
+
+export interface CaptureEventResponse {
+  event_id: string;
+  status?: string;
+  label_skill?: string;
+  instance_page_id?: string | null;
+  root_event_id?: string | null;
+  run_id?: string | null;
+  [key: string]: unknown;
+}
+
+export interface AssignEventResponse {
+  event_id: string;
+  instance_page_id: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export type RunControlInput =
+  | { action: 'cancel' | 'retry'; runId: string; reason?: string }
+  | { action: 'inject'; runId: string; text: string; reason?: string }
+  | { action: 'requeue'; eventId: string; reason?: string }
+  | { action: 'pause' | 'resume'; reason?: string };
+
+export interface SendRunControlOptions {
+  timeoutMs?: number;
+  intervalMs?: number;
+  cancelled?: () => boolean;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface OnlineRuntimeSummary {
+  onlineCount: number;
+  onlineRunners: Runtime[];
+  harnesses: RuntimeHarness[];
+  liveRuns: number;
+  maxConcurrent: number;
+}
+
+/** Label used by `escurel-server` for run control request events. */
+export const RUN_CONTROL_LABEL = 'escurel:run-control';
+
+/** Label polled for runner responses to run control events. */
+export const RUN_CONTROL_RESULT_LABEL = 'escurel:run-control-result';
+
+/** Summarize online runners and deduplicated available harnesses from `list_runtimes`. */
+export function summarizeOnlineRuntimes(runtimes: readonly Runtime[]): OnlineRuntimeSummary {
+  const onlineRunners = runtimes.filter((r) => r.status === 'online');
+  const byName = new Map<string, RuntimeHarness>();
+  let liveRuns = 0;
+  let maxConcurrent = 0;
+  for (const runner of onlineRunners) {
+    liveRuns += runner.live_runs ?? 0;
+    maxConcurrent += runner.max_concurrent ?? 0;
+    for (const h of runner.harnesses ?? []) {
+      if (h.available === false) continue;
+      const key = h.name.trim().toLowerCase();
+      if (!key) continue;
+      const existing = byName.get(key);
+      if (!existing) {
+        byName.set(key, h);
+      } else if (existing.supports_inject !== true && h.supports_inject === true) {
+        byName.set(key, h);
+      }
+    }
+  }
+  return {
+    onlineCount: onlineRunners.length,
+    onlineRunners,
+    harnesses: [...byName.values()],
+    liveRuns,
+    maxConcurrent,
+  };
+}
+
+/** Build a manual skill-trigger `capture_event` payload matching `editors/vscode/src/start/startEvent.ts`. */
+export function buildManualTriggerEvent(req: {
+  skill: string;
+  pageId?: string;
+  mode: 'run' | 'plan';
+  harness?: string;
+  title?: string;
+  body?: string;
+}): CaptureEventRequest {
+  const skill = req.skill.trim();
+  if (!skill) throw new Error('A skill name is required to trigger a run.');
+  const target = req.pageId?.trim();
+  const harness = req.harness?.trim();
+  const title = req.title?.trim() || (target ? pageSlug(target) : 'Started from the workbench');
+  const body = req.body?.trim() || 'Started from the workbench.';
+  return {
+    label_skill: skill,
+    ...(target ? { instance_page_id: target } : {}),
+    source: 'workbench',
+    mime: 'text/plain',
+    title,
+    body,
+    provenance: { manual: { mode: req.mode, ...(harness ? { harness } : {}) } },
+  };
+}
+
+/** Build an `escurel:run-control` event matching `crates/escurel-server/src/mcp/tools_control.rs`. */
+export function buildRunControlEvent(req: RunControlInput): CaptureEventRequest {
+  const body: Record<string, string> = { action: req.action };
+  if (req.action === 'cancel' || req.action === 'retry' || req.action === 'inject') {
+    const runId = req.runId.trim();
+    if (!runId) throw new Error(`${req.action} needs the run (a run id)`);
+    body.run_id = runId;
+  }
+  if (req.action === 'inject') {
+    const problem = injectTextProblem(req.text);
+    if (problem) throw new Error(`inject needs a message: ${problem}`);
+    body.text = req.text;
+  } else if (req.action === 'requeue') {
+    const eventId = req.eventId.trim();
+    if (!eventId) throw new Error('requeue needs the dead-lettered event (an event id)');
+    body.event_id = eventId;
+  }
+  const reason = req.reason?.trim();
+  if (reason) body.reason = reason;
+  return {
+    label_skill: RUN_CONTROL_LABEL,
+    kind: 'system',
+    source: 'workbench',
+    mime: 'application/json',
+    body: JSON.stringify(body),
+  };
+}
+
+/** Capture a run-control request and poll `escurel:run-control-result` until answered or timed out. */
+export async function sendRunControlViaTransport(
+  transport: Pick<EscurelTransport, 'captureEvent' | 'listEvents'>,
+  req: RunControlInput,
+  opts: SendRunControlOptions = {},
+): Promise<SendOutcome<ControlResult>> {
+  if (!transport.captureEvent || !transport.listEvents) {
+    return { kind: 'refused', message: 'Run controls are not exposed by this transport.' };
+  }
+  let eventId: string;
+  try {
+    const res = await transport.captureEvent(buildRunControlEvent(req));
+    eventId = res.event_id;
+  } catch (error) {
+    return {
+      kind: 'refused',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const runId = 'runId' in req ? req.runId : undefined;
+  return pollControlResult({
+    find: () =>
+      findControlResult(
+        (cursor) =>
+          transport.listEvents!({
+            label_skill: RUN_CONTROL_RESULT_LABEL,
+            newest_first: true,
+            include_system: true,
+            limit: 50,
+            ...(cursor ? { cursor } : {}),
+          }),
+        { eventId, action: req.action, ...(runId ? { runId } : {}) },
+      ),
+    now: opts.now ?? Date.now,
+    sleep: opts.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
+    timeoutMs: opts.timeoutMs ?? 30_000,
+    intervalMs: opts.intervalMs ?? 500,
+    cancelled: opts.cancelled ?? (() => false),
+  });
 }
 
 export interface CredentialSummary {
@@ -223,6 +404,12 @@ export interface EscurelTransport {
   listRuntimes?(): Promise<ListRuntimesResponse>;
   listEvents?(req: ListEventsRequest): Promise<EventsPage>;
   listInbox?(req?: ListInboxRequest): Promise<EventsPage>;
+  captureEvent?(req: CaptureEventRequest): Promise<CaptureEventResponse>;
+  assignEvent?(eventId: string, instancePageId: string): Promise<AssignEventResponse>;
+  sendRunControl?(
+    req: RunControlInput,
+    opts?: SendRunControlOptions,
+  ): Promise<SendOutcome<ControlResult>>;
   listLineage?(req: ListLineageRequest): Promise<ListLineageResponse>;
   getRunToolCalls?(req: GetRunToolCallsRequest): Promise<GetRunToolCallsResponse>;
   fetchRunTranscript?(runId: string): Promise<FetchRunTranscriptResponse>;
@@ -265,6 +452,10 @@ export function deriveCapabilities(
         has('validate_bindings') ||
         has('list_packs')),
     hasWebhooks: isAdmin && has('admin_webhook_deliveries'),
+    hasInbox: has('list_inbox'),
+    hasCaptureEvent: has('capture_event'),
+    hasAssignEvent: has('assign_event'),
+    hasRunControl: has('capture_event') && has('list_events'),
   };
 }
 

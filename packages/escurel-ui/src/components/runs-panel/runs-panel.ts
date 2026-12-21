@@ -2,15 +2,24 @@ import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import '../run/run-detail';
 import '../thread/thread-canvas';
+import '../shared/trigger-dialog';
 import { theme } from '../../theme/theme.css';
-import type { EscurelTransport } from '../../transport/types';
-import type { Event as EscurelEvent, LineageNode, RunToolCall } from '../../shared/types';
+import {
+  sendRunControlViaTransport,
+  summarizeOnlineRuntimes,
+  type EscurelTransport,
+  type RunControlInput,
+} from '../../transport/types';
+import type { Event as EscurelEvent, LineageNode, Runtime, RunToolCall, Skill } from '../../shared/types';
+import { describeOutcome } from '../../shared/controlResult';
+import { steerOffer, steerReply, type SteerReply } from '../../shared/steer';
 import type {
   FocusGraph,
   FocusStep,
   LaidOutNode,
   NodeTarget,
   NodeTone,
+  RunControl,
   RunView,
   RunWebviewToHost,
   ThreadLayout,
@@ -132,12 +141,43 @@ function toneForStatus(kind: ThreadNodeKind, state: string | null): NodeTone {
   return 'neutral';
 }
 
+function controlsForStatus(status: string): RunControl[] {
+  switch (status.trim().toLowerCase()) {
+    case 'running':
+      return [{ action: 'cancel', label: 'Cancel run', hint: 'Stops the run. Work already done is kept.', enabled: true }];
+    case 'planned':
+      return [{ action: 'approve', label: 'Approve plan', hint: 'Runs the plan the agent wrote.', enabled: true }];
+    case 'failed':
+      return [{ action: 'retry', label: 'Retry', hint: 'Starts a new run. This attempt stays in history.', enabled: true }];
+    case 'dead_letter':
+      return [
+        { action: 'retry', label: 'Retry', hint: 'Starts a new run. This attempt stays in history.', enabled: true },
+        { action: 'requeue', label: 'Requeue', hint: 'Puts the original event back in the queue.', enabled: true },
+      ];
+    case 'cancelled':
+      return [{ action: 'retry', label: 'Retry', hint: 'Starts a new run. This attempt stays in history.', enabled: true }];
+    default:
+      return [];
+  }
+}
+
+function harnessFromEvents(events: readonly EscurelEvent[]): string | undefined {
+  for (const e of events) {
+    const runner = e.provenance?.runner as { harness?: unknown } | undefined;
+    if (typeof runner?.harness === 'string' && runner.harness.trim()) return runner.harness.trim();
+    const manual = e.provenance?.manual as { harness?: unknown } | undefined;
+    if (typeof manual?.harness === 'string' && manual.harness.trim()) return manual.harness.trim();
+  }
+  return undefined;
+}
+
 function toRunView(
   runId: string,
   events: EscurelEvent[],
   nodes: LineageNode[],
   calls: ToolCallRow[],
   nextAfter: number | null,
+  runtimes: readonly Runtime[] = [],
 ): RunView {
   const started = events.find((e) => e.title === 'run-started') ?? events[0];
   const finished = events.find((e) => e.title === 'run-finished');
@@ -145,9 +185,17 @@ function toRunView(
   const skill = typeof node?.skill === 'string' ? node.skill : started?.label_skill;
   const nodeAt = typeof node?.at === 'string' ? node.at : undefined;
   const status = node?.state ?? finished?.status ?? started?.status ?? 'unknown';
+  const harness = harnessFromEvents(events);
+  const online = summarizeOnlineRuntimes(runtimes);
+  const steer = steerOffer({
+    status,
+    harness,
+    heldBy: online.harnesses.length ? { harnesses: online.harnesses } : undefined,
+  });
   return {
     runId,
     ...(skill ? { skill } : {}),
+    ...(harness ? { harness } : {}),
     status,
     tone: toneForStatus('run', status),
     ...(started?.at ?? nodeAt ? { startedAt: started?.at ?? nodeAt } : {}),
@@ -156,7 +204,8 @@ function toRunView(
     plan: [],
     calls,
     nextAfter,
-    controls: [],
+    controls: controlsForStatus(status),
+    ...(steer ? { steer } : {}),
     injections: [],
   };
 }
@@ -345,6 +394,13 @@ export class EscurelRunsPanel extends LitElement {
   @state() private discovered = false;
   @state() private error?: string;
   @state() private runIdInput = '';
+  @state() private rootEventId?: string;
+  @state() private runtimes: Runtime[] = [];
+  @state() private skills: Skill[] = [];
+  @state() private controlBanner?: { tone: 'ok' | 'warn' | 'error'; text: string; newRunId?: string };
+  @state() private steerReplyState?: SteerReply;
+  @state() private triggerOpen = false;
+  @state() private runnerActionPending = false;
 
   private cachedTranscript: TranscriptState | undefined;
 
@@ -446,6 +502,91 @@ export class EscurelRunsPanel extends LitElement {
         margin-bottom: 10px;
       }
 
+      .runner-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 14px;
+        background: var(--vscode-editor-background);
+        border-bottom: 1px solid var(--escurel-border);
+        font-size: 0.88em;
+      }
+
+      .runner-bar .spacer {
+        margin-right: auto;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.84em;
+        font-weight: 600;
+        border: 1px solid var(--escurel-border);
+      }
+
+      .badge.ok,
+      .badge.warn,
+      .badge.bad,
+      .badge.accent {
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      }
+
+      .badge.ok {
+        color: var(--vscode-charts-green);
+      }
+      .badge.warn {
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
+      }
+      .badge.bad {
+        color: var(--vscode-errorForeground);
+      }
+      .badge.accent {
+        color: var(--vscode-textLink-foreground);
+      }
+
+      .control-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--escurel-border);
+        margin-bottom: 10px;
+        font-size: 0.9em;
+      }
+
+      .control-banner.ok {
+        color: var(--vscode-charts-green);
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      }
+
+      .control-banner.warn {
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      }
+
+      .control-banner.error {
+        color: var(--vscode-errorForeground);
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      }
+
+      .link-btn {
+        background: none;
+        border: none;
+        padding: 0;
+        color: var(--vscode-textLink-foreground);
+        text-decoration: underline;
+      }
+
       .empty-state {
         padding: 28px 16px;
         text-align: center;
@@ -489,6 +630,14 @@ export class EscurelRunsPanel extends LitElement {
     this.loading = true;
     this.error = undefined;
     try {
+      const [rtRes, skillsRes] = await Promise.all([
+        this.transport.listRuntimes
+          ? this.transport.listRuntimes().catch(() => ({ runtimes: [] }))
+          : Promise.resolve({ runtimes: [] }),
+        this.transport.listSkills().catch(() => [] as Skill[]),
+      ]);
+      this.runtimes = rtRes.runtimes ?? [];
+      this.skills = skillsRes;
       let events: EscurelEvent[] = [];
       if (this.transport.listEvents) {
         const res = await this.transport
@@ -562,13 +711,18 @@ export class EscurelRunsPanel extends LitElement {
     this.runIdInput = runId;
     this.cachedTranscript = undefined;
     try {
-      const eventsPage = (await this.transport.listEvents?.({ run_id: runId })) ?? {
-        events: [],
-        has_more: false,
-      };
+      const [eventsPage, rtRes] = await Promise.all([
+        this.transport.listEvents?.({ run_id: runId }) ??
+          Promise.resolve({ events: [], has_more: false }),
+        this.transport.listRuntimes
+          ? this.transport.listRuntimes().catch(() => ({ runtimes: this.runtimes }))
+          : Promise.resolve({ runtimes: this.runtimes }),
+      ]);
+      this.runtimes = rtRes.runtimes ?? this.runtimes;
       const rootEventId =
         eventsPage.events.find((e) => e.root_event_id)?.root_event_id ??
         eventsPage.events[0]?.event_id;
+      this.rootEventId = rootEventId;
       const lineage =
         rootEventId && this.transport.listLineage
           ? await this.transport
@@ -589,6 +743,7 @@ export class EscurelRunsPanel extends LitElement {
         lineage.nodes ?? [],
         calls,
         callsRes.next_after ?? null,
+        this.runtimes,
       );
       if (rootEventId && (lineage.nodes ?? []).length) {
         const built = buildThreadGraph(rootEventId, lineage.nodes);
@@ -612,6 +767,37 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
+  private async dispatchControl(req: RunControlInput) {
+    if (!this.transport) return { kind: 'refused' as const, message: 'No transport connected.' };
+    if (this.transport.sendRunControl) {
+      return this.transport.sendRunControl(req);
+    }
+    return sendRunControlViaTransport(this.transport, req);
+  }
+
+  private async runTenantControl(action: 'pause' | 'resume'): Promise<void> {
+    if (this.runnerActionPending) return;
+    this.runnerActionPending = true;
+    this.controlBanner = undefined;
+    try {
+      const outcome = await this.dispatchControl({ action });
+      if (outcome.kind === 'refused') {
+        this.controlBanner = { tone: 'error', text: outcome.message };
+      } else if (outcome.kind === 'result') {
+        this.controlBanner = { tone: 'ok', text: describeOutcome(outcome.result) };
+      } else if (outcome.kind === 'timeout') {
+        this.controlBanner = {
+          tone: 'warn',
+          text: outcome.lookupFailed
+            ? 'Control sent, but the answer could not be read.'
+            : 'Control sent. Waiting for runner to act.',
+        };
+      }
+    } finally {
+      this.runnerActionPending = false;
+    }
+  }
+
   private async handleRunMessage(msg: RunWebviewToHost): Promise<void> {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
@@ -631,6 +817,15 @@ export class EscurelRunsPanel extends LitElement {
       case 'open-thread':
         this.subTab = 'thread';
         return;
+      case 'open-page':
+        this.dispatchEvent(
+          new CustomEvent<{ pageId: string }>('escurel-open-page', {
+            detail: { pageId: msg.pageId },
+            bubbles: true,
+            composed: true,
+          }),
+        );
+        return;
       case 'refresh':
         if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
         else await this.discoverRuns();
@@ -641,6 +836,57 @@ export class EscurelRunsPanel extends LitElement {
       case 'copy-trace-id':
         await navigator.clipboard?.writeText(msg.traceId).catch(() => undefined);
         return;
+      case 'steer': {
+        const runId = this.runView?.runId ?? this.runIdInput.trim();
+        if (!runId) return;
+        const outcome = await this.dispatchControl({ action: 'inject', runId, text: msg.text });
+        const reply = steerReply(outcome);
+        this.steerReplyState = reply;
+        this.controlBanner = {
+          tone: reply.sent ? 'ok' : 'error',
+          text: reply.message,
+        };
+        return;
+      }
+      case 'run-control': {
+        const runId = msg.runId || this.runView?.runId || this.runIdInput.trim();
+        let req: RunControlInput | undefined;
+        if (msg.action === 'cancel' && runId) {
+          req = { action: 'cancel', runId };
+        } else if (msg.action === 'retry' && runId) {
+          req = { action: 'retry', runId };
+        } else if (msg.action === 'requeue') {
+          const eventId = this.rootEventId;
+          if (!eventId) {
+            this.controlBanner = {
+              tone: 'error',
+              text: 'Cannot requeue: root event ID is unavailable for this run.',
+            };
+            return;
+          }
+          req = { action: 'requeue', eventId };
+        }
+        if (!req) return;
+        const outcome = await this.dispatchControl(req);
+        if (outcome.kind === 'refused') {
+          this.controlBanner = { tone: 'error', text: outcome.message };
+        } else if (outcome.kind === 'result') {
+          this.controlBanner = {
+            tone: outcome.result.outcome === 'refused' ? 'error' : 'ok',
+            text: describeOutcome(outcome.result),
+            ...(outcome.result.newRunId ? { newRunId: outcome.result.newRunId } : {}),
+          };
+          if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
+        } else if (outcome.kind === 'timeout') {
+          this.controlBanner = {
+            tone: 'warn',
+            text: outcome.lookupFailed
+              ? 'Request sent, but the answer could not be read.'
+              : 'Request sent. The runner acts on it as it polls.',
+          };
+        }
+        return;
+      }
       default:
         return;
     }
@@ -649,6 +895,8 @@ export class EscurelRunsPanel extends LitElement {
   override render() {
     const showEmpty = !this.loading && !this.runView && this.discovered;
     const hasThread = Boolean(this.threadView && this.threadLayout && this.threadFocus);
+    const summary = summarizeOnlineRuntimes(this.runtimes);
+    const hasOnline = summary.onlineCount > 0;
     return html`
       <header class="runs-header">
         <span class="title">Runs ${this.runIdInput ? `· ${this.runIdInput}` : ''}</span>
@@ -690,6 +938,58 @@ export class EscurelRunsPanel extends LitElement {
           Thread Graph
         </button>
       </header>
+      <section class="runner-bar" aria-label="Runner status bar">
+        <span class=${`badge ${hasOnline ? 'ok' : 'warn'}`}>
+          ${hasOnline
+            ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online (${summary.liveRuns}/${summary.maxConcurrent || '∞'} active)`
+            : 'No runner online'}
+        </span>
+        ${summary.onlineRunners.map(
+          (r) => html`<span class="muted">${r.runner_id}</span>`,
+        )}
+        ${summary.harnesses.map(
+          (h) => html`<span class="badge accent">${h.name}</span>`,
+        )}
+        <span class="spacer"></span>
+        ${hasOnline
+          ? nothing
+          : html`<button
+              type="button"
+              data-action="start-runner"
+              @click=${() =>
+                this.dispatchEvent(
+                  new CustomEvent('escurel-start-runner', { bubbles: true, composed: true }),
+                )}
+            >
+              Start Local Runner
+            </button>`}
+        <button
+          type="button"
+          class="primary"
+          data-action="trigger-run"
+          @click=${() => {
+            this.triggerOpen = true;
+          }}
+        >
+          + Trigger Run
+        </button>
+        <button
+          type="button"
+          data-action="pause-runner"
+          ?disabled=${this.runnerActionPending}
+          @click=${() => void this.runTenantControl('pause')}
+        >
+          Pause Runner
+        </button>
+        <button
+          type="button"
+          data-action="resume-runner"
+          ?disabled=${this.runnerActionPending}
+          @click=${() => void this.runTenantControl('resume')}
+        >
+          Resume Runner
+        </button>
+      </section>
       ${this.recentRuns.length
         ? html`<nav class="recent-runs" aria-label="Recent runs">
             <span class="recent-label">Recent:</span>
@@ -706,6 +1006,20 @@ export class EscurelRunsPanel extends LitElement {
           </nav>`
         : nothing}
       <main class="runs-body">
+        ${this.controlBanner
+          ? html`<div class=${`control-banner ${this.controlBanner.tone}`} role="status">
+              <span>${this.controlBanner.text}</span>
+              ${this.controlBanner.newRunId
+                ? html`<button
+                    type="button"
+                    class="link-btn"
+                    @click=${() => void this.loadRun(this.controlBanner!.newRunId!)}
+                  >
+                    Open ${this.controlBanner.newRunId} →
+                  </button>`
+                : nothing}
+            </div>`
+          : nothing}
         ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
         ${this.loading ? html`<div class="muted">Loading run ${this.runIdInput}…</div>` : nothing}
         ${showEmpty
@@ -717,6 +1031,7 @@ export class EscurelRunsPanel extends LitElement {
               ? html`<escurel-run-detail
                   .view=${this.runView}
                   .transcript=${this.transcript}
+                  .steerReply=${this.steerReplyState}
                   @escurel-message=${(e: CustomEvent<RunWebviewToHost>) =>
                     void this.handleRunMessage(e.detail)}
                 ></escurel-run-detail>`
@@ -731,6 +1046,23 @@ export class EscurelRunsPanel extends LitElement {
                   No lineage graph available for this run yet.
                 </div>`}
       </main>
+      <escurel-trigger-dialog
+        .open=${this.triggerOpen}
+        .transport=${this.transport}
+        .skill=${this.runView?.skill ?? this.skills[0]?.id ?? ''}
+        .skills=${this.skills}
+        .runtimes=${this.runtimes}
+        @escurel-close=${() => {
+          this.triggerOpen = false;
+        }}
+        @escurel-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
+          this.controlBanner = {
+            tone: 'ok',
+            text: `Queued event ${e.detail.eventId}.`,
+            ...(e.detail.runId ? { newRunId: e.detail.runId } : {}),
+          };
+        }}
+      ></escurel-trigger-dialog>
     `;
   }
 }

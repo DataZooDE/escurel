@@ -19,12 +19,15 @@ export * from './components/chat/chat';
 export * from './components/inspector/inspector-shell';
 export * from './components/runs-panel/runs-panel';
 export * from './components/chat-panel/chat-panel';
+export * from './components/inbox-panel/inbox-panel';
+export * from './components/shared/trigger-dialog';
 
 import { TauriTransport } from './transport/tauri';
 import type { EscurelKnowledgeExplorer } from './components/knowledge-explorer/knowledge-explorer';
 import type { EscurelInspectorShell, InspectorTab } from './components/inspector/inspector-shell';
 import type { EscurelRunsPanel } from './components/runs-panel/runs-panel';
 import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
+import type { EscurelInboxPanel } from './components/inbox-panel/inbox-panel';
 
 export function createTauriTransport(workspace: string): TauriTransport {
   return new TauriTransport({ workspace });
@@ -71,6 +74,16 @@ export function mountEscurelChat(
   const el = document.createElement('escurel-chat-panel') as EscurelChatPanel;
   if (options.channel) el.channel = options.channel;
   if (options.channels) el.channels = options.channels;
+  el.transport = new TauriTransport({ workspace: options.workspace });
+  container.replaceChildren(el);
+  return el;
+}
+
+export function mountEscurelInbox(
+  container: HTMLElement,
+  options: { workspace: string },
+): EscurelInboxPanel {
+  const el = document.createElement('escurel-inbox-panel') as EscurelInboxPanel;
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

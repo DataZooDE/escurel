@@ -63,6 +63,7 @@ import { FocusMode } from './focus/focusMode';
 import { registerFocusSuggestion } from './focus/registerSuggestion';
 import { OverviewController } from './overview/controller';
 import { InspectorController } from './inspector/controller';
+import { InboxPanelController } from './inbox/controller';
 import { createContributions, createExtensionApi } from './api';
 import { registerHelperCredential } from './api/helperHost';
 import type { EscurelExtensionApi } from './api/types';
@@ -126,6 +127,7 @@ export function activate(
   context.subscriptions.push(services);
   const overview = OverviewController.register(context, services, focus, contributions);
   InspectorController.register(context, services);
+  InboxPanelController.register(context, services);
   registerStartInTerminal(context, services);
   registerImportEvolveProblem(context, services);
   registerPrepareEvolveTrainingSource(context, services);
