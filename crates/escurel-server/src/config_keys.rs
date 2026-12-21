@@ -882,6 +882,18 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "`…/v1` base of the OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, `alibaba`, `openai-compatible`); https, or plain http to literal loopback (`127.0.0.1` / `[::1]`) only",
     },
     ConfigKey {
+        name: "ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE",
+        component: "Server",
+        default: "—",
+        doc: "file holding the Gemini embeddings API key; takes precedence over `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY` and falls back to `[embedding] api_key_file` in `ESCUREL_CONFIG` when unset. Must live outside synced workspace folders",
+    },
+    ConfigKey {
+        name: "ESCUREL_EMBEDDING_API_KEY_FILE",
+        component: "Server",
+        default: "—",
+        doc: "diagnostic error label (not read directly from env) reported when `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE`, `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`, or `[embedding] api_key_file` points inside a synced workspace folder",
+    },
+    ConfigKey {
         name: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
         component: "Server",
         default: "— (required for alibaba/openai-compatible; optional precedence override for openai/openrouter)",
@@ -2128,6 +2140,30 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         component: "Cli",
         default: "—",
         doc: "target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`)",
+    },
+    ConfigKey {
+        name: "ESCUREL_WORKSPACE_ROOT",
+        component: "Cli",
+        default: "~/Escurel (%USERPROFILE%\\Escurel on Windows)",
+        doc: "overrides the default visible root folder for local workspaces (`<root>/<workspace>`); leading `~` is expanded",
+    },
+    ConfigKey {
+        name: "ESCUREL_DEFAULT_SYNC_DIR",
+        component: "Cli",
+        default: "—",
+        doc: "set to `0` to skip configuring the default visible sync folder (`~/Escurel/<workspace>`, or `$ESCUREL_WORKSPACE_ROOT/<workspace>`) when no explicit sync dir is given",
+    },
+    ConfigKey {
+        name: "ESCUREL_DESKTOP_BIN",
+        component: "Cli",
+        default: "—",
+        doc: "explicit path to the `escurel-desktop` binary launched by `escurel mcp` when auto-starting the local tray app (when unset, searches next to `escurel` and standard OS install paths)",
+    },
+    ConfigKey {
+        name: "ESCUREL_NO_TRAY",
+        component: "Cli",
+        default: "—",
+        doc: "set to `1` to prevent `escurel mcp` from auto-launching the `escurel-desktop` tray app for local workspaces",
     },
     ConfigKey {
         name: "ESCUREL_SERVER_BIN",
