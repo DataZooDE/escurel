@@ -1,7 +1,11 @@
 //! Advisory single-instance `server.lock` acquire and probe helpers.
+//!
+//! OS locking is held on a sibling `<path>.guard` file so `<path>` itself
+//! remains freely readable on Windows, where `File::try_lock()` enforces
+//! mandatory locking over the entire locked file (`ERROR_LOCK_VIOLATION`).
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,15 +58,20 @@ pub enum LockError {
 }
 
 /// Cross-platform single-instance advisory lock on `<data_dir>/server.lock`.
+///
+/// The OS lock handle lives on `<path>.guard` while `<path>` stores the
+/// human- and machine-readable JSON metadata without mandatory-lock blocking
+/// on Windows.
 #[derive(Debug)]
 pub struct LocalInstanceLock {
-    file: File,
+    guard_file: File,
     path: PathBuf,
     info: ServerLockInfo,
 }
 
 impl LocalInstanceLock {
-    /// Acquire an exclusive advisory OS lock on `path` and write initial metadata.
+    /// Acquire an exclusive advisory OS lock on `<path>.guard` and write
+    /// initial metadata to `path`.
     /// Fails with [`LockError::Held`] if another process already holds the lock.
     pub fn acquire(path: &Path, url: &str, workspaces: &[String]) -> Result<Self, LockError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -71,21 +80,16 @@ impl LocalInstanceLock {
                 source,
             })?;
         }
-        // Open WITHOUT `.truncate(true)` so a losing contender never wipes the
-        // active owner's lock metadata before `try_lock()` fails.
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(path).map_err(|source| LockError::Io {
-            path: path.to_path_buf(),
+        let guard_path = lock_guard_path(path);
+        // Hold the OS lock on a sibling `.guard` file rather than `path` so
+        // readers (`inspect_lock`, contending `acquire`, desktop UI) can read
+        // `server.lock` on Windows without hitting `ERROR_LOCK_VIOLATION` (33).
+        let guard_file = open_guard_file(&guard_path, true).map_err(|source| LockError::Io {
+            path: guard_path.clone(),
             source,
         })?;
 
-        match file.try_lock() {
+        match guard_file.try_lock() {
             Ok(()) => {
                 let info = ServerLockInfo {
                     pid: std::process::id(),
@@ -93,19 +97,21 @@ impl LocalInstanceLock {
                     workspaces: workspaces.to_vec(),
                     started_at: utc_rfc3339_now(),
                 };
-                write_lock_info(&mut file, &info).map_err(|source| LockError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
+                if let Err(source) = write_lock_info(path, &info) {
+                    let _ = guard_file.unlock();
+                    return Err(LockError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
                 Ok(Self {
-                    file,
+                    guard_file,
                     path: path.to_path_buf(),
                     info,
                 })
             }
             Err(TryLockError::WouldBlock) => {
-                let mut raw = String::new();
-                let _ = file.read_to_string(&mut raw);
+                let raw = std::fs::read_to_string(path).unwrap_or_default();
                 let detail = match serde_json::from_str::<ServerLockInfo>(&raw) {
                     Ok(holder) => format!(
                         "another escurel process holds {} (pid={}, url={}, workspaces={:?}); wait for it or run `escurel down` / `escurel status`",
@@ -125,7 +131,7 @@ impl LocalInstanceLock {
                 })
             }
             Err(TryLockError::Error(source)) => Err(LockError::Io {
-                path: path.to_path_buf(),
+                path: guard_path,
                 source,
             }),
         }
@@ -146,11 +152,14 @@ impl LocalInstanceLock {
     /// Update the `url` recorded in `server.lock` once the TCP listener binds
     /// (so ephemeral `:0` ports are published accurately).
     pub fn update_url(&mut self, url: &str) -> Result<(), LockError> {
-        self.info.url = url.to_owned();
-        write_lock_info(&mut self.file, &self.info).map_err(|source| LockError::Io {
+        let mut info = self.info.clone();
+        info.url = url.to_owned();
+        write_lock_info(&self.path, &info).map_err(|source| LockError::Io {
             path: self.path.clone(),
             source,
-        })
+        })?;
+        self.info = info;
+        Ok(())
     }
 }
 
@@ -158,11 +167,12 @@ const STOPPED_LOCK_BODY: &str = "{\n  \"state\": \"stopped\"\n}\n";
 
 impl Drop for LocalInstanceLock {
     fn drop(&mut self) {
-        // Overwrite with a clean-stopped sentinel while STILL holding the
-        // exclusive flock so `inspect_lock` reports `NotRunning` (not `Stale`)
-        // without unlinking the inode (which would open an acquire race).
-        let _ = write_stopped_sentinel(&mut self.file);
-        let _ = self.file.unlock();
+        // Overwrite `server.lock` with a clean-stopped sentinel while STILL
+        // holding the exclusive OS lock on `<path>.guard` so `inspect_lock`
+        // reports `NotRunning` (not `Stale`) without unlinking the guard file
+        // (which would open an acquire race).
+        let _ = write_stopped_sentinel(&self.path);
+        let _ = self.guard_file.unlock();
     }
 }
 
@@ -172,63 +182,140 @@ pub fn inspect_lock(data_dir: &Path) -> Result<LockState, LockError> {
     if !lock_path.exists() {
         return Ok(LockState::NotRunning);
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|source| LockError::Io {
-            path: lock_path.clone(),
-            source,
-        })?;
-    match file.try_lock() {
-        Ok(()) => {
-            let mut raw = String::new();
-            let _ = file.read_to_string(&mut raw);
-            let _ = file.unlock();
-            if is_stopped_sentinel(&raw) {
-                Ok(LockState::NotRunning)
-            } else {
-                Ok(LockState::Stale)
+
+    let guard_path = lock_guard_path(&lock_path);
+    match open_guard_file(&guard_path, false) {
+        Ok(guard_file) => match guard_file.try_lock() {
+            Ok(()) => {
+                let _ = guard_file.unlock();
+                inspect_unlocked_metadata(&lock_path)
             }
-        }
-        Err(TryLockError::WouldBlock) => {
-            let raw = std::fs::read_to_string(&lock_path).map_err(|source| LockError::Io {
-                path: lock_path.clone(),
+            Err(TryLockError::WouldBlock) => inspect_held_metadata(&lock_path),
+            Err(TryLockError::Error(source)) => Err(LockError::Io {
+                path: guard_path,
                 source,
-            })?;
-            if is_stopped_sentinel(&raw) {
-                // Holder has already written the clean-stopped sentinel and is
-                // in the middle of unlocking its advisory flock.
-                return Ok(LockState::NotRunning);
-            }
-            let info: ServerLockInfo =
-                serde_json::from_str(&raw).map_err(|source| LockError::Parse {
-                    path: lock_path,
-                    source,
-                })?;
-            Ok(LockState::Running(info))
+            }),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            inspect_legacy_lock_without_guard(&lock_path)
         }
-        Err(TryLockError::Error(source)) => Err(LockError::Io {
-            path: lock_path,
+        Err(source) => Err(LockError::Io {
+            path: guard_path,
             source,
         }),
     }
 }
 
-fn write_lock_info(file: &mut File, info: &ServerLockInfo) -> std::io::Result<()> {
-    let body = serde_json::to_string_pretty(info).map_err(std::io::Error::other)?;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(body.as_bytes())?;
-    file.write_all(b"\n")?;
+fn inspect_held_metadata(lock_path: &Path) -> Result<LockState, LockError> {
+    let raw = match std::fs::read_to_string(lock_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LockState::NotRunning);
+        }
+        Err(source) => {
+            return Err(LockError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if is_stopped_sentinel(&raw) {
+        // Holder has already written the clean-stopped sentinel and is in the
+        // middle of unlocking its exclusive OS lock.
+        return Ok(LockState::NotRunning);
+    }
+    let info: ServerLockInfo = serde_json::from_str(&raw).map_err(|source| LockError::Parse {
+        path: lock_path.to_path_buf(),
+        source,
+    })?;
+    Ok(LockState::Running(info))
+}
+
+fn inspect_unlocked_metadata(lock_path: &Path) -> Result<LockState, LockError> {
+    let raw = match std::fs::read_to_string(lock_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LockState::NotRunning);
+        }
+        Err(source) => {
+            return Err(LockError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if is_stopped_sentinel(&raw) {
+        Ok(LockState::NotRunning)
+    } else {
+        Ok(LockState::Stale)
+    }
+}
+
+/// Fallback when `<path>.guard` does not exist yet (either a legacy pre-upgrade
+/// `server.lock` or a simulated crash file created directly without `.guard`).
+fn inspect_legacy_lock_without_guard(lock_path: &Path) -> Result<LockState, LockError> {
+    #[cfg(unix)]
+    {
+        let file = open_guard_file(lock_path, false).map_err(|source| LockError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        })?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                inspect_unlocked_metadata(lock_path)
+            }
+            Err(TryLockError::WouldBlock) => inspect_held_metadata(lock_path),
+            Err(TryLockError::Error(source)) => Err(LockError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        inspect_unlocked_metadata(lock_path)
+    }
+}
+
+fn lock_guard_path(lock_path: &Path) -> PathBuf {
+    let mut guard = lock_path.as_os_str().to_os_string();
+    guard.push(".guard");
+    PathBuf::from(guard)
+}
+
+fn open_guard_file(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn write_metadata_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
     file.sync_all()
 }
 
-fn write_stopped_sentinel(file: &mut File) -> std::io::Result<()> {
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(STOPPED_LOCK_BODY.as_bytes())?;
-    file.sync_all()
+fn write_lock_info(path: &Path, info: &ServerLockInfo) -> std::io::Result<()> {
+    let mut body = serde_json::to_string_pretty(info).map_err(std::io::Error::other)?;
+    body.push('\n');
+    write_metadata_file(path, body.as_bytes())
+}
+
+fn write_stopped_sentinel(path: &Path) -> std::io::Result<()> {
+    write_metadata_file(path, STOPPED_LOCK_BODY.as_bytes())
 }
 
 fn is_stopped_sentinel(raw: &str) -> bool {
@@ -279,10 +366,26 @@ mod tests {
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
 
         let lock_path = server_lock_path(dir.path());
+        let guard_path = lock_guard_path(&lock_path);
         let mut lock =
             LocalInstanceLock::acquire(&lock_path, "http://127.0.0.1:0", &["personal".into()])
                 .unwrap();
         lock.update_url("http://127.0.0.1:41234").unwrap();
+
+        // Metadata file remains directly readable while the guard file holds the OS lock.
+        let raw = std::fs::read_to_string(&lock_path).unwrap();
+        let on_disk: ServerLockInfo = serde_json::from_str(&raw).unwrap();
+        assert_eq!(on_disk.pid, std::process::id());
+        assert_eq!(on_disk.url, "http://127.0.0.1:41234");
+        assert_eq!(on_disk.workspaces, vec!["personal"]);
+
+        let guard_probe = open_guard_file(&guard_path, false).unwrap();
+        assert!(
+            matches!(guard_probe.try_lock(), Err(TryLockError::WouldBlock)),
+            "expected {} to be exclusively locked",
+            guard_path.display()
+        );
+        drop(guard_probe);
 
         match inspect_lock(dir.path()).unwrap() {
             LockState::Running(info) => {
@@ -295,7 +398,19 @@ mod tests {
         }
 
         let err = LocalInstanceLock::acquire_maintenance(dir.path(), "restore", &[]).unwrap_err();
-        assert!(matches!(err, LockError::Held { .. }));
+        match err {
+            LockError::Held { detail, .. } => {
+                assert!(
+                    detail.contains(&std::process::id().to_string()),
+                    "Held detail should include holder PID: {detail}"
+                );
+                assert!(
+                    detail.contains("http://127.0.0.1:41234"),
+                    "Held detail should include holder URL: {detail}"
+                );
+            }
+            other => panic!("expected LockError::Held, got {other:?}"),
+        }
 
         drop(lock);
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
@@ -307,13 +422,49 @@ mod tests {
             workspaces: vec!["personal".into()],
             started_at: utc_rfc3339_now(),
         };
-        let mut crash_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        write_lock_info(&mut crash_file, &crash_info).unwrap();
-        drop(crash_file);
+        write_lock_info(&lock_path, &crash_info).unwrap();
+        assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::Stale);
+    }
+
+    #[test]
+    fn inspect_lock_without_guard_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = server_lock_path(dir.path());
+        assert!(!lock_guard_path(&lock_path).exists());
+
+        let crash_info = ServerLockInfo {
+            pid: 99_999,
+            url: "http://127.0.0.1:41234".into(),
+            workspaces: vec!["personal".into()],
+            started_at: utc_rfc3339_now(),
+        };
+        write_lock_info(&lock_path, &crash_info).unwrap();
+        assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::Stale);
+
+        write_stopped_sentinel(&lock_path).unwrap();
+        assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::NotRunning);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_lock_recognizes_legacy_unix_lock_without_guard() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock_path = server_lock_path(dir.path());
+        let info = ServerLockInfo {
+            pid: std::process::id(),
+            url: "http://127.0.0.1:45555".into(),
+            workspaces: vec!["personal".into()],
+            started_at: utc_rfc3339_now(),
+        };
+        write_lock_info(&lock_path, &info).unwrap();
+        let legacy_file = open_guard_file(&lock_path, false).unwrap();
+        legacy_file.try_lock().unwrap();
+
+        match inspect_lock(dir.path()).unwrap() {
+            LockState::Running(got) => assert_eq!(got, info),
+            other => panic!("expected Running for legacy unix lock, got {other:?}"),
+        }
+        let _ = legacy_file.unlock();
         assert_eq!(inspect_lock(dir.path()).unwrap(), LockState::Stale);
     }
 }
