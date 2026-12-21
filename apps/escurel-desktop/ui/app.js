@@ -24,6 +24,29 @@
 
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
 
+  const PERSONAL_PROFILE_TOOL_NAMES = Object.freeze([
+    "list_skills",
+    "list_instances",
+    "search",
+    "resolve",
+    "expand",
+    "neighbours",
+    "update_page",
+    "delete_page",
+    "ingest_upload",
+    "provenance_ancestry",
+  ]);
+  const KNOWLEDGE_PROFILE_TOOL_NAMES = Object.freeze([
+    ...PERSONAL_PROFILE_TOOL_NAMES,
+    "fetch_blob",
+    "validate",
+    "capture_event",
+    "list_events",
+    "query_instance",
+  ]);
+  const PERSONAL_PROFILE_TOOL_SET = new Set(PERSONAL_PROFILE_TOOL_NAMES);
+  const KNOWLEDGE_PROFILE_TOOL_SET = new Set(KNOWLEDGE_PROFILE_TOOL_NAMES);
+
   const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector", "runtime"]);
 
   const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
@@ -183,6 +206,7 @@
     runtimeError: null,
     runtimeLoading: false,
     runtimeToolsFilter: "",
+    runtimeToolsProfile: "personal",
     runtimeLogs: { server: null, runner: null },
     runtimeLogLoading: { server: false, runner: false },
     runtimeLogErrors: { server: null, runner: null },
@@ -2130,10 +2154,14 @@
           : viewId === "chat"
             ? "escurel-chat-panel"
             : "escurel-inspector-shell";
+    const defaultToolProfile =
+      viewId === "inspector" ? (isRemoteTargetActive(snap) ? "all" : "personal") : undefined;
     const mountKey =
       viewId === "runs"
         ? `${targetId}::${wsName}::${state.runsInitialRunId}`
-        : `${targetId}::${wsName}`;
+        : viewId === "inspector"
+          ? `${targetId}::${wsName}::${defaultToolProfile}`
+          : `${targetId}::${wsName}`;
     const mountedKeyField = `${viewId}MountedKey`;
     const tokenField = `${viewId}MountToken`;
 
@@ -2197,9 +2225,13 @@
           }
         } else {
           if (hasRealTauri && typeof mod.mountEscurelInspector === "function") {
-            el = mod.mountEscurelInspector(mountEl, { workspace: wsName });
+            el = mod.mountEscurelInspector(mountEl, {
+              workspace: wsName,
+              defaultToolProfile,
+            });
           } else {
             el = document.createElement("escurel-inspector-shell");
+            el.defaultToolProfile = defaultToolProfile;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
@@ -2975,23 +3007,50 @@
     if (!tbody || !countEl) return;
     tbody.replaceChildren();
     const allTools = Array.isArray(details?.mcp_tools) ? details.mcp_tools : [];
+    const personalTools = allTools.filter((t) => PERSONAL_PROFILE_TOOL_SET.has(String(t?.name || "")));
+    const knowledgeTools = allTools.filter((t) => KNOWLEDGE_PROFILE_TOOL_SET.has(String(t?.name || "")));
+    const profile = state.runtimeToolsProfile || "personal";
+
+    for (const btn of document.querySelectorAll("[data-rt-tool-profile]")) {
+      const p = btn.dataset.rtToolProfile;
+      const active = p === profile;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      if (p === "personal") {
+        btn.textContent = `Personal (${allTools.length ? personalTools.length : PERSONAL_PROFILE_TOOL_NAMES.length})`;
+      } else if (p === "knowledge") {
+        btn.textContent = `Knowledge (${allTools.length ? knowledgeTools.length : KNOWLEDGE_PROFILE_TOOL_NAMES.length})`;
+      } else if (p === "all") {
+        btn.textContent = `All (${allTools.length})`;
+      }
+    }
+
+    const profiledTools =
+      profile === "personal"
+        ? personalTools
+        : profile === "knowledge"
+          ? knowledgeTools
+          : allTools;
     const q = state.runtimeToolsFilter.trim().toLowerCase();
     const tools = q
-      ? allTools.filter((t) => {
+      ? profiledTools.filter((t) => {
           const name = String(t?.name || "").toLowerCase();
           const desc = String(t?.description || "").toLowerCase();
           const scope = String(t?._meta?.scope || t?.scope || t?.role || "").toLowerCase();
           return name.includes(q) || desc.includes(q) || scope.includes(q);
         })
-      : allTools;
+      : profiledTools;
 
-    countEl.textContent = q
-      ? `${tools.length} of ${allTools.length} tools`
-      : `${allTools.length} tool${allTools.length === 1 ? "" : "s"}`;
+    countEl.textContent =
+      q || profile !== "all"
+        ? `${tools.length} of ${allTools.length} tools`
+        : `${allTools.length} tool${allTools.length === 1 ? "" : "s"}`;
 
     if (!tools.length) {
       const msg = allTools.length
-        ? `No tools matching "${state.runtimeToolsFilter}".`
+        ? q
+          ? `No ${profile === "all" ? "" : `${profile} `}tools matching "${state.runtimeToolsFilter}".`
+          : `No tools in the ${profile} profile reported by the server.`
         : details?.processes?.[0]?.running
           ? "No MCP tools reported by the server."
           : "Start the local daemon to inspect live MCP tools.";
@@ -3550,6 +3609,14 @@
         syncRuntimeLogPolling();
         if (nextTab === "server-log") void loadRuntimeLog("server");
         if (nextTab === "runner-log") void loadRuntimeLog("runner");
+      });
+    }
+    for (const btn of document.querySelectorAll("[data-rt-tool-profile]")) {
+      btn.addEventListener("click", () => {
+        const nextProfile = btn.dataset.rtToolProfile;
+        if (!nextProfile) return;
+        state.runtimeToolsProfile = nextProfile;
+        renderRuntimeToolsTable(state.runtimeDetails);
       });
     }
     $("rt-tools-search")?.addEventListener("input", (e) => {
