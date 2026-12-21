@@ -580,8 +580,8 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 100 }}
     wait_for_search_absent(&http, &mcp_url, token_value, "Zertifizierung ISO27001").await;
     wait_for_search_absent(&http, &mcp_url, token_value, "Sonderrabatt").await;
 
-    // Verify archived husk exists in OS-local lane store (`archived: true`).
-    let instances_dir = data_dir.join("workspaces/personal/tenants/personal/markdown/instances");
+    // Verify archived husk exists in the direct canonical lane store (`archived: true`).
+    let instances_dir = sync_dir.join("markdown/instances");
     let mut found_archived_note = false;
     let mut found_archived_doc = false;
     for entry in collect_all_rel_paths(&instances_dir) {
