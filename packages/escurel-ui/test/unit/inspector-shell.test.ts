@@ -20,4 +20,16 @@ describe('Phase 2 components strict CSP & responsive layout hygiene', () => {
       expect(src).toContain('@container');
     });
   }
+
+  for (const rel of [
+    'src/components/run/run-detail.ts',
+    'src/components/thread/thread-canvas.ts',
+  ]) {
+    it(`${rel} uses CSSOM cspStyle() directive instead of inline style= bindings`, () => {
+      const src = readFileSync(resolve(rel), 'utf8');
+      expect(src).not.toMatch(/\bstyle\s*=\s*["'{`$]/);
+      expect(src).not.toContain('styleMap');
+      expect(src).toContain('cspStyle(');
+    });
+  }
 });

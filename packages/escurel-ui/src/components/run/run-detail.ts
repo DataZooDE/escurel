@@ -8,6 +8,7 @@ import {
 } from '../../shared/runWording';
 import { pageSlug } from '../../shared/pageId';
 import { checkIcon, crossIcon, syncIcon, warnIcon } from '../shared/icons';
+import { cspStyle } from '../shared/csp-style';
 import { displayStepStatus, runHeading } from '../../shared/runTitle';
 import { LitElement, css, html, nothing } from 'lit';
 import type { PropertyValues, TemplateResult } from 'lit';
@@ -675,7 +676,7 @@ export class EscurelRunDetail extends LitElement {
     return html`<div class="trace-axis" aria-hidden="true">
       ${axis.ticks.map(
         (t, i) =>
-          html`<span class="tick ${i === 0 ? 'first' : ''}" style="left:${t.percent}%"
+          html`<span class="tick ${i === 0 ? 'first' : ''}" ${cspStyle({ left: `${t.percent}%` })}
             >${t.label}</span
           >`,
       )}
@@ -1050,7 +1051,7 @@ export class EscurelRunDetail extends LitElement {
                       <span class="call-duration">${row.duration}</span>
                       ${row.offset ? html`<span class="call-offset">${row.offset}</span>` : nothing}
                       <span class="call-bar" aria-hidden="true"
-                        ><span style="left:${row.leftPercent}%;width:${row.widthPercent}%"></span
+                        ><span ${cspStyle({ left: `${row.leftPercent}%`, width: `${row.widthPercent}%` })}></span
                       ></span>
                     </summary>
                     <div class="call-sizes">${row.sizes}</div>

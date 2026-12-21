@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 const litAlias = {
   lit: resolve('node_modules/lit'),
   'lit/decorators.js': resolve('node_modules/lit/decorators.js'),
+  'lit/directive.js': resolve('node_modules/lit/directive.js'),
   'lit/directives/unsafe-html.js': resolve('node_modules/lit/directives/unsafe-html.js'),
   'lit/directives/style-map.js': resolve('node_modules/lit/directives/style-map.js'),
   'lit/directives/class-map.js': resolve('node_modules/lit/directives/class-map.js'),

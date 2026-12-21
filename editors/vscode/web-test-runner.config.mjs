@@ -9,6 +9,7 @@ const singleLitPlugin = {
   resolveImport({ source }) {
     if (source === 'lit') return '/node_modules/lit/index.js';
     if (source === 'lit/decorators.js') return '/node_modules/lit/decorators.js';
+    if (source === 'lit/directive.js') return '/node_modules/lit/directive.js';
     if (source.startsWith('lit/directives/')) return `/node_modules/${source}`;
     return undefined;
   },

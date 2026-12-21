@@ -1,4 +1,5 @@
 export * from './shared/icons';
+export * from './shared/csp-style';
 export * from './shared/confirm';
 export * from './shared/markdown-view';
 export * from './shared/augment-view';

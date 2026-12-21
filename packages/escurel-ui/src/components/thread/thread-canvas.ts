@@ -17,6 +17,7 @@ import { theme } from '../../theme/theme.css';
 import { fitToBounds, panToReveal, zoomAboutPoint } from './viewport';
 import { chipTone, chipWords } from '../../shared/chipWords';
 import { checkIcon, clockIcon, crossIcon, syncIcon } from '../shared/icons';
+import { cspStyle } from '../shared/csp-style';
 import {
   columnsOffRight,
   firstViewport,
@@ -1099,10 +1100,10 @@ export class EscurelThreadCanvas extends LitElement {
     if (!this.layout) return nothing;
     const m = scrollMetrics(this.viewport, this.layout.bounds, this.areaSize);
     const thumb = (axis: 'h' | 'v', t: { size: number; pos: number }) => {
-      const style =
+      const thumbStyle =
         axis === 'h'
-          ? `left: ${t.pos * 100}%; width: ${t.size * 100}%;`
-          : `top: ${t.pos * 100}%; height: ${t.size * 100}%;`;
+          ? { left: `${t.pos * 100}%`, width: `${t.size * 100}%` }
+          : { top: `${t.pos * 100}%`, height: `${t.size * 100}%` };
       return html`<div
         class="scroll-track ${axis}"
         aria-hidden="true"
@@ -1110,7 +1111,7 @@ export class EscurelThreadCanvas extends LitElement {
       >
         <div
           class="scroll-thumb ${axis}"
-          style=${style}
+          ${cspStyle(thumbStyle)}
           @pointerdown=${(e: PointerEvent) => this.startThumbDrag(e, axis)}
           @pointermove=${(e: PointerEvent) => this.moveThumbDrag(e)}
           @pointerup=${() => (this.thumbDrag = undefined)}
@@ -1218,7 +1219,12 @@ export class EscurelThreadCanvas extends LitElement {
         title=${tooltip}
         aria-expanded="${node.collapsible ? (isCollapsed ? 'false' : 'true') : nothing}"
         tabindex="${isFocused ? '0' : '-1'}"
-        style="left: ${layoutNode.x}px; top: ${layoutNode.y}px; width: ${layoutNode.width}px; height: ${layoutNode.height}px;"
+        ${cspStyle({
+          left: `${layoutNode.x}px`,
+          top: `${layoutNode.y}px`,
+          width: `${layoutNode.width}px`,
+          height: `${layoutNode.height}px`,
+        })}
         @click=${() => {
           this.selectNode(node.id);
           this.send({ type: 'select-node', nodeId: node.id });
@@ -1438,7 +1444,7 @@ export class EscurelThreadCanvas extends LitElement {
       <div class="main-split">
         <div
           class="canvas-area ${this.isPanning ? 'panning' : ''} ${lowZoom ? 'low-zoom' : ''}"
-          style="--zoom: ${this.viewport.zoom}"
+          ${cspStyle({ '--zoom': String(this.viewport.zoom) })}
           role="tree"
           aria-label="Thread execution tree"
           @pointerdown=${this.handlePointerDown}
@@ -1450,7 +1456,7 @@ export class EscurelThreadCanvas extends LitElement {
           <div class="header-pinned-strip">
             <div
               class="header-transformed-track"
-              style="transform: translateX(${this.viewport.x}px);"
+              ${cspStyle({ transform: `translateX(${this.viewport.x}px)` })}
             >
               ${this.layout.columnHeaders.map(
                 (col) =>
@@ -1461,7 +1467,7 @@ export class EscurelThreadCanvas extends LitElement {
                     role="heading"
                     aria-level="2"
                     aria-label=${col.label}
-                    style="left: ${col.x * this.viewport.zoom}px;"
+                    ${cspStyle({ left: `${col.x * this.viewport.zoom}px` })}
                   >
                     ${lowZoom ? col.label.split('·')[0]!.trim() : col.label}
                   </div>`,
@@ -1471,7 +1477,9 @@ export class EscurelThreadCanvas extends LitElement {
 
           <div
             class="transformed-viewport"
-            style="transform: translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom});"
+            ${cspStyle({
+              transform: `translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom})`,
+            })}
           >
             <svg
               class="wires-layer"
@@ -1524,12 +1532,12 @@ export class EscurelThreadCanvas extends LitElement {
                   <div
                     class="lane-divider"
                     aria-hidden="true"
-                    style="top: ${lane.y - 6}px; width: ${this.layout!.bounds.width}px;"
+                    ${cspStyle({ top: `${lane.y - 6}px`, width: `${this.layout!.bounds.width}px` })}
                   ></div>
                   <div
                     class="lane-caption"
                     aria-hidden="true"
-                    style="top: ${lane.y - 24}px; left: ${MARGIN}px;"
+                    ${cspStyle({ top: `${lane.y - 24}px`, left: `${MARGIN}px` })}
                   >
                     follow-up${lane.title ? html` · ${lane.title}` : nothing}
                   </div>
