@@ -36,6 +36,16 @@ const EXPECTED_RESOURCES: &[(&str, &str, &str)] = &[
         "Escurel Draft Review",
         "escurel-review-preview",
     ),
+    (
+        "ui://escurel/inspector.html",
+        "Escurel Inspector",
+        "escurel-inspector-shell",
+    ),
+    (
+        "ui://escurel/run.html",
+        "Escurel Run View",
+        "escurel-runs-panel",
+    ),
 ];
 
 const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
@@ -46,6 +56,15 @@ const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
     ("update_page", "ui://escurel/review.html"),
     ("get_draft", "ui://escurel/review.html"),
     ("list_drafts", "ui://escurel/review.html"),
+    ("list_runtimes", "ui://escurel/inspector.html"),
+    ("validate_bindings", "ui://escurel/inspector.html"),
+    ("validate_endpoints", "ui://escurel/inspector.html"),
+    ("list_credentials", "ui://escurel/inspector.html"),
+    ("list_endpoints", "ui://escurel/inspector.html"),
+    ("admin_webhook_deliveries", "ui://escurel/inspector.html"),
+    ("get_run_tool_calls", "ui://escurel/run.html"),
+    ("list_lineage", "ui://escurel/run.html"),
+    ("list_events", "ui://escurel/run.html"),
 ];
 
 async fn post_mcp_raw(url: &str, token: Option<&str>, body: Value) -> (reqwest::StatusCode, Value) {
@@ -146,7 +165,8 @@ async fn resources_list_and_read_return_self_contained_mcp_app_bundles() {
     assert_eq!(
         resources.len(),
         EXPECTED_RESOURCES.len(),
-        "expected exactly 4 UI resources: {list}"
+        "expected exactly {} UI resources: {list}",
+        EXPECTED_RESOURCES.len()
     );
 
     for (uri, name, element) in EXPECTED_RESOURCES {
@@ -203,6 +223,12 @@ async fn resources_list_and_read_return_self_contained_mcp_app_bundles() {
             html.contains(element),
             "{uri} HTML must contain mounted custom element `{element}`"
         );
+        if *uri == "ui://escurel/run.html" {
+            assert!(
+                html.contains("escurel-run-detail"),
+                "{uri} HTML must contain `escurel-run-detail`"
+            );
+        }
     }
 
     // Unknown URI -> -32002 (Resource not found)

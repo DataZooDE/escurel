@@ -15,6 +15,8 @@ pub(super) const EXPLORER_URI: &str = "ui://escurel/explorer.html";
 pub(super) const PAGE_URI: &str = "ui://escurel/page.html";
 pub(super) const SKILL_URI: &str = "ui://escurel/skill.html";
 pub(super) const REVIEW_URI: &str = "ui://escurel/review.html";
+pub(super) const INSPECTOR_URI: &str = "ui://escurel/inspector.html";
+pub(super) const RUN_URI: &str = "ui://escurel/run.html";
 
 /// JSON-RPC / MCP error code for "Resource not found".
 const RESOURCE_NOT_FOUND_CODE: i32 = -32002;
@@ -51,6 +53,18 @@ const UI_RESOURCES: &[UiResource] = &[
         description: "Review, approve, or discard proposed page drafts.",
         html: include_str!("../../../../packages/escurel-ui/dist/mcp-apps/review.html"),
     },
+    UiResource {
+        uri: INSPECTOR_URI,
+        name: "Escurel Inspector",
+        description: "Inspect runtimes, bindings, credentials, endpoints, and webhooks.",
+        html: include_str!("../../../../packages/escurel-ui/dist/mcp-apps/inspector.html"),
+    },
+    UiResource {
+        uri: RUN_URI,
+        name: "Escurel Run View",
+        description: "Inspect run tool calls, lineage, and events.",
+        html: include_str!("../../../../packages/escurel-ui/dist/mcp-apps/run.html"),
+    },
 ];
 
 /// Return the MCP Apps `ui://` resource URI associated with a tool, if any.
@@ -59,6 +73,13 @@ pub(super) fn tool_ui_resource_uri(tool_name: &str) -> Option<&'static str> {
         "expand" => PAGE_URI,
         "search" | "list_skills" | "list_instances" => EXPLORER_URI,
         "update_page" | "get_draft" | "list_drafts" => REVIEW_URI,
+        "list_runtimes"
+        | "validate_bindings"
+        | "validate_endpoints"
+        | "list_credentials"
+        | "list_endpoints"
+        | "admin_webhook_deliveries" => INSPECTOR_URI,
+        "get_run_tool_calls" | "list_lineage" | "list_events" => RUN_URI,
         _ => return None,
     })
 }
