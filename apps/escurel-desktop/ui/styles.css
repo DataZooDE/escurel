@@ -3179,10 +3179,31 @@ code {
 
 .runtime-tools-header {
   flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.runtime-tools-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.runtime-profile-segmented {
+  padding: 2px;
+  flex-shrink: 0;
+}
+
+.runtime-profile-segmented .seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .runtime-search-wrap {
-  width: min(300px, 100%);
+  width: min(260px, 100%);
 }
 
 .runtime-search-input {

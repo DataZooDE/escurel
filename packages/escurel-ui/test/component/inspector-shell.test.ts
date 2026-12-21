@@ -205,6 +205,145 @@ describe('<escurel-inspector-shell>', () => {
     expect(el.shadowRoot?.textContent ?? '').to.include('evt:supplier-risk-audit-01');
     expect(el.shadowRoot?.textContent ?? '').to.include('503');
   });
+
+  it('filters Tools tab across Personal (10), Knowledge (15), and All (<N>) profiles', async () => {
+    const fullDescriptors: ToolDescriptor[] = [
+      { name: 'list_skills', scope: 'agent', description: 'List skills' },
+      { name: 'list_instances', scope: 'agent', description: 'List instances' },
+      { name: 'search', scope: 'agent', description: 'Search KB' },
+      { name: 'resolve', scope: 'agent', description: 'Resolve wikilink' },
+      { name: 'expand', scope: 'agent', description: 'Expand page' },
+      { name: 'neighbours', scope: 'agent', description: 'Page neighbours' },
+      { name: 'update_page', scope: 'agent', description: 'Update page' },
+      { name: 'delete_page', scope: 'agent', description: 'Delete page' },
+      { name: 'ingest_upload', scope: 'agent', description: 'Ingest upload' },
+      { name: 'provenance_ancestry', scope: 'agent', description: 'Provenance ancestry' },
+      { name: 'fetch_blob', scope: 'agent', description: 'Fetch blob' },
+      { name: 'validate', scope: 'agent', description: 'Validate page' },
+      { name: 'capture_event', scope: 'agent', description: 'Capture event' },
+      { name: 'list_events', scope: 'agent', description: 'List events' },
+      { name: 'query_instance', scope: 'agent', description: 'Query SQL view' },
+      { name: 'whoami', scope: 'agent', description: 'Caller identity' },
+      { name: 'usage_report', scope: 'admin', description: 'Admin usage report' },
+    ];
+    const base = makePhase2Transport('admin');
+    const transport: EscurelTransport = {
+      ...base,
+      listTools: async () => fullDescriptors.map((t) => t.name),
+      listToolDescriptors: async () => fullDescriptors,
+      getCapabilities: async () =>
+        deriveCapabilities(
+          { subject: 'joachim@datazoo.de', is_admin: true, tenant: 'datazoo' },
+          fullDescriptors.map((t) => t.name),
+        ),
+    };
+
+    const el = await fixture<EscurelInspectorShell>(html`<escurel-inspector-shell></escurel-inspector-shell>`);
+    el.activeTab = 'tools';
+    el.transport = transport;
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    const personalBtn = el.shadowRoot?.querySelector(
+      '[data-tool-profile="personal"]',
+    ) as HTMLButtonElement | null;
+    const knowledgeBtn = el.shadowRoot?.querySelector(
+      '[data-tool-profile="knowledge"]',
+    ) as HTMLButtonElement | null;
+    const allBtn = el.shadowRoot?.querySelector(
+      '[data-tool-profile="all"]',
+    ) as HTMLButtonElement | null;
+    expect(personalBtn).to.not.equal(null);
+    expect(knowledgeBtn).to.not.equal(null);
+    expect(allBtn).to.not.equal(null);
+    expect(personalBtn?.textContent?.trim()).to.equal('Personal (Claude/Codex · 10)');
+    expect(knowledgeBtn?.textContent?.trim()).to.equal('Knowledge (15)');
+    expect(allBtn?.textContent?.trim()).to.equal('All (17)');
+    // Default without defaultToolProfile is All
+    expect(allBtn?.getAttribute('aria-pressed')).to.equal('true');
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(17);
+
+    personalBtn!.click();
+    await el.updateComplete;
+    expect(personalBtn?.getAttribute('aria-pressed')).to.equal('true');
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(10);
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('fetch_blob');
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('usage_report');
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('Admin Scope Tools');
+
+    knowledgeBtn!.click();
+    await el.updateComplete;
+    expect(knowledgeBtn?.getAttribute('aria-pressed')).to.equal('true');
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(15);
+    expect(el.shadowRoot?.textContent ?? '').to.include('fetch_blob');
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('whoami');
+    expect(el.shadowRoot?.textContent ?? '').to.not.include('usage_report');
+
+    allBtn!.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(17);
+    expect(el.shadowRoot?.textContent ?? '').to.include('Admin Scope Tools');
+  });
+
+  it('respects defaultToolProfile="personal" and never clips anonymous · personal in header', async () => {
+    const fullDescriptors: ToolDescriptor[] = [
+      { name: 'list_skills', scope: 'agent' },
+      { name: 'list_instances', scope: 'agent' },
+      { name: 'search', scope: 'agent' },
+      { name: 'resolve', scope: 'agent' },
+      { name: 'expand', scope: 'agent' },
+      { name: 'neighbours', scope: 'agent' },
+      { name: 'update_page', scope: 'agent' },
+      { name: 'delete_page', scope: 'agent' },
+      { name: 'ingest_upload', scope: 'agent' },
+      { name: 'provenance_ancestry', scope: 'agent' },
+      { name: 'fetch_blob', scope: 'agent' },
+      { name: 'validate', scope: 'agent' },
+      { name: 'capture_event', scope: 'agent' },
+      { name: 'list_events', scope: 'agent' },
+      { name: 'query_instance', scope: 'agent' },
+      { name: 'usage_report', scope: 'admin' },
+    ];
+    const base = makePhase2Transport('solo');
+    const transport: EscurelTransport = {
+      ...base,
+      whoami: async () => ({ subject: 'anonymous', is_admin: false, tenant: 'personal' }),
+      listTools: async () => fullDescriptors.map((t) => t.name),
+      listToolDescriptors: async () => fullDescriptors,
+      getCapabilities: async () =>
+        deriveCapabilities(
+          { subject: 'anonymous', is_admin: false, tenant: 'personal' },
+          fullDescriptors.map((t) => t.name),
+        ),
+    };
+
+    const el = await fixture<EscurelInspectorShell>(
+      html`<escurel-inspector-shell></escurel-inspector-shell>`,
+    );
+    (el as EscurelInspectorShell & { defaultToolProfile?: string }).defaultToolProfile = 'personal';
+    el.activeTab = 'tools';
+    el.transport = transport;
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    expect(
+      el.shadowRoot?.querySelector('[data-tool-profile="personal"]')?.getAttribute('aria-pressed'),
+    ).to.equal('true');
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(10);
+
+    const header = el.shadowRoot?.querySelector('header.shell-header') as HTMLElement;
+    const meta = el.shadowRoot?.querySelector('.meta') as HTMLElement;
+    expect(meta.textContent?.replace(/\s+/g, ' ').trim()).to.equal('anonymous · personal');
+
+    for (const width of [960, 1100, 1280]) {
+      el.style.width = `${width}px`;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const headerRect = header.getBoundingClientRect();
+      const metaRect = meta.getBoundingClientRect();
+      expect(header.scrollWidth).to.be.at.most(header.clientWidth + 0.5);
+      expect(metaRect.right).to.be.at.most(headerRect.right - 8);
+    }
+  });
 });
 
 describe('<escurel-runs-panel>', () => {

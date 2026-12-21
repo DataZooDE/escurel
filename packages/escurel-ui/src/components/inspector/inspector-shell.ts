@@ -2,6 +2,10 @@ import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { parseMarkdown, type Inline } from '../../shared/markdown';
 import { hostOf, labelClaimsOtherSite } from '../../shared/links';
+import {
+  filterToolsByProfile,
+  type ToolProfileFilter,
+} from '../../shared/toolProfiles';
 import { renderMarkdown, markdownStyles } from '../shared/markdown-view';
 import { theme } from '../../theme/theme.css';
 import {
@@ -130,6 +134,9 @@ export class EscurelInspectorShell extends LitElement {
   @property({ type: String })
   initialQueryRef = 'sop-forecast';
 
+  @property({ type: String })
+  defaultToolProfile?: ToolProfileFilter;
+
   @state() private caps?: EscurelCapabilities;
   @state() private loading = false;
   @state() private error?: string;
@@ -139,6 +146,7 @@ export class EscurelInspectorShell extends LitElement {
 
   // Tools Catalogue
   @state() private tools: ToolDescriptor[] = [];
+  @state() private toolProfile: ToolProfileFilter = 'all';
 
   // Agents
   @state() private agents: Instance[] = [];
@@ -175,8 +183,13 @@ export class EscurelInspectorShell extends LitElement {
       :host {
         display: flex;
         flex-direction: column;
+        box-sizing: border-box;
+        width: 100%;
+        max-width: 100%;
+        min-width: 0;
         height: 100%;
         min-height: 0;
+        overflow: hidden;
         container-type: inline-size;
         background: var(--vscode-editor-background);
         color: var(--vscode-foreground);
@@ -184,21 +197,31 @@ export class EscurelInspectorShell extends LitElement {
         font-size: var(--vscode-font-size);
       }
 
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
       header.shell-header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        padding: 10px 14px;
+        gap: 8px 16px;
+        width: 100%;
+        min-width: 0;
+        padding: 10px 16px;
         background: var(--vscode-sideBar-background);
         border-bottom: 1px solid var(--escurel-border);
+        flex-shrink: 0;
       }
 
       .brand {
         display: flex;
         align-items: center;
         gap: 8px;
+        min-width: 0;
         font-weight: 600;
       }
 
@@ -206,17 +229,36 @@ export class EscurelInspectorShell extends LitElement {
         display: flex;
         align-items: center;
         gap: 6px;
+        min-width: 0;
+        max-width: 100%;
+        flex-shrink: 0;
         color: var(--escurel-muted);
         font-size: 0.9em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .meta-subject {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .meta-tenant {
+        flex-shrink: 0;
       }
 
       nav.tabs {
         display: flex;
         flex-wrap: wrap;
         gap: 4px;
-        padding: 6px 14px;
+        width: 100%;
+        min-width: 0;
+        padding: 6px 16px;
         background: var(--vscode-sideBar-background);
         border-bottom: 1px solid var(--escurel-border);
+        flex-shrink: 0;
       }
 
       button.tab {
@@ -274,9 +316,63 @@ export class EscurelInspectorShell extends LitElement {
 
       main.shell-body {
         flex: 1;
+        width: 100%;
+        min-width: 0;
         min-height: 0;
         overflow: auto;
-        padding: 14px;
+        padding: 14px 16px;
+      }
+
+      .tool-profile-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 12px;
+        margin-bottom: 12px;
+      }
+
+      .segmented {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 2px;
+        padding: 3px;
+        border-radius: 8px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background);
+      }
+
+      button.seg-btn {
+        appearance: none;
+        font: inherit;
+        font-size: 0.88em;
+        font-weight: 500;
+        line-height: 1.2;
+        padding: 5px 11px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--escurel-muted);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      button.seg-btn:hover {
+        color: var(--vscode-foreground);
+        background: var(--vscode-list-hoverBackground);
+      }
+
+      button.seg-btn[aria-pressed='true'] {
+        background: color-mix(in srgb, var(--vscode-charts-blue) 14%, var(--vscode-editor-background));
+        border-color: color-mix(in srgb, var(--vscode-charts-blue) 40%, var(--escurel-border));
+        color: var(--vscode-textLink-foreground);
+        font-weight: 600;
+      }
+
+      .tool-profile-hint {
+        color: var(--escurel-muted);
+        font-size: 0.85em;
       }
 
       .grid-two {
@@ -470,10 +566,19 @@ export class EscurelInspectorShell extends LitElement {
     `,
   ];
 
-  protected override updated(changed: PropertyValues): void {
+  protected override willUpdate(changed: PropertyValues): void {
+    if (changed.has('defaultToolProfile')) {
+      this.toolProfile = this.defaultToolProfile ?? 'all';
+    }
     if (changed.has('initialQueryRef') && this.initialQueryRef && this.queryRef !== this.initialQueryRef) {
       this.queryRef = this.initialQueryRef;
     }
+    if (changed.has('transport') && this.transport) {
+      this.toolProfile = this.defaultToolProfile ?? 'all';
+    }
+  }
+
+  protected override updated(changed: PropertyValues): void {
     if (changed.has('transport') && this.transport) {
       this.loadedTabs.clear();
       queueMicrotask(() => void this.bootstrap());
@@ -697,8 +802,11 @@ export class EscurelInspectorShell extends LitElement {
   }
 
   private renderToolsTab() {
-    const agentTools = this.tools.filter((t) => (t.scope ?? 'agent') !== 'admin');
-    const adminTools = this.tools.filter((t) => t.scope === 'admin');
+    const personalTools = filterToolsByProfile(this.tools, 'personal');
+    const knowledgeTools = filterToolsByProfile(this.tools, 'knowledge');
+    const filteredTools = filterToolsByProfile(this.tools, this.toolProfile);
+    const agentTools = filteredTools.filter((t) => (t.scope ?? 'agent') !== 'admin');
+    const adminTools = filteredTools.filter((t) => t.scope === 'admin');
     const renderGroup = (title: string, list: ToolDescriptor[]) => html`
       <div class="card">
         <h2>
@@ -747,7 +855,51 @@ export class EscurelInspectorShell extends LitElement {
           : html`<div class="muted">None exposed for this token.</div>`}
       </div>
     `;
+    const profileHint =
+      this.toolProfile === 'personal'
+        ? 'Compact surface AI clients receive via ?profile=personal.'
+        : this.toolProfile === 'knowledge'
+          ? 'Personal tools plus events, validation, blobs, and SQL queries.'
+          : 'Every tool exposed by the active server.';
     return html`
+      <div class="tool-profile-bar" role="group" aria-label="Tool profile filter">
+        <div class="segmented">
+          <button
+            type="button"
+            class="seg-btn"
+            data-tool-profile="personal"
+            aria-pressed=${this.toolProfile === 'personal' ? 'true' : 'false'}
+            @click=${() => {
+              this.toolProfile = 'personal';
+            }}
+          >
+            Personal (Claude/Codex · ${personalTools.length})
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            data-tool-profile="knowledge"
+            aria-pressed=${this.toolProfile === 'knowledge' ? 'true' : 'false'}
+            @click=${() => {
+              this.toolProfile = 'knowledge';
+            }}
+          >
+            Knowledge (${knowledgeTools.length})
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            data-tool-profile="all"
+            aria-pressed=${this.toolProfile === 'all' ? 'true' : 'false'}
+            @click=${() => {
+              this.toolProfile = 'all';
+            }}
+          >
+            All (${this.tools.length})
+          </button>
+        </div>
+        <span class="tool-profile-hint">${profileHint}</span>
+      </div>
       ${renderGroup('Agent Scope Tools', agentTools)}
       ${adminTools.length ? renderGroup('Admin Scope Tools', adminTools) : nothing}
     `;
@@ -1111,9 +1263,9 @@ export class EscurelInspectorShell extends LitElement {
             ? html`<span class="badge admin">admin</span>`
             : html`<span class="badge">solo</span>`}
         </div>
-        <div class="meta">
-          <span class="mono">${this.caps?.subject ?? 'offline'}</span>
-          ${this.caps?.tenant ? html`<span>· ${this.caps.tenant}</span>` : nothing}
+        <div class="meta" title=${[this.caps?.subject ?? 'offline', this.caps?.tenant].filter(Boolean).join(' · ')}>
+          <span class="meta-subject mono">${this.caps?.subject ?? 'offline'}</span>
+          ${this.caps?.tenant ? html`<span class="meta-tenant">· ${this.caps.tenant}</span>` : nothing}
         </div>
       </header>
       <nav class="tabs" role="tablist" aria-label="Inspector views">

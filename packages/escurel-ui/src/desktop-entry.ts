@@ -1,5 +1,6 @@
 // Self-contained desktop entry bundled to dist/desktop/escurel-explorer.js.
 // Zero tokens ever enter JS: TauriTransport delegates every call to Rust's `mcp_call_cmd`.
+export * from './shared/toolProfiles';
 export * from './theme/theme.css';
 export * from './theme/nidorel-light.css';
 export * from './transport/tauri';
@@ -24,6 +25,7 @@ export * from './components/shared/trigger-dialog';
 
 import { TauriTransport } from './transport/tauri';
 import type { EscurelKnowledgeExplorer } from './components/knowledge-explorer/knowledge-explorer';
+import type { ToolProfileFilter } from './shared/toolProfiles';
 import type { EscurelInspectorShell, InspectorTab } from './components/inspector/inspector-shell';
 import type { EscurelRunsPanel } from './components/runs-panel/runs-panel';
 import type { EscurelChatPanel } from './components/chat-panel/chat-panel';
@@ -46,11 +48,17 @@ export function mountEscurelExplorer(
 
 export function mountEscurelInspector(
   container: HTMLElement,
-  options: { workspace: string; activeTab?: InspectorTab; initialQueryRef?: string },
+  options: {
+    workspace: string;
+    activeTab?: InspectorTab;
+    initialQueryRef?: string;
+    defaultToolProfile?: ToolProfileFilter;
+  },
 ): EscurelInspectorShell {
   const el = document.createElement('escurel-inspector-shell') as EscurelInspectorShell;
   if (options.activeTab) el.activeTab = options.activeTab;
   if (options.initialQueryRef) el.initialQueryRef = options.initialQueryRef;
+  if (options.defaultToolProfile) el.defaultToolProfile = options.defaultToolProfile;
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

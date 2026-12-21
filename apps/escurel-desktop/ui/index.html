@@ -1290,14 +1290,21 @@
                       <h3 class="panel-title">MCP Tools</h3>
                       <span id="rt-tools-count" class="chip">0 tools</span>
                     </div>
-                    <div class="runtime-search-wrap">
-                      <input
-                        id="rt-tools-search"
-                        type="search"
-                        class="input runtime-search-input"
-                        placeholder="Filter tools by name or description…"
-                        aria-label="Filter MCP tools"
-                      />
+                    <div class="runtime-tools-controls">
+                      <div class="segmented runtime-profile-segmented" role="group" aria-label="Tool profile filter">
+                        <button type="button" class="seg-btn active" data-rt-tool-profile="personal" aria-pressed="true">Personal (10)</button>
+                        <button type="button" class="seg-btn" data-rt-tool-profile="knowledge" aria-pressed="false">Knowledge (15)</button>
+                        <button type="button" class="seg-btn" data-rt-tool-profile="all" aria-pressed="false">All (0)</button>
+                      </div>
+                      <div class="runtime-search-wrap">
+                        <input
+                          id="rt-tools-search"
+                          type="search"
+                          class="input runtime-search-input"
+                          placeholder="Filter tools by name or description…"
+                          aria-label="Filter MCP tools"
+                        />
+                      </div>
                     </div>
                   </div>
                   <div class="runtime-table-wrap">
