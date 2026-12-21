@@ -10,17 +10,20 @@
   const VIEW_META = {
     overview: { title: "Overview", subtitle: null },
     explore: { title: "Explore", subtitle: null },
-    runs: { title: "Runs & Threads", subtitle: null },
+    inbox: { title: "Inbox & Events", subtitle: null },
+    runs: { title: "Runs & Harnesses", subtitle: null },
     chat: { title: "Chat", subtitle: null },
     inspector: { title: "Inspector", subtitle: null },
     ingest: { title: "Ingest", subtitle: "Add documents and folders to your knowledge base" },
     clients: { title: "AI Clients", subtitle: "One-click MCP setup for local assistants" },
     search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
     health: { title: "Backups & Health", subtitle: "Diagnostics, recovery archives, and conflict checks" },
-    settings: { title: "Settings", subtitle: "Startup, storage paths, updates, and maintenance" },
+    settings: { title: "Settings", subtitle: "Startup, local runner, storage paths, updates, and maintenance" },
   };
 
-  const FULLBLEED_VIEWS = new Set(["explore", "runs", "chat", "inspector"]);
+  const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
+
+  const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector"]);
 
   const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
 
@@ -146,8 +149,11 @@
     exploreMountedTargetKey: null,
     exploreInitialPageId: "",
     exploreMountToken: 0,
+    inboxMountedKey: null,
+    inboxMountToken: 0,
     runsMountedKey: null,
     runsInitialRunId: "",
+    runsOpenThreadTab: false,
     runsMountToken: 0,
     chatMountedKey: null,
     chatMountToken: 0,
@@ -163,6 +169,11 @@
     capabilities: null,
     capabilitiesTargetKey: null,
     capabilitiesProbing: false,
+    liveOnlineRunnerCount: 0,
+    runnerDefaultHarness: "",
+    runnerAllowedHarnesses: [],
+    runnerConfigInitialized: false,
+    runnerFeedback: null,
     remoteTokenFile: "",
     remoteGwStatus: null,
   };
@@ -580,19 +591,80 @@
     return `${id}::${ws}::${reachable}`;
   }
 
+  function getDetectedHarnesses(snap) {
+    const fromRunner = snap?.status?.runner?.detected_harnesses;
+    if (Array.isArray(fromRunner) && fromRunner.length > 0) return fromRunner;
+    const fromSnap = snap?.detected_harnesses;
+    if (Array.isArray(fromSnap) && fromSnap.length > 0) return fromSnap;
+    return [];
+  }
+
+  function getHarnessAvailabilityMap(snap) {
+    const map = new Map();
+    for (const h of getDetectedHarnesses(snap)) {
+      if (h && typeof h.name === "string") {
+        map.set(h.name.trim().toLowerCase(), String(h.path || ""));
+      }
+    }
+    return map;
+  }
+
+  function syncRunnerConfigFromSnapshot(snap) {
+    const runner = snap?.status?.runner;
+    const availMap = getHarnessAvailabilityMap(snap);
+    const availableNames = KNOWN_HARNESSES.filter((h) => availMap.has(h));
+    if (!state.runnerConfigInitialized) {
+      const configuredDefault = (runner?.default_harness || "").trim().toLowerCase();
+      if (configuredDefault) {
+        state.runnerDefaultHarness = configuredDefault;
+      } else if (availableNames.length > 0) {
+        state.runnerDefaultHarness = availableNames[0];
+      } else {
+        state.runnerDefaultHarness = "echo";
+      }
+      const configuredAllowed = Array.isArray(runner?.allowed_harnesses)
+        ? runner.allowed_harnesses
+            .map((h) => String(h || "").trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+      if (configuredAllowed.length > 0) {
+        state.runnerAllowedHarnesses = Array.from(new Set(configuredAllowed));
+      } else if (availableNames.length > 0) {
+        state.runnerAllowedHarnesses = [...availableNames];
+      } else {
+        state.runnerAllowedHarnesses = [state.runnerDefaultHarness];
+      }
+      state.runnerConfigInitialized = true;
+    }
+  }
+
+  function isSoloRunnerRunning(snap) {
+    if (isRemoteTargetActive(snap)) return false;
+    return Boolean(snap?.status?.runner?.running === true || state.liveOnlineRunnerCount > 0);
+  }
+
   function computeWorkbenchVisibility(snap) {
     const remoteActive = isRemoteTargetActive(snap);
     if (!remoteActive) {
-      // Solo Local daemon returns anonymous is_admin=true and full tool list;
-      // keep Solo default clean and reveal Inspector only via opt-in toggle.
+      // Solo Local daemon stays clean when runner is off; starting the Solo runner
+      // dynamically unlocks Inbox & Events and Runs & Harnesses (Chat remains remote-only).
+      const runnerActive = isSoloRunnerRunning(snap);
+      const showInbox = runnerActive;
+      const showRuns = runnerActive;
+      const showChat = false;
+      const showInspector = Boolean(state.devInspectorEnabled);
       return {
-        showRuns: false,
-        showChat: false,
-        showInspector: Boolean(state.devInspectorEnabled),
-        showSection: Boolean(state.devInspectorEnabled),
+        showInbox,
+        showRuns,
+        showChat,
+        showInspector,
+        showSection: showInbox || showRuns || showChat || showInspector,
       };
     }
     const caps = state.capabilities;
+    const showInbox = Boolean(
+      caps?.isAdmin || caps?.hasInbox || caps?.hasCaptureEvent
+    );
     const showRuns = Boolean(caps?.isAdmin || caps?.hasRuns);
     const showChat = Boolean(caps?.isAdmin || caps?.hasChat);
     const showInspector = Boolean(
@@ -604,25 +676,84 @@
         caps?.hasWebhooks
     );
     return {
+      showInbox,
       showRuns,
       showChat,
       showInspector,
-      showSection: showRuns || showChat || showInspector,
+      showSection: showInbox || showRuns || showChat || showInspector,
     };
+  }
+
+  function isWorkbenchViewVisible(viewId, snap) {
+    const wb = computeWorkbenchVisibility(snap);
+    if (viewId === "inbox") return wb.showInbox;
+    if (viewId === "runs") return wb.showRuns;
+    if (viewId === "chat") return wb.showChat;
+    if (viewId === "inspector") return wb.showInspector;
+    return true;
   }
 
   function resetMountedViews() {
     state.exploreMountToken += 1;
     state.exploreMountedWorkspace = null;
     state.exploreMountedTargetKey = null;
+    state.inboxMountToken += 1;
+    state.inboxMountedKey = null;
     state.runsMountToken += 1;
     state.runsMountedKey = null;
+    state.runsOpenThreadTab = false;
     state.chatMountToken += 1;
     state.chatMountedKey = null;
     state.inspectorMountToken += 1;
     state.inspectorMountedKey = null;
-    for (const id of ["explore-mount", "runs-mount", "chat-mount", "inspector-mount"]) {
+    state.liveOnlineRunnerCount = 0;
+    for (const id of ["explore-mount", "inbox-mount", "runs-mount", "chat-mount", "inspector-mount"]) {
       $(id)?.replaceChildren();
+    }
+  }
+
+  function countOnlineRuntimes(res) {
+    const list = Array.isArray(res?.runtimes) ? res.runtimes : Array.isArray(res) ? res : [];
+    let count = 0;
+    for (const rt of list) {
+      if (!rt || typeof rt !== "object") continue;
+      if (rt.online === true) {
+        count += 1;
+        continue;
+      }
+      const status = String(rt.status || "").toLowerCase();
+      if (status === "online" || status === "ready" || status === "active" || status === "busy") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async function probeOnlineRuntimesForLocal(snap) {
+    if (!snap || !hasIpc() || isRemoteTargetActive(snap) || !isTargetReachable(snap)) {
+      if (state.liveOnlineRunnerCount !== 0) {
+        state.liveOnlineRunnerCount = 0;
+        renderSidebar(state.snapshot);
+      }
+      return;
+    }
+    const ws = getEffectiveWorkspaceName(snap);
+    try {
+      const mod = await loadExplorerModule();
+      const raw = await tauriInvoke("mcp_call_cmd", {
+        workspace: ws,
+        method: "tools/call",
+        params: { name: "list_runtimes", arguments: {} },
+      });
+      const unwrapped =
+        typeof mod.unwrapMcpToolResult === "function" ? mod.unwrapMcpToolResult(raw) : raw;
+      const onlineCount = countOnlineRuntimes(unwrapped);
+      if (onlineCount !== state.liveOnlineRunnerCount) {
+        state.liveOnlineRunnerCount = onlineCount;
+        renderSidebar(state.snapshot);
+      }
+    } catch {
+      // Best-effort probe; keep current runner status.
     }
   }
 
@@ -633,6 +764,7 @@
     if (!isTargetReachable(snap)) {
       state.capabilitiesTargetKey = key;
       state.capabilities = null;
+      state.liveOnlineRunnerCount = 0;
       return;
     }
 
@@ -647,15 +779,21 @@
               workspace: ws,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
-      const [me, tools] = await Promise.all([
+      const [me, tools, runtimesRes] = await Promise.all([
         transport.whoami().catch(() => ({ subject: "local", is_admin: false })),
         transport.listTools().catch(() => []),
+        !isRemoteTargetActive(snap) && typeof transport.listRuntimes === "function"
+          ? transport.listRuntimes().catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (getTargetKey(state.snapshot) !== key) return;
       state.capabilities =
         typeof mod.deriveCapabilities === "function"
           ? mod.deriveCapabilities(me, tools)
           : null;
+      if (!isRemoteTargetActive(snap)) {
+        state.liveOnlineRunnerCount = runtimesRes ? countOnlineRuntimes(runtimesRes) : 0;
+      }
       state.capabilitiesTargetKey = key;
       renderSidebar(state.snapshot);
     } catch {
@@ -666,6 +804,18 @@
     } finally {
       state.capabilitiesProbing = false;
     }
+  }
+
+  function handleOpenPage(detail) {
+    const pageId =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail.pageId === "string"
+          ? detail.pageId
+          : "";
+    state.exploreInitialPageId = pageId;
+    state.exploreMountedTargetKey = null;
+    setView("explore");
   }
 
   async function handleOpenWikilink(detail) {
@@ -700,22 +850,75 @@
     setView("explore");
   }
 
+  function switchRunsToThreadTab(runsEl) {
+    if (!runsEl) return;
+    const tryClick = () => {
+      const btn = runsEl.shadowRoot?.querySelector('button[data-subtab="thread"]');
+      if (btn && typeof btn.click === "function") {
+        btn.click();
+        return true;
+      }
+      return false;
+    };
+    if (!tryClick()) {
+      setTimeout(tryClick, 80);
+    }
+  }
+
   function handleOpenRun(detail) {
     const runId =
       typeof detail === "string"
         ? detail
-        : detail && typeof detail.runId === "string"
+        : detail && typeof detail.runId === "string" && detail.runId
           ? detail.runId
           : "";
-    if (!runId) return;
-    state.runsInitialRunId = runId;
+    state.runsOpenThreadTab = false;
+    if (runId) {
+      state.runsInitialRunId = runId;
+    }
     const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
-    if (runsEl && typeof runsEl.loadRun === "function") {
+    if (runsEl && runId && typeof runsEl.loadRun === "function") {
       setView("runs");
       runsEl.loadRun(runId);
       return;
     }
-    state.runsMountedKey = null;
+    if (runsEl && !runId && typeof runsEl.discoverRuns === "function") {
+      setView("runs");
+      runsEl.discoverRuns();
+      return;
+    }
+    if (runId) {
+      state.runsMountedKey = null;
+    }
+    setView("runs");
+  }
+
+  function handleOpenThread(detail) {
+    const targetId =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail.runId === "string" && detail.runId
+          ? detail.runId
+          : detail && typeof detail.rootEventId === "string" && detail.rootEventId
+            ? detail.rootEventId
+            : "";
+    state.runsOpenThreadTab = true;
+    if (targetId) {
+      state.runsInitialRunId = targetId;
+    }
+    const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+    if (runsEl) {
+      setView("runs");
+      if (targetId && typeof runsEl.loadRun === "function") {
+        runsEl.loadRun(targetId);
+      }
+      switchRunsToThreadTab(runsEl);
+      state.runsOpenThreadTab = false;
+      return;
+    }
+    if (targetId) {
+      state.runsMountedKey = null;
+    }
     setView("runs");
   }
 
@@ -723,18 +926,44 @@
     setView("explore");
   }
 
+  function handleStartRunnerEvent() {
+    setView("settings");
+    setToast(
+      "warning",
+      "Local Runner is opt-in. Choose your default and allowed harnesses below, then click Start Local Runner."
+    );
+    setTimeout(() => {
+      const card = $("settings-runner-card");
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      $("runner-toggle-btn")?.focus();
+    }, 30);
+  }
+
   function bindWorkbenchElementEvents(el) {
     if (!el || el.dataset.escurelEventsBound === "1") return;
     el.dataset.escurelEventsBound = "1";
     el.addEventListener("escurel-open-run", (e) => handleOpenRun(e.detail));
+    el.addEventListener("escurel-open-page", (e) => handleOpenPage(e.detail));
+    el.addEventListener("escurel-open-thread", (e) => handleOpenThread(e.detail));
     el.addEventListener("escurel-wikilink", (e) => {
       void handleOpenWikilink(e.detail);
     });
     el.addEventListener("escurel-review-draft", () => handleReviewDraft());
+    el.addEventListener("escurel-start-runner", () => handleStartRunnerEvent());
   }
 
   function refreshActiveLiveViews() {
-    if (state.activeView === "runs") {
+    if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
+      void probeOnlineRuntimesForLocal(state.snapshot);
+    }
+    if (state.activeView === "inbox") {
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.refresh === "function") {
+        inboxEl.refresh();
+      }
+    } else if (state.activeView === "runs") {
       const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
       if (runsEl && typeof runsEl.discoverRuns === "function") {
         runsEl.discoverRuns();
@@ -747,6 +976,57 @@
     }
   }
 
+  async function toggleLocalRunner() {
+    const snap = state.snapshot;
+    const runner = snap?.status?.runner;
+    if (runner?.running) {
+      const res = await runAction("Stop local runner", () =>
+        tauriInvoke("stop_runner_cmd", { force: false })
+      );
+      if (res) {
+        state.liveOnlineRunnerCount = 0;
+        state.runnerFeedback = { kind: "ok", text: "Local runner stopped." };
+        if (
+          !isRemoteTargetActive(state.snapshot) &&
+          (state.activeView === "inbox" || state.activeView === "runs")
+        ) {
+          state.activeView = "overview";
+        }
+        setToast("success", "Local runner stopped.");
+        render();
+      }
+      return;
+    }
+
+    if (snap?.status?.state !== "running") {
+      setToast("warning", "Start the local daemon before starting the Local Runner.");
+      return;
+    }
+
+    syncRunnerConfigFromSnapshot(snap);
+    const workspace = getActiveWorkspace(snap)?.name || null;
+    const harness = state.runnerDefaultHarness || null;
+    const allowedSet = new Set(state.runnerAllowedHarnesses);
+    if (harness) allowedSet.add(harness);
+    const allowed = Array.from(allowedSet);
+
+    const res = await runAction("Start local runner", () =>
+      tauriInvoke("start_runner_cmd", {
+        workspace,
+        harness,
+        allowed,
+      })
+    );
+    if (res) {
+      state.runnerFeedback = {
+        kind: "ok",
+        text: `Local runner started (${harness || "default"}). Inbox & Events and Runs & Harnesses unlocked.`,
+      };
+      setToast("success", "Local runner started. Workbench views unlocked.");
+      render();
+    }
+  }
+
   async function refresh() {
     if (!hasIpc()) return;
     state.refreshing = true;
@@ -755,6 +1035,7 @@
       const snap = await tauriInvoke("get_snapshot");
       state.snapshot = snap;
       syncEmbeddingStateFromSnapshot(snap);
+      syncRunnerConfigFromSnapshot(snap);
       render();
       void probeCapabilitiesIfNeeded(snap);
     } catch (err) {
@@ -1146,9 +1427,11 @@
     $("nav-health-dot").classList.toggle("hidden", !degraded);
     $("nav-health-kbd").classList.toggle("hidden", degraded);
 
-    // Capability-gated Workbench sidebar section (hidden in Solo default)
+    // Capability-gated Workbench sidebar section (clean in Solo default;
+    // unlocks Inbox & Runs dynamically when Solo runner runs, or via capabilities on remote gateways).
     const wb = computeWorkbenchVisibility(snap);
     $("sidebar-workbench-section")?.classList.toggle("hidden", !wb.showSection);
+    $("nav-inbox")?.classList.toggle("hidden", !wb.showInbox);
     $("nav-runs")?.classList.toggle("hidden", !wb.showRuns);
     $("nav-chat")?.classList.toggle("hidden", !wb.showChat);
     $("nav-inspector")?.classList.toggle("hidden", !wb.showInspector);
@@ -1241,7 +1524,12 @@
         : activeWs
           ? `${activeWs.name} · Knowledge explorer`
           : "Knowledge explorer";
-    } else if (state.activeView === "runs" || state.activeView === "chat" || state.activeView === "inspector") {
+    } else if (
+      state.activeView === "inbox" ||
+      state.activeView === "runs" ||
+      state.activeView === "chat" ||
+      state.activeView === "inspector"
+    ) {
       const remote = getActiveRemoteGateway(snap);
       const targetLabel = remote ? `${remote.name} (${remote.url})` : "Local daemon";
       $("topbar-subtitle").textContent = `${getEffectiveWorkspaceName(snap)} · ${targetLabel}`;
@@ -1344,6 +1632,55 @@
     $("qa-backup").disabled = state.busy;
     $("qa-doctor").disabled = state.busy;
 
+    const runnerStrip = $("overview-runner-strip");
+    if (runnerStrip) {
+      const remoteActive = isRemoteTargetActive(snap);
+      runnerStrip.classList.toggle("hidden", remoteActive);
+      if (!remoteActive) {
+        const runner = st?.runner;
+        const daemonRunning = st?.state === "running";
+        const pill = $("overview-runner-pill");
+        const pillText = $("overview-runner-pill-text");
+        const detail = $("overview-runner-detail");
+        const toggleBtn = $("overview-runner-toggle-btn");
+        if (runner?.running) {
+          pill.className = "pill pill-running";
+          pillText.textContent = "Runner On";
+          detail.textContent = runner.default_harness
+            ? `Active harness: ${runner.default_harness}${runner.pid ? ` · PID ${runner.pid}` : ""}`
+            : runner.pid
+              ? `Running locally · PID ${runner.pid}`
+              : "Running locally";
+          toggleBtn.textContent = "Stop Runner";
+          toggleBtn.className = "btn btn-sm btn-danger";
+          toggleBtn.disabled = state.busy;
+        } else if (runner?.stale_lock) {
+          pill.className = "pill pill-warning";
+          pillText.textContent = "Runner Stale";
+          detail.textContent = "Previous runner exited unexpectedly";
+          toggleBtn.textContent = "Start Runner";
+          toggleBtn.className = "btn btn-sm btn-primary";
+          toggleBtn.disabled = state.busy || !daemonRunning;
+        } else if (state.liveOnlineRunnerCount > 0) {
+          pill.className = "pill pill-running";
+          pillText.textContent = "Runner Online";
+          detail.textContent = `${state.liveOnlineRunnerCount} external runtime${state.liveOnlineRunnerCount === 1 ? "" : "s"} online`;
+          toggleBtn.textContent = "Start Runner";
+          toggleBtn.className = "btn btn-sm";
+          toggleBtn.disabled = state.busy || !daemonRunning;
+        } else {
+          pill.className = "pill pill-stopped";
+          pillText.textContent = "Runner Off";
+          detail.textContent = daemonRunning
+            ? "Opt-in local harness runner (off by default)"
+            : "Start daemon to enable local runner";
+          toggleBtn.textContent = "Start Runner";
+          toggleBtn.className = "btn btn-sm";
+          toggleBtn.disabled = state.busy || !daemonRunning;
+        }
+      }
+    }
+
     renderStarterPrompts($("overview-starter-prompts"));
   }
 
@@ -1444,7 +1781,10 @@
     if (!stoppedEl || !mountEl) return;
 
     if (!reachable) {
-      if (viewId === "runs") {
+      if (viewId === "inbox") {
+        state.inboxMountToken += 1;
+        state.inboxMountedKey = null;
+      } else if (viewId === "runs") {
         state.runsMountToken += 1;
         state.runsMountedKey = null;
       } else if (viewId === "chat") {
@@ -1465,11 +1805,13 @@
     mountEl.classList.remove("hidden");
 
     const tagName =
-      viewId === "runs"
-        ? "escurel-runs-panel"
-        : viewId === "chat"
-          ? "escurel-chat-panel"
-          : "escurel-inspector-shell";
+      viewId === "inbox"
+        ? "escurel-inbox-panel"
+        : viewId === "runs"
+          ? "escurel-runs-panel"
+          : viewId === "chat"
+            ? "escurel-chat-panel"
+            : "escurel-inspector-shell";
     const mountKey =
       viewId === "runs"
         ? `${targetId}::${wsName}::${state.runsInitialRunId}`
@@ -1478,6 +1820,10 @@
     const tokenField = `${viewId}MountToken`;
 
     if (state[mountedKeyField] === mountKey && mountEl.querySelector(tagName)) {
+      if (viewId === "runs" && state.runsOpenThreadTab) {
+        switchRunsToThreadTab(mountEl.querySelector(tagName));
+        state.runsOpenThreadTab = false;
+      }
       return;
     }
 
@@ -1490,7 +1836,18 @@
         if (token !== state[tokenField]) return;
         let el;
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
-        if (viewId === "runs") {
+        if (viewId === "inbox") {
+          if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
+            el = mod.mountEscurelInbox(mountEl, { workspace: wsName });
+          } else {
+            el = document.createElement("escurel-inbox-panel");
+            el.transport = new mod.TauriTransport({
+              workspace: wsName,
+              invoke: (cmd, args) => tauriInvoke(cmd, args),
+            });
+            mountEl.replaceChildren(el);
+          }
+        } else if (viewId === "runs") {
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
             el = mod.mountEscurelRuns(mountEl, {
               workspace: wsName,
@@ -1504,6 +1861,10 @@
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
+          }
+          if (state.runsOpenThreadTab) {
+            switchRunsToThreadTab(el);
+            state.runsOpenThreadTab = false;
           }
         } else if (viewId === "chat") {
           if (hasRealTauri && typeof mod.mountEscurelChat === "function") {
@@ -1916,6 +2277,146 @@
       devSw.setAttribute("aria-checked", String(Boolean(state.devInspectorEnabled)));
     }
 
+    // Local Runner Control Card
+    const runner = snap?.status?.runner;
+    const daemonRunning = snap?.status?.state === "running";
+    const availMap = getHarnessAvailabilityMap(snap);
+    const runnerPill = $("runner-status-pill");
+    const runnerPillText = $("runner-status-pill-text");
+    const runnerDesc = $("runner-status-desc");
+    const runnerToggle = $("runner-toggle-btn");
+    if (runnerPill && runnerPillText && runnerToggle) {
+      if (runner?.running) {
+        runnerPill.className = "pill pill-running";
+        runnerPillText.textContent = "Running";
+        runnerToggle.textContent = "Stop Local Runner";
+        runnerToggle.className = "btn btn-sm btn-danger";
+        runnerToggle.disabled = state.busy;
+        if (runnerDesc) {
+          const parts = [];
+          if (runner.default_harness) parts.push(`Default: ${runner.default_harness}`);
+          if (runner.pid) parts.push(`PID ${runner.pid}`);
+          if (runner.url) parts.push(runner.url);
+          runnerDesc.textContent = parts.length
+            ? parts.join(" · ")
+            : "Local runner active on loopback.";
+        }
+      } else if (runner?.stale_lock) {
+        runnerPill.className = "pill pill-warning";
+        runnerPillText.textContent = "Needs restart";
+        runnerToggle.textContent = "Start Local Runner";
+        runnerToggle.className = "btn btn-sm btn-primary";
+        runnerToggle.disabled = state.busy || !daemonRunning;
+        if (runnerDesc) {
+          runnerDesc.textContent =
+            "A stale runner lock was detected. Start the runner to replace it safely.";
+        }
+      } else {
+        runnerPill.className = "pill pill-stopped";
+        runnerPillText.textContent = "Off";
+        runnerToggle.textContent = "Start Local Runner";
+        runnerToggle.className = "btn btn-sm btn-primary";
+        runnerToggle.disabled = state.busy || !daemonRunning;
+        if (runnerDesc) {
+          runnerDesc.textContent = daemonRunning
+            ? "Runs local agent CLIs against captured events in this workspace. Stays off by default and binds strictly to loopback."
+            : "Start the local daemon first before starting the opt-in Local Runner.";
+        }
+      }
+    }
+
+    const harnessGrid = $("runner-harnesses-list");
+    if (harnessGrid) {
+      harnessGrid.replaceChildren();
+      for (const name of KNOWN_HARNESSES) {
+        const path = availMap.get(name);
+        const available = Boolean(path);
+        harnessGrid.appendChild(
+          el(
+            "div",
+            {
+              class: `runner-harness-chip${available ? " is-available" : " is-missing"}`,
+              title: available ? path : `${name} CLI not detected`,
+            },
+            [
+              el("span", { class: "runner-harness-name", text: name }),
+              el("span", {
+                class: "runner-harness-state",
+                text: available ? "Available" : "Not found",
+              }),
+            ]
+          )
+        );
+      }
+    }
+
+    const defaultSelect = $("runner-default-harness");
+    if (defaultSelect) {
+      defaultSelect.replaceChildren();
+      for (const name of KNOWN_HARNESSES) {
+        const available = availMap.has(name);
+        defaultSelect.appendChild(
+          el("option", {
+            value: name,
+            text: available ? `${name} (detected)` : `${name} (not detected)`,
+            selected: state.runnerDefaultHarness === name,
+          })
+        );
+      }
+      defaultSelect.disabled = state.busy || Boolean(runner?.running);
+    }
+
+    const allowList = $("runner-allowed-list");
+    if (allowList) {
+      allowList.replaceChildren();
+      const allowedSet = new Set(state.runnerAllowedHarnesses);
+      for (const name of KNOWN_HARNESSES) {
+        const isDefault = state.runnerDefaultHarness === name;
+        const checked = isDefault || allowedSet.has(name);
+        const disabled = state.busy || Boolean(runner?.running) || isDefault;
+        const checkbox = el("input", {
+          type: "checkbox",
+          checked,
+          disabled,
+          "aria-label": `Allow ${name} harness`,
+          onChange: (e) => {
+            const next = new Set(state.runnerAllowedHarnesses);
+            if (e.target.checked) {
+              next.add(name);
+            } else {
+              next.delete(name);
+            }
+            if (state.runnerDefaultHarness) next.add(state.runnerDefaultHarness);
+            state.runnerAllowedHarnesses = Array.from(next);
+          },
+        });
+        allowList.appendChild(
+          el(
+            "label",
+            { class: `runner-allow-option${disabled ? " is-disabled" : ""}` },
+            [checkbox, el("span", { text: name })]
+          )
+        );
+      }
+    }
+
+    const runnerFeedback = $("runner-status-feedback");
+    if (runnerFeedback) {
+      if (state.runnerFeedback?.text) {
+        runnerFeedback.textContent = state.runnerFeedback.text;
+        runnerFeedback.className = `inline-feedback-text${
+          state.runnerFeedback.kind === "ok"
+            ? " is-ok"
+            : state.runnerFeedback.kind === "err"
+              ? " is-err"
+              : ""
+        }`;
+      } else {
+        runnerFeedback.textContent = "";
+        runnerFeedback.className = "inline-feedback-text";
+      }
+    }
+
     // Remote Team / Org Gateway card
     const activeTarget = getActiveTargetId(snap);
     const activeRemote = getActiveRemoteGateway(snap);
@@ -2135,6 +2636,17 @@
     renderSidebar(snap);
     renderTopbar(snap);
 
+    if (
+      !isRemoteTargetActive(snap) &&
+      state.capabilitiesTargetKey === getTargetKey(snap) &&
+      (state.activeView === "inbox" || state.activeView === "runs" || state.activeView === "chat") &&
+      !isWorkbenchViewVisible(state.activeView, snap)
+    ) {
+      state.activeView = "overview";
+      renderSidebar(snap);
+      renderTopbar(snap);
+    }
+
     const isFullbleed = FULLBLEED_VIEWS.has(state.activeView);
     $("view-body")?.classList.toggle("view-body-fullbleed", isFullbleed);
 
@@ -2145,6 +2657,7 @@
 
     if (state.activeView === "overview") renderOverviewView(snap);
     if (state.activeView === "explore") renderExploreView(snap);
+    if (state.activeView === "inbox") renderWorkbenchView("inbox", snap);
     if (state.activeView === "runs") renderWorkbenchView("runs", snap);
     if (state.activeView === "chat") renderWorkbenchView("chat", snap);
     if (state.activeView === "inspector") renderWorkbenchView("inspector", snap);
@@ -2236,12 +2749,36 @@
       const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
       if (res) setToast("success", "Daemon started.");
     });
-    for (const id of ["runs-start-daemon-btn", "chat-start-daemon-btn", "inspector-start-daemon-btn"]) {
+    for (const id of [
+      "inbox-start-daemon-btn",
+      "runs-start-daemon-btn",
+      "chat-start-daemon-btn",
+      "inspector-start-daemon-btn",
+    ]) {
       $(id)?.addEventListener("click", async () => {
         const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
         if (res) setToast("success", "Daemon started.");
       });
     }
+
+    $("overview-runner-toggle-btn")?.addEventListener("click", () => {
+      void toggleLocalRunner();
+    });
+    $("overview-runner-configure-btn")?.addEventListener("click", () => {
+      handleStartRunnerEvent();
+    });
+    $("runner-toggle-btn")?.addEventListener("click", () => {
+      void toggleLocalRunner();
+    });
+    $("runner-default-harness")?.addEventListener("change", (e) => {
+      const next = String(e.target.value || "").trim().toLowerCase();
+      if (!next) return;
+      state.runnerDefaultHarness = next;
+      const allowed = new Set(state.runnerAllowedHarnesses);
+      allowed.add(next);
+      state.runnerAllowedHarnesses = Array.from(allowed);
+      renderSettingsView(state.snapshot);
+    });
 
     $("overview-reveal-btn").addEventListener("click", () => {
       const path = getActiveWorkspace(state.snapshot)?.sync_path;
