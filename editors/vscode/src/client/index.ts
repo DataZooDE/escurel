@@ -162,7 +162,16 @@ export class EscurelClient {
           }),
         });
         const body = (await res.json()) as {
-          result?: { tools?: { name: string; scope?: unknown }[]; nextCursor?: string };
+          result?: {
+            tools?: {
+              name: string;
+              scope?: unknown;
+              description?: unknown;
+              annotations?: unknown;
+              _meta?: unknown;
+            }[];
+            nextCursor?: string;
+          };
           error?: { code: number; message: string; data?: unknown };
         };
         if (body.error)
@@ -173,9 +182,16 @@ export class EscurelClient {
             body.error.data,
           );
         for (const t of body.result?.tools ?? []) {
-          tools.push(
-            typeof t.scope === 'string' ? { name: t.name, scope: t.scope } : { name: t.name },
-          );
+          const info: ToolInfo = { name: t.name };
+          if (typeof t.scope === 'string') info.scope = t.scope;
+          if (typeof t.description === 'string') info.description = t.description;
+          if (t.annotations && typeof t.annotations === 'object') {
+            info.annotations = t.annotations as ToolInfo['annotations'];
+          }
+          if (t._meta && typeof t._meta === 'object') {
+            info._meta = t._meta as ToolInfo['_meta'];
+          }
+          tools.push(info);
         }
         cursor = body.result?.nextCursor;
       } while (cursor);

@@ -208,40 +208,114 @@ describe('<escurel-inspector-shell>', () => {
 });
 
 describe('<escurel-runs-panel>', () => {
-  it('mounts run detail, transcript, and thread views fed from EscurelTransport', async () => {
+  it('shows an explicit empty state when opened without runs instead of hanging', async () => {
+    const emptyTransport = {
+      ...makePhase2Transport('admin'),
+      listEvents: async () => ({ events: [], has_more: false }),
+      listInbox: async () => ({ events: [], has_more: false }),
+    };
     const el = await fixture<EscurelRunsPanel>(html`<escurel-runs-panel></escurel-runs-panel>`);
-    el.transport = makePhase2Transport('admin');
-    el.initialRunId = 'supplier-risk-audit';
-    await new Promise((r) => setTimeout(r, 50));
+    el.transport = emptyTransport;
+    await new Promise((r) => setTimeout(r, 60));
     await el.updateComplete;
 
+    expect(el.shadowRoot?.textContent ?? '').to.include('No runs recorded yet');
+    expect(el.shadowRoot?.querySelector('escurel-run-detail')).to.equal(null);
+  });
+
+  it('auto-discovers runs, populates tool calls, and decodes UTF-8 transcripts cleanly', async () => {
+    const utf8Line = JSON.stringify({ kind: 'message', summary: 'SLA €420 — Prüfung bestanden' });
+    const bytes = new TextEncoder().encode(utf8Line);
+    const b64 = btoa(String.fromCharCode(...bytes));
+    const transport = {
+      ...makePhase2Transport('admin'),
+      getRunToolCalls: async () => ({
+        run_id: 'supplier-risk-audit',
+        calls: [
+          {
+            seq: 1,
+            tool: 'query_instance',
+            status: 'ok',
+            error_code: null,
+            duration_ms: 118,
+            request_bytes: 210,
+            response_bytes: 1840,
+            subject: 'agent:sla-monitor',
+            at: '2026-12-20T23:40:12Z',
+            args_summary: 'ref=sop-forecast',
+            result_summary: '3 rows returned',
+          },
+        ],
+        next_after: null,
+        coverage: 'partial' as const,
+      }),
+      fetchRunTranscript: async () => ({
+        blob: {
+          run_id: 'supplier-risk-audit',
+          content_type: 'application/x-ndjson',
+          size: bytes.byteLength,
+          bytes_base64: b64,
+        },
+      }),
+    };
+    const el = await fixture<EscurelRunsPanel>(html`<escurel-runs-panel></escurel-runs-panel>`);
+    el.transport = transport;
+    await new Promise((r) => setTimeout(r, 80));
+    await el.updateComplete;
+
+    const detail = el.shadowRoot?.querySelector('escurel-run-detail') as (HTMLElement & {
+      view?: { calls: Array<{ tool: string }> };
+      transcript?: { records: Array<{ summary: string }> };
+    }) | null;
+    expect(detail).to.not.equal(null);
+    expect(detail?.view?.calls).to.have.length(1);
+    expect(detail?.view?.calls[0]?.tool).to.equal('query_instance');
+    expect(detail?.transcript?.records[0]?.summary).to.equal('SLA €420 — Prüfung bestanden');
     expect(el.shadowRoot?.textContent ?? '').to.include('supplier-risk-audit');
-    expect(el.shadowRoot?.querySelector('escurel-run-detail')).to.not.equal(null);
   });
 });
 
 describe('<escurel-chat-panel>', () => {
-  it('loads #supply-chain messages and sends governed replies through EscurelTransport', async () => {
+  it('reuses single <escurel-chat> chrome, submits messages, and bubbles show-run events', async () => {
     const transport = makePhase2Transport('admin');
     const el = await fixture<EscurelChatPanel>(html`<escurel-chat-panel></escurel-chat-panel>`);
+    const openedRuns: string[] = [];
+    el.addEventListener('escurel-open-run', (e) => {
+      openedRuns.push((e as CustomEvent<{ runId: string }>).detail.runId);
+    });
     el.transport = transport;
     el.channel = '#supply-chain';
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 60));
     await el.updateComplete;
+
+    // No duplicate outer composer or header
+    expect(el.shadowRoot?.querySelector('header.chat-header')).to.equal(null);
+    expect(el.shadowRoot?.querySelector('footer.composer')).to.equal(null);
 
     const chatEl = el.shadowRoot?.querySelector('escurel-chat');
     expect(chatEl).to.not.equal(null);
-    await new Promise((r) => setTimeout(r, 30));
     expect(chatEl?.shadowRoot?.textContent ?? '').to.include('Nordic Freight');
-    const input = el.shadowRoot?.querySelector('textarea') as HTMLTextAreaElement | null;
+
+    // Submit via inner <escurel-chat> form
+    const input = chatEl?.shadowRoot?.querySelector('textarea') as HTMLTextAreaElement | null;
+    const form = chatEl?.shadowRoot?.querySelector('form') as HTMLFormElement | null;
     expect(input).to.not.equal(null);
+    expect(form).to.not.equal(null);
     input!.value = 'Check backup supplier capacity.';
-    input!.dispatchEvent(new Event('input', { bubbles: true }));
-    await el.updateComplete;
-    const send = el.shadowRoot?.querySelector('[data-action="send-chat"]') as HTMLButtonElement | null;
-    expect(send?.disabled).to.equal(false);
-    send?.click();
-    await new Promise((r) => setTimeout(r, 50));
+    form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 60));
     expect(transport.probes.messages).to.include('Check backup supplier capacity.');
+
+    // "Show how I got this" bubbles escurel-open-run
+    const showRunBtn = chatEl?.shadowRoot?.querySelector('button.show-run') as HTMLButtonElement | null;
+    expect(showRunBtn).to.not.equal(null);
+    showRunBtn!.click();
+    expect(openedRuns).to.deep.equal(['supplier-risk-audit']);
+
+    // "New chat" switches to a clean channel
+    const newBtn = chatEl?.shadowRoot?.querySelector('button.new') as HTMLButtonElement | null;
+    newBtn?.click();
+    await el.updateComplete;
+    expect(el.channel).to.equal('#chat-1');
   });
 });

@@ -4,7 +4,7 @@ import '../chat/chat';
 import { theme } from '../../theme/theme.css';
 import type { EscurelTransport } from '../../transport/types';
 import type { ChatMessage } from '../../shared/types';
-import type { ChatRow, ChatViewState } from '../../shared/protocol';
+import type { ChatRow, ChatViewState, ChatWebviewToHost } from '../../shared/protocol';
 
 function toChatRows(messages: ChatMessage[]): ChatRow[] {
   return messages.map((m, idx) => {
@@ -30,6 +30,11 @@ function toChatRows(messages: ChatMessage[]): ChatRow[] {
   });
 }
 
+/**
+ * Host wrapper around `<escurel-chat>` wired to `EscurelTransport`.
+ * Reuses `<escurel-chat>`'s single header, Recent drawer, and composer (no duplicate chrome)
+ * while overriding its `:host { height: 100vh }` locally so it fits any desktop/iframe container.
+ */
 export class EscurelChatPanel extends LitElement {
   @property({ attribute: false })
   transport?: EscurelTransport;
@@ -41,9 +46,9 @@ export class EscurelChatPanel extends LitElement {
   channels: string[] = ['#supply-chain', '#ops', '#general'];
 
   @state() private messages: ChatMessage[] = [];
-  @state() private draftText = '';
   @state() private sending = false;
   @state() private error?: string;
+  private newChatCounter = 1;
 
   static override styles = [
     theme,
@@ -59,78 +64,30 @@ export class EscurelChatPanel extends LitElement {
         font-family: var(--vscode-font-family);
       }
 
-      header.chat-header {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 8px;
-        padding: 10px 14px;
-        background: var(--vscode-sideBar-background);
-        border-bottom: 1px solid var(--escurel-border);
-      }
-
-      .title {
-        font-weight: 600;
-        margin-right: auto;
-      }
-
-      select,
-      textarea {
-        font: inherit;
-        color: var(--vscode-input-foreground);
-        background: var(--vscode-input-background);
-        border: 1px solid var(--vscode-input-border);
-        border-radius: 6px;
-        padding: 5px 8px;
-      }
-
-      .chat-host {
-        flex: 1;
-        min-height: 0;
-        overflow: auto;
-      }
-
-      footer.composer {
-        display: flex;
-        gap: 8px;
-        padding: 10px 14px;
-        background: var(--vscode-sideBar-background);
-        border-top: 1px solid var(--escurel-border);
-      }
-
-      footer.composer textarea {
-        flex: 1;
-        min-height: 44px;
-        resize: vertical;
-      }
-
-      button {
-        font: inherit;
-        padding: 6px 12px;
-        border-radius: 6px;
-        border: 1px solid transparent;
-        background: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
-        cursor: pointer;
-      }
-
-      button.secondary {
-        background: var(--vscode-button-secondaryBackground);
-        color: var(--vscode-button-secondaryForeground);
-        border-color: var(--escurel-border);
-      }
-
       .error-box {
-        margin: 8px 14px 0;
+        margin: 8px 12px 0;
         padding: 6px 10px;
         border: 1px solid var(--vscode-errorForeground);
         color: var(--vscode-errorForeground);
         border-radius: 6px;
       }
 
+      .chat-host {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      escurel-chat {
+        flex: 1;
+        height: 100%;
+        min-height: 0;
+      }
+
       @container (max-width: 680px) {
-        footer.composer {
-          flex-direction: column;
+        .error-box {
+          margin: 6px 8px 0;
         }
       }
     `,
@@ -138,7 +95,7 @@ export class EscurelChatPanel extends LitElement {
 
   protected override updated(changed: PropertyValues): void {
     if ((changed.has('transport') || changed.has('channel')) && this.transport) {
-      void this.loadMessages();
+      queueMicrotask(() => void this.loadMessages());
     }
   }
 
@@ -157,8 +114,8 @@ export class EscurelChatPanel extends LitElement {
     }
   }
 
-  async sendMessage(): Promise<void> {
-    const content = this.draftText.trim();
+  async sendMessage(text: string): Promise<void> {
+    const content = text.trim();
     if (!content || !this.transport?.appendMessage || this.sending) return;
     this.sending = true;
     this.error = undefined;
@@ -168,12 +125,65 @@ export class EscurelChatPanel extends LitElement {
         role: 'user',
         content,
       });
-      this.draftText = '';
       await this.loadMessages();
     } catch (e) {
       this.error = e instanceof Error ? e.message : String(e);
     } finally {
       this.sending = false;
+    }
+  }
+
+  private async handleChatMessage(msg: ChatWebviewToHost): Promise<void> {
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.type) {
+      case 'send':
+        await this.sendMessage(msg.text);
+        return;
+      case 'open-conversation':
+        if (this.channels.includes(msg.key)) {
+          this.channel = msg.key;
+        }
+        return;
+      case 'new-chat': {
+        const nextChannel = `#chat-${this.newChatCounter++}`;
+        this.channels = [...this.channels, nextChannel];
+        this.messages = [];
+        this.channel = nextChannel;
+        return;
+      }
+      case 'show-run': {
+        const row = this.buildChatState().rows.find((r) => r.key === msg.key);
+        if (row?.kind === 'assistant' && row.runId) {
+          this.dispatchEvent(
+            new CustomEvent('escurel-open-run', {
+              detail: { runId: row.runId },
+              bubbles: true,
+              composed: true,
+            }),
+          );
+        }
+        return;
+      }
+      case 'open-wikilink':
+        this.dispatchEvent(
+          new CustomEvent('escurel-wikilink', {
+            detail: msg.wikilink,
+            bubbles: true,
+            composed: true,
+          }),
+        );
+        return;
+      case 'review-draft':
+        this.dispatchEvent(
+          new CustomEvent('escurel-review-draft', {
+            detail: { key: msg.key, index: msg.index },
+            bubbles: true,
+            composed: true,
+          }),
+        );
+        return;
+      default:
+        return;
     }
   }
 
@@ -185,52 +195,19 @@ export class EscurelChatPanel extends LitElement {
       rows: toChatRows(this.messages),
       focus: [],
       canSend: !this.sending,
-    } as unknown as ChatViewState;
+    };
   }
 
   override render() {
     return html`
-      <header class="chat-header">
-        <span class="title">Governed Chat</span>
-        <select
-          aria-label="Channel"
-          .value=${this.channel}
-          @change=${(e: Event) => {
-            this.channel = (e.target as HTMLSelectElement).value;
-          }}
-        >
-          ${this.channels.map((ch) => html`<option value=${ch}>${ch}</option>`)}
-        </select>
-        <button
-          type="button"
-          class="secondary"
-          @click=${() => void this.loadMessages()}
-        >
-          Refresh
-        </button>
-      </header>
       ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
       <div class="chat-host">
-        <escurel-chat .state=${this.buildChatState()}></escurel-chat>
+        <escurel-chat
+          .state=${this.buildChatState()}
+          @escurel-message=${(e: CustomEvent<ChatWebviewToHost>) =>
+            void this.handleChatMessage(e.detail)}
+        ></escurel-chat>
       </div>
-      <footer class="composer">
-        <textarea
-          aria-label="Message"
-          placeholder="Ask about a supplier, forecast, or SLA…"
-          .value=${this.draftText}
-          @input=${(e: Event) => {
-            this.draftText = (e.target as HTMLTextAreaElement).value;
-          }}
-        ></textarea>
-        <button
-          type="button"
-          data-action="send-chat"
-          ?disabled=${this.sending || !this.draftText.trim()}
-          @click=${() => void this.sendMessage()}
-        >
-          ${this.sending ? 'Sending…' : 'Send'}
-        </button>
-      </footer>
     `;
   }
 }

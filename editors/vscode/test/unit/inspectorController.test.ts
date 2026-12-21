@@ -26,6 +26,31 @@ describe('InspectorController transport dispatcher', () => {
     expect(client.callTool).toHaveBeenCalledWith('list_runtimes', {});
   });
 
+  it('preserves description, annotations, and _meta.ui.resourceUri from tools/list', async () => {
+    const client = {
+      listTools: vi.fn(async () => [
+        {
+          name: 'expand',
+          scope: 'agent',
+          description: 'Read frontmatter, body, and outbound wikilinks.',
+          annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+          _meta: { escurel: { execution: 'deterministic' }, ui: { resourceUri: 'ui://escurel/page.html' } },
+        },
+      ]),
+      callTool: vi.fn(async () => ({})),
+    };
+    const res = await dispatchInspectorRequest(client, {
+      type: 'escurel-transport-request',
+      requestId: 'r4',
+      method: 'tools/list',
+      params: {},
+    });
+    const tools = (res?.result as { tools: Array<Record<string, unknown>> }).tools;
+    expect(tools[0]?.description).toBe('Read frontmatter, body, and outbound wikilinks.');
+    expect(tools[0]?.annotations).toMatchObject({ readOnlyHint: true, idempotentHint: true });
+    expect(tools[0]?._meta).toMatchObject({ ui: { resourceUri: 'ui://escurel/page.html' } });
+  });
+
   it('rejects methods outside the Inspector allow-list without calling the gateway', async () => {
     const client = {
       listTools: vi.fn(async () => []),

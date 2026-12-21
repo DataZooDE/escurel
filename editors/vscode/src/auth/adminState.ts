@@ -2,6 +2,18 @@
 export interface ToolInfo {
   name: string;
   scope?: string;
+  description?: string;
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+  _meta?: {
+    escurel?: { execution?: string };
+    ui?: { resourceUri?: string };
+    [key: string]: unknown;
+  };
 }
 
 /** `unknown` is a real answer: it means "do not decide for the gateway". */
