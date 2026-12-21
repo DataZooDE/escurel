@@ -584,8 +584,7 @@ impl WatchWorker {
                     // Archived husks written by `delete_page` (or edited directly
                     // to `archived: true`) must never be re-indexed or double-tracked.
                     self.clear_error_for(rel_path);
-                    self.state.files.remove(rel_path);
-                    return false;
+                    return self.state.files.remove(rel_path).is_some();
                 }
                 let (page_id, content) = prepare_markdown_page(rel_path, &raw, is_conflict);
                 if indexer.page_content_matches_index(&page_id, &content).await {
@@ -808,7 +807,9 @@ impl WatchWorker {
                 // Canonical output written by `FsStore::new_direct_with_internal`
                 // for a tracked external user file — skip so we never double-track
                 // it or block soft-archiving when the external source is deleted.
-                self.state.files.remove(&rel);
+                if self.state.files.remove(&rel).is_some() {
+                    mutated = true;
+                }
                 continue;
             }
             seen.insert(rel.clone());
@@ -924,7 +925,9 @@ impl WatchWorker {
         let mut mutated = false;
         for (abs, rel) in to_index {
             if is_canonical_markdown_path(&rel) && owned_page_ids.contains(&rel) {
-                self.state.files.remove(&rel);
+                if self.state.files.remove(&rel).is_some() {
+                    mutated = true;
+                }
                 continue;
             }
             let is_conflict = classify_conflict(&rel, &known_paths).is_some();

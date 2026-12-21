@@ -282,7 +282,15 @@ fn format_version(mtime: SystemTime) -> Version {
         .to_string()
 }
 
-fn walk_root_for_prefix(root: &Path, prefix_path: &str) -> PathBuf {
+/// Narrow a recursive listing to the deepest directory guaranteed to contain
+/// every key matching `prefix_path`. Avoids walking unrelated sibling trees
+/// (for example, user folders outside `markdown/` in a direct local-folder
+/// workspace) while preserving full error propagation inside the prefix tree.
+///
+/// Inspects every added prefix segment with `symlink_metadata` so a symlinked
+/// directory (e.g. `markdown -> /etc`) is never traversed, returning `Ok(None)`
+/// when the prefix cannot match any non-symlink directory entry.
+fn resolve_prefix_walk_root(root: &Path, prefix_path: &str) -> Result<Option<PathBuf>> {
     let dir_rel = if prefix_path.ends_with('/') {
         prefix_path.trim_end_matches('/')
     } else if let Some((dir, _)) = prefix_path.rsplit_once('/') {
@@ -290,17 +298,22 @@ fn walk_root_for_prefix(root: &Path, prefix_path: &str) -> PathBuf {
     } else {
         ""
     };
-    if dir_rel.is_empty() {
-        root.to_path_buf()
-    } else {
-        let mut p = root.to_path_buf();
-        for seg in dir_rel.split('/') {
-            if !seg.is_empty() {
-                p.push(seg);
+    let mut walk_root = root.to_path_buf();
+    for seg in dir_rel.split('/').filter(|s| !s.is_empty()) {
+        walk_root.push(seg);
+        match std::fs::symlink_metadata(&walk_root) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("listing {} was incomplete: {e}", root.display()),
+                )));
             }
         }
-        p
     }
+    Ok(Some(walk_root))
 }
 
 /// Walk `tenant_root` recursively and return keys whose relative path under
@@ -340,21 +353,16 @@ fn list_under(
         return Ok(Vec::new());
     }
 
-    let walk_root = walk_root_for_prefix(tenant_root, prefix_path);
-    match std::fs::metadata(&walk_root) {
-        Ok(meta) if !meta.is_dir() => return Ok(Vec::new()),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(StoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!("listing {} was incomplete: {e}", tenant_root.display()),
-            )));
-        }
-    }
+    let Some(walk_root) = resolve_prefix_walk_root(tenant_root, prefix_path)? else {
+        return Ok(Vec::new());
+    };
+    let follow_root = walk_root == tenant_root;
 
     let mut out = Vec::new();
-    for entry in WalkDir::new(&walk_root).follow_links(false) {
+    for entry in WalkDir::new(&walk_root)
+        .follow_links(false)
+        .follow_root_links(follow_root)
+    {
         // Propagate rather than `filter_map(Result::ok)`: a subtree this
         // process cannot read (EACCES) or an I/O failure mid-walk silently
         // shortened the listing, which is the same lie as an empty one.
@@ -392,20 +400,15 @@ fn list_under(
 }
 
 fn list_internal_under(internal_root: &Path, tenant: &str, prefix_path: &str) -> Result<Vec<Key>> {
-    let walk_root = walk_root_for_prefix(internal_root, prefix_path);
-    match std::fs::metadata(&walk_root) {
-        Ok(meta) if !meta.is_dir() => return Ok(Vec::new()),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(StoreError::Io(std::io::Error::new(
-                e.kind(),
-                format!("listing {} was incomplete: {e}", internal_root.display()),
-            )));
-        }
-    }
+    let Some(walk_root) = resolve_prefix_walk_root(internal_root, prefix_path)? else {
+        return Ok(Vec::new());
+    };
+    let follow_root = walk_root == internal_root;
     let mut out = Vec::new();
-    for entry in WalkDir::new(&walk_root).follow_links(false) {
+    for entry in WalkDir::new(&walk_root)
+        .follow_links(false)
+        .follow_root_links(follow_root)
+    {
         let entry = entry.map_err(|e| {
             StoreError::Io(std::io::Error::other(format!(
                 "listing {} was incomplete: {e}",
@@ -638,6 +641,43 @@ mod tests {
         assert!(
             matches!(err, StoreError::Io(_)),
             "expected StoreError::Io, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_does_not_follow_symlinked_prefix_dir() {
+        let visible = tempfile::TempDir::new().unwrap();
+        let internal = tempfile::TempDir::new().unwrap();
+        let outside_target = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(outside_target.path().join("instances/note")).unwrap();
+        std::fs::write(
+            outside_target.path().join("instances/note/leaked.md"),
+            b"must not be listed",
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(outside_target.path(), visible.path().join("markdown"))
+            .expect("create symlinked markdown dir");
+        std::os::unix::fs::symlink(outside_target.path(), internal.path().join("markdown"))
+            .expect("create symlinked internal markdown dir");
+
+        let store = FsStore::new_direct_with_internal(visible.path(), internal.path());
+        let listed = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .expect("symlinked prefix dir returns empty instead of traversing");
+        assert!(
+            listed.is_empty(),
+            "symlinked markdown/ must not be followed: {listed:?}"
+        );
+        let nested = store
+            .list(&Key::new("personal", "markdown/instances/").unwrap())
+            .await
+            .expect("nested prefix under symlinked dir returns empty");
+        assert!(
+            nested.is_empty(),
+            "intermediate symlinked markdown/ must not be followed: {nested:?}"
         );
     }
 }
