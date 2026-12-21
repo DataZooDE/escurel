@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Materialise the crm-demo's external-backend content against a RUNNING
-# escurel-server (boot one first, e.g. via scripts/verify-demo.sh or
+# escurel-server (boot one first, e.g. via
 # `ESCUREL_SEED_DIR=examples/crm-demo cargo run -p escurel-server`).
 #
 # ESCUREL_SEED_DIR only seeds *markdown pages* — external instances are

@@ -9,8 +9,8 @@ Use these to:
 
 - Drive integration tests against real markdown (no fixtures derived
   from synthetic shapes).
-- Seed the `escurel-explore` editor's fixture mode so the UI ships
-  with a working corpus.
+- Seed local demos and UI fixture suites so clients ship with a
+  working corpus.
 - Reach for as starting points when modelling a new domain — copy a
   tenant, rename, edit.
 

@@ -18,11 +18,6 @@ Dockerfile
 .github
 docs
 
-# The Flutter explore UI is needed by apps/escurel-explore/Dockerfile (which
-# builds with `context: .`), so apps/escurel-explore stays in the context —
-# but drop its build output and the heavy Dart tool caches.
-apps/escurel-explore/build
-apps/escurel-explore/.dart_tool
 **/.dart_tool
 
 # Local dependencies and generated editor test output.

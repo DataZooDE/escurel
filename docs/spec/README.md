@@ -43,7 +43,8 @@ event's `label_skill` pointing at its processing skill, historical
 `expand(as_of=T)`, an outbound webhook, and the external-agent fold) lands
 in **M7 — Event-sourcing surface** (see
 [`roadmap.md § M7`](roadmap.md)), which deliberately extends this v1
-contract. The `escurel-explore` workspace renders the triad as **two
+contract. The desktop and editor clients (`apps/escurel-desktop`,
+`packages/escurel-ui`, `editors/vscode`) render the triad as **two
 views of one memory**: the *event view* (the events that produced a
 memory, plus the general inbox) on the left and the *instance view* (the
 materialized state, its skill connections, and its state over time) on the
