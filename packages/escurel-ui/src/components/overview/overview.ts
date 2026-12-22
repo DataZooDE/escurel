@@ -8,6 +8,7 @@ import type {
   OverviewWebviewToHost,
 } from '../../shared/protocol';
 import { checkIcon, clockIcon, warnIcon } from '../shared/icons';
+import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { theme } from '../../theme/theme.css';
 
 /** A shape per tone, so the board never leans on colour alone: a warning triangle, a check, a clock. */
@@ -22,10 +23,13 @@ export class EscurelOverview extends LitElement {
   static properties = {
     view: { attribute: false },
     error: { type: String },
+    hostCapabilities: { attribute: false },
   };
 
   @property({ attribute: false }) view: OverviewView | undefined;
   @property() error: string | undefined;
+  /** Message types the host acts on; anything else is not offered. Absent: the host handles all. */
+  @property({ attribute: false }) hostCapabilities: HostCapabilities | undefined;
 
   static styles = [
     theme,
@@ -200,12 +204,14 @@ export class EscurelOverview extends LitElement {
   private tile(t: OverviewTile) {
     return html`<section class="tile tone-${t.tone}" aria-label=${t.title}>
       <h2>
-        <button
-          title=${`Open ${t.title.toLowerCase()} in full`}
-          @click=${() => this.send({ type: 'open-tile', tile: t.id })}
-        >
-          ${t.title}
-        </button>
+        ${hostCan(this.hostCapabilities, 'open-tile')
+          ? html`<button
+              title=${`Open ${t.title.toLowerCase()} in full`}
+              @click=${() => this.send({ type: 'open-tile', tile: t.id })}
+            >
+              ${t.title}
+            </button>`
+          : t.title}
       </h2>
       <p class="headline">${toneIcon(t.tone)}<span>${t.headline}</span></p>
       ${
@@ -237,9 +243,11 @@ export class EscurelOverview extends LitElement {
         <span class="updated">Updated ${hh}:${mm}</span>
         <span class="spacer"></span>
         <button class="refresh" @click=${() => this.send({ type: 'refresh' })}>Refresh</button>
-        <button class="focus-toggle" @click=${() => this.send({ type: 'toggle-focus' })}>
-          ${v.focusOn ? 'Leave focus view' : 'Switch to focus view'}
-        </button>
+        ${hostCan(this.hostCapabilities, 'toggle-focus')
+          ? html`<button class="focus-toggle" @click=${() => this.send({ type: 'toggle-focus' })}>
+              ${v.focusOn ? 'Leave focus view' : 'Switch to focus view'}
+            </button>`
+          : nothing}
       </header>
       <div class="grid">${v.tiles.map((t) => this.tile(t))}</div>
     `;

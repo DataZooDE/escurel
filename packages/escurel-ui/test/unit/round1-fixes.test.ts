@@ -47,7 +47,7 @@ describe('Round 1 UI fixes — unit tests', () => {
         kind: 'system',
         status: 'processed',
         title: 'run-finished',
-        body: '{}',
+        body: '{"status":"processed"}',
         provenance: { runner: { skill: 'triage-policy', harness: 'echo' } },
         run_id: '01MAEAS7J1C96ND5FPDW6DC655',
         root_event_id: 'evt-root-1',
@@ -76,8 +76,8 @@ describe('Round 1 UI fixes — unit tests', () => {
         instance_page_id: null,
         kind: 'system',
         status: 'inbox',
-        title: 'run-planned',
-        body: '{}',
+        title: 'run-finished',
+        body: '{"status":"planned"}',
         provenance: { manual: { mode: 'plan', harness: 'echo' } },
         run_id: '01MAEAS7HSVSK05NRNHP834N0B',
         root_event_id: 'evt-root-2',
@@ -111,7 +111,7 @@ describe('Round 1 UI fixes — unit tests', () => {
     const second = runs.find((r) => r.runId === '01MAEAS7HSVSK05NRNHP834N0B')!;
     expect(second.title).toBe('FNOL-24902 storm claim');
     expect(second.shortId).toBe('834N0B');
-    expect(second.status).toBe('planned');
+    expect(second.status).toBe('plan ready');
   });
 
   it('formats structured diff_draft frontmatter and block changes cleanly', () => {

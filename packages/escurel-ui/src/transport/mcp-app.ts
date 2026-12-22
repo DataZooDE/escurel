@@ -1,3 +1,4 @@
+import { toRpcError, type EscurelRpcError } from './errors';
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
@@ -81,6 +82,19 @@ export interface McpAppTransportOptions {
   targetOrigin?: string;
 }
 
+/** What the host's tool call returned: its unwrapped payload, or the error it reported. */
+export type McpAppToolResult =
+  | { data: unknown; error?: undefined }
+  | { error: EscurelRpcError; data?: undefined };
+
+function readToolResult(params: Record<string, unknown>): McpAppToolResult {
+  try {
+    return { data: unwrapMcpToolResult<unknown>(params) };
+  } catch (err) {
+    return { error: toRpcError(err) };
+  }
+}
+
 interface PendingRpc {
   resolve(value: unknown): void;
   reject(error: Error): void;
@@ -89,7 +103,7 @@ interface PendingRpc {
 /**
  * SEP-1865 MCP Apps transport over `window.parent.postMessage` JSON-RPC 2.0.
  * Handles `ui/initialize`, `ui/notifications/initialized`, `ui/notifications/tool-input`,
- * `ui/notifications/tool-result`, `tools/call`, and `ui/size-change`.
+ * `ui/notifications/tool-result`, `tools/call`, `ui/notifications/size-changed`, and `ui/resource-teardown`.
  */
 export class McpAppTransport implements EscurelTransport {
   private readonly win: McpAppWindowLike;
@@ -97,10 +111,10 @@ export class McpAppTransport implements EscurelTransport {
   private nextId = 1;
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly toolInputListeners = new Set<(params: Record<string, unknown>) => void>();
-  private readonly toolResultListeners = new Set<(params: Record<string, unknown>) => void>();
+  private readonly toolResultListeners = new Set<(result: McpAppToolResult) => void>();
 
   private readonly onMessage = (event: MessageEvent): void => {
-    if (event.source && event.source !== this.win.parent) return;
+    if (event.source !== (this.win.parent as unknown)) return;
     const msg = event.data;
     if (!msg || typeof msg !== 'object') return;
     const rpc = msg as {
@@ -109,15 +123,21 @@ export class McpAppTransport implements EscurelTransport {
       method?: string;
       params?: Record<string, unknown>;
       result?: unknown;
-      error?: { code?: number; message?: string };
+      error?: { code?: number | string; message?: string; data?: { code?: string } };
     };
     if (rpc.jsonrpc !== '2.0') return;
 
-    if (rpc.id !== undefined && this.pending.has(rpc.id)) {
+    // A request from the host counts its ids separately, so one may equal a pending call of ours.
+    if (rpc.method === 'ui/resource-teardown' && rpc.id !== undefined) {
+      this.win.parent.postMessage({ jsonrpc: '2.0', id: rpc.id, result: {} }, this.targetOrigin);
+      return;
+    }
+
+    if (rpc.method === undefined && rpc.id !== undefined && this.pending.has(rpc.id)) {
       const call = this.pending.get(rpc.id)!;
       this.pending.delete(rpc.id);
       if (rpc.error) {
-        call.reject(new Error(rpc.error.message ?? 'MCP App RPC error'));
+        call.reject(toRpcError(rpc.error, 'MCP App RPC error'));
       } else {
         call.resolve(rpc.result);
       }
@@ -127,7 +147,8 @@ export class McpAppTransport implements EscurelTransport {
     if (rpc.method === 'ui/notifications/tool-input' && rpc.params) {
       for (const cb of this.toolInputListeners) cb(rpc.params);
     } else if (rpc.method === 'ui/notifications/tool-result' && rpc.params) {
-      for (const cb of this.toolResultListeners) cb(rpc.params);
+      const result = readToolResult(rpc.params);
+      for (const cb of this.toolResultListeners) cb(result);
     }
   };
 
@@ -177,13 +198,13 @@ export class McpAppTransport implements EscurelTransport {
     return () => this.toolInputListeners.delete(cb);
   }
 
-  onToolResult(cb: (params: Record<string, unknown>) => void): () => void {
+  onToolResult(cb: (result: McpAppToolResult) => void): () => void {
     this.toolResultListeners.add(cb);
     return () => this.toolResultListeners.delete(cb);
   }
 
   notifySizeChange(width: number, height: number): void {
-    this.rpcNotify('ui/size-change', { width, height });
+    this.rpcNotify('ui/notifications/size-changed', { width, height });
   }
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {

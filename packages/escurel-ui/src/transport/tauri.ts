@@ -1,3 +1,4 @@
+import { toRpcError } from './errors';
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
@@ -92,8 +93,17 @@ export class TauriTransport implements EscurelTransport {
     this.invoke = options.invoke ?? defaultTauriInvoke();
   }
 
+  /** Rust rejects with `{message, code}`; a view needs the code, never `[object Object]`. */
+  private async rpc(args: Record<string, unknown>): Promise<unknown> {
+    try {
+      return await this.invoke('mcp_call_cmd', args);
+    } catch (err) {
+      throw toRpcError(err, 'The Escurel daemon did not answer.');
+    }
+  }
+
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    const raw = await this.invoke('mcp_call_cmd', {
+    const raw = await this.rpc({
       workspace: this.workspace,
       method: 'tools/call',
       params: { name, arguments: args },
@@ -110,7 +120,7 @@ export class TauriTransport implements EscurelTransport {
   }
 
   async listToolDescriptors(): Promise<ToolDescriptor[]> {
-    const raw = await this.invoke('mcp_call_cmd', {
+    const raw = await this.rpc({
       workspace: this.workspace,
       method: 'tools/list',
       params: {},

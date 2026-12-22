@@ -1,3 +1,4 @@
+import { EscurelError } from '../client/errors';
 import { describeError } from '../errors';
 
 /** Explicit allow-list of MCP methods the Inspector webview may request through the host. */
@@ -46,7 +47,7 @@ export interface InspectorTransportResponse {
   type: 'escurel-transport-response';
   requestId: string;
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: { code: string } };
 }
 
 /** Pure request dispatcher (no `vscode` dependency) for unit testing. */
@@ -81,10 +82,21 @@ export async function dispatchInspectorRequest(
       result,
     };
   } catch (error) {
+    // The gateway's own code (`transcript_absent`): the view picks its wording by it.
+    const code = gatewayCode(error);
     return {
       type: 'escurel-transport-response',
       requestId: req.requestId,
-      error: { code: -32000, message: describeError(error) },
+      error: {
+        code: -32000,
+        message: describeError(error),
+        ...(code ? { data: { code } } : {}),
+      },
     };
   }
+}
+
+function gatewayCode(error: unknown): string | undefined {
+  const data = error instanceof EscurelError ? (error.data as { code?: unknown } | undefined) : undefined;
+  return typeof data?.code === 'string' ? data.code : undefined;
 }

@@ -4,12 +4,6 @@
   "description": "Default least-privilege permissions for Escurel Desktop",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
-    "autostart:allow-is-enabled",
-    "dialog:allow-open",
-    "opener:allow-open-path",
-    "opener:allow-reveal-item-in-dir"
+    "core:default"
   ]
 }

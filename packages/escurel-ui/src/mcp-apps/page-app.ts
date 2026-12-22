@@ -3,12 +3,46 @@ import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
-import { unwrapMcpToolResult } from '../transport/types';
+import type { WebviewToHost } from '../shared/protocol';
+import { errorText } from '../transport/errors';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
 const el = document.createElement('escurel-page-as-ui') as EscurelPageAsUi;
+el.hostCapabilities = ['open-wikilink', 'open-page', 'refresh'];
 root.replaceChildren(el);
+
+let openPageId: string | undefined;
+
+function openPage(pageId: string): void {
+  openPageId = pageId;
+  el.error = undefined;
+  void transport
+    .expand(pageId, true)
+    .then((expanded) => {
+      if (openPageId === pageId) hydratePage(expanded);
+    })
+    .catch((err) => {
+      if (openPageId === pageId) el.error = errorText(err);
+    });
+}
+
+async function openWikilink(wikilink: string): Promise<void> {
+  try {
+    const target = await transport.resolve(wikilink);
+    if (target.exists && target.page?.page_id) openPage(target.page.page_id);
+    else el.error = `No page found for ${wikilink}.`;
+  } catch (err) {
+    el.error = errorText(err);
+  }
+}
+
+el.addEventListener('escurel-message', (e) => {
+  const msg = (e as CustomEvent<WebviewToHost>).detail;
+  if (msg.type === 'open-wikilink') void openWikilink(msg.wikilink);
+  else if (msg.type === 'open-page') openPage(msg.pageId);
+  else if (msg.type === 'refresh' && openPageId) openPage(openPageId);
+});
 
 const skillCache = new Map<string, Skill>();
 let skillsLoaded: Promise<void> | undefined;
@@ -48,9 +82,11 @@ function renderExpanded(expanded: ExpandResponse, skill: Skill): void {
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
-function hydratePage(raw: unknown): void {
-  const expanded = unwrapMcpToolResult<ExpandResponse & { skill?: Skill }>(raw);
+function hydratePage(data: unknown): void {
+  const expanded = data as (ExpandResponse & { skill?: Skill }) | null;
   if (!expanded?.page) return;
+  el.error = undefined;
+  openPageId = expanded.page.page_id;
   const skillId = expanded.page.skill ?? 'page';
   const payloadSkill =
     expanded.skill && typeof expanded.skill.id === 'string' ? expanded.skill : undefined;
@@ -74,14 +110,13 @@ function hydratePage(raw: unknown): void {
   });
 }
 
-transport.onToolResult((params) => hydratePage(params));
+transport.onToolResult((result) => {
+  if (result.error) el.error = result.error.message;
+  else hydratePage(result.data);
+});
 transport.onToolInput((params) => {
   const args = (params.arguments ?? params) as Record<string, unknown>;
-  if (typeof args.page_id === 'string') {
-    void transport.expand(args.page_id, true).then(hydratePage).catch((err) => {
-      el.error = err instanceof Error ? err.message : String(err);
-    });
-  }
+  if (typeof args.page_id === 'string') openPage(args.page_id);
 });
 
 void transport.initialize({ name: 'escurel-page', version: '0.1.0' }).catch(() => undefined);

@@ -41,6 +41,7 @@ export function mountEscurelExplorer(
 ): EscurelKnowledgeExplorer {
   const el = document.createElement('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
   if (options.initialPageId) el.initialPageId = options.initialPageId;
+  el.hostCapabilities = ['show-runs', 'open-run', 'open-thread'];
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

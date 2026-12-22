@@ -27,6 +27,7 @@ import {
   DATAZOO_WEBHOOK_DELIVERIES,
 } from '../fixtures/datazoo';
 import '../../src/components/inspector/inspector-shell';
+import { SAMPLE_MARKDOWN } from '../fixtures/inspector-sample';
 import '../../src/components/runs-panel/runs-panel';
 import '../../src/components/chat-panel/chat-panel';
 import type { EscurelInspectorShell } from '../../src/components/inspector/inspector-shell';
@@ -135,7 +136,9 @@ function makePhase2Transport(mode: 'admin' | 'solo' = 'admin'): EscurelTransport
 
 describe('<escurel-inspector-shell>', () => {
   it('renders Markdown Inspector offline in Solo mode and hides admin-only tabs cleanly', async () => {
-    const el = await fixture<EscurelInspectorShell>(html`<escurel-inspector-shell></escurel-inspector-shell>`);
+    const el = await fixture<EscurelInspectorShell>(
+      html`<escurel-inspector-shell .markdownSource=${SAMPLE_MARKDOWN}></escurel-inspector-shell>`,
+    );
     el.transport = makePhase2Transport('solo');
     await el.updateComplete;
     await new Promise((r) => setTimeout(r, 40));
@@ -152,7 +155,9 @@ describe('<escurel-inspector-shell>', () => {
 
   it('renders all 6 capability-aware tabs in Team/Admin mode with live probes & query_instance', async () => {
     const transport = makePhase2Transport('admin');
-    const el = await fixture<EscurelInspectorShell>(html`<escurel-inspector-shell></escurel-inspector-shell>`);
+    const el = await fixture<EscurelInspectorShell>(
+      html`<escurel-inspector-shell .initialQueryRef=${'sop-forecast'}></escurel-inspector-shell>`,
+    );
     el.transport = transport;
     await new Promise((r) => setTimeout(r, 60));
     await el.updateComplete;

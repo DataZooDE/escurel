@@ -73,6 +73,8 @@ export function readableSummary(summary: string | undefined): string {
 
 export interface TraceRow {
   seq: number;
+  /** 1-based position among the calls shown; `seq` is the gateway's own number. */
+  ordinal: number;
   tool: string;
   /** What it did, in words. */
   label: string;
@@ -116,6 +118,7 @@ export interface TraceAxis {
   endLabel: string;
 }
 
+const SHORT_RUN_MS = 10_000;
 const MIN_BAR_PERCENT = 1;
 const MAX_TICK_PERCENT = 90;
 const TICK_STEPS_MS = [
@@ -209,7 +212,10 @@ export function traceTimeline(
       : runStart;
   const slowest = calls.reduce((m, c) => Math.max(m, c.durationMs), 0);
   const span = traceSpan(calls, startedAt);
-  return calls.map((c) => {
+  // In a short run many steps round to one second: milliseconds keep them apart.
+  const offsetText = (ms: number): string =>
+    span && span.totalMs < SHORT_RUN_MS && ms >= 1 && ms % 1000 !== 0 ? `${Math.round(ms)} ms` : callDuration(ms);
+  return calls.map((c, index) => {
     const at = parseGatewayTime(c.at)?.getTime();
     const failed = c.status === 'error' || c.status === 'rejected';
     const barPercent = slowest > 0 ? Math.round((c.durationMs / slowest) * 100) : 0;
@@ -221,6 +227,7 @@ export function traceTimeline(
     }
     return {
       seq: c.seq,
+      ordinal: index + 1,
       tool: c.tool,
       label: toolWords(c.tool),
       outcome: c.status === 'error' ? 'failed' : c.status,
@@ -228,7 +235,7 @@ export function traceTimeline(
       detail: c.errorCode ?? '',
       offset:
         start !== undefined && at !== undefined
-          ? `+${callDuration(Math.max(0, at - start))}`.replace('+< 1 ms', '+0 ms')
+          ? `+${offsetText(Math.max(0, at - start))}`.replace('+< 1 ms', '+0 ms')
           : '',
       duration: callDuration(c.durationMs),
       barPercent,

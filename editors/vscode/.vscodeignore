@@ -1,18 +1,15 @@
+# An allowlist. vsce ships a file when ANY `!` line matches it, whatever the order, so a broad
+# `!dist/**` cannot be narrowed again: name exactly what the extension needs.
 **
-!dist/**
-# Test and visual-harness bundles are build outputs of the test suites, not part of the extension.
-dist/test/**
-!media/**
-!docs/SPEC.md
-!docs/BACKEND_GAPS.md
-!README.md
 !package.json
+!README.md
+!CHANGELOG.md
 !LICENSE
-
-# `loro-crdt` is the one module that must ship UNBUNDLED: its Node build requires a
-# `.wasm` file next to itself, which a bundle cannot carry. Only the Node build and
-# the manifest that points `require` at it — the browser/bundler/web builds are dead
-# weight in an extension host. `vsce package` must therefore NOT pass
-# `--no-dependencies`, which drops node_modules wholesale.
-!node_modules/loro-crdt/package.json
-!node_modules/loro-crdt/nodejs/**
+!dist/extension.js
+!dist/webview/*.js
+# loro-crdt ships unbundled, copied here by esbuild.mjs: its Node build reads a `.wasm` beside itself.
+!dist/vendor/loro-crdt/package.json
+!dist/vendor/loro-crdt/nodejs/**/*.js
+!dist/vendor/loro-crdt/nodejs/**/*.wasm
+!media/**
+!themes/**
