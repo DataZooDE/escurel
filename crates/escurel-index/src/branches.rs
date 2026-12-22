@@ -81,7 +81,7 @@ fn row_to_branch(row: &duckdb::Row<'_>) -> duckdb::Result<BranchInfo> {
 }
 
 const SELECT_BRANCH: &str = "SELECT name, base_version, author, status, reason, decided_by, \
-     strftime(created_at, '%Y-%m-%dT%H:%M:%SZ'), minted_by, requested_by FROM branches";
+     strftime(timezone('UTC', CAST(created_at AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), minted_by, requested_by FROM branches";
 
 impl Indexer {
     /// Register a branch. Returns `Ok(None)` when one of that name already
@@ -282,5 +282,48 @@ impl Indexer {
                 |row| row.get::<_, String>(0),
             )
             .ok())
+    }
+}
+
+#[cfg(test)]
+mod utc_timestamp_tests {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use crate::{Indexer, Migrator};
+
+    #[tokio::test]
+    async fn branch_created_at_is_real_utc() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
+
+        let before = Utc::now();
+        let branch = idx
+            .create_branch("agent/utc-test", "tester", "v1", None, None)
+            .await
+            .unwrap()
+            .expect("branch created");
+        let after = Utc::now();
+
+        let parsed = DateTime::parse_from_rfc3339(&branch.created_at)
+            .expect("branch.created_at must be valid RFC3339 UTC")
+            .with_timezone(&Utc);
+        let delta = (parsed - before).num_seconds();
+        assert!(
+            delta >= -2 && parsed <= after + chrono::Duration::seconds(2),
+            "branch.created_at ({}) is not real UTC (expected between {} and {}, delta={}s)",
+            branch.created_at,
+            before.to_rfc3339(),
+            after.to_rfc3339(),
+            delta
+        );
     }
 }
