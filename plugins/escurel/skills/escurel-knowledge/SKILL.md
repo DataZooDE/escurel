@@ -60,9 +60,11 @@ Per-request narrowing (`?profile=` or `X-Escurel-Profile`) can only narrow — n
    ...
    ```
 4. Write via `update_page(page_id="markdown/instances/decision/adopt-duckir.md", content=..., base_sha256=...)` (omit `base_sha256` only when creating a brand-new page).
-5. On a team server with `autonomy: review`, prefer `capture_event` or `create_draft` (available in `knowledge`/`agent` profiles) so a human reviews and promotes the change.
+5. On a team server with `autonomy: review`, prefer `capture_event` (`knowledge`/`agent`/`full`) or `create_draft` (`agent`/`full`) so a human reviews and promotes the change.
 
 ## CLI equivalents (JSON default, `--format table` for humans)
+
+In zero-pre-install plugin mode, invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (or fall back to `escurel` if it is on `PATH`):
 
 ```sh
 escurel search "migration plan" --k 5 --format table

@@ -517,8 +517,145 @@ fn solo_runner_hostname() -> String {
     "local".to_owned()
 }
 
+fn find_echo_harness_binary(
+    env_override: Option<&std::ffi::OsStr>,
+    current_exe: Option<&Path>,
+    runner_bin: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override
+        && !raw.is_empty()
+    {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "escurel-echo-harness.exe"
+    } else {
+        "escurel-echo-harness"
+    };
+    for anchor in [current_exe, runner_bin].into_iter().flatten() {
+        if let Some(dir) = anchor.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            if let Some(parent) = dir.parent() {
+                let up = parent.join(exe_name);
+                if up.is_file() {
+                    return Some(up);
+                }
+            }
+        }
+    }
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_on_path_or_dirs(
+    name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            name.to_owned(),
+        ]
+    } else {
+        vec![name.to_owned()]
+    };
+    let mut dirs = Vec::new();
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for dir in extra_dirs {
+        if !dir.as_os_str().is_empty() && !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    for dir in dirs {
+        for cand in &candidates {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn detect_harnesses_with_builtins(
+    mut found: Vec<DetectedHarness>,
+    env_echo: Option<&std::ffi::OsStr>,
+    current_exe: Option<&Path>,
+    runner_bin: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Vec<DetectedHarness> {
+    if !found.iter().any(|h| h.name == "pi")
+        && let Some(path) = find_on_path_or_dirs("pi", path_var, extra_dirs)
+    {
+        found.push(DetectedHarness {
+            name: "pi".to_owned(),
+            path,
+        });
+    }
+    if !found.iter().any(|h| h.name == "echo")
+        && let Some(path) = find_echo_harness_binary(env_echo, current_exe, runner_bin, path_var)
+    {
+        found.push(DetectedHarness {
+            name: "echo".to_owned(),
+            path,
+        });
+    }
+    found
+}
+
+fn detect_runner_harnesses() -> Vec<DetectedHarness> {
+    let base = detect_local_harnesses();
+    let env_echo = std::env::var_os("ESCUREL_ECHO_HARNESS_BIN");
+    let current_exe = std::env::current_exe().ok();
+    let runner_bin = find_runner_binary(None).ok();
+    let path_var = std::env::var_os("PATH");
+    let mut extra_dirs = Vec::new();
+    if let Some(home) = non_empty_env("HOME").map(PathBuf::from) {
+        extra_dirs.push(home.join(".local").join("bin"));
+        extra_dirs.push(home.join(".npm-global").join("bin"));
+        extra_dirs.push(home.join(".cargo").join("bin"));
+    }
+    if cfg!(target_os = "macos") {
+        extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
+    if !cfg!(windows) {
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    detect_harnesses_with_builtins(
+        base,
+        env_echo.as_deref(),
+        current_exe.as_deref(),
+        runner_bin.as_deref(),
+        path_var.as_deref(),
+        &extra_dirs,
+    )
+}
+
 fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
-    let detected = detect_local_harnesses();
+    let detected = detect_runner_harnesses();
     let lock = inspect_runner_lock(data_dir);
     let log_file = runner_log_path(data_dir).display().to_string();
     match lock {
@@ -670,7 +807,7 @@ pub async fn cmd_runner(
 ) -> Result<Value> {
     match cmd {
         RunnerCmd::Detect => {
-            let detected: Vec<DetectedHarness> = detect_local_harnesses();
+            let detected: Vec<DetectedHarness> = detect_runner_harnesses();
             Ok(serde_json::to_value(detected)?)
         }
         RunnerCmd::Status => {
@@ -2215,6 +2352,61 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 .as_ref()
                 .and_then(|s| s.path.as_deref())
                 .map(|p| expand_tilde(p).display().to_string());
+            if ws.pack.as_deref() == Some("personal-kb") && sync_dir_ok {
+                let pack_root = ws
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .map(expand_tilde)
+                    .or_else(|| {
+                        ws.sync
+                            .is_none()
+                            .then(|| escurel_local::default_workspace_sync_dir(&ProcessEnv, name))
+                            .flatten()
+                    });
+                if let Some(root) = pack_root {
+                    let skills_dir = root.join("markdown").join("skills");
+                    let skill_files: Vec<_> = std::fs::read_dir(&skills_dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|e| {
+                            let p = e.path();
+                            p.is_file()
+                                && p.extension().and_then(|x| x.to_str()) == Some("md")
+                        })
+                        .collect();
+                    let has_document = skills_dir.join("document.md").is_file();
+                    if skill_files.is_empty() || !has_document {
+                        let missing = if skill_files.is_empty() {
+                            "no user skill files found"
+                        } else {
+                            "missing `document.md`"
+                        };
+                        all_ok = false;
+                        checks.push(json!({
+                            "name": format!("workspace:{name}:pack"),
+                            "ok": false,
+                            "status": "pack_not_seeded",
+                            "detail": format!(
+                                "pack `personal-kb` is configured, but {} ({missing}); document ingest will fail with no_handler_skill until the pack is seeded",
+                                skills_dir.display()
+                            ),
+                        }));
+                    } else {
+                        checks.push(json!({
+                            "name": format!("workspace:{name}:pack"),
+                            "ok": true,
+                            "status": "ok",
+                            "detail": format!(
+                                "personal-kb seeded ({} skill file(s), document.md present)",
+                                skill_files.len()
+                            ),
+                        }));
+                    }
+                }
+            }
             let ws_ok = isolated
                 && sync_dir_ok
                 && sync_config_ok
@@ -3043,5 +3235,171 @@ pack = "project-memory"
         rotate_log_if_large(&log_path, 1024).unwrap();
         assert!(!log_path.exists(), "oversized log must be rotated");
         assert!(dir.path().join("server.log.old").is_file());
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_when_personal_kb_pack_not_seeded_and_passes_when_seeded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        write_secret_0600(&data_dir.join("token"), "doctor-pack-test-token\n").unwrap();
+
+        let sync_dir = dir.path().join("personal-sync");
+        std::fs::create_dir_all(sync_dir.join("markdown").join("skills")).unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{}"
+listen_http = "127.0.0.1:8080"
+default_workspace = "personal"
+
+[workspaces.personal]
+pack = "personal-kb"
+
+[workspaces.personal.sync]
+kind = "local_folder"
+path = "{}"
+"#,
+                data_dir.display(),
+                sync_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let unseeded = cmd_doctor(DoctorArgs { server_bin: None }, Some(&cfg_path))
+            .await
+            .unwrap();
+        let checks = unseeded["checks"].as_array().unwrap();
+        let pack_check = checks
+            .iter()
+            .find(|c| c["name"] == "workspace:personal:pack")
+            .unwrap_or_else(|| panic!("expected workspace:personal:pack check in {unseeded}"));
+        assert_eq!(pack_check["ok"], json!(false), "{pack_check}");
+        assert_eq!(pack_check["status"], json!("pack_not_seeded"), "{pack_check}");
+        assert_eq!(unseeded["ok"], json!(false), "{unseeded}");
+
+        std::fs::write(
+            sync_dir.join("markdown").join("skills").join("document.md"),
+            "---\nkind: skill\nid: document\nsummary: Uploaded document\n---\n",
+        )
+        .unwrap();
+
+        let seeded = cmd_doctor(DoctorArgs { server_bin: None }, Some(&cfg_path))
+            .await
+            .unwrap();
+        let pack_check_ok = seeded["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "workspace:personal:pack")
+            .unwrap_or_else(|| panic!("expected workspace:personal:pack check in {seeded}"));
+        assert_eq!(pack_check_ok["ok"], json!(true), "{pack_check_ok}");
+    }
+
+    #[test]
+    fn detect_harnesses_with_builtins_finds_echo_and_pi() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let path_dir = dir.path().join("path");
+        let runner_dir = dir.path().join("runner");
+        let override_dir = dir.path().join("override");
+        for d in [&bin_dir, &path_dir, &runner_dir, &override_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let echo_name = if cfg!(windows) {
+            "escurel-echo-harness.exe"
+        } else {
+            "escurel-echo-harness"
+        };
+        let pi_name = if cfg!(windows) { "pi.exe" } else { "pi" };
+
+        let echo_override = override_dir.join(echo_name);
+        let echo_sibling = bin_dir.join(echo_name);
+        let echo_runner_sib = runner_dir.join(echo_name);
+        let echo_path = path_dir.join(echo_name);
+        let pi_path = path_dir.join(pi_name);
+        let fake_exe = bin_dir.join("escurel");
+        let fake_runner = runner_dir.join("escurel-runner");
+
+        for f in [
+            &echo_override,
+            &echo_sibling,
+            &echo_runner_sib,
+            &echo_path,
+            &pi_path,
+            &fake_exe,
+            &fake_runner,
+        ] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+
+        let base = vec![DetectedHarness {
+            name: "claude".to_owned(),
+            path: PathBuf::from("/usr/bin/claude"),
+        }];
+
+        // 1. Env override wins for echo; pi discovered on PATH; base order preserved.
+        let found = detect_harnesses_with_builtins(
+            base.clone(),
+            Some(echo_override.as_os_str()),
+            Some(&fake_exe),
+            Some(&fake_runner),
+            Some(path_dir.as_os_str()),
+            &[],
+        );
+        assert_eq!(found[0].name, "claude");
+        let pi = found.iter().find(|h| h.name == "pi").unwrap();
+        assert_eq!(pi.path, pi_path);
+        let echo = found.iter().find(|h| h.name == "echo").unwrap();
+        assert_eq!(echo.path, echo_override);
+
+        // 2. Sibling next to escurel wins when env override absent.
+        let found_sib = detect_harnesses_with_builtins(
+            base.clone(),
+            None,
+            Some(&fake_exe),
+            Some(&fake_runner),
+            Some(path_dir.as_os_str()),
+            &[],
+        );
+        assert_eq!(
+            found_sib.iter().find(|h| h.name == "echo").unwrap().path,
+            echo_sibling
+        );
+
+        // 3. Sibling next to escurel-runner wins when not next to escurel.
+        std::fs::remove_file(&echo_sibling).unwrap();
+        let found_rsib = detect_harnesses_with_builtins(
+            base.clone(),
+            None,
+            Some(&fake_exe),
+            Some(&fake_runner),
+            Some(path_dir.as_os_str()),
+            &[],
+        );
+        assert_eq!(
+            found_rsib.iter().find(|h| h.name == "echo").unwrap().path,
+            echo_runner_sib
+        );
+
+        // 4. Falls back to PATH when siblings absent.
+        std::fs::remove_file(&echo_runner_sib).unwrap();
+        let found_path = detect_harnesses_with_builtins(
+            base,
+            None,
+            Some(&fake_exe),
+            Some(&fake_runner),
+            Some(path_dir.as_os_str()),
+            &[],
+        );
+        assert_eq!(
+            found_path.iter().find(|h| h.name == "echo").unwrap().path,
+            echo_path
+        );
     }
 }

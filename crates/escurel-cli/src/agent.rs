@@ -973,6 +973,10 @@ async fn expand(client: &Client, page_id: String) -> Result<Value> {
             ..Default::default()
         })
         .await?;
+    Ok(expand_json(resp))
+}
+
+fn expand_json(resp: escurel_client::ExpandResponse) -> Value {
     let mut out = json!({
         "page": resp.page.map(page_ref),
         "frontmatter": json_or_null(&resp.frontmatter),
@@ -989,12 +993,18 @@ async fn expand(client: &Client, page_id: String) -> Result<Value> {
             "alias": opt(&w.alias),
         })).collect::<Vec<_>>(),
     });
+    if let Some(sha) = resp.content_sha256 {
+        out["content_sha256"] = json!(sha);
+    }
+    if let Some(version) = resp.version {
+        out["version"] = json!(version);
+    }
     // Shadowed-base drift object (REQ-LAYER-03): printed only when the
     // server reports one (a tenant overlay shadowing a pack base skill).
     if let Some(shadow) = resp.shadow {
         out["shadow"] = shadow;
     }
-    Ok(out)
+    out
 }
 
 /// Parse an optional CLI string argument as JSON; empty/absent → `null`.
@@ -1704,14 +1714,71 @@ async fn event_cmd(client: &Client, cmd: EventCmd) -> Result<Value> {
     }
 }
 
-/// Render one draft. The proposed markdown is elided by default: a review
-/// queue printed in full is unreadable, and `--full` (or `draft promote`'s
-/// own conflict output) is where the bytes belong.
+/// Extract a readable single-line title or body preview from draft markdown
+/// for `--format table` output (skipping YAML frontmatter delimiters so tables
+/// never display bare `---`).
+pub(crate) fn draft_preview(content: &str) -> String {
+    let mut fm_title: Option<&str> = None;
+    let body = if let Some(rest) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    {
+        if let Some((fm, after)) = rest
+            .split_once("\n---\n")
+            .or_else(|| rest.split_once("\n---\r\n"))
+        {
+            for line in fm.lines() {
+                if let Some(val) = line.strip_prefix("title:") {
+                    let trimmed = val
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .trim();
+                    if !trimmed.is_empty() {
+                        fm_title = Some(trimmed);
+                        break;
+                    }
+                }
+            }
+            after
+        } else {
+            rest
+        }
+    } else {
+        content
+    };
+
+    let candidate = fm_title
+        .or_else(|| {
+            body.lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+        })
+        .or_else(|| {
+            content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && *l != "---")
+        })
+        .unwrap_or("");
+
+    const MAX_CHARS: usize = 80;
+    if candidate.chars().count() > MAX_CHARS {
+        let mut s: String = candidate.chars().take(MAX_CHARS - 1).collect();
+        s.push('…');
+        s
+    } else {
+        candidate.to_owned()
+    }
+}
+
+/// Render one draft. JSON output always carries the full proposed markdown;
+/// table mode swaps `content` for [`draft_preview`] unless `--full` is passed.
 pub(crate) fn draft_json(d: escurel_client::Draft, full: bool) -> Value {
     let content = if full {
         json!(d.content)
     } else {
-        json!(d.content.lines().take(1).collect::<String>())
+        json!(draft_preview(&d.content))
     };
     json!({
         "draft_id": d.draft_id,
@@ -1822,13 +1889,13 @@ async fn draft_cmd(client: &Client, cmd: DraftCmd) -> Result<Value> {
                 "issues": resp.issues,
             }))
         }
-        DraftCmd::List { limit, full } => {
+        DraftCmd::List { limit, full: _ } => {
             let resp = client.list_drafts(ListDraftsRequest { limit }).await?;
             Ok(json!({
                 "drafts": resp
                     .drafts
                     .into_iter()
-                    .map(|d| draft_json(d, full))
+                    .map(|d| draft_json(d, true))
                     .collect::<Vec<_>>(),
             }))
         }
@@ -1997,5 +2064,38 @@ mod tests {
         assert!(is_ignored_temp_file(Path::new("SCRATCH.TMP")));
         assert!(!is_ignored_temp_file(Path::new("draft.docx")));
         assert!(!is_ignored_temp_file(Path::new("notes.md")));
+    }
+
+    #[test]
+    fn expand_json_preserves_content_sha256_and_version_when_present() {
+        let resp = escurel_client::ExpandResponse {
+            content_sha256: Some("a".repeat(64)),
+            version: Some("v42".to_owned()),
+            ..Default::default()
+        };
+        let with_guard = super::expand_json(resp);
+        assert_eq!(with_guard["content_sha256"], "a".repeat(64));
+        assert_eq!(with_guard["version"], "v42");
+
+        let empty = super::expand_json(escurel_client::ExpandResponse::default());
+        assert!(empty.get("content_sha256").is_none());
+        assert!(empty.get("version").is_none());
+    }
+
+    #[test]
+    fn draft_preview_prefers_frontmatter_title_or_first_body_line() {
+        let with_title = "---\nkind: instance\ntitle: \"Q3 Supplier Review\"\n---\n\nBody text.\n";
+        assert_eq!(super::draft_preview(with_title), "Q3 Supplier Review");
+
+        let without_title = "---\nkind: instance\nid: note-1\n---\n\n# Heading Preview\n\nMore.\n";
+        assert_eq!(super::draft_preview(without_title), "Heading Preview");
+
+        let plain = "Plain draft body line\nSecond line";
+        assert_eq!(super::draft_preview(plain), "Plain draft body line");
+
+        let long = format!("---\nid: x\n---\n\n{}", "a".repeat(120));
+        let preview = super::draft_preview(&long);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with('…'));
     }
 }

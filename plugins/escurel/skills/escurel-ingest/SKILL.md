@@ -23,6 +23,8 @@ Supported extensions (inferred automatically when `--content-type` is omitted):
 
 ## CLI ingestion (single file, multi-file, recursive folder)
 
+In zero-pre-install plugin mode, invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (or fall back to `escurel` if it is on `PATH`).
+
 ```sh
 # Single file (MIME inferred from extension)
 escurel ingest ./reports/q4-review.pdf

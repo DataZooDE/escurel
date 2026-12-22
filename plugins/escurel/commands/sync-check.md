@@ -7,7 +7,7 @@ Check workspace sync health and resolve any OS or peer sync conflicts safely. Ar
 
 Use the `escurel-sync` and `escurel-operate` skills.
 
-1. Run `escurel workspace list --format table`, `escurel status --format table`, and `escurel doctor --format table` (scoping with `--workspace <name>` if provided).
+1. Run `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" workspace list --format table`, `status --format table`, and `doctor --format table` (falling back to `escurel` if on `PATH`; scoping with `--workspace <name>` if provided).
 2. Summarize for the active/requested workspace:
    - Daemon & readiness state (`retrieval_mode`, `embedding_provider`, any `/readyz` notices).
    - Configured sync mode (local only, local `--sync-dir` watcher, or ownerless `PeerMirror` via OneDrive/Google Drive).
