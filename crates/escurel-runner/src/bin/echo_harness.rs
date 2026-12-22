@@ -240,7 +240,29 @@ fn needs_yaml_quoting(s: &str) -> bool {
     if s.contains("[[") || s.contains("]]") || s.contains(": ") || s.contains(" #") {
         return true;
     }
-    if s.chars().any(|c| matches!(c, '\n' | '\r' | '\t' | '"' | '\\' | '{' | '}' | '[' | ']' | ',' | '&' | '*' | '!' | '|' | '>' | '\'' | '%' | '@' | '`')) {
+    if s.chars().any(|c| {
+        matches!(
+            c,
+            '\n' | '\r'
+                | '\t'
+                | '"'
+                | '\\'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | ','
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '%'
+                | '@'
+                | '`'
+        )
+    }) {
         return true;
     }
     if s.starts_with(['-', '?', ':']) {

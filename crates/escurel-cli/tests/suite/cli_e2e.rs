@@ -465,7 +465,10 @@ async fn draft_list_json_preserves_full_content_and_table_shows_preview() {
         .find(|d| d["draft_id"] == draft_id)
         .unwrap_or_else(|| panic!("created draft missing from list: {listed}"));
     let content = entry["content"].as_str().unwrap();
-    assert_ne!(content, "---", "draft list JSON must not truncate content to ---: {entry}");
+    assert_ne!(
+        content, "---",
+        "draft list JSON must not truncate content to ---: {entry}"
+    );
     assert!(
         content.contains("Updated account summary for Acme Corp."),
         "draft list JSON must preserve full proposed content: {entry}"

@@ -736,7 +736,9 @@ async fn content_text_mirrors_compact_json_and_structured_content_is_the_full_re
         .unwrap_or_else(|e| panic!("list_instances content[0].text must be JSON ({e}): {ptext}"));
     assert_eq!(pparsed["instances"].as_array().unwrap().len(), 3, "{ptext}");
     assert!(
-        pparsed["next_cursor"].as_str().is_some_and(|c| !c.is_empty()),
+        pparsed["next_cursor"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
         "{ptext}"
     );
 

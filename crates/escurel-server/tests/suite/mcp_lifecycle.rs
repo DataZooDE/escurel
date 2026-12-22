@@ -181,7 +181,10 @@ async fn mcp_streamable_http_lifecycle_round_trips() {
         .unwrap_or_else(|e| panic!("content[0].text must be valid JSON ({e}): {text}"));
     // Programmatic clients read the raw payload from `structuredContent`.
     let structured = &call_result["structuredContent"];
-    assert_eq!(&text_json, structured, "content[0].text mirrors structuredContent");
+    assert_eq!(
+        &text_json, structured,
+        "content[0].text mirrors structuredContent"
+    );
     let event_id = structured["event_id"]
         .as_str()
         .expect("event_id")

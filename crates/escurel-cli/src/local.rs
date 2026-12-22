@@ -2373,8 +2373,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                         .flatten()
                         .filter(|e| {
                             let p = e.path();
-                            p.is_file()
-                                && p.extension().and_then(|x| x.to_str()) == Some("md")
+                            p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("md")
                         })
                         .collect();
                     let has_document = skills_dir.join("document.md").is_file();
@@ -3280,7 +3279,11 @@ path = "{}"
             .find(|c| c["name"] == "workspace:personal:pack")
             .unwrap_or_else(|| panic!("expected workspace:personal:pack check in {unseeded}"));
         assert_eq!(pack_check["ok"], json!(false), "{pack_check}");
-        assert_eq!(pack_check["status"], json!("pack_not_seeded"), "{pack_check}");
+        assert_eq!(
+            pack_check["status"],
+            json!("pack_not_seeded"),
+            "{pack_check}"
+        );
         assert_eq!(unseeded["ok"], json!(false), "{unseeded}");
 
         std::fs::write(

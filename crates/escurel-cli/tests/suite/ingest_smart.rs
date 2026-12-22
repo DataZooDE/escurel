@@ -525,7 +525,11 @@ async fn single_file_ingest_fail_on_error_exits_nonzero_on_no_handler() {
 
     let dir = tempfile::tempdir().unwrap();
     let md_file = dir.path().join("incident.md");
-    std::fs::write(&md_file, "# Incident Briefing\n\nNo document skill seeded.\n").unwrap();
+    std::fs::write(
+        &md_file,
+        "# Incident Briefing\n\nNo document skill seeded.\n",
+    )
+    .unwrap();
 
     let out = run_cli(
         &h,

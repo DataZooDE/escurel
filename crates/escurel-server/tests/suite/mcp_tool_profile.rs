@@ -1563,8 +1563,9 @@ pack = "personal-kb"
     let skills_text = skills_resp["result"]["content"][0]["text"]
         .as_str()
         .expect("content[0].text");
-    let skills_json: Value = serde_json::from_str(skills_text)
-        .unwrap_or_else(|e| panic!("list_skills content[0].text must be JSON ({e}): {skills_text}"));
+    let skills_json: Value = serde_json::from_str(skills_text).unwrap_or_else(|e| {
+        panic!("list_skills content[0].text must be JSON ({e}): {skills_text}")
+    });
     assert_eq!(skills_json, skills_resp["result"]["structuredContent"]);
     let skill_ids: Vec<&str> = skills_json["skills"]
         .as_array()
@@ -1595,7 +1596,10 @@ pack = "personal-kb"
         json!({ "run_id": "run-local-01", "skill": "note" }),
     )
     .await;
-    assert_eq!(minted["result"]["isError"], false, "mint_run_token: {minted}");
+    assert_eq!(
+        minted["result"]["isError"], false,
+        "mint_run_token: {minted}"
+    );
     let run_jwt = minted["result"]["structuredContent"]["token"]
         .as_str()
         .expect("minted run token")
@@ -1608,7 +1612,10 @@ pack = "personal-kb"
         "minted token must never leak into content[0].text"
     );
     let who = tools_call(&mcp_url, Some(&run_jwt), None, "whoami", json!({})).await;
-    assert_eq!(who["result"]["isError"], false, "whoami with run jwt: {who}");
+    assert_eq!(
+        who["result"]["isError"], false,
+        "whoami with run jwt: {who}"
+    );
     assert_eq!(who["result"]["structuredContent"]["subject"], "agent:note");
     assert_eq!(who["result"]["structuredContent"]["tenant"], "personal");
 
@@ -1633,7 +1640,10 @@ pack = "personal-kb"
     )
     .await;
     assert_eq!(held["result"]["isError"], false, "held write: {held}");
-    assert_eq!(held["result"]["structuredContent"]["held_for_review"], true, "{held}");
+    assert_eq!(
+        held["result"]["structuredContent"]["held_for_review"], true,
+        "{held}"
+    );
     let draft_id = held["result"]["structuredContent"]["draft"]["draft_id"]
         .as_str()
         .expect("draft.draft_id")
@@ -1642,8 +1652,7 @@ pack = "personal-kb"
     let skills_with_draft =
         tools_call(&mcp_url, Some(token_value), None, "list_skills", json!({})).await;
     assert_eq!(
-        skills_with_draft["result"]["structuredContent"]["open_draft_count"],
-        1,
+        skills_with_draft["result"]["structuredContent"]["open_draft_count"], 1,
         "list_skills must surface open_draft_count when drafts exist: {skills_with_draft}"
     );
     let promoted = tools_call(
@@ -1654,7 +1663,10 @@ pack = "personal-kb"
         json!({ "draft_id": draft_id }),
     )
     .await;
-    assert_eq!(promoted["result"]["isError"], false, "promote_draft: {promoted}");
+    assert_eq!(
+        promoted["result"]["isError"], false,
+        "promote_draft: {promoted}"
+    );
 
     // 4. expand and search mirror real parseable JSON into content[0].text.
     let exp = tools_call(
@@ -1665,8 +1677,9 @@ pack = "personal-kb"
         json!({ "page_id": "markdown/instances/proposal/p-1.md" }),
     )
     .await;
-    let exp_json: Value = serde_json::from_str(exp["result"]["content"][0]["text"].as_str().unwrap())
-        .expect("expand content[0].text JSON");
+    let exp_json: Value =
+        serde_json::from_str(exp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("expand content[0].text JSON");
     assert_eq!(exp_json, exp["result"]["structuredContent"]);
     assert_eq!(exp_json["frontmatter"]["id"], "p-1");
 

@@ -1729,11 +1729,7 @@ pub(crate) fn draft_preview(content: &str) -> String {
         {
             for line in fm.lines() {
                 if let Some(val) = line.strip_prefix("title:") {
-                    let trimmed = val
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .trim();
+                    let trimmed = val.trim().trim_matches('"').trim_matches('\'').trim();
                     if !trimmed.is_empty() {
                         fm_title = Some(trimmed);
                         break;

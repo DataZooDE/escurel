@@ -281,13 +281,21 @@ mod tests {
     #[test]
     fn unclaim_clears_live_lease_without_erasing_processed_tombstone() {
         let c = EventClaims::open(None).unwrap();
-        assert!(c.claim("e_live", "runner-1", 60_000, 100, None).unwrap().won);
+        assert!(
+            c.claim("e_live", "runner-1", 60_000, 100, None)
+                .unwrap()
+                .won
+        );
         assert!(c.live("e_live", 200).unwrap().is_some());
         c.unclaim("e_live").unwrap();
         assert_eq!(c.live("e_live", 200).unwrap(), None);
 
         // An assign tombstone must survive unclaim.
-        assert!(c.claim("e_done", "runner-1", 60_000, 100, None).unwrap().won);
+        assert!(
+            c.claim("e_done", "runner-1", 60_000, 100, None)
+                .unwrap()
+                .won
+        );
         c.release("e_done", 200).unwrap();
         c.unclaim("e_done").unwrap();
         let lost = c.claim("e_done", "runner-2", 60_000, 300, None).unwrap();

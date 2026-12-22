@@ -6467,18 +6467,19 @@ fn load_or_generate_local_signing_key(path: &std::path::Path) -> Result<String, 
             use std::os::unix::fs::DirBuilderExt as _;
             builder.mode(0o700);
         }
-        builder.create(parent).map_err(|source| ConfigError::DataDir {
-            path: parent.display().to_string(),
-            source,
-        })?;
+        builder
+            .create(parent)
+            .map_err(|source| ConfigError::DataDir {
+                path: parent.display().to_string(),
+                source,
+            })?;
     }
-    let pem = escurel_auth::Signer::generate_rsa_pkcs1_pem().map_err(|_| {
-        ConfigError::InvalidValue {
+    let pem =
+        escurel_auth::Signer::generate_rsa_pkcs1_pem().map_err(|_| ConfigError::InvalidValue {
             var: "ESCUREL_AUTH_SIGNING_KEY",
             value: "<redacted>".to_owned(),
             reason: "failed to generate local RSA signing key",
-        }
-    })?;
+        })?;
     let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
     {
         use std::io::Write as _;

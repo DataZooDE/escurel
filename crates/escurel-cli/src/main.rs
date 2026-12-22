@@ -343,7 +343,10 @@ async fn run(cli: Cli) -> Result<()> {
             let fail_on_error = matches!(&other, Command::Ingest(a) if a.fail_on_error);
             let compact_draft_table = matches!(
                 (&other, fmt),
-                (Command::Draft(agent::DraftCmd::List { full: false, .. }), Format::Table)
+                (
+                    Command::Draft(agent::DraftCmd::List { full: false, .. }),
+                    Format::Table
+                )
             );
             let client = Client::connect(&server, token).await?;
             let mut value = agent::run(&client, other).await?;
@@ -396,7 +399,9 @@ fn ingest_error_message(value: &serde_json::Value) -> Option<String> {
         return if detail.is_empty() {
             Some(format!("ingest failed with status `{status_label}`"))
         } else {
-            Some(format!("ingest failed with status `{status_label}` ({detail})"))
+            Some(format!(
+                "ingest failed with status `{status_label}` ({detail})"
+            ))
         };
     }
     None
@@ -415,7 +420,10 @@ mod tests {
                 .unwrap()
                 .contains("1 file(s) failed")
         );
-        assert_eq!(ingest_error_message(&json!({ "indexed": 2, "failed": 0 })), None);
+        assert_eq!(
+            ingest_error_message(&json!({ "indexed": 2, "failed": 0 })),
+            None
+        );
 
         let no_handler = json!({
             "event_id": "01TEST",
