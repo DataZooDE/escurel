@@ -857,3 +857,22 @@ async fn run_usage_and_a_windowed_event_list() {
     assert_eq!(ids, ["run:r1:finished"], "{listed}");
     h.process.shutdown().await;
 }
+
+#[test]
+fn tenant_update_rejects_unknown_status() {
+    // Rejected while parsing: no gateway is ever contacted.
+    let out = Command::cargo_bin("escurel")
+        .unwrap()
+        .env("ESCUREL_SERVER", "http://127.0.0.1:1")
+        .args([
+            "admin", "tenant", "update", "--id", "acme", "--status", "suspend",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("active") && err.contains("suspended"),
+        "must list the valid values: {err}"
+    );
+}

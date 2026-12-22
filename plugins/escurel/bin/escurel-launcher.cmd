@@ -58,7 +58,7 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "  if (-not (Test-Path -LiteralPath (Join-Path $stagedDir 'escurel.exe'))) { Fail 'archive missing escurel.exe' }; " ^
   "  $versionDir = Join-Path $cacheRoot $version; " ^
   "  if (Test-Path -LiteralPath $versionDir) { " ^
-  "    if ($env:ESCUREL_FORCE_DOWNLOAD -eq '1') { " ^
+  "    if ($env:ESCUREL_FORCE_DOWNLOAD -eq '1' -or -not (Test-Path -LiteralPath (Join-Path $versionDir 'escurel.exe') -PathType Leaf)) { " ^
   "      $oldDir = Join-Path $tmpDir ('old-' + $version); " ^
   "      Move-Item -LiteralPath $versionDir -Destination $oldDir; " ^
   "      try { Move-Item -LiteralPath $stagedDir -Destination $versionDir } catch { if (Test-Path -LiteralPath $oldDir) { Move-Item -LiteralPath $oldDir -Destination $versionDir }; throw } " ^
@@ -67,9 +67,17 @@ for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -ExecutionPolicy By
   "  $currentDir = Join-Path $cacheRoot 'current'; " ^
   "  $currentTmp = Join-Path $cacheRoot ('.current.' + [Guid]::NewGuid().ToString('N')); " ^
   "  Copy-Item -LiteralPath $versionDir -Destination $currentTmp -Recurse -Force; " ^
-  "  if (Test-Path -LiteralPath $currentDir) { Remove-Item -LiteralPath $currentDir -Recurse -Force }; " ^
-  "  Move-Item -LiteralPath $currentTmp -Destination $currentDir; " ^
-  "  $currentBin = Join-Path $currentDir 'escurel.exe'; " ^
+  "  $currentOld = Join-Path $cacheRoot ('.old-current.' + [Guid]::NewGuid().ToString('N')); " ^
+  "  try { " ^
+  "    if (Test-Path -LiteralPath $currentDir) { Move-Item -LiteralPath $currentDir -Destination $currentOld }; " ^
+  "    Move-Item -LiteralPath $currentTmp -Destination $currentDir; " ^
+  "    $currentBin = Join-Path $currentDir 'escurel.exe' " ^
+  "  } catch { " ^
+  "    Log ('could not replace current (is escurel running?), using ' + $versionDir); " ^
+  "    if ((Test-Path -LiteralPath $currentOld) -and -not (Test-Path -LiteralPath $currentDir)) { Move-Item -LiteralPath $currentOld -Destination $currentDir }; " ^
+  "    $currentBin = Join-Path $versionDir 'escurel.exe' " ^
+  "  }; " ^
+  "  foreach ($d in $currentTmp, $currentOld) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }; " ^
   "} finally { " ^
   "  if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } " ^
   "}; " ^

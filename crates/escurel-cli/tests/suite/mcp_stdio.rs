@@ -63,7 +63,7 @@ fn escurel_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("escurel")
 }
 
-fn escurel_server_bin() -> PathBuf {
+pub(crate) fn escurel_server_bin() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
         if let Ok(p) = std::env::var("ESCUREL_SERVER_BIN")
@@ -1011,4 +1011,265 @@ fn mcp_auto_init_launches_desktop_only_when_starting_daemon() {
         1,
         "second session against already-running daemon must NOT launch a second escurel-desktop"
     );
+}
+
+/// Records the request line of every HTTP request and answers it: 200 for
+/// `/healthz`, else a JSON-RPC result.
+struct RecordingServer {
+    addr: std::net::SocketAddr,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RecordingServer {
+    fn start() -> Self {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { break };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = req.lines().next().unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(line);
+                let id = req
+                    .split("\r\n\r\n")
+                    .nth(1)
+                    .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                    .map_or(Value::Null, |v| v["id"].clone());
+                let body = json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { addr, hits }
+    }
+
+    fn hits(&self) -> Vec<String> {
+        self.hits.lock().unwrap().clone()
+    }
+}
+
+const INIT_PERSONAL: &[&str] = &[
+    "init",
+    "--workspace",
+    "personal",
+    "--provider",
+    "zero",
+    "--listen",
+    "127.0.0.1:0",
+];
+
+fn spawn_piped(mut cmd: Command) -> (std::process::Child, ChildStdin, StdoutLineReader) {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let reader = StdoutLineReader::new(child.stdout.take().unwrap());
+    (child, stdin, reader)
+}
+
+#[test]
+fn mcp_remote_ignores_local_default_workspace() {
+    let env = IsolatedEnv::new();
+    env.run_ok(INIT_PERSONAL);
+    for (workspace, path) in [
+        (None, "POST /mcp?profile=personal "),
+        // Not declared locally, and none of the local config's business.
+        (Some("acme"), "POST /w/acme/mcp?profile=personal "),
+    ] {
+        let remote = RecordingServer::start();
+        let mut cmd = env.base_cmd(&["mcp", "--profile", "personal"]);
+        cmd.env("ESCUREL_SERVER", format!("http://{}", remote.addr));
+        if let Some(ws) = workspace {
+            cmd.env("ESCUREL_WORKSPACE", ws);
+        }
+        let (mut child, mut stdin, mut reader) = spawn_piped(cmd);
+        let resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        );
+        assert_eq!(resp["id"], 1);
+        drop(stdin);
+        child.wait().unwrap();
+        let hits = remote.hits();
+        assert!(hits.iter().any(|h| h.starts_with(path)), "{hits:?}");
+    }
+}
+
+#[test]
+fn malformed_local_config_is_an_error_not_a_silent_fallback() {
+    let env = IsolatedEnv::new();
+    env.run_ok(INIT_PERSONAL);
+    std::fs::write(env.config_home.join("escurel/config.toml"), "[server\n").unwrap();
+
+    let out = env.base_cmd(&["search", "x"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("parse config") && err.contains("line 1"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn loopback_requests_bypass_http_proxy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut env = IsolatedEnv::new();
+    // The server may use the proxy for its own egress (DuckDB extensions): only the
+    // CLI's requests are under test here.
+    let shielded = env.root.path().join("server-without-proxy");
+    std::fs::write(
+        &shielded,
+        format!(
+            "#!/bin/sh\nunset HTTP_PROXY http_proxy ALL_PROXY all_proxy\nexec '{}' \"$@\"\n",
+            env.server_bin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shielded, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.server_bin = shielded;
+    let proxy = RecordingServer::start();
+    let proxied = |args: &[&str]| {
+        let mut cmd = env.base_cmd(args);
+        for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            cmd.env(key, format!("http://{}", proxy.addr));
+        }
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        cmd
+    };
+    env.run_ok(INIT_PERSONAL);
+    for args in [&["up"][..], &["status"], &["doctor"]] {
+        let out = proxied(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (mut child, mut stdin, mut reader) = spawn_piped(proxied(&["mcp"]));
+    let resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    assert!(resp["result"]["tools"].is_array(), "{resp}");
+    drop(stdin);
+    child.wait().unwrap();
+    assert!(proxied(&["down"]).output().unwrap().status.success());
+    assert_eq!(
+        proxy.hits(),
+        Vec::<String>::new(),
+        "proxy saw local traffic"
+    );
+}
+
+#[test]
+fn mcp_bridge_recovers_after_daemon_restart_on_new_port() {
+    let env = IsolatedEnv::new();
+    env.run_ok(INIT_PERSONAL);
+    let first = env.run_ok(&["up"])["url"].as_str().unwrap().to_owned();
+    let list = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"});
+
+    let (mut child, mut stdin, mut reader) = spawn_piped(env.base_cmd(&["mcp", "--autostart"]));
+    let (mut manual, mut manual_in, mut manual_out) =
+        spawn_piped(env.base_cmd(&["mcp", "--autostart=false"]));
+    for (i, o) in [(&mut stdin, &mut reader), (&mut manual_in, &mut manual_out)] {
+        assert!(send_and_recv(i, o, list(1))["result"]["tools"].is_array());
+    }
+
+    // Restarted by someone else, on another port and with another token.
+    env.run_ok(&["down"]);
+    let squatter = std::net::TcpListener::bind(first.strip_prefix("http://").unwrap());
+    std::fs::write(env.data_home.join("escurel/token"), "rotated-local-token\n").unwrap();
+    let second = env.run_ok(&["up"])["url"].as_str().unwrap().to_owned();
+    drop(squatter);
+    assert_ne!(first, second);
+    let resp = send_and_recv(&mut stdin, &mut reader, list(2));
+    assert!(resp["result"]["tools"].is_array(), "{resp}");
+
+    // Stopped entirely: `--autostart` brings it back, `=false` reports it.
+    env.run_ok(&["down"]);
+    let resp = send_and_recv(&mut manual_in, &mut manual_out, list(3));
+    assert_eq!(resp["error"]["code"], -32000, "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not running"),
+        "{resp}"
+    );
+    let resp = send_and_recv(&mut stdin, &mut reader, list(4));
+    assert!(resp["result"]["tools"].is_array(), "{resp}");
+    assert_eq!(env.run_ok(&["status"])["running"], true);
+
+    // The manual bridge picks the new daemon up as well.
+    let resp = send_and_recv(&mut manual_in, &mut manual_out, list(5));
+    assert!(resp["result"]["tools"].is_array(), "{resp}");
+    drop((stdin, manual_in));
+    child.wait().unwrap();
+    manual.wait().unwrap();
+}
+
+#[test]
+fn invalid_utf8_line_returns_parse_error_and_bridge_continues() {
+    let env = IsolatedEnv::new();
+    env.run_ok(INIT_PERSONAL);
+    env.run_ok(&["up"]);
+    let (mut child, mut stdin, mut reader) = spawn_piped(env.base_cmd(&["mcp"]));
+    stdin.write_all(b"{\"bad\": \"\xff\xfe\"}\n").unwrap();
+    let line = reader
+        .rx
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    let err: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(err["error"]["code"], -32700, "{err}");
+    assert_eq!(err["id"], Value::Null);
+
+    let ok = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
+    );
+    assert_eq!(ok["id"], 9);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_startup_failure_answers_initialize_with_jsonrpc_error() {
+    let env = IsolatedEnv::new();
+    env.run_ok(INIT_PERSONAL);
+    let (child, mut stdin, mut reader) = spawn_piped(env.base_cmd(&["mcp", "--autostart=false"]));
+    let resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({"jsonrpc": "2.0", "id": "init-1", "method": "initialize", "params": {}}),
+    );
+    assert_eq!(resp["id"], "init-1");
+    assert_eq!(resp["error"]["code"], -32000, "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not running"),
+        "{resp}"
+    );
+    // Still a failure for the shell, reported on stderr, without waiting for EOF.
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
 }

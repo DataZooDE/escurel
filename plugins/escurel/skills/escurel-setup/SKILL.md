@@ -90,9 +90,9 @@ In zero-pre-install plugin mode, `escurel` may not be on `PATH`. Always invoke `
 ESCUREL="${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"
 if [ ! -x "$ESCUREL" ]; then ESCUREL="$(command -v escurel)"; fi
 
-"$ESCUREL" init --pack personal-kb        # skipped if already auto-initialized
-"$ESCUREL" up                             # starts 127.0.0.1:8080 if stopped
-"$ESCUREL" status --format table
+"$ESCUREL" status --format table          # check status first: init and up both error when already done
+"$ESCUREL" init --pack personal-kb        # only if no config.toml exists yet
+"$ESCUREL" up                             # only if status shows the daemon is not running
 "$ESCUREL" doctor --format table
 ```
 
@@ -124,7 +124,7 @@ Share these 3 copyable starter prompts once setup succeeds:
 | `openai` | `ESCUREL_OPENAI_API_KEY` or `OPENAI_API_KEY` | `hybrid` |
 | `openrouter` | `ESCUREL_OPENROUTER_API_KEY` or `OPENROUTER_API_KEY` | `hybrid` |
 
-If a hosted provider is selected without its API key, local mode falls back cleanly to `fts_only` and surfaces `semantic_search_disabled` on `/readyz` and in `escurel doctor`.
+If a hosted provider is selected without its API key, local mode falls back cleanly to `fts_only`; `escurel status` shows `retrieval_mode: fts_only` and `escurel doctor` reports the workspace as `degraded` with a `fix_hint`.
 
 ## Backups & restore
 
@@ -136,5 +136,5 @@ escurel restore <archive.tar.gz>         # use --force to overwrite existing fil
 ## Critical gotchas
 
 - **Canonical files vs. derived cache:** Only `markdown/` and `blobs/` belong in `~/Escurel/personal/` or a cloud-synced folder. `escurel.duckdb` is a local derived index that rebuilds automatically on boot — never sync `.duckdb`, `server.lock`, or bearer tokens.
-- **Loopback security:** Local mode refuses non-loopback `--listen` unless `--allow-non-loopback` is passed explicitly, and `escurel connect vscode` refuses to wire `localTokenFile` to non-loopback servers.
+- **Loopback security:** Local mode refuses non-loopback `--listen` unless `--allow-non-loopback` is passed explicitly, and `escurel connect vscode` against a remote server omits `escurel.auth.localTokenFile` (removing any stale value) so the local token is never sent there.
 - **Switching embedding models:** Changing models above `reembed_confirm_threshold` pauses startup until you pass `escurel up --confirm-reembed` to avoid accidental API spend.

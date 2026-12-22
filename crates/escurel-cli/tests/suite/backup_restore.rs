@@ -872,3 +872,25 @@ fn restore_after_wiping_escurel_root_and_config_toml_recovers_canonical_files() 
     );
     cli.run_json(&["down"]);
 }
+
+#[test]
+fn backup_prune_never_touches_prefix_sharing_workspace() {
+    let cli = IsolatedCli::new();
+    cli.run_json(&["init", "--workspace", "acme", "--provider", "zero"]);
+    cli.run_json(&["workspace", "add", "acme-team"]);
+    let mut archives = Vec::new();
+    for ws in ["acme-team"; 7].into_iter().chain(["acme"]) {
+        let out = cli.run_json(&["--workspace", ws, "backup", "--keep", "7"]);
+        assert_eq!(out["pruned"].as_array().unwrap().len(), 0, "{out}");
+        archives.push(PathBuf::from(out["archive"].as_str().unwrap()));
+    }
+    for archive in &archives {
+        assert!(archive.is_file(), "{} was pruned", archive.display());
+    }
+
+    // Pruning still works, and only within the named workspace.
+    let out = cli.run_json(&["--workspace", "acme-team", "backup", "--keep", "1"]);
+    assert_eq!(out["pruned"].as_array().unwrap().len(), 7, "{out}");
+    assert!(Path::new(out["archive"].as_str().unwrap()).is_file());
+    assert!(archives[7].is_file());
+}

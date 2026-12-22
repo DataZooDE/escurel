@@ -557,3 +557,82 @@ async fn single_file_ingest_fail_on_error_exits_nonzero_on_no_handler() {
 
     h.process.shutdown().await;
 }
+
+/// The indexed frontmatter `title` of an ingested page.
+async fn page_title(h: &Harness, page_id: &str) -> Value {
+    let page = json_ok(&run_cli(h, vec!["page".into(), "expand".into(), page_id.into()]).await);
+    page["frontmatter"]["title"].clone()
+}
+
+async fn ingest_page_id(h: &Harness, args: &[&str]) -> String {
+    let mut cmd = vec!["ingest".to_owned()];
+    cmd.extend(args.iter().map(|s| (*s).to_owned()));
+    let out = json_ok(&run_cli(h, cmd).await);
+    assert_eq!(out["status"], "materialised", "{out}");
+    out["page_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_markdown_ingest_preserves_frontmatter_title() {
+    let h = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q4.md");
+    std::fs::write(
+        &file,
+        "---\ntitle: \"Q4: Übersicht\"\n---\n# Heading\n\nBody.\n",
+    )
+    .unwrap();
+    let id = ingest_page_id(&h, &[file.to_str().unwrap()]).await;
+    assert_eq!(page_title(&h, &id).await, "Q4: Übersicht");
+
+    // Frontmatter that does not parse must never block the upload.
+    let broken = dir.path().join("broken.md");
+    std::fs::write(
+        &broken,
+        "---\ntitle: [unclosed\n---\n# Broken\n\nStill here.\n",
+    )
+    .unwrap();
+    ingest_page_id(&h, &[broken.to_str().unwrap()]).await;
+    h.process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_markdown_ingest_prefers_frontmatter_title_over_filename() {
+    let h = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.md"),
+        "---\ntitle: Titled\n---\n# A\n\nAlpha.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.md"), "# B\n\nBeta.\n").unwrap();
+    let out = json_ok(
+        &run_cli(
+            &h,
+            vec!["ingest".into(), dir.path().to_string_lossy().into_owned()],
+        )
+        .await,
+    );
+    for file in out["files"].as_array().unwrap() {
+        let want = if file["path"].as_str().unwrap().ends_with("a.md") {
+            "Titled"
+        } else {
+            "b.md"
+        };
+        let id = file["page_id"].as_str().unwrap();
+        assert_eq!(page_title(&h, id).await, want, "{file}");
+    }
+    assert_eq!(out["files"].as_array().unwrap().len(), 2);
+    h.process.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_title_overrides_frontmatter() {
+    let h = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.md");
+    std::fs::write(&file, "---\ntitle: From file\n---\n# X\n\nText.\n").unwrap();
+    let id = ingest_page_id(&h, &[file.to_str().unwrap(), "--title", "From flag"]).await;
+    assert_eq!(page_title(&h, &id).await, "From flag");
+    h.process.shutdown().await;
+}

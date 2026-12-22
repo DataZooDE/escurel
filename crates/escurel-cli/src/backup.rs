@@ -208,11 +208,35 @@ fn unique_backup_path(out_dir: &Path, workspace: &str) -> PathBuf {
     base
 }
 
-fn prune_old_backups(out_dir: &Path, workspace: &str, keep: usize) -> Result<Vec<String>> {
+/// Whether `name` is an archive [`unique_backup_path`] writes for exactly this
+/// workspace: `escurel-<workspace>-YYYYMMDDTHHMMSSZ-NNNNNNNNN[-NNNN].tar.gz`. Workspace
+/// names may contain `-` and digits, so a bare prefix also matches `<workspace>-team`.
+fn is_workspace_archive(name: &str, workspace: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix("escurel-")
+        .and_then(|n| n.strip_prefix(workspace))
+        .and_then(|n| n.strip_prefix('-'))
+        .and_then(|n| n.strip_suffix(".tar.gz"))
+    else {
+        return false;
+    };
+    let shape: String = stamp
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    shape == "00000000T000000Z-000000000" || shape == "00000000T000000Z-000000000-0000"
+}
+
+/// Remove the oldest archives of `workspace` beyond `keep`, never `just_written`.
+fn prune_old_backups(
+    out_dir: &Path,
+    workspace: &str,
+    keep: usize,
+    just_written: &Path,
+) -> Result<Vec<String>> {
     if keep == 0 {
         return Ok(Vec::new());
     }
-    let prefix = format!("escurel-{workspace}-");
     let mut matching: Vec<PathBuf> = Vec::new();
     for entry in
         std::fs::read_dir(out_dir).with_context(|| format!("read {}", out_dir.display()))?
@@ -225,14 +249,16 @@ fn prune_old_backups(out_dir: &Path, workspace: &str, keep: usize) -> Result<Vec
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with(&prefix) && name.ends_with(".tar.gz") {
+        if path.file_name() != just_written.file_name() && is_workspace_archive(name, workspace) {
             matching.push(path);
         }
     }
     matching.sort();
     let mut pruned = Vec::new();
-    if matching.len() > keep {
-        let drop_count = matching.len() - keep;
+    // The archive just written takes one of the `keep` slots.
+    let keep_older = keep - 1;
+    if matching.len() > keep_older {
+        let drop_count = matching.len() - keep_older;
         for old in matching.into_iter().take(drop_count) {
             std::fs::remove_file(&old)
                 .with_context(|| format!("prune old backup {}", old.display()))?;
@@ -275,14 +301,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_content_root(
+/// Where the canonical `markdown/` + `blobs/` of `workspace` live: its synced
+/// local folder (`true`), or the internal tenant root inside `data_dir` (`false`).
+pub(crate) fn resolve_content_root(
     cfg: Option<&escurel_local::LocalConfig>,
     data_dir: &Path,
     workspace: &str,
 ) -> (PathBuf, bool) {
     if let Some(ws) = cfg.and_then(|c| c.workspaces.get(workspace))
         && let Some(sync) = ws.sync.as_ref()
-        && sync.kind.as_deref() == Some("local_folder")
+        && sync
+            .kind
+            .as_deref()
+            .is_none_or(|k| k.trim().eq_ignore_ascii_case("local_folder"))
         && let Some(raw_path) = sync
             .path
             .as_deref()
@@ -396,7 +427,7 @@ pub fn cmd_backup(
     }
 
     let bytes = std::fs::metadata(&archive_path)?.len();
-    let pruned = prune_old_backups(&out_dir, &workspace, args.keep)?;
+    let pruned = prune_old_backups(&out_dir, &workspace, args.keep, &archive_path)?;
 
     Ok(json!({
         "status": "backed_up",

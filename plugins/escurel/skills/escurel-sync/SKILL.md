@@ -46,11 +46,11 @@ escurel mirror login gdrive --folder "Escurel/TeamKB" --client-id "<oauth-client
 ## Sync conflict handling
 
 Neither sync mode silently overwrites concurrent edits:
-- **Local synced folder:** OneDrive/Google Drive/Dropbox create OS conflict copies (e.g., `note-LAPTOP.md` or `note (conflicted copy ...).md`). Escurel detects them and lists them under `/w/<name>/readyz`, `escurel doctor`, `escurel ui`, and VS Code's **Sync Conflicts** tree.
-- **PeerMirror:** Concurrent cloud edits are saved alongside the canonical file as `*.conflict-<device>-<timestamp>.md` and surfaced identically.
+- **Local synced folder:** OneDrive/Google Drive/Dropbox create OS conflict copies (e.g., `note-LAPTOP.md` or `note (conflicted copy ...).md`). Escurel detects them and lists them under `/w/<name>/readyz` (`watch.conflicts`), `escurel doctor` (the `workspace:<name>:sync_conflicts` check), `escurel ui`, and VS Code's **Sync Conflicts** tree.
+- **PeerMirror:** Concurrent cloud edits are saved alongside the canonical file as `*.conflict-<device>-<timestamp>.md` and surfaced the same way (`peer_sync.conflicts` on `/readyz`).
 
 **Resolution workflow:**
-1. Inspect conflicts via `escurel doctor --format table`, `escurel ui`, or VS Code Sync Conflicts.
+1. With the daemon running, inspect conflicts via `escurel doctor --format table`, `escurel ui`, or VS Code Sync Conflicts.
 2. Diff the conflict copy against the canonical page, merge any needed content into the canonical page via `update_page` (with `base_sha256`), and delete the conflict copy once merged.
 
 ## Enterprise guardrail

@@ -20,16 +20,19 @@ pub(crate) use escurel_local::{
     EmbeddingSection, LocalConfig, LocalInstanceLock, LockState, ProcessEnv, RunnerLockInfo,
     RunnerLockState, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout, WorkspaceSection,
     WorkspaceSyncKind, default_token_path, detect_local_harnesses, generate_hex_token,
-    inspect_lock, inspect_runner_lock, is_loopback_host, is_loopback_listen, paths_overlap,
-    pick_free_runner_listen, process_non_empty_env as non_empty_env, runner_ledger_path,
-    runner_lock_path, runner_log_path, server_log_path, validate_sync_section,
-    verify_token_permissions, write_file_atomic, write_secret_0600, write_secret_0600_if_absent,
+    inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap, pick_free_runner_listen,
+    process_non_empty_env as non_empty_env, runner_ledger_path, runner_lock_path, runner_log_path,
+    server_log_path, validate_sync_section, verify_token_permissions, write_file_atomic,
+    write_secret_0600, write_secret_0600_if_absent,
 };
 use escurel_storage::remote::device_oauth::{
     DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
 };
 use escurel_storage::remote::drive::{DriveConfig, DriveStore};
 use serde_json::{Value, json};
+
+use crate::backup::resolve_content_root;
+use crate::output::{error_text, strip_ansi};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProviderArg {
@@ -405,7 +408,93 @@ fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String
 pub(crate) fn load_config(path: &Path) -> Result<LocalConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read {} (run `escurel init` first)", path.display()))?;
-    LocalConfig::from_toml_str(&raw).with_context(|| format!("parse config {}", path.display()))
+    // The TOML error's own rendering quotes the offending line, which may hold a
+    // credential: report the position and reason only.
+    LocalConfig::from_toml_str(&raw).map_err(|e| {
+        let at = e
+            .span()
+            .and_then(|s| raw.get(..s.start))
+            .map(|before| {
+                let line = before.matches('\n').count() + 1;
+                let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!("TOML parse error{at}: {}", e.message())
+            .context(format!("parse config {}", path.display()))
+    })
+}
+
+/// HTTP client for the local daemon and runner. Loopback traffic carries the local
+/// bearer token, so it must never go through an `HTTP_PROXY` from the environment.
+pub(crate) fn loopback_http_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+}
+
+/// The operation name when `server.lock` is held by an offline maintenance command
+/// (`maintenance://restore`) instead of a daemon.
+pub(crate) fn maintenance_operation(info: &ServerLockInfo) -> Option<&str> {
+    info.url.strip_prefix("maintenance://")
+}
+
+fn refuse_during_maintenance(info: &ServerLockInfo) -> Result<()> {
+    if let Some(op) = maintenance_operation(info) {
+        bail!(
+            "maintenance operation \"{op}\" in progress (pid={}); retry once it has finished",
+            info.pid
+        );
+    }
+    Ok(())
+}
+
+/// Whether `name` (a process name or executable path) is the Solo runner.
+fn is_runner_process_name(name: &str) -> bool {
+    name.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|base| base.contains("escurel-runner"))
+}
+
+/// Whether `pid` is an `escurel-runner` process. `runner.lock` is a plain file, so
+/// after a crash or reboot its PID may belong to any other process. When the
+/// identity cannot be established, the answer is no: we must not signal it.
+fn pid_is_runner(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if let Ok(comm) = std::fs::read_to_string(proc_dir.join("comm")) {
+            let argv = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+            let argv0 = argv.split(|b| *b == 0).next().unwrap_or_default();
+            return is_runner_process_name(&comm)
+                || is_runner_process_name(&String::from_utf8_lossy(argv0));
+        }
+    }
+    let output = if cfg!(windows) {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+    } else {
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+    };
+    output.is_ok_and(|o| {
+        o.status.success() && is_runner_process_name(&String::from_utf8_lossy(&o.stdout))
+    })
+}
+
+/// [`escurel_local::inspect_runner_lock`] plus the identity check: a live PID that
+/// is not an `escurel-runner` is a stale lock.
+fn inspect_runner_lock(data_dir: &Path) -> RunnerLockState {
+    match escurel_local::inspect_runner_lock(data_dir) {
+        RunnerLockState::Running(info) if !pid_is_runner(info.pid) => {
+            RunnerLockState::Stale(Some(info))
+        }
+        state => state,
+    }
 }
 
 fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
@@ -626,11 +715,15 @@ fn detect_harnesses_with_builtins(
     found
 }
 
-fn detect_runner_harnesses() -> Vec<DetectedHarness> {
+/// Every harness installed on this machine, as `runner detect`, `runner status` and
+/// `runner up` see it. `runner_bin` locates the echo harness shipped next to it.
+fn detect_runner_harnesses(runner_bin: Option<&Path>) -> Vec<DetectedHarness> {
     let base = detect_local_harnesses();
     let env_echo = std::env::var_os("ESCUREL_ECHO_HARNESS_BIN");
     let current_exe = std::env::current_exe().ok();
-    let runner_bin = find_runner_binary(None).ok();
+    let runner_bin = runner_bin
+        .map(Path::to_path_buf)
+        .or_else(|| find_runner_binary(None).ok());
     let path_var = std::env::var_os("PATH");
     let mut extra_dirs = Vec::new();
     if let Some(home) = non_empty_env("HOME").map(PathBuf::from) {
@@ -654,8 +747,20 @@ fn detect_runner_harnesses() -> Vec<DetectedHarness> {
     )
 }
 
+/// Whether `runner up` may choose `name` without being asked to. `gemini` is an API
+/// client that needs its key whatever CLI is installed; the runner has no `pi`
+/// adapter and refuses to start with it; `echo` writes stand-in content, so it is
+/// only the last-resort default.
+fn harness_auto_selectable(name: &str, has_gemini_key: bool) -> bool {
+    match name {
+        "gemini" => has_gemini_key,
+        "pi" | "echo" => false,
+        _ => true,
+    }
+}
+
 fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
-    let detected = detect_runner_harnesses();
+    let detected = detect_runner_harnesses(None);
     let lock = inspect_runner_lock(data_dir);
     let log_file = runner_log_path(data_dir).display().to_string();
     match lock {
@@ -807,7 +912,7 @@ pub async fn cmd_runner(
 ) -> Result<Value> {
     match cmd {
         RunnerCmd::Detect => {
-            let detected: Vec<DetectedHarness> = detect_runner_harnesses();
+            let detected: Vec<DetectedHarness> = detect_runner_harnesses(None);
             Ok(serde_json::to_value(detected)?)
         }
         RunnerCmd::Status => {
@@ -832,6 +937,11 @@ pub async fn cmd_runner(
     }
 }
 
+/// The port of a `host:port` listen address.
+fn listen_port(listen: &str) -> Option<u16> {
+    listen.trim().rsplit_once(':')?.1.parse().ok()
+}
+
 async fn cmd_runner_up(
     args: RunnerUpArgs,
     cli_workspace: Option<&str>,
@@ -843,7 +953,10 @@ async fn cmd_runner_up(
     create_dir_0700(&data_dir)?;
 
     let server_info = match inspect_lock(&data_dir)? {
-        LockState::Running(info) => info,
+        LockState::Running(info) => {
+            refuse_during_maintenance(&info)?;
+            info
+        }
         LockState::NotRunning | LockState::Stale => {
             bail!(
                 "escurel-server is not running (run `escurel up` first before starting the Solo runner)"
@@ -890,7 +1003,13 @@ async fn cmd_runner_up(
     }
 
     let runner_bin = find_runner_binary(args.runner_bin.as_deref())?;
-    let detected = detect_local_harnesses();
+    let detected = detect_runner_harnesses(Some(&runner_bin));
+    let has_gemini_key = non_empty_env("ESCUREL_GEMINI_API_KEY").is_some();
+    let auto_selectable = || {
+        detected
+            .iter()
+            .filter(|h| harness_auto_selectable(&h.name, has_gemini_key))
+    };
 
     let default_harness = args
         .harness
@@ -898,7 +1017,7 @@ async fn cmd_runner_up(
         .or(cfg.runner.default_harness.as_deref())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .or_else(|| detected.first().map(|h| h.name.clone()))
+        .or_else(|| auto_selectable().next().map(|h| h.name.clone()))
         .unwrap_or_else(|| "echo".to_owned());
 
     let mut allowed_harnesses: Vec<String> = Vec::new();
@@ -912,13 +1031,18 @@ async fn cmd_runner_up(
             push_unique_harness(&mut allowed_harnesses, item);
         }
     } else {
-        for h in &detected {
+        for h in auto_selectable() {
             push_unique_harness(&mut allowed_harnesses, &h.name);
         }
     }
 
-    let preferred_listen = args.listen.as_deref().or(cfg.runner.listen_http.as_deref());
-    if let Some(pref) = preferred_listen.map(str::trim).filter(|s| !s.is_empty())
+    let preferred_listen = args
+        .listen
+        .as_deref()
+        .or(cfg.runner.listen_http.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pref) = preferred_listen
         && !is_loopback_listen(pref)
     {
         bail!(
@@ -926,6 +1050,13 @@ async fn cmd_runner_up(
         );
     }
     let listen = pick_free_runner_listen(preferred_listen);
+    // Compare ports, not strings: `localhost:N` binds as `127.0.0.1:N`.
+    // Emit the requested `host:port` string to match `escurel up` symmetry.
+    let port_fallback_from = preferred_listen
+        .filter(|pref| {
+            listen_port(pref).is_some_and(|port| port != 0 && listen_port(&listen) != Some(port))
+        })
+        .map(str::to_owned);
     let poll_secs = args
         .poll_interval_secs
         .or(cfg.runner.poll_interval_secs)
@@ -952,6 +1083,7 @@ async fn cmd_runner_up(
     let mut cmd = Command::new(&runner_bin);
     // Never pass raw bearer tokens in env or CLI argv; authenticate strictly via token file.
     cmd.env_remove("ESCUREL_RUNNER_TOKEN")
+        .env("NO_COLOR", "1")
         .env("ESCUREL_RUNNER_LISTEN", &listen)
         .env("ESCUREL_RUNNER_GATEWAY_URL", &gateway_url)
         .env("ESCUREL_RUNNER_TENANT", &workspace)
@@ -992,9 +1124,7 @@ async fn cmd_runner_up(
         .with_context(|| format!("spawn {}", runner_bin.display()))?;
 
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs.max(1));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let http = loopback_http_client(Duration::from_secs(2))?;
     let health_url = format!("{runner_url}/healthz");
 
     loop {
@@ -1020,7 +1150,7 @@ async fn cmd_runner_up(
                 let _ = stop_pid(child.id(), true);
                 return Err(err).with_context(|| format!("write {}", lock_path.display()));
             }
-            return Ok(json!({
+            let mut out = json!({
                 "status": "running",
                 "pid": info.pid,
                 "url": info.url,
@@ -1031,7 +1161,11 @@ async fn cmd_runner_up(
                 "ledger_path": ledger_path.display().to_string(),
                 "log_file": log_path.display().to_string(),
                 "gateway_url": gateway_url,
-            }));
+            });
+            if let Some(from) = port_fallback_from {
+                out["port_fallback_from"] = json!(from);
+            }
+            return Ok(out);
         }
         if Instant::now() >= deadline {
             let _ = stop_pid(child.id(), true);
@@ -1099,18 +1233,30 @@ pub(crate) fn resolve_local_info(
 ) -> Result<LocalResolvedInfo> {
     let config_path = resolve_config_path(cli_config).ok();
     let config_exists = config_path.as_deref().is_some_and(Path::exists);
-    let cfg = config_path
+    // A remote server does not depend on the local config, so only there may a broken
+    // one be ignored. For local targets, falling back to defaults would silently talk
+    // to another daemon.
+    let remote_server = cli_server.is_some_and(|s| {
+        reqwest::Url::parse(s.trim()).is_ok_and(|u| !is_loopback_host(u.host_str()))
+    });
+    let cfg = match config_path
         .as_deref()
         .filter(|p| p.exists())
-        .and_then(|p| load_config(p).ok());
+        .map(load_config)
+    {
+        Some(Err(_)) if remote_server => None,
+        loaded => loaded.transpose()?,
+    };
     let data_dir = resolve_data_dir(cfg.as_ref()).ok();
 
     let lock_url = data_dir
         .as_deref()
         .and_then(|dd| inspect_lock(dd).ok())
         .and_then(|state| match state {
-            LockState::Running(info) => Some(info.url.trim_end_matches('/').to_owned()),
-            LockState::NotRunning | LockState::Stale => None,
+            LockState::Running(info) if maintenance_operation(&info).is_none() => {
+                Some(info.url.trim_end_matches('/').to_owned())
+            }
+            _ => None,
         });
     let server_running = lock_url.is_some();
 
@@ -1146,7 +1292,9 @@ pub(crate) fn resolve_local_info(
 
     let workspace = if let Some(ws) = cli_workspace {
         validate_workspace_name(ws)?;
-        if let Some(c) = cfg.as_ref()
+        // Workspaces of a remote server are not declared in the local config.
+        if targeting_local
+            && let Some(c) = cfg.as_ref()
             && c.server.mode.as_deref() == Some("local")
             && !c.workspaces.is_empty()
             && !c.workspaces.contains_key(ws)
@@ -1158,9 +1306,11 @@ pub(crate) fn resolve_local_info(
             );
         }
         Some(ws.to_owned())
-    } else {
+    } else if targeting_local {
         cfg.as_ref()
             .and_then(|c| c.server.default_workspace.clone())
+    } else {
+        None
     };
 
     let token_file = data_dir
@@ -1216,6 +1366,20 @@ fn validate_sync_dir(sync_dir: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copy `config.toml` to `config.toml.<UTC stamp>.bak` next to it.
+fn backup_config(config_path: &Path) -> Result<PathBuf> {
+    let now = chrono::Utc::now();
+    let backup = PathBuf::from(format!(
+        "{}.{}-{:09}.bak",
+        config_path.display(),
+        now.format("%Y%m%dT%H%M%SZ"),
+        now.timestamp_subsec_nanos()
+    ));
+    std::fs::copy(config_path, &backup)
+        .with_context(|| format!("back up config to {}", backup.display()))?;
+    Ok(backup)
+}
+
 pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     validate_workspace_name(&args.workspace)?;
     let (listen, listen_explicit, fallback_from) = match args.listen {
@@ -1248,6 +1412,21 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
     }
 
     let data_dir = resolve_data_dir(None)?;
+    // Only reachable with an existing config when `--force` was given.
+    let replacing = config_path.exists();
+    if replacing {
+        // The old config may place its data elsewhere; an unreadable one cannot say.
+        let old = load_config(&config_path).ok();
+        for dir in [resolve_data_dir(old.as_ref())?, data_dir.clone()] {
+            if let LockState::Running(info) = inspect_lock(&dir)? {
+                refuse_during_maintenance(&info)?;
+                bail!(
+                    "refusing `init --force` while escurel-server is running (pid={}); run `escurel down` first",
+                    info.pid
+                );
+            }
+        }
+    }
     let sync_dir = resolve_default_sync_dir(args.sync_dir, &args.workspace);
     if let Some(sync) = sync_dir.as_deref() {
         validate_sync_dir(sync, &data_dir)?;
@@ -1296,6 +1475,7 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         workspaces,
         ..Default::default()
     };
+    let backup_path = replacing.then(|| backup_config(&config_path)).transpose()?;
     save_config(&config_path, &cfg)?;
 
     let mut out = json!({
@@ -1308,6 +1488,9 @@ pub fn cmd_init(args: InitArgs, cli_config: Option<&Path>) -> Result<Value> {
         "pack": args.pack.as_str(),
         "listen_http": listen,
     });
+    if let Some(backup) = backup_path {
+        out["backup_path"] = json!(backup.display().to_string());
+    }
     if let Some(prev) = fallback_from {
         out["port_fallback_from"] = json!(prev);
     }
@@ -1451,6 +1634,7 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
     create_dir_0700(&data_dir)?;
 
     if let LockState::Running(holder) = inspect_lock(&data_dir)? {
+        refuse_during_maintenance(&holder)?;
         bail!(
             "escurel-server is already running (pid={}, url={})",
             holder.pid,
@@ -1502,6 +1686,8 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
     }
 
     let mut child = cmd
+        // The output goes to a log file, not to a terminal.
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
@@ -1509,9 +1695,7 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
         .with_context(|| format!("spawn {}", server_bin.display()))?;
 
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs.max(1));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let http = loopback_http_client(Duration::from_secs(2))?;
 
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1589,7 +1773,7 @@ fn read_log_tail_capped(path: &Path, max_bytes: usize) -> String {
     }
     let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
     let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
-    let raw = String::from_utf8_lossy(&buf);
+    let raw = strip_ansi(&String::from_utf8_lossy(&buf));
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(25);
     let joined = lines[start..].join("\n");
@@ -1608,16 +1792,19 @@ fn read_log_tail(path: &Path) -> String {
     read_log_tail_capped(path, MAX_LOG_TAIL_BYTES)
 }
 
+/// Send a graceful or forced stop signal. The tool's output is captured: on our own
+/// stdout it would corrupt JSON results and the MCP stream.
 fn stop_pid(pid: u32, force: bool) -> Result<()> {
     #[cfg(unix)]
     {
         let sig = if force { "-KILL" } else { "-TERM" };
-        let status = Command::new("kill")
+        let out = Command::new("kill")
             .args([sig, &pid.to_string()])
-            .status()
+            .output()
             .context("invoke kill")?;
-        if !status.success() {
-            bail!("failed to signal pid {pid} with {sig}");
+        if !out.status.success() {
+            let why = strip_ansi(String::from_utf8_lossy(&out.stderr).trim());
+            bail!("failed to signal pid {pid} with {sig}: {why}");
         }
     }
     #[cfg(windows)]
@@ -1627,9 +1814,10 @@ fn stop_pid(pid: u32, force: bool) -> Result<()> {
         if force {
             cmd.arg("/F");
         }
-        let status = cmd.status().context("invoke taskkill")?;
-        if !status.success() {
-            bail!("taskkill failed for pid {pid}");
+        let out = cmd.output().context("invoke taskkill")?;
+        if !out.status.success() {
+            let why = strip_ansi(String::from_utf8_lossy(&out.stderr).trim());
+            bail!("taskkill failed for pid {pid}: {why}");
         }
     }
     Ok(())
@@ -1687,10 +1875,7 @@ async fn try_http_shutdown(url: &str, token: Option<&str>) -> bool {
     if !is_loopback_host(parsed.host_str()) {
         return false;
     }
-    let Ok(http) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
+    let Ok(http) = loopback_http_client(Duration::from_secs(2)) else {
         return false;
     };
     let mut req = http.post(format!("{}/shutdown", url.trim_end_matches('/')));
@@ -1738,6 +1923,12 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
         .transpose()?;
     let data_dir = resolve_data_dir(cfg.as_ref())?;
 
+    // Never signal an offline maintenance command: killing a restore between its two
+    // renames would leave the workspace without its live directories.
+    if let LockState::Running(info) = inspect_lock(&data_dir)? {
+        refuse_during_maintenance(&info)?;
+    }
+
     // Stop any active Solo runner cleanly before stopping escurel-server.
     let runner_stopped = stop_runner_if_running(&data_dir, args.force).await?;
 
@@ -1751,6 +1942,7 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
         }
         LockState::Running(info) => info,
     };
+    refuse_during_maintenance(&info)?;
 
     let token = read_local_token(cfg.as_ref(), &data_dir);
     stop_daemon_with_timeouts(
@@ -1782,19 +1974,21 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
     let data_dir = resolve_data_dir(cfg.as_ref())?;
 
     let lock = inspect_lock(&data_dir)?;
+    let maintenance = match &lock {
+        LockState::Running(info) => maintenance_operation(info).map(str::to_owned),
+        LockState::NotRunning | LockState::Stale => None,
+    };
     let (running, pid, url, started_at) = match &lock {
-        LockState::Running(info) => (
+        LockState::Running(info) if maintenance.is_none() => (
             true,
             Some(info.pid),
             Some(info.url.clone()),
             Some(info.started_at.clone()),
         ),
-        LockState::NotRunning | LockState::Stale => (false, None, None, None),
+        _ => (false, None, None, None),
     };
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let http = loopback_http_client(Duration::from_secs(2))?;
 
     let mut workspaces = Vec::new();
     if let Some(c) = cfg.as_ref() {
@@ -1846,7 +2040,7 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "running": running,
         "stale_lock": matches!(lock, LockState::Stale),
@@ -1859,7 +2053,11 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
         "default_workspace": cfg.as_ref().and_then(|c| c.server.default_workspace.clone()),
         "workspaces": workspaces,
         "runner": runner_status_json(cfg.as_ref(), &data_dir),
-    }))
+    });
+    if let Some(op) = maintenance {
+        out["maintenance"] = json!(op);
+    }
+    Ok(out)
 }
 
 pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Value> {
@@ -1947,6 +2145,80 @@ pub fn cmd_embedding(cmd: EmbeddingCmd, cli_config: Option<&Path>) -> Result<Val
     }
 }
 
+/// Why `dir` must never be removed recursively, if it must not: it is a filesystem
+/// root, or it is or contains the home directory.
+fn undeletable_reason(dir: &Path) -> Option<&'static str> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = real(dir);
+    if dir.parent().is_none() {
+        return Some("it is a filesystem root");
+    }
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(non_empty_env)
+        .any(|home| real(Path::new(&home)).starts_with(&dir))
+        .then_some("it contains your home directory")
+}
+
+/// Whether `dir` holds at least one regular file at any depth.
+fn holds_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_type()
+                .is_ok_and(|t| t.is_file() || (t.is_dir() && holds_files(&e.path())))
+        })
+    })
+}
+
+/// Internal tenant roots under `data_dir` that hold the only canonical Markdown of
+/// their workspace, i.e. every one whose workspace has no local synced folder.
+fn internal_canonical_roots(cfg: Option<&LocalConfig>, data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("workspaces")) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|name| {
+            let (root, external) = resolve_content_root(cfg, data_dir, &name);
+            (!external && holds_files(&root.join("markdown"))).then_some(root)
+        })
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// The topmost paths to delete so that everything in `dir` goes except `keep`.
+fn removable_paths(dir: &Path, keep: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    if !keep.iter().any(|k| k.starts_with(dir)) {
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    let mut out = Vec::new();
+    if keep.iter().any(|k| k == dir) {
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        out.extend(removable_paths(&entry?.path(), keep)?);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn remove_path(path: &Path) -> Result<()> {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let removed = if is_dir {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn cmd_uninstall(args: UninstallArgs, cli_config: Option<&Path>) -> Result<Value> {
     if !args.dry_run && !args.yes {
         bail!(
@@ -1979,11 +2251,44 @@ pub async fn cmd_uninstall(args: UninstallArgs, cli_config: Option<&Path>) -> Re
         }
     }
 
+    if let Some(why) = undeletable_reason(&data_dir) {
+        bail!("refusing to remove data dir {}: {why}", data_dir.display());
+    }
+    for ws_dir in &workspace_dirs {
+        if args.remove_workspaces {
+            if let Some(why) = undeletable_reason(ws_dir) {
+                bail!(
+                    "refusing to remove workspace dir {}: {why}",
+                    ws_dir.display()
+                );
+            }
+        } else if paths_overlap(&data_dir, ws_dir) {
+            bail!(
+                "refusing to remove data dir {}: it overlaps workspace folder {}",
+                data_dir.display(),
+                ws_dir.display()
+            );
+        }
+    }
+
+    // User data inside the data dir: backups always stay, and so does a workspace
+    // that lives nowhere else, unless `--remove-workspaces` asks for it.
+    let mut keep: Vec<PathBuf> = Vec::new();
+    let backups = escurel_local::backups_dir(&data_dir);
+    if holds_files(&backups) {
+        keep.push(backups);
+    }
+    if !args.remove_workspaces {
+        keep.extend(internal_canonical_roots(cfg.as_ref(), &data_dir));
+    }
+
     let mut removed: Vec<String> = Vec::new();
-    let mut preserved: Vec<String> = Vec::new();
+    let mut preserved: Vec<String> = keep.iter().map(|p| p.display().to_string()).collect();
 
     if data_dir.exists() {
-        removed.push(data_dir.display().to_string());
+        for path in removable_paths(&data_dir, &keep)? {
+            removed.push(path.display().to_string());
+        }
     }
     if config_path.exists() {
         removed.push(config_path.display().to_string());
@@ -2003,26 +2308,60 @@ pub async fn cmd_uninstall(args: UninstallArgs, cli_config: Option<&Path>) -> Re
             "status": "dry_run",
             "dry_run": true,
             "stopped_daemon": false,
+            "stopped_runner": false,
             "removed": removed,
             "preserved": preserved,
         }));
     }
 
     let was_running = matches!(inspect_lock(&data_dir)?, LockState::Running(_));
-    let stopped_daemon = if was_running {
+    let (stopped_daemon, runner) = if was_running {
         let down = cmd_down(DownArgs { force: false }, cli_config).await?;
-        down["was_running"].as_bool().unwrap_or(false)
+        (
+            down["was_running"].as_bool().unwrap_or(false),
+            down["runner"].clone(),
+        )
     } else {
-        false
+        // The runner is its own process and may have outlived the server.
+        (false, stop_runner_if_running(&data_dir, false).await?)
     };
+    let stopped_runner = runner["was_running"].as_bool().unwrap_or(false);
 
     if data_dir.exists() {
-        std::fs::remove_dir_all(&data_dir)
-            .with_context(|| format!("remove data dir {}", data_dir.display()))?;
+        let link_target = data_dir
+            .is_symlink()
+            .then(|| std::fs::canonicalize(&data_dir))
+            .transpose()?;
+        // Recomputed: stopping the processes may have changed the tree.
+        for path in removable_paths(&data_dir, &keep)? {
+            remove_path(&path)?;
+        }
+        // Deleting a symlinked data dir removed only the link so far.
+        if let Some(target) = link_target
+            && !data_dir.is_symlink()
+        {
+            remove_path(&target)?;
+        }
     }
     if config_path.exists() {
         std::fs::remove_file(&config_path)
             .with_context(|| format!("remove config {}", config_path.display()))?;
+    }
+    // The default config dir is ours; the parent of a custom path is the user's.
+    // `remove_dir` only ever removes an empty directory.
+    if cli_config.is_none()
+        && non_empty_env("ESCUREL_CONFIG").is_none()
+        && let Some(parent) = config_path.parent()
+        && let Err(e) = std::fs::remove_dir(parent)
+        && !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+        )
+    {
+        eprintln!(
+            "escurel uninstall: could not remove {}: {e}",
+            parent.display()
+        );
     }
     if args.remove_workspaces {
         for ws_dir in &workspace_dirs {
@@ -2037,6 +2376,7 @@ pub async fn cmd_uninstall(args: UninstallArgs, cli_config: Option<&Path>) -> Re
         "status": "uninstalled",
         "dry_run": false,
         "stopped_daemon": stopped_daemon,
+        "stopped_runner": stopped_runner,
         "removed": removed,
         "preserved": preserved,
     }))
@@ -2067,7 +2407,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 "name": "config",
                 "ok": false,
                 "status": "missing",
-                "detail": e.to_string(),
+                "detail": error_text(&e),
             }));
             None
         }
@@ -2159,7 +2499,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+                .map(|o| strip_ansi(String::from_utf8_lossy(&o.stdout).trim()));
             let ok = ver.is_some();
             if !ok {
                 all_ok = false;
@@ -2184,10 +2524,21 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
 
     // Check 4: server status + per-workspace readiness & DuckDB isolation.
     let lock = inspect_lock(&data_dir)?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let http = loopback_http_client(Duration::from_secs(2))?;
     let running_url = match &lock {
+        LockState::Running(info) if maintenance_operation(info).is_some() => {
+            checks.push(json!({
+                "name": "server_status",
+                "ok": true,
+                "status": "maintenance",
+                "detail": format!(
+                    "maintenance operation \"{}\" in progress (pid={})",
+                    maintenance_operation(info).unwrap_or_default(),
+                    info.pid
+                ),
+            }));
+            None
+        }
         LockState::Running(info) => {
             let health_ok = http
                 .get(format!("{}/healthz", info.url))
@@ -2298,8 +2649,18 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
 
             if let Some(base) = running_url.as_deref() {
                 match http.get(format!("{base}/w/{name}/readyz")).send().await {
-                    Ok(resp) if resp.status().is_success() => {
+                    Ok(resp) => {
+                        let ready = resp.status().is_success();
                         let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        // Reported on a degraded (503) workspace too.
+                        if let Some(check) = sync_conflicts_check(name, &body) {
+                            all_ok = false;
+                            checks.push(check);
+                        }
+                        if !ready {
+                            ready_ok = false;
+                            all_ok = false;
+                        }
                         if body["watch_degraded"].as_bool() == Some(true) {
                             ready_ok = false;
                             all_ok = false;
@@ -2307,7 +2668,9 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                         let semantic = body["components"]["semantic_search"]
                             .as_bool()
                             .unwrap_or(false);
-                        mode_label = if semantic {
+                        mode_label = if !ready {
+                            mode_label
+                        } else if semantic {
                             "hybrid".to_owned()
                         } else {
                             if configured_provider != "zero" {
@@ -2322,7 +2685,7 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                             "fts_only".to_owned()
                         };
                     }
-                    _ => {
+                    Err(_) => {
                         ready_ok = false;
                         all_ok = false;
                     }
@@ -2352,58 +2715,15 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                 .as_ref()
                 .and_then(|s| s.path.as_deref())
                 .map(|p| expand_tilde(p).display().to_string());
-            if ws.pack.as_deref() == Some("personal-kb") && sync_dir_ok {
-                let pack_root = ws
-                    .sync
-                    .as_ref()
-                    .and_then(|s| s.path.as_deref())
-                    .map(expand_tilde)
-                    .or_else(|| {
-                        ws.sync
-                            .is_none()
-                            .then(|| escurel_local::default_workspace_sync_dir(&ProcessEnv, name))
-                            .flatten()
-                    });
-                if let Some(root) = pack_root {
-                    let skills_dir = root.join("markdown").join("skills");
-                    let skill_files: Vec<_> = std::fs::read_dir(&skills_dir)
-                        .ok()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .filter(|e| {
-                            let p = e.path();
-                            p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("md")
-                        })
-                        .collect();
-                    let has_document = skills_dir.join("document.md").is_file();
-                    if skill_files.is_empty() || !has_document {
-                        let missing = if skill_files.is_empty() {
-                            "no user skill files found"
-                        } else {
-                            "missing `document.md`"
-                        };
+            if let Some(pack) = ws.pack.as_deref().filter(|_| sync_dir_ok) {
+                let (root, external) = resolve_content_root(Some(c), &data_dir, name);
+                // A cloud peer workspace gets its skills from the shared folder.
+                if external || ws.sync.is_none() {
+                    let check = pack_check(&root, name, pack, running_url.is_some());
+                    if check["ok"] == json!(false) {
                         all_ok = false;
-                        checks.push(json!({
-                            "name": format!("workspace:{name}:pack"),
-                            "ok": false,
-                            "status": "pack_not_seeded",
-                            "detail": format!(
-                                "pack `personal-kb` is configured, but {} ({missing}); document ingest will fail with no_handler_skill until the pack is seeded",
-                                skills_dir.display()
-                            ),
-                        }));
-                    } else {
-                        checks.push(json!({
-                            "name": format!("workspace:{name}:pack"),
-                            "ok": true,
-                            "status": "ok",
-                            "detail": format!(
-                                "personal-kb seeded ({} skill file(s), document.md present)",
-                                skill_files.len()
-                            ),
-                        }));
                     }
+                    checks.push(check);
                 }
             }
             let ws_ok = isolated
@@ -2470,6 +2790,104 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
         "ok": all_ok,
         "checks": checks,
         "runner": runner,
+    }))
+}
+
+/// The doctor check that the starter `pack` of a workspace has been seeded.
+fn pack_check(root: &Path, workspace: &str, pack: &str, server_running: bool) -> Value {
+    let name = format!("workspace:{workspace}:pack");
+    let embedded = pack == "personal-kb";
+    let skills_dir = root.join("markdown").join("skills");
+    let skill_files = std::fs::read_dir(&skills_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
+        .count();
+    let has_document = skills_dir.join("document.md").is_file();
+    if skill_files > 0 && (has_document || !embedded) {
+        let document = if embedded {
+            ", document.md present"
+        } else {
+            ""
+        };
+        return json!({
+            "name": name,
+            "ok": true,
+            "status": "ok",
+            "detail": format!("{pack} seeded ({skill_files} skill file(s){document})"),
+        });
+    }
+
+    let missing = if skill_files == 0 {
+        "no user skill files found"
+    } else {
+        "missing `document.md`"
+    };
+    let consequence = if embedded {
+        "document ingest will fail with no_handler_skill until the pack is seeded"
+    } else {
+        "its skills are unavailable until the pack is seeded"
+    };
+    // Only personal-kb is embedded in the server binary.
+    let which = if embedded { "embedded " } else { "" };
+    let command = if server_running {
+        "escurel down && escurel up"
+    } else {
+        "escurel up"
+    };
+    let fix_hint = format!("run `{command}` to auto-seed the {which}{pack} pack");
+    json!({
+        "name": name,
+        "ok": false,
+        "status": "pack_not_seeded",
+        "detail": format!(
+            "pack `{pack}` is configured, but {} ({missing}); {consequence}; {fix_hint}",
+            skills_dir.display()
+        ),
+        "fix_hint": fix_hint,
+    })
+}
+
+/// The doctor check for unresolved sync conflict copies in a `/readyz` body.
+fn sync_conflicts_check(workspace: &str, readyz: &Value) -> Option<Value> {
+    let copies = |section: &str, copy: &str, base: &str| -> Vec<String> {
+        readyz[section]["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let path = c[copy]
+                    .as_str()
+                    .map_or_else(|| c.to_string(), str::to_owned);
+                match c[base].as_str() {
+                    Some(base) => format!("{path} (conflicts with {base})"),
+                    None => path,
+                }
+            })
+            .collect()
+    };
+    let mut conflicts = copies("watch", "path", "base_path");
+    conflicts.extend(copies("peer_sync", "conflict_remote_path", "remote_path"));
+    if conflicts.is_empty() {
+        return None;
+    }
+    let notices: Vec<&str> = readyz["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|n| n.ends_with("_conflicts"))
+        .collect();
+    Some(json!({
+        "name": format!("workspace:{workspace}:sync_conflicts"),
+        "ok": false,
+        "status": "conflicts",
+        "detail": format!("{} unresolved: {}", conflicts.len(), conflicts.join(", ")),
+        "conflicts": conflicts,
+        "notices": notices,
+        "fix_hint": "merge each conflict copy into its base page, then delete the copy",
     }))
 }
 
@@ -3302,6 +3720,61 @@ path = "{}"
             .find(|c| c["name"] == "workspace:personal:pack")
             .unwrap_or_else(|| panic!("expected workspace:personal:pack check in {seeded}"));
         assert_eq!(pack_check_ok["ok"], json!(true), "{pack_check_ok}");
+    }
+
+    #[test]
+    fn auto_selection_skips_harnesses_that_cannot_run() {
+        assert!(harness_auto_selectable("claude", false));
+        assert!(!harness_auto_selectable("gemini", false));
+        assert!(harness_auto_selectable("gemini", true));
+        assert!(!harness_auto_selectable("pi", true));
+        assert!(!harness_auto_selectable("echo", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_pid_captures_the_tools_own_output() {
+        // Above the kernel's PID limit, so no such process can exist.
+        let err = stop_pid(999_999_999, false).unwrap_err().to_string();
+        assert!(err.starts_with("failed to signal pid 999999999 with -TERM: "));
+        assert!(err.len() > "failed to signal pid 999999999 with -TERM: ".len());
+    }
+
+    #[test]
+    fn read_log_tail_strips_ansi() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("server.log");
+        std::fs::write(
+            &log,
+            "\u{1b}[2mts\u{1b}[0m \u{1b}[33mWARN\u{1b}[0m low\nend\u{1b}\n",
+        )
+        .unwrap();
+        assert_eq!(read_log_tail(&log), "ts WARN low\nend");
+    }
+
+    #[test]
+    fn sync_conflicts_check_covers_watch_and_peer_sync() {
+        assert!(sync_conflicts_check("w", &json!({"watch": {"conflicts": []}})).is_none());
+        let check = sync_conflicts_check(
+            "w",
+            &json!({
+                "notices": ["watch_conflicts", "peer_conflicts", "peer_sync_errors"],
+                "watch": {"conflicts": [{"path": "a (1).md", "kind": "google_drive"}]},
+                "peer_sync": {"conflicts": [
+                    {"remote_path": "b.md", "conflict_remote_path": "b.conflict-x-1.md"}
+                ]},
+            }),
+        )
+        .unwrap();
+        assert_eq!(check["name"], "workspace:w:sync_conflicts");
+        assert_eq!(
+            check["conflicts"],
+            json!(["a (1).md", "b.conflict-x-1.md (conflicts with b.md)"])
+        );
+        assert_eq!(
+            check["notices"],
+            json!(["watch_conflicts", "peer_conflicts"])
+        );
     }
 
     #[test]
