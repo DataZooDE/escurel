@@ -1198,3 +1198,294 @@ sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 80 }}
 
     booted.handle.shutdown().await;
 }
+
+const VAULT_TOKEN: &str = "watch-integrity-token-0123";
+
+/// A running local server over a watched vault.
+struct Vault {
+    _root: TempDir,
+    sync: PathBuf,
+    mcp_url: String,
+    http: reqwest::Client,
+    booted: escurel_server::BootedServer,
+}
+
+impl Vault {
+    async fn start(debounce_ms: u64) -> Self {
+        let root = TempDir::new().unwrap();
+        let sync = root.path().join("Vault");
+        std::fs::create_dir_all(&sync).unwrap();
+        let token_path = root.path().join("token");
+        std::fs::write(&token_path, format!("{VAULT_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cfg_path = root.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = {debounce_ms} }}
+"#,
+                data = root.path().join("app-data").display(),
+                sync = sync.display(),
+            ),
+        )
+        .unwrap();
+        let env = env_map(&[
+            ("ESCUREL_MODE", "local"),
+            ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+            ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+        ]);
+        let booted = EscurelConfig::from_source(&source(env))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        Self {
+            mcp_url: format!("http://{}/w/personal/mcp", booted.handle.local_addr),
+            http: reqwest::Client::new(),
+            _root: root,
+            sync,
+            booted,
+        }
+    }
+
+    /// A tool call that may answer `ok: false`.
+    async fn call(&self, tool: &str, args: Value) -> Value {
+        let body: Value = self
+            .http
+            .post(&self.mcp_url)
+            .bearer_auth(VAULT_TOKEN)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": args}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body.get("error").is_none(), "{tool}: {body}");
+        body["result"]["structuredContent"].clone()
+    }
+
+    async fn write(&self, id: &str, title: &str) -> Value {
+        let r = self
+            .call(
+                "update_page",
+                json!({"page_id": page_of(id), "content": note(id, title)}),
+            )
+            .await;
+        assert_eq!(r["ok"], true, "{r}");
+        r
+    }
+
+    async fn version(&self, id: &str) -> String {
+        self.call("expand", json!({"page_id": page_of(id)})).await["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.sync.join(page_of(id))
+    }
+
+    async fn hits(&self, query: &str) -> usize {
+        self.call("search", json!({"q": query, "k": 10})).await["hits"]
+            .as_array()
+            .map_or(0, Vec::len)
+    }
+}
+
+fn page_of(id: &str) -> String {
+    format!("markdown/instances/note/{id}.md")
+}
+
+fn note(id: &str, title: &str) -> String {
+    format!("---\nkind: instance\nskill: note\nid: {id}\ntitle: {title}\n---\n# {title}\n")
+}
+
+#[tokio::test]
+async fn disk_edit_advances_version_and_old_base_conflicts() {
+    let v = Vault::start(80).await;
+    let old = v.write("plan", "Firstdraft").await["new_version"].clone();
+    std::fs::write(v.file("plan"), note("plan", "Humanedit")).unwrap();
+    wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, "Humanedit").await;
+    for _ in 0..50 {
+        if json!(v.version("plan").await) != old {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(json!(v.version("plan").await), old);
+
+    for strict in [false, true] {
+        let r = v
+            .call(
+                "update_page",
+                json!({"page_id": page_of("plan"), "content": note("plan", "Agentedit"),
+                       "base_version": old, "require_exact_base": strict}),
+            )
+            .await;
+        assert_eq!(r["issues"][0]["code"], "conflict", "strict={strict}: {r}");
+    }
+    let d = v
+        .call(
+            "delete_page",
+            json!({"page_id": page_of("plan"), "base_version": old}),
+        )
+        .await;
+    assert_eq!(d["issues"][0]["code"], "conflict", "{d}");
+    assert_eq!(
+        std::fs::read_to_string(v.file("plan")).unwrap(),
+        note("plan", "Humanedit")
+    );
+
+    // The version the reader is given now is a valid base again.
+    let fresh = v.version("plan").await;
+    let r = v
+        .call(
+            "update_page",
+            json!({"page_id": page_of("plan"), "content": note("plan", "Agentedit"),
+                   "base_version": fresh, "require_exact_base": true}),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    v.booted.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn disk_edit_inside_debounce_window_is_not_overwritten() {
+    // A window the watcher cannot close during the test.
+    let v = Vault::start(60_000).await;
+    let old = v.write("plan", "Firstdraft").await["new_version"].clone();
+    std::fs::write(v.file("plan"), note("plan", "Humanedit")).unwrap();
+    for (tool, args) in [
+        (
+            "update_page",
+            json!({"page_id": page_of("plan"), "content": note("plan", "Agentedit"),
+                               "base_version": old}),
+        ),
+        (
+            "delete_page",
+            json!({"page_id": page_of("plan"), "base_version": old}),
+        ),
+    ] {
+        let r = v.call(tool, args).await;
+        assert_eq!(r["issues"][0]["code"], "conflict", "{tool}: {r}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(v.file("plan")).unwrap(),
+        note("plan", "Humanedit")
+    );
+    // Refusing twice advanced the version once: a re-read base is accepted.
+    let fresh = v.version("plan").await;
+    let r = v
+        .call(
+            "update_page",
+            json!({"page_id": page_of("plan"), "content": note("plan", "Agentedit"),
+                   "base_version": fresh}),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    v.booted.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn promote_after_disk_edit_does_not_clobber() {
+    // Once with the edit already ingested, once inside the debounce window.
+    for debounce_ms in [80, 60_000] {
+        let v = Vault::start(debounce_ms).await;
+        v.write("plan", "Firstdraft").await;
+        let made = v
+            .call(
+                "create_draft",
+                json!({"target_page_id": page_of("plan"), "content": note("plan", "Drafted"),
+                       "base_sha256": sha_hex(&note("plan", "Firstdraft"))}),
+            )
+            .await;
+        assert_eq!(made["ok"], true, "{made}");
+        std::fs::write(v.file("plan"), note("plan", "Humanedit")).unwrap();
+        if debounce_ms < 1000 {
+            wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, "Humanedit").await;
+        }
+        let r = v
+            .call(
+                "promote_draft",
+                json!({"draft_id": made["draft"]["draft_id"]}),
+            )
+            .await;
+        assert_eq!(r["issues"][0]["code"], "conflict", "{debounce_ms}: {r}");
+        assert_eq!(
+            std::fs::read_to_string(v.file("plan")).unwrap(),
+            note("plan", "Humanedit")
+        );
+        v.booted.handle.shutdown().await;
+    }
+}
+
+fn sha_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+
+#[tokio::test]
+async fn deleting_a_canonical_file_removes_it_from_search() {
+    let v = Vault::start(80).await;
+    v.write("secret", "Zanzibarplan").await;
+    wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, "Zanzibarplan").await;
+    std::fs::remove_file(v.file("secret")).unwrap();
+    wait_for_search_absent(&v.http, &v.mcp_url, VAULT_TOKEN, "Zanzibarplan").await;
+    assert!(!v.file("secret").exists(), "a deletion writes nothing back");
+    v.booted.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_canonical_file_deleted_and_recreated_is_kept() {
+    let v = Vault::start(150).await;
+    v.write("plan", "Firstdraft").await;
+    for n in 0..5 {
+        std::fs::remove_file(v.file("plan")).unwrap();
+        tokio::time::sleep(Duration::from_millis(40 * n)).await;
+        std::fs::write(v.file("plan"), note("plan", &format!("Rewritten{n}"))).unwrap();
+        wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, &format!("Rewritten{n}")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        std::fs::read_to_string(v.file("plan")).unwrap(),
+        note("plan", "Rewritten4")
+    );
+    assert_eq!(v.hits("Rewritten4").await, 1);
+    v.booted.handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_watcher_ignores_symlinks_out_of_the_folder() {
+    let v = Vault::start(80).await;
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("private.md"), "# P\n\nOutsidersecret\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("private.md"), v.sync.join("linked.md"))
+        .unwrap();
+    std::os::unix::fs::symlink(outside.path(), v.sync.join("linkeddir")).unwrap();
+    // Written after the links: once it is indexed, their events were handled.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(v.sync.join("own.md"), "# Own\n\nInsidersentinel\n").unwrap();
+    wait_for_search_hit(&v.http, &v.mcp_url, VAULT_TOKEN, "Insidersentinel").await;
+    assert_eq!(v.hits("Outsidersecret").await, 0);
+    v.booted.handle.shutdown().await;
+}

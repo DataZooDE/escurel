@@ -18,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use escurel_crdt::CrdtBackend;
 use escurel_index::{EventInfo, IndexerHandle};
 use escurel_md::PageKind;
 use escurel_mirror::conflict::classify_conflict;
@@ -25,7 +26,7 @@ use notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use walkdir::WalkDir;
 
@@ -204,6 +205,23 @@ fn strip_sync_prefix(abs: &Path, sync_path: &Path, canonical_sync: &Path) -> Opt
         .or_else(|_| abs.strip_prefix(canonical_sync))
         .ok()?;
     normalize_rel_path(rel)
+}
+
+/// Whether `abs`'s directory resolves to somewhere inside the watched folder
+/// (a linked parent directory can lead out of it).
+fn is_contained(abs: &Path, canonical_sync: &Path) -> bool {
+    if abs == canonical_sync {
+        return true;
+    }
+    abs.parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .is_some_and(|p| p.starts_with(canonical_sync))
+}
+
+async fn is_regular_file(abs: &Path) -> bool {
+    tokio::fs::symlink_metadata(abs)
+        .await
+        .is_ok_and(|m| m.is_file())
 }
 
 fn modified_ns(meta: &std::fs::Metadata) -> u128 {
@@ -433,6 +451,11 @@ struct WatchWorker {
     ignore: IgnoreRules,
     indexer: IndexerHandle,
     events_tx: broadcast::Sender<Arc<EventInfo>>,
+    /// The version space `update_page` checks `base_version` against.
+    crdt_backend: Option<Arc<dyn CrdtBackend>>,
+    /// The server's page-write gate: held while a page is ingested, so a disk
+    /// edit and an MCP write are never judged against the same version.
+    update_page_gate: Arc<Mutex<()>>,
     state: PersistedWatchState,
     status: SharedWatchStatus,
     errors: Vec<WatchError>,
@@ -474,8 +497,37 @@ impl WatchWorker {
             return;
         }
         let indexer = self.indexer.current();
-        if let Err(e) = indexer.delete_page(page_id).await {
+        let gate = Arc::clone(&self.update_page_gate);
+        let _gate = gate.lock().await;
+        // The deleted file WAS the page: there is nothing left to archive, only
+        // index rows to retract. The retraction checks under the write lock that
+        // the page is still absent, so a file saved again meanwhile is kept.
+        let removed = if page_id == rel_path {
+            indexer.retract_missing_page(page_id).await
+        } else {
+            indexer.delete_page(page_id).await
+        };
+        if let Err(e) = removed {
             self.record_error(rel_path, format!("soft-archive `{page_id}`: {e}"));
+        }
+    }
+
+    /// Record a just-ingested disk edit as a page version, so a `base_version`
+    /// read before it is stale. The caller holds `update_page_gate`.
+    async fn advance_version(&mut self, rel_path: &str, page_id: &str) {
+        let Some(backend) = self.crdt_backend.clone() else {
+            return;
+        };
+        let stored = match self.indexer.current().read_page_markdown(page_id).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return,
+            Err(e) => {
+                self.record_error(rel_path, format!("version `{page_id}`: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = crate::mcp::snapshot_if_new(&backend, page_id, &stored).await {
+            self.record_error(rel_path, format!("version `{page_id}`: {e}"));
         }
     }
 
@@ -495,9 +547,10 @@ impl WatchWorker {
             .get(rel_path)
             .map(|p| (p.mtime_ns, p.size, p.sha256.clone(), p.page_id.is_some()));
         let abs_owned = abs_path.to_path_buf();
+        let canonical_sync = self.canonical_sync.clone();
         let read_outcome = match tokio::task::spawn_blocking(move || {
-            let meta = match std::fs::metadata(&abs_owned) {
-                Ok(m) if m.is_file() => m,
+            let meta = match std::fs::symlink_metadata(&abs_owned) {
+                Ok(m) if m.is_file() && is_contained(&abs_owned, &canonical_sync) => m,
                 _ => return ReadFileOutcome::NotEligible,
             };
             let size = meta.len();
@@ -587,20 +640,30 @@ impl WatchWorker {
                     return self.state.files.remove(rel_path).is_some();
                 }
                 let (page_id, content) = prepare_markdown_page(rel_path, &raw, is_conflict);
-                if indexer.page_content_matches_index(&page_id, &content).await {
+                let gate = Arc::clone(&self.update_page_gate);
+                let _gate = gate.lock().await;
+                let ingested = if page_id == rel_path && content == raw {
+                    // The file IS the page. Index what the lane holds now, read
+                    // under the write lock, and never write it: `raw` may already
+                    // be older than a save made while this one was embedded.
+                    indexer.reindex_if_stale(&page_id, None).await
+                } else if indexer.page_content_matches_index(&page_id, &content).await {
                     // Self-write from MCP / CLI `page update` (or initial boot seed)
                     // already matches the indexed body_hash: record state without
                     // triggering a redundant rewrite/version bump.
-                    Some(page_id)
+                    Ok(false)
                 } else {
-                    match indexer.update_page(&page_id, &content).await {
-                        Ok(()) => Some(page_id),
-                        Err(e) => {
-                            self.record_error(rel_path, format!("index markdown: {e}"));
-                            return false;
-                        }
+                    indexer.update_page(&page_id, &content).await.map(|()| true)
+                };
+                match ingested {
+                    Ok(true) => self.advance_version(rel_path, &page_id).await,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.record_error(rel_path, format!("index markdown: {e}"));
+                        return false;
                     }
                 }
+                Some(page_id)
             }
             WatchedKind::Document(content_type) => {
                 let title = abs_path
@@ -881,12 +944,19 @@ impl WatchWorker {
                 if ignore.is_ignored_rel(&rel) {
                     continue;
                 }
-                if abs.is_file() {
-                    out.push(EventProbe::File(abs, rel));
-                } else if abs.is_dir() {
-                    out.push(EventProbe::Dir(abs));
-                } else {
-                    out.push(EventProbe::Removed(rel));
+                // Never through a link: the startup scan does not follow them
+                // either, and one could name any file outside the folder.
+                match std::fs::symlink_metadata(&abs) {
+                    Ok(_) if !is_contained(&abs, &canonical_sync) => {
+                        tracing::warn!(path = %rel, "watched path leads outside the folder; ignored");
+                    }
+                    Ok(m) if m.is_symlink() && abs != sync_path => {
+                        tracing::warn!(path = %rel, "watched path is a symlink; ignored");
+                    }
+                    Ok(m) if m.is_file() => out.push(EventProbe::File(abs, rel)),
+                    Ok(m) if m.is_dir() => out.push(EventProbe::Dir(abs)),
+                    Ok(_) => {}
+                    Err(_) => out.push(EventProbe::Removed(rel)),
                 }
             }
             out
@@ -949,7 +1019,25 @@ impl WatchWorker {
         }
 
         for rel in to_remove {
+            // The deletion was seen before this batch was indexed. A file that
+            // is back by now is a save, not a deletion.
+            let abs = self.sync_path.join(&rel);
+            if is_regular_file(&abs).await {
+                let is_conflict = classify_conflict(&rel, &known_paths).is_some();
+                if self
+                    .process_existing_file(&abs, &rel, false, is_conflict)
+                    .await
+                {
+                    mutated = true;
+                }
+                continue;
+            }
             if self.remove_tracked_file(&rel).await {
+                mutated = true;
+            } else if is_canonical_markdown_path(&rel) && !owned_page_ids.contains(&rel) {
+                // Deleted before the watcher ever tracked it (written by MCP
+                // moments ago): the index may still hold it.
+                self.soft_archive_page(&rel, &rel).await;
                 mutated = true;
             }
             let prefix = format!("{rel}/");
@@ -1062,6 +1150,8 @@ pub(crate) fn spawn_workspace_watcher(
     cfg: LocalWatchConfig,
     indexer: IndexerHandle,
     events_tx: broadcast::Sender<Arc<EventInfo>>,
+    crdt_backend: Option<Arc<dyn CrdtBackend>>,
+    update_page_gate: Arc<Mutex<()>>,
 ) -> (SharedWatchStatus, WatcherHandle) {
     // Seed starter-pack skills synchronously BEFORE arming the OS watcher so
     // files are present immediately when `escurel up` reports ready and no
@@ -1135,6 +1225,8 @@ pub(crate) fn spawn_workspace_watcher(
         ignore: IgnoreRules::new(&watcher_ignore),
         indexer,
         events_tx,
+        crdt_backend,
+        update_page_gate,
         state: persisted,
         status: Arc::clone(&status),
         errors: init_errors,

@@ -244,6 +244,9 @@ pub(crate) struct Spawn<'a, 'b> {
     /// Keep stdin open after `stdin` for further user turns. `None` keeps
     /// the write-then-close default above.
     pub turns: Option<Turns<'a, 'b>>,
+    /// The run's bearer: taken out of the stderr an error carries, which goes
+    /// to the log and into the run's `run-finished` event.
+    pub secret: &'a str,
     pub timeout: std::time::Duration,
     /// The run's cancel handle (workbench backend P2-3a). On cancel the
     /// child gets SIGTERM, [`escurel_runner_core::Cancel::grace`], then
@@ -475,7 +478,11 @@ pub(crate) async fn run_capture(
         return Err(HarnessError::NonZeroExit {
             harness,
             code: output.status.code(),
-            stderr: stderr.chars().take(2000).collect(),
+            // Scrubbed whole, then cut: a cut could leave half a credential.
+            stderr: escurel_types::redact::scrub(&stderr, &[spawn.secret])
+                .chars()
+                .take(2000)
+                .collect(),
         });
     }
     Ok(output)
@@ -625,6 +632,37 @@ mod cancel_tests {
     }
 
     #[tokio::test]
+    async fn a_failing_childs_stderr_carries_no_credential() {
+        let bearer = "run-bearer-0123456789";
+        let args = sh(&format!(
+            "echo 'request failed: Authorization: Bearer {bearer}; {bearer}; api_key=abcdefgh1234; exit 7' >&2; exit 7"
+        ));
+        let err = run_capture(Spawn {
+            harness: "test",
+            bin: "sh",
+            args: &args,
+            envs: Vec::new(),
+            stdin: None,
+            stdout_lines: None,
+            turns: None,
+            secret: bearer,
+            timeout: Duration::from_secs(10),
+            cancel: None,
+        })
+        .await
+        .expect_err("exits 7");
+        let text = format!("{err} {err:?}");
+        assert!(
+            !text.contains(bearer) && !text.contains("abcdefgh1234"),
+            "{text}"
+        );
+        assert!(
+            text.contains("request failed"),
+            "still says what happened: {text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_cancelled_child_is_stopped_and_the_run_reports_cancelled() {
         let cancel = escurel_runner_core::Cancel::new(Duration::from_secs(2));
         let c = cancel.clone();
@@ -642,6 +680,7 @@ mod cancel_tests {
             stdin: None,
             stdout_lines: None,
             turns: None,
+            secret: "",
             timeout: Duration::from_secs(60),
             cancel: Some(&cancel),
         })
@@ -676,6 +715,7 @@ mod cancel_tests {
             stdin: None,
             stdout_lines: None,
             turns: None,
+            secret: "",
             timeout: Duration::from_secs(60),
             cancel: Some(&cancel),
         })
@@ -702,6 +742,7 @@ mod cancel_tests {
             stdin: None,
             stdout_lines: None,
             turns: None,
+            secret: "",
             timeout: Duration::from_secs(10),
             cancel: None,
         })
@@ -722,6 +763,7 @@ mod cancel_tests {
             stdin: None,
             stdout_lines: Some(log.sender()),
             turns: None,
+            secret: "",
             timeout: Duration::from_secs(10),
             cancel: None,
         })
@@ -772,6 +814,7 @@ mod cancel_tests {
                 encode: line,
                 turn_ended: |l| l == "done",
             }),
+            secret: "",
             timeout: Duration::from_secs(10),
             cancel: None,
         })
@@ -809,6 +852,7 @@ mod cancel_tests {
                 encode: line,
                 turn_ended: |_| false,
             }),
+            secret: "",
             timeout: Duration::from_secs(10),
             cancel: None,
         })

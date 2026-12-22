@@ -578,8 +578,8 @@ reembed_confirm_threshold = {threshold}
     let _steady_addr = read_listen_addr(&mut steady_child);
     assert_eq!(
         embed_calls.load(Ordering::SeqCst),
-        calls_after_confirm,
-        "steady reboot with matching model should not re-embed"
+        calls_after_confirm + 1,
+        "a steady reboot with a matching model embeds only its boot probe"
     );
     terminate(steady_child);
 
@@ -807,4 +807,264 @@ reembed_confirm_threshold = 4
         "cost guard must refuse before calling embedding API"
     );
     embed_server.abort();
+}
+
+const REJECTED_KEY: &str = "sk-test-rejected-key-0123456789";
+
+/// A provider whose verdict on the key can change while it runs; its refusals
+/// quote the key, as a careless one would.
+async fn spawn_gated_openai_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicU16>) {
+    use axum::response::IntoResponse as _;
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(401));
+    let gate = Arc::clone(&status);
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post(move |Json(req): Json<Value>| {
+            let gate = Arc::clone(&gate);
+            async move {
+                match gate.load(Ordering::SeqCst) {
+                    200 => {
+                        let st = MockEmbedState {
+                            calls: Arc::new(AtomicUsize::new(0)),
+                        };
+                        handle_embeddings(State(st), Json(req))
+                            .await
+                            .into_response()
+                    }
+                    code => (
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        format!("PROVIDERBODY incorrect API key {REJECTED_KEY}"),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, status)
+}
+
+/// A local install configured for a hosted embedder.
+struct Hosted {
+    root: TempDir,
+    embed: SocketAddr,
+}
+
+const HOSTED_TOKEN: &str = "hosted-embed-token-abcdef";
+
+impl Hosted {
+    fn new(embed: SocketAddr) -> Self {
+        let root = TempDir::new().unwrap();
+        let token = root.path().join("token");
+        std::fs::write(&token, format!("{HOSTED_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten = \"127.0.0.1:0\"\n\
+                 default_workspace = \"personal\"\n\n[embedding]\nprovider = \"openai\"\n\
+                 model = \"text-embedding-3-small\"\nreembed_confirm_threshold = 1\n\n\
+                 [workspaces.personal]\n",
+                root.path().join("app-data").display()
+            ),
+        )
+        .unwrap();
+        Self { root, embed }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = cargo_bin("escurel-server");
+        cmd.args(["--local", "--config"])
+            .arg(self.root.path().join("config.toml"))
+            .env("ESCUREL_LOCAL_TOKEN_FILE", self.root.path().join("token"))
+            .env("OPENAI_API_KEY", REJECTED_KEY)
+            .env(
+                "ESCUREL_EMBEDDING_OPENAI_BASE_URL",
+                format!("http://{}/v1", self.embed),
+            )
+            .env("ESCUREL_EGRESS_ALLOW_LOOPBACK", "true")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        cmd
+    }
+
+    fn boot(&self) -> (std::process::Child, String) {
+        let mut child = self.command().spawn().expect("boot");
+        let addr = read_listen_addr(&mut child);
+        (child, format!("http://{addr}/w/personal"))
+    }
+}
+
+async fn readyz(base: &str) -> (u16, String, Value) {
+    let resp = reqwest::get(format!("{base}/readyz")).await.unwrap();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap();
+    let json = serde_json::from_str(&text).unwrap();
+    (status, text, json)
+}
+
+async fn write_note(base: &str, id: &str, word: &str) {
+    let http = reqwest::Client::new();
+    let r = mcp_call(
+        &http,
+        &format!("{base}/mcp"),
+        HOSTED_TOKEN,
+        "update_page",
+        json!({ "page_id": format!("markdown/instances/note/{id}.md"),
+                "content": format!("---\nkind: instance\nskill: note\nid: {id}\ntitle: {word}\n---\n# {word}\n") }),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+async fn finds(base: &str, word: &str) -> bool {
+    let http = reqwest::Client::new();
+    for _ in 0..50 {
+        let r = mcp_call(
+            &http,
+            &format!("{base}/mcp"),
+            HOSTED_TOKEN,
+            "search",
+            json!({ "q": word, "k": 5 }),
+        )
+        .await;
+        if r["hits"].as_array().is_some_and(|h| !h.is_empty()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_boot_with_rejected_key_serves_fts_only() {
+    let (embed, gate) = spawn_gated_openai_server().await;
+    let install = Hosted::new(embed);
+    let (child, base) = install.boot();
+
+    let (status, text, ready) = readyz(&base).await;
+    assert_eq!(status, 200, "`escurel up` waits for this: {text}");
+    let components = &ready["components"];
+    assert_eq!(components["embedder"], false, "{text}");
+    assert_eq!(components["semantic_search"], false, "{text}");
+    let d = &components["embedding_diagnostic"];
+    assert_eq!(d["code"], "embedding_auth_failed", "{text}");
+    assert_eq!(d["provider"], "openai", "{text}");
+    assert_eq!(d["http_status"], 401, "{text}");
+    assert!(
+        !text.contains(REJECTED_KEY) && !text.contains("PROVIDERBODY"),
+        "{text}"
+    );
+
+    // Writes and lexical search work without it.
+    for (id, word) in [("a", "Quittenmus"), ("b", "Zwetschge"), ("c", "Holunder")] {
+        write_note(&base, id, word).await;
+    }
+    assert!(finds(&base, "Quittenmus").await);
+
+    // A working key later is not a paid re-embed to confirm, although the
+    // corpus is above the threshold.
+    terminate(child);
+    gate.store(200, Ordering::SeqCst);
+    let (child, base) = install.boot();
+    let (status, text, ready) = readyz(&base).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(ready["components"]["semantic_search"], true, "{text}");
+    assert!(
+        ready["components"].get("embedding_diagnostic").is_none(),
+        "{text}"
+    );
+    assert!(finds(&base, "Zwetschge").await);
+    terminate(child);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_succeed_after_degraded_boot_over_an_existing_index() {
+    let (embed, gate) = spawn_gated_openai_server().await;
+    gate.store(200, Ordering::SeqCst);
+    let install = Hosted::new(embed);
+    let (child, base) = install.boot();
+    write_note(&base, "a", "Quittenmus").await;
+    terminate(child);
+
+    // The key is revoked between two boots.
+    gate.store(403, Ordering::SeqCst);
+    let (child, base) = install.boot();
+    write_note(&base, "b", "Zwetschge").await;
+    assert!(finds(&base, "Zwetschge").await);
+    let (_, text, ready) = readyz(&base).await;
+    assert_eq!(
+        ready["components"]["embedding_diagnostic"]["http_status"], 403,
+        "{text}"
+    );
+    terminate(child);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_with_rejected_key_keeps_previous_embedder() {
+    let (embed, gate) = spawn_gated_openai_server().await;
+    gate.store(200, Ordering::SeqCst);
+    let install = Hosted::new(embed);
+    let (child, base) = install.boot();
+    write_note(&base, "a", "Quittenmus").await;
+
+    gate.store(401, Ordering::SeqCst);
+    let body: Value = reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .bearer_auth(HOSTED_TOKEN)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "embedding_reload", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let r = &body["result"]["structuredContent"];
+    assert_eq!(r["issues"][0]["code"], "embedding_auth_failed", "{body}");
+    let text = body.to_string();
+    assert!(
+        !text.contains(REJECTED_KEY) && !text.contains("PROVIDERBODY"),
+        "{text}"
+    );
+
+    // The embedder in use is still the real one, and works again with it.
+    gate.store(200, Ordering::SeqCst);
+    let (_, text, ready) = readyz(&base).await;
+    assert_eq!(ready["components"]["semantic_search"], true, "{text}");
+    write_note(&base, "b", "Zwetschge").await;
+    terminate(child);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_embedder_still_aborts_on_a_rejected_key() {
+    let (embed, _gate) = spawn_gated_openai_server().await;
+    let install = Hosted::new(embed);
+    let out = tokio::task::spawn_blocking(move || {
+        install
+            .command()
+            .env("ESCUREL_EMBEDDER_REQUIRED", "true")
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!out.status.success());
+    let all = [out.stdout, out.stderr].concat();
+    let all = String::from_utf8_lossy(&all);
+    assert!(all.contains("embedding_auth_failed"), "{all}");
+    assert!(
+        !all.contains(REJECTED_KEY) && !all.contains("PROVIDERBODY"),
+        "{all}"
+    );
 }

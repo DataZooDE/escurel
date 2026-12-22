@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: project
+title: Project
 summary: Bounded project or workstream with status, owner, and linked notes/decisions.
 description: A personal or team project with a status, owner, and linked notes, decisions, and documents.
 acl:

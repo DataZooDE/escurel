@@ -577,7 +577,10 @@ pub fn preflight_local_workspaces(
                     continue;
                 };
                 let old_model = stored_model.as_deref().unwrap_or("unknown");
-                if old_model == new_model || chunk_count <= threshold {
+                // `zero` is no paid space to lose: the vectors are placeholders a
+                // boot without a working key left, and embedding them is what
+                // fixing the key is for.
+                if old_model == new_model || old_model == "zero" || chunk_count <= threshold {
                     continue;
                 }
                 if !confirm_reembed {
@@ -1002,6 +1005,8 @@ pub(crate) async fn serve_local(
                 watch_cfg,
                 indexer,
                 st.events_tx.clone(),
+                st.crdt_backend.clone(),
+                Arc::clone(&st.update_page_gate),
             );
             watch_statuses.insert(ws_name, status);
             watch_handles.push(handle);
@@ -1259,7 +1264,14 @@ fn assemble_readyz_entry(
     peer_sync: Option<PeerSyncStatus>,
     recovery: Option<&CorruptionRecoveryNotice>,
 ) -> (bool, serde_json::Map<String, Value>) {
-    let mut up = report.all_up();
+    // Without its embedder a local workspace still reads, writes and searches
+    // by text, so it is ready: `escurel up` waits for this answer, and the
+    // notices say what is missing.
+    let mut up = ReadinessReport {
+        embedder: true,
+        ..report.clone()
+    }
+    .all_up();
     let mut notices = report.notices();
     let mut watch_degraded = false;
     if let Some(ref snapshot) = watch {

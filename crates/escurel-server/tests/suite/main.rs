@@ -141,6 +141,7 @@ mod pack_unsubscribe;
 mod page_kind_wire;
 mod page_write_events;
 mod peer_sync_e2e;
+mod personal_kb_pack;
 mod project_memory_pack;
 mod project_memory_subprojects;
 mod promotion_gate;

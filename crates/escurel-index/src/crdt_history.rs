@@ -82,6 +82,7 @@ impl Indexer {
         for (taken_at, markdown) in states {
             let bytes = escurel_crdt::snapshot_bytes_from_markdown(markdown)?;
             hlc += 1;
+            let taken_at = crate::events::utc_param(taken_at);
             match tenant_scope {
                 None => {
                     conn.execute(
@@ -119,7 +120,7 @@ impl Indexer {
         match self.crdt_tenant_scope() {
             None => {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT strftime(taken_at, '%Y-%m-%dT%H:%M:%SZ') FROM {table} \
+                    "SELECT strftime(timezone('UTC', CAST(taken_at AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ') FROM {table} \
                      WHERE page_id = ? ORDER BY taken_at ASC, snapshot_hlc ASC"
                 ))?;
                 let rows = stmt.query_map(params![page_id], |r| r.get::<_, String>(0))?;
@@ -129,7 +130,7 @@ impl Indexer {
             }
             Some(tenant) => {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT strftime(taken_at, '%Y-%m-%dT%H:%M:%SZ') FROM {table} \
+                    "SELECT strftime(timezone('UTC', CAST(taken_at AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ') FROM {table} \
                      WHERE page_id = ? AND tenant = ? \
                      ORDER BY taken_at ASC, snapshot_hlc ASC"
                 ))?;
@@ -166,6 +167,7 @@ pub(crate) fn load_snapshot_at(
     page_id: &str,
     as_of: &str,
 ) -> Result<Option<Vec<u8>>, IndexerError> {
+    let as_of = crate::events::utc_param(as_of);
     let row = match tenant {
         None => conn.query_row(
             &format!(

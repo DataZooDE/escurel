@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: note
+title: Note
 summary: Freeform or topical note with optional project, person, and document links.
 description: A freeform or topical note capturing ideas, meeting takeaways, or reference material.
 acl:

@@ -75,7 +75,7 @@ mod tools_mint;
 pub(crate) use tools_drafts::{draft_review_event, try_draft_review_event};
 pub(crate) use tools_mint::sweep_expired_minted_runs;
 pub(crate) use tools_runtimes::MAX_CLAIM_LEASE_SECS;
-pub(crate) use tools_write::blocking_issues_in;
+pub(crate) use tools_write::{blocking_issues_in, snapshot_if_new};
 mod tool_detail;
 mod tool_output;
 mod tools_progress;
@@ -1149,9 +1149,10 @@ fn to_value<T: serde::Serialize>(resp: T) -> Result<Value, JsonRpcError> {
 /// }
 /// ```
 ///
-/// `content[0].text` is a SHORT SUMMARY (what came back, counts, and where the rest is; a refusal's
-/// code and message) — it no longer repeats the payload. `structuredContent` carries the full payload
-/// object (escurel-client and every in-repo consumer decode this). `isError` is true when the payload is a refusal (see
+/// `content[0].text` repeats the payload as compact JSON for clients that read only the text, with
+/// credentials masked; a refusal gets a readable first line and only the fields a caller acts on (see
+/// [`summarise_payload`]). `structuredContent` carries the full payload object (escurel-client and
+/// every in-repo consumer decode this). `isError` is true when the payload is a refusal (see
 /// [`is_rejected_payload`]). Applied to the SUCCESS value of `tools/call`
 /// ONLY; tool errors keep the JSON-RPC error envelope, and `initialize` /
 /// `ping` / `tools/list` are returned raw (they are not `CallToolResult`s).
@@ -1165,9 +1166,10 @@ fn wrap_tool_result(payload: Value, rejected: bool) -> Value {
 
 /// Serialise the compact JSON payload into `content[0].text` alongside `structuredContent`
 /// (MCP 2025-06-18 backwards-compatibility contract so clients that read only `content[]` — such as
-/// Pi `--exposure direct` — see the real data). Refusals keep a concise `Refused: <code>: <message>`
-/// header, missing pages keep `Not found (page: null): ...`, and minted tokens are NEVER repeated
-/// into `content[0].text` (the text lands in transcripts and logs).
+/// Pi `--exposure direct` — see the real data). A refusal is a concise `Refused: <code>: <message>`
+/// line followed by [`refusal_details`] as JSON; missing pages keep `Not found (page: null): ...`. The
+/// value of a credential-named key is NEVER repeated into `content[0].text`, at any depth (the text
+/// lands in transcripts and logs).
 fn summarise_payload(payload: &Value) -> String {
     const MORE: &str = "Full result in structuredContent.";
     let Some(obj) = payload.as_object() else {
@@ -1189,9 +1191,10 @@ fn summarise_payload(payload: &Value) -> String {
             .filter(|s| !s.is_empty())
             .map_or(String::new(), |s| format!(" Suggestion: {}", short(s, 600)));
         return format!(
-            "Refused: {}: {}{suggestion}{more}. {MORE}",
+            "Refused: {}: {}{suggestion}{more}. {MORE}\n{}",
             issue["code"].as_str().unwrap_or("error"),
             short(issue["message"].as_str().unwrap_or(""), 1200),
+            refusal_details(obj),
         );
     }
     // Absent: say so in words (it used to read "2 keys"). Covers `expand` / `resolve`.
@@ -1216,7 +1219,78 @@ fn summarise_payload(payload: &Value) -> String {
             "Agent token minted (secret: read it from structuredContent.token){expires}{run}."
         );
     }
-    serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string())
+    let mut masked = payload.clone();
+    mask_secret_keys(&mut masked);
+    masked.to_string()
+}
+
+/// The most of a page a refusal's text repeats: enough to re-diff an ordinary page, bounded for a
+/// client that puts the text straight into a model's context.
+const REFUSAL_HEAD_CONTENT_MAX_BYTES: usize = 8192;
+
+/// The parts of a refusal a caller needs to try again, as compact JSON. An allowlist: a refusal may
+/// carry anything, and what is not named here stays in `structuredContent`.
+fn refusal_details(refusal: &serde_json::Map<String, Value>) -> String {
+    const SCRUBBED: &[&str] = &[
+        "issues",
+        "head_sha256",
+        "head_version",
+        "base_moved",
+        "draft_id",
+    ];
+    let mut out = serde_json::Map::new();
+    for key in SCRUBBED {
+        if let Some(v) = refusal.get(*key).filter(|v| !v.is_null()) {
+            // `scrub` keeps an object or array valid JSON; a scalar holds no nested key.
+            let clean = match v {
+                Value::String(s) => Value::String(escurel_types::redact::scrub(s, &[])),
+                Value::Array(_) | Value::Object(_) => {
+                    serde_json::from_str(&escurel_types::redact::scrub(&v.to_string(), &[]))
+                        .unwrap_or(Value::Null)
+                }
+                scalar => scalar.clone(),
+            };
+            out.insert((*key).to_owned(), clean);
+        }
+    }
+    if let Some(content) = refusal.get("head_content").and_then(Value::as_str) {
+        let end = content.floor_char_boundary(REFUSAL_HEAD_CONTENT_MAX_BYTES);
+        out.insert("head_content".to_owned(), json!(content[..end]));
+        if end < content.len() {
+            out.insert("head_content_truncated".to_owned(), json!(true));
+        }
+    }
+    Value::Object(out).to_string()
+}
+
+/// Mask every string held by a credential-named key, at any depth. Structure and numbers stay
+/// (`input_tokens: 12`), and so do the other fields of an object such a key holds.
+fn mask_secret_keys(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                match val {
+                    Value::String(s)
+                        if escurel_types::redact::is_secret_key(key) && !s.is_empty() =>
+                    {
+                        *s = escurel_types::redact::REDACTED.to_owned();
+                    }
+                    Value::Array(items) if escurel_types::redact::is_secret_key(key) => {
+                        for item in items {
+                            if item.is_string() {
+                                *item = json!(escurel_types::redact::REDACTED);
+                            } else {
+                                mask_secret_keys(item);
+                            }
+                        }
+                    }
+                    other => mask_secret_keys(other),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_secret_keys),
+        _ => {}
+    }
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -2839,9 +2913,16 @@ async fn tool_close_session(
             }
             // The autonomy gate: a MACHINE's commit to a review skill becomes an open draft carrying the
             // session's merged body. The session is closed without a write-through; the page is untouched.
-            if let Some(mut held) =
-                tools_write::hold_if_review_required(state, ix, &caller, write_acl, &page_id, &body)
-                    .await?
+            if let Some(mut held) = tools_write::hold_if_review_required(
+                state,
+                ix,
+                &caller,
+                write_acl,
+                &page_id,
+                &body,
+                tools_write::HoldBase::default(),
+            )
+            .await?
             {
                 if held.get("ok") == Some(&Value::Bool(true)) {
                     let v = sessions
@@ -3487,4 +3568,77 @@ mod run_hint_tests {
 pub(crate) fn write_error_for_tests(tool: &str, e: &escurel_index::IndexerError) -> Value {
     let err = tools_write::write_error(tool, e);
     serde_json::json!({ "code": err.code, "message": err.message, "data": err.data })
+}
+
+#[cfg(test)]
+mod summary_text_tests {
+    use super::*;
+
+    /// The JSON line under the `Refused:` line.
+    fn details(text: &str) -> Value {
+        serde_json::from_str(text.split_once('\n').expect("a details line").1).expect("json")
+    }
+
+    #[test]
+    fn refusal_text_carries_head_sha_and_all_issues() {
+        let text = summarise_payload(&json!({
+            "ok": false,
+            "issues": [
+                {"code": "conflict", "message": "stale", "location": "base_sha256"},
+                {"code": "other", "message": "second", "location": "x"},
+            ],
+            "head_sha256": "abc123",
+            "head_version": "v7",
+            "head_content": "---\ntoken: kept, it is the page\n---\nbody",
+        }));
+        assert!(text.starts_with("Refused: conflict: stale"), "{text}");
+        let d = details(&text);
+        assert_eq!(d["issues"].as_array().unwrap().len(), 2);
+        assert_eq!(d["issues"][1]["message"], "second");
+        assert_eq!(d["head_sha256"], "abc123");
+        assert_eq!(d["head_version"], "v7");
+        assert_eq!(
+            d["head_content"],
+            "---\ntoken: kept, it is the page\n---\nbody"
+        );
+        assert!(d.get("head_content_truncated").is_none());
+    }
+
+    #[test]
+    fn refusal_text_cuts_a_long_page_on_a_character() {
+        let d = details(&summarise_payload(&json!({
+            "ok": false,
+            "issues": [{"code": "conflict", "message": "stale"}],
+            "head_content": format!("x{}", "ü".repeat(REFUSAL_HEAD_CONTENT_MAX_BYTES)),
+        })));
+        let kept = d["head_content"].as_str().unwrap();
+        assert_eq!(kept.len(), REFUSAL_HEAD_CONTENT_MAX_BYTES - 1);
+        assert_eq!(d["head_content_truncated"], true);
+    }
+
+    #[test]
+    fn refusal_text_never_contains_secret_keys() {
+        let text = summarise_payload(&json!({
+            "ok": false,
+            "issues": [{"code": "x", "message": "m", "api_key": "s3cr3t-value-1"}],
+            "token": "s3cr3t-value-2",
+            "debug": {"password": "s3cr3t-value-3"},
+        }));
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(details(&text).get("debug").is_none(), "{text}");
+    }
+
+    #[test]
+    fn nested_token_is_not_in_text() {
+        let text = summarise_payload(&json!({
+            "ok": true,
+            "run": {"token": "s3cr3t-value-1", "input_tokens": 12},
+            "list": [{"client_secret": "s3cr3t-value-2", "name": "kept"}],
+            "tokens": ["s3cr3t-value-3"],
+        }));
+        assert!(!text.contains("s3cr3t"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["run"]["input_tokens"], 12);
+        assert_eq!(v["list"][0]["name"], "kept");
+    }
 }

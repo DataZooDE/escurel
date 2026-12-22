@@ -1083,7 +1083,7 @@ impl Indexer {
             binds.push(value.to_owned());
         }
         if let Some(ts) = as_of {
-            binds.push(ts.to_owned());
+            binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             binds.push(sc.to_owned());
@@ -1234,7 +1234,7 @@ impl Indexer {
             binds.push(value.to_owned());
         }
         if let Some(ts) = as_of {
-            binds.push(ts.to_owned());
+            binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             binds.push(sc.to_owned());
@@ -1548,7 +1548,7 @@ impl Indexer {
         );
         let mut page_binds: Vec<String> = vec![page_id.to_owned()];
         if let Some(ts) = as_of {
-            page_binds.push(ts.to_owned());
+            page_binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             page_binds.push(sc.to_owned());
@@ -1747,7 +1747,7 @@ impl Indexer {
             }
             if let Some(ts) = as_of {
                 sql.push_str(as_of_exists);
-                binds.push(ts.to_owned());
+                binds.push(crate::events::utc_param(ts));
             }
             sql.push_str(scenario_exists);
             if let Some(sc) = scenario {
@@ -1775,7 +1775,7 @@ impl Indexer {
             }
             if let Some(ts) = as_of {
                 sql.push_str(as_of_exists);
-                binds.push(ts.to_owned());
+                binds.push(crate::events::utc_param(ts));
             }
             sql.push_str(scenario_exists);
             if let Some(sc) = scenario {

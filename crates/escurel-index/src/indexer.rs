@@ -527,6 +527,9 @@ impl Indexer {
                 got: embedder.dim(),
             });
         }
+        // A connection opened without the migrator's session setup too.
+        crate::schema::Migrator::ensure_utc_session(&conn)
+            .map_err(|crate::schema::MigrationError::Duckdb(e)| IndexerError::Duckdb(e))?;
         Ok(Self {
             store,
             embedder,
@@ -1536,7 +1539,11 @@ impl Indexer {
         let key = Key::new(self.tenant.as_str(), page_id.to_owned())?;
         let existing = match self.store.read(&key).await {
             Ok(bytes) => bytes,
-            Err(escurel_storage::StoreError::NotFound(_)) => return Ok(false),
+            // The file is already gone (deleted outside this process): its text
+            // must not stay searchable, so the rows go all the same.
+            Err(escurel_storage::StoreError::NotFound(_)) => {
+                return self.retract_index_rows(page_id).await;
+            }
             Err(e) => return Err(e.into()),
         };
         let content = std::str::from_utf8(&existing).map_err(|_| IndexerError::NotUtf8 {
@@ -1548,8 +1555,35 @@ impl Indexer {
         let archived = escurel_md::set_frontmatter_bool(content, "archived", true)?;
         self.store.write(&key, Bytes::from(archived)).await?;
 
-        // Drop the derived-index rows in one transaction.
-        {
+        self.retract_index_rows(page_id).await?;
+        Ok(true)
+    }
+
+    /// Retract the index rows of a page whose canonical markdown is gone from
+    /// the lane. A page the lane (still, or again) holds is left alone: the
+    /// check runs under the write lock. Returns whether anything was retracted.
+    ///
+    /// # Errors
+    ///
+    /// When the lane cannot be read, the index transaction fails, or `page_id`
+    /// is the mandatory meta-skill.
+    pub async fn retract_missing_page(&self, page_id: &str) -> Result<bool, IndexerError> {
+        let _write = self.write_lock.lock().await;
+        if crate::meta_skill::is_meta_skill_page(page_id) {
+            return Err(IndexerError::MetaSkillProtected {
+                reason: "the mandatory `escurel` meta-skill cannot be deleted".to_owned(),
+            });
+        }
+        if self.read_page_markdown(page_id).await?.is_some() {
+            return Ok(false);
+        }
+        self.retract_index_rows(page_id).await
+    }
+
+    /// Drop `page_id`'s derived rows in one transaction; returns whether the
+    /// page was indexed. The caller holds `write_lock`.
+    async fn retract_index_rows(&self, page_id: &str) -> Result<bool, IndexerError> {
+        let removed = {
             let mut conn = self.conn.lock().await;
             let tx = conn.transaction()?;
             // A retracted sql_view instance's search projection goes with it: the
@@ -1560,13 +1594,14 @@ impl Indexer {
                    WHERE page_id = ? AND json_extract_string(frontmatter, '$.backend_ref.kind') = 'sql_view')",
                 params![page_id],
             )?;
-            tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
+            let removed = tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
             tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
             tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
             tx.commit()?;
-        }
+            removed > 0
+        };
         self.bump_mutation_epoch();
-        Ok(true)
+        Ok(removed)
     }
 
     /// Permanently remove an **already-archived** page from the lane.
@@ -2307,16 +2342,7 @@ impl Indexer {
             Ok(()) | Err(escurel_storage::StoreError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        let page_id = key.path();
-        {
-            let mut conn = self.conn.lock().await;
-            let tx = conn.transaction()?;
-            tx.execute("DELETE FROM pages WHERE page_id = ?", params![page_id])?;
-            tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
-            tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
-            tx.commit()?;
-        }
-        self.bump_mutation_epoch();
+        self.retract_index_rows(key.path()).await?;
         Ok(())
     }
 

@@ -146,7 +146,7 @@ fn select_cols(table: &str) -> String {
     // `kind` is COALESCEd: rows written before `0016_events_lineage.sql`
     // carry NULL and are user events by definition.
     format!(
-        "SELECT event_id, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), \
+        "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
          source, mime, label_skill, instance_page_id, status, title, body, provenance::VARCHAR, \
          COALESCE(kind, 'user'), root_event_id, run_id \
          FROM {table}"
@@ -509,6 +509,14 @@ pub fn parse_rfc3339_utc(raw: &str, field: &str) -> Result<EventTs, String> {
         .map_err(|e| format!("{field} must be RFC 3339 (e.g. 2026-10-01T00:00:00Z): {e}"))
 }
 
+/// A caller's timestamp as every `TIMESTAMP` column stores it: an RFC 3339
+/// value becomes its UTC instant. DuckDB's cast to `TIMESTAMP` drops the offset
+/// instead, so `02:30+05:00` would be kept as 02:30 UTC. Anything else (a plain
+/// date, a value that is no timestamp) is passed on for the cast to judge.
+pub(crate) fn utc_param(raw: &str) -> String {
+    parse_rfc3339_utc(raw, "").map_or_else(|_| raw.to_owned(), |dt| store_ts(&dt))
+}
+
 /// The space-separated microsecond form `at_ts` compares against on every
 /// backend (DuckDB's `TRY_CAST` and Postgres' `CAST` both read it exactly).
 pub(crate) fn store_ts(dt: &EventTs) -> String {
@@ -584,9 +592,10 @@ impl Indexer {
 
     async fn capture_event_with_revision(
         &self,
-        input: NewEvent,
+        mut input: NewEvent,
         revision_sha256: Option<&str>,
     ) -> Result<EventInfo, IndexerError> {
+        input.at = input.at.as_deref().map(utc_param);
         let event_id = input
             .event_id
             .clone()
@@ -1120,7 +1129,7 @@ impl Indexer {
                 limit + 1
             );
             Some(format!(
-                "SELECT event_id, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), source, mime, label_skill, \
+                "SELECT event_id, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), source, mime, label_skill, \
                  instance_page_id, status, title, body, provenance::VARCHAR, kind, root_event_id, run_id, \
                  strftime(at_ts, '%Y-%m-%d %H:%M:%S.%f'), seq \
                  FROM postgres_query('{alias}', {}) ORDER BY {order}",
@@ -1396,7 +1405,7 @@ impl Indexer {
                 } else {
                     "at_ts < TRY_CAST(? AS TIMESTAMP)".to_owned()
                 });
-                binds.push(Bind::Str(before.clone()));
+                binds.push(Bind::Str(utc_param(before)));
             }
             if let Some(n) = spec.keep_latest {
                 clauses.push(format!(
@@ -1828,7 +1837,7 @@ impl Indexer {
             "INSERT INTO {t} (tenant, event_id, at_ts, source, mime, label_skill, status, title, \
                               body, provenance, created_at, kind, seq) \
              VALUES ({lt}, {lid}, CAST({lat} AS timestamp), 'escurel-runner', 'application/json', \
-                     {llabel}, 'inbox', {ltitle}, {lbody}, {lprov}, now(), 'system', \
+                     {llabel}, 'inbox', {ltitle}, {lbody}, {lprov}, now() AT TIME ZONE 'utc', 'system', \
                      (SELECT COALESCE(max(seq), 0) + 1 FROM {t} WHERE tenant = {lt})) \
              ON CONFLICT (tenant, event_id) DO UPDATE SET at_ts = EXCLUDED.at_ts, \
                  title = EXCLUDED.title, body = EXCLUDED.body, provenance = EXCLUDED.provenance"

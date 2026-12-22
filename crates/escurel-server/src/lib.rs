@@ -45,6 +45,7 @@ pub mod config_keys;
 mod config_probe;
 pub mod credential_policy;
 pub mod egress;
+pub mod embedding_probe;
 mod event_claims;
 pub mod group_directory;
 mod health;

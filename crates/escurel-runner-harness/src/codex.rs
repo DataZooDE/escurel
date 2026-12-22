@@ -221,6 +221,7 @@ impl Harness for CodexHarness {
             stdin: Some(Self::build_prompt(task).as_bytes()),
             stdout_lines: Some(lines.sender()),
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })

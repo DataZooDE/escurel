@@ -31,6 +31,8 @@ pub struct DependencyProbe {
     indexer: Option<IndexerHandle>,
     /// Configured real provider name when `semantic_search` is active.
     embedding_provider: String,
+    /// Why the configured embedder was not taken into use at boot.
+    embedding_diagnostic: Option<crate::embedding_probe::EmbeddingDiagnostic>,
     /// Auth is off while the listener is reachable beyond loopback: see
     /// [`ReadinessReport::unauthenticated_exposed`].
     unauthenticated_exposed: bool,
@@ -49,6 +51,7 @@ impl DependencyProbe {
             tenant,
             indexer: None,
             embedding_provider: "unknown".to_owned(),
+            embedding_diagnostic: None,
             unauthenticated_exposed: false,
         }
     }
@@ -64,6 +67,17 @@ impl DependencyProbe {
     #[must_use]
     pub fn with_unauthenticated_exposed(mut self, exposed: bool) -> Self {
         self.unauthenticated_exposed = exposed;
+        self
+    }
+
+    /// Say why the configured embedder is not in use. Reported until a reload
+    /// brings a working one.
+    #[must_use]
+    pub fn with_embedding_diagnostic(
+        mut self,
+        diagnostic: Option<crate::embedding_probe::EmbeddingDiagnostic>,
+    ) -> Self {
+        self.embedding_diagnostic = diagnostic;
         self
     }
 
@@ -121,6 +135,10 @@ impl ReadinessProbe for DependencyProbe {
             },
             semantic_search,
             embedding_provider,
+            embedding_diagnostic: self
+                .embedding_diagnostic
+                .clone()
+                .filter(|_| !semantic_search),
             skipped_pages: self
                 .indexer
                 .as_ref()

@@ -115,6 +115,9 @@ pub struct ReadinessReport {
     /// stand-in, or the active provider name such as `"gemini"`, `"openai"`, `"openrouter"`,
     /// `"alibaba"`, `"openai-compatible"`, `"embeddinggemma"`).
     pub embedding_provider: String,
+    /// Why the configured embedder is not in use, when a probe refused it. Informational.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_diagnostic: Option<crate::embedding_probe::EmbeddingDiagnostic>,
     /// Pages the boot-time rebuild could not parse and SKIPPED (`page (reason)`); they stay
     /// untouched in the lane but are not served. Informational.
     pub skipped_pages: Vec<String>,
@@ -141,6 +144,9 @@ impl ReadinessReport {
         }
         if !self.semantic_search {
             n.push("semantic_search_disabled");
+        }
+        if let Some(d) = &self.embedding_diagnostic {
+            n.push(d.code);
         }
         if !self.skipped_pages.is_empty() {
             n.push("pages_skipped");
@@ -180,6 +186,7 @@ impl ReadinessProbe for AlwaysReady {
             migration_pending: false,
             semantic_search: true,
             embedding_provider: "always-ready".to_owned(),
+            embedding_diagnostic: None,
             skipped_pages: Vec::new(),
             unauthenticated_exposed: false,
         }

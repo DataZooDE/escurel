@@ -22,6 +22,8 @@
 // here so existing server code and tests keep the `crate::pack::…` spelling.
 pub use escurel_types::pack::{build_tarball, content_hash, sign_manifest, verify_pack};
 
+use crate::tenant_archive::Limits;
+
 /// The pack tarball/manifest layout version. Bump on any layout change.
 pub const PACK_FORMAT_VERSION: u32 = 1;
 
@@ -30,15 +32,36 @@ pub const PACK_FORMAT_VERSION: u32 = 1;
 /// refuse zip-slip shapes even in a correctly-signed bundle):
 /// no absolute paths, no `.`/`..` segments, no backslashes, no empty
 /// segments, `.md` files only.
+///
+/// A pack is held in memory, so what it unpacks to is bounded too.
 pub fn unpack_entries(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    unpack_entries_within(bytes, PACK_LIMITS)
+}
+
+/// Far above any skill pack.
+const PACK_LIMITS: Limits = Limits {
+    bytes: 256 * 1024 * 1024,
+    entries: 50_000,
+};
+
+fn unpack_entries_within(bytes: &[u8], limits: Limits) -> Result<Vec<(String, String)>, String> {
     let gz = flate2::read::GzDecoder::new(bytes);
-    let mut archive = tar::Archive::new(gz);
+    let mut archive = tar::Archive::new(limits.reader(gz));
     let mut out = Vec::new();
+    let (mut seen, mut total) = (0usize, 0u64);
     let entries = archive
         .entries()
         .map_err(|e| format!("pack_malformed: not a gzip tarball: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("pack_malformed: bad tar entry: {e}"))?;
+        seen += 1;
+        total = total.saturating_add(entry.size());
+        if seen > limits.entries || total > limits.bytes {
+            return Err(format!(
+                "pack_malformed: the pack unpacks to more than {} entries or {} bytes",
+                limits.entries, limits.bytes
+            ));
+        }
         if entry.header().entry_type().is_dir() {
             continue;
         }
@@ -142,6 +165,26 @@ mod tests {
     use escurel_types::PackManifest;
 
     use super::*;
+
+    #[test]
+    fn a_pack_that_unpacks_past_the_limits_is_refused() {
+        let page = |n: usize| (format!("skills/p{n}.md"), "x".repeat(5_000));
+        let tarball = build_tarball(&[page(1), page(2)]).unwrap();
+        assert_eq!(unpack_entries(&tarball).unwrap().len(), 2);
+        for limits in [
+            Limits {
+                bytes: 9_000,
+                entries: 10,
+            },
+            Limits {
+                bytes: 1 << 20,
+                entries: 1,
+            },
+        ] {
+            let err = unpack_entries_within(&tarball, limits).unwrap_err();
+            assert!(err.starts_with("pack_malformed"), "{err}");
+        }
+    }
 
     fn manifest(hash: &str, secret: &str) -> PackManifest {
         let mut m = PackManifest {

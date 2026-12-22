@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: person
+title: Person
 summary: Contact, colleague, or collaborator referenced across projects and decisions.
 description: A person, colleague, contact, or collaborator referenced across notes, projects, and decisions.
 acl:
