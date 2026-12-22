@@ -29,6 +29,7 @@ fn ready_all_up() -> Arc<dyn ReadinessProbe> {
         unauthenticated_exposed: false,
         semantic_search: true,
         embedding_provider: "test".to_owned(),
+        embedding_diagnostic: None,
     }))
 }
 
@@ -44,6 +45,7 @@ fn ready_one_down() -> Arc<dyn ReadinessProbe> {
         unauthenticated_exposed: false,
         semantic_search: true,
         embedding_provider: "test".to_owned(),
+        embedding_diagnostic: None,
     }))
 }
 

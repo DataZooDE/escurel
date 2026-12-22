@@ -268,6 +268,7 @@ impl Harness for AgyHarness {
             stdin: Some(Self::stdin_message(task).as_bytes()),
             stdout_lines: None,
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })

@@ -73,7 +73,65 @@ impl Migrator {
         if vector_enabled {
             conn.execute_batch(STAGE_1_DUCKIR)?;
         }
+        Self::ensure_utc_session(conn)
+    }
+
+    /// Make this instance read and write timestamps in UTC, whatever time zone
+    /// the process runs in.
+    ///
+    /// DuckDB converts `CURRENT_TIMESTAMP` to the SESSION zone when it lands in
+    /// a `TIMESTAMP` column, and every one of ours is served labelled `Z`. The
+    /// global setting covers connections cloned from this one.
+    ///
+    /// The rows a database wrote before this are local time. The ones this
+    /// crate stamps itself (`drafts`, `branches`, `run_tool_calls`) are moved to
+    /// UTC once, while the session is still in the zone that wrote them; the
+    /// `utc_timestamps` table records that they are. Chat and CRDT timestamps
+    /// mix caller-supplied UTC with local defaults, so they are left as stored.
+    pub fn ensure_utc_session(conn: &Connection) -> Result<(), MigrationError> {
+        let read_only: bool = conn.query_row(
+            "SELECT readonly FROM duckdb_databases() WHERE database_name = current_database()",
+            [],
+            |row| row.get(0),
+        )?;
+        if !read_only && !Self::has_table(conn, "utc_timestamps")? {
+            let mut backfill = String::new();
+            for (table, columns) in [
+                ("drafts", &["created_at", "decided_at"][..]),
+                ("branches", &["created_at", "decided_at"][..]),
+                ("run_tool_calls", &["at_ts"][..]),
+            ] {
+                if Self::has_table(conn, table)? {
+                    let set = columns
+                        .iter()
+                        .map(|c| format!("{c} = timezone('UTC', CAST({c} AS TIMESTAMPTZ))"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    backfill.push_str(&format!("UPDATE {table} SET {set};"));
+                }
+            }
+            if !backfill.is_empty() {
+                let done =
+                    conn.execute_batch(&format!("BEGIN; {backfill} {CREATE_UTC_MARKER} COMMIT;"));
+                if let Err(e) = done {
+                    // Leave the connection usable; the failure is what matters.
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+        }
+        conn.execute_batch("SET GLOBAL TimeZone = 'UTC'; SET TimeZone = 'UTC';")?;
         Ok(())
+    }
+
+    fn has_table(conn: &Connection, name: &str) -> Result<bool, MigrationError> {
+        Ok(conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_tables() \
+             WHERE database_name = current_database() AND schema_name = 'main' \
+               AND table_name = ?",
+            [name],
+            |row| row.get(0),
+        )?)
     }
 
     /// `LOAD` the baked DuckDB extensions named by `ESCUREL_INDEX_EXTENSIONS`
@@ -639,6 +697,8 @@ impl Migrator {
     /// and [`adopt_lake`](crate::snapshot::adopt_lake) so reopened and adopted
     /// databases never drift in schema.
     pub fn ensure_reopen_tables(conn: &Connection) -> Result<(), MigrationError> {
+        Self::ensure_utc_session(conn)?;
+        conn.execute_batch(CREATE_UTC_MARKER)?;
         Self::ensure_group_members(conn)?;
         Self::ensure_external_credentials(conn)?;
         Self::ensure_external_endpoints(conn)?;
@@ -674,6 +734,8 @@ impl Migrator {
         // chat-only schema bumps can be added without disturbing
         // the core tables.
         Self::load_extensions_with_vector(conn, vector_enabled)?;
+        // Before the first table: every row of this database is UTC.
+        conn.execute_batch(CREATE_UTC_MARKER)?;
         conn.execute_batch(STAGE_2_TABLES_AND_INDEXES)?;
         // `blocks.context` (GH #216) must exist BEFORE stage 3 builds the
         // FTS index over ('body', 'context').
@@ -832,6 +894,9 @@ mod extension_path_tests {
     }
 }
 
+/// Its presence says the rows this crate stamps are UTC; see
+/// [`Migrator::ensure_utc_session`].
+const CREATE_UTC_MARKER: &str = "CREATE TABLE IF NOT EXISTS utc_timestamps (since VARCHAR);";
 const STAGE_1_AUTOLOAD: &str = include_str!("../sql/0001_a_autoload.sql");
 const STAGE_1_DUCKIR: &str = include_str!("../sql/0001_a_duckir.sql");
 const STAGE_2_TABLES_AND_INDEXES: &str = include_str!("../sql/0001_b_tables.sql");

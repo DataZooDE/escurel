@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: decision
+title: Decision
 summary: Recorded decision with status, rationale, and provenance links.
 description: A recorded choice with rationale, alternatives considered, and links to supporting notes, projects, or people.
 acl:

@@ -295,6 +295,7 @@ impl Harness for MuseHarness {
             stdin: None,
             stdout_lines: None,
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })

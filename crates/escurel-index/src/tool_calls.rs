@@ -160,7 +160,7 @@ impl Indexer {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT seq, run_id, root_event_id, tool, status, error_code, duration_ms, \
-                    request_bytes, response_bytes, subject, strftime(at_ts, '%Y-%m-%dT%H:%M:%SZ'), \
+                    request_bytes, response_bytes, subject, strftime(timezone('UTC', CAST(at_ts AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), \
                     args_summary, result_summary, output_json \
              FROM run_tool_calls WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?",
         )?;

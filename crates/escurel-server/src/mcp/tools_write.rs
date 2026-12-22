@@ -111,6 +111,85 @@ fn versioning_unavailable(location: &str) -> Value {
     })
 }
 
+/// Record an edit made to the page's file outside this server as a page version.
+///
+/// The version is the CRDT head, and only server writes advance it. A page whose
+/// lane bytes the index has not seen was edited on disk (or by a sync client),
+/// so the current version no longer names what is stored: a caller holding it
+/// would pass the CAS and overwrite the edit. Snapshotting the lane bytes moves
+/// the head past every version a caller can hold, and keeps the edit in history.
+///
+/// The trigger is index drift, never "no CRDT history": a seeded page sits at
+/// `v0` with its bytes indexed, and `v0` stays a valid base for it. `incoming`
+/// is what the caller is about to write: a retry that finds its own bytes in the
+/// lane (the index step failed) is not a foreign edit.
+///
+/// MUST be called with `update_page_gate` held.
+pub(crate) async fn absorb_external_edit(
+    indexer: &Indexer,
+    backend: &std::sync::Arc<dyn CrdtBackend>,
+    page_id: &str,
+    incoming: Option<&str>,
+) -> Result<(), String> {
+    let Some(lane) = indexer
+        .read_page_markdown(page_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if incoming == Some(lane.as_str())
+        || indexer.page_content_matches_index(page_id, &lane).await
+        // An archived page has no index row by design.
+        || escurel_index::drafts::content_is_archived(&lane)
+    {
+        return Ok(());
+    }
+    snapshot_if_new(backend, page_id, &lane).await
+}
+
+/// Advance `page_id`'s version to `content`, unless the head already is it.
+///
+/// MUST be called with `update_page_gate` held.
+pub(crate) async fn snapshot_if_new(
+    backend: &std::sync::Arc<dyn CrdtBackend>,
+    page_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let head = hydrate_content(backend, page_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if head.as_deref() == Some(content) {
+        return Ok(());
+    }
+    let bytes = snapshot_bytes_from_markdown(content).map_err(|e| e.to_string())?;
+    backend
+        .snapshot_next(page_id, &Snapshot::new(bytes))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// [`absorb_external_edit`] for a tool call. A page mirrored to a remote store
+/// is skipped: its working copy follows the mirror's own journal.
+async fn absorb_lane_drift(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    tool: &str,
+    page_id: &str,
+    incoming: Option<&str>,
+) -> Result<(), JsonRpcError> {
+    let Some(backend) = state.crdt_backend.as_ref() else {
+        return Ok(());
+    };
+    if crate::mirror_write::mirror_for(state, page_id).is_some() {
+        return Ok(());
+    }
+    absorb_external_edit(indexer, backend, page_id, incoming)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("{tool} external edit: {e}")))
+}
+
 /// Decide the compare-and-swap for one `update_page`.
 ///
 /// MUST be called with `state.update_page_gate` held: the staleness decision
@@ -388,9 +467,108 @@ fn is_skill_page(page_id: &str) -> bool {
     page_id.starts_with("markdown/skills/")
 }
 
+/// The base arguments a held `update_page` carried.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HoldBase<'a> {
+    sha256: Option<&'a str>,
+    version: Option<&'a str>,
+    require_exact: bool,
+}
+
+/// The `base_sha256` a held write's draft records (`""` = no page yet), or the
+/// refusal to answer instead.
+///
+/// A draft has no `require_exact_base`, so a stale strict write conflicts now.
+/// A stale `base_version` is recorded as the hash of the bytes it names, and
+/// conflicts when no snapshot of them is left.
+async fn draft_base(
+    state: &crate::server::AppState,
+    indexer: &Indexer,
+    page_id: &str,
+    content: &str,
+    base: HoldBase<'_>,
+) -> Result<Result<String, Value>, JsonRpcError> {
+    if base.require_exact && base.version.is_none() {
+        return Err(JsonRpcError::invalid_params(
+            "update_page: `require_exact_base` needs a `base_version` to be exact about".to_owned(),
+        ));
+    }
+    let _gate = state.update_page_gate.lock().await;
+    let head = indexer
+        .read_page_markdown(page_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?;
+    let head_sha256 = head
+        .as_deref()
+        .map(escurel_index::drafts::content_hash)
+        .unwrap_or_default();
+    let conflict = |location: &str, head_version: Option<&str>, message: String| {
+        let mut refusal = json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "conflict",
+                "location": location,
+                "message": message,
+            }],
+            "head_sha256": head_sha256,
+            "head_content": head,
+        });
+        if let Some(v) = head_version {
+            refusal["head_version"] = json!(v);
+        }
+        refusal
+    };
+    let mut from_version = None;
+    if let Some(version) = base.version {
+        let Some(backend) = state.crdt_backend.as_ref() else {
+            return Ok(Err(versioning_unavailable("base_version")));
+        };
+        absorb_lane_drift(state, indexer, "update_page", page_id, Some(content)).await?;
+        let hlc = u64::try_from(backend.max_hlc(page_id).await.unwrap_or(0)).unwrap_or(0);
+        let head_version = Version::from_op_count(hlc);
+        if version != head_version.as_str() {
+            let known = match Version::parse_op_count(version).and_then(|n| i64::try_from(n).ok()) {
+                Some(n) if !base.require_exact => backend
+                    .snapshot_at(page_id, n)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| escurel_crdt::body_from_snapshot(&s).ok()),
+                _ => None,
+            };
+            let Some(known) = known else {
+                return Ok(Err(conflict(
+                    "base_version",
+                    Some(head_version.as_str()),
+                    format!(
+                        "base_version {version} is stale (head is {}); nothing was held for \
+                         review — re-draft against head_content",
+                        head_version.as_str()
+                    ),
+                )));
+            };
+            from_version = Some(escurel_index::drafts::content_hash(&known));
+        }
+    }
+    match base.sha256 {
+        Some(sha) if base.require_exact && sha != head_sha256 => Ok(Err(conflict(
+            "base_sha256",
+            None,
+            "base_sha256 is stale — the page changed since it was read; nothing was held for \
+             review — re-diff against head_content"
+                .to_owned(),
+        ))),
+        Some(sha) => Ok(Ok(sha.to_owned())),
+        None => Ok(Ok(from_version.unwrap_or(head_sha256))),
+    }
+}
+
 /// The autonomy gate (owner decision 2026-10-04): a MACHINE caller's direct write to an instance of a
 /// skill that asks for review does not land; it becomes an open draft and the answer says so, in the
-/// shape `create_draft` answers. `Ok(None)` = not held, go on and write.
+/// shape `create_draft` answers. `base` is what the caller said it wrote against, and becomes the
+/// draft's base: a write held on a stale base is shown and refused as stale, never re-based on a head
+/// its author did not read. `Ok(None)` = not held, go on and write.
 ///
 /// Admin tokens, people on plain agent-role tokens and `autonomy: auto` skills are untouched. PROMOTING a
 /// draft never comes through here (it re-enters the ungated write), or an approver would hold their own
@@ -402,6 +580,7 @@ pub(super) async fn hold_if_review_required(
     write_acl: crate::server::WriteAclMode,
     page_id: &str,
     content: &str,
+    base: HoldBase<'_>,
 ) -> Result<Option<Value>, JsonRpcError> {
     // A MACHINE is gated even when its token is admin: the runner mints its agents' run tokens with the
     // admin role, and a gate that waved admins through would not apply to the one caller it exists for.
@@ -426,13 +605,10 @@ pub(super) async fn hold_if_review_required(
         }
         skill
     };
-    use sha2::{Digest, Sha256};
-    let base = indexer
-        .read_page_markdown(page_id)
-        .await
-        .map_err(|e| JsonRpcError::internal(format!("autonomy gate: {e}")))?
-        .map(|m| format!("{:x}", Sha256::digest(m.as_bytes())))
-        .unwrap_or_default();
+    let base = match draft_base(state, indexer, page_id, content, base).await? {
+        Ok(base) => base,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
     let mut held = crate::mcp::tools_drafts::tool_create_draft(
         state,
         indexer,
@@ -732,14 +908,20 @@ pub(super) async fn tool_update_page(
     write_acl: crate::server::WriteAclMode,
     args: Value,
 ) -> Result<Value, JsonRpcError> {
-    if let (Some(page_id), Some(content), None) = (
-        args.get("page_id").and_then(Value::as_str),
-        args.get("content").and_then(Value::as_str),
-        args.get("branch").filter(|b| !b.is_null()),
-    ) && let Some(held) =
-        hold_if_review_required(state, indexer, &caller, write_acl, page_id, content).await?
-    {
-        return Ok(held);
+    let a: UpdatePageArgs = parse_args(args.clone(), "update_page")?;
+    if a.branch.is_none() {
+        let base = HoldBase {
+            sha256: a.base_sha256.as_deref(),
+            version: a.base_version.as_deref(),
+            require_exact: a.require_exact_base,
+        };
+        if let Some(held) = hold_if_review_required(
+            state, indexer, &caller, write_acl, &a.page_id, &a.content, base,
+        )
+        .await?
+        {
+            return Ok(held);
+        }
     }
     tool_update_page_ungated(state, indexer, caller, write_acl, args).await
 }
@@ -1177,6 +1359,7 @@ async fn update_page_checked(
         }
     }
 
+    absorb_lane_drift(state, indexer, "update_page", &a.page_id, Some(&a.content)).await?;
     let head_hlc = match state.crdt_backend.as_ref() {
         Some(b) => u64::try_from(b.max_hlc(&a.page_id).await.unwrap_or(0)).unwrap_or(0),
         None => 0,
@@ -1934,6 +2117,7 @@ pub(super) async fn tool_delete_page(
         // refused, never silently dropped. See `versioning_unavailable`.
         return Ok(versioning_unavailable("base_version"));
     }
+    absorb_lane_drift(state, indexer, "delete_page", &a.page_id, None).await?;
     if let (Some(backend), Some(base)) = (state.crdt_backend.as_ref(), a.base_version.as_deref()) {
         let head_hlc = u64::try_from(backend.max_hlc(&a.page_id).await.unwrap_or(0)).unwrap_or(0);
         let head = Version::from_op_count(head_hlc);

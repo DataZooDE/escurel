@@ -4722,6 +4722,32 @@ impl EscurelConfig {
         };
 
         let embedder = Arc::new(self.build_embedder().await?);
+        // Before any workspace is indexed: a key the provider rejects would
+        // otherwise end the boot at the first page.
+        let provider = self.embedding_provider.name();
+        let embedding_diagnostic =
+            match crate::embedding_probe::probe(provider, embedder.as_ref()).await {
+                Ok(()) => None,
+                Err(d) => {
+                    tracing::error!(
+                        target: "escurel",
+                        code = d.code,
+                        provider = %d.provider,
+                        http_status = d.http_status,
+                        required = self.embedder_required,
+                        "{}", d.hint()
+                    );
+                    if self.embedder_required {
+                        return Err(ConfigError::InvalidValue {
+                            var: "ESCUREL_EMBEDDER_REQUIRED",
+                            value: format!("{} ({})", d.code, d.provider),
+                            reason: "the required embedder failed its boot probe",
+                        });
+                    }
+                    embedder.degrade(self.embedding_dim);
+                    Some(d)
+                }
+            };
         let verifier = self.build_verifier();
         let signer = self.build_signer()?;
         let local_signing_pem = if signer.is_none() {
@@ -4852,6 +4878,7 @@ impl EscurelConfig {
                 DependencyProbe::new(Arc::clone(&store), Arc::clone(&embedder), ws.name.clone())
                     .with_indexer(indexer_handle.clone())
                     .with_embedding_provider(self.embedding_provider.name())
+                    .with_embedding_diagnostic(embedding_diagnostic.clone())
                     .with_unauthenticated_exposed(false),
             );
 
@@ -6428,9 +6455,60 @@ fn resolve_or_materialize_workspace_seed_dir(
     }
 }
 
+/// Make sure no other user can replace files in the directory holding the
+/// signing key. A directory of ours that is group- or world-writable (a loose
+/// umask) is closed; one we may not change, or a shared sticky one such as
+/// `/tmp`, is refused.
+fn close_key_directory(dir: &std::path::Path) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data_dir = |source| ConfigError::DataDir {
+            path: dir.display().to_string(),
+            source,
+        };
+        let mode = std::fs::metadata(dir)
+            .map_err(data_dir)?
+            .permissions()
+            .mode();
+        if mode & 0o022 == 0 {
+            return Ok(());
+        }
+        let sticky = mode & 0o1000 != 0;
+        if sticky || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_DATA_DIR",
+                value: format!("{} (mode {:04o})", dir.display(), mode & 0o7777),
+                reason: "the directory holding the local signing key must not be writable by others",
+            });
+        }
+        tracing::warn!(path = %dir.display(), "data directory was writable by others; set to 0700");
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Load or generate a persistent `0600` RSA signing key under `path` for
 /// `ServerMode::Local` when `ESCUREL_AUTH_SIGNING_KEY` is unset.
 fn load_or_generate_local_signing_key(path: &std::path::Path) -> Result<String, ConfigError> {
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .map_err(|source| ConfigError::DataDir {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        close_key_directory(parent)?;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(ConfigError::InvalidValue {
@@ -6459,32 +6537,19 @@ fn load_or_generate_local_signing_key(path: &std::path::Path) -> Result<String, 
             return Ok(pem);
         }
     }
-    if let Some(parent) = path.parent() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder
-            .create(parent)
-            .map_err(|source| ConfigError::DataDir {
-                path: parent.display().to_string(),
-                source,
-            })?;
-    }
     let pem =
         escurel_auth::Signer::generate_rsa_pkcs1_pem().map_err(|_| ConfigError::InvalidValue {
             var: "ESCUREL_AUTH_SIGNING_KEY",
             value: "<redacted>".to_owned(),
             reason: "failed to generate local RSA signing key",
         })?;
-    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    // An unguessable name, created by this call or not at all: a file or link
+    // waiting at the name would receive the key with its own permissions.
+    let tmp = path.with_extension(format!("key.tmp.{:032x}", rand::random::<u128>()));
     {
         use std::io::Write as _;
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -7797,15 +7862,38 @@ mod mirror_config_tests {
         for skill in ["document", "note", "decision", "person", "project"] {
             let p = seed.join("skills").join(format!("{skill}.md"));
             assert!(p.is_file(), "missing embedded skill {}", p.display());
+            let title = format!("\ntitle: {}{}\n", skill[..1].to_uppercase(), &skill[1..]);
+            let page = std::fs::read_to_string(&p).unwrap();
+            assert!(
+                page.contains(&title),
+                "{skill}.md should declare{title}{page}"
+            );
         }
-        let doc = std::fs::read_to_string(seed.join("skills/document.md")).unwrap();
-        assert!(
-            doc.contains("title: Document"),
-            "document.md should declare title: Document, got:\n{doc}"
-        );
         // Second call is idempotent.
         let seed2 = materialize_embedded_personal_kb(dir.path()).unwrap();
         assert_eq!(seed, seed2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_signing_key_directory_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+        let set = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        set(dir.path(), 0o775);
+        load_or_generate_local_signing_key(&dir.path().join("signing.key")).unwrap();
+        assert_eq!(mode(dir.path()) & 0o777, 0o700);
+        // Nothing but the key is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A shared directory like /tmp is refused, not changed.
+        let shared = tempfile::TempDir::new().unwrap();
+        set(shared.path(), 0o1777);
+        assert!(load_or_generate_local_signing_key(&shared.path().join("signing.key")).is_err());
+        assert_eq!(mode(shared.path()) & 0o7777, 0o1777);
     }
 
     #[test]

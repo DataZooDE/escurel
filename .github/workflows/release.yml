@@ -200,10 +200,12 @@ jobs:
         shell: bash
         env:
           ESCUREL_EMBED_VSIX: ${{ steps.vsix.outputs.path }}
-        run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server --bin escurel-runner
+        run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server --bin escurel-runner --bin escurel-echo-harness
 
-      # Stage both binaries, bundle the dynamic libduckdb next to the server,
-      # and fix the rpath so the server loads libduckdb from its own dir.
+      # Stage the binaries, bundle the dynamic libduckdb next to them, and fix
+      # the rpath of each one that links it (the server and the runner today) so
+      # it loads libduckdb from its own dir. Then check that the patch took: a
+      # binary that still points into the build tree works here and nowhere else.
       - name: Stage + bundle
         id: stage
         shell: bash
@@ -218,6 +220,8 @@ jobs:
           cp "target/release/escurel${EXE}"        "$STAGE/"
           cp "target/release/escurel-server${EXE}" "$STAGE/"
           cp "target/release/escurel-runner${EXE}" "$STAGE/"
+          # The runner looks for its built-in `echo` harness next to itself.
+          cp "target/release/escurel-echo-harness${EXE}" "$STAGE/"
 
           # Locate the downloaded shared libduckdb (copied next to the build
           # artifacts by libduckdb-sys; name differs per platform).
@@ -233,19 +237,53 @@ jobs:
           echo "Bundling libduckdb: $lib"
           cp "$lib" "$STAGE/"
 
+          BINS=("$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner" "$STAGE/escurel-echo-harness")
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
-              patchelf --set-rpath '$ORIGIN' "$STAGE/escurel-server"
+              patched=0
+              for bin in "${BINS[@]}"; do
+                dyn="$(readelf -d "$bin")"
+                grep -q 'NEEDED.*libduckdb' <<<"$dyn" || continue
+                patchelf --set-rpath '$ORIGIN' "$bin"
+                dyn="$(readelf -d "$bin")"
+                if ! grep -Eq '\((RUNPATH|RPATH)\).*\[\$ORIGIN\]' <<<"$dyn"; then
+                  echo "ERROR: $bin has no \$ORIGIN rpath"; echo "$dyn"; exit 1
+                fi
+                resolved="$(env -u LD_LIBRARY_PATH ldd "$bin" | awk '/libduckdb/{print $3}')"
+                if [[ "$(realpath "${resolved:-/nonexistent}" || true)" != "$(realpath "$STAGE/libduckdb.so")" ]]; then
+                  echo "ERROR: $bin resolves libduckdb to '${resolved}', not the bundled one"; exit 1
+                fi
+                patched=$((patched + 1))
+              done
+              [[ "$patched" -gt 0 ]] || { echo "ERROR: no staged binary links libduckdb"; exit 1; }
               ;;
             macOS)
               # Repoint the libduckdb load command at @rpath and add the
               # executable's own dir as an rpath so it resolves the bundled dylib.
-              ref="$(otool -L "$STAGE/escurel-server" | awk '/libduckdb/{print $1; exit}')"
-              if [[ -n "$ref" && "$ref" != "@rpath/libduckdb.dylib" ]]; then
-                install_name_tool -change "$ref" "@rpath/libduckdb.dylib" "$STAGE/escurel-server"
-              fi
-              install_name_tool -add_rpath "@executable_path" "$STAGE/escurel-server" || true
+              patched=0
+              for bin in "${BINS[@]}"; do
+                libs="$(otool -L "$bin")"
+                ref="$(awk '/libduckdb/{print $1; exit}' <<<"$libs")"
+                [[ -n "$ref" ]] || continue
+                if [[ "$ref" != "@rpath/libduckdb.dylib" ]]; then
+                  install_name_tool -change "$ref" "@rpath/libduckdb.dylib" "$bin"
+                fi
+                loads="$(otool -l "$bin")"
+                if ! grep -Eq 'path @executable_path/? \(' <<<"$loads"; then
+                  install_name_tool -add_rpath "@executable_path" "$bin"
+                fi
+                libs="$(otool -L "$bin")"
+                loads="$(otool -l "$bin")"
+                if ! grep -q '@rpath/libduckdb.dylib' <<<"$libs"; then
+                  echo "ERROR: $bin does not load @rpath/libduckdb.dylib"; echo "$libs"; exit 1
+                fi
+                if ! grep -Eq 'path @executable_path/? \(' <<<"$loads"; then
+                  echo "ERROR: $bin has no @executable_path rpath"; exit 1
+                fi
+                patched=$((patched + 1))
+              done
+              [[ "$patched" -gt 0 ]] || { echo "ERROR: no staged binary links libduckdb"; exit 1; }
               ;;
             Windows)
               : # Windows resolves DLLs from the executable's directory — nothing to do.
@@ -315,10 +353,10 @@ jobs:
             exit 1
           fi
 
-          for bin in "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner"; do
+          for bin in "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner" "$STAGE/escurel-echo-harness"; do
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
           done
-          codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner"
+          codesign --verify --strict --verbose=2 "$STAGE/libduckdb.dylib" "$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner" "$STAGE/escurel-echo-harness"
 
           if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
             if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
@@ -368,6 +406,36 @@ jobs:
             fi
           done
           echo "starter packs OK"
+
+          # The runner links libduckdb too, so its version output proves the
+          # bundled library loads. With the build tree's copies out of sight, a
+          # leftover absolute path fails here and not on a user's machine.
+          hidden=()
+          unhide() {
+            for d in ${hidden[@]+"${hidden[@]}"}; do mv "$d.hidden" "$d"; done
+            hidden=()
+          }
+          trap unhide EXIT
+          for d in target/release/deps target/duckdb-download; do
+            [[ -d "$d" ]] || continue
+            mv "$d" "$d.hidden" || { echo "ERROR: could not hide $d"; exit 1; }
+            hidden+=("$d")
+          done
+          if ! runner_version="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
+              VERSION="$VERSION" "./$STAGE/escurel-runner${EXE}" --version)"; then
+            echo "ERROR: staged escurel-runner --version failed"
+            exit 1
+          fi
+          unhide
+          if [[ "$runner_version" != "escurel-runner $VERSION" ]]; then
+            echo "ERROR: unexpected runner version: $runner_version"
+            exit 1
+          fi
+          if [[ ! -f "$STAGE/escurel-echo-harness${EXE}" ]]; then
+            echo "ERROR: escurel-echo-harness is not staged"
+            exit 1
+          fi
+          echo "runner OK: $runner_version"
 
           if ! vsix_dry_run="$("./$STAGE/escurel${EXE}" connect vscode --dry-run --settings-path "./smokedata/vscode-settings.json")"; then
             echo "ERROR: escurel connect vscode --dry-run failed"
@@ -720,33 +788,41 @@ jobs:
             cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
             cp "$SRC/escurel-server.exe" "$DEST/escurel-server-${TRIPLE}.exe"
             cp "$SRC/escurel-runner.exe" "$DEST/escurel-runner-${TRIPLE}.exe"
+            cp "$SRC/escurel-echo-harness.exe" "$DEST/escurel-echo-harness-${TRIPLE}.exe"
             cp "$SRC/duckdb.dll" "$DEST/duckdb.dll"
             LIB_NAME="duckdb.dll"
           else
             cp "$SRC/escurel" "$DEST/escurel-${TRIPLE}"
             cp "$SRC/escurel-server" "$DEST/escurel-server-${TRIPLE}"
             cp "$SRC/escurel-runner" "$DEST/escurel-runner-${TRIPLE}"
-            chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}"
+            cp "$SRC/escurel-echo-harness" "$DEST/escurel-echo-harness-${TRIPLE}"
+            chmod +x "$DEST/escurel-${TRIPLE}" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" "$DEST/escurel-echo-harness-${TRIPLE}"
             cp "$SRC/libduckdb.so" "$DEST/libduckdb.so"
             LIB_NAME="libduckdb.so"
           fi
           cp -R "$SRC/packs" "$DEST/packs"
-          python3 - "$LIB_NAME" "$DEST/escurel-server-${TRIPLE}" <<'PY'
+          python3 - "$LIB_NAME" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" <<'PY'
           import json, os, subprocess, sys
-          lib_name, server_bin = sys.argv[1:3]
+          # Every sidecar that links libduckdb.
+          lib_name, *duckdb_bins = sys.argv[1:]
           cfg_path = "apps/escurel-desktop/tauri.conf.json"
           with open(cfg_path, encoding="utf-8") as f:
               base_cfg = json.load(f)
           product = base_cfg.get("productName", "Escurel")
-          if os.name != "nt" and os.path.exists(server_bin):
+          if os.name != "nt":
               rpath = f"$ORIGIN:$ORIGIN/../lib/{product}:$ORIGIN/../lib/{product.lower()}"
-              subprocess.check_call(["patchelf", "--set-rpath", rpath, server_bin])
+              for path in duckdb_bins:
+                  subprocess.check_call(["patchelf", "--set-rpath", rpath, path])
+                  got = subprocess.check_output(["patchelf", "--print-rpath", path], text=True)
+                  if got.strip() != rpath:
+                      sys.exit(f"ERROR: {path} has rpath {got.strip()!r}, not {rpath!r}")
           overlay = {
               "bundle": {
                   "externalBin": [
                       "ci-sidecars/escurel",
                       "ci-sidecars/escurel-server",
                       "ci-sidecars/escurel-runner",
+                      "ci-sidecars/escurel-echo-harness",
                   ],
                   "resources": {
                       f"ci-sidecars/{lib_name}": lib_name,
@@ -823,8 +899,9 @@ jobs:
           cp "$SRC/escurel" "$APP_HELPERS/escurel"
           cp "$SRC/escurel-server" "$APP_HELPERS/escurel-server"
           cp "$SRC/escurel-runner" "$APP_HELPERS/escurel-runner"
+          cp "$SRC/escurel-echo-harness" "$APP_HELPERS/escurel-echo-harness"
           cp "$SRC/libduckdb.dylib" "$APP_HELPERS/libduckdb.dylib"
-          chmod +x "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner"
+          chmod +x "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner" "$APP_HELPERS/escurel-echo-harness"
           rm -rf "$APP_HELPERS/packs"
           cp -R "$SRC/packs" "$APP_HELPERS/packs"
           ls -la "$APP_HELPERS"
@@ -851,7 +928,7 @@ jobs:
               IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
             fi
             [[ -n "$IDENTITY" ]] || { echo "ERROR: could not resolve Developer ID Application identity" >&2; exit 1; }
-            for bin in "$APP_HELPERS/libduckdb.dylib" "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner"; do
+            for bin in "$APP_HELPERS/libduckdb.dylib" "$APP_HELPERS/escurel" "$APP_HELPERS/escurel-server" "$APP_HELPERS/escurel-runner" "$APP_HELPERS/escurel-echo-harness"; do
               codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
             done
             codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" .dmg-stage/Escurel.app

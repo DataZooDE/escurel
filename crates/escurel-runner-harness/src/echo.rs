@@ -106,6 +106,7 @@ impl Harness for EchoHarness {
             stdin: Some(&payload),
             stdout_lines: Some(lines.sender()),
             turns,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })

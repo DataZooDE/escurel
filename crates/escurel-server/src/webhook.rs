@@ -63,6 +63,7 @@ fn now_ms() -> u64 {
 /// `reqwest::Client` is an `Arc`); held on `AppState`.
 #[derive(Clone)]
 pub(crate) struct Webhook {
+    /// Never logged: the path or query of a hook URL is often its credential.
     url: String,
     /// Optional shared secret. When `Some`, the body is HMAC-SHA256
     /// signed and the signature is sent in [`SIGNATURE_HEADER`].
@@ -136,6 +137,7 @@ impl Webhook {
             .to_owned();
 
         let url = self.url.clone();
+        let sink = url_origin(&url);
         let client = self.client.clone();
         let deliveries = Arc::clone(&self.deliveries);
         tokio::spawn(async move {
@@ -143,14 +145,14 @@ impl Webhook {
                 Ok(status) if status < 400 => (true, Some(status), None),
                 Ok(status) => {
                     tracing::warn!(
-                        target: "escurel", url = %url, status,
+                        target: "escurel", sink = %sink, status,
                         "capture webhook: non-success status"
                     );
                     (false, Some(status), None)
                 }
                 Err(e) => {
                     tracing::warn!(
-                        target: "escurel", url = %url, error = %e,
+                        target: "escurel", sink = %sink, error = %e,
                         "capture webhook: POST failed"
                     );
                     (false, None, Some(e))
@@ -189,13 +191,57 @@ async fn req_send(
     req.send()
         .await
         .map(|resp| resp.status().as_u16())
-        .map_err(|e| e.to_string())
+        // The error quotes the full URL unless it is taken out.
+        .map_err(|e| e.without_url().to_string())
+}
+
+/// `scheme://host[:port]` of `url`: what a log may say about a sink.
+fn url_origin(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", u.scheme()),
+            (Some(host), None) => format!("{}://{host}", u.scheme()),
+            (None, _) => format!("{}:", u.scheme()),
+        },
+        Err(_) => "(invalid url)".to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_sink_is_named_without_its_credentials() {
+        assert_eq!(
+            url_origin("https://user:pw@hooks.example.com:8443/T0/s3cr3t?token=s3cr3t"),
+            "https://hooks.example.com:8443"
+        );
+        assert_eq!(url_origin("s3cr3t"), "(invalid url)");
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_records_no_url() {
+        // A port nothing listens on: bound once, then released.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let hook = Webhook::new(
+            format!("http://127.0.0.1:{port}/hook/s3cr3t?token=s3cr3t"),
+            None,
+        );
+        hook.notify(json!({"event_id": "e1"}), "acme");
+        for _ in 0..100 {
+            if !hook.recent(1).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let error = hook.recent(1)[0].error.clone().expect("a transport error");
+        assert!(!error.contains("s3cr3t"), "{error}");
+    }
 
     #[test]
     fn tenant_id_injection_overwrites_any_inbound_value() {

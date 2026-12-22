@@ -336,3 +336,55 @@ async fn a_codex_shell_command_is_a_redacted_command_record() {
         assert!(!jsonl.contains(secret), "`{secret}` leaked: {jsonl}");
     }
 }
+
+/// An echo run with no script still leaves a readable transcript: each call it
+/// made, the answer, and a closing message, with no credential in it.
+#[tokio::test]
+async fn an_unscripted_echo_run_leaves_a_transcript() {
+    let gw = gateway().await;
+    let admin = gw.mint_token(TENANT, Role::Admin);
+    let runner = RunnerProcess::echo(&gw, TENANT).minted().spawn();
+    let captured = call(
+        &gw,
+        &admin,
+        "capture_event",
+        json!({ "source": "manual", "mime": "text/plain", "label_skill": "renewal",
+                "instance_page_id": PAGE, "title": "renew", "body": "please renew" }),
+    )
+    .await;
+    let run = runner
+        .wait_for_status(
+            captured["event_id"].as_str().unwrap(),
+            &["processed"],
+            Duration::from_secs(60),
+        )
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The upload follows the ledger's terminal.
+    let alice = gw.mint_token_with_sub(TENANT, Role::Agent, ALICE);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let jsonl = loop {
+        let got = rpc(&gw, &alice, "fetch_blob", json!({ "run_id": run_id })).await;
+        let payload = &got["result"]["structuredContent"];
+        if payload["blob"]["bytes_base64"].is_string() {
+            break decoded(payload);
+        }
+        assert!(std::time::Instant::now() < deadline, "no transcript: {got}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let records: Vec<Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let has = |kind: &str, name: &str| {
+        records
+            .iter()
+            .any(|r| r["kind"] == kind && r["name"] == name)
+    };
+    assert!(has("tool_call", "update_page"), "{jsonl}");
+    assert!(has("tool_result", "update_page"), "{jsonl}");
+    let last = records.last().expect("records");
+    assert_eq!(last["kind"], "message", "{jsonl}");
+    assert!(!jsonl.contains("eyJ"), "a token reached the transcript");
+}

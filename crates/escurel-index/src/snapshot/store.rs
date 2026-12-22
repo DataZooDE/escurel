@@ -107,7 +107,35 @@ impl SingleFileStore {
             // Best-effort WAL removal — absent after a clean checkpoint.
             let _ = std::fs::remove_file(self.tenant_dir.join("escurel.duckdb.wal"));
         }
+        // A database whose FIRST build never finished (a crash, an embedding
+        // failure) looks like an existing index on the next boot, and its missing
+        // pages would never be indexed. Nothing was served from it, so start over.
+        let building = self.tenant_dir.join("escurel.duckdb.building");
+        if building.exists() {
+            tracing::warn!(
+                path = %db_path.display(),
+                "the last first-time index build did not finish; rebuilding from the markdown"
+            );
+            for stale in [&db_path, &self.tenant_dir.join("escurel.duckdb.wal")] {
+                match std::fs::remove_file(stale) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(SnapshotError::DataDir {
+                            path: stale.display().to_string(),
+                            source,
+                        });
+                    }
+                }
+            }
+        }
         let fresh = !db_path.exists();
+        if fresh {
+            std::fs::write(&building, b"").map_err(|source| SnapshotError::DataDir {
+                path: building.display().to_string(),
+                source,
+            })?;
+        }
         let conn = Connection::open_with_flags(&db_path, Migrator::connection_config()?).map_err(
             |source| SnapshotError::DuckdbOpen {
                 path: db_path.display().to_string(),
@@ -205,6 +233,13 @@ impl SingleFileStore {
         // docs/contract/agent-interface.md). Idempotent: a no-op when
         // the tenant already carries an `escurel` skill page.
         indexer.ensure_system_skills().await?;
+
+        if fresh {
+            std::fs::remove_file(&building).map_err(|source| SnapshotError::DataDir {
+                path: building.display().to_string(),
+                source,
+            })?;
+        }
 
         Ok(OpenedIndex {
             indexer,

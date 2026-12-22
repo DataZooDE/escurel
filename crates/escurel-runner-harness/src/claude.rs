@@ -213,6 +213,7 @@ impl Harness for ClaudeHarness {
                 encode: user_message,
                 turn_ended: is_result_line,
             }),
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })

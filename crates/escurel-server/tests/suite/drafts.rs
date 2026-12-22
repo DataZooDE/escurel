@@ -37,9 +37,22 @@ fn body(id: &str, text: &str) -> String {
 }
 
 async fn start() -> EscurelProcess {
+    start_with(ConfigOverrides::default()).await
+}
+
+/// With the CRDT backend a deployment has, so pages carry real versions.
+async fn start_versioned() -> EscurelProcess {
+    start_with(ConfigOverrides {
+        live_crdt: true,
+        ..Default::default()
+    })
+    .await
+}
+
+async fn start_with(config_overrides: ConfigOverrides) -> EscurelProcess {
     EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
-        config_overrides: ConfigOverrides::default(),
+        config_overrides,
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
@@ -2085,4 +2098,92 @@ async fn diff_draft_reports_a_sentinel_create_as_current_until_the_page_appears(
 /// their own).
 fn reviewer(p: &EscurelProcess) -> String {
     p.mint_token_with_sub(TENANT, Role::Agent, "test-reviewer")
+}
+
+/// Drafted on a hash the page no longer has: the recorded guard must be the one
+/// that conflicts, not the live version (which would match and overwrite).
+#[tokio::test]
+async fn promoting_a_draft_born_stale_conflicts_and_keeps_head() {
+    let p = start_versioned().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    let id = "markdown/instances/note/born-stale.md";
+    for text in ["as the drafter read it", "a later edit"] {
+        let w = call(
+            &p,
+            &token,
+            "update_page",
+            json!({"page_id": id, "content": body("born-stale", text)}),
+        )
+        .await;
+        assert_eq!(w["ok"], true, "{w}");
+    }
+    let made = call(
+        &p,
+        &token,
+        "create_draft",
+        json!({
+            "target_page_id": id,
+            "content": body("born-stale", "the draft"),
+            "base_sha256": sha(&body("born-stale", "as the drafter read it")),
+        }),
+    )
+    .await;
+    assert_eq!(made["ok"], true, "{made}");
+    let done = call(
+        &p,
+        &reviewer(&p),
+        "promote_draft",
+        json!({"draft_id": made["draft"]["draft_id"]}),
+    )
+    .await;
+    assert_eq!(done["ok"], false, "{done}");
+    assert_eq!(done["issues"][0]["code"], "conflict", "{done}");
+    assert_eq!(
+        page_sha(&p, &token, id).await,
+        Some(sha(&body("born-stale", "a later edit")))
+    );
+}
+
+/// A draft that names no base has only the recorded version as its guard.
+#[tokio::test]
+async fn draft_without_base_still_guards_on_version() {
+    let p = start_versioned().await;
+    let token = p.mint_token(TENANT, Role::Agent);
+    let id = "markdown/instances/note/no-base.md";
+    let titled = |title: &str| {
+        body("no-base", "text").replacen("---\n", &format!("---\ntitle: {title}\n"), 1)
+    };
+    let w = call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id": id, "content": titled("one")}),
+    )
+    .await;
+    assert_eq!(w["ok"], true, "{w}");
+    let made = call(
+        &p,
+        &token,
+        "create_draft",
+        json!({"target_page_id": id, "content": titled("draft")}),
+    )
+    .await;
+    assert_eq!(made["ok"], true, "{made}");
+    let w = call(
+        &p,
+        &token,
+        "update_page",
+        json!({"page_id": id, "content": titled("moved")}),
+    )
+    .await;
+    assert_eq!(w["ok"], true, "{w}");
+    let done = call(
+        &p,
+        &reviewer(&p),
+        "promote_draft",
+        json!({"draft_id": made["draft"]["draft_id"]}),
+    )
+    .await;
+    assert_eq!(done["issues"][0]["code"], "conflict", "{done}");
+    assert_eq!(page_sha(&p, &token, id).await, Some(sha(&titled("moved"))));
 }

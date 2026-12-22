@@ -166,8 +166,62 @@ impl ControlDecisions {
     }
 }
 
+const HELP: &str = "\
+escurel-runner - runs agents on the events of an escurel gateway
+
+USAGE:
+    escurel-runner [--version | --help]
+
+Without an option it starts the runner, configured by ESCUREL_* environment
+variables (ESCUREL_RUNNER_GATEWAY_URL, ESCUREL_RUNNER_TOKEN, ESCUREL_RUNNER_LISTEN, ...).
+
+OPTIONS:
+    -V, --version    Print the version and exit
+    -h, --help       Print this help and exit
+
+/dlq* and /debug/* answer loopback clients only, or, with
+ESCUREL_WEBHOOK_SECRET set, requests signed like the gateway's webhook: the
+HMAC of the body, or of the path and query when there is no body.
+";
+
+/// Answer the command line, before anything is configured, opened or bound.
+/// `None` = start the runner.
+fn answer_args(args: impl Iterator<Item = String>) -> Option<std::process::ExitCode> {
+    use std::process::ExitCode;
+    let args: Vec<String> = args.collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => None,
+        ["--version" | "-V"] => {
+            let version = std::env::var("VERSION")
+                .or_else(|_| std::env::var("ESCUREL_VERSION"))
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+            println!("escurel-runner {version}");
+            Some(ExitCode::SUCCESS)
+        }
+        ["--help" | "-h"] => {
+            print!("{HELP}");
+            Some(ExitCode::SUCCESS)
+        }
+        _ => {
+            eprintln!(
+                "escurel-runner: unexpected arguments: {}\n\n{HELP}",
+                args.join(" ")
+            );
+            Some(ExitCode::from(2))
+        }
+    }
+}
+
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    if let Some(code) = answer_args(std::env::args().skip(1)) {
+        return Ok(code);
+    }
+    serve()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     let mut config = RunnerConfig::from_env()?;
     config.labels.push("escurel:skill-improvement-v1".into());
 
@@ -250,10 +304,10 @@ async fn main() -> anyhow::Result<()> {
     };
     // Chat runs answer as the asker with a minted run token (governed chat
     // agent); say once, at startup, that this runner will refuse them.
-    if tokens.as_ref().is_some_and(|t| !t.can_mint()) {
+    if tokens.as_ref().is_some_and(|t| t.runs_without_own_token()) {
         tracing::warn!(
             target: "escurel_runner",
-            "static ESCUREL_RUNNER_TOKEN: chat runs will fail with chat_requires_run_tokens \
+            "nothing can mint run tokens for this runner's credential: chat runs will fail with chat_requires_run_tokens \
              (set ESCUREL_RUNNER_AUTH_ISSUER + ESCUREL_RUNNER_AUTH_SIGNING_KEY to answer chat)"
         );
     }
@@ -594,12 +648,8 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&draining),
         ));
     }
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/version", get(move || version_handler(version.clone())))
-        .route("/metrics", get(metrics_handler))
-        .route("/trigger", post(trigger))
+    // They cancel and requeue runs and name tenants, events and pages.
+    let control = Router::new()
         .route("/dlq", get(dlq_list))
         .route("/dlq/requeue", post(dlq_requeue))
         .route("/debug/seen", get(debug_seen))
@@ -608,7 +658,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/debug/control", get(debug_control))
         .route("/debug/admission", get(debug_admission))
         .route("/debug/cancel", post(debug_cancel))
-        .with_state(state);
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard_control,
+        ));
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/version", get(move || version_handler(version.clone())))
+        .route("/metrics", get(metrics_handler))
+        .route("/trigger", post(trigger))
+        .merge(control)
+        .with_state(state)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -1457,6 +1519,66 @@ async fn deliver_terminal(
             "delivery: could not reach the channel courier (best-effort)"
         ),
     }
+}
+
+/// Who may use `/dlq*` and `/debug/*`: a client on this host, or one that holds
+/// the webhook secret. The runner listens on every interface by default, and
+/// without this anyone who reaches the port could cancel its runs.
+async fn guard_control(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    if peer.is_some_and(is_local_peer) {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_owned();
+    let Some(secret) = state.webhook_secret.as_deref() else {
+        tracing::warn!(target: "escurel_runner", %path, "refused: not a loopback client");
+        return (
+            StatusCode::FORBIDDEN,
+            "only loopback clients may use this endpoint (or signed requests, with \
+             ESCUREL_WEBHOOK_SECRET set)\n",
+        )
+            .into_response();
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, CONTROL_BODY_MAX_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    // A request with no body signs what it asks for, so one signature is not
+    // good for every read.
+    let signed = if body.is_empty() {
+        parts
+            .uri
+            .path_and_query()
+            .map_or("", |p| p.as_str())
+            .as_bytes()
+    } else {
+        &body[..]
+    };
+    let presented = parts
+        .headers
+        .get(WEBHOOK_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !verify_signature(secret, signed, presented) {
+        tracing::warn!(target: "escurel_runner", %path, "refused: missing or invalid signature");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, body.into()))
+        .await
+}
+
+/// The largest body a signed control request may carry: a few ids.
+const CONTROL_BODY_MAX_BYTES: usize = 64 * 1024;
+
+fn is_local_peer(peer: std::net::IpAddr) -> bool {
+    // An IPv6 listener reports an IPv4 client as `::ffff:127.0.0.1`.
+    peer.to_canonical().is_loopback()
 }
 
 /// Operator DLQ list (#158): every dead-lettered run with its reason +
