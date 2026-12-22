@@ -443,4 +443,140 @@ describe('<escurel-runs-panel> runner status bar and live run controls', () => {
     expect(noSkillTransport.calls.some((c) => c.method === 'captureEvent')).to.equal(false);
     expect(el2.shadowRoot?.textContent).to.include('skill name is unavailable');
   });
+
+  it('clears stale Thread Graph and renders newly selected run lineage when switching run IDs', async () => {
+    const base = createControlTransport({ online: true, runStatus: 'processed' });
+    const transport: EscurelTransport = {
+      ...base,
+      async listEvents(req) {
+        if (req.run_id === 'run-B') {
+          return {
+            events: [
+              {
+                event_id: 'evt:root-B',
+                at: '2026-12-22T09:00:00Z',
+                source: 'workbench',
+                mime: 'text/plain',
+                label_skill: 'claim',
+                instance_page_id: null,
+                status: 'inbox',
+                title: 'FNOL-B plan request',
+                body: '{}',
+                provenance: { manual: { mode: 'plan', harness: 'echo' } },
+                kind: 'user',
+                root_event_id: 'evt:root-B',
+                run_id: 'run-B',
+              },
+              {
+                event_id: 'evt:fin-B',
+                at: '2026-12-22T09:00:02Z',
+                source: 'runner',
+                mime: 'application/json',
+                label_skill: 'escurel:run',
+                instance_page_id: null,
+                status: 'inbox',
+                title: 'run-planned',
+                body: '{}',
+                provenance: { runner: { skill: 'claim', harness: 'echo' } },
+                kind: 'system',
+                root_event_id: 'evt:root-B',
+                run_id: 'run-B',
+              },
+            ],
+            has_more: false,
+          };
+        }
+        return {
+          events: [
+            {
+              event_id: 'evt:fin-A',
+              at: '2026-12-22T08:00:05Z',
+              source: 'runner',
+              mime: 'application/json',
+              label_skill: 'escurel:run',
+              instance_page_id: null,
+              status: 'processed',
+              title: 'run-finished',
+              body: '{}',
+              provenance: { runner: { skill: 'triage-policy', harness: 'echo' } },
+              kind: 'system',
+              root_event_id: 'evt:root-A',
+              run_id: 'run-A',
+            },
+            {
+              event_id: 'evt:fin-B',
+              at: '2026-12-22T09:00:02Z',
+              source: 'runner',
+              mime: 'application/json',
+              label_skill: 'escurel:run',
+              instance_page_id: null,
+              status: 'inbox',
+              title: 'run-planned',
+              body: '{}',
+              provenance: { runner: { skill: 'claim', harness: 'echo' } },
+              kind: 'system',
+              root_event_id: 'evt:root-B',
+              run_id: 'run-B',
+            },
+          ],
+          has_more: false,
+        };
+      },
+      async listLineage(req) {
+        if (req.root_event_id === 'evt:root-B') {
+          return {
+            root_event_id: 'evt:root-B',
+            nodes: [
+              { id: 'evt:root-B', type: 'event', parent: null, state: 'inbox', title: 'Lineage-B Root', at: '2026-12-22T09:00:00Z' },
+              { id: 'run-B', type: 'run', parent: 'evt:root-B', state: 'planned', title: 'run-B', skill: 'claim', at: '2026-12-22T09:00:01Z' },
+            ],
+          };
+        }
+        return {
+          root_event_id: 'evt:root-A',
+          nodes: [
+            { id: 'evt:root-A', type: 'event', parent: null, state: 'processed', title: 'Lineage-A Root', at: '2026-12-22T08:00:00Z' },
+            { id: 'run-A', type: 'run', parent: 'evt:root-A', state: 'done', title: 'run-A', skill: 'triage-policy', at: '2026-12-22T08:00:01Z' },
+          ],
+        };
+      },
+    };
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport}></escurel-runs-panel>`,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    // Verify Recent pills never show literal run-finished / (processed) / (inbox).
+    const pills = Array.from(el.shadowRoot?.querySelectorAll('nav.recent-runs button') ?? []);
+    expect(pills.length).to.equal(2);
+    const pillTexts = pills.map((p) => p.textContent?.trim() ?? '').join(' | ');
+    expect(pillTexts).to.not.include('run-finished');
+    expect(pillTexts).to.not.include('(processed)');
+    expect(pillTexts).to.not.include('(inbox)');
+
+    // Open Thread Graph for run-A.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-subtab="thread"]')?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+    let canvas = el.shadowRoot?.querySelector('escurel-thread-canvas') as (HTMLElement & { view?: { rootEventId: string } }) | null;
+    expect(canvas?.view?.rootEventId).to.equal('evt:root-A');
+
+    // Switch input to run-B and click Refresh (without clicking the pill).
+    const input = el.shadowRoot?.querySelector<HTMLInputElement>('input.run-input')!;
+    input.value = 'run-B';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await el.updateComplete;
+
+    const refreshBtn = Array.from(el.shadowRoot?.querySelectorAll<HTMLButtonElement>('header.runs-header button') ?? []).find(
+      (b) => b.textContent?.trim() === 'Refresh',
+    )!;
+    refreshBtn.click();
+    await new Promise((r) => setTimeout(r, 60));
+    await el.updateComplete;
+
+    canvas = el.shadowRoot?.querySelector('escurel-thread-canvas') as (HTMLElement & { view?: { rootEventId: string } }) | null;
+    expect(canvas?.view?.rootEventId).to.equal('evt:root-B');
+  });
 });

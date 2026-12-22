@@ -614,6 +614,7 @@ export interface DiffDraftResponse {
   root_event_id: string | null;
   frontmatter_changes: { key: string; from: unknown; to: unknown }[];
   block_changes: { anchor: string; kind: string; preview: string }[];
+  issues?: unknown[];
 }
 
 export interface PromoteDraftResponse {

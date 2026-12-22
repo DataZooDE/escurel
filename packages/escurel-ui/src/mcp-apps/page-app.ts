@@ -10,6 +10,23 @@ const transport = new McpAppTransport();
 const el = document.createElement('escurel-page-as-ui') as EscurelPageAsUi;
 root.replaceChildren(el);
 
+const skillCache = new Map<string, Skill>();
+let skillsLoaded: Promise<void> | undefined;
+
+function ensureSkillsLoaded(): Promise<void> {
+  if (!skillsLoaded) {
+    skillsLoaded = transport
+      .listSkills()
+      .then((skills) => {
+        for (const s of skills) {
+          skillCache.set(s.id, s);
+        }
+      })
+      .catch(() => undefined);
+  }
+  return skillsLoaded;
+}
+
 function fallbackSkill(id: string): Skill {
   return {
     id: id || 'page',
@@ -26,12 +43,35 @@ function fallbackSkill(id: string): Skill {
   };
 }
 
+function renderExpanded(expanded: ExpandResponse, skill: Skill): void {
+  el.model = buildPageModel(expanded, skill);
+  transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+}
+
 function hydratePage(raw: unknown): void {
-  const expanded = unwrapMcpToolResult<ExpandResponse>(raw);
+  const expanded = unwrapMcpToolResult<ExpandResponse & { skill?: Skill }>(raw);
   if (!expanded?.page) return;
   const skillId = expanded.page.skill ?? 'page';
-  el.model = buildPageModel(expanded, fallbackSkill(skillId));
-  transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+  const payloadSkill =
+    expanded.skill && typeof expanded.skill.id === 'string' ? expanded.skill : undefined;
+  if (payloadSkill) {
+    skillCache.set(payloadSkill.id, payloadSkill);
+    renderExpanded(expanded, payloadSkill);
+    return;
+  }
+  const cached = skillCache.get(skillId);
+  if (cached) {
+    renderExpanded(expanded, cached);
+    return;
+  }
+  // Render immediately while resolving real skill autonomy & description via list_skills.
+  renderExpanded(expanded, fallbackSkill(skillId));
+  void ensureSkillsLoaded().then(() => {
+    const resolved = skillCache.get(skillId);
+    if (resolved) {
+      renderExpanded(expanded, resolved);
+    }
+  });
 }
 
 transport.onToolResult((params) => hydratePage(params));

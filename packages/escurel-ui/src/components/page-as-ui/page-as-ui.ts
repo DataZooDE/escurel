@@ -419,6 +419,8 @@ export class EscurelPageAsUi extends LitElement {
   @property({ attribute: false }) error?: string;
   /** What became of the last companion form (host answer). */
   @property({ attribute: false }) augmentResult?: { id: string; ok: boolean; message: string };
+  /** Hide the internal Page | Markdown toggle when the embedding shell supplies its own toolbar toggle. */
+  @property({ type: Boolean }) hideViewToggle = false;
   @state() private view: 'page' | 'markdown' = 'page';
 
   override connectedCallback(): void {
@@ -574,20 +576,22 @@ export class EscurelPageAsUi extends LitElement {
     const gate = m.skill.autonomy;
     return html`
       <header>
-        <span class="toggle" role="group" aria-label="View">
-          <button
-            aria-pressed=${this.view === 'page' ? 'true' : 'false'}
-            @click=${() => (this.view = 'page')}
-          >
-            Page
-          </button>
-          <button
-            aria-pressed=${this.view === 'markdown' ? 'true' : 'false'}
-            @click=${this.showRaw}
-          >
-            Markdown
-          </button>
-        </span>
+        ${this.hideViewToggle
+          ? nothing
+          : html`<span class="toggle" role="group" aria-label="View">
+              <button
+                aria-pressed=${this.view === 'page' ? 'true' : 'false'}
+                @click=${() => (this.view = 'page')}
+              >
+                Page
+              </button>
+              <button
+                aria-pressed=${this.view === 'markdown' ? 'true' : 'false'}
+                @click=${this.showRaw}
+              >
+                Markdown
+              </button>
+            </span>`}
         <span class="gate ${gate}" title=${gateHint(gate)}
           >${gate === 'auto' ? '● ' : '⚠ '}${gateWords(gate)}${m.skill.readOnly ? html` · <span class="chip">${m.skill.layer} · read-only</span>` : nothing}</span
         >
@@ -625,7 +629,9 @@ export class EscurelPageAsUi extends LitElement {
         >
           ${m.skill.id}
         </button>
-        — ${m.skill.summary ?? m.skill.description}
+        ${(m.skill.summary ?? m.skill.description)?.trim()
+          ? ` — ${(m.skill.summary ?? m.skill.description).trim()}`
+          : nothing}
       </div>
       ${
         m.skill.facts?.length

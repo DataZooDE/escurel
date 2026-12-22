@@ -46,10 +46,24 @@ impl TargetOs {
         }
     }
 
+    const fn server_exe_name(self) -> &'static str {
+        match self {
+            Self::Windows => "escurel-server.exe",
+            Self::MacOs | Self::Linux => "escurel-server",
+        }
+    }
+
     const fn runner_exe_name(self) -> &'static str {
         match self {
             Self::Windows => "escurel-runner.exe",
             Self::MacOs | Self::Linux => "escurel-runner",
+        }
+    }
+
+    const fn echo_harness_exe_name(self) -> &'static str {
+        match self {
+            Self::Windows => "escurel-echo-harness.exe",
+            Self::MacOs | Self::Linux => "escurel-echo-harness",
         }
     }
 
@@ -530,6 +544,84 @@ pub fn find_escurel_binary_for(
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     find_binary_for(os, env, exe_dir, "ESCUREL_BIN", os.exe_name(), is_file)
+}
+
+/// Resolve the `escurel-server` binary for the current OS.
+///
+/// Priority order:
+/// 1. `ESCUREL_SERVER_BIN` environment variable
+/// 2. Bundled macOS helper (`<app>/Contents/Helpers/escurel-server`) when running from `<app>/Contents/MacOS`
+/// 3. Sibling binary beside `escurel-desktop` (`exe_dir`)
+/// 4. OS app-data cache (`<data_dir>/bin/current/escurel-server[.exe]`)
+/// 5. `PATH`
+#[must_use]
+pub fn find_server_binary(env: &dyn EnvLookup, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    find_server_binary_for(TargetOs::current(), env, exe_dir, |p| p.is_file())
+}
+
+/// Resolve the `escurel-server` binary for a specific [`TargetOs`] and file predicate.
+#[must_use]
+pub fn find_server_binary_for(
+    os: TargetOs,
+    env: &dyn EnvLookup,
+    exe_dir: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    find_binary_for(
+        os,
+        env,
+        exe_dir,
+        "ESCUREL_SERVER_BIN",
+        os.server_exe_name(),
+        is_file,
+    )
+}
+
+/// Resolve the optional built-in `escurel-echo-harness` binary beside the runner/desktop binary.
+#[must_use]
+pub fn find_echo_harness_binary(env: &dyn EnvLookup, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    find_binary_for(
+        TargetOs::current(),
+        env,
+        exe_dir,
+        "ESCUREL_ECHO_HARNESS_BIN",
+        TargetOs::current().echo_harness_exe_name(),
+        |p| p.is_file(),
+    )
+}
+
+/// Ensure the built-in `echo` harness is reported as detected when `escurel-echo-harness` exists
+/// or the active runner already advertises `echo`.
+pub fn ensure_echo_harness_detected(
+    detected: &mut Vec<DetectedHarness>,
+    runner: Option<&RunnerStatus>,
+    echo_bin: Option<&Path>,
+) {
+    if detected
+        .iter()
+        .any(|h| h.name.trim().eq_ignore_ascii_case("echo"))
+    {
+        return;
+    }
+    let runner_advertises_echo = runner.is_some_and(|r| {
+        r.default_harness
+            .as_deref()
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("echo"))
+            || r.allowed_harnesses
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case("echo"))
+    });
+    if let Some(path) = echo_bin {
+        detected.push(DetectedHarness {
+            name: "echo".to_owned(),
+            path: path.to_string_lossy().into_owned(),
+        });
+    } else if runner_advertises_echo {
+        detected.push(DetectedHarness {
+            name: "echo".to_owned(),
+            path: "built-in".to_owned(),
+        });
+    }
 }
 
 /// Resolve the `escurel-runner` sidecar binary for the current OS.
@@ -6406,5 +6498,62 @@ echo "{\"args\":\"$*\"}"
             let err = read_plain_log_tail(&data_dir, None, bad, Some(50));
             assert!(err.is_err(), "expected Err for log kind {bad:?}");
         }
+    }
+
+    #[test]
+    fn find_server_binary_prefers_override_helpers_and_sibling() {
+        let env_empty = |_k: &str| None;
+        let macos_dir = PathBuf::from("/Applications/Escurel.app/Contents/MacOS");
+        let helper = PathBuf::from("/Applications/Escurel.app/Contents/Helpers/escurel-server");
+        let sibling = macos_dir.join("escurel-server");
+        let override_bin = PathBuf::from("/custom/bin/escurel-server");
+
+        assert_eq!(
+            find_server_binary_for(TargetOs::MacOs, &env_empty, Some(&macos_dir), |p| {
+                p == helper || p == sibling
+            }),
+            Some(helper.clone())
+        );
+        assert_eq!(
+            find_server_binary_for(TargetOs::Linux, &env_empty, Some(&macos_dir), |p| p == sibling),
+            Some(sibling.clone())
+        );
+        let env_override = |k: &str| {
+            if k == "ESCUREL_SERVER_BIN" {
+                Some(override_bin.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            find_server_binary_for(TargetOs::Linux, &env_override, Some(&macos_dir), |p| {
+                p == override_bin || p == sibling
+            }),
+            Some(override_bin)
+        );
+    }
+
+    #[test]
+    fn ensure_echo_harness_detected_adds_builtin_when_binary_or_runner_advertises_echo() {
+        let mut detected = vec![DetectedHarness {
+            name: "claude".to_owned(),
+            path: "/usr/bin/claude".to_owned(),
+        }];
+        let echo_path = PathBuf::from("/opt/escurel/escurel-echo-harness");
+        ensure_echo_harness_detected(&mut detected, None, Some(&echo_path));
+        assert!(detected
+            .iter()
+            .any(|h| h.name == "echo" && h.path == echo_path.to_string_lossy()));
+
+        let mut detected_from_runner = Vec::new();
+        let runner = RunnerStatus {
+            running: true,
+            allowed_harnesses: vec!["echo".to_owned()],
+            ..Default::default()
+        };
+        ensure_echo_harness_detected(&mut detected_from_runner, Some(&runner), None);
+        assert!(detected_from_runner
+            .iter()
+            .any(|h| h.name == "echo" && h.path == "built-in"));
     }
 }

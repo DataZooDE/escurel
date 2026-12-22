@@ -13,6 +13,20 @@ import { cleanText } from './untrustedText';
 export const SKILL_PAGE_INSTANCES = 10;
 export const SKILL_PAGE_RUNS = 8;
 
+/** Internal built-in skills shipped with escurel-server (`escurel` or `escurel-*`). */
+export function isSystemSkillId(id: string): boolean {
+  const clean = id.trim().toLowerCase();
+  return clean === 'escurel' || clean.startsWith('escurel-');
+}
+
+export interface DeclaredSkillActionView {
+  name: string;
+  kind: 'event' | 'prompt' | string;
+  label: string;
+  event?: string;
+  prompt?: string;
+}
+
 export interface SkillFactView {
   label: string;
   value: string;
@@ -64,6 +78,7 @@ export interface SkillPageModel {
   facts: SkillFactView[];
   fields: SkillFieldView[];
   actions: ActionView[];
+  declaredActions?: DeclaredSkillActionView[];
   instances: { items: SkillInstanceView[]; more: boolean };
   runs: SkillRunView[];
 }
@@ -202,6 +217,17 @@ export function buildSkillPageModel(
     facts,
     fields: fieldViews(skill),
     actions: skillActionViews(skill.actions),
+    ...(skill.actions?.length
+      ? {
+          declaredActions: skill.actions.map((a) => ({
+            name: cleanText(a.name, 80),
+            kind: cleanText(a.kind, 40),
+            label: cleanText(a.label?.trim() || titleCase(a.name), 80),
+            ...(a.event ? { event: cleanText(a.event, 100) } : {}),
+            ...(a.prompt ? { prompt: cleanText(a.prompt, 300) } : {}),
+          })),
+        }
+      : {}),
     instances: {
       items: instances
         .slice(0, SKILL_PAGE_INSTANCES)

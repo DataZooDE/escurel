@@ -1,7 +1,7 @@
 import '../components/skill-page/skill-page';
 import type { EscurelSkillPage } from '../components/skill-page/skill-page';
 import { buildSkillPageModel } from '../shared/skillPage';
-import type { Instance, Skill } from '../shared/types';
+import type { Event as EscurelEvent, Instance, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
 import { unwrapMcpToolResult } from '../transport/types';
 
@@ -10,20 +10,59 @@ const transport = new McpAppTransport();
 const el = document.createElement('escurel-skill-page') as EscurelSkillPage;
 root.replaceChildren(el);
 
-function hydrateSkill(skill: Skill, instances: Instance[] = []): void {
-  el.model = buildSkillPageModel(skill, instances, []);
-  transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
-  if (!instances.length) {
-    void transport
-      .listInstances(skill.id)
-      .then((res) => {
-        if (res.instances.length) {
-          el.model = buildSkillPageModel(skill, res.instances, []);
-          transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
-        }
-      })
-      .catch(() => undefined);
+function eventMatchesSkill(e: EscurelEvent, skillId: string): boolean {
+  if (e.label_skill === skillId) return true;
+  const runnerSkill = (e.provenance?.runner as { skill?: unknown } | undefined)?.skill;
+  if (typeof runnerSkill === 'string' && runnerSkill === skillId) return true;
+  if (typeof e.instance_page_id === 'string') {
+    const parts = e.instance_page_id.split('/');
+    if (parts.includes(skillId)) return true;
   }
+  return false;
+}
+
+async function fetchSkillEvents(skillId: string): Promise<EscurelEvent[]> {
+  try {
+    const direct = await transport.listEvents({
+      label_skill: skillId,
+      newest_first: true,
+      limit: 8,
+    });
+    if (direct.events?.length) return direct.events;
+  } catch {
+    // Fall through to scanning escurel:run events.
+  }
+  try {
+    const runs = await transport.listEvents({
+      label_skill: 'escurel:run',
+      newest_first: true,
+      limit: 25,
+    });
+    return (runs.events ?? []).filter((e) => eventMatchesSkill(e, skillId));
+  } catch {
+    return [];
+  }
+}
+
+function hydrateSkill(skill: Skill, instances: Instance[] = [], events: EscurelEvent[] = []): void {
+  el.model = buildSkillPageModel(skill, instances, events);
+  transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+
+  const loadInstances = instances.length
+    ? Promise.resolve(instances)
+    : transport
+        .listInstances(skill.id)
+        .then((res) => res.instances)
+        .catch(() => [] as Instance[]);
+
+  const loadEvents = events.length ? Promise.resolve(events) : fetchSkillEvents(skill.id);
+
+  void Promise.all([loadInstances, loadEvents]).then(([instList, evList]) => {
+    if (instList.length !== instances.length || evList.length !== events.length) {
+      el.model = buildSkillPageModel(skill, instList, evList);
+      transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
+    }
+  });
 }
 
 transport.onToolResult((params) => {

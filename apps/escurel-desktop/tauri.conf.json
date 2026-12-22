@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "Escurel Desktop",
-        "width": 960,
-        "height": 680,
-        "minWidth": 780,
-        "minHeight": 560,
+        "width": 1220,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 640,
         "resizable": true,
         "center": true,
         "backgroundColor": "#FFFFFF"

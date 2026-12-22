@@ -234,23 +234,41 @@ export class EscurelSkillPage extends LitElement {
           : nothing
       }
       ${
-        m.actions.length
+        m.actions.length || m.declaredActions?.length
           ? html`<section class="follow-ups">
               <h2>
-                What it can start <span class="muted">follow-ups declared by this skill</span>
+                What it can start <span class="muted">actions declared by this skill</span>
               </h2>
-              <div class="actions">
-                ${m.actions.map(
-                  (a, i) =>
-                    html`<button
-                      class=${i === 0 ? 'primary' : ''}
-                      title=${`Starts skill ${a.skill}; you pick the record it works on`}
-                      @click=${() => this.send({ type: 'start-skill', skill: a.skill, mode: 'run' })}
-                    >
-                      ${a.label} → ${a.skill}
-                    </button>`,
-                )}
-              </div>
+              ${m.actions.length
+                ? html`<div class="actions">
+                    ${m.actions.map(
+                      (a, i) =>
+                        html`<button
+                          class=${i === 0 ? 'primary' : ''}
+                          title=${`Starts skill ${a.skill}; you pick the record it works on`}
+                          @click=${() => this.send({ type: 'start-skill', skill: a.skill, mode: 'run' })}
+                        >
+                          ${a.label} → ${a.skill}
+                        </button>`,
+                    )}
+                  </div>`
+                : nothing}
+              ${(() => {
+                const extras = (m.declaredActions ?? []).filter(
+                  (da) => !m.actions.some((a) => a.label === da.label && a.skill === da.event),
+                );
+                if (!extras.length) return nothing;
+                return html`<ul class="rows">
+                  ${extras.map(
+                    (da) =>
+                      html`<li>
+                        <span class="chip">${da.kind}</span>
+                        <strong>${da.label}</strong>
+                        <span class="muted">${da.event ? `→ ${da.event}` : da.prompt ?? da.name}</span>
+                      </li>`,
+                  )}
+                </ul>`;
+              })()}
             </section>`
           : nothing
       }

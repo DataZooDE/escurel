@@ -2,6 +2,7 @@ import type {
   AppendMessageRequest,
   AppendMessageResponse,
   CaptureEventRequest,
+  DiffDraftResponse,
   Draft,
   EventsPage,
   ExpandResponse,
@@ -278,6 +279,10 @@ export class McpAppTransport implements EscurelTransport {
   async getDraft(draftId: string): Promise<Draft> {
     const res = await this.callTool<Draft | { draft: Draft }>('get_draft', { draft_id: draftId });
     return 'draft' in res ? res.draft : res;
+  }
+
+  diffDraft(draftId: string): Promise<DiffDraftResponse> {
+    return this.callTool<DiffDraftResponse>('diff_draft', { draft_id: draftId });
   }
 
   promoteDraft(draftId: string): Promise<PromoteDraftResponse> {
