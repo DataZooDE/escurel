@@ -4,7 +4,7 @@ import type { PageAugmentView } from '../shared/augment';
 import { formatDraftDiff } from '../shared/draftDiff';
 import type { DiffDraftResponse, Draft } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
-import { unwrapMcpToolResult } from '../transport/types';
+import { errorText } from '../transport/errors';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
@@ -70,16 +70,48 @@ root.replaceChildren(wrap);
 
 let activeDraftId: string | undefined;
 
-function renderDiff(diff: DiffDraftResponse | undefined): void {
+let deciding = false;
+let confirmingDiscard = false;
+
+function setDeciding(value: boolean): void {
+  deciding = value;
+  approveBtn.disabled = value;
+  discardBtn.disabled = value;
+}
+
+function resetDiscard(): void {
+  confirmingDiscard = false;
+  discardBtn.textContent = 'Discard';
+}
+
+function warning(text: string): HTMLElement {
+  const warn = document.createElement('div');
+  warn.textContent = text;
+  warn.style.color = 'var(--vscode-editorWarning-foreground, #B45309)';
+  warn.style.fontWeight = '600';
+  warn.style.marginBottom = '8px';
+  return warn;
+}
+
+function renderDiff(diff: DiffDraftResponse | undefined, problem = ''): void {
   diffSection.replaceChildren();
   if (!diff) {
-    diffSection.style.display = 'none';
+    diffSection.style.display = problem ? 'block' : 'none';
+    if (problem) {
+      const note = warning(
+        `Could not load the list of changes: ${problem} Read the full Markdown below before you decide.`,
+      );
+      note.setAttribute('role', 'alert');
+      diffSection.append(note);
+    }
     rawDetails.open = true;
     return;
   }
   const view = formatDraftDiff(diff);
   diffSection.style.display = 'block';
-  rawDetails.open = !view.hasChanges;
+  rawDetails.open = !view.hasChanges || view.truncated;
+  if (view.truncated)
+    diffSection.append(warning('Preview shortened. The full proposed text is below.'));
 
   if (view.isNewPage) {
     const badge = document.createElement('div');
@@ -90,12 +122,9 @@ function renderDiff(diff: DiffDraftResponse | undefined): void {
     diffSection.append(badge);
   }
   if (view.baseMoved) {
-    const warn = document.createElement('div');
-    warn.textContent = 'Target changed since draft — promotion may need a merge.';
-    warn.style.color = 'var(--vscode-editorWarning-foreground, #B45309)';
-    warn.style.fontWeight = '600';
-    warn.style.marginBottom = '8px';
-    diffSection.append(warn);
+    diffSection.append(
+      warning('Target changed since draft — promotion may need a merge.'),
+    );
   }
 
   if (view.frontmatterChanges.length) {
@@ -160,6 +189,8 @@ function renderDiff(diff: DiffDraftResponse | undefined): void {
 
 function hydrateDraft(draft: Draft): void {
   activeDraftId = draft.draft_id;
+  setDeciding(false);
+  resetDiscard();
   title.textContent = `Draft: ${draft.target_page_id}`;
   status.textContent = `${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}`;
   pre.textContent = draft.content;
@@ -196,54 +227,65 @@ function hydrateDraft(draft: Draft): void {
         transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
       }
     })
-    .catch(() => {
+    .catch((err) => {
       if (activeDraftId === draft.draft_id) {
-        renderDiff(undefined);
+        renderDiff(undefined, errorText(err));
       }
     });
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 }
 
-approveBtn.addEventListener('click', () => {
-  if (!activeDraftId) return;
-  void transport
-    .promoteDraft(activeDraftId)
-    .then(() => {
-      status.textContent = 'Approved.';
-      approveBtn.disabled = true;
-      discardBtn.disabled = true;
+function decide(send: (draftId: string) => Promise<unknown>, done: string): void {
+  const draftId = activeDraftId;
+  if (!draftId || deciding) return;
+  setDeciding(true);
+  resetDiscard();
+  void send(draftId)
+    .then((res) => {
+      if ((res as { ok?: boolean } | undefined)?.ok === false)
+        throw new Error('The draft could not be changed. Reload it and try again.');
+      if (activeDraftId === draftId) status.textContent = done;
     })
     .catch((err) => {
-      status.textContent = err instanceof Error ? err.message : String(err);
+      if (activeDraftId !== draftId) return;
+      status.textContent = errorText(err);
+      setDeciding(false);
     });
-});
+}
+
+approveBtn.addEventListener('click', () => decide((id) => transport.promoteDraft(id), 'Approved.'));
 
 discardBtn.addEventListener('click', () => {
-  if (!activeDraftId) return;
-  void transport
-    .discardDraft(activeDraftId)
-    .then(() => {
-      status.textContent = 'Discarded.';
-      approveBtn.disabled = true;
-      discardBtn.disabled = true;
-    })
-    .catch((err) => {
-      status.textContent = err instanceof Error ? err.message : String(err);
-    });
+  if (!activeDraftId || deciding) return;
+  // A sandboxed app has no modal: the button asks once more itself.
+  if (!confirmingDiscard) {
+    confirmingDiscard = true;
+    discardBtn.textContent = 'Discard this draft?';
+    return;
+  }
+  decide((id) => transport.discardDraft(id), 'Discarded.');
 });
+discardBtn.addEventListener('blur', resetDiscard);
 
-transport.onToolResult((params) => {
-  const data = unwrapMcpToolResult<{ draft?: Draft } | Draft>(params);
-  const draft = 'draft' in data && data.draft ? data.draft : (data as Draft);
+function reportProblem(message: string): void {
+  status.textContent = message;
+  status.setAttribute('role', 'alert');
+}
+
+transport.onToolResult((result) => {
+  if (result.error) {
+    reportProblem(result.error.message);
+    return;
+  }
+  const data = result.data as { draft?: Draft } | Draft | null;
+  const draft = data && 'draft' in data && data.draft ? data.draft : (data as Draft | null);
   if (draft && typeof draft.draft_id === 'string') hydrateDraft(draft);
 });
 
 transport.onToolInput((params) => {
   const args = (params.arguments ?? params) as Record<string, unknown>;
   if (typeof args.draft_id === 'string') {
-    void transport.getDraft(args.draft_id).then(hydrateDraft).catch((err) => {
-      status.textContent = err instanceof Error ? err.message : String(err);
-    });
+    void transport.getDraft(args.draft_id).then(hydrateDraft).catch((err) => reportProblem(errorText(err)));
   }
 });
 

@@ -10,6 +10,7 @@ import type {
   ThreadWebviewToHost,
 } from '../../shared/protocol';
 import { middleTruncate } from '../../shared/middleTruncate';
+import { splitWikilinks } from '../../shared/fieldText';
 import { START_ITEMS } from '../shared/skill-button';
 import { renderMarkdown } from '../shared/markdown-view';
 import '../shared/skill-button';
@@ -221,6 +222,36 @@ export class EscurelThreadInspector extends LitElement {
         margin: 0;
         overflow-wrap: anywhere;
       }
+      button.wikilink {
+        max-width: 100%;
+        margin: 0 2px 2px 0;
+        padding: 0 8px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 9px;
+        background: none;
+        color: var(--vscode-textLink-foreground);
+        font: inherit;
+        text-align: left;
+        overflow-wrap: break-word;
+        cursor: pointer;
+      }
+      button.wikilink:focus-visible {
+        outline: 1px solid var(--vscode-focusBorder);
+        outline-offset: 1px;
+      }
+      /* In a narrow rail two columns leave a value a few letters per line: put it under its label. */
+      @container (max-width: 340px) {
+        .cols {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        dl {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 0;
+        }
+        dd {
+          margin-bottom: 8px;
+        }
+      }
       .tone-ok {
         color: var(--vscode-charts-green);
       }
@@ -350,7 +381,19 @@ export class EscurelThreadInspector extends LitElement {
     // Identifiers are cut in the middle (both ends are what a person compares); the whole value
     // is the tooltip and the Copy button's payload.
     const long = row.tech && row.v.length > 24;
-    if (!long) return html`${row.v}`;
+    if (!long)
+      return html`${splitWikilinks(row.v).map((part) =>
+        'text' in part
+          ? part.text
+          : html`<button
+              type="button"
+              class="wikilink"
+              title=${part.wikilink}
+              @click=${() => this.send({ type: 'open-wikilink', wikilink: part.wikilink })}
+            >
+              ${part.label}
+            </button>`,
+      )}`;
     return html`<span class="id" title=${row.v}>${middleTruncate(row.v, 24)}</span
       ><button
         type="button"

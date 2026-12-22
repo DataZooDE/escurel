@@ -17,6 +17,7 @@ import type {
   RunControl,
   RunView,
   RunWebviewToHost,
+  ToolCallRow,
   TranscriptState,
 } from '../../shared/protocol';
 import { usageChip } from '../../shared/usageWords';
@@ -41,6 +42,14 @@ const statusIcon = (status: string) => {
       return warnIcon();
   }
 };
+
+/** What to say about an output that has no page or draft to open: only `unconfirmed` is unconfirmed. */
+function outputWithoutTarget(output: NonNullable<ToolCallRow['output']>): string {
+  if (output.disposition === 'unconfirmed') return 'Unconfirmed tool outcome';
+  if (output.currentUnavailable) return 'Recorded outcome; current page or draft unavailable';
+  if (output.branch) return 'Current base page unavailable';
+  return 'Recorded outcome; the page was not named';
+}
 
 export class EscurelRunDetail extends LitElement {
   static styles = [
@@ -840,7 +849,11 @@ export class EscurelRunDetail extends LitElement {
             : nothing
         }
         ${run.skillChanged ? html`<p>Skill has changed since this run.</p>` : nothing}
-        <p>${run.skillRevisionUnavailable}</p>
+        ${run.skillRevisionUnavailable
+          ? html`<p>${run.skillRevisionUnavailable}</p>`
+          : run.skillRevision
+            ? nothing
+            : html`<p class="muted">Skill version was not recorded for this run.</p>`}
         ${run.skillImprovement?.available
           ? html`<button class="jump propose-improvement" @click=${() => this.send({ type: 'propose-skill-improvement' })}>Propose skill improvement</button>`
           : run.skillImprovement ? html`<p>${run.skillImprovement.reason}</p>` : nothing}
@@ -960,11 +973,7 @@ export class EscurelRunDetail extends LitElement {
                     ${call.output!.draftId ? 'Review' : call.output!.branch ? 'Open current base page' : 'Open current page'}
                     ${pageSlug((call.output!.branch ? call.output!.basePageId : call.output!.pageId) ?? call.output!.draftId!)}
                   </button>`
-                : call.output!.currentUnavailable
-                  ? 'Recorded outcome; current page or draft unavailable'
-                  : call.output!.branch
-                    ? 'Current base page unavailable'
-                    : 'Unconfirmed tool outcome'
+                : outputWithoutTarget(call.output!)
             }
             ${call.output!.branch ? html`<span>Overlay: ${call.output!.pageId} (${call.output!.branch})</span>` : nothing}
             ${call.output!.version ? html`<span> @ ${call.output!.version}</span>` : nothing}
@@ -1043,7 +1052,7 @@ export class EscurelRunDetail extends LitElement {
                 (row) => html`
                   <details class="tool-call ${row.failed ? 'failed' : ''}">
                     <summary>
-                      <span class="call-seq">${row.seq}</span>
+                      <span class="call-seq" title=${`Gateway record #${row.seq}`}>${row.ordinal}</span>
                       <span class="call-tool" title=${row.tool}>${row.label}</span>
                       <span class="call-outcome ${row.failed ? 'call-error' : ''}"
                         >${row.failed ? '✕ ' : '✓ '}${row.outcome}${row.detail ? html` · ${row.detail}` : nothing}</span

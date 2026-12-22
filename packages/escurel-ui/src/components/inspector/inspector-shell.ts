@@ -29,20 +29,6 @@ import type {
 
 export type InspectorTab = 'markdown' | 'tools' | 'agents' | 'runtimes' | 'backends' | 'webhooks';
 
-const DEFAULT_SAMPLE_MD = `---
-kind: instance
-skill: vendor
-id: nordic-freight
-risk_tier: high
-sla_target: "99.5%"
----
-# Nordic Freight SLA Review
-
-Linked plan: [[sop-plan::q1-2027-emea]]
-Customer impact: [[account::bavaria-medtech]]
-Reference contract: [Nordic Portal](https://portal.nordic-freight.example/sla)
-`;
-
 const MAX_QUERY_DISPLAY_ROWS = 50;
 
 interface ParsedFrontmatterEntry {
@@ -129,10 +115,10 @@ export class EscurelInspectorShell extends LitElement {
   activeTab: InspectorTab = 'markdown';
 
   @property({ type: String })
-  markdownSource = DEFAULT_SAMPLE_MD;
+  markdownSource = '';
 
   @property({ type: String })
-  initialQueryRef = 'sop-forecast';
+  initialQueryRef = '';
 
   @property({ type: String })
   defaultToolProfile?: ToolProfileFilter;
@@ -162,7 +148,7 @@ export class EscurelInspectorShell extends LitElement {
   @state() private endpointProbes: EndpointProbeResult[] = [];
   @state() private bindingProbes: BindingProbeResult[] = [];
   @state() private packs: PackSummary[] = [];
-  @state() private queryRef = 'sop-forecast';
+  @state() private queryRef = '';
   @state() private queryParamsText = '{}';
   @state() private queryResult?: QueryInstanceResponse;
   @state() private queryError?: string;
@@ -764,6 +750,7 @@ export class EscurelInspectorShell extends LitElement {
           <textarea
             class="md-input"
             aria-label="Markdown source"
+            placeholder="Paste a page's Markdown here to check its frontmatter and wikilinks."
             .value=${this.markdownSource}
             @input=${(e: Event) => {
               this.markdownSource = (e.target as HTMLTextAreaElement).value;
@@ -1147,7 +1134,7 @@ export class EscurelInspectorShell extends LitElement {
           <input
             class="field mono"
             aria-label="Query reference"
-            placeholder="query ref (e.g. sop-forecast)"
+            placeholder="query reference"
             .value=${this.queryRef}
             @input=${(e: Event) => {
               this.queryRef = (e.target as HTMLInputElement).value;

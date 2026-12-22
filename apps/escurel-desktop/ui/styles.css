@@ -639,6 +639,37 @@ code {
   font-size: 12.5px;
   font-weight: 520;
   border: 1px solid transparent;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast-action {
+  flex: none;
+}
+
+.path-value {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.path-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.path-base {
+  flex: none;
+  white-space: nowrap;
 }
 
 .toast-success {
@@ -2739,8 +2770,10 @@ code {
   padding-top: 4px;
 }
 
-.runner-allow-option {
+.runner-allow-list .runner-allow-option {
   display: inline-flex;
+  margin: 0;
+  font-weight: 500;
   align-items: center;
   gap: 6px;
   padding: 4px 9px;
@@ -2753,7 +2786,7 @@ code {
   user-select: none;
 }
 
-.runner-allow-option.is-disabled {
+.runner-allow-list .runner-allow-option.is-disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }

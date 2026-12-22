@@ -11,7 +11,12 @@ import {
   type EscurelTransport,
   type RunControlInput,
 } from '../../transport/types';
-import type { Event as EscurelEvent, LineageNode, Runtime, RunToolCall, Skill } from '../../shared/types';
+import type { Event as EscurelEvent, LineageNode, Runtime, Skill } from '../../shared/types';
+import { buildRunView, mergeToolCallPage, runStatusOf } from '../../shared/runModel';
+import { statusWord } from '../../shared/runWording';
+import { formatDateTime, toIsoUtc } from '../../shared/time';
+import { pageSlug } from '../../shared/pageId';
+import { EscurelRpcError, errorText } from '../../transport/errors';
 import { describeOutcome } from '../../shared/controlResult';
 import { steerOffer, steerReply, type SteerReply } from '../../shared/steer';
 import type {
@@ -27,7 +32,7 @@ import type {
   ThreadNode,
   ThreadNodeKind,
   ThreadView,
-  ToolCallRow,
+  ThreadWebviewToHost,
   TranscriptKind,
   TranscriptRecord,
   TranscriptState,
@@ -51,35 +56,22 @@ const BOOKKEEPING_EVENT_TITLES = new Set([
   'run-dead-letter',
   'run-progress',
   'run-heartbeat',
+  'run-attempt',
+  'run-inject',
 ]);
 
 function shortRunId(runId: string): string {
   return runId.length > 6 ? runId.slice(-6) : runId;
 }
 
-function humanizeRunStatus(events: readonly EscurelEvent[], fallback: string): string {
-  for (const e of events) {
-    const t = (e.title ?? '').trim().toLowerCase();
-    if (t === 'run-planned') return 'planned';
-    if (t === 'run-failed') return 'failed';
-    if (t === 'run-cancelled') return 'cancelled';
-    if (t === 'run-dead-letter') return 'failed';
-  }
-  const finished = events.find((e) => (e.title ?? '').trim().toLowerCase() === 'run-finished');
-  if (finished) {
-    const st = (finished.status ?? '').trim().toLowerCase();
-    if (st === 'processed' || st === 'done' || st === 'ok' || st === 'completed') return 'done';
-    if (st === 'inbox') return 'queued';
-    if (st) return st;
-  }
-  const raw = fallback.trim().toLowerCase();
-  if (raw === 'processed') return 'done';
-  if (raw === 'inbox') return 'queued';
-  return raw || 'unknown';
+function isRunEvent(e: EscurelEvent): boolean {
+  return e.label_skill === 'escurel:run';
 }
 
 function pickRunTitle(events: readonly EscurelEvent[], runId: string): string {
+  // The runner's own events name a lifecycle step, never the work: a title comes from anything else.
   for (const e of events) {
+    if (isRunEvent(e)) continue;
     const t = (e.title ?? '').trim();
     if (t && !BOOKKEEPING_EVENT_TITLES.has(t.toLowerCase()) && t !== runId) {
       return t;
@@ -124,7 +116,7 @@ export function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEnt
       runId: rid,
       shortId: shortRunId(rid),
       title: pickRunTitle(group, rid),
-      status: humanizeRunStatus(group, latest.status || ''),
+      status: statusWord(runStatusOf(group)),
       ...(latest.at ? { at: latest.at } : {}),
     };
   });
@@ -192,21 +184,6 @@ function parseTranscriptJsonl(raw: string): TranscriptRecord[] {
   });
 }
 
-function mapToolCalls(calls: readonly RunToolCall[]): ToolCallRow[] {
-  return calls.map((c) => ({
-    seq: c.seq,
-    tool: c.tool,
-    status: c.status,
-    errorCode: c.error_code,
-    durationMs: c.duration_ms,
-    bytes: { request: c.request_bytes, response: c.response_bytes },
-    at: c.at,
-    ...(c.args_summary ? { argsSummary: c.args_summary } : {}),
-    ...(c.result_summary ? { resultSummary: c.result_summary } : {}),
-    ...(c.output ? { output: c.output } : {}),
-  }));
-}
-
 function toneForStatus(kind: ThreadNodeKind, state: string | null): NodeTone {
   if (state === 'failed' || state === 'dead_letter' || state === 'error') return 'failed';
   if (kind === 'run') return 'run';
@@ -234,10 +211,8 @@ function controlsForStatus(status: string): RunControl[] {
   }
 }
 
-function harnessFromEvents(events: readonly EscurelEvent[]): string | undefined {
+function manualHarness(events: readonly EscurelEvent[]): string | undefined {
   for (const e of events) {
-    const runner = e.provenance?.runner as { harness?: unknown } | undefined;
-    if (typeof runner?.harness === 'string' && runner.harness.trim()) return runner.harness.trim();
     const manual = e.provenance?.manual as { harness?: unknown } | undefined;
     if (typeof manual?.harness === 'string' && manual.harness.trim()) return manual.harness.trim();
   }
@@ -265,42 +240,39 @@ function skillFromEventsAndNode(
   return undefined;
 }
 
+/** The shared run projection, plus what only this panel knows: its controls and who can be steered. */
 function toRunView(
   runId: string,
   events: EscurelEvent[],
   nodes: LineageNode[],
-  calls: ToolCallRow[],
-  nextAfter: number | null,
   runtimes: readonly Runtime[] = [],
 ): RunView {
-  const started = events.find((e) => e.title === 'run-started') ?? events[0];
-  const finished = events.find((e) => e.title === 'run-finished');
   const node = nodes.find((n) => n.id === runId && n.type === 'run');
+  const base = buildRunView(node, events);
   const skill = skillFromEventsAndNode(node, events);
-  const nodeAt = typeof node?.at === 'string' ? node.at : undefined;
-  const status = node?.state ?? finished?.status ?? started?.status ?? 'unknown';
-  const harness = harnessFromEvents(events);
+  const harness = base.harness ?? manualHarness(events);
   const online = summarizeOnlineRuntimes(runtimes);
   const steer = steerOffer({
-    status,
+    status: base.status,
     harness,
     heldBy: online.harnesses.length ? { harnesses: online.harnesses } : undefined,
   });
+  const startedAt =
+    base.startedAt ??
+    toIsoUtc(events.find((e) => e.title === 'run-started')?.at) ??
+    toIsoUtc(node?.at) ??
+    base.attempts[0]?.startedAt;
+  const finishedAt =
+    base.finishedAt ?? toIsoUtc(events.find((e) => e.title === 'run-finished')?.at);
   return {
+    ...base,
     runId,
     ...(skill ? { skill } : {}),
     ...(harness ? { harness } : {}),
-    status,
-    tone: toneForStatus('run', status),
-    ...(started?.at ?? nodeAt ? { startedAt: started?.at ?? nodeAt } : {}),
-    ...(finished?.at ? { finishedAt: finished.at } : {}),
-    attempts: [],
-    plan: [],
-    calls,
-    nextAfter,
-    controls: controlsForStatus(status),
+    ...(startedAt ? { startedAt } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
+    controls: controlsForStatus(base.status),
     ...(steer ? { steer } : {}),
-    injections: [],
   };
 }
 
@@ -318,9 +290,29 @@ function nodeTargetOf(kind: ThreadNodeKind, n: LineageNode, rootEventId: string)
   return { open: 'thread', rootEventId };
 }
 
-function buildThreadGraph(
+const KIND_WORDS: Record<ThreadNodeKind, string> = {
+  event: 'Event',
+  run: 'Run',
+  changeset: 'Changeset',
+  draft: 'Draft',
+};
+
+function nodeTitle(
+  kind: ThreadNodeKind,
+  n: LineageNode,
+  skill: string | undefined,
+  pageId: string | undefined,
+): string {
+  if (typeof n.title === 'string' && n.title.trim()) return n.title;
+  if (kind === 'run') return `${skill ?? 'Run'} · ${shortRunId(n.id)}`;
+  if (pageId) return pageSlug(pageId);
+  return kind === 'event' ? n.id : `${KIND_WORDS[kind]} · ${shortRunId(n.id)}`;
+}
+
+export function buildThreadGraph(
   rootEventId: string,
   rawNodes: readonly LineageNode[],
+  collapsed: ReadonlySet<string> = new Set(),
 ): { view: ThreadView; layout: ThreadLayout; focus: FocusGraph } {
   const byId = new Map<string, LineageNode>();
   for (const n of rawNodes) byId.set(n.id, n);
@@ -346,15 +338,29 @@ function buildThreadGraph(
     return d;
   };
 
+  const isHidden = (id: string): boolean => {
+    const seen = new Set<string>([id]);
+    let parent = byId.get(id)?.parent;
+    while (parent && byId.has(parent) && !seen.has(parent)) {
+      if (collapsed.has(parent)) return true;
+      seen.add(parent);
+      parent = byId.get(parent)?.parent;
+    }
+    return false;
+  };
+
   const threadNodes: ThreadNode[] = rawNodes.map((n) => {
     const kind = nodeKindOf(n.type);
     const parent = n.parent && byId.has(n.parent) ? n.parent : null;
     const children = childrenMap.get(n.id) ?? [];
     const skill = typeof n.skill === 'string' ? n.skill : undefined;
-    const at = typeof n.at === 'string' ? n.at : undefined;
-    const title = typeof n.title === 'string' && n.title.trim() ? n.title : n.id;
+    const pageId = [n.produced_instance, n.instance_page_id, n.target_page_id].find(
+      (p): p is string => typeof p === 'string' && p.trim() !== '',
+    );
+    const title = nodeTitle(kind, n, skill, pageId);
     const meta: string[] = [];
-    if (skill) meta.push(skill);
+    if (skill && !title.startsWith(skill)) meta.push(skill);
+    const at = formatDateTime(n.at ?? n.started_at ?? n.created_at);
     if (at) meta.push(at);
     return {
       id: n.id,
@@ -365,7 +371,10 @@ function buildThreadGraph(
       tone: toneForStatus(kind, n.state ?? null),
       title,
       meta,
-      chips: n.state ? [{ text: n.state, tone: toneForStatus(kind, n.state) }] : [],
+      ...(skill ? { skill } : {}),
+      ...(pageId ? { pageId } : {}),
+      ...(kind === 'run' ? { runId: n.id } : {}),
+      chips: n.state ? [{ text: statusWord(n.state), tone: toneForStatus(kind, n.state) }] : [],
       target: nodeTargetOf(kind, n, rootEventId),
       collapsible: children.length > 0,
     };
@@ -395,10 +404,13 @@ function buildThreadGraph(
   for (const colIdx of sortedCols) {
     const bucket = colBuckets.get(colIdx) ?? [];
     const x = padX + colIdx * (colWidth + colGap);
-    const label = colIdx === 0 ? 'Event' : colIdx === 1 ? 'Run' : `Step ${colIdx}`;
-    columnHeaders.push({ label, x });
-    bucket.forEach((node, rowIdx) => {
+    const label = [...new Set(bucket.map((n) => KIND_WORDS[n.kind]))].join(' / ');
+    if (bucket.some((n) => !isHidden(n.id))) columnHeaders.push({ label, x });
+    let rowIdx = 0;
+    bucket.forEach((node) => {
+      const hidden = isHidden(node.id);
       const y = padY + rowIdx * (rowHeight + rowGap);
+      if (!hidden) rowIdx += 1;
       const laid: LaidOutNode = {
         id: node.id,
         column: colIdx,
@@ -406,11 +418,11 @@ function buildThreadGraph(
         y,
         width: colWidth,
         height: rowHeight,
-        hidden: false,
+        hidden,
       };
       laidOutNodes.push(laid);
       laidOutById.set(node.id, laid);
-      if (y + rowHeight > maxBottom) maxBottom = y + rowHeight;
+      if (!hidden && y + rowHeight > maxBottom) maxBottom = y + rowHeight;
     });
   }
 
@@ -419,7 +431,7 @@ function buildThreadGraph(
     if (!node.parent) continue;
     const from = laidOutById.get(node.parent);
     const to = laidOutById.get(node.id);
-    if (!from || !to) continue;
+    if (!from || !to || to.hidden) continue;
     const x1 = from.x + from.width;
     const y1 = from.y + from.height / 2;
     const x2 = to.x;
@@ -440,7 +452,7 @@ function buildThreadGraph(
     const idx = bucket.findIndex((n) => n.id === node.id);
     const step: FocusStep = {};
     if (node.parent) step.back = node.parent;
-    if (node.children[0]) step.next = node.children[0];
+    if (node.children[0] && !collapsed.has(node.id)) step.next = node.children[0];
     if (idx > 0 && bucket[idx - 1]) step.up = bucket[idx - 1]!.id;
     if (idx >= 0 && idx + 1 < bucket.length && bucket[idx + 1]) step.down = bucket[idx + 1]!.id;
     steps[node.id] = step;
@@ -499,6 +511,9 @@ export class EscurelRunsPanel extends LitElement {
 
   private cachedTranscript: TranscriptState | undefined;
   private loadGeneration = 0;
+  private refreshing = false;
+  private lineage?: { rootEventId: string; nodes: LineageNode[] };
+  private collapsed = new Set<string>();
 
   static override styles = [
     theme,
@@ -721,6 +736,44 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
+  /** Shows an error the host reported (an MCP tool result with `isError`). */
+  reportError(message: string): void {
+    this.error = message;
+  }
+
+  private async fetchRecentEvents(): Promise<EscurelEvent[]> {
+    const empty = { events: [] as EscurelEvent[], has_more: false };
+    const runs = this.transport?.listEvents
+      ? await this.transport
+          .listEvents({ label_skill: 'escurel:run', newest_first: true, limit: 25 })
+          .catch(() => empty)
+      : empty;
+    if (runs.events?.length || !this.transport?.listInbox) return runs.events ?? [];
+    const inbox = await this.transport.listInbox({ limit: 25 }).catch(() => empty);
+    return inbox.events ?? [];
+  }
+
+  /**
+   * A live change on the server: updates the recent runs and the run being read, in place. It never
+   * selects another run, so the reader keeps their run, scroll position, tab and unsent message.
+   */
+  async refreshLive(): Promise<void> {
+    if (!this.transport || this.loading || this.refreshing) return;
+    const current = this.runView?.runId;
+    if (!current) {
+      if (this.recentRuns.length === 0 && !this.runIdInput.trim()) await this.discoverRuns();
+      return;
+    }
+    this.refreshing = true;
+    try {
+      const events = await this.fetchRecentEvents();
+      if (events.length) this.recentRuns = collectRecentRuns(events);
+      await this.loadRun(current, { inPlace: true });
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
   async discoverRuns(): Promise<void> {
     if (!this.transport) return;
     this.loading = true;
@@ -734,24 +787,7 @@ export class EscurelRunsPanel extends LitElement {
       ]);
       this.runtimes = rtRes.runtimes ?? [];
       this.skills = skillsRes;
-      let events: EscurelEvent[] = [];
-      if (this.transport.listEvents) {
-        const res = await this.transport
-          .listEvents({ label_skill: 'escurel:run', newest_first: true, limit: 25 })
-          .catch(() => ({
-            events: [],
-            has_more: false,
-          }));
-        events = res.events ?? [];
-      }
-      if (!events.length && this.transport.listInbox) {
-        const inbox = await this.transport.listInbox({ limit: 25 }).catch(() => ({
-          events: [],
-          has_more: false,
-        }));
-        events = inbox.events ?? [];
-      }
-      this.recentRuns = collectRecentRuns(events);
+      this.recentRuns = collectRecentRuns(await this.fetchRecentEvents());
       this.discovered = true;
       const newest = this.recentRuns[0]?.runId;
       if (newest) {
@@ -786,36 +822,44 @@ export class EscurelRunsPanel extends LitElement {
       }
       return { status: 'absent', message: 'No transcript stored for this run.' };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (msg.includes('transcript_absent')) {
+      const msg = errorText(e);
+      const code = (e instanceof EscurelRpcError ? e.code : undefined) ?? msg;
+      if (code.includes('transcript_absent')) {
         return { status: 'absent', message: 'No transcript stored for this run.' };
       }
-      if (msg.includes('transcript_expired')) {
+      if (code.includes('transcript_expired')) {
         return { status: 'expired', message: 'This run transcript is past its retention window.' };
       }
-      if (msg.includes('run_not_found')) {
+      if (code.includes('run_not_found')) {
         return { status: 'not-found', message: 'Transcript unavailable for this run.' };
       }
       return { status: 'error', message: msg };
     }
   }
 
-  async loadRun(runId: string): Promise<void> {
+  async loadRun(runId: string, options: { inPlace?: boolean } = {}): Promise<void> {
     const trimmed = runId.trim();
     if (!this.transport || !trimmed) return;
-    const gen = ++this.loadGeneration;
-    this.loading = true;
-    this.error = undefined;
-    this.runIdInput = trimmed;
-    this.cachedTranscript = undefined;
-    // Immediately clear prior run state so Thread Graph and Detail never display a stale run while fetching.
-    this.runView = undefined;
-    this.threadView = undefined;
-    this.threadLayout = undefined;
-    this.threadFocus = undefined;
-    this.transcript = undefined;
-    this.rootEventId = undefined;
-    this.runPageId = undefined;
+    const inPlace = options.inPlace === true;
+    // An update in place never cancels a load the reader asked for; a new load cancels both.
+    const gen = inPlace ? this.loadGeneration : ++this.loadGeneration;
+    if (!inPlace) {
+      this.loading = true;
+      this.error = undefined;
+      this.runIdInput = trimmed;
+      this.cachedTranscript = undefined;
+      // Immediately clear prior run state so Thread Graph and Detail never display a stale run while fetching.
+      this.runView = undefined;
+      this.threadView = undefined;
+      this.threadLayout = undefined;
+      this.threadFocus = undefined;
+      this.transcript = undefined;
+      this.rootEventId = undefined;
+      this.runPageId = undefined;
+      this.lineage = undefined;
+      this.collapsed = new Set();
+      this.steerReplyState = undefined;
+    }
     try {
       const [eventsPage, rtRes] = await Promise.all([
         this.transport.listEvents?.({ run_id: trimmed }) ??
@@ -846,53 +890,150 @@ export class EscurelRunsPanel extends LitElement {
       const callsRes = this.transport.getRunToolCalls
         ? await this.transport
             .getRunToolCalls({ run_id: trimmed, limit: 100 })
-            .catch(() => ({ calls: [], next_after: null }))
-        : { calls: [], next_after: null };
+            .catch(() => ({ run_id: trimmed, calls: [], next_after: null }))
+        : { run_id: trimmed, calls: [], next_after: null };
       if (gen !== this.loadGeneration) return;
-      const calls = mapToolCalls(callsRes.calls ?? []);
 
-      const nextRunView = toRunView(
-        trimmed,
-        eventsPage.events,
-        lineage.nodes ?? [],
-        calls,
-        callsRes.next_after ?? null,
-        this.runtimes,
+      const projected = toRunView(trimmed, eventsPage.events, lineage.nodes ?? [], this.runtimes);
+      const shown = inPlace ? this.runView : undefined;
+      const nextRunView = mergeToolCallPage(
+        shown ? { ...projected, calls: shown.calls, nextAfter: shown.nextAfter } : projected,
+        callsRes,
       );
       this.runView = nextRunView;
-      if (rootEventId && (lineage.nodes ?? []).length) {
-        const built = buildThreadGraph(rootEventId, lineage.nodes);
-        this.threadView = built.view;
-        this.threadLayout = built.layout;
-        this.threadFocus = built.focus;
-      } else {
-        this.threadView = undefined;
-        this.threadLayout = undefined;
-        this.threadFocus = undefined;
-      }
+      this.lineage =
+        rootEventId && lineage.nodes?.length ? { rootEventId, nodes: lineage.nodes } : undefined;
+      this.layoutThread();
 
       // Enrich matching Recent pill with resolved skill/root title and real run status.
       const resolvedTitle = pickRunTitle(eventsPage.events, trimmed);
       const pillTitle =
         resolvedTitle !== 'Run' ? resolvedTitle : (nextRunView.skill ?? resolvedTitle);
-      const pillStatus = humanizeRunStatus(eventsPage.events, nextRunView.status);
+      const pillStatus = statusWord(nextRunView.status);
       this.recentRuns = this.recentRuns.map((r) =>
         r.runId === trimmed
           ? { ...r, title: pillTitle, status: pillStatus }
           : r,
       );
 
+      if (inPlace && this.cachedTranscript?.status === 'ready' && nextRunView.status !== 'running') return;
       const tx = await this.fetchTranscriptState(trimmed);
       if (gen !== this.loadGeneration) return;
       this.cachedTranscript = tx;
       this.transcript = tx;
       this.discovered = true;
     } catch (e) {
-      if (gen !== this.loadGeneration) return;
-      this.error = e instanceof Error ? e.message : String(e);
+      // A failed update in place leaves what the reader has on screen; the next one tries again.
+      if (gen !== this.loadGeneration || inPlace) return;
+      this.error = errorText(e);
     } finally {
       if (gen === this.loadGeneration) this.loading = false;
     }
+  }
+
+  private layoutThread(): void {
+    const built = this.lineage
+      ? buildThreadGraph(this.lineage.rootEventId, this.lineage.nodes, this.collapsed)
+      : undefined;
+    this.threadView = built?.view;
+    this.threadLayout = built?.layout;
+    this.threadFocus = built?.focus;
+  }
+
+  /**
+   * Asks the host to open something. A host that can do it calls `preventDefault()`; when none does,
+   * the panel names the thing instead of leaving a dead button.
+   */
+  private askHost(name: string, detail: Record<string, string>, what: string): void {
+    const unhandled = this.dispatchEvent(
+      new CustomEvent(name, { detail, bubbles: true, composed: true, cancelable: true }),
+    );
+    if (unhandled)
+      this.controlBanner = { tone: 'warn', text: `This view cannot open it here. ${what}` };
+  }
+
+  private openPage(pageId: string | undefined): void {
+    if (pageId) this.askHost('escurel-open-page', { pageId }, `Page: ${pageId}`);
+  }
+
+  private openDraft(draftId: string): void {
+    this.askHost('escurel-review-draft', { draftId }, `Draft: ${draftId}`);
+  }
+
+  private viewSkill(skill: string | undefined): void {
+    if (skill) this.askHost('escurel-view-skill', { skill }, `Skill: ${skill}`);
+  }
+
+  private async loadMoreCalls(after: number): Promise<void> {
+    const run = this.runView;
+    if (!run || !this.transport?.getRunToolCalls) return;
+    const gen = this.loadGeneration;
+    try {
+      const page = await this.transport.getRunToolCalls({ run_id: run.runId, limit: 100, after });
+      if (gen === this.loadGeneration && this.runView) this.runView = mergeToolCallPage(this.runView, page);
+    } catch (err) {
+      if (gen !== this.loadGeneration || !this.runView) return;
+      this.controlBanner = { tone: 'error', text: `Could not load more steps: ${errorText(err)}` };
+      // A new reference is what re-enables the button.
+      this.runView = { ...this.runView };
+    }
+  }
+
+  private async handleThreadMessage(msg: ThreadWebviewToHost): Promise<void> {
+    const node = 'nodeId' in msg ? this.threadView?.nodes.find((n) => n.id === msg.nodeId) : undefined;
+    switch (msg.type) {
+      case 'toggle-collapse':
+        if (!this.collapsed.delete(msg.nodeId)) this.collapsed.add(msg.nodeId);
+        this.layoutThread();
+        return;
+      case 'expand-all':
+        this.collapsed.clear();
+        this.layoutThread();
+        return;
+      case 'open-node':
+        if (!node) return;
+        if (node.target.open === 'run') await this.showRun(node.target.runId);
+        else if (node.target.open === 'review' && node.target.draftId) this.openDraft(node.target.draftId);
+        else this.openPage(node.pageId);
+        return;
+      case 'open-link':
+        if (msg.link === 'skill') this.viewSkill(node?.skill);
+        else if (msg.link === 'page') this.openPage(node?.pageId);
+        else if (msg.link === 'run' && node?.runId) await this.showRun(node.runId);
+        else if (msg.link === 'review' && node?.kind === 'draft') this.openDraft(node.id);
+        return;
+      case 'view-skill':
+        this.viewSkill(msg.skill);
+        return;
+      case 'open-wikilink':
+        this.askHost('escurel-wikilink', { wikilink: msg.wikilink }, `Link: ${msg.wikilink}`);
+        return;
+      case 'start-skill':
+        this.triggerOpen = true;
+        return;
+      case 'promote':
+      case 'discard':
+        // Deciding a change belongs to the review view, where its content can be read first.
+        if (msg.draftId) this.openDraft(msg.draftId);
+        return;
+      case 'run-control':
+        if (msg.runId)
+          await this.handleRunMessage({ type: 'run-control', action: msg.action, runId: msg.runId });
+        return;
+      case 'refresh':
+        await this.refreshLive();
+        return;
+      case 'ready':
+      case 'select-node':
+        return;
+      default:
+        msg satisfies never;
+    }
+  }
+
+  private async showRun(runId: string): Promise<void> {
+    this.subTab = 'detail';
+    if (this.runView?.runId !== runId) await this.loadRun(runId);
   }
 
   private async dispatchControl(req: RunControlInput) {
@@ -946,13 +1087,30 @@ export class EscurelRunsPanel extends LitElement {
         this.subTab = 'thread';
         return;
       case 'open-page':
-        this.dispatchEvent(
-          new CustomEvent<{ pageId: string }>('escurel-open-page', {
-            detail: { pageId: msg.pageId },
-            bubbles: true,
-            composed: true,
-          }),
-        );
+        this.openPage(msg.pageId);
+        return;
+      case 'open-produced':
+        this.openPage(this.runView?.producedPageId);
+        return;
+      case 'open-output': {
+        const output = this.runView?.calls.find((c) => c.seq === msg.seq)?.output;
+        if (output?.draftId) this.openDraft(output.draftId);
+        else this.openPage(output?.branch ? output.basePageId : output?.pageId);
+        return;
+      }
+      case 'view-skill':
+        this.viewSkill(msg.skill);
+        return;
+      case 'propose-skill-improvement': {
+        const skill = this.runView?.skill;
+        if (skill)
+          this.askHost('escurel-propose-skill-improvement', { skill, runId: this.runView!.runId }, `Skill: ${skill}`);
+        return;
+      }
+      case 'load-more-calls':
+        await this.loadMoreCalls(msg.after);
+        return;
+      case 'ready':
         return;
       case 'refresh':
         if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
@@ -1061,7 +1219,7 @@ export class EscurelRunsPanel extends LitElement {
         return;
       }
       default:
-        return;
+        msg satisfies never;
     }
   }
 
@@ -1219,6 +1377,8 @@ export class EscurelRunsPanel extends LitElement {
                   .view=${this.threadView}
                   .layout=${this.threadLayout}
                   .focus=${this.threadFocus}
+                  @escurel-message=${(e: CustomEvent<ThreadWebviewToHost>) =>
+                    void this.handleThreadMessage(e.detail)}
                 ></escurel-thread-canvas>`
               : html`<div class="empty-state" role="status">
                   No lineage graph available for this run yet.

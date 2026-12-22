@@ -22,7 +22,10 @@
     runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and plain output logs" },
   };
 
-  const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
+  const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "pi", "echo"];
+  /** Harnesses the runner accepts as its default; any other default makes it exit. */
+  const DEFAULT_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
+  const NO_RUN_YET = "Waiting for a runner to pick up this event.";
 
   const PERSONAL_PROFILE_TOOL_NAMES = Object.freeze([
     "list_skills",
@@ -81,7 +84,7 @@
   ];
 
   const PROVIDER_MODEL_PLACEHOLDERS = {
-    gemini: "text-embedding-004 (default)",
+    gemini: "gemini-embedding-001 (default)",
     openai: "text-embedding-3-small (default)",
     openrouter: "openai/text-embedding-3-small (default)",
   };
@@ -115,6 +118,16 @@
   ];
 
   // Clean IPC abstraction: checks window.__ESCUREL_MOCK_TAURI__ when window.__TAURI__ is absent.
+  function stripAnsi(text) {
+    // eslint-disable-next-line no-control-regex
+    return String(text ?? "").replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|.)/g, "");
+  }
+
+  /** Text of a rejected command: a string, an Error, or `{ message, code }`. */
+  function errorText(err) {
+    return stripAnsi(typeof err?.message === "string" ? err.message : err);
+  }
+
   function tauriInvoke(cmd, args) {
     const fn =
       window.__TAURI__?.core?.invoke ||
@@ -166,7 +179,6 @@
     embeddingKeyVisible: false,
     embeddingUseEnv: true,
     embeddingDirty: false,
-    embeddingStatus: null,
     doctorReport: null,
     doctorRaw: null,
     lastBackup: null,
@@ -214,6 +226,10 @@
     runtimeToolsFilter: "",
     runtimeToolsProfile: "personal",
     runtimeLogs: { server: null, runner: null },
+    /** Scroll position per log, or null while following the newest line. */
+    runtimeLogScroll: { server: null, runner: null },
+    explorePending: null,
+    runsPendingEventId: "",
     runtimeLogLoading: { server: false, runner: false },
     runtimeLogErrors: { server: null, runner: null },
     runtimeAutoRefresh: { server: false, runner: false },
@@ -546,7 +562,7 @@
   // Toast & Notifications
   // =========================================================
   function setToast(kind, message) {
-    state.toast = message ? { kind, message } : null;
+    state.toast = message ? { kind, message: stripAnsi(message) } : null;
     renderToasts();
   }
 
@@ -556,8 +572,22 @@
       if (!slot) continue;
       slot.replaceChildren();
       if (!state.toast) continue;
-      const toast = el("div", { class: `toast toast-${state.toast.kind}`, role: "status" }, [
-        el("span", { text: state.toast.message }),
+      const failed = state.toast.kind === "danger";
+      const toast = el(
+        "div",
+        { class: `toast toast-${state.toast.kind}`, role: failed ? "alert" : "status" },
+        [
+        el("span", { class: "toast-text", text: state.toast.message }),
+        ...(failed && !isWizardActive()
+          ? [
+              el("button", {
+                type: "button",
+                class: "btn btn-sm toast-action",
+                text: "View server log",
+                onClick: () => openRuntimeDetails("server-log"),
+              }),
+            ]
+          : []),
         el(
           "button",
           {
@@ -847,7 +877,7 @@
         throw new Error("Tauri IPC unavailable");
       }
     } catch (err) {
-      state.runtimeError = String(err);
+      state.runtimeError = errorText(err);
     } finally {
       state.runtimeLoading = false;
       if (state.activeView === "runtime") renderRuntimeView(state.snapshot);
@@ -874,7 +904,7 @@
       state.runtimeLogs[kind] = resp;
       state.runtimeLogErrors[kind] = null;
     } catch (err) {
-      state.runtimeLogErrors[kind] = String(err);
+      state.runtimeLogErrors[kind] = errorText(err);
     } finally {
       state.runtimeLogLoading[kind] = false;
       if (state.activeView === "runtime") renderRuntimeLogPanel(kind);
@@ -957,16 +987,26 @@
     return map;
   }
 
+  /** Known harnesses plus any other the CLI detected or the runner already allows. */
+  function getHarnessNames(snap, availMap) {
+    const allowed = snap?.status?.runner?.allowed_harnesses;
+    const extra = [...availMap.keys(), ...(Array.isArray(allowed) ? allowed : [])]
+      .map((h) => String(h || "").trim().toLowerCase())
+      .filter(Boolean);
+    return Array.from(new Set([...KNOWN_HARNESSES, ...extra]));
+  }
+
   function syncRunnerConfigFromSnapshot(snap) {
     const runner = snap?.status?.runner;
     const availMap = getHarnessAvailabilityMap(snap);
-    const availableNames = KNOWN_HARNESSES.filter((h) => availMap.has(h));
+    const availableNames = getHarnessNames(snap, availMap).filter((h) => availMap.has(h));
+    const defaultNames = availableNames.filter((h) => DEFAULT_HARNESSES.includes(h));
     if (!state.runnerConfigInitialized) {
       const configuredDefault = (runner?.default_harness || "").trim().toLowerCase();
-      if (configuredDefault) {
+      if (DEFAULT_HARNESSES.includes(configuredDefault)) {
         state.runnerDefaultHarness = configuredDefault;
-      } else if (availableNames.length > 0) {
-        state.runnerDefaultHarness = availableNames[0];
+      } else if (defaultNames.length > 0) {
+        state.runnerDefaultHarness = defaultNames[0];
       } else {
         state.runnerDefaultHarness = "echo";
       }
@@ -1161,9 +1201,29 @@
         : detail && typeof detail.pageId === "string"
           ? detail.pageId
           : "";
-    state.exploreInitialPageId = pageId;
-    state.exploreMountedTargetKey = null;
+    openInExplore("openPage", pageId);
+  }
+
+  /** Show Explore and call `method(id)` on the explorer, now or once it is mounted. */
+  function openInExplore(method, id) {
+    if (id && $("explore-mount")?.querySelector("escurel-knowledge-explorer")) {
+      state.explorePending = { method, id };
+    } else if (method === "openPage") {
+      state.exploreInitialPageId = id;
+      state.exploreMountedTargetKey = null;
+    } else if (id) {
+      state.explorePending = { method, id };
+    }
     setView("explore");
+  }
+
+  function applyExplorePending(explorer) {
+    const pending = state.explorePending;
+    if (!pending) return;
+    state.explorePending = null;
+    if (typeof explorer?.[pending.method] === "function") {
+      void explorer[pending.method](pending.id);
+    }
   }
 
   async function handleOpenWikilink(detail) {
@@ -1193,9 +1253,43 @@
         // Fallback: open Explore without forcing an unresolved pageId.
       }
     }
-    state.exploreInitialPageId = pageId;
-    state.exploreMountedTargetKey = null;
-    setView("explore");
+    openInExplore("openPage", pageId);
+    if (rawLink && !pageId) {
+      setToast("warning", `Could not find a page for ${rawLink}.`);
+    }
+  }
+
+  /** Open the run a trigger event caused, or say that none has started yet. */
+  async function openRunForEvent(eventId) {
+    state.runsPendingEventId = eventId;
+    let runId = "";
+    try {
+      const mod = await loadExplorerModule();
+      const res = await tauriInvoke("mcp_call_cmd", {
+        workspace: getEffectiveWorkspaceName(state.snapshot),
+        method: "tools/call",
+        params: { name: "list_lineage", arguments: { root_event_id: eventId } },
+      });
+      const lineage =
+        typeof mod.unwrapMcpToolResult === "function" ? mod.unwrapMcpToolResult(res) : res;
+      runId = (lineage?.nodes || []).find((n) => n?.type === "run")?.id || "";
+    } catch (err) {
+      if (state.runsPendingEventId !== eventId) return;
+      state.runsPendingEventId = "";
+      setToast("danger", `Could not look up the run: ${errorText(err)}`);
+      return;
+    }
+    if (state.runsPendingEventId !== eventId || state.activeView !== "runs") return;
+    if (runId) {
+      handleOpenRun({ runId });
+      return;
+    }
+    setToast("warning", NO_RUN_YET);
+    setTimeout(() => {
+      if (state.runsPendingEventId === eventId && state.activeView === "runs") {
+        void openRunForEvent(eventId);
+      }
+    }, 2000);
   }
 
   function switchRunsToThreadTab(runsEl) {
@@ -1220,7 +1314,19 @@
         : detail && typeof detail.runId === "string" && detail.runId
           ? detail.runId
           : "";
+    const eventId = !runId && typeof detail?.eventId === "string" ? detail.eventId : "";
     state.runsOpenThreadTab = false;
+    state.runsPendingEventId = "";
+    if (eventId) {
+      setView("runs");
+      if (state.activeView !== "runs" && !isRemoteTargetActive(state.snapshot)) {
+        // The Runs view is locked until a runner is started.
+        handleStartRunnerEvent();
+        return;
+      }
+      void openRunForEvent(eventId);
+      return;
+    }
     if (runId) {
       state.runsInitialRunId = runId;
     }
@@ -1270,8 +1376,12 @@
     setView("runs");
   }
 
-  function handleReviewDraft() {
-    setView("explore");
+  /** Runs are not indexed by page, so this opens the full run list. */
+  function handleShowRuns() {
+    handleOpenRun({});
+    if (state.activeView !== "runs" && !isRemoteTargetActive(state.snapshot)) {
+      handleStartRunnerEvent();
+    }
   }
 
   function handleStartRunnerEvent() {
@@ -1292,14 +1402,23 @@
   function bindWorkbenchElementEvents(el) {
     if (!el || el.dataset.escurelEventsBound === "1") return;
     el.dataset.escurelEventsBound = "1";
-    el.addEventListener("escurel-open-run", (e) => handleOpenRun(e.detail));
-    el.addEventListener("escurel-open-page", (e) => handleOpenPage(e.detail));
-    el.addEventListener("escurel-open-thread", (e) => handleOpenThread(e.detail));
-    el.addEventListener("escurel-wikilink", (e) => {
-      void handleOpenWikilink(e.detail);
-    });
-    el.addEventListener("escurel-review-draft", () => handleReviewDraft());
-    el.addEventListener("escurel-start-runner", () => handleStartRunnerEvent());
+    const handlers = {
+      "escurel-open-run": handleOpenRun,
+      "escurel-open-page": handleOpenPage,
+      "escurel-open-thread": handleOpenThread,
+      "escurel-wikilink": (detail) => void handleOpenWikilink(detail),
+      "escurel-review-draft": (detail) => openInExplore("openDraft", detail?.draftId || ""),
+      "escurel-view-skill": (detail) => openInExplore("openSkill", detail?.skill || ""),
+      "escurel-show-runs": handleShowRuns,
+      "escurel-start-runner": handleStartRunnerEvent,
+    };
+    for (const [type, handle] of Object.entries(handlers)) {
+      el.addEventListener(type, (e) => {
+        // Tells the panel that this app took the event.
+        e.preventDefault();
+        handle(e.detail);
+      });
+    }
   }
 
   function refreshActiveLiveViews() {
@@ -1313,8 +1432,13 @@
       }
     } else if (state.activeView === "runs") {
       const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
-      if (runsEl && typeof runsEl.discoverRuns === "function") {
-        runsEl.discoverRuns();
+      if (runsEl && typeof runsEl.refreshLive === "function") {
+        runsEl.refreshLive();
+      }
+    } else if (state.activeView === "explore") {
+      const explorer = $("explore-mount")?.querySelector("escurel-knowledge-explorer");
+      if (explorer && typeof explorer.refreshLive === "function") {
+        explorer.refreshLive();
       }
     } else if (state.activeView === "chat") {
       const chatEl = $("chat-mount")?.querySelector("escurel-chat-panel");
@@ -1387,7 +1511,7 @@
       render();
       void probeCapabilitiesIfNeeded(snap);
     } catch (err) {
-      setToast("danger", `Failed to inspect Escurel status: ${err}`);
+      setToast("danger", `Failed to inspect Escurel status: ${errorText(err)}`);
     } finally {
       state.refreshing = false;
       renderTopbar(state.snapshot);
@@ -1405,7 +1529,9 @@
       }
       return result;
     } catch (err) {
-      setToast("danger", `${label} failed: ${err}`);
+      // The action may have changed something before it failed.
+      await refresh();
+      setToast("danger", `${label} failed: ${errorText(err)}`);
       return null;
     } finally {
       state.busy = false;
@@ -1418,7 +1544,7 @@
     try {
       await tauriInvoke("reveal_path_cmd", { path });
     } catch (err) {
-      setToast("danger", `Could not reveal path: ${err}`);
+      setToast("danger", `Could not reveal path: ${errorText(err)}`);
     }
   }
 
@@ -1508,7 +1634,7 @@
       if (switchToIngest) setView("ingest");
       await ingestPaths(picked);
     } catch (err) {
-      setToast("danger", `Could not open file picker: ${err}`);
+      setToast("danger", `Could not open file picker: ${errorText(err)}`);
     }
   }
 
@@ -1522,7 +1648,7 @@
       if (!folder) return;
       await ingestPaths([folder]);
     } catch (err) {
-      setToast("danger", `Could not open folder picker: ${err}`);
+      setToast("danger", `Could not open folder picker: ${errorText(err)}`);
     }
   }
 
@@ -1580,9 +1706,9 @@
         kind: "err",
         needsRestart: false,
         message: `Could not connect ${client.name}. Expand Technical details to inspect.`,
-        raw: String(err),
+        raw: errorText(err),
       };
-      setToast("warning", `Could not connect ${client.name}: ${err}`);
+      setToast("warning", `Could not connect ${client.name}: ${errorText(err)}`);
     } finally {
       state.busy = false;
       render();
@@ -2093,6 +2219,7 @@
       state.exploreMountedTargetKey === targetKey &&
       mountEl.querySelector("escurel-knowledge-explorer")
     ) {
+      applyExplorePending(mountEl.querySelector("escurel-knowledge-explorer"));
       return;
     }
 
@@ -2120,12 +2247,13 @@
         }
         bindWorkbenchElementEvents(el);
         state.exploreInitialPageId = "";
+        applyExplorePending(el);
       })
       .catch((err) => {
         if (token !== state.exploreMountToken) return;
         state.exploreMountedWorkspace = null;
         state.exploreMountedTargetKey = null;
-        setToast("danger", `Failed to load Knowledge Explorer: ${err}`);
+        setToast("danger", `Failed to load Knowledge Explorer: ${errorText(err)}`);
       });
   }
 
@@ -2260,7 +2388,7 @@
       .catch((err) => {
         if (token !== state[tokenField]) return;
         state[mountedKeyField] = null;
-        setToast("danger", `Failed to load ${VIEW_META[viewId]?.title || viewId}: ${err}`);
+        setToast("danger", `Failed to load ${VIEW_META[viewId]?.title || viewId}: ${errorText(err)}`);
       });
   }
 
@@ -2416,8 +2544,15 @@
     hybridCard.setAttribute("aria-checked", String(isHybrid));
 
     $("hybrid-config-panel").classList.toggle("hidden", !isHybrid);
-    $("embedding-current-chip").textContent =
-      st?.embedding_provider || (st?.retrieval_mode === "hybrid" ? "hybrid" : "zero");
+    const provider = st?.embedding_provider || (st?.retrieval_mode === "hybrid" ? "hybrid" : "zero");
+    const providerNames = {
+      zero: "Offline keyword",
+      gemini: "Gemini",
+      openai: "OpenAI",
+      openrouter: "OpenRouter",
+      hybrid: "Hybrid",
+    };
+    $("embedding-current-chip").textContent = `Current: ${providerNames[provider] || provider}`;
 
     const segBtns = document.querySelectorAll("#hybrid-config-panel .seg-btn");
     for (const btn of segBtns) {
@@ -2493,21 +2628,9 @@
     }
 
     $("embedding-dirty-chip").classList.toggle("hidden", !state.embeddingDirty);
-    const statusEl = $("embedding-status");
-    if (state.embeddingStatus?.text) {
-      statusEl.textContent = state.embeddingStatus.text;
-      statusEl.className = `inline-feedback-text${
-        state.embeddingStatus.kind === "ok"
-          ? " is-ok"
-          : state.embeddingStatus.kind === "err"
-            ? " is-err"
-            : ""
-      }`;
-    } else {
-      statusEl.textContent = "";
-      statusEl.className = "inline-feedback-text";
-    }
-
+    $("embedding-apply-btn").textContent = st?.running
+      ? "Save & Restart Daemon"
+      : "Save & Start Daemon";
     $("embedding-apply-btn").disabled = state.busy;
   }
 
@@ -2691,10 +2814,12 @@
       }
     }
 
+    const harnessNames = getHarnessNames(snap, availMap);
+    $("runner-config-locked-hint")?.classList.toggle("hidden", !runner?.running);
     const harnessGrid = $("runner-harnesses-list");
     if (harnessGrid) {
       harnessGrid.replaceChildren();
-      for (const name of KNOWN_HARNESSES) {
+      for (const name of harnessNames) {
         const isEcho = name === "echo";
         const path = availMap.get(name);
         const echoAvail = isEcho && isEchoHarnessAvailable(snap, availMap);
@@ -2727,10 +2852,13 @@
     const defaultSelect = $("runner-default-harness");
     if (defaultSelect) {
       defaultSelect.replaceChildren();
-      for (const name of KNOWN_HARNESSES) {
+      for (const name of harnessNames) {
         const isEcho = name === "echo";
         const available = availMap.has(name) || (isEcho && isEchoHarnessAvailable(snap, availMap));
-        const label = isEcho && available
+        const supported = DEFAULT_HARNESSES.includes(name);
+        const label = !supported
+          ? `${name} (not supported by this runner yet)`
+          : isEcho && available
           ? `${name} (built-in)`
           : available
             ? `${name} (detected)`
@@ -2739,6 +2867,7 @@
           el("option", {
             value: name,
             text: label,
+            disabled: !supported,
             selected: state.runnerDefaultHarness === name,
           })
         );
@@ -2750,7 +2879,7 @@
     if (allowList) {
       allowList.replaceChildren();
       const allowedSet = new Set(state.runnerAllowedHarnesses);
-      for (const name of KNOWN_HARNESSES) {
+      for (const name of harnessNames) {
         const isDefault = state.runnerDefaultHarness === name;
         const checked = isDefault || allowedSet.has(name);
         const disabled = state.busy || Boolean(runner?.running) || isDefault;
@@ -2961,6 +3090,16 @@
     return btn;
   }
 
+  /** A path whose folder part may shorten while the file name always stays readable. */
+  function pathValue(path) {
+    const text = String(path || "");
+    const cut = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")) + 1;
+    return el("span", { class: "path-value", title: text }, [
+      el("span", { class: "path-dir", text: text.slice(0, cut) }),
+      el("span", { class: "path-base", text: text.slice(cut) }),
+    ]);
+  }
+
   function renderRuntimeLogPanel(kind) {
     const prefix = kind === "runner" ? "rt-runner-log" : "rt-server-log";
     const pathEl = $(`${prefix}-path`);
@@ -2989,7 +3128,7 @@
       metaEl.className = "chip chip-danger";
       emptyEl.classList.add("hidden");
       preEl.classList.remove("hidden");
-      preEl.textContent = `Could not load ${kind}.log: ${err}`;
+      preEl.textContent = `Could not load ${kind}.log: ${errorText(err)}`;
       if (copyBtn) copyBtn.disabled = true;
       if (revealBtn) revealBtn.disabled = !log?.path;
       return;
@@ -3007,8 +3146,7 @@
       return;
     }
 
-    pathEl.textContent = log.path || `${kind}.log`;
-    pathEl.title = log.path || "";
+    pathEl.replaceChildren(pathValue(log.path || `${kind}.log`));
     if (revealBtn) revealBtn.disabled = !log.path || !log.exists;
 
     if (!log.exists || !log.content) {
@@ -3028,6 +3166,9 @@
     emptyEl.classList.add("hidden");
     preEl.classList.remove("hidden");
     preEl.textContent = log.content;
+    requestAnimationFrame(() => {
+      preEl.scrollTop = state.runtimeLogScroll[kind] ?? preEl.scrollHeight;
+    });
     if (copyBtn) copyBtn.disabled = false;
   }
 
@@ -3307,17 +3448,13 @@
               el("div", { class: "runtime-kv-label", text: "Binary" }),
               el("div", {
                 class: "runtime-kv-val",
-                title: p.binary_path || "",
-                text: p.binary_path || "Not found",
-              }),
+              }, [p.binary_path ? pathValue(p.binary_path) : "Not found"]),
             ]),
             el("div", { class: "runtime-kv runtime-kv-wide" }, [
               el("div", { class: "runtime-kv-label", text: "Lock File" }),
               el("div", {
                 class: "runtime-kv-val",
-                title: p.lock_path || "",
-                text: p.lock_path || "—",
-              }),
+              }, [p.lock_path ? pathValue(p.lock_path) : "—"]),
             ])
           );
 
@@ -3377,9 +3514,7 @@
               el("td", {}, [
                 el("div", {
                   class: "runtime-cell-path",
-                  title: entry.path || "",
-                  text: entry.path || "—",
-                }),
+                }, [entry.path ? pathValue(entry.path) : "—"]),
               ]),
               el("td", {
                 class: "runtime-col-num",
@@ -3854,7 +3989,7 @@
         state.embeddingDirty = true;
         renderSearchView(state.snapshot);
       } catch (err) {
-        setToast("danger", `Could not select key file: ${err}`);
+        setToast("danger", `Could not select key file: ${errorText(err)}`);
       }
     });
     $("embedding-clear-key-btn").addEventListener("click", () => {
@@ -3868,6 +4003,7 @@
       $("embedding-dirty-chip").classList.remove("hidden");
     });
     $("embedding-apply-btn").addEventListener("click", async () => {
+      const wasRunning = Boolean(state.snapshot?.status?.running);
       const provider = state.embeddingMode === "zero" ? "zero" : state.embeddingProvider;
       const model =
         provider === "zero" ? null : state.embeddingModel.trim() || null;
@@ -3896,21 +4032,29 @@
           }),
         { refreshAfter: true }
       );
-      if (res) {
+      // Never keep a typed key in the page, whether or not the save worked.
+      $("embedding-api-key-input").value = "";
+      state.embeddingKeyVisible = false;
+      if (res?.error) {
+        const restored = res.rolled_back ? " Your previous settings were restored." : "";
+        setToast("danger", `Save search settings failed: ${res.error}${restored}`);
+      } else if (res) {
         state.embeddingDirty = false;
-        $("embedding-api-key-input").value = "";
-        state.embeddingKeyVisible = false;
         const envNote = res.imported_env_var ? ` using ${res.imported_env_var}` : "";
-        const msg = res.restarted
-          ? `Saved "${provider}"${envNote} and restarted daemon.`
-          : `Saved "${provider}"${envNote} search settings.`;
-        state.embeddingStatus = { kind: "ok", text: msg };
-        setToast("success", msg);
-      } else {
-        state.embeddingStatus = { kind: "err", text: "Could not save search settings." };
+        const daemonNote = !res.restarted ? "" : wasRunning ? " Daemon restarted." : " Daemon started.";
+        setToast("success", `Search settings saved${envNote}.${daemonNote}`);
       }
       renderSearchView(state.snapshot);
     });
+
+    for (const kind of ["server", "runner"]) {
+      const pre = $(`rt-${kind}-log-pre`);
+      pre?.addEventListener("scroll", () => {
+        if (!pre.clientHeight) return;
+        const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+        state.runtimeLogScroll[kind] = atEnd ? null : pre.scrollTop;
+      });
+    }
 
     // Backups & Health
     $("doctor-btn").addEventListener("click", runDoctorCheck);
@@ -3928,7 +4072,7 @@
         state.pendingRestorePath = archive;
         renderHealthView(state.snapshot);
       } catch (err) {
-        setToast("danger", `Could not open backup picker: ${err}`);
+        setToast("danger", `Could not open backup picker: ${errorText(err)}`);
       }
     });
     $("restore-cancel-btn").addEventListener("click", () => {
@@ -3967,7 +4111,7 @@
         setToast("success", next ? "Launch at login enabled." : "Launch at login disabled.");
         await refresh();
       } catch (err) {
-        setToast("danger", `Could not update login autostart: ${err}`);
+        setToast("danger", `Could not update login autostart: ${errorText(err)}`);
       }
     });
 
@@ -4008,7 +4152,7 @@
         state.remoteTokenFile = file;
         renderSettingsView(state.snapshot);
       } catch (err) {
-        setToast("danger", `Could not select token file: ${err}`);
+        setToast("danger", `Could not select token file: ${errorText(err)}`);
       }
     });
 
@@ -4079,7 +4223,7 @@
           state.updateStatus = { kind: "ok", text: "Up to date" };
         }
       } catch (err) {
-        state.updateStatus = { kind: "err", text: `Check failed: ${err}` };
+        state.updateStatus = { kind: "err", text: `Check failed: ${errorText(err)}` };
       } finally {
         btn.disabled = false;
         renderSettingsView(state.snapshot);
@@ -4109,7 +4253,7 @@
         $("wizard-custom-folder").value = picked;
         renderWizard(state.snapshot);
       } catch (err) {
-        setToast("danger", `Could not open folder picker: ${err}`);
+        setToast("danger", `Could not open folder picker: ${errorText(err)}`);
       }
     });
     $("wizard-custom-folder").addEventListener("input", (e) => {
@@ -4194,7 +4338,7 @@
         $("add-ws-custom-dir").value = picked;
         renderAddWorkspaceModal(state.snapshot);
       } catch (err) {
-        setToast("danger", `Could not open folder picker: ${err}`);
+        setToast("danger", `Could not open folder picker: ${errorText(err)}`);
       }
     });
     $("add-ws-custom-dir").addEventListener("input", (e) => {

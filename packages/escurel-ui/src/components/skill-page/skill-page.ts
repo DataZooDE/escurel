@@ -3,6 +3,7 @@ import { property } from 'lit/decorators.js';
 import type { SkillPageModel, SkillPageToHost } from '../../shared/skillPage';
 import { formatAge } from '../../shared/time';
 import { lockIcon } from '../shared/icons';
+import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { theme } from '../../theme/theme.css';
 
 /**
@@ -14,10 +15,13 @@ export class EscurelSkillPage extends LitElement {
   static properties = {
     model: { attribute: false },
     error: { type: String },
+    hostCapabilities: { attribute: false },
   };
 
   @property({ attribute: false }) model: SkillPageModel | undefined;
   @property() error: string | undefined;
+  /** Message types the host acts on; anything else is not offered. Absent: the host handles all. */
+  @property({ attribute: false }) hostCapabilities: HostCapabilities | undefined;
 
   static styles = [
     theme,
@@ -142,6 +146,10 @@ export class EscurelSkillPage extends LitElement {
     `,
   ];
 
+  private can(action: SkillPageToHost['type']): boolean {
+    return hostCan(this.hostCapabilities, action);
+  }
+
   private send(message: SkillPageToHost): void {
     this.dispatchEvent(
       new CustomEvent<SkillPageToHost>('escurel-message', {
@@ -165,13 +173,15 @@ export class EscurelSkillPage extends LitElement {
       <span class="kind">Skill</span>
       <div class="title-row">
         <h1>${m.title}</h1>
-        <button
-          class="show-markdown"
-          title="Open the skill's Markdown source"
-          @click=${() => this.send({ type: 'show-raw' })}
-        >
-          Show Markdown
-        </button>
+        ${this.can('show-raw')
+          ? html`<button
+              class="show-markdown"
+              title="Open the skill's Markdown source"
+              @click=${() => this.send({ type: 'show-raw' })}
+            >
+              Show Markdown
+            </button>`
+          : nothing}
       </div>
       <p class="lede">${m.summary ?? m.description}</p>
       ${
@@ -239,7 +249,7 @@ export class EscurelSkillPage extends LitElement {
               <h2>
                 What it can start <span class="muted">actions declared by this skill</span>
               </h2>
-              ${m.actions.length
+              ${m.actions.length && this.can('start-skill')
                 ? html`<div class="actions">
                     ${m.actions.map(
                       (a, i) =>
@@ -255,7 +265,9 @@ export class EscurelSkillPage extends LitElement {
                 : nothing}
               ${(() => {
                 const extras = (m.declaredActions ?? []).filter(
-                  (da) => !m.actions.some((a) => a.label === da.label && a.skill === da.event),
+                  (da) =>
+                    !this.can('start-skill') ||
+                    !m.actions.some((a) => a.label === da.label && a.skill === da.event),
                 );
                 if (!extras.length) return nothing;
                 return html`<ul class="rows">
@@ -286,12 +298,14 @@ export class EscurelSkillPage extends LitElement {
                 ${m.instances.items.map(
                   (i) =>
                     html`<li>
-                      <button
-                        class="link"
-                        @click=${() => this.send({ type: 'open-page', pageId: i.pageId })}
-                      >
-                        ${i.title}
-                      </button>
+                      ${this.can('open-page')
+                        ? html`<button
+                            class="link"
+                            @click=${() => this.send({ type: 'open-page', pageId: i.pageId })}
+                          >
+                            ${i.title}
+                          </button>`
+                        : i.title}
                     </li>`,
                 )}
               </ul>
@@ -307,14 +321,17 @@ export class EscurelSkillPage extends LitElement {
                   (r) =>
                     html`<li>
                       <span class="state ${r.state}">${r.state}</span>
-                      <button
-                        class="link"
-                        @click=${() => this.send({ type: 'open-thread', rootEventId: r.rootEventId })}
-                      >
-                        ${r.title}
-                      </button>
+                      ${this.can('open-thread')
+                        ? html`<button
+                            class="link"
+                            @click=${() =>
+                              this.send({ type: 'open-thread', rootEventId: r.rootEventId })}
+                          >
+                            ${r.title}
+                          </button>`
+                        : r.title}
                       ${
-                        r.runId
+                        r.runId && this.can('open-run')
                           ? html`<button
                               class="link open-run"
                               @click=${() => this.send({ type: 'open-run', runId: r.runId! })}

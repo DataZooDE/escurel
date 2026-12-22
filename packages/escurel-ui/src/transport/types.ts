@@ -1,3 +1,4 @@
+import { toRpcError } from './errors';
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
@@ -518,7 +519,8 @@ export function unwrapMcpToolResult<T>(raw: unknown): T {
         (c): c is { type: string; text: string } =>
           typeof c === 'object' && c !== null && 'text' in c && typeof c.text === 'string',
       );
-      throw new Error(firstText?.text ?? 'MCP tool call failed');
+      const detail = obj.structuredContent as { code?: unknown } | undefined;
+      throw toRpcError({ message: firstText?.text, code: detail?.code }, 'MCP tool call failed');
     }
     if ('structuredContent' in obj && obj.structuredContent !== undefined) {
       return obj.structuredContent as T;

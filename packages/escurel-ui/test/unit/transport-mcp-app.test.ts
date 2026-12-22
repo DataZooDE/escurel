@@ -76,12 +76,12 @@ describe('McpAppTransport (SEP-1865)', () => {
       arguments: { page_id: 'instances/vendor/nordic-freight' },
     });
     expect(onResult).toHaveBeenCalledWith({
-      structuredContent: DATAZOO_PAGES['instances/vendor/nordic-freight'],
+      data: DATAZOO_PAGES['instances/vendor/nordic-freight'],
     });
     transport.dispose();
   });
 
-  it('sends tools/call JSON-RPC requests and ui/size-change notifications', async () => {
+  it('sends tools/call JSON-RPC requests and ui/notifications/size-changed notifications', async () => {
     const { selfWindow, sent } = createMockParentWindow();
     const transport = new McpAppTransport({ targetWindow: selfWindow });
 
@@ -100,7 +100,7 @@ describe('McpAppTransport (SEP-1865)', () => {
     transport.notifySizeChange(960, 720);
     expect(sent[1]).toEqual({
       jsonrpc: '2.0',
-      method: 'ui/size-change',
+      method: 'ui/notifications/size-changed',
       params: { width: 960, height: 720 },
     });
     transport.dispose();

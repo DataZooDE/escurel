@@ -1,3 +1,4 @@
+import { toRpcError } from './errors';
 import type {
   AppendMessageRequest,
   AppendMessageResponse,
@@ -56,7 +57,6 @@ import {
 } from './types';
 import type { ControlResult } from '../shared/controlResult';
 import type { SendOutcome } from '../shared/controlWait';
-
 export interface VsCodeMessenger {
   postMessage(message: unknown): void;
 }
@@ -75,7 +75,7 @@ interface TransportResponseMsg {
   type: 'escurel-transport-response';
   requestId: string;
   result?: unknown;
-  error?: { code?: number; message?: string };
+  error?: { code?: number | string; message?: string; data?: { code?: string } };
 }
 
 /**
@@ -93,7 +93,7 @@ export class VsCodeTransport implements EscurelTransport {
     if (!call) return;
     this.pending.delete(data.requestId);
     if (data.error) {
-      call.reject(new Error(data.error.message ?? 'VS Code transport error'));
+      call.reject(toRpcError(data.error, 'VS Code transport error'));
     } else {
       call.resolve(data.result);
     }

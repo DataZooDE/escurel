@@ -11,6 +11,8 @@ const api = vscodeApi();
 if (api) {
   const el = (document.querySelector('escurel-page-as-ui') ??
     document.body.appendChild(document.createElement('escurel-page-as-ui'))) as EscurelPageAsUi;
+  // The file system provider stores an instance save as the person's draft, whatever the skill's gate.
+  el.savesAreDrafts = true;
   el.addEventListener('escurel-message', (e) =>
     api.postMessage((e as CustomEvent<WebviewToHost>).detail),
   );

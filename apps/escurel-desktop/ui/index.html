@@ -330,7 +330,6 @@
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
             <span class="nav-label">Settings</span>
-            <span class="nav-kbd" aria-hidden="true">,</span>
           </button>
           <button
             type="button"
@@ -734,7 +733,7 @@
               >
                 <div class="mode-card-top">
                   <span class="mode-card-title">Offline Keyword Search</span>
-                  <span class="chip">zero</span>
+                  <span class="chip">keyword only</span>
                 </div>
                 <p class="mode-card-desc">
                   Fast local BM25 ranking inside DuckDB. Requires no API keys and keeps all text on
@@ -763,7 +762,7 @@
             <div id="hybrid-config-panel" class="panel-card hidden">
               <div class="panel-card-header">
                 <h3 class="panel-title">Embedding Provider</h3>
-                <span id="embedding-current-chip" class="chip">zero</span>
+                <span id="embedding-current-chip" class="chip">keyword only</span>
               </div>
 
               <div class="field">
@@ -1057,6 +1056,7 @@
                     <div class="field">
                       <label>Allowed harnesses</label>
                       <div id="runner-allowed-list" class="runner-allow-list"></div>
+                      <p id="runner-config-locked-hint" class="field-hint hidden">Stop the runner to change these.</p>
                     </div>
                   </div>
 

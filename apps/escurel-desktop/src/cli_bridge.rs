@@ -128,6 +128,32 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// A failed MCP call. `code` is the server's machine-readable reason, such as
+/// `transcript_absent`, when it sent one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpCallError {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl From<String> for McpCallError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl fmt::Display for McpCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpCallError {}
+
 /// Running state of the local `escurel-server` daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1441,6 +1467,14 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 /// Supported API-key embedding providers whose secrets can be stored under OS app data.
 pub const API_KEY_PROVIDERS: &[&str] = &["gemini", "openai", "openrouter"];
 
+/// Where [`save_provider_api_key_file`] stores the key for `provider`.
+#[must_use]
+pub fn provider_api_key_path(data_dir: &Path, provider: &str) -> PathBuf {
+    data_dir
+        .join("secrets")
+        .join(format!("{}.key", provider.trim().to_ascii_lowercase()))
+}
+
 /// Atomically save a provider API key to `<data_dir>/secrets/<provider>.key` (0600 on Unix).
 ///
 /// Refuses invalid providers, empty secrets, and any path overlapping a workspace sync folder.
@@ -1463,7 +1497,7 @@ pub fn save_provider_api_key_file(
     }
 
     let secrets_dir = data_dir.join("secrets");
-    let target_path = secrets_dir.join(format!("{normalized_provider}.key"));
+    let target_path = provider_api_key_path(data_dir, provider);
     for sync_dir in sync_dirs {
         if paths_overlap(data_dir, sync_dir)
             || paths_overlap(&secrets_dir, sync_dir)
@@ -1756,6 +1790,83 @@ pub fn resolve_workspace_folder_for(
         .map(|raw| expand_tilde_for(raw, os, env))
 }
 
+/// Longest CLI failure message shown in the UI, in characters.
+pub const CLI_FAILURE_MAX_CHARS: usize = 300;
+
+fn json_error_text(value: &Value) -> Option<String> {
+    let err = value.get("error")?;
+    err.as_str()
+        .or_else(|| err.get("message").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+fn decode_cli_error(text: &str) -> Option<String> {
+    let parse = |s: &str| {
+        serde_json::from_str::<Value>(s)
+            .ok()
+            .and_then(|v| json_error_text(&v))
+    };
+    parse(text)
+        .or_else(|| text.find("\n{").and_then(|i| parse(&text[i + 1..])))
+        .or_else(|| text.lines().rev().find_map(parse))
+}
+
+/// The message of a JSON log line, or the line itself.
+fn log_line_text(line: &str) -> String {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| {
+            ["/msg", "/message", "/fields/message", "/error"]
+                .iter()
+                .find_map(|p| v.pointer(p).and_then(Value::as_str).map(str::to_owned))
+        })
+        .unwrap_or_else(|| line.to_owned())
+}
+
+/// Turn raw CLI failure output into one short line that is safe to display.
+///
+/// Decodes the CLI's JSON `error` field, removes ANSI escapes, keeps the first
+/// line plus the last reported cause, redacts secrets, and caps the length.
+#[must_use]
+pub fn sanitize_cli_failure(raw: &str) -> String {
+    let plain = strip_ansi_escape_sequences(raw);
+    let decoded = decode_cli_error(plain.trim()).unwrap_or(plain);
+    let text = strip_ansi_escape_sequences(&decoded);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some((headline, rest)) = lines.split_first() else {
+        return "escurel failed without an error message".to_owned();
+    };
+    let cause = rest.iter().enumerate().rev().find_map(|(i, line)| {
+        let lower = line.to_ascii_lowercase();
+        if lower == "caused by:" {
+            rest.get(i + 1).copied()
+        } else if lower.starts_with("error:") || lower.starts_with("caused by:") {
+            Some(*line)
+        } else {
+            None
+        }
+    });
+    let message = match cause {
+        // `escurel up` ends its headline with a colon and appends the log tail.
+        None if headline.ends_with(':') && !rest.is_empty() => {
+            format!("{headline} {}", log_line_text(rest[rest.len() - 1]))
+        }
+        Some(c) if c != *headline => format!("{headline} — {c}"),
+        _ => (*headline).to_owned(),
+    };
+    let message = redact_log_secrets(&message, &[]);
+    if message.chars().count() <= CLI_FAILURE_MAX_CHARS {
+        return message;
+    }
+    let mut capped: String = message.chars().take(CLI_FAILURE_MAX_CHARS - 1).collect();
+    capped.push('…');
+    capped
+}
+
 /// Invoke `escurel` with the given arguments and extra environment variables.
 pub fn run_cli_with_env(
     bin: &Path,
@@ -1781,7 +1892,7 @@ pub fn run_cli_with_env(
         } else {
             format!("exit status {}", output.status)
         };
-        return Err(CliError::new(detail));
+        return Err(CliError::new(sanitize_cli_failure(&detail)));
     }
     Ok(stdout)
 }
@@ -1954,6 +2065,205 @@ pub fn run_embedding_set(
             }
         }
     }
+}
+
+/// Contents of a file before a change, so the change can be undone.
+#[derive(Debug)]
+pub struct FileSnapshot {
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+}
+
+impl FileSnapshot {
+    /// Remember the current contents of `path`; a missing file is remembered as missing.
+    pub fn capture(path: &Path) -> Result<Self, CliError> {
+        let contents = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(CliError::new(format!(
+                    "failed to read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            contents,
+        })
+    }
+
+    /// Put the remembered contents back. An existing file keeps its permissions.
+    pub fn restore(&self) -> std::io::Result<()> {
+        match &self.contents {
+            Some(bytes) => std::fs::write(&self.path, bytes),
+            None => match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+/// An embedding provider change and how to apply it to the daemon.
+#[derive(Debug, Clone, Copy)]
+pub struct EmbeddingChange<'a> {
+    pub bin: &'a Path,
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub api_key_file: Option<&'a Path>,
+    pub config_path: &'a Path,
+    pub was_running: bool,
+    pub restart_daemon: bool,
+}
+
+/// Save embedding settings and (re)start the daemon with them.
+///
+/// `snapshots` holds files the caller already changed for this save, such as the
+/// API key file. If the daemon does not start with the new settings, those files
+/// and `config.toml` are restored, and a daemon that was running is started again.
+/// That outcome is reported as `{saved: false, rolled_back, error}`.
+pub fn apply_embedding_change(
+    change: &EmbeddingChange<'_>,
+    mut snapshots: Vec<FileSnapshot>,
+) -> Result<Value, CliError> {
+    let restore_all = |snapshots: &[FileSnapshot]| {
+        snapshots
+            .iter()
+            .filter_map(|s| s.restore().err())
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let config = FileSnapshot::capture(change.config_path);
+    let saved = config.and_then(|config| {
+        snapshots.push(config);
+        run_embedding_set(
+            change.bin,
+            change.provider,
+            change.model,
+            change.api_key_file,
+        )
+    });
+    let mut res = match saved {
+        Ok(res) if res.is_object() => res,
+        Ok(_) => serde_json::json!({}),
+        Err(err) => {
+            restore_all(&snapshots);
+            return Err(err);
+        }
+    };
+
+    let mut stopped = false;
+    let started = if change.restart_daemon {
+        let down = if change.was_running {
+            run_down(change.bin)
+                .map(|_| stopped = true)
+                .map_err(|e| format!("Could not stop the daemon: {}", e.message))
+        } else {
+            Ok(())
+        };
+        down.and_then(|()| {
+            run_up(change.bin)
+                .map(|_| ())
+                .map_err(|e| format!("The daemon did not start: {}", e.message))
+        })
+    } else {
+        Ok(())
+    };
+
+    match started {
+        Ok(()) => {
+            res["saved"] = Value::Bool(true);
+            res["restarted"] = Value::Bool(change.restart_daemon);
+            res["rolled_back"] = Value::Bool(false);
+            res["daemon_running"] = Value::Bool(change.restart_daemon || change.was_running);
+        }
+        Err(mut error) => {
+            let failures = restore_all(&snapshots);
+            if !failures.is_empty() {
+                error.push_str(&format!(
+                    " Restoring the previous settings failed: {}",
+                    failures.join("; ")
+                ));
+            }
+            let mut daemon_running = change.was_running;
+            if stopped && let Err(e) = run_up(change.bin) {
+                daemon_running = false;
+                error.push_str(&format!(" The daemon is stopped: {}", e.message));
+            }
+            res["saved"] = Value::Bool(!failures.is_empty());
+            res["restarted"] = Value::Bool(false);
+            res["rolled_back"] = Value::Bool(failures.is_empty());
+            res["daemon_running"] = Value::Bool(daemon_running);
+            res["error"] = Value::String(error);
+        }
+    }
+    Ok(res)
+}
+
+/// Check that a path from the WebView is inside one of `roots` and return the
+/// closest existing path. Symlinks and `..` cannot be used to leave a root.
+pub fn resolve_openable_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let denied = || {
+        format!(
+            "{} is outside the Escurel data and workspace folders",
+            path.display()
+        )
+    };
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(denied());
+    }
+    let existing = nearest_existing_path(path)
+        .ok_or_else(|| format!("path does not exist: {}", path.display()))?;
+    let real = existing
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", existing.display()))?;
+    let allowed = roots
+        .iter()
+        .filter(|root| root.is_absolute())
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| root.parent().is_some() && real.starts_with(&root));
+    if allowed { Ok(existing) } else { Err(denied()) }
+}
+
+/// Like [`resolve_openable_path`], but `path` itself must be an existing folder.
+pub fn resolve_openable_folder(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let resolved = resolve_openable_path(path, roots)?;
+    if resolved == path && resolved.is_dir() {
+        Ok(resolved)
+    } else {
+        Err(format!("not a folder: {}", path.display()))
+    }
+}
+
+/// Folders and files the WebView may reveal: app data, config, and workspaces.
+#[must_use]
+pub fn openable_roots(
+    data_dir: Option<&Path>,
+    status: Option<&DaemonStatus>,
+    os: TargetOs,
+    env: &dyn EnvLookup,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = data_dir.map(Path::to_path_buf).into_iter().collect();
+    roots.extend(default_escurel_root_for(os, env));
+    if let Some(st) = status {
+        let paths = [st.data_dir.as_deref(), st.config_path.as_deref()]
+            .into_iter()
+            .chain(st.workspaces.iter().map(|ws| ws.sync_path.as_deref()));
+        roots.extend(
+            paths
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| expand_tilde_for(raw, os, env)),
+        );
+    }
+    roots
 }
 
 /// Invoke `escurel restore <archive> [--force]` (optionally scoped to a workspace).
@@ -2407,7 +2717,7 @@ fn send_loopback_mcp_post(
     path: &str,
     token: Option<&str>,
     req_body: &str,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     let redact = |s: &str| match token {
         Some(t) => redact_token(s, t),
         None => s.to_owned(),
@@ -2506,7 +2816,7 @@ fn parse_mcp_http_response(
     content_type: &str,
     body_text: &str,
     token: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     let redact = |s: &str| match token {
         Some(t) => redact_token(s, t),
         None => s.to_owned(),
@@ -2519,7 +2829,7 @@ fn parse_mcp_http_response(
         } else {
             format!("MCP HTTP {status_code}: {snippet}")
         };
-        return Err(redact(&msg));
+        return Err(redact(&msg).into());
     }
 
     let envelope = if content_type
@@ -2543,13 +2853,19 @@ fn parse_mcp_http_response(
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("unknown MCP error");
-        return Err(redact(&format!("MCP error{code}: {message}")));
+        return Err(McpCallError {
+            message: redact(&format!("MCP error{code}: {message}")),
+            code: err_val
+                .pointer("/data/code")
+                .and_then(Value::as_str)
+                .map(redact),
+        });
     }
 
     envelope
         .get("result")
         .cloned()
-        .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned())
+        .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned().into())
 }
 
 fn curl_escape_config_value(value: &str) -> String {
@@ -2586,7 +2902,7 @@ fn send_https_mcp_post(
     full_url: &str,
     token: Option<&str>,
     req_body: &str,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     use std::process::Stdio;
     let redact = |s: &str| match token {
         Some(t) => redact_token(s, t),
@@ -2638,7 +2954,7 @@ fn send_https_mcp_post(
         } else {
             format!("remote gateway request failed: {detail}")
         };
-        return Err(redact(&msg));
+        return Err(redact(&msg).into());
     }
 
     let stdout = String::from_utf8(output.stdout)
@@ -2664,10 +2980,10 @@ pub fn call_local_mcp(
     workspace: Option<&str>,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     let trimmed_method = method.trim();
     if trimmed_method.is_empty() || trimmed_method.chars().any(char::is_control) {
-        return Err("invalid MCP method".to_owned());
+        return Err("invalid MCP method".to_owned().into());
     }
 
     let path = match workspace {
@@ -2689,7 +3005,7 @@ pub fn call_local_mcp(
         .map_err(|_| "local daemon bearer token is missing or unreadable".to_owned())?;
     let token = raw_token.trim();
     if token.is_empty() {
-        return Err("local daemon bearer token is empty".to_owned());
+        return Err("local daemon bearer token is empty".to_owned().into());
     }
 
     let rpc_req = serde_json::json!({
@@ -2728,10 +3044,10 @@ pub fn call_remote_mcp(
     workspace_override: Option<&str>,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     let trimmed_method = method.trim();
     if trimmed_method.is_empty() || trimmed_method.chars().any(char::is_control) {
-        return Err("invalid MCP method".to_owned());
+        return Err("invalid MCP method".to_owned().into());
     }
 
     let validated_base = validate_remote_gateway_url(&profile.url)?;
@@ -2753,7 +3069,9 @@ pub fn call_remote_mcp(
             .map_err(|_| "remote gateway bearer token file is missing or unreadable".to_owned())?;
         let trimmed = raw.trim().to_owned();
         if trimmed.is_empty() {
-            return Err("remote gateway bearer token file is empty".to_owned());
+            return Err("remote gateway bearer token file is empty"
+                .to_owned()
+                .into());
         }
         Some(trimmed)
     } else {
@@ -2791,7 +3109,7 @@ pub fn call_mcp_for_target(
     workspace: Option<&str>,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, McpCallError> {
     match target {
         GatewayTarget::Local => {
             call_local_mcp(data_dir, local_token_override, workspace, method, params)
@@ -5552,7 +5870,7 @@ echo "{\"args\":\"$*\"}"
             )
             .expect_err("expected non-loopback URL to be rejected");
             assert!(
-                !err.contains("super-secret-token-xyz"),
+                !err.message.contains("super-secret-token-xyz"),
                 "error leaked bearer token: {err}"
             );
         }
@@ -5675,9 +5993,9 @@ echo "{\"args\":\"$*\"}"
         )
         .expect_err("expected json-rpc error");
         handle.join().unwrap();
-        assert!(err.contains("-32001"), "missing error code: {err}");
+        assert!(err.message.contains("-32001"), "missing error code: {err}");
         assert!(
-            !err.contains(token),
+            !err.message.contains(token),
             "token leaked in json-rpc error: {err}"
         );
 
@@ -5700,8 +6018,11 @@ echo "{\"args\":\"$*\"}"
         )
         .expect_err("expected http 401 error");
         handle2.join().unwrap();
-        assert!(err2.contains("401"), "missing status code: {err2}");
-        assert!(!err2.contains(token), "token leaked in http error: {err2}");
+        assert!(err2.message.contains("401"), "missing status code: {err2}");
+        assert!(
+            !err2.message.contains(token),
+            "token leaked in http error: {err2}"
+        );
     }
 
     // --- Phase 2B: Remote gateways & unified MCP routing (RED tests) ---
@@ -5910,8 +6231,11 @@ echo "{\"args\":\"$*\"}"
         let err = call_mcp_for_target(&data_dir, None, &err_target, None, "tools/list", None)
             .expect_err("expected 403 error");
         handle3.join().unwrap();
-        assert!(err.contains("403"));
-        assert!(!err.contains(token), "token leaked in remote error: {err}");
+        assert!(err.message.contains("403"));
+        assert!(
+            !err.message.contains(token),
+            "token leaked in remote error: {err}"
+        );
     }
 
     #[test]
@@ -6515,7 +6839,8 @@ echo "{\"args\":\"$*\"}"
             Some(helper.clone())
         );
         assert_eq!(
-            find_server_binary_for(TargetOs::Linux, &env_empty, Some(&macos_dir), |p| p == sibling),
+            find_server_binary_for(TargetOs::Linux, &env_empty, Some(&macos_dir), |p| p
+                == sibling),
             Some(sibling.clone())
         );
         let env_override = |k: &str| {
@@ -6541,9 +6866,11 @@ echo "{\"args\":\"$*\"}"
         }];
         let echo_path = PathBuf::from("/opt/escurel/escurel-echo-harness");
         ensure_echo_harness_detected(&mut detected, None, Some(&echo_path));
-        assert!(detected
-            .iter()
-            .any(|h| h.name == "echo" && h.path == echo_path.to_string_lossy()));
+        assert!(
+            detected
+                .iter()
+                .any(|h| h.name == "echo" && h.path == echo_path.to_string_lossy())
+        );
 
         let mut detected_from_runner = Vec::new();
         let runner = RunnerStatus {
@@ -6552,8 +6879,247 @@ echo "{\"args\":\"$*\"}"
             ..Default::default()
         };
         ensure_echo_harness_detected(&mut detected_from_runner, Some(&runner), None);
-        assert!(detected_from_runner
-            .iter()
-            .any(|h| h.name == "echo" && h.path == "built-in"));
+        assert!(
+            detected_from_runner
+                .iter()
+                .any(|h| h.name == "echo" && h.path == "built-in")
+        );
+    }
+
+    // --- CLI failure text (UI-03) ---
+
+    #[test]
+    fn sanitize_cli_failure_decodes_strips_redacts_and_caps() {
+        let raw = "{\"error\":\"\\u001b[31mserver did not start\\u001b[0m\\nmore log\\nError: provider rejected sk-abcdefghijklmnop\"}";
+        let msg = sanitize_cli_failure(raw);
+        assert_eq!(
+            msg,
+            "server did not start — Error: provider rejected [REDACTED]"
+        );
+
+        let nested = sanitize_cli_failure("noise line\n{\"error\":{\"message\":\"port in use\"}}");
+        assert_eq!(nested, "port in use");
+
+        let long = sanitize_cli_failure(&"é".repeat(5_000));
+        assert_eq!(long.chars().count(), CLI_FAILURE_MAX_CHARS);
+        assert!(long.ends_with('…'));
+
+        assert_eq!(
+            sanitize_cli_failure("boom\nCaused by:\n    0: address in use"),
+            "boom — 0: address in use"
+        );
+        assert_eq!(
+            sanitize_cli_failure(
+                "escurel-server exited prematurely (exit 1):\nstarting\n{\"level\":\"ERROR\",\"msg\":\"unknown model\"}"
+            ),
+            "escurel-server exited prematurely (exit 1): unknown model"
+        );
+        assert!(!sanitize_cli_failure(" \n ").is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_cli_returns_a_sanitized_message() {
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("escurel");
+        write_script(
+            &bin,
+            "#!/bin/sh\nprintf '{\"error\":\"\\\\u001b[31mcannot start\\\\u001b[0m\\\\nlog line\"}' >&2\nexit 1\n",
+        );
+        assert_eq!(run_up(&bin).unwrap_err().message, "cannot start");
+    }
+
+    // --- Embedding save + restart (UI-04, UI-05) ---
+
+    /// A stand-in CLI: `up` refuses to start while config.toml says "bad".
+    #[cfg(unix)]
+    fn embedding_fixture(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let bin = tmp.path().join("escurel");
+        let config = tmp.path().join("config.toml");
+        let calls = tmp.path().join("calls");
+        std::fs::write(&config, "provider = \"zero\"\n").unwrap();
+        write_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\necho \"$1\" >> '{calls}'\ncase \"$1\" in\n  embedding) echo \"provider = \\\"$4\\\" $6\" > '{config}'; echo '{{\"provider\":\"x\"}}';;\n  up) if grep -q bad '{config}'; then echo 'bad model' >&2; exit 1; fi; echo '{{}}';;\n  *) echo '{{}}';;\nesac\n",
+                calls = calls.display(),
+                config = config.display()
+            ),
+        );
+        (bin, config, calls)
+    }
+
+    #[cfg(unix)]
+    fn embedding_change<'a>(
+        bin: &'a Path,
+        config: &'a Path,
+        model: &'a str,
+        was_running: bool,
+        restart_daemon: bool,
+    ) -> EmbeddingChange<'a> {
+        EmbeddingChange {
+            bin,
+            provider: "gemini",
+            model: Some(model),
+            api_key_file: None,
+            config_path: config,
+            was_running,
+            restart_daemon,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedding_restart_failure_restores_config_key_and_daemon() {
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (bin, config, calls) = embedding_fixture(&tmp);
+        let key = tmp.path().join("gemini.key");
+        std::fs::write(&key, "old").unwrap();
+        let new_key = tmp.path().join("new.key");
+        let snapshots = vec![
+            FileSnapshot::capture(&key).unwrap(),
+            FileSnapshot::capture(&new_key).unwrap(),
+        ];
+        std::fs::write(&key, "new").unwrap();
+        std::fs::write(&new_key, "new").unwrap();
+
+        let res = apply_embedding_change(
+            &embedding_change(&bin, &config, "bad", true, true),
+            snapshots,
+        )
+        .unwrap();
+        assert_eq!(res["saved"], false);
+        assert_eq!(res["restarted"], false);
+        assert_eq!(res["rolled_back"], true);
+        assert_eq!(res["daemon_running"], true);
+        assert!(res["error"].as_str().unwrap().contains("bad model"));
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "provider = \"zero\"\n"
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "old");
+        assert!(!new_key.exists());
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "embedding\ndown\nup\nup\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedding_save_starts_a_stopped_daemon_without_calling_down() {
+        let _guard = CLI_SCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (bin, config, calls) = embedding_fixture(&tmp);
+        let res = apply_embedding_change(
+            &embedding_change(&bin, &config, "good", false, true),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(res["saved"], true);
+        assert_eq!(res["restarted"], true);
+        assert_eq!(res["rolled_back"], false);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "embedding\nup\n");
+
+        // A daemon that was stopped stays stopped after a failed start.
+        std::fs::write(&calls, "").unwrap();
+        let res = apply_embedding_change(
+            &embedding_change(&bin, &config, "bad", false, true),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(res["rolled_back"], true);
+        assert_eq!(res["daemon_running"], false);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "embedding\nup\n");
+    }
+
+    // --- MCP error codes (UI-11) ---
+
+    #[test]
+    fn mcp_error_keeps_the_structured_code() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no transcript for tok-1","data":{"code":"transcript_absent"}}}"#;
+        let err =
+            parse_mcp_http_response(200, "application/json", body, Some("tok-1")).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("transcript_absent"));
+        assert!(!err.message.contains("tok-1"));
+        assert_eq!(
+            serde_json::to_value(&err).unwrap()["code"],
+            "transcript_absent"
+        );
+    }
+
+    // --- WebView privileges (UI-37) ---
+
+    #[test]
+    fn webview_capabilities_and_csp_are_minimal() {
+        let caps: Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(caps["permissions"], serde_json::json!(["core:default"]));
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+        for directive in [
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}");
+        }
+        assert!(!csp.contains("unsafe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_path_accepts_only_known_roots() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("logs/server.log"), "x").unwrap();
+        std::fs::write(outside.join("run.sh"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let roots = vec![root.clone()];
+
+        let log = root.join("logs/server.log");
+        assert_eq!(resolve_openable_path(&log, &roots).unwrap(), log);
+        // A missing file falls back to the closest folder inside the root.
+        assert_eq!(
+            resolve_openable_path(&root.join("logs/gone.log"), &roots).unwrap(),
+            root.join("logs")
+        );
+        for bad in [
+            outside.join("run.sh"),
+            root.join("../outside/run.sh"),
+            root.join("link/run.sh"),
+            PathBuf::from("relative"),
+            tmp.path().join("nowhere"),
+        ] {
+            assert!(
+                resolve_openable_path(&bad, &roots).is_err(),
+                "{}",
+                bad.display()
+            );
+        }
+        assert!(resolve_openable_path(&log, &[PathBuf::from("/")]).is_err());
+
+        assert!(resolve_openable_folder(&root.join("logs"), &roots).is_ok());
+        assert!(resolve_openable_folder(&log, &roots).is_err());
+        assert!(resolve_openable_folder(&root.join("logs/gone"), &roots).is_err());
     }
 }

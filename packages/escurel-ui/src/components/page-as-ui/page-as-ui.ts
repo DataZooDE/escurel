@@ -9,6 +9,7 @@ import { noThreadNote } from '../../shared/noThreadWording';
 import { statusWord } from '../../shared/runWording';
 import { checkIcon, lockIcon, syncIcon, warnIcon } from '../shared/icons';
 import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
+import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { LitElement, css, html, nothing } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import type { PageModel, StartMode, WebviewToHost } from '../../shared/protocol';
@@ -412,6 +413,7 @@ export class EscurelPageAsUi extends LitElement {
   static properties = {
     model: { attribute: false },
     error: { attribute: false },
+    hostCapabilities: { attribute: false },
     view: { state: true },
   };
 
@@ -421,7 +423,23 @@ export class EscurelPageAsUi extends LitElement {
   @property({ attribute: false }) augmentResult?: { id: string; ok: boolean; message: string };
   /** Hide the internal Page | Markdown toggle when the embedding shell supplies its own toolbar toggle. */
   @property({ type: Boolean }) hideViewToggle = false;
+  /** Message types the host acts on; anything else is not offered. Absent: the host handles all. */
+  @property({ attribute: false }) hostCapabilities?: HostCapabilities;
+  /** The host holds every save as a draft, whatever the skill's review gate says (VS Code). */
+  @property({ type: Boolean }) savesAreDrafts = false;
   @state() private view: 'page' | 'markdown' = 'page';
+
+  private can(action: WebviewToHost['type']): boolean {
+    return hostCan(this.hostCapabilities, action);
+  }
+
+  private saveNote(gate: string): string {
+    const direct = gate === 'auto' && !this.savesAreDrafts;
+    if (!this.can('show-raw')) return 'This view is read-only.';
+    return direct
+      ? 'This form is read-only. Switch to Markdown to edit. Saving applies your change directly.'
+      : 'This form is read-only. Switch to Markdown to edit; a save is held as your draft until you promote it.';
+  }
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -516,7 +534,7 @@ export class EscurelPageAsUi extends LitElement {
         )}
         <span class="spacer"></span>
         ${
-          b.notes.action
+          b.notes.action && this.can('show-raw')
             ? html`<button
                 class="add-note"
                 title="Open the Markdown tab, where your notes live"
@@ -526,7 +544,7 @@ export class EscurelPageAsUi extends LitElement {
               </button>`
             : nothing
         }
-        ${(source.writableColumns ?? []).map(
+        ${(this.can('propose-write-back') ? (source.writableColumns ?? []) : []).map(
           (field) =>
             html`<button
               class="propose"
@@ -543,7 +561,7 @@ export class EscurelPageAsUi extends LitElement {
           ? html`<div class="issue" title=${b.issue.detail}>
               ${b.issue.text}
               ${
-                b.issue.retry
+                b.issue.retry && this.can('refresh')
                   ? html`<button class="retry" @click=${() => this.send({ type: 'refresh' })}>
                       Retry
                     </button>`
@@ -576,7 +594,7 @@ export class EscurelPageAsUi extends LitElement {
     const gate = m.skill.autonomy;
     return html`
       <header>
-        ${this.hideViewToggle
+        ${this.hideViewToggle || !this.can('show-raw')
           ? nothing
           : html`<span class="toggle" role="group" aria-label="View">
               <button
@@ -599,14 +617,16 @@ export class EscurelPageAsUi extends LitElement {
       <h1>${m.title}</h1>
       <div class="subline">
         ${m.lastWrittenBy ? html`Last written by ${m.lastWrittenBy}` : nothing}
-        <button
-          class="runs-link show-runs"
-          title="Open Runs, showing only the runs that worked on this record"
-          @click=${() => this.send({ type: 'show-runs' })}
-        >
-          Runs for this record
-        </button>
-        ${m.chat
+        ${this.can('show-runs')
+          ? html`<button
+              class="runs-link show-runs"
+              title="Open Runs, showing only the runs that worked on this record"
+              @click=${() => this.send({ type: 'show-runs' })}
+            >
+              Runs for this record
+            </button>`
+          : nothing}
+        ${m.chat && this.can('ask-about-record')
           ? html`<button
               class="runs-link ask-record"
               title="Open Chat about this record: it is the context of every question"
@@ -622,13 +642,15 @@ export class EscurelPageAsUi extends LitElement {
       </details>
       <div class="skill-row">
         skill
-        <button
-          class="skill-link"
-          title="View skill"
-          @click=${() => this.send({ type: 'view-skill', skill: m.skill.id })}
-        >
-          ${m.skill.id}
-        </button>
+        ${this.can('view-skill')
+          ? html`<button
+              class="skill-link"
+              title="View skill"
+              @click=${() => this.send({ type: 'view-skill', skill: m.skill.id })}
+            >
+              ${m.skill.id}
+            </button>`
+          : m.skill.id}
         ${(m.skill.summary ?? m.skill.description)?.trim()
           ? ` — ${(m.skill.summary ?? m.skill.description).trim()}`
           : nothing}
@@ -642,7 +664,7 @@ export class EscurelPageAsUi extends LitElement {
           : nothing
       }
       ${
-        m.viewer
+        m.viewer && this.can('view-skill')
           ? html`<div class="viewer">
               ${m.report ? 'Figures from' : 'Chart:'}
               <button
@@ -656,7 +678,7 @@ export class EscurelPageAsUi extends LitElement {
           : nothing
       }
       ${
-        m.thread
+        m.thread && this.can('open-thread') && this.can('open-run')
           ? html`<div class="thread-strip">
               <span>Thread</span>
               <button
@@ -698,7 +720,7 @@ export class EscurelPageAsUi extends LitElement {
                 ${
                   m.editable
                     ? 'Editing a field updates your live draft.'
-                    : 'This form is read-only. Switch to Markdown to edit; a save is held as your draft until you promote it.'
+                    : this.saveNote(gate)
                 }
               </p>`
         }
@@ -706,7 +728,7 @@ export class EscurelPageAsUi extends LitElement {
 
       ${m.report ? this.reportSection(m.report) : nothing}
       ${
-        m.augment
+        m.augment && this.can('augment-action')
           ? html`<escurel-augment
               .view=${m.augment}
               .result=${this.augmentResult}
@@ -746,7 +768,7 @@ export class EscurelPageAsUi extends LitElement {
       </section>
 
       ${
-        m.actions.length
+        m.actions.length && this.can('start-skill')
           ? html`<section>
               <h2>Follow-ups <span class="muted">declared by skill ${m.skill.id}</span></h2>
               <div class="actions">

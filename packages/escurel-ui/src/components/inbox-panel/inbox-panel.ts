@@ -1,14 +1,23 @@
 import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { theme } from '../../theme/theme.css';
-import type { Event as EscurelEvent, InboxDiagnostics, Runtime } from '../../shared/types';
+import type { Event as EscurelEvent, EventsPage, InboxDiagnostics, Runtime } from '../../shared/types';
 import {
   buildManualTriggerEvent,
   summarizeOnlineRuntimes,
   type EscurelTransport,
 } from '../../transport/types';
 import { formatDateTime } from '../../shared/time';
+import { describeRunEvent, hasRawBody } from '../../shared/runEventText';
+import { readableSummary } from '../../shared/trace';
+import { errorText } from '../../transport/errors';
 import type { OpenRunEventDetail } from '../shared/trigger-dialog';
+
+interface PagedRows {
+  events: EscurelEvent[];
+  cursor?: string;
+  hasMore: boolean;
+}
 
 /**
  * Shared host-agnostic Inbox & Events panel.
@@ -19,15 +28,13 @@ export class EscurelInboxPanel extends LitElement {
   @property({ attribute: false }) transport?: EscurelTransport;
 
   @state() private tab: 'inbox' | 'log' = 'inbox';
-  @state() private inboxEvents: EscurelEvent[] = [];
+  @state() private inbox: PagedRows = { events: [], hasMore: false };
   @state() private diagnostics?: InboxDiagnostics;
-  @state() private inboxCursor?: string;
-  @state() private inboxHasMore = false;
 
-  @state() private logEvents: EscurelEvent[] = [];
+  @state() private log: PagedRows = { events: [], hasMore: false };
   @state() private logLabelFilter = 'escurel:run';
-  @state() private logCursor?: string;
-  @state() private logHasMore = false;
+  /** The filter the shown log rows were read with. */
+  private logLabel = '';
 
   @state() private runtimes: Runtime[] = [];
   @state() private loading = false;
@@ -302,6 +309,25 @@ export class EscurelInboxPanel extends LitElement {
         gap: 8px;
       }
 
+      .rows {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .event-raw > summary {
+        cursor: pointer;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+      }
+
+      .event-raw > pre {
+        margin: 6px 0 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 0.85em;
+      }
+
       .empty-state {
         padding: 28px 16px;
         text-align: center;
@@ -383,43 +409,96 @@ export class EscurelInboxPanel extends LitElement {
     }
   }
 
+  /**
+   * Reads one list. `append` adds the next page; otherwise it reads again as many rows as are on
+   * screen, so a live refresh never drops the pages a reader has loaded.
+   */
+  private async loadRows(
+    list: PagedRows,
+    append: boolean,
+    fetchPage: (cursor: string | undefined) => Promise<EventsPage>,
+  ): Promise<PagedRows> {
+    let page = await fetchPage(append ? list.cursor : undefined);
+    const rows = new Map((append ? list.events : []).map((e) => [e.event_id, e]));
+    const add = (p: EventsPage): void => (p.events ?? []).forEach((e) => rows.set(e.event_id, e));
+    add(page);
+    while (!append && rows.size < list.events.length && page.has_more && page.next_cursor) {
+      page = await fetchPage(page.next_cursor);
+      add(page);
+    }
+    return {
+      events: [...rows.values()],
+      ...(page.next_cursor ? { cursor: page.next_cursor } : {}),
+      hasMore: Boolean(page.has_more && page.next_cursor),
+    };
+  }
+
   private async loadInbox(append: boolean): Promise<void> {
     if (!this.transport?.listInbox) return;
-    const res = await this.transport.listInbox({
-      include_diagnostics: true,
-      limit: 50,
-      ...(append && this.inboxCursor ? { cursor: this.inboxCursor } : {}),
+    let diagnostics = append ? this.diagnostics : undefined;
+    this.inbox = await this.loadRows(this.inbox, append, async (cursor) => {
+      const res = await this.transport!.listInbox!({
+        include_diagnostics: true,
+        limit: 50,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (res.diagnostics)
+        diagnostics = {
+          ...res.diagnostics,
+          events: { ...diagnostics?.events, ...res.diagnostics.events },
+        };
+      return res;
     });
-    this.inboxEvents = append ? [...this.inboxEvents, ...(res.events ?? [])] : (res.events ?? []);
-    this.diagnostics = append ? (res.diagnostics ?? this.diagnostics) : res.diagnostics;
-    this.inboxCursor = res.next_cursor;
-    this.inboxHasMore = Boolean(res.has_more && res.next_cursor);
+    this.diagnostics = diagnostics;
   }
 
   private async loadEventLog(append: boolean): Promise<void> {
     if (!this.transport?.listEvents) return;
     const label = this.logLabelFilter.trim() || 'escurel:run';
-    const res = await this.transport.listEvents({
-      label_skill: label,
-      newest_first: true,
-      include_system: true,
-      limit: 50,
-      ...(append && this.logCursor ? { cursor: this.logCursor } : {}),
-    });
-    this.logEvents = append ? [...this.logEvents, ...(res.events ?? [])] : (res.events ?? []);
-    this.logCursor = res.next_cursor;
-    this.logHasMore = Boolean(res.has_more && res.next_cursor);
+    const shown = label === this.logLabel ? this.log : { events: [], hasMore: false };
+    const next = await this.loadRows(shown, append, (cursor) =>
+      this.transport!.listEvents!({
+        label_skill: label,
+        newest_first: true,
+        include_system: true,
+        limit: 50,
+        ...(cursor ? { cursor } : {}),
+      }),
+    );
+    this.logLabel = label;
+    this.log = next;
+  }
+
+  /** Runs a load a person asked for: a failure is shown, never swallowed. */
+  private async guard(work: () => Promise<void>): Promise<void> {
+    this.errorMessage = '';
+    try {
+      await work();
+    } catch (err) {
+      this.errorMessage = errorText(err);
+    }
   }
 
   private async switchTab(next: 'inbox' | 'log'): Promise<void> {
     this.tab = next;
-    if (next === 'log') {
-      try {
-        await this.loadEventLog(false);
-      } catch (err) {
-        this.errorMessage = err instanceof Error ? err.message : String(err);
-      }
-    }
+    if (next === 'log') await this.guard(() => this.loadEventLog(false));
+  }
+
+  /** The tablist keys (WAI-ARIA tabs): the arrows move between the two tabs, Home/End to the ends. */
+  private onTabKey(event: KeyboardEvent): void {
+    const other = this.tab === 'inbox' ? 'log' : 'inbox';
+    const to = (
+      { ArrowRight: other, ArrowLeft: other, Home: 'inbox', End: 'log' } as Record<
+        string,
+        'inbox' | 'log' | undefined
+      >
+    )[event.key];
+    if (!to) return;
+    event.preventDefault();
+    void this.switchTab(to);
+    void this.updateComplete.then(() =>
+      this.renderRoot.querySelector<HTMLElement>(`#tab-${to}`)?.focus(),
+    );
   }
 
   private async assign(eventId: string): Promise<void> {
@@ -641,6 +720,7 @@ export class EscurelInboxPanel extends LitElement {
 
   private renderEventCard(ev: EscurelEvent, isInbox: boolean) {
     const diag = isInbox ? this.diagnostics?.events?.[ev.event_id] : undefined;
+    const sentence = describeRunEvent(ev);
     const draftValue = this.assignDrafts[ev.event_id] ?? '';
     return html`
       <article class="event-card" data-event-id=${ev.event_id}>
@@ -658,7 +738,13 @@ export class EscurelInboxPanel extends LitElement {
             ? html`<span>target: ${ev.instance_page_id}</span>`
             : html`<span>unassigned</span>`}
         </div>
-        ${ev.body ? html`<p class="event-body">${ev.body}</p>` : nothing}
+        ${sentence ? html`<p class="event-body">${sentence}</p>` : nothing}
+        ${hasRawBody(ev)
+          ? html`<details class="event-raw">
+              <summary>Raw event data</summary>
+              <pre>${readableSummary(ev.body ?? undefined)}</pre>
+            </details>`
+          : nothing}
         ${diag?.reason ? html`<div class="diag-line">Diagnostic: ${diag.reason}</div>` : nothing}
         <div class="event-actions">
           ${ev.instance_page_id
@@ -748,22 +834,28 @@ export class EscurelInboxPanel extends LitElement {
         <button type="button" @click=${() => void this.refresh()}>Refresh</button>
       </header>
 
-      <nav class="tabs" role="tablist" aria-label="Inbox and Event Log tabs">
+      <nav class="tabs" role="tablist" aria-label="Inbox and Event Log tabs" @keydown=${this.onTabKey}>
         <button
           type="button"
           role="tab"
           class="tab-btn"
           data-tab="inbox"
+          id="tab-inbox"
+          aria-controls="events-panel"
+          tabindex=${this.tab === 'inbox' ? '0' : '-1'}
           aria-selected=${this.tab === 'inbox' ? 'true' : 'false'}
           @click=${() => void this.switchTab('inbox')}
         >
-          Inbox (${this.inboxEvents.length})
+          Inbox (${this.inbox.events.length})
         </button>
         <button
           type="button"
           role="tab"
           class="tab-btn"
           data-tab="log"
+          id="tab-log"
+          aria-controls="events-panel"
+          tabindex=${this.tab === 'log' ? '0' : '-1'}
           aria-selected=${this.tab === 'log' ? 'true' : 'false'}
           @click=${() => void this.switchTab('log')}
         >
@@ -796,12 +888,13 @@ export class EscurelInboxPanel extends LitElement {
             </div>`
           : nothing}
 
+        <div id="events-panel" class="rows" role="tabpanel" aria-labelledby=${`tab-${this.tab}`}>
         ${this.tab === 'inbox'
-          ? this.inboxEvents.length
+          ? this.inbox.events.length
             ? html`
-                ${this.inboxEvents.map((ev) => this.renderEventCard(ev, true))}
-                ${this.inboxHasMore
-                  ? html`<button type="button" @click=${() => void this.loadInbox(true)}>
+                ${this.inbox.events.map((ev) => this.renderEventCard(ev, true))}
+                ${this.inbox.hasMore
+                  ? html`<button type="button" @click=${() => void this.guard(() => this.loadInbox(true))}>
                       Load more
                     </button>`
                   : nothing}
@@ -811,7 +904,7 @@ export class EscurelInboxPanel extends LitElement {
               </div>`
           : html`
               <div class="filter-bar">
-                <label for="log-label-filter">Filter by label_skill</label>
+                <label for="log-label-filter">Filter by skill</label>
                 <input
                   id="log-label-filter"
                   type="text"
@@ -825,16 +918,16 @@ export class EscurelInboxPanel extends LitElement {
                 <button
                   type="button"
                   data-action="apply-log-filter"
-                  @click=${() => void this.loadEventLog(false)}
+                  @click=${() => void this.guard(() => this.loadEventLog(false))}
                 >
                   Apply
                 </button>
               </div>
-              ${this.logEvents.length
+              ${this.log.events.length
                 ? html`
-                    ${this.logEvents.map((ev) => this.renderEventCard(ev, false))}
-                    ${this.logHasMore
-                      ? html`<button type="button" @click=${() => void this.loadEventLog(true)}>
+                    ${this.log.events.map((ev) => this.renderEventCard(ev, false))}
+                    ${this.log.hasMore
+                      ? html`<button type="button" @click=${() => void this.guard(() => this.loadEventLog(true))}>
                           Load more
                         </button>`
                       : nothing}
@@ -843,6 +936,7 @@ export class EscurelInboxPanel extends LitElement {
                     No events found for <code>${this.logLabelFilter || 'escurel:run'}</code>.
                   </div>`}
             `}
+        </div>
       </main>
     `;
   }

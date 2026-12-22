@@ -1,17 +1,18 @@
 import '../components/runs-panel/runs-panel';
 import type { EscurelRunsPanel } from '../components/runs-panel/runs-panel';
-import { McpAppTransport } from '../transport/mcp-app';
+import { McpAppTransport, type McpAppToolResult } from '../transport/mcp-app';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
 let mounted: EscurelRunsPanel | undefined;
 let pendingToolInput: Record<string, unknown> | undefined;
+let pendingToolResult: McpAppToolResult | undefined;
 
 function applyToolInput(el: EscurelRunsPanel, params: Record<string, unknown>): void {
   const args = (params.arguments ?? params) as Record<string, unknown>;
   if (typeof args.run_id === 'string' && args.run_id.trim()) {
+    // The panel loads the run itself when this changes.
     el.initialRunId = args.run_id;
-    void el.loadRun(args.run_id);
   }
 }
 
@@ -20,11 +21,19 @@ transport.onToolInput((params) => {
   else pendingToolInput = params;
 });
 
-transport.onToolResult((params) => {
-  if (mounted && typeof params.run_id === 'string' && params.run_id.trim()) {
-    mounted.initialRunId = params.run_id;
-    void mounted.loadRun(params.run_id);
+function applyToolResult(el: EscurelRunsPanel, result: McpAppToolResult): void {
+  if (result.error) {
+    el.reportError(result.error.message);
+    return;
   }
+  const runId = (result.data as { run_id?: unknown } | null)?.run_id;
+  if (typeof runId !== 'string' || !runId.trim() || runId === el.initialRunId) return;
+  el.initialRunId = runId;
+}
+
+transport.onToolResult((result) => {
+  if (mounted) applyToolResult(mounted, result);
+  else pendingToolResult = result;
 });
 
 const ro = new ResizeObserver(() => {
@@ -44,5 +53,9 @@ void (async () => {
   if (pendingToolInput) {
     applyToolInput(el, pendingToolInput);
     pendingToolInput = undefined;
+  }
+  if (pendingToolResult) {
+    applyToolResult(el, pendingToolResult);
+    pendingToolResult = undefined;
   }
 })();

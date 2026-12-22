@@ -3,11 +3,13 @@ import type { EscurelSkillPage } from '../components/skill-page/skill-page';
 import { buildSkillPageModel } from '../shared/skillPage';
 import type { Event as EscurelEvent, Instance, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
-import { unwrapMcpToolResult } from '../transport/types';
+import { errorText } from '../transport/errors';
 
 const root = document.getElementById('app') ?? document.body;
 const transport = new McpAppTransport();
 const el = document.createElement('escurel-skill-page') as EscurelSkillPage;
+// One skill, one card: this app has no page or run view to open a link in.
+el.hostCapabilities = [];
 root.replaceChildren(el);
 
 function eventMatchesSkill(e: EscurelEvent, skillId: string): boolean {
@@ -45,6 +47,7 @@ async function fetchSkillEvents(skillId: string): Promise<EscurelEvent[]> {
 }
 
 function hydrateSkill(skill: Skill, instances: Instance[] = [], events: EscurelEvent[] = []): void {
+  el.error = undefined;
   el.model = buildSkillPageModel(skill, instances, events);
   transport.notifySizeChange(root.scrollWidth, root.scrollHeight);
 
@@ -65,9 +68,13 @@ function hydrateSkill(skill: Skill, instances: Instance[] = [], events: EscurelE
   });
 }
 
-transport.onToolResult((params) => {
-  const data = unwrapMcpToolResult<{ skill?: Skill } | Skill>(params);
-  const skill = 'skill' in data && data.skill ? data.skill : (data as Skill);
+transport.onToolResult((result) => {
+  if (result.error) {
+    el.error = result.error.message;
+    return;
+  }
+  const data = result.data as { skill?: Skill } | Skill | null;
+  const skill = data && 'skill' in data && data.skill ? data.skill : (data as Skill | null);
   if (skill && typeof skill.id === 'string') hydrateSkill(skill);
 });
 
@@ -80,9 +87,10 @@ transport.onToolInput((params) => {
     .then((skills) => {
       const match = skills.find((s) => s.id === skillId);
       if (match) hydrateSkill(match);
+      else el.error = `There is no skill named ${skillId}.`;
     })
     .catch((err) => {
-      el.error = err instanceof Error ? err.message : String(err);
+      el.error = errorText(err);
     });
 });
 

@@ -13,7 +13,12 @@ export interface FormattedBlockChange {
   anchor: string;
   kind: 'insert' | 'delete' | 'replace' | string;
   preview: string;
+  /** The server cut the preview: the full text is only in the proposed Markdown. */
+  truncated: boolean;
 }
+
+/** The gateway's `PREVIEW_CHARS`: a block preview this long was cut there. */
+const PREVIEW_CHARS = 280;
 
 export interface DraftDiffView {
   isNewPage: boolean;
@@ -21,6 +26,8 @@ export interface DraftDiffView {
   frontmatterChanges: FormattedFrontmatterChange[];
   blockChanges: FormattedBlockChange[];
   hasChanges: boolean;
+  /** At least one block preview is shortened. */
+  truncated: boolean;
 }
 
 function formatDiffValue(val: unknown): string {
@@ -60,6 +67,7 @@ export function formatDraftDiff(diff: DiffDraftResponse): DraftDiffView {
     anchor: b.anchor || '(body)',
     kind: b.kind || 'replace',
     preview: b.preview ?? '',
+    truncated: [...(b.preview ?? '')].length >= PREVIEW_CHARS,
   }));
 
   return {
@@ -68,5 +76,6 @@ export function formatDraftDiff(diff: DiffDraftResponse): DraftDiffView {
     frontmatterChanges,
     blockChanges,
     hasChanges: frontmatterChanges.length > 0 || blockChanges.length > 0,
+    truncated: blockChanges.some((b) => b.truncated),
   };
 }

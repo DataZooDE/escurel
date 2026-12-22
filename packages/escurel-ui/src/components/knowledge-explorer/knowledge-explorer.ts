@@ -4,6 +4,7 @@ import { buildPageModel } from '../../shared/page';
 import { formatDraftDiff } from '../../shared/draftDiff';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import type {
+  DetailsWebviewToHost,
   OverviewTile,
   OverviewView,
   PageModel,
@@ -12,6 +13,13 @@ import type {
 } from '../../shared/protocol';
 import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
 import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
+import { errorText } from '../../transport/errors';
+import { fieldText } from '../../shared/fieldText';
+import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
+import { pageFile, pageSlug } from '../../shared/pageId';
+import { formatDateTime } from '../../shared/time';
+import { confirmRow, confirmStyles } from '../shared/confirm';
+import type { NeighbourEdge } from '../../transport/types';
 import { theme } from '../../theme/theme.css';
 import '../overview/overview';
 import '../page-as-ui/page-as-ui';
@@ -41,7 +49,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     initialPageId: { type: String },
     initialSkillId: { type: String },
     initialDraftId: { type: String },
+    hostCapabilities: { attribute: false },
   };
+
+  /**
+   * What the embedding host does for the explorer: `show-runs`, `open-run`, `open-thread`. Each is
+   * sent as an `escurel-<name>` event. Without them those actions are not offered.
+   */
+  @property({ attribute: false }) hostCapabilities: HostCapabilities = [];
 
   @property({ attribute: false }) transport: EscurelTransport | undefined;
   @property({ type: String }) initialPageId: string | undefined;
@@ -84,6 +99,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   static override styles = [
     theme,
+    confirmStyles,
     css`
       :host {
         display: block;
@@ -127,6 +143,20 @@ export class EscurelKnowledgeExplorer extends LitElement {
         display: flex;
         flex-direction: column;
         gap: 14px;
+      }
+      /* The rail scrolls as one: the details must not shrink into a scrolling box of their own. */
+      .pane-context escurel-details {
+        flex: none;
+        height: auto;
+        overflow: visible;
+      }
+      .draft-item .tag {
+        flex-shrink: 0;
+        font-size: 0.72em;
+        padding: 0 6px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+        color: var(--escurel-muted);
       }
       .context-drawer-head {
         display: none;
@@ -260,13 +290,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        flex-wrap: wrap;
         gap: 8px;
         padding: 8px 16px;
         border-bottom: 1px solid var(--escurel-border);
         background: var(--vscode-sideBar-background, #F8FAFC);
       }
       .doc-path {
-        min-width: 0;
+        flex: 1 1 120px;
+        min-width: 120px;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -471,6 +503,65 @@ export class EscurelKnowledgeExplorer extends LitElement {
   ];
 
   private lastTransport: EscurelTransport | undefined;
+  /** Raised by every navigation: an answer that belongs to an earlier one is dropped. */
+  private loadGeneration = 0;
+  private bootstrapGeneration = 0;
+  private searchGeneration = 0;
+  /** The raw Markdown as it was read, to know whether the editor holds unsaved text. */
+  private rawBaseline = '';
+  @state() private deciding = false;
+  @state() private confirmDiscard = false;
+  @state() private diffError = '';
+  @state() private failedSkills: ReadonlySet<string> = new Set();
+  @state() private draftsFailed = false;
+
+  private get hasUnsavedRaw(): boolean {
+    return this.rawMode && this.rawContent !== this.rawBaseline;
+  }
+
+  /** Leaves whatever is on screen: nothing of the old view may show, or be saved, under the new one. */
+  private navigate(view: ActiveView): number {
+    this.activeView = view;
+    this.rawMode = false;
+    this.rawContent = '';
+    this.rawBaseline = '';
+    this.activePage = undefined;
+    this.activePageModel = undefined;
+    this.neighbours = undefined;
+    this.activeDraft = undefined;
+    this.activeDraftDiff = undefined;
+    this.diffError = '';
+    this.confirmDiscard = false;
+    this.errorMessage = '';
+    this.statusMessage = '';
+    return ++this.loadGeneration;
+  }
+
+  /** Shows an error the host reported (an MCP tool result with `isError`). */
+  reportError(message: string): void {
+    this.errorMessage = message;
+  }
+
+  private showPage(page: ExpandResponse, pageId: string): void {
+    const skillId = page.page?.skill ?? pageId.split('/')[1] ?? '';
+    const skill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
+    this.activePage = page;
+    this.activePageModel = buildPageModel(page, skill);
+    this.rawContent = page.content ?? page.body ?? '';
+    this.rawBaseline = this.rawContent;
+  }
+
+  /** A live change on the server: updates the lists and the open page, never text being edited. */
+  async refreshLive(): Promise<void> {
+    if (!this.transport || this.hasUnsavedRaw || this.saving || this.deciding) return;
+    await this.bootstrap({ preserveView: true });
+    const view = this.activeView;
+    if (view.kind !== 'page' || !this.activePage) return;
+    const gen = this.loadGeneration;
+    const page = await this.transport.expand(view.pageId, true, true).catch(() => undefined);
+    if (!page || gen !== this.loadGeneration || this.hasUnsavedRaw || this.saving) return;
+    if (page.content_sha256 !== this.activePage?.content_sha256) this.showPage(page, view.pageId);
+  }
 
   override updated(changed: Map<string | number | symbol, unknown>): void {
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
@@ -482,34 +573,43 @@ export class EscurelKnowledgeExplorer extends LitElement {
   async bootstrap(options: { preserveView?: boolean } = {}): Promise<void> {
     const t = this.transport;
     if (!t) return;
-    this.errorMessage = '';
+    const gen = ++this.bootstrapGeneration;
+    if (!options.preserveView) this.errorMessage = '';
     try {
       const [tools, skills, rtRes] = await Promise.all([
         t.listTools().catch(() => [] as string[]),
         t.listSkills(),
         t.listRuntimes ? t.listRuntimes().catch(() => ({ runtimes: [] })) : Promise.resolve({ runtimes: [] }),
       ]);
+      if (gen !== this.bootstrapGeneration) return;
       this.skills = skills;
       this.runtimes = rtRes.runtimes ?? [];
       this.canListDrafts = tools.includes('list_drafts');
 
+      const failed = new Set<string>();
       const instanceEntries = await Promise.all(
         skills.map(async (s) => {
           try {
             const res = await t.listInstances(s.id);
             return [s.id, res.instances] as const;
           } catch {
+            failed.add(s.id);
             return [s.id, [] as Instance[]] as const;
           }
         }),
       );
+      let draftsFailed = false;
+      const drafts = this.canListDrafts
+        ? await t.listDrafts().catch(() => {
+            draftsFailed = true;
+            return [] as Draft[];
+          })
+        : [];
+      if (gen !== this.bootstrapGeneration) return;
       this.instancesBySkill = Object.fromEntries(instanceEntries);
-
-      if (this.canListDrafts) {
-        this.drafts = await t.listDrafts().catch(() => []);
-      } else {
-        this.drafts = [];
-      }
+      this.failedSkills = failed;
+      this.drafts = drafts;
+      this.draftsFailed = draftsFailed;
 
       this.loaded = true;
 
@@ -550,83 +650,105 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return base.replace(/\.md$/i, '');
   }
 
+  /** The instance a link names: a full page id, or a slug within its skill. */
+  private findInstance(ref: string, skill?: string): Instance | undefined {
+    const lists = skill && this.instancesBySkill[skill] ? [this.instancesBySkill[skill]!] : Object.values(this.instancesBySkill);
+    for (const list of lists) {
+      const hit = list.find((i) => i.page_id === ref || (skill && pageSlug(i.page_id, skill) === ref));
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  private edgeTitle(edge: NeighbourEdge): string {
+    return this.resolvePageTitle(this.findInstance(edge.page_id, edge.skill)?.page_id ?? edge.page_id, edge.title);
+  }
+
+  /** The gateway names an outbound target by its slug, which only `resolve` turns into a page. */
+  private async openEdge(edge: NeighbourEdge): Promise<void> {
+    this.contextOpen = false;
+    if (edge.skill && !edge.page_id.includes('/'))
+      await this.openWikilink(`[[${edge.skill}::${edge.page_id}]]`);
+    else await this.openPage(edge.page_id);
+  }
+
+  private isNewPageDraft(d: Draft): boolean {
+    return !d.base_sha256 && !this.findInstance(d.target_page_id);
+  }
+
   private async onSearchInput(e: Event): Promise<void> {
     const value = (e.target as HTMLInputElement).value;
     this.searchQuery = value;
+    const gen = ++this.searchGeneration;
     const q = value.trim();
     if (!q || !this.transport) {
       this.searchHits = [];
+      this.searching = false;
       return;
     }
     this.searching = true;
     try {
       const res = await this.transport.search(q);
-      this.searchHits = res.hits;
+      if (gen === this.searchGeneration) this.searchHits = res.hits;
     } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      if (gen === this.searchGeneration) this.errorMessage = errorText(err);
     } finally {
-      this.searching = false;
+      if (gen === this.searchGeneration) this.searching = false;
     }
   }
 
   async openPage(pageId: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
-    this.errorMessage = '';
-    this.statusMessage = '';
-    this.activeView = { kind: 'page', pageId };
-    this.rawMode = false;
+    const gen = this.navigate({ kind: 'page', pageId });
     try {
       const [page, neighbours] = await Promise.all([
         t.expand(pageId, true, true),
         t.neighbours(pageId, 'both').catch(() => ({ page_id: pageId, inbound: [], outbound: [] })),
       ]);
-      this.activePage = page;
+      if (gen !== this.loadGeneration) return;
       this.neighbours = neighbours;
-      const skillId = page.page?.skill ?? pageId.split('/')[1] ?? '';
-      const skill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
-      this.activePageModel = buildPageModel(page, skill);
-      this.rawContent = page.content ?? page.body ?? '';
+      this.showPage(page, pageId);
     } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     }
   }
 
   openSkill(skillId: string): void {
-    this.errorMessage = '';
-    this.statusMessage = '';
-    this.activeView = { kind: 'skill', skillId };
-    this.rawMode = false;
-    this.activePage = undefined;
-    this.activePageModel = undefined;
-    this.neighbours = undefined;
+    this.navigate({ kind: 'skill', skillId });
   }
 
   async openDraft(draftId: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
-    this.errorMessage = '';
-    this.statusMessage = '';
-    this.activeView = { kind: 'draft', draftId };
-    this.activeDraftDiff = undefined;
+    const gen = this.navigate({ kind: 'draft', draftId });
+    let diffError = '';
     try {
       const [draft, diff] = await Promise.all([
         t.getDraft(draftId),
-        t.diffDraft ? t.diffDraft(draftId).catch(() => undefined) : Promise.resolve(undefined),
+        t.diffDraft
+          ? t.diffDraft(draftId).catch((err: unknown) => {
+              diffError = errorText(err);
+              return undefined;
+            })
+          : Promise.resolve(undefined),
       ]);
+      if (gen !== this.loadGeneration) return;
       this.activeDraft = draft;
       this.activeDraftDiff = diff;
-      this.neighbours = undefined;
+      this.diffError = diffError;
     } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     }
   }
 
   async openWikilink(wikilink: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
+    const gen = this.loadGeneration;
     try {
       const resolved = await t.resolve(wikilink);
+      if (gen !== this.loadGeneration) return;
       if (resolved.exists && resolved.page?.page_id) {
         await this.openPage(resolved.page.page_id);
       } else {
@@ -641,6 +763,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const t = this.transport;
     const page = this.activePage;
     if (!t || !page?.page?.page_id) return;
+    const gen = this.loadGeneration;
     this.saving = true;
     this.errorMessage = '';
     this.statusMessage = '';
@@ -652,51 +775,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
         page.content_sha256 ?? '',
         skill?.autonomy,
       );
+      if (gen !== this.loadGeneration) return;
       if (res.held_for_review) {
+        this.rawBaseline = this.rawContent;
         this.statusMessage = 'Change held for review as a pending draft.';
       } else {
         const refreshed = await t.expand(page.page.page_id, true, true);
-        this.activePage = refreshed;
-        const skillId = refreshed.page?.skill ?? page.page.skill;
-        const refreshedSkill = this.skills.find((s) => s.id === skillId) ?? fallbackSkill(skillId);
-        this.activePageModel = buildPageModel(refreshed, refreshedSkill);
-        this.rawContent = refreshed.content ?? refreshed.body ?? '';
+        if (gen !== this.loadGeneration) return;
+        this.showPage(refreshed, page.page.page_id);
         this.statusMessage = `Saved${res.new_version ? ` (${res.new_version})` : ''}.`;
       }
     } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     } finally {
       this.saving = false;
     }
   }
 
-  private async approveDraft(draftId: string): Promise<void> {
-    if (!this.transport) return;
+  /** One decision at a time: a second click while the first is on its way does nothing. */
+  private async decideDraft(draft: Draft, decision: 'approve' | 'discard'): Promise<void> {
+    if (!this.transport || this.deciding) return;
+    const gen = this.loadGeneration;
+    const title = draftTitle(draft);
+    this.deciding = true;
+    this.confirmDiscard = false;
+    this.errorMessage = '';
     try {
-      await this.transport.promoteDraft(draftId);
-      this.drafts = this.drafts.filter((d) => d.draft_id !== draftId);
-      this.statusMessage = `Draft ${draftId} approved.`;
-      this.activeDraft = undefined;
-      this.activeDraftDiff = undefined;
-      this.activeView = { kind: 'home' };
+      const res =
+        decision === 'approve'
+          ? await this.transport.promoteDraft(draft.draft_id)
+          : await this.transport.discardDraft(draft.draft_id);
+      if ((res as { ok?: boolean } | undefined)?.ok === false)
+        throw new Error(`The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`);
+      this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
+      if (gen === this.loadGeneration) this.navigate({ kind: 'home' });
+      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
       await this.bootstrap({ preserveView: true });
     } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  private async discardDraft(draftId: string): Promise<void> {
-    if (!this.transport) return;
-    try {
-      await this.transport.discardDraft(draftId);
-      this.drafts = this.drafts.filter((d) => d.draft_id !== draftId);
-      this.statusMessage = `Draft ${draftId} discarded.`;
-      this.activeDraft = undefined;
-      this.activeDraftDiff = undefined;
-      this.activeView = { kind: 'home' };
-      await this.bootstrap({ preserveView: true });
-    } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      this.errorMessage = errorText(err);
+    } finally {
+      this.deciding = false;
     }
   }
 
@@ -728,15 +846,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
       tiles.push({
         id: 'decisions',
         title: 'Pending Drafts',
-        tone: this.drafts.length ? 'attention' : 'ok',
-        headline: this.drafts.length
+        tone: this.drafts.length || this.draftsFailed ? 'attention' : 'ok',
+        headline: this.draftsFailed
+          ? 'Could not load drafts'
+          : this.drafts.length
           ? `${this.drafts.length} waiting for review`
           : 'All caught up',
-        empty: 'No drafts waiting for review.',
+        empty: this.draftsFailed ? 'Refresh to try again.' : 'No drafts waiting for review.',
         items: this.drafts.map((d) => ({
           key: `draft:${d.draft_id}`,
-          label: this.resolvePageTitle(d.target_page_id),
-          detail: d.reason ?? d.target_page_id,
+          label: draftTitle(d),
+          detail: `${this.isNewPageDraft(d) ? 'New page' : 'Update'} · ${d.reason ?? d.target_page_id}`,
           tone: 'attention',
         })),
       });
@@ -753,7 +873,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (!page?.page) return undefined;
     const rows = Object.entries(page.frontmatter ?? {})
       .slice(0, 8)
-      .map(([k, value]) => ({ k, v: String(value ?? '') }));
+      .map(([k, value]) => ({ k, v: fieldText(value) }));
     return {
       rootEventId: 'explorer',
       nodeId: page.page.page_id,
@@ -782,9 +902,44 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.triggerOpen = true;
   }
 
+  /** What a page may offer here: what the explorer does itself, plus what its host does. */
+  private get pageCapabilities(): HostCapabilities {
+    return [
+      'show-raw',
+      'open-wikilink',
+      'open-page',
+      'view-skill',
+      'start-skill',
+      'refresh',
+      ...this.hostCapabilities,
+    ];
+  }
+
+  private askHost(name: string, detail: Record<string, string>): void {
+    if (!hostCan(this.hostCapabilities, name)) return;
+    this.dispatchEvent(
+      new CustomEvent(`escurel-${name}`, { detail, bubbles: true, composed: true }),
+    );
+  }
+
+  private onDetailsMessage(e: CustomEvent<DetailsWebviewToHost>): void {
+    const m = e.detail;
+    if (m.type === 'details-action' && m.message.type === 'open-wikilink')
+      void this.openWikilink(m.message.wikilink);
+  }
+
   private onPageMessage(e: CustomEvent<WebviewToHost>): void {
     const m = e.detail;
-    if (m.type === 'show-raw') {
+    if (m.type === 'show-runs') {
+      const pageId = this.activePage?.page?.page_id;
+      if (pageId) this.askHost('show-runs', { pageId });
+    } else if (m.type === 'open-run') {
+      this.askHost('open-run', { runId: m.runId });
+    } else if (m.type === 'open-thread') {
+      this.askHost('open-thread', { rootEventId: m.rootEventId });
+    } else if (m.type === 'refresh') {
+      if (this.activeView.kind === 'page') void this.openPage(this.activeView.pageId);
+    } else if (m.type === 'show-raw') {
       this.rawMode = true;
     } else if (m.type === 'open-wikilink') {
       void this.openWikilink(m.wikilink);
@@ -792,7 +947,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       const target = (m as { pageId?: string }).pageId;
       if (target) void this.openPage(target);
     } else if (m.type === 'view-skill') {
-      const skillId = this.activePage?.page?.skill;
+      const skillId = m.skill || this.activePage?.page?.skill;
       if (skillId) this.openSkill(skillId);
     } else if (m.type === 'start-skill') {
       const mode = m.mode === 'plan' ? 'plan' : 'run';
@@ -826,7 +981,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           }}
         >
           <span>${expanded ? '▾' : '▸'} ${skill.title ?? skill.id}</span>
-          <span class="count-badge">${items.length}</span>
+          <span class="count-badge">${this.failedSkills.has(skill.id) ? '—' : items.length}</span>
         </button>
         ${expanded
           ? html`
@@ -868,8 +1023,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           <button
             class="home-btn"
             @click=${() => {
-              this.activeView = { kind: 'home' };
-              this.rawMode = false;
+              this.navigate({ kind: 'home' });
             }}
           >
             Escurel Explorer
@@ -932,7 +1086,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
               <section class="drafts-section">
                 <div class="section-heading">
                   <span>Pending Drafts</span>
-                  <span class="count-badge">${this.drafts.length}</span>
+                  <span class="count-badge">${this.draftsFailed ? '—' : this.drafts.length}</span>
                 </div>
                 ${this.drafts.length
                   ? html`
@@ -949,16 +1103,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
                                 @click=${() => void this.openDraft(d.draft_id)}
                               >
                                 <span class="item-stack">
-                                  <span class="item-title">${this.resolvePageTitle(d.target_page_id)}</span>
-                                  <span class="item-sub">${d.target_page_id}</span>
+                                  <span class="item-title">${draftTitle(d)}</span>
+                                  <span class="item-sub"
+                                    >${[d.author, formatDateTime(d.created_at)].filter(Boolean).join(' · ')}</span
+                                  >
                                 </span>
+                                <span class="tag">${this.isNewPageDraft(d) ? 'New' : 'Update'}</span>
                               </button>
                             </li>
                           `;
                         })}
                       </ul>
                     `
-                  : html`<p class="muted">No pending drafts.</p>`}
+                  : html`<p class="muted">
+                      ${this.draftsFailed ? 'Drafts could not be loaded.' : 'No pending drafts.'}
+                    </p>`}
               </section>
             `
           : nothing}
@@ -983,6 +1142,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ${banners}
           <escurel-overview
             .view=${this.loaded ? this.buildOverview() : undefined}
+            .hostCapabilities=${['refresh', 'open']}
             @escurel-message=${this.onOverviewMessage}
           ></escurel-overview>
         </main>
@@ -1023,6 +1183,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ${banners}
           <escurel-skill-page
             .model=${model}
+            .hostCapabilities=${['open-page', 'start-skill']}
             @escurel-message=${(e: CustomEvent<{ type: string; pageId?: string; skill?: string; mode?: string }>) => {
               if (e.detail.type === 'open-page' && e.detail.pageId) {
                 void this.openPage(e.detail.pageId);
@@ -1037,6 +1198,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
     if (view.kind === 'draft') {
       const draft = this.activeDraft;
+      const live = draft ? this.findInstance(draft.target_page_id) : undefined;
       const diffView = this.activeDraftDiff ? formatDraftDiff(this.activeDraftDiff) : undefined;
       return html`
         <main class="pane-document">
@@ -1045,9 +1207,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
             ? html`
                 <div class="draft-header">
                   <div>
-                    <strong>Draft: ${this.resolvePageTitle(draft.target_page_id)}</strong>
+                    <strong>Draft: ${draftTitle(draft)}</strong>
                     <div class="muted">
-                      ${draft.target_page_id} · ${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}
+                      ${live ? `Updates ${this.resolvePageTitle(live.page_id)} · ` : ''}${draft.target_page_id} · ${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}
                     </div>
                   </div>
                   <div class="toolbar-actions">
@@ -1064,18 +1226,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     </button>
                     <button
                       class="primary draft-approve"
-                      @click=${() => void this.approveDraft(draft.draft_id)}
+                      ?disabled=${this.deciding}
+                      @click=${() => void this.decideDraft(draft, 'approve')}
                     >
                       Approve
                     </button>
                     <button
                       class="draft-discard"
-                      @click=${() => void this.discardDraft(draft.draft_id)}
+                      ?disabled=${this.deciding}
+                      @click=${() => {
+                        this.confirmDiscard = true;
+                      }}
                     >
                       Discard
                     </button>
                   </div>
+                  ${this.confirmDiscard
+                    ? confirmRow(
+                        {
+                          message: 'Discard this draft?',
+                          detail: 'The proposed change is dropped. The current page stays as it is.',
+                          button: 'Discard draft',
+                        },
+                        () => void this.decideDraft(draft, 'discard'),
+                        () => {
+                          this.confirmDiscard = false;
+                        },
+                      )
+                    : nothing}
                 </div>
+                ${this.diffError
+                  ? html`<div class="banner error" role="alert">
+                      Could not load the list of changes: ${this.diffError} Read the full Markdown
+                      below before you decide.
+                    </div>`
+                  : nothing}
+                ${diffView?.truncated
+                  ? html`<div class="banner" role="note">
+                      Preview shortened. The full proposed text is below.
+                    </div>`
+                  : nothing}
                 <escurel-review-preview
                   .view=${{
                     sections: [
@@ -1148,13 +1338,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     `
                   : nothing}
                 <div class="draft-diff">
-                  <details class="raw-draft-details" ?open=${!diffView || !diffView.hasChanges}>
+                  <details class="raw-draft-details" ?open=${!diffView || !diffView.hasChanges || diffView.truncated}>
                     <summary>Raw proposed Markdown</summary>
                     <pre>${draft.content}</pre>
                   </details>
                 </div>
               `
-            : html`<p class="muted loading-note">Loading draft…</p>`}
+            : this.errorMessage
+              ? nothing
+              : html`<p class="muted loading-note">Loading draft…</p>`}
         </main>
       `;
     }
@@ -1163,7 +1355,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return html`
       <main class="pane-document">
         <div class="doc-toolbar">
-          <span class="muted doc-path" title=${view.pageId}>${view.pageId}</span>
+          <span class="muted doc-path" title=${view.pageId}>${pageFile(view.pageId)}</span>
           <div class="toolbar-actions">
             <button
               type="button"
@@ -1174,7 +1366,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 this.contextOpen = !this.contextOpen;
               }}
             >
-              Backlinks &amp; Context
+              Context
             </button>
             <button
               type="button"
@@ -1189,15 +1381,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
             >
               Run with Harness…
             </button>
-            <button
-              class="toggle-raw"
-              @click=${() => {
-                this.rawMode = !this.rawMode;
-              }}
-            >
-              ${this.rawMode ? 'Page view' : 'Raw Markdown'}
-            </button>
-            ${this.rawMode
+            ${this.activePage
+              ? html`<button
+                  class="toggle-raw"
+                  @click=${() => {
+                    this.rawMode = !this.rawMode;
+                  }}
+                >
+                  ${this.rawMode ? 'Page view' : 'Raw Markdown'}
+                </button>`
+              : nothing}
+            ${this.rawMode && this.activePage
               ? html`
                   <button
                     class="primary save-raw"
@@ -1224,9 +1418,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 ></textarea>
               </div>
             `
-          : html`
+          : this.errorMessage && !this.activePageModel
+            ? nothing
+            : html`
               <escurel-page-as-ui
                 .model=${this.activePageModel}
+                .hostCapabilities=${this.pageCapabilities}
                 .hideViewToggle=${true}
                 @escurel-message=${this.onPageMessage}
               ></escurel-page-as-ui>
@@ -1258,7 +1455,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
           </button>
         </div>
         ${details
-          ? html`<escurel-details .shown=${details}></escurel-details>`
+          ? html`<escurel-details
+              .shown=${details}
+              .hostCapabilities=${['details-action']}
+              @escurel-message=${this.onDetailsMessage}
+            ></escurel-details>`
           : html`
               <div class="context-card">
                 <h3>
@@ -1328,13 +1529,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         <button
                           class="edge-link"
                           title=${edge.page_id}
-                          @click=${() => {
-                            this.contextOpen = false;
-                            void this.openPage(edge.page_id);
-                          }}
+                          @click=${() => void this.openEdge(edge)}
                         >
                           <span class="item-stack">
-                            <span class="item-title">← ${this.resolvePageTitle(edge.page_id, edge.title)}</span>
+                            <span class="item-title">← ${this.edgeTitle(edge)}</span>
                             <span class="item-sub">${edge.page_id}</span>
                           </span>
                         </button>
@@ -1357,13 +1555,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         <button
                           class="edge-link"
                           title=${edge.page_id}
-                          @click=${() => {
-                            this.contextOpen = false;
-                            void this.openPage(edge.page_id);
-                          }}
+                          @click=${() => void this.openEdge(edge)}
                         >
                           <span class="item-stack">
-                            <span class="item-title">→ ${this.resolvePageTitle(edge.page_id, edge.title)}</span>
+                            <span class="item-title">→ ${this.edgeTitle(edge)}</span>
                             <span class="item-sub">${edge.page_id}</span>
                           </span>
                         </button>
@@ -1400,6 +1595,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
       ></escurel-trigger-dialog>
     `;
   }
+}
+
+/** What a draft calls itself: the title it proposes, else its first heading, else its page. */
+function draftTitle(draft: Draft): string {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(draft.content ?? '')?.[1];
+  const proposed =
+    /^(?:title|name):[ \t]*(.+)$/m.exec(frontmatter ?? '')?.[1] ??
+    /^#[ \t]+(.+)$/m.exec(draft.content ?? '')?.[1];
+  return proposed?.trim().replace(/^(["'])(.*)\1$/, '$2') || pageSlug(draft.target_page_id);
 }
 
 function fallbackSkill(id: string): Skill {

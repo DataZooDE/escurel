@@ -1,10 +1,11 @@
-import { LitElement, css, html } from 'lit';
+import { LitElement, css, html, nothing } from 'lit';
 import type {
   DetailsAction,
   DetailsWebviewToHost,
   ShownDetails,
   ThreadWebviewToHost,
 } from '../../shared/protocol';
+import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { theme } from '../../theme/theme.css';
 import './inspector';
 
@@ -17,9 +18,11 @@ import './inspector';
 export class EscurelDetails extends LitElement {
   static override properties = {
     shown: { attribute: false },
+    hostCapabilities: { attribute: false },
   };
 
   declare shown: ShownDetails | undefined;
+  declare hostCapabilities: HostCapabilities | undefined;
 
   static override styles = [
     theme,
@@ -28,6 +31,7 @@ export class EscurelDetails extends LitElement {
         display: block;
         height: 100%;
         overflow: auto;
+        container-type: inline-size;
         box-sizing: border-box;
       }
       .empty {
@@ -107,7 +111,9 @@ export class EscurelDetails extends LitElement {
 
   override render() {
     const shown = this.shown;
-    const explain = html`<button
+    const explain = !hostCan(this.hostCapabilities, 'explain-view')
+      ? nothing
+      : html`<button
       class="explain"
       aria-label="Explain this view"
       title="Explain this view"

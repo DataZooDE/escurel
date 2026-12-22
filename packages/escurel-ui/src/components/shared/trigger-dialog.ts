@@ -48,20 +48,10 @@ export class EscurelTriggerDialog extends LitElement {
         display: none;
       }
       :host([open]) {
-        display: block;
-        position: fixed;
-        inset: 0;
-        z-index: 1000;
+        display: contents;
       }
-      .backdrop {
-        position: fixed;
-        inset: 0;
+      dialog::backdrop {
         background: color-mix(in srgb, var(--vscode-foreground, #0f172a) 32%, transparent);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-        box-sizing: border-box;
       }
       .dialog {
         width: min(540px, 100%);
@@ -73,6 +63,7 @@ export class EscurelTriggerDialog extends LitElement {
         border-radius: 10px;
         box-shadow: 0 18px 48px color-mix(in srgb, var(--vscode-foreground, #0f172a) 18%, transparent);
         padding: 18px 20px;
+        box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 14px;
@@ -294,16 +285,36 @@ export class EscurelTriggerDialog extends LitElement {
     }
   }
 
+  private opener: HTMLElement | undefined;
+
+  protected override updated(changed: PropertyValues<this>): void {
+    if (!changed.has('open')) return;
+    if (this.open) {
+      this.opener = focusedElement();
+      const dialog = this.renderRoot.querySelector('dialog');
+      // A modal dialog makes the page behind it inert, so Tab cannot leave it.
+      if (dialog && !dialog.open) dialog.showModal();
+      this.renderRoot.querySelector<HTMLElement>('#trigger-skill')?.focus();
+    } else if (this.opener) {
+      const opener = this.opener;
+      this.opener = undefined;
+      if (opener.isConnected) opener.focus();
+    }
+  }
+
   private close(): void {
+    if (!this.open) return;
     this.open = false;
     this.dispatchEvent(new CustomEvent('escurel-close', { bubbles: true, composed: true }));
   }
 
-  private onKeyDown(e: KeyboardEvent): void {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      this.close();
-    }
+  private onDialogClick(e: MouseEvent): void {
+    const dialog = e.currentTarget as HTMLElement;
+    if (e.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    const inside =
+      e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (!inside) this.close();
   }
 
   private emitStartRunner(): void {
@@ -380,14 +391,15 @@ export class EscurelTriggerDialog extends LitElement {
     const summary = summarizeOnlineRuntimes(this.effectiveRuntimes);
     const hasOnline = summary.onlineCount > 0;
     return html`
-      <div
-        class="backdrop"
-        @click=${(e: Event) => {
-          if (e.target === e.currentTarget) this.close();
+      <dialog
+        class="dialog"
+        aria-labelledby="trigger-title"
+        @click=${this.onDialogClick}
+        @cancel=${(e: Event) => {
+          e.preventDefault();
+          this.close();
         }}
-        @keydown=${this.onKeyDown}
       >
-        <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="trigger-title">
           <div class="header">
             <div>
               <h2 id="trigger-title">Run with Harness</h2>
@@ -598,10 +610,16 @@ export class EscurelTriggerDialog extends LitElement {
                   : 'Run Skill'}
             </button>
           </div>
-        </div>
-      </div>
+      </dialog>
     `;
   }
+}
+
+/** The element that really has the focus, through every open shadow root. */
+function focusedElement(): HTMLElement | undefined {
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return el instanceof HTMLElement && el !== document.body ? el : undefined;
 }
 
 if (!customElements.get('escurel-trigger-dialog')) {
