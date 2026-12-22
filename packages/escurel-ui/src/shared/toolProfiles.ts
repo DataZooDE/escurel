@@ -19,7 +19,13 @@ export const KNOWLEDGE_EXTRA_TOOL_NAMES = [
   'validate',
   'capture_event',
   'list_events',
+  'list_inbox',
+  'assign_event',
   'query_instance',
+  'list_drafts',
+  'diff_draft',
+  'promote_draft',
+  'discard_draft',
 ] as const;
 
 export const KNOWLEDGE_PROFILE_TOOL_NAMES = [

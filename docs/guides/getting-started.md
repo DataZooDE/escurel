@@ -143,7 +143,7 @@ escurel page expand markdown/instances/decision/use-offline-bm25.md
 Open **Escurel Desktop** for menu-bar status, the built-in **Knowledge Explorer (`Explore`)**
 (shared Lit UI kit with VS Code and the 7 `ui://` MCP Apps), clickable **`Running` → Runtime
 Details** (live processes, DuckDB sizes, MCP endpoints/apps/tools with `Personal (10)` /
-`Knowledge (15)` / `All` pills, and ANSI-stripped redacted logs), workspace switching, 1-click AI
+`Knowledge (21)` / `All` pills, and ANSI-stripped redacted logs), workspace switching, 1-click AI
 client connectors, and conflict badges. The bundled **`escurel-runner`** stays off by default;
 start it on demand when you want local event-driven runs:
 

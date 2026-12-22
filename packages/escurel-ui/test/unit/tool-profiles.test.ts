@@ -26,11 +26,17 @@ const EXPECTED_KNOWLEDGE_EXTRA = [
   'validate',
   'capture_event',
   'list_events',
+  'list_inbox',
+  'assign_event',
   'query_instance',
+  'list_drafts',
+  'diff_draft',
+  'promote_draft',
+  'discard_draft',
 ];
 
 describe('canonical MCP tool profiles', () => {
-  it('exports the exact 10 personal and 15 knowledge tool names', () => {
+  it('exports the exact 10 personal and 21 knowledge tool names', () => {
     expect([...PERSONAL_PROFILE_TOOL_NAMES]).toEqual(EXPECTED_PERSONAL);
     expect([...KNOWLEDGE_EXTRA_TOOL_NAMES]).toEqual(EXPECTED_KNOWLEDGE_EXTRA);
     expect([...KNOWLEDGE_PROFILE_TOOL_NAMES]).toEqual([
@@ -38,7 +44,7 @@ describe('canonical MCP tool profiles', () => {
       ...EXPECTED_KNOWLEDGE_EXTRA,
     ]);
     expect(new Set(PERSONAL_PROFILE_TOOL_NAMES).size).toBe(10);
-    expect(new Set(KNOWLEDGE_PROFILE_TOOL_NAMES).size).toBe(15);
+    expect(new Set(KNOWLEDGE_PROFILE_TOOL_NAMES).size).toBe(21);
   });
 
   it('filters tool descriptors strictly by personal, knowledge, and all profiles', () => {

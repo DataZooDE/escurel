@@ -122,7 +122,7 @@ app data (`~/Library/Application Support/escurel/`, `~/.local/share/escurel/`, o
   `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`,
   `delete_page`, `ingest_upload`, `provenance_ancestry`) so tool definitions don't eat your prompt
   budget.
-- **Scale up as needed (trimmed in Solo):** `knowledge` (15 tools), `agent` (49 in Solo local mode /
+- **Scale up as needed (trimmed in Solo):** `knowledge` (21 tools), `agent` (49 in Solo local mode /
   52 in server mode), and `full` (**76 tools in Solo local mode**, excluding 34 cloud/multi-tenant
   tools like `tenant_*`, `mint_user_token`, `mint_agent_token`, `admin_quota`,
   `admin_webhook_deliveries`, and remote store-mirror controls on both `tools/list` and `tools/call`
@@ -288,7 +288,7 @@ escurel admin tenant list
   built-in **Knowledge Explorer (`Explore`)** sharing Lit 3.2 components (`packages/escurel-ui/`)
   with VS Code and the 7 `ui://` MCP Apps, a clickable **`Running` → Runtime Details** inspector
   (live `escurel-server` / `escurel-runner` processes, DuckDB/ledger sizes, MCP endpoints/apps/tools
-  with **`Personal (10)` | `Knowledge (15)` | `All`** filter pills, and ANSI-stripped redacted
+  with **`Personal (10)` | `Knowledge (21)` | `All`** filter pills, and ANSI-stripped redacted
   `server.log` / `runner.log` tails), self-healing local ports (`127.0.0.1:8080` → `18420..=18499`;
   runner `18520..=18599`), safe `0600` OS app-data API key detection (proposing `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or overrides), workspace switching, 1-click AI client connectors,

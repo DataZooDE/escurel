@@ -42,7 +42,13 @@
     "validate",
     "capture_event",
     "list_events",
+    "list_inbox",
+    "assign_event",
     "query_instance",
+    "list_drafts",
+    "diff_draft",
+    "promote_draft",
+    "discard_draft",
   ]);
   const PERSONAL_PROFILE_TOOL_SET = new Set(PERSONAL_PROFILE_TOOL_NAMES);
   const KNOWLEDGE_PROFILE_TOOL_SET = new Set(KNOWLEDGE_PROFILE_TOOL_NAMES);

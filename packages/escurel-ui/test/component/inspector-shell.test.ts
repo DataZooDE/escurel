@@ -206,7 +206,7 @@ describe('<escurel-inspector-shell>', () => {
     expect(el.shadowRoot?.textContent ?? '').to.include('503');
   });
 
-  it('filters Tools tab across Personal (10), Knowledge (15), and All (<N>) profiles', async () => {
+  it('filters Tools tab across Personal (10), Knowledge (21), and All (<N>) profiles', async () => {
     const fullDescriptors: ToolDescriptor[] = [
       { name: 'list_skills', scope: 'agent', description: 'List skills' },
       { name: 'list_instances', scope: 'agent', description: 'List instances' },
@@ -222,7 +222,13 @@ describe('<escurel-inspector-shell>', () => {
       { name: 'validate', scope: 'agent', description: 'Validate page' },
       { name: 'capture_event', scope: 'agent', description: 'Capture event' },
       { name: 'list_events', scope: 'agent', description: 'List events' },
+      { name: 'list_inbox', scope: 'agent', description: 'List inbox' },
+      { name: 'assign_event', scope: 'agent', description: 'Assign event' },
       { name: 'query_instance', scope: 'agent', description: 'Query SQL view' },
+      { name: 'list_drafts', scope: 'agent', description: 'List drafts' },
+      { name: 'diff_draft', scope: 'agent', description: 'Diff draft' },
+      { name: 'promote_draft', scope: 'agent', description: 'Promote draft' },
+      { name: 'discard_draft', scope: 'agent', description: 'Discard draft' },
       { name: 'whoami', scope: 'agent', description: 'Caller identity' },
       { name: 'usage_report', scope: 'admin', description: 'Admin usage report' },
     ];
@@ -257,11 +263,11 @@ describe('<escurel-inspector-shell>', () => {
     expect(knowledgeBtn).to.not.equal(null);
     expect(allBtn).to.not.equal(null);
     expect(personalBtn?.textContent?.trim()).to.equal('Personal (Claude/Codex · 10)');
-    expect(knowledgeBtn?.textContent?.trim()).to.equal('Knowledge (15)');
-    expect(allBtn?.textContent?.trim()).to.equal('All (17)');
+    expect(knowledgeBtn?.textContent?.trim()).to.equal('Knowledge (21)');
+    expect(allBtn?.textContent?.trim()).to.equal('All (23)');
     // Default without defaultToolProfile is All
     expect(allBtn?.getAttribute('aria-pressed')).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(17);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(23);
 
     personalBtn!.click();
     await el.updateComplete;
@@ -274,14 +280,14 @@ describe('<escurel-inspector-shell>', () => {
     knowledgeBtn!.click();
     await el.updateComplete;
     expect(knowledgeBtn?.getAttribute('aria-pressed')).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(15);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(21);
     expect(el.shadowRoot?.textContent ?? '').to.include('fetch_blob');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('whoami');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('usage_report');
 
     allBtn!.click();
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(17);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(23);
     expect(el.shadowRoot?.textContent ?? '').to.include('Admin Scope Tools');
   });
 
