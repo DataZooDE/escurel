@@ -2172,6 +2172,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`)",
     },
     ConfigKey {
+        name: "ESCUREL_ECHO_HARNESS_BIN",
+        component: "Cli",
+        default: "—",
+        doc: "explicit path to the built-in `escurel-echo-harness` binary detected by `escurel runner detect` / `escurel status` (when unset, searches next to `escurel` / `escurel-runner` and `PATH`)",
+    },
+    ConfigKey {
         name: "ESCUREL_EMBED_VSIX",
         component: "Cli",
         default: "—",
