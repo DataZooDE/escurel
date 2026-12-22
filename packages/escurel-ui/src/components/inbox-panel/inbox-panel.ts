@@ -674,7 +674,7 @@ export class EscurelInboxPanel extends LitElement {
                   <input
                     type="text"
                     class="assign-input"
-                    placeholder="instances/<skill>/<slug>"
+                    placeholder="markdown/instances/<skill>/<slug>.md"
                     data-assign-input=${ev.event_id}
                     .value=${draftValue}
                     @input=${(e: Event) => {

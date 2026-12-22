@@ -169,21 +169,38 @@ async fn get_snapshot(
             Err(e) => (None, Some(e.message)),
         };
 
-        let detected_harnesses = status
+        let mut detected_harnesses = status
             .as_ref()
             .and_then(|st| st.runner.as_ref())
             .filter(|r| !r.detected_harnesses.is_empty())
             .map(|r| r.detected_harnesses.clone())
             .unwrap_or_else(|| cli_bridge::run_runner_detect(&bin).unwrap_or_default());
+        let echo_bin = cli_bridge::find_echo_harness_binary(&ProcessEnv, exe_dir.as_deref());
+        cli_bridge::ensure_echo_harness_detected(
+            &mut detected_harnesses,
+            status.as_ref().and_then(|st| st.runner.as_ref()),
+            echo_bin.as_deref(),
+        );
 
         if let Some(st) = status.as_mut()
-            && st.runner.is_none()
             && !detected_harnesses.is_empty()
         {
-            st.runner = Some(cli_bridge::RunnerStatus {
-                detected_harnesses: detected_harnesses.clone(),
-                ..Default::default()
-            });
+            if let Some(runner) = st.runner.as_mut() {
+                if runner.detected_harnesses.is_empty() {
+                    runner.detected_harnesses = detected_harnesses.clone();
+                } else {
+                    cli_bridge::ensure_echo_harness_detected(
+                        &mut runner.detected_harnesses,
+                        None,
+                        echo_bin.as_deref(),
+                    );
+                }
+            } else {
+                st.runner = Some(cli_bridge::RunnerStatus {
+                    detected_harnesses: detected_harnesses.clone(),
+                    ..Default::default()
+                });
+            }
         }
 
         let content_counts = status
@@ -882,9 +899,10 @@ async fn get_runtime_details_cmd(
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
     let exe_dir = current_exe_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        let server_bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref());
+        let cli_bin = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref());
+        let server_bin = cli_bridge::find_server_binary(&ProcessEnv, exe_dir.as_deref());
         let runner_bin = cli_bridge::find_runner_binary(&ProcessEnv, exe_dir.as_deref());
-        let status = server_bin.as_deref().and_then(|bin| {
+        let status = cli_bin.as_deref().and_then(|bin| {
             let mut st = cli_bridge::run_status(bin).ok()?;
             cli_bridge::enrich_status_with_readyz(&mut st);
             Some(st)

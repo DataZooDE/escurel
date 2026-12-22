@@ -1,7 +1,8 @@
 import { LitElement, css, html, nothing } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
-import { buildSkillPageModel } from '../../shared/skillPage';
+import { formatDraftDiff } from '../../shared/draftDiff';
+import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import type {
   OverviewTile,
   OverviewView,
@@ -9,7 +10,7 @@ import type {
   ShownDetails,
   WebviewToHost,
 } from '../../shared/protocol';
-import type { Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
+import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
 import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
 import { theme } from '../../theme/theme.css';
 import '../overview/overview';
@@ -61,7 +62,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private activePage: ExpandResponse | undefined;
   @state() private activePageModel: PageModel | undefined;
   @state() private activeDraft: Draft | undefined;
+  @state() private activeDraftDiff: DiffDraftResponse | undefined;
   @state() private neighbours: NeighboursResponse | undefined;
+  @state() private contextOpen = false;
 
   @state() private rawMode = false;
   @state() private rawContent = '';
@@ -84,6 +87,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     css`
       :host {
         display: block;
+        position: relative;
         container-type: inline-size;
         height: 100%;
         min-height: 480px;
@@ -93,6 +97,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       }
       .shell {
         display: grid;
+        position: relative;
         grid-template-columns: 260px minmax(0, 1fr) 280px;
         height: 100%;
         min-height: 480px;
@@ -123,12 +128,40 @@ export class EscurelKnowledgeExplorer extends LitElement {
         flex-direction: column;
         gap: 14px;
       }
+      .context-drawer-head {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .context-toggle {
+        display: none;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
       @container (max-width: 860px) {
         .shell {
           grid-template-columns: 220px minmax(0, 1fr);
         }
         .pane-context {
           display: none;
+        }
+        .context-toggle {
+          display: inline-flex;
+          align-items: center;
+        }
+        .shell.context-open .pane-context {
+          display: flex;
+          position: absolute;
+          top: 0;
+          right: 0;
+          bottom: 0;
+          width: min(320px, 85%);
+          z-index: 20;
+          box-shadow: -8px 0 24px rgba(15, 23, 42, 0.14);
+        }
+        .shell.context-open .context-drawer-head {
+          display: flex;
         }
       }
       .brand-row {
@@ -232,10 +265,125 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border-bottom: 1px solid var(--escurel-border);
         background: var(--vscode-sideBar-background, #F8FAFC);
       }
+      .doc-path {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .toolbar-actions {
         display: flex;
         align-items: center;
         gap: 6px;
+        flex-shrink: 0;
+      }
+      .toolbar-actions button {
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .system-skills {
+        margin-top: 8px;
+        border-top: 1px solid var(--escurel-border);
+        padding-top: 6px;
+      }
+      .system-skills > summary {
+        cursor: pointer;
+        font-size: 0.82em;
+        color: var(--escurel-muted);
+        padding: 3px 4px;
+        user-select: none;
+      }
+      .item-stack {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        min-width: 0;
+        gap: 1px;
+      }
+      .item-title {
+        overflow-wrap: anywhere;
+        font-weight: 500;
+      }
+      .item-sub {
+        font-size: 0.76em;
+        color: var(--escurel-muted);
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .draft-structured-diff {
+        padding: 0 20px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .diff-badge {
+        font-size: 0.82em;
+        font-weight: 600;
+        padding: 4px 8px;
+        border-radius: 4px;
+        border: 1px solid var(--escurel-border);
+      }
+      .diff-badge.new {
+        color: var(--vscode-charts-green, #15803D);
+        border-color: var(--vscode-charts-green, #15803D);
+      }
+      .diff-badge.warn {
+        color: var(--vscode-editorWarning-foreground, #B45309);
+        border-color: var(--vscode-editorWarning-foreground, #B45309);
+      }
+      .diff-fm-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .diff-fm-row {
+        padding: 4px 8px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 4px;
+        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+        font-size: 0.88em;
+        overflow-wrap: anywhere;
+      }
+      .diff-fm-row.added {
+        color: var(--vscode-charts-green, #15803D);
+      }
+      .diff-fm-row.removed {
+        color: var(--vscode-errorForeground, #B91C1C);
+      }
+      .diff-fm-row.changed {
+        color: var(--vscode-editorWarning-foreground, #B45309);
+      }
+      .diff-block-card {
+        border: 1px solid var(--escurel-border);
+        border-radius: 4px;
+        padding: 8px 10px;
+        background: var(--vscode-textCodeBlock-background, #F8FAFC);
+      }
+      .diff-block-head {
+        font-size: 0.78em;
+        font-weight: 600;
+        text-transform: uppercase;
+        color: var(--escurel-muted);
+        margin-bottom: 4px;
+      }
+      .diff-block-body {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 0.9em;
+      }
+      .raw-draft-details > summary {
+        cursor: pointer;
+        font-size: 0.82em;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--escurel-muted);
+        margin-bottom: 6px;
       }
       .raw-wrap {
         padding: 16px;
@@ -331,7 +479,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   }
 
-  async bootstrap(): Promise<void> {
+  async bootstrap(options: { preserveView?: boolean } = {}): Promise<void> {
     const t = this.transport;
     if (!t) return;
     this.errorMessage = '';
@@ -365,16 +513,41 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
       this.loaded = true;
 
-      if (this.initialPageId) {
-        await this.openPage(this.initialPageId);
-      } else if (this.initialSkillId) {
-        this.openSkill(this.initialSkillId);
-      } else if (this.initialDraftId) {
-        await this.openDraft(this.initialDraftId);
+      if (!options.preserveView) {
+        if (this.initialPageId) {
+          await this.openPage(this.initialPageId);
+        } else if (this.initialSkillId) {
+          this.openSkill(this.initialSkillId);
+        } else if (this.initialDraftId) {
+          await this.openDraft(this.initialDraftId);
+        }
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  private get userSkills(): Skill[] {
+    return this.skills.filter((s) => !isSystemSkillId(s.id));
+  }
+
+  private get systemSkills(): Skill[] {
+    return this.skills.filter((s) => isSystemSkillId(s.id));
+  }
+
+  private resolvePageTitle(pageId: string, fallbackTitle?: string): string {
+    if (fallbackTitle && fallbackTitle.trim() && fallbackTitle.trim() !== pageId) {
+      return fallbackTitle.trim();
+    }
+    for (const list of Object.values(this.instancesBySkill)) {
+      const hit = list.find((inst) => inst.page_id === pageId);
+      if (hit) {
+        const title = hit.frontmatter?.title ?? hit.frontmatter?.name;
+        if (typeof title === 'string' && title.trim()) return title.trim();
+      }
+    }
+    const base = pageId.split('/').pop() ?? pageId;
+    return base.replace(/\.md$/i, '');
   }
 
   private async onSearchInput(e: Event): Promise<void> {
@@ -435,8 +608,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.errorMessage = '';
     this.statusMessage = '';
     this.activeView = { kind: 'draft', draftId };
+    this.activeDraftDiff = undefined;
     try {
-      this.activeDraft = await t.getDraft(draftId);
+      const [draft, diff] = await Promise.all([
+        t.getDraft(draftId),
+        t.diffDraft ? t.diffDraft(draftId).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      this.activeDraft = draft;
+      this.activeDraftDiff = diff;
       this.neighbours = undefined;
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -498,7 +677,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.drafts = this.drafts.filter((d) => d.draft_id !== draftId);
       this.statusMessage = `Draft ${draftId} approved.`;
       this.activeDraft = undefined;
+      this.activeDraftDiff = undefined;
       this.activeView = { kind: 'home' };
+      await this.bootstrap({ preserveView: true });
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     }
@@ -511,7 +692,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.drafts = this.drafts.filter((d) => d.draft_id !== draftId);
       this.statusMessage = `Draft ${draftId} discarded.`;
       this.activeDraft = undefined;
+      this.activeDraftDiff = undefined;
       this.activeView = { kind: 'home' };
+      await this.bootstrap({ preserveView: true });
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     }
@@ -525,14 +708,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   private buildOverview(): OverviewView {
+    const userSkills = this.userSkills;
     const tiles: OverviewTile[] = [
       {
         id: 'open',
         title: 'Skills',
         tone: 'neutral',
-        headline: `${this.skills.length} skill${this.skills.length === 1 ? '' : 's'}`,
+        headline: `${userSkills.length} skill${userSkills.length === 1 ? '' : 's'}`,
         empty: 'No skills loaded yet.',
-        items: this.skills.slice(0, 6).map((s) => ({
+        items: userSkills.slice(0, 6).map((s) => ({
           key: `skill:${s.id}`,
           label: s.title ?? s.id,
           detail: s.summary ?? s.description,
@@ -551,8 +735,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
         empty: 'No drafts waiting for review.',
         items: this.drafts.map((d) => ({
           key: `draft:${d.draft_id}`,
-          label: d.target_page_id,
-          detail: d.reason ?? d.author,
+          label: this.resolvePageTitle(d.target_page_id),
+          detail: d.reason ?? d.target_page_id,
           tone: 'attention',
         })),
       });
@@ -628,7 +812,56 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   }
 
+  private renderSkillItem(skill: Skill) {
+    const items = this.instancesBySkill[skill.id] ?? [];
+    const expanded = Boolean(this.expandedSkills[skill.id]);
+    const isActive = this.activeView.kind === 'skill' && this.activeView.skillId === skill.id;
+    return html`
+      <li class="skill-group">
+        <button
+          class=${`skill-row ${isActive ? 'active' : ''}`}
+          @click=${() => {
+            this.toggleSkillExpanded(skill.id);
+            this.openSkill(skill.id);
+          }}
+        >
+          <span>${expanded ? '▾' : '▸'} ${skill.title ?? skill.id}</span>
+          <span class="count-badge">${items.length}</span>
+        </button>
+        ${expanded
+          ? html`
+              <ul class="list instance-list">
+                ${items.map((inst) => {
+                  const instActive =
+                    this.activeView.kind === 'page' &&
+                    this.activeView.pageId === inst.page_id;
+                  const label =
+                    typeof inst.frontmatter.title === 'string'
+                      ? inst.frontmatter.title
+                      : inst.page_id.split('/').pop() ?? inst.page_id;
+                  return html`
+                    <li>
+                      <button
+                        class=${`instance-row ${instActive ? 'active' : ''}`}
+                        @click=${() => void this.openPage(inst.page_id)}
+                      >
+                        <span>${label}</span>
+                      </button>
+                    </li>
+                  `;
+                })}
+              </ul>
+            `
+          : nothing}
+      </li>
+    `;
+  }
+
   private renderCatalogue() {
+    const userSkills = this.userSkills;
+    const systemSkills = this.systemSkills;
+    const activeIsSystem =
+      this.activeView.kind === 'skill' && isSystemSkillId(this.activeView.skillId);
     return html`
       <aside class="pane-catalogue" aria-label="Knowledge catalogue">
         <div class="brand-row">
@@ -641,7 +874,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           >
             Escurel Explorer
           </button>
-          <span class="chip">${this.skills.length}</span>
+          <span class="chip">${userSkills.length}</span>
         </div>
 
         <input
@@ -680,51 +913,18 @@ export class EscurelKnowledgeExplorer extends LitElement {
         <section>
           <div class="section-heading"><span>Skills</span></div>
           <ul class="list">
-            ${this.skills.map((skill) => {
-              const items = this.instancesBySkill[skill.id] ?? [];
-              const expanded = Boolean(this.expandedSkills[skill.id]);
-              const isActive = this.activeView.kind === 'skill' && this.activeView.skillId === skill.id;
-              return html`
-                <li class="skill-group">
-                  <button
-                    class=${`skill-row ${isActive ? 'active' : ''}`}
-                    @click=${() => {
-                      this.toggleSkillExpanded(skill.id);
-                      this.openSkill(skill.id);
-                    }}
-                  >
-                    <span>${expanded ? '▾' : '▸'} ${skill.title ?? skill.id}</span>
-                    <span class="count-badge">${items.length}</span>
-                  </button>
-                  ${expanded
-                    ? html`
-                        <ul class="list instance-list">
-                          ${items.map((inst) => {
-                            const instActive =
-                              this.activeView.kind === 'page' &&
-                              this.activeView.pageId === inst.page_id;
-                            const label =
-                              typeof inst.frontmatter.title === 'string'
-                                ? inst.frontmatter.title
-                                : inst.page_id.split('/').pop() ?? inst.page_id;
-                            return html`
-                              <li>
-                                <button
-                                  class=${`instance-row ${instActive ? 'active' : ''}`}
-                                  @click=${() => void this.openPage(inst.page_id)}
-                                >
-                                  <span>${label}</span>
-                                </button>
-                              </li>
-                            `;
-                          })}
-                        </ul>
-                      `
-                    : nothing}
-                </li>
-              `;
-            })}
+            ${userSkills.map((skill) => this.renderSkillItem(skill))}
           </ul>
+          ${systemSkills.length
+            ? html`
+                <details class="system-skills" ?open=${activeIsSystem}>
+                  <summary>System skills (${systemSkills.length})</summary>
+                  <ul class="list">
+                    ${systemSkills.map((skill) => this.renderSkillItem(skill))}
+                  </ul>
+                </details>
+              `
+            : nothing}
         </section>
 
         ${this.canListDrafts
@@ -745,9 +945,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
                             <li>
                               <button
                                 class=${`draft-item ${dActive ? 'active' : ''}`}
+                                title=${d.target_page_id}
                                 @click=${() => void this.openDraft(d.draft_id)}
                               >
-                                <span>${d.target_page_id.split('/').pop() ?? d.draft_id}</span>
+                                <span class="item-stack">
+                                  <span class="item-title">${this.resolvePageTitle(d.target_page_id)}</span>
+                                  <span class="item-sub">${d.target_page_id}</span>
+                                </span>
                               </button>
                             </li>
                           `;
@@ -793,8 +997,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
       return html`
         <main class="pane-document">
           <div class="doc-toolbar">
-            <span class="muted">skill/${view.skillId}</span>
+            <span class="muted doc-path">skill/${view.skillId}</span>
             <div class="toolbar-actions">
+              <button
+                type="button"
+                class="context-toggle"
+                data-action="toggle-context"
+                aria-expanded=${this.contextOpen ? 'true' : 'false'}
+                @click=${() => {
+                  this.contextOpen = !this.contextOpen;
+                }}
+              >
+                Context
+              </button>
               <button
                 type="button"
                 class="primary"
@@ -822,6 +1037,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
     if (view.kind === 'draft') {
       const draft = this.activeDraft;
+      const diffView = this.activeDraftDiff ? formatDraftDiff(this.activeDraftDiff) : undefined;
       return html`
         <main class="pane-document">
           ${banners}
@@ -829,12 +1045,23 @@ export class EscurelKnowledgeExplorer extends LitElement {
             ? html`
                 <div class="draft-header">
                   <div>
-                    <strong>Draft: ${draft.target_page_id}</strong>
+                    <strong>Draft: ${this.resolvePageTitle(draft.target_page_id)}</strong>
                     <div class="muted">
-                      ${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}
+                      ${draft.target_page_id} · ${draft.author}${draft.reason ? ` · ${draft.reason}` : ''}
                     </div>
                   </div>
                   <div class="toolbar-actions">
+                    <button
+                      type="button"
+                      class="context-toggle"
+                      data-action="toggle-context"
+                      aria-expanded=${this.contextOpen ? 'true' : 'false'}
+                      @click=${() => {
+                        this.contextOpen = !this.contextOpen;
+                      }}
+                    >
+                      Context
+                    </button>
                     <button
                       class="primary draft-approve"
                       @click=${() => void this.approveDraft(draft.draft_id)}
@@ -877,9 +1104,54 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     forms: [],
                   }}
                 ></escurel-review-preview>
+                ${diffView
+                  ? html`
+                      <div class="draft-structured-diff">
+                        ${diffView.isNewPage
+                          ? html`<div class="diff-badge new">New page (will be created on approve)</div>`
+                          : nothing}
+                        ${diffView.baseMoved
+                          ? html`<div class="diff-badge warn">Target changed since draft — promotion may need a merge.</div>`
+                          : nothing}
+                        ${diffView.frontmatterChanges.length
+                          ? html`
+                              <div class="section-heading"><span>Frontmatter changes</span></div>
+                              <ul class="diff-fm-list">
+                                ${diffView.frontmatterChanges.map(
+                                  (ch) => html`
+                                    <li class=${`diff-fm-row ${ch.kind}`}>
+                                      ${ch.kind === 'added'
+                                        ? `+ ${ch.key}: ${ch.toText ?? ''}`
+                                        : ch.kind === 'removed'
+                                          ? `− ${ch.key}: ${ch.fromText ?? ''}`
+                                          : `~ ${ch.key}: ${ch.fromText ?? ''} → ${ch.toText ?? ''}`}
+                                    </li>
+                                  `,
+                                )}
+                              </ul>
+                            `
+                          : nothing}
+                        ${diffView.blockChanges.length
+                          ? html`
+                              <div class="section-heading"><span>Body changes</span></div>
+                              ${diffView.blockChanges.map(
+                                (blk) => html`
+                                  <div class="diff-block-card">
+                                    <div class="diff-block-head">${blk.kind} · ${blk.anchor}</div>
+                                    <div class="diff-block-body">${blk.preview}</div>
+                                  </div>
+                                `,
+                              )}
+                            `
+                          : nothing}
+                      </div>
+                    `
+                  : nothing}
                 <div class="draft-diff">
-                  <div class="section-heading"><span>Proposed content</span></div>
-                  <pre>${draft.content}</pre>
+                  <details class="raw-draft-details" ?open=${!diffView || !diffView.hasChanges}>
+                    <summary>Raw proposed Markdown</summary>
+                    <pre>${draft.content}</pre>
+                  </details>
                 </div>
               `
             : html`<p class="muted loading-note">Loading draft…</p>`}
@@ -891,8 +1163,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
     return html`
       <main class="pane-document">
         <div class="doc-toolbar">
-          <span class="muted">${view.pageId}</span>
+          <span class="muted doc-path" title=${view.pageId}>${view.pageId}</span>
           <div class="toolbar-actions">
+            <button
+              type="button"
+              class="context-toggle"
+              data-action="toggle-context"
+              aria-expanded=${this.contextOpen ? 'true' : 'false'}
+              @click=${() => {
+                this.contextOpen = !this.contextOpen;
+              }}
+            >
+              Backlinks &amp; Context
+            </button>
             <button
               type="button"
               class="primary"
@@ -944,6 +1227,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           : html`
               <escurel-page-as-ui
                 .model=${this.activePageModel}
+                .hideViewToggle=${true}
                 @escurel-message=${this.onPageMessage}
               ></escurel-page-as-ui>
             `}
@@ -961,6 +1245,18 @@ export class EscurelKnowledgeExplorer extends LitElement {
       view.kind === 'skill' ? this.skills.find((s) => s.id === view.skillId) : undefined;
     return html`
       <aside class="pane-context" aria-label="Context rail">
+        <div class="context-drawer-head">
+          <strong>Context</strong>
+          <button
+            type="button"
+            data-action="close-context"
+            @click=${() => {
+              this.contextOpen = false;
+            }}
+          >
+            Close
+          </button>
+        </div>
         ${details
           ? html`<escurel-details .shown=${details}></escurel-details>`
           : html`
@@ -993,7 +1289,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         `
                       : html`
                           <dt>Skills</dt>
-                          <dd>${this.skills.length}</dd>
+                          <dd>${this.userSkills.length}</dd>
                           ${this.canListDrafts
                             ? html`<dt>Pending drafts</dt>
                                 <dd>${this.drafts.length}</dd>`
@@ -1031,9 +1327,16 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       <li>
                         <button
                           class="edge-link"
-                          @click=${() => void this.openPage(edge.page_id)}
+                          title=${edge.page_id}
+                          @click=${() => {
+                            this.contextOpen = false;
+                            void this.openPage(edge.page_id);
+                          }}
                         >
-                          <span>← ${edge.title ?? edge.page_id}</span>
+                          <span class="item-stack">
+                            <span class="item-title">← ${this.resolvePageTitle(edge.page_id, edge.title)}</span>
+                            <span class="item-sub">${edge.page_id}</span>
+                          </span>
                         </button>
                       </li>
                     `,
@@ -1053,9 +1356,16 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       <li>
                         <button
                           class="edge-link"
-                          @click=${() => void this.openPage(edge.page_id)}
+                          title=${edge.page_id}
+                          @click=${() => {
+                            this.contextOpen = false;
+                            void this.openPage(edge.page_id);
+                          }}
                         >
-                          <span>→ ${edge.title ?? edge.page_id}</span>
+                          <span class="item-stack">
+                            <span class="item-title">→ ${this.resolvePageTitle(edge.page_id, edge.title)}</span>
+                            <span class="item-sub">${edge.page_id}</span>
+                          </span>
                         </button>
                       </li>
                     `,
@@ -1070,7 +1380,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   override render() {
     return html`
-      <div class="shell">
+      <div class=${`shell${this.contextOpen ? ' context-open' : ''}`}>
         ${this.renderCatalogue()} ${this.renderDocument()} ${this.renderContextRail()}
       </div>
       <escurel-trigger-dialog

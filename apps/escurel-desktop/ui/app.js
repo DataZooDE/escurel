@@ -931,6 +931,16 @@
     return [];
   }
 
+  function isEchoHarnessAvailable(snap, availMap) {
+    if (availMap.has("echo")) return true;
+    const runner = snap?.status?.runner;
+    if (!runner) return false;
+    const def = String(runner.default_harness || "").trim().toLowerCase();
+    if (def === "echo") return true;
+    const allowed = Array.isArray(runner.allowed_harnesses) ? runner.allowed_harnesses : [];
+    return allowed.some((h) => String(h || "").trim().toLowerCase() === "echo");
+  }
+
   function getHarnessAvailabilityMap(snap) {
     const map = new Map();
     for (const h of getDetectedHarnesses(snap)) {
@@ -2679,20 +2689,28 @@
     if (harnessGrid) {
       harnessGrid.replaceChildren();
       for (const name of KNOWN_HARNESSES) {
+        const isEcho = name === "echo";
         const path = availMap.get(name);
-        const available = Boolean(path);
+        const echoAvail = isEcho && isEchoHarnessAvailable(snap, availMap);
+        const available = Boolean(path) || echoAvail;
+        const badgeText = isEcho && available ? "Built-in" : available ? "Available" : "Not found";
+        const titleText = path
+          ? path
+          : echoAvail
+            ? "Built-in echo harness"
+            : `${name} CLI not detected`;
         harnessGrid.appendChild(
           el(
             "div",
             {
               class: `runner-harness-chip${available ? " is-available" : " is-missing"}`,
-              title: available ? path : `${name} CLI not detected`,
+              title: titleText,
             },
             [
               el("span", { class: "runner-harness-name", text: name }),
               el("span", {
                 class: "runner-harness-state",
-                text: available ? "Available" : "Not found",
+                text: badgeText,
               }),
             ]
           )
@@ -2704,11 +2722,17 @@
     if (defaultSelect) {
       defaultSelect.replaceChildren();
       for (const name of KNOWN_HARNESSES) {
-        const available = availMap.has(name);
+        const isEcho = name === "echo";
+        const available = availMap.has(name) || (isEcho && isEchoHarnessAvailable(snap, availMap));
+        const label = isEcho && available
+          ? `${name} (built-in)`
+          : available
+            ? `${name} (detected)`
+            : `${name} (not detected)`;
         defaultSelect.appendChild(
           el("option", {
             value: name,
-            text: available ? `${name} (detected)` : `${name} (not detected)`,
+            text: label,
             selected: state.runnerDefaultHarness === name,
           })
         );

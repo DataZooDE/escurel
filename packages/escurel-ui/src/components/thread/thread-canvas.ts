@@ -767,7 +767,13 @@ export class EscurelThreadCanvas extends LitElement {
   private panStart = { x: 0, y: 0 };
   private viewportStart = { x: 0, y: 0 };
 
+  private lastRootEventId: string | undefined;
+
   protected override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('view') && this.view?.rootEventId !== this.lastRootEventId) {
+      this.lastRootEventId = this.view?.rootEventId;
+      this.firstViewApplied = false;
+    }
     // A selection names a node of the thread on screen. When the thread is replaced or a node
     // disappears between loads, keeping it opened an inspector for an id the new thread does
     // not contain, with nothing to show.

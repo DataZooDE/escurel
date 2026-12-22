@@ -2,6 +2,7 @@ import type {
   AppendMessageRequest,
   AppendMessageResponse,
   CaptureEventRequest,
+  DiffDraftResponse,
   Draft,
   EventsPage,
   ExpandResponse,
@@ -423,6 +424,7 @@ export interface EscurelTransport {
   deletePage(pageId: string): Promise<DeletePageResponse>;
   listDrafts(): Promise<Draft[]>;
   getDraft(draftId: string): Promise<Draft>;
+  diffDraft?(draftId: string): Promise<DiffDraftResponse>;
   promoteDraft(draftId: string): Promise<PromoteDraftResponse>;
   discardDraft(draftId: string): Promise<DiscardDraftResponse>;
 

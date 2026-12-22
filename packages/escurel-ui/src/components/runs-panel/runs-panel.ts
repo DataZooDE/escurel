@@ -36,9 +36,98 @@ import type {
 
 interface RecentRunEntry {
   runId: string;
+  shortId: string;
   title: string;
   status: string;
   at?: string;
+}
+
+const BOOKKEEPING_EVENT_TITLES = new Set([
+  'run-started',
+  'run-finished',
+  'run-planned',
+  'run-failed',
+  'run-cancelled',
+  'run-dead-letter',
+  'run-progress',
+  'run-heartbeat',
+]);
+
+function shortRunId(runId: string): string {
+  return runId.length > 6 ? runId.slice(-6) : runId;
+}
+
+function humanizeRunStatus(events: readonly EscurelEvent[], fallback: string): string {
+  for (const e of events) {
+    const t = (e.title ?? '').trim().toLowerCase();
+    if (t === 'run-planned') return 'planned';
+    if (t === 'run-failed') return 'failed';
+    if (t === 'run-cancelled') return 'cancelled';
+    if (t === 'run-dead-letter') return 'failed';
+  }
+  const finished = events.find((e) => (e.title ?? '').trim().toLowerCase() === 'run-finished');
+  if (finished) {
+    const st = (finished.status ?? '').trim().toLowerCase();
+    if (st === 'processed' || st === 'done' || st === 'ok' || st === 'completed') return 'done';
+    if (st === 'inbox') return 'queued';
+    if (st) return st;
+  }
+  const raw = fallback.trim().toLowerCase();
+  if (raw === 'processed') return 'done';
+  if (raw === 'inbox') return 'queued';
+  return raw || 'unknown';
+}
+
+function pickRunTitle(events: readonly EscurelEvent[], runId: string): string {
+  for (const e of events) {
+    const t = (e.title ?? '').trim();
+    if (t && !BOOKKEEPING_EVENT_TITLES.has(t.toLowerCase()) && t !== runId) {
+      return t;
+    }
+  }
+  for (const e of events) {
+    const runner = e.provenance?.runner as { skill?: unknown } | undefined;
+    if (typeof runner?.skill === 'string' && runner.skill.trim() && !runner.skill.startsWith('escurel:')) {
+      return runner.skill.trim();
+    }
+    const manual = e.provenance?.manual as { skill?: unknown } | undefined;
+    if (typeof manual?.skill === 'string' && manual.skill.trim() && !manual.skill.startsWith('escurel:')) {
+      return manual.skill.trim();
+    }
+  }
+  for (const e of events) {
+    if (e.label_skill && !e.label_skill.startsWith('escurel:')) {
+      return e.label_skill;
+    }
+  }
+  return 'Run';
+}
+
+export function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEntry[] {
+  const byRun = new Map<string, EscurelEvent[]>();
+  const order: string[] = [];
+  for (const e of events) {
+    const rid = typeof e.run_id === 'string' && e.run_id.trim() ? e.run_id.trim() : undefined;
+    if (!rid) continue;
+    const list = byRun.get(rid);
+    if (list) {
+      list.push(e);
+    } else {
+      byRun.set(rid, [e]);
+      order.push(rid);
+    }
+  }
+  return order.map((rid) => {
+    const group = byRun.get(rid)!;
+    const latest = group[0]!;
+    return {
+      runId: rid,
+      shortId: shortRunId(rid),
+      title: pickRunTitle(group, rid),
+      status: humanizeRunStatus(group, latest.status || ''),
+      ...(latest.at ? { at: latest.at } : {}),
+    };
+  });
 }
 
 const VALID_TRANSCRIPT_KINDS = new Set<TranscriptKind>([
@@ -116,23 +205,6 @@ function mapToolCalls(calls: readonly RunToolCall[]): ToolCallRow[] {
     ...(c.result_summary ? { resultSummary: c.result_summary } : {}),
     ...(c.output ? { output: c.output } : {}),
   }));
-}
-
-function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEntry[] {
-  const seen = new Set<string>();
-  const out: RecentRunEntry[] = [];
-  for (const e of events) {
-    const rid = typeof e.run_id === 'string' && e.run_id.trim() ? e.run_id.trim() : undefined;
-    if (!rid || seen.has(rid)) continue;
-    seen.add(rid);
-    out.push({
-      runId: rid,
-      title: e.title || rid,
-      status: e.status || 'unknown',
-      ...(e.at ? { at: e.at } : {}),
-    });
-  }
-  return out;
 }
 
 function toneForStatus(kind: ThreadNodeKind, state: string | null): NodeTone {
@@ -426,6 +498,7 @@ export class EscurelRunsPanel extends LitElement {
   @state() private runnerActionPending = false;
 
   private cachedTranscript: TranscriptState | undefined;
+  private loadGeneration = 0;
 
   static override styles = [
     theme,
@@ -728,19 +801,30 @@ export class EscurelRunsPanel extends LitElement {
   }
 
   async loadRun(runId: string): Promise<void> {
-    if (!this.transport || !runId.trim()) return;
+    const trimmed = runId.trim();
+    if (!this.transport || !trimmed) return;
+    const gen = ++this.loadGeneration;
     this.loading = true;
     this.error = undefined;
-    this.runIdInput = runId;
+    this.runIdInput = trimmed;
     this.cachedTranscript = undefined;
+    // Immediately clear prior run state so Thread Graph and Detail never display a stale run while fetching.
+    this.runView = undefined;
+    this.threadView = undefined;
+    this.threadLayout = undefined;
+    this.threadFocus = undefined;
+    this.transcript = undefined;
+    this.rootEventId = undefined;
+    this.runPageId = undefined;
     try {
       const [eventsPage, rtRes] = await Promise.all([
-        this.transport.listEvents?.({ run_id: runId }) ??
+        this.transport.listEvents?.({ run_id: trimmed }) ??
           Promise.resolve({ events: [], has_more: false }),
         this.transport.listRuntimes
           ? this.transport.listRuntimes().catch(() => ({ runtimes: this.runtimes }))
           : Promise.resolve({ runtimes: this.runtimes }),
       ]);
+      if (gen !== this.loadGeneration) return;
       this.runtimes = rtRes.runtimes ?? this.runtimes;
       const rootEventId =
         eventsPage.events.find((e) => e.root_event_id)?.root_event_id ??
@@ -756,23 +840,26 @@ export class EscurelRunsPanel extends LitElement {
           ? await this.transport
               .listLineage({ root_event_id: rootEventId })
               .catch(() => ({ root_event_id: rootEventId, nodes: [] }))
-          : { root_event_id: rootEventId ?? runId, nodes: [] };
+          : { root_event_id: rootEventId ?? trimmed, nodes: [] };
+      if (gen !== this.loadGeneration) return;
 
       const callsRes = this.transport.getRunToolCalls
         ? await this.transport
-            .getRunToolCalls({ run_id: runId, limit: 100 })
+            .getRunToolCalls({ run_id: trimmed, limit: 100 })
             .catch(() => ({ calls: [], next_after: null }))
         : { calls: [], next_after: null };
+      if (gen !== this.loadGeneration) return;
       const calls = mapToolCalls(callsRes.calls ?? []);
 
-      this.runView = toRunView(
-        runId,
+      const nextRunView = toRunView(
+        trimmed,
         eventsPage.events,
         lineage.nodes ?? [],
         calls,
         callsRes.next_after ?? null,
         this.runtimes,
       );
+      this.runView = nextRunView;
       if (rootEventId && (lineage.nodes ?? []).length) {
         const built = buildThreadGraph(rootEventId, lineage.nodes);
         this.threadView = built.view;
@@ -784,14 +871,27 @@ export class EscurelRunsPanel extends LitElement {
         this.threadFocus = undefined;
       }
 
-      const tx = await this.fetchTranscriptState(runId);
+      // Enrich matching Recent pill with resolved skill/root title and real run status.
+      const resolvedTitle = pickRunTitle(eventsPage.events, trimmed);
+      const pillTitle =
+        resolvedTitle !== 'Run' ? resolvedTitle : (nextRunView.skill ?? resolvedTitle);
+      const pillStatus = humanizeRunStatus(eventsPage.events, nextRunView.status);
+      this.recentRuns = this.recentRuns.map((r) =>
+        r.runId === trimmed
+          ? { ...r, title: pillTitle, status: pillStatus }
+          : r,
+      );
+
+      const tx = await this.fetchTranscriptState(trimmed);
+      if (gen !== this.loadGeneration) return;
       this.cachedTranscript = tx;
       this.transcript = tx;
       this.discovered = true;
     } catch (e) {
+      if (gen !== this.loadGeneration) return;
       this.error = e instanceof Error ? e.message : String(e);
     } finally {
-      this.loading = false;
+      if (gen === this.loadGeneration) this.loading = false;
     }
   }
 
@@ -1006,6 +1106,10 @@ export class EscurelRunsPanel extends LitElement {
           aria-pressed=${this.subTab === 'thread' ? 'true' : 'false'}
           @click=${() => {
             this.subTab = 'thread';
+            const target = this.runIdInput.trim();
+            if (target && target !== this.runView?.runId && !this.loading) {
+              void this.loadRun(target);
+            }
           }}
         >
           Thread Graph
@@ -1070,10 +1174,11 @@ export class EscurelRunsPanel extends LitElement {
               (r) => html`<button
                 type="button"
                 data-run-id=${r.runId}
+                title=${r.runId}
                 aria-pressed=${this.runIdInput === r.runId ? 'true' : 'false'}
                 @click=${() => void this.loadRun(r.runId)}
               >
-                ${r.title} (${r.status})
+                ${r.title} · ${r.shortId} (${r.status})
               </button>`,
             )}
           </nav>`

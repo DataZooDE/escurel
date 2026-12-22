@@ -282,4 +282,163 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(transport.calls.some((c) => c.method === 'resolve' && c.args[0] === '[[sop-plan::q1-2027-emea]]')).to.be.true;
     expect(el.activePageId).to.equal('instances/sop-plan/q1-2027-emea');
   });
+
+  it('collapses internal escurel* system skills and shows only user skill count in header/overview', async () => {
+    const base = createFakeTransport();
+    const systemSkills = [
+      { ...DATAZOO_SKILLS[0]!, id: 'escurel-agent', title: 'Agent Profile' },
+      { ...DATAZOO_SKILLS[0]!, id: 'escurel-runtime', title: 'Runtime' },
+    ];
+    const transport: EscurelTransport = {
+      ...base,
+      async listSkills() {
+        return [...DATAZOO_SKILLS, ...systemSkills];
+      },
+      async listInstances(skillId) {
+        if (skillId.startsWith('escurel-')) return { instances: [], next_cursor: null };
+        return base.listInstances(skillId);
+      },
+    };
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const brandChip = el.shadowRoot?.querySelector('.brand-row .chip')?.textContent?.trim();
+    expect(brandChip).to.equal(String(DATAZOO_SKILLS.length));
+    const sysDetails = el.shadowRoot?.querySelector<HTMLDetailsElement>('details.system-skills');
+    expect(sysDetails).to.exist;
+    expect(sysDetails!.open).to.equal(false);
+    expect(sysDetails!.querySelector('summary')?.textContent).to.include('System skills (2)');
+  });
+
+  it('toggles the context rail drawer via Backlinks & Context button', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const toggle = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-context"]');
+    expect(toggle).to.exist;
+    expect(toggle!.getAttribute('aria-expanded')).to.equal('false');
+    toggle!.click();
+    await el.updateComplete;
+    expect(toggle!.getAttribute('aria-expanded')).to.equal('true');
+    expect(el.shadowRoot?.querySelector('.shell')?.classList.contains('context-open')).to.equal(true);
+    const closeBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="close-context"]');
+    expect(closeBtn).to.exist;
+    closeBtn!.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.shell')?.classList.contains('context-open')).to.equal(false);
+  });
+
+  it('renders structured diff_draft changes above collapsible raw markdown and refreshes tree after approve', async () => {
+    let promoted = false;
+    const base = createFakeTransport();
+    const transport: EscurelTransport & { calls: Array<{ method: string; args: unknown[] }> } = {
+      ...base,
+      calls: base.calls,
+      async listInstances(skillId) {
+        base.calls.push({ method: 'listInstances', args: [skillId] });
+        const existing = DATAZOO_INSTANCES[skillId] ?? [];
+        if (promoted && skillId === 'vendor') {
+          return {
+            instances: [
+              ...existing,
+              {
+                page_id: 'instances/vendor/new-approved',
+                skill: 'vendor',
+                frontmatter: { title: 'New Approved Vendor' },
+                at: '2026-12-22T08:00:00Z',
+              },
+            ],
+            next_cursor: null,
+          };
+        }
+        return { instances: existing, next_cursor: null };
+      },
+      async listDrafts() {
+        return promoted ? [] : DATAZOO_DRAFTS;
+      },
+      async diffDraft(draftId) {
+        base.calls.push({ method: 'diffDraft', args: [draftId] });
+        return {
+          ok: true,
+          draft_id: draftId,
+          target_page_id: 'instances/vendor/nordic-freight',
+          exists: true,
+          base_moved: true,
+          run_id: 'r1',
+          root_event_id: 'e1',
+          frontmatter_changes: [{ key: 'sla_pct', from: 98, to: 95 }],
+          block_changes: [{ anchor: 'summary', kind: 'replace', preview: 'SLA breached due to storm.' }],
+          issues: [],
+        };
+      },
+      async promoteDraft(draftId) {
+        promoted = true;
+        return base.promoteDraft(draftId);
+      },
+    };
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const draftBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-item');
+    draftBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    expect(transport.calls.some((c) => c.method === 'diffDraft')).to.equal(true);
+    const diffText = el.shadowRoot?.querySelector('.draft-structured-diff')?.textContent ?? '';
+    expect(diffText).to.include('sla_pct');
+    expect(diffText).to.include('98');
+    expect(diffText).to.include('95');
+    expect(diffText).to.include('SLA breached due to storm.');
+    expect(diffText).to.include('Target changed since draft');
+
+    const rawDetails = el.shadowRoot?.querySelector<HTMLDetailsElement>('details.raw-draft-details');
+    expect(rawDetails).to.exist;
+    expect(rawDetails!.open).to.equal(false);
+
+    const callsBeforeApprove = transport.calls.filter((c) => c.method === 'listInstances').length;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve')!.click();
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+
+    const callsAfterApprove = transport.calls.filter((c) => c.method === 'listInstances').length;
+    expect(callsAfterApprove).to.be.greaterThan(callsBeforeApprove);
+    const vendorRow = Array.from(el.shadowRoot?.querySelectorAll('.skill-row') ?? []).find((b) =>
+      b.textContent?.includes('Supplier Risk'),
+    );
+    expect(vendorRow?.querySelector('.count-badge')?.textContent?.trim()).to.equal(
+      String((DATAZOO_INSTANCES.vendor?.length ?? 0) + 1),
+    );
+  });
+
+  it('hides duplicate Page/Markdown view toggle inside page-as-ui when embedded in Explore', async () => {
+    const transport = createFakeTransport();
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    const pageEl = el.shadowRoot?.querySelector('escurel-page-as-ui');
+    expect(pageEl).to.exist;
+    expect(pageEl?.shadowRoot?.querySelector('.toggle')).to.not.exist;
+    expect(el.shadowRoot?.querySelector('.toggle-raw')?.textContent?.trim()).to.equal('Raw Markdown');
+  });
 });
