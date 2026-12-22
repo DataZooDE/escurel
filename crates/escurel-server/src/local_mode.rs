@@ -968,6 +968,22 @@ pub(crate) async fn serve_local(
         let mut state = build_app_state(ws_cfg, Arc::clone(&metrics_registry)).await?;
         state.local_mode = true;
         state.local_token = config.local_token.clone();
+        if state.verifier.is_none()
+            && let Some(signer) = state.signer.as_ref()
+            && let Ok(jwk) = serde_json::from_value::<escurel_auth::JwkRaw>(signer.public_jwk())
+        {
+            let oidc_cfg =
+                escurel_auth::OidcConfig::new(signer.issuer().to_owned(), "escurel".to_owned())
+                    .with_minting_identity(signer.issuer().to_owned(), signer.kid().to_owned());
+            match escurel_auth::OidcVerifier::from_static_jwk(oidc_cfg, &jwk) {
+                Ok(v) => state.local_verifier = Some(Arc::new(v)),
+                Err(e) => tracing::warn!(
+                    workspace = %name,
+                    error = %e,
+                    "local mode: failed to build local JWT verifier for minted run tokens"
+                ),
+            }
+        }
         if let Some(peer_cfg) = peer_sync_map.get(name) {
             state.peer_mirror = Some(Arc::clone(&peer_cfg.peer_mirror));
             state.peer_sync_status = Some(Arc::clone(&peer_cfg.status));

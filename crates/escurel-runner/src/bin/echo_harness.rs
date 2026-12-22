@@ -211,7 +211,13 @@ fn render_frontmatter(value: Option<&Value>) -> String {
     let mut out = String::from("---\n");
     for (key, val) in obj {
         let rendered = match val {
-            Value::String(s) => s.clone(),
+            Value::String(s) => {
+                if needs_yaml_quoting(s) {
+                    yaml_quote(s)
+                } else {
+                    s.clone()
+                }
+            }
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => n.to_string(),
             Value::Null => String::new(),
@@ -223,6 +229,30 @@ fn render_frontmatter(value: Option<&Value>) -> String {
     }
     out.push_str("---\n");
     out
+}
+
+/// Whether a string frontmatter value must be double-quoted so YAML parsers
+/// and Escurel's `frontmatter_wikilink_unquoted` lint preserve it as a string.
+fn needs_yaml_quoting(s: &str) -> bool {
+    if s.is_empty() || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return true;
+    }
+    if s.contains("[[") || s.contains("]]") || s.contains(": ") || s.contains(" #") {
+        return true;
+    }
+    if s.chars().any(|c| matches!(c, '\n' | '\r' | '\t' | '"' | '\\' | '{' | '}' | '[' | ']' | ',' | '&' | '*' | '!' | '|' | '>' | '\'' | '%' | '@' | '`')) {
+        return true;
+    }
+    if s.starts_with(['-', '?', ':']) {
+        return true;
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+    ) {
+        return true;
+    }
+    s.parse::<f64>().is_ok()
 }
 
 /// The page's frontmatter without the row's source columns: for a `rows` instance, `expand` merges
@@ -1581,6 +1611,35 @@ mod tests {
         ];
         let picked = pick_event(&inbox, Some("NEW")).expect("an event");
         assert_eq!(picked["event_id"], "NEW");
+    }
+
+    #[test]
+    fn render_frontmatter_quotes_wikilinks_and_yaml_specials() {
+        let fm = json!({
+            "kind": "instance",
+            "skill": "claim",
+            "id": "fnol-24902",
+            "policy": "[[triage-policy::fnol-default]]",
+            "note": "has: colon",
+            "flag": "true"
+        });
+        let rendered = render_frontmatter(Some(&fm));
+        assert!(
+            rendered.contains("policy: \"[[triage-policy::fnol-default]]\"\n"),
+            "wikilink must be double-quoted to avoid frontmatter_wikilink_unquoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("note: \"has: colon\"\n"),
+            "colon-space scalar must be quoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("flag: \"true\"\n"),
+            "boolean-like string must be quoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("kind: instance\n"),
+            "plain scalar stays unquoted:\n{rendered}"
+        );
     }
 
     #[test]

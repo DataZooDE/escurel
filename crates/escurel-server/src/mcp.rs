@@ -1163,14 +1163,15 @@ fn wrap_tool_result(payload: Value, rejected: bool) -> Value {
     })
 }
 
-/// The one-or-two-line text of a tool result: what came back and where the rest is. The full payload is
-/// `structuredContent` alone (it used to be sent twice, once as a JSON string here, doubling the tokens
-/// of every call). A refusal's summary carries its first issue's code and message, so a client that
-/// reads only the text still learns WHY.
+/// Serialise the compact JSON payload into `content[0].text` alongside `structuredContent`
+/// (MCP 2025-06-18 backwards-compatibility contract so clients that read only `content[]` — such as
+/// Pi `--exposure direct` — see the real data). Refusals keep a concise `Refused: <code>: <message>`
+/// header, missing pages keep `Not found (page: null): ...`, and minted tokens are NEVER repeated
+/// into `content[0].text` (the text lands in transcripts and logs).
 fn summarise_payload(payload: &Value) -> String {
     const MORE: &str = "Full result in structuredContent.";
     let Some(obj) = payload.as_object() else {
-        return format!("{} {MORE}", short(&payload.to_string(), 200));
+        return serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string());
     };
     if obj.get("ok") == Some(&Value::Bool(false))
         && let Some(issue) = obj.get("issues").and_then(|i| i.get(0))
@@ -1215,43 +1216,7 @@ fn summarise_payload(payload: &Value) -> String {
             "Agent token minted (secret: read it from structuredContent.token){expires}{run}."
         );
     }
-    let mut parts: Vec<String> = Vec::new();
-    for (k, v) in obj {
-        match v {
-            Value::Array(a) => parts.push(format!("{} {k}", a.len())),
-            Value::Null => {}
-            Value::Bool(b)
-                if k == "ok" || k == "has_more" || k == "held_for_review" || k == "replayed" =>
-            {
-                if *b {
-                    parts.push(k.clone());
-                }
-            }
-            Value::String(c) if k == "next_cursor" => {
-                parts.push(format!(
-                    "next_cursor={c} (pass it as `cursor` for the next page)"
-                ));
-            }
-            _ => {}
-        }
-    }
-    let mut head = if parts.is_empty() {
-        format!("{} keys", obj.len())
-    } else {
-        parts.join(", ")
-    };
-    if let Some(w) = obj
-        .get("issues")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        head.push_str(&format!(
-            ", {} issue(s): {}",
-            w.len(),
-            w[0]["code"].as_str().unwrap_or("?")
-        ));
-    }
-    format!("{} {MORE}", short(&head, 240))
+    serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string())
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -1800,7 +1765,22 @@ async fn dispatch_tools_call(
             if restriction.is_some() {
                 restricted_capture_check(indexer, &caller, &params.arguments).await?;
             }
-            tool_capture_event(
+            let release_trigger = (caller.may_keep_books()
+                && params.arguments["label_skill"].as_str() == Some("escurel:run")
+                && params.arguments["title"].as_str() == Some("run-finished"))
+            .then(|| {
+                params.arguments["provenance"]["runner"]["event_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        params.arguments["provenance"]["runner"]["root_event_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+            })
+            .flatten();
+            let captured = tool_capture_event(
                 indexer,
                 caller,
                 bridge,
@@ -1810,7 +1790,20 @@ async fn dispatch_tools_call(
                 &state.events_tx,
                 params.arguments,
             )
-            .await
+            .await?;
+            // A finished run (processed no-op, planned, dead-lettered, or cancelled)
+            // releases its live claim lease so `list_inbox` diagnostics stop reporting
+            // `claimed` while preserving any `assign_event` tombstone.
+            if let Some(trigger_event_id) = release_trigger
+                && let Err(e) = state.event_claims.unclaim(&trigger_event_id)
+            {
+                tracing::warn!(
+                    event_id = %trigger_event_id,
+                    error = %e,
+                    "run-finished: claim not released"
+                );
+            }
+            Ok(captured)
         }
         "start_operation" => {
             tool_start_operation(

@@ -405,8 +405,11 @@ pub(super) async fn hold_if_review_required(
 ) -> Result<Option<Value>, JsonRpcError> {
     // A MACHINE is gated even when its token is admin: the runner mints its agents' run tokens with the
     // admin role, and a gate that waved admins through would not apply to the one caller it exists for.
-    // A PERSON who is admin, or on a plain agent token, is not a machine and writes directly.
-    if !is_machine_caller(caller) {
+    // In Solo Local Mode (`state.local_mode`), instance writes to skills declaring `autonomy: review | confirm`
+    // are also held as drafts so local governance matches the skill contract (promoting via `promote_draft`
+    // bypasses this gate, and skill pages remain editable directly).
+    let hold_for_local = state.local_mode && !is_skill_page(page_id);
+    if !is_machine_caller(caller) && !hold_for_local {
         return Ok(None);
     }
     // A skill page is the gate's own configuration: a run that could edit it could write

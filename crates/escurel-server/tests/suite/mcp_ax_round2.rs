@@ -498,7 +498,9 @@ async fn the_summary_text_carries_the_control_data() {
         .as_str()
         .expect("a next page");
     let text = text_of(&page);
-    assert!(text.contains(&format!("next_cursor={cursor}")), "{text}");
+    let parsed: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("content[0].text should be JSON ({e}): {text}"));
+    assert_eq!(parsed["next_cursor"].as_str(), Some(cursor), "{text}");
 
     // A refusal's guidance is not cut mid-sentence.
     let refused = call(&p, &t, "update_page", json!({ "page_id": "markdown/instances/note/c.md", "content": "no frontmatter at all, but long enough to be a body " })).await;

@@ -1,6 +1,7 @@
 ---
 kind: skill
 id: document
+title: Document
 summary: Uploaded PDF, Office, Markdown, or text file extracted and chunked for search.
 description: An uploaded PDF, Word, PowerPoint, Excel, Markdown, or plain-text file extracted and chunked for search.
 acl:

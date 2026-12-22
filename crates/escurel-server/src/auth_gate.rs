@@ -111,10 +111,16 @@ pub(crate) async fn authenticate(
                 let Some(token) = bearer_token(headers) else {
                     return Err(auth_failure("missing Authorization: Bearer header"));
                 };
-                if !local_token.verify(&token) {
-                    return Err(auth_failure("invalid local bearer token"));
+                if local_token.verify(&token) {
+                    return Ok(None);
                 }
-                Ok(None)
+                if let Some(local_verifier) = state.local_verifier.as_ref() {
+                    let served = state.served_tenant.as_deref();
+                    return enforce_auth(local_verifier, headers, served)
+                        .await
+                        .map(Some);
+                }
+                Err(auth_failure("invalid local bearer token"))
             }
             None => Ok(None),
         },

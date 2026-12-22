@@ -407,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&metrics),
                     Arc::clone(&inflight),
                     runs.clone(),
+                    gate.clone(),
                     Arc::new(Notify::new()),
                 )));
             }
@@ -420,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&metrics),
                 Arc::clone(&inflight),
                 runs.clone(),
+                gate.clone(),
                 Arc::clone(&drained),
             ));
         }
@@ -2492,6 +2494,7 @@ async fn dispatch_loop(
     metrics: Arc<Metrics>,
     inflight: InflightSlots,
     runs: escurel_runner_core::RunRegistry,
+    gate: Option<Arc<RuntimeGate>>,
     drained: Arc<Notify>,
 ) {
     // A PROBE, not the client this loop will use.
@@ -3189,11 +3192,14 @@ async fn dispatch_loop(
                 "dispatch: run was a clean no-op; recorded processed (converged, no cascade)"
             );
         }
-        // Release the in-flight quota slot now this run reached a terminal.
+        // Release the in-flight quota slot and local claim lease now this run reached a terminal.
         inflight
             .lock()
             .expect("inflight slots mutex")
             .remove(&trigger.event_id);
+        if let Some(gate) = &gate {
+            gate.release(&trigger.event_id);
+        }
         match (&report.confirmed, result) {
             (Some(effect), Ok(())) => {
                 record_run_terminal(&metrics, &trigger.tenant, "processed");

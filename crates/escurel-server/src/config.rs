@@ -3766,7 +3766,9 @@ impl EscurelConfig {
         // of this fn instead of installed a second time there.
         let telemetry_guard =
             crate::server::install_telemetry_with_format(&self.version, self.resolve_json_logs());
-        warn_if_cursor_key_unset();
+        if self.mode != crate::local_mode::ServerMode::Local {
+            warn_if_cursor_key_unset();
+        }
 
         if self.mode == crate::local_mode::ServerMode::Local {
             return self.build_local(telemetry_guard).await;
@@ -4722,6 +4724,12 @@ impl EscurelConfig {
         let embedder = Arc::new(self.build_embedder().await?);
         let verifier = self.build_verifier();
         let signer = self.build_signer()?;
+        let local_signing_pem = if signer.is_none() {
+            let signing_key_path = self.data_dir.join("signing.key");
+            Some(load_or_generate_local_signing_key(&signing_key_path)?)
+        } else {
+            None
+        };
         let default_ws = self
             .default_workspace
             .clone()
@@ -4783,7 +4791,11 @@ impl EscurelConfig {
                 })
             });
 
-            let seed_dir = resolve_workspace_seed_dir(ws, self.seed_dir.as_ref());
+            let seed_dir = resolve_or_materialize_workspace_seed_dir(
+                ws,
+                self.seed_dir.as_ref(),
+                &self.data_dir,
+            );
             let single_file = SingleFileStore {
                 tenant_dir: ws_dir.clone(),
                 rebuild_on_boot: self.rebuild_index_on_boot == RebuildIndexOnBoot::Always,
@@ -4868,7 +4880,26 @@ impl EscurelConfig {
                 mirror_sync: None,
                 mirror_directory: None,
                 verifier: verifier.clone(),
-                signer: signer.clone(),
+                signer: match (&signer, &local_signing_pem) {
+                    (Some(s), _) => Some(Arc::clone(s)),
+                    (None, Some(pem)) => {
+                        let ws_signer = escurel_auth::Signer::build(
+                            "escurel-local".to_owned(),
+                            "escurel".to_owned(),
+                            ws.name.clone(),
+                            None,
+                            pem,
+                        )
+                        .map_err(|_| ConfigError::InvalidValue {
+                            var: "ESCUREL_AUTH_SIGNING_KEY",
+                            value: "<redacted>".to_owned(),
+                            reason: "failed to build local signing identity",
+                        })?;
+                        tracing::debug!(workspace = %ws.name, reason = "auto-provisioned", "local signing identity ready");
+                        Some(Arc::new(ws_signer))
+                    }
+                    (None, None) => None,
+                },
                 bridge_mint: self.bridge_mint.clone(),
                 minted_run_sweep: None,
                 quota,
@@ -6318,6 +6349,167 @@ fn build_workspace_peer_mirror(
     Ok(Arc::new(peer_mirror))
 }
 
+/// Embedded files for the built-in `personal-kb` starter pack so local
+/// `--auto-init` works outside the repository without `<exe_dir>/packs/personal-kb`.
+const EMBEDDED_PERSONAL_KB_FILES: &[(&str, &str)] = &[
+    (
+        "README.md",
+        include_str!("../../../examples/personal-kb/README.md"),
+    ),
+    (
+        "skills/decision.md",
+        include_str!("../../../examples/personal-kb/skills/decision.md"),
+    ),
+    (
+        "skills/document.md",
+        include_str!("../../../examples/personal-kb/skills/document.md"),
+    ),
+    (
+        "skills/note.md",
+        include_str!("../../../examples/personal-kb/skills/note.md"),
+    ),
+    (
+        "skills/person.md",
+        include_str!("../../../examples/personal-kb/skills/person.md"),
+    ),
+    (
+        "skills/project.md",
+        include_str!("../../../examples/personal-kb/skills/project.md"),
+    ),
+];
+
+/// Materialize the embedded `personal-kb` starter pack under
+/// `<data_dir>/embedded-packs/personal-kb` (idempotent; only rewrites files
+/// whose bytes differ).
+fn materialize_embedded_personal_kb(data_dir: &std::path::Path) -> Result<PathBuf, std::io::Error> {
+    let root = data_dir.join("embedded-packs").join("personal-kb");
+    for (rel, contents) in EMBEDDED_PERSONAL_KB_FILES {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let current = std::fs::read_to_string(&dest).ok();
+        if current.as_deref() != Some(*contents) {
+            std::fs::write(&dest, contents)?;
+        }
+    }
+    Ok(root)
+}
+
+fn resolve_or_materialize_workspace_seed_dir(
+    ws: &crate::local_mode::WorkspaceConfig,
+    global_seed: Option<&PathBuf>,
+    data_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = resolve_workspace_seed_dir(ws, global_seed) {
+        return Some(dir);
+    }
+    match ws.pack.as_deref() {
+        Some("personal-kb") => match materialize_embedded_personal_kb(data_dir) {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %ws.name,
+                    %error,
+                    "failed to materialize embedded personal-kb starter pack"
+                );
+                None
+            }
+        },
+        Some(pack) => {
+            tracing::warn!(
+                workspace = %ws.name,
+                pack,
+                "configured starter pack directory was not found and no built-in fallback exists"
+            );
+            None
+        }
+        None => None,
+    }
+}
+
+/// Load or generate a persistent `0600` RSA signing key under `path` for
+/// `ServerMode::Local` when `ESCUREL_AUTH_SIGNING_KEY` is unset.
+fn load_or_generate_local_signing_key(path: &std::path::Path) -> Result<String, ConfigError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_AUTH_SIGNING_KEY",
+                value: path.display().to_string(),
+                reason: "local signing key path must not be a symlink",
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_AUTH_SIGNING_KEY",
+                    value: format!("{} (mode {mode:04o})", path.display()),
+                    reason: "local signing key file must have 0600 permissions on Unix",
+                });
+            }
+        }
+        let pem = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !pem.trim().is_empty() {
+            return Ok(pem);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|source| ConfigError::DataDir {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
+    let pem = escurel_auth::Signer::generate_rsa_pkcs1_pem().map_err(|_| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_AUTH_SIGNING_KEY",
+            value: "<redacted>".to_owned(),
+            reason: "failed to generate local RSA signing key",
+        }
+    })?;
+    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|source| ConfigError::ReadFile {
+            path: tmp.display().to_string(),
+            source,
+        })?;
+        file.write_all(pem.as_bytes())
+            .map_err(|source| ConfigError::ReadFile {
+                path: tmp.display().to_string(),
+                source,
+            })?;
+        let _ = file.sync_all();
+    }
+    std::fs::rename(&tmp, path).map_err(|source| {
+        let _ = std::fs::remove_file(&tmp);
+        ConfigError::ReadFile {
+            path: path.display().to_string(),
+            source,
+        }
+    })?;
+    Ok(pem)
+}
+
 fn resolve_workspace_seed_dir(
     ws: &crate::local_mode::WorkspaceConfig,
     global_seed: Option<&PathBuf>,
@@ -7595,5 +7787,49 @@ mod mirror_config_tests {
                 .mirror
                 .is_some()
         );
+    }
+
+    #[test]
+    fn embedded_personal_kb_materializes_with_document_title() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seed = materialize_embedded_personal_kb(dir.path()).unwrap();
+        for skill in ["document", "note", "decision", "person", "project"] {
+            let p = seed.join("skills").join(format!("{skill}.md"));
+            assert!(p.is_file(), "missing embedded skill {}", p.display());
+        }
+        let doc = std::fs::read_to_string(seed.join("skills/document.md")).unwrap();
+        assert!(
+            doc.contains("title: Document"),
+            "document.md should declare title: Document, got:\n{doc}"
+        );
+        // Second call is idempotent.
+        let seed2 = materialize_embedded_personal_kb(dir.path()).unwrap();
+        assert_eq!(seed, seed2);
+    }
+
+    #[test]
+    fn local_signing_key_is_0600_persists_and_rejects_symlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key_path = dir.path().join("signing.key");
+        let pem1 = load_or_generate_local_signing_key(&key_path).unwrap();
+        assert!(pem1.contains("BEGIN RSA PRIVATE KEY"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "signing.key must be 0600, got {mode:04o}");
+        }
+        let pem2 = load_or_generate_local_signing_key(&key_path).unwrap();
+        assert_eq!(pem1, pem2, "existing signing.key must be reused");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("signing-link.key");
+            std::os::unix::fs::symlink(&key_path, &link).unwrap();
+            assert!(
+                load_or_generate_local_signing_key(&link).is_err(),
+                "symlink signing key must be rejected"
+            );
+        }
     }
 }

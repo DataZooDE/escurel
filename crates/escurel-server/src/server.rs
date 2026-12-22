@@ -653,6 +653,9 @@ pub(crate) struct AppState {
     /// Live peer sync readiness summary for `/w/<ws>/readyz` and `/readyz`.
     pub(crate) peer_sync_status: Option<crate::local_mode::SharedPeerSyncStatus>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
+    /// Static-JWK verifier for tokens minted by the local gateway's own
+    /// signing key (only active in `ServerMode::Local` when OIDC is unset).
+    pub(crate) local_verifier: Option<Arc<OidcVerifier>>,
     /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
     pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
     /// `true` when serving in `ServerMode::Local` (`ESCUREL_MODE=local`, Solo Local Mode).
@@ -873,6 +876,7 @@ pub(crate) async fn build_app_state(
         peer_mirror: None,
         peer_sync_status: None,
         verifier: config.verifier.clone(),
+        local_verifier: None,
         local_token: None,
         local_mode: false,
         signer: config.signer.clone(),

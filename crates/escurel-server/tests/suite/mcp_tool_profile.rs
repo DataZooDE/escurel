@@ -31,9 +31,15 @@ const PERSONAL_TOOLS: &[&str] = &[
 ];
 
 const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
+    "assign_event",
     "capture_event",
+    "diff_draft",
+    "discard_draft",
     "fetch_blob",
+    "list_drafts",
     "list_events",
+    "list_inbox",
+    "promote_draft",
     "query_instance",
     "validate",
 ];
@@ -252,7 +258,7 @@ async fn knowledge_and_agent_profiles_and_invalid_profile_handling() {
     })
     .await;
 
-    // Knowledge profile: 15 tools (10 personal + 5 knowledge).
+    // Knowledge profile: 21 tools (10 personal + 11 knowledge).
     let k_resp = tools_list(&format!("{}?profile=knowledge", p.mcp_url()), None, None).await;
     let mut got_k = tool_names(&k_resp);
     got_k.sort();
@@ -1025,7 +1031,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         Some(("X-Escurel-Profile", "  KnOwLeDgE  ")),
     )
     .await;
-    assert_eq!(tool_names(&header_ws).len(), 15);
+    assert_eq!(tool_names(&header_ws).len(), 21);
 
     for bad_url in [
         format!("{}?profile=", p.mcp_url()),
@@ -1069,7 +1075,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         Some(("X-Escurel-Profile", "agent")),
     )
     .await;
-    assert_eq!(tool_names(&k_list).len(), 15);
+    assert_eq!(tool_names(&k_list).len(), 21);
     let k_refused = tools_call(
         &format!("{}?profile=full", pk.mcp_url()),
         Some(&admin_k),
@@ -1486,4 +1492,267 @@ async fn local_mode_excludes_cloud_tools_on_list_and_call_while_server_mode_keep
         .send()
         .await;
     let _ = child.wait();
+}
+
+#[tokio::test]
+async fn round1_local_mode_pack_json_mint_autonomy_and_claim_release() {
+    use assert_cmd::cargo::CommandCargoExt as _;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let token_path = root.path().join("token");
+    let token_value = "round1-local-regression-token";
+    std::fs::write(&token_path, format!("{token_value}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Run from temp dir OUTSIDE the git repo so embedded personal-kb fallback is exercised.
+    let mut child = Command::cargo_bin("escurel-server")
+        .expect("locate escurel-server")
+        .current_dir(root.path())
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .env_remove("ESCUREL_AUTH_SIGNING_KEY")
+        .env_remove("ESCUREL_CURSOR_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn escurel-server --local");
+
+    let stdout = child.stdout.take().expect("child stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read child stdout");
+        assert!(n != 0, "escurel-server exited before printing listen addr");
+        if let Some(rest) = line.trim().strip_prefix("escurel-server listening http=") {
+            break rest.to_owned();
+        }
+    };
+    let mcp_url = format!("http://{addr}/w/personal/mcp");
+
+    // 1. Embedded personal-kb skills are seeded, including `document` with title: Document.
+    let skills_resp = tools_call(&mcp_url, Some(token_value), None, "list_skills", json!({})).await;
+    assert_eq!(skills_resp["result"]["isError"], false, "{skills_resp}");
+    let skills_text = skills_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text");
+    let skills_json: Value = serde_json::from_str(skills_text)
+        .unwrap_or_else(|e| panic!("list_skills content[0].text must be JSON ({e}): {skills_text}"));
+    assert_eq!(skills_json, skills_resp["result"]["structuredContent"]);
+    let skill_ids: Vec<&str> = skills_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    for expected in ["document", "note", "decision", "person", "project"] {
+        assert!(
+            skill_ids.contains(&expected),
+            "missing embedded skill `{expected}` in {skill_ids:?}"
+        );
+    }
+    let doc_skill = skills_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "document")
+        .unwrap();
+    assert_eq!(doc_skill["title"], "Document", "{doc_skill}");
+
+    // 2. mint_run_token works out of the box in ServerMode::Local, and minted JWT authenticates.
+    let minted = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "mint_run_token",
+        json!({ "run_id": "run-local-01", "skill": "note" }),
+    )
+    .await;
+    assert_eq!(minted["result"]["isError"], false, "mint_run_token: {minted}");
+    let run_jwt = minted["result"]["structuredContent"]["token"]
+        .as_str()
+        .expect("minted run token")
+        .to_owned();
+    assert!(
+        !minted["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&run_jwt),
+        "minted token must never leak into content[0].text"
+    );
+    let who = tools_call(&mcp_url, Some(&run_jwt), None, "whoami", json!({})).await;
+    assert_eq!(who["result"]["isError"], false, "whoami with run jwt: {who}");
+    assert_eq!(who["result"]["structuredContent"]["subject"], "agent:note");
+    assert_eq!(who["result"]["structuredContent"]["tenant"], "personal");
+
+    // 3. Autonomy: review holds local writes as drafts and list_skills surfaces open_draft_count.
+    let review_skill = "---\nkind: skill\nid: proposal\ntitle: Proposal\nsummary: Needs review.\nautonomy: review\n---\n# Proposal\n";
+    let sk = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "update_page",
+        json!({ "page_id": "markdown/skills/proposal.md", "content": review_skill }),
+    )
+    .await;
+    assert_eq!(sk["result"]["isError"], false, "create review skill: {sk}");
+    let prop_md = "---\nkind: instance\nskill: proposal\nid: p-1\n---\n# P1\nNeeds approval.\n";
+    let held = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "update_page",
+        json!({ "page_id": "markdown/instances/proposal/p-1.md", "content": prop_md }),
+    )
+    .await;
+    assert_eq!(held["result"]["isError"], false, "held write: {held}");
+    assert_eq!(held["result"]["structuredContent"]["held_for_review"], true, "{held}");
+    let draft_id = held["result"]["structuredContent"]["draft"]["draft_id"]
+        .as_str()
+        .expect("draft.draft_id")
+        .to_owned();
+
+    let skills_with_draft =
+        tools_call(&mcp_url, Some(token_value), None, "list_skills", json!({})).await;
+    assert_eq!(
+        skills_with_draft["result"]["structuredContent"]["open_draft_count"],
+        1,
+        "list_skills must surface open_draft_count when drafts exist: {skills_with_draft}"
+    );
+    let promoted = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "promote_draft",
+        json!({ "draft_id": draft_id }),
+    )
+    .await;
+    assert_eq!(promoted["result"]["isError"], false, "promote_draft: {promoted}");
+
+    // 4. expand and search mirror real parseable JSON into content[0].text.
+    let exp = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "expand",
+        json!({ "page_id": "markdown/instances/proposal/p-1.md" }),
+    )
+    .await;
+    let exp_json: Value = serde_json::from_str(exp["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("expand content[0].text JSON");
+    assert_eq!(exp_json, exp["result"]["structuredContent"]);
+    assert_eq!(exp_json["frontmatter"]["id"], "p-1");
+
+    let search = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "search",
+        json!({ "q": "Needs approval" }),
+    )
+    .await;
+    let search_json: Value =
+        serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("search content[0].text JSON");
+    assert_eq!(search_json, search["result"]["structuredContent"]);
+
+    // 5. Claim released on run-finished for processed, planned, and dead_letter.
+    for (idx, status) in ["processed", "planned", "dead_letter"].iter().enumerate() {
+        let eid = format!("evt-claim-{idx}-{status}");
+        let cap = tools_call(
+            &mcp_url,
+            Some(token_value),
+            None,
+            "capture_event",
+            json!({
+                "event_id": eid,
+                "label_skill": "note",
+                "title": format!("Event {status}"),
+                "body": "hello"
+            }),
+        )
+        .await;
+        assert_eq!(cap["result"]["isError"], false, "{cap}");
+        let cl = tools_call(
+            &mcp_url,
+            Some(token_value),
+            None,
+            "claim_event",
+            json!({ "event_id": eid, "holder_id": "solo:test", "lease_secs": 300 }),
+        )
+        .await;
+        assert_eq!(cl["result"]["structuredContent"]["claimed"], true, "{cl}");
+        let fin = tools_call(
+            &mcp_url,
+            Some(token_value),
+            None,
+            "capture_event",
+            json!({
+                "event_id": format!("run:r-{idx}:finished"),
+                "label_skill": "escurel:run",
+                "kind": "system",
+                "title": "run-finished",
+                "body": json!({ "status": status }).to_string(),
+                "provenance": { "runner": { "run_id": format!("r-{idx}"), "event_id": eid } }
+            }),
+        )
+        .await;
+        assert_eq!(fin["result"]["isError"], false, "{fin}");
+    }
+    let inbox = tools_call(
+        &mcp_url,
+        Some(token_value),
+        None,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await;
+    for (idx, status) in ["processed", "planned", "dead_letter"].iter().enumerate() {
+        let eid = format!("evt-claim-{idx}-{status}");
+        let state = &inbox["result"]["structuredContent"]["diagnostics"]["events"][&eid]["state"];
+        assert_ne!(
+            state, "claimed",
+            "event {eid} ({status}) must not remain claimed after run-finished: {inbox}"
+        );
+    }
+
+    // Check stderr contains no ESCUREL_CURSOR_KEY warning in local mode.
+    let _ = reqwest::Client::new()
+        .post(mcp_url.replace("/w/personal/mcp", "/shutdown"))
+        .bearer_auth(token_value)
+        .send()
+        .await;
+    let out = child.wait_with_output().expect("wait escurel-server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("ESCUREL_CURSOR_KEY"),
+        "ServerMode::Local must not emit ESCUREL_CURSOR_KEY warning:\n{stderr}"
+    );
 }
