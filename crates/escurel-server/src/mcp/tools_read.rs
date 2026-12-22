@@ -55,6 +55,10 @@ pub(super) async fn tool_list_skills(
     value["evolve_source_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_candidate_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_comparison_revision_binding"] = json!("gateway-owned-v1");
+    let open_draft_count = super::tools_drafts::open_draft_count(indexer, &caller).await;
+    if open_draft_count > 0 {
+        value["open_draft_count"] = json!(open_draft_count);
+    }
     Ok(value)
 }
 

@@ -174,16 +174,14 @@ async fn mcp_streamable_http_lifecycle_round_trips() {
         content[0]["type"], "text",
         "first content block is text: {captured}"
     );
-    // The text block is a SHORT SUMMARY that points at `structuredContent` (it no longer repeats
-    // the payload, which doubled the tokens of every call).
+    // Per MCP 2025-06-18 backwards compatibility, content[0].text mirrors the compact JSON payload
+    // alongside structuredContent so text-only clients receive real data.
     let text = content[0]["text"].as_str().expect("content[0].text string");
-    assert!(text.len() < 400, "a summary, not the payload: {text}");
-    assert!(
-        text.contains("structuredContent"),
-        "says where the rest is: {text}"
-    );
+    let text_json: Value = serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("content[0].text must be valid JSON ({e}): {text}"));
     // Programmatic clients read the raw payload from `structuredContent`.
     let structured = &call_result["structuredContent"];
+    assert_eq!(&text_json, structured, "content[0].text mirrors structuredContent");
     let event_id = structured["event_id"]
         .as_str()
         .expect("event_id")

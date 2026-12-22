@@ -649,6 +649,14 @@ impl RuntimeGate {
         }
     }
 
+    /// Drop our local claim bookkeeping for `event_id` so the renewal loop
+    /// stops renewing it once the run reaches a terminal (processed, planned,
+    /// or dead-lettered).
+    pub fn release(&self, event_id: &str) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(event_id);
+    }
+
     /// Renew every lease this runner holds that has not lapsed — the runs it
     /// is executing — independent of the inbox loop, so a slow tick never
     /// lets one lapse. A lease of ours that already lapsed is dropped from

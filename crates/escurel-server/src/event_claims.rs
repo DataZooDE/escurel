@@ -166,6 +166,18 @@ impl EventClaims {
         Ok(())
     }
 
+    /// Drop a live lease on `event_id` when a runner finishes its run
+    /// (processed/no-op, planned, or dead-lettered) without assigning the
+    /// event. Never removes an `assign_event` [`PROCESSED`] tombstone.
+    pub(crate) fn unclaim(&self, event_id: &str) -> Result<(), duckdb::Error> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM event_claims WHERE event_id = ? AND holder <> ?",
+            params![event_id, PROCESSED],
+        )?;
+        Ok(())
+    }
+
     /// The CAS. The connection mutex makes read-decide-write one step, which
     /// is exactly what N concurrent claims need: one of them wins.
     fn compare_and_set(
@@ -264,6 +276,23 @@ mod tests {
             assert_eq!(lost.lease.holder, PROCESSED);
             assert!(!c.renew("e1", who, 1_000, at).unwrap().won, "{who} at {at}");
         }
+    }
+
+    #[test]
+    fn unclaim_clears_live_lease_without_erasing_processed_tombstone() {
+        let c = EventClaims::open(None).unwrap();
+        assert!(c.claim("e_live", "runner-1", 60_000, 100, None).unwrap().won);
+        assert!(c.live("e_live", 200).unwrap().is_some());
+        c.unclaim("e_live").unwrap();
+        assert_eq!(c.live("e_live", 200).unwrap(), None);
+
+        // An assign tombstone must survive unclaim.
+        assert!(c.claim("e_done", "runner-1", 60_000, 100, None).unwrap().won);
+        c.release("e_done", 200).unwrap();
+        c.unclaim("e_done").unwrap();
+        let lost = c.claim("e_done", "runner-2", 60_000, 300, None).unwrap();
+        assert!(!lost.won);
+        assert_eq!(lost.lease.holder, PROCESSED);
     }
 
     #[test]

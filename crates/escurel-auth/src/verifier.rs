@@ -547,6 +547,27 @@ impl OidcVerifier {
         Self { config, entries }
     }
 
+    /// Build a verifier backed solely by a single static JWK (no HTTP fetches).
+    ///
+    /// Used by `ServerMode::Local` so run-scoped JWTs minted by the local
+    /// gateway verify cleanly without an external OIDC issuer.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Jwks`] if `jwk` is invalid.
+    pub fn from_static_jwk(
+        config: OidcConfig,
+        jwk: &crate::jwks::JwkRaw,
+    ) -> Result<Self, AuthError> {
+        let jwks = JwksCache::from_static_jwk(jwk)?;
+        let entries = vec![TrustEntry {
+            issuer: config.issuer.clone(),
+            jwks,
+            bridge: false,
+            identities: true,
+        }];
+        Ok(Self { config, entries })
+    }
+
     /// Force a JWKS fetch now for every trusted issuer (e.g. to
     /// surface JWKS errors at startup instead of on the first request).
     pub async fn prime_cache(&self) -> Result<(), AuthError> {

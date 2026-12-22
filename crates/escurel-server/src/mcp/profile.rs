@@ -25,20 +25,27 @@ pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
     "provenance_ancestry",
 ];
 
-/// Additional 5 tools exposed under [`ToolProfile::Knowledge`] (15 total).
+/// Additional 11 tools exposed under [`ToolProfile::Knowledge`] (21 total):
+/// validation, events, inbox triage, blobs, stored queries, and draft review.
 pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
     "fetch_blob",
     "validate",
     "capture_event",
     "list_events",
+    "list_inbox",
+    "assign_event",
     "query_instance",
+    "list_drafts",
+    "diff_draft",
+    "promote_draft",
+    "discard_draft",
 ];
 
 /// Cloud, multi-tenant, OIDC-bridge, owned remote-store-mirror, and
 /// operator-only admin tools hidden and refused when `ServerMode::Local`
 /// (`ESCUREL_MODE=local`, Solo Local Mode) is active.
 ///
-/// Solo Local Mode keeps all 10 [`PERSONAL_PROFILE_TOOLS`], all 5
+/// Solo Local Mode keeps all 10 [`PERSONAL_PROFILE_TOOLS`], all 11
 /// [`KNOWLEDGE_EXTRA_TOOLS`], drafts/changesets/branches, Solo runner and
 /// workbench tools (`mint_run_token`, `claim_event`, `renew_claim`,
 /// `report_runner_status`, `report_progress`, `put_run_transcript`,

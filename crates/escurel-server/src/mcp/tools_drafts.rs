@@ -1042,6 +1042,21 @@ pub(super) async fn tool_create_draft(
     Ok(json!({ "ok": true, "draft": draft_to_json(&stored) }))
 }
 
+/// Count open drafts visible to `caller` (best-effort summary hint for
+/// `list_skills`, so even narrow tool profiles surface pending held drafts).
+pub(super) async fn open_draft_count(indexer: &Indexer, caller: &AclCaller<'_>) -> usize {
+    let Ok(drafts) = indexer.list_drafts(None).await else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for d in drafts {
+        if may_see(indexer, caller, &d).await.unwrap_or(false) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Everything still waiting, newest first.
 pub(super) async fn tool_list_drafts(
     indexer: &Indexer,
