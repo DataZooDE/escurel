@@ -58,12 +58,17 @@ Neither plugin requires Homebrew, WinGet, or Docker ahead of time:
       version from the matching platform archive line (`macos-arm64`, `macos-amd64`, `linux-amd64`,
       `linux-arm64`, or `windows-amd64`), verifies SHA-256 strictly before extraction, caches under
       `<data_dir>/escurel/bin/<version>/`, and updates `current`.
+
+   `ESCUREL_BIN`, `ESCUREL_FORCE_DOWNLOAD`, and `ESCUREL_RELEASE_BASE_URL` are **launcher-only**
+   environment variables, not `escurel-server` keys in
+   [`docs/deploy/env.md`](../../docs/deploy/env.md).
 3. **Workspace auto-init & daemon autostart:** `.mcp.json` invokes `escurel-launcher` with
    `mcp --autostart --auto-init` (reading `ESCUREL_MCP_TOOL_PROFILE` natively from the environment,
-   defaulting to `personal`), initializing
-   `~/Escurel/personal/` (`markdown/` + `blobs/` only) while keeping `config.toml`, your `0600`
-   bearer token, `server.lock`, and `escurel.duckdb` strictly in OS app data, and starting the
-   local daemon on demand.
+   defaulting to `personal`). `--auto-init` initializes `~/Escurel/personal/` (`markdown/` +
+   `blobs/` only) and starts the local daemon on demand; it opens Escurel Desktop too if already
+   installed (`ESCUREL_NO_TRAY=1` prevents that). `config.toml` stays in your OS config directory
+   (`~/.config/escurel/`, or `%APPDATA%\escurel\` on Windows); your `0600` bearer token,
+   `server.lock`, and `escurel.duckdb` stay strictly in OS app data.
 
 All diagnostic logs go strictly to `stderr`; `stdout` is reserved exclusively for JSON-RPC 2.0.
 
@@ -103,6 +108,8 @@ app data, the launcher prefers its cached `<data_dir>/escurel/bin/current/escure
   force the plugin to execute your Homebrew binary.
 - Or run `ESCUREL_FORCE_DOWNLOAD=1 "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" --prewarm` to refresh
   the plugin's cached release binary atomically.
+
+Both variables are read by the launcher only; setting them for `escurel-server` has no effect.
 
 ## Development & verification
 

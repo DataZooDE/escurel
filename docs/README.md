@@ -15,6 +15,7 @@ New to Escurel? Start with [Getting Started](guides/getting-started.md).
 | Goal | Start here |
 |---|---|
 | Install Escurel and launch my first local workspace in 3 minutes | [guides/getting-started.md](guides/getting-started.md) |
+| Tour Escurel Desktop: Knowledge Explorer, Draft Diff, Runtime Details & Local Workbench | [guides/desktop-ui.md](guides/desktop-ui.md) |
 | Connect Claude Code (plugin or CLI), Claude Desktop, VS Code, or Codex | [guides/claude-and-mcp.md](guides/claude-and-mcp.md) |
 | Sync across multiple devices or a small team (OneDrive / Google Drive) | [guides/workspaces-and-sync.md](guides/workspaces-and-sync.md) |
 | Enable semantic search (Gemini / OpenAI / OpenRouter) or stay `$0` FTS-only | [guides/embeddings-and-search.md](guides/embeddings-and-search.md) |
@@ -63,7 +64,7 @@ Deep dives for contributors and platform engineers.
 
 ## Elsewhere
 
-- [../README.md](../README.md) — overview, 3-minute quickstart, and Claude Code plugin
-- [../plugins/escurel/README.md](../plugins/escurel/README.md) — Claude Code plugin details and privacy note
+- [../README.md](../README.md) — overview, 3-minute quickstart, and Claude Code & Codex plugins
+- [../plugins/escurel/README.md](../plugins/escurel/README.md) — Claude Code & Codex plugins: details and privacy note
 - [../CHANGELOG.md](../CHANGELOG.md) — release history and breaking changes
 - [notes/README.md](notes/README.md) — engineering notes and discovered gotchas

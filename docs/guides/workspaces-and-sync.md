@@ -40,7 +40,7 @@ ESCUREL_WORKSPACE=team escurel search "Q4 roadmap"
 |---|---|---|---|
 | **Local synced folder** (`--sync-dir`) | OneDrive, Google Drive Desktop, Dropbox, or Obsidian Sync + `escurel init --sync-dir <path>` | None | Devices that already run a desktop sync client |
 | **Ownerless Cloud API (`PeerMirror`)** | `escurel mirror login onedrive` or `escurel mirror login gdrive` | None | Linux / headless machines, or teams without desktop sync clients |
-| **Team Server (`ESCUREL_MODE=server`)** | Docker / systemd / DataZoo substrate (`docs/deploy/`) | Yes | Teams > 15 people, OIDC RBAC, real-time CRDT co-editing, `autonomy: review` approval queues |
+| **Team Server (`ESCUREL_MODE=server`)** | Docker / systemd / DataZoo substrate (`docs/deploy/`) | Yes | Teams > 15 people; adds multi-user OIDC RBAC, real-time CRDT co-editing, and shared team approval queues (Solo local mode already supports local `autonomy: review` drafts) |
 
 ---
 
@@ -58,7 +58,8 @@ escurel workspace add team --pack personal-kb --sync-dir ~/OneDrive/Shared/TeamK
 - **Zero hidden clutter:** Inside `--sync-dir`, Escurel writes **only** canonical `markdown/` and
   `blobs/`. All derived indexes (`escurel.duckdb`, WAL files), `server.lock`, bearer tokens, and
   OAuth credentials live strictly in your OS-local app data directory (`~/.local/share/escurel/`,
-  `~/Library/Application Support/escurel/`, or `%LOCALAPPDATA%\escurel\`).
+  `~/Library/Application Support/escurel/`, or `%LOCALAPPDATA%\escurel\`). `config.toml` lives in
+  your OS config directory (`~/.config/escurel/` or `%APPDATA%\escurel\`).
 - **Live cross-platform folder watcher:** In `local` mode, Escurel watches `--sync-dir` using native
   OS file events (`notify`), debounces bursts, and automatically re-indexes changes synced down from
   your other devices or teammates.
@@ -112,11 +113,13 @@ Neither sync mode silently drops a concurrent edit:
 - **`PeerMirror`** saves concurrent remote revisions alongside the canonical page as
   `<name>.conflict-<device>-<timestamp>.md`.
 
-Escurel surfaces all detected conflicts in four places:
-1. `GET /w/<name>/readyz` (`components.sync_conflicts`)
+Escurel surfaces all detected conflicts in five places:
+1. `GET /w/<name>/readyz` (`watch.conflicts`, `peer_sync.conflicts`, and `watch_conflicts` /
+   `peer_conflicts` notices)
 2. `escurel doctor --format table`
 3. `escurel ui` (Conflicts view)
 4. VS Code (**Sync Conflicts** tree view)
+5. [**Escurel Desktop**](desktop-ui.md#overview) (sync-conflict badges)
 
 **To resolve a conflict:**
 1. Inspect the conflict file alongside its canonical page (in VS Code, `escurel ui`, or via

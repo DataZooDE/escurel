@@ -1,8 +1,8 @@
 # Connecting Claude Desktop, Claude Code, Codex, VS Code & MCP Clients
 
 Escurel is designed to keep your AI assistant's context window lean: instead of stuffing dozens of
-files or 60+ tool schemas into every prompt, you expose a compact **10-tool (`< 8 KB`)** MCP surface
-and retrieve only the exact blocks and pages needed. Online docs:
+files or up to 110 tool schemas (76 in Solo local mode) into every prompt, you expose a compact
+**10-tool (`< 8 KB`)** MCP surface and retrieve only the exact blocks and pages needed. Online docs:
 [escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/).
 
 ---
@@ -11,7 +11,7 @@ and retrieve only the exact blocks and pages needed. Online docs:
 
 | Profile | Tools | Schema size | Included tools |
 |---|---|---|---|
-| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** (`6,533` B) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
+| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** (`< 8,192` bytes) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
 | `knowledge` | **21** | Compact | `personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` |
 | `agent` | **49** (Solo) / **52** (server) | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
 | `full` | **76** (Solo) / **110** (server) | Reduced / Full | In `ESCUREL_MODE=local`, excludes 34 cloud/multi-tenant tools (`tenant_*`, `mint_user_token`, `mint_agent_token`, `issue_agent_token`, `revoke_agent_tokens`, RBAC group tools, `admin_quota`, `admin_audit`, `admin_webhook_deliveries`, `admin_index_query`, `admin_delete_chat_history`, `admin_purge_events`, `admin_list_lanes`, `admin_lane_keys`, `admin_lane_blob`, `publish_snapshot`, and owned remote store-mirror tools) on both `tools/list` and `tools/call` (`-32001` / `local_mode_restricted`). |
@@ -20,9 +20,17 @@ Profiles are **strictly non-widening**: a client requesting `?profile=full` (or 
 `X-Escurel-Profile: full`) against a server started with `ESCUREL_MCP_TOOL_PROFILE=personal` stays
 capped at `personal`.
 
+### Held writes in Solo local mode (`autonomy: review`)
+
+In `ESCUREL_MODE=local`, `update_page` on an instance of an `autonomy: review | confirm` skill does
+not change the page: it stages the write as an open draft, whoever calls it. Skill pages stay
+directly editable. `list_skills` returns `open_draft_count` whenever it is `> 0`, so even a
+`personal` client can tell you that drafts are waiting. To review and promote them, use the
+`knowledge` profile, [Escurel Desktop](desktop-ui.md#draft-review), VS Code, or `escurel draft`.
+
 ### MCP Apps (`ui://`, SEP-1865)
 
-`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 10 tools (`6,533` bytes `< 8,192`).
+`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 10 tools (`< 8 KB`). The same views run in Escurel Desktop — see [Escurel Desktop UI](desktop-ui.md).
 
 - `explorer.html`: `search`, `list_skills`, `list_instances`
 - `page.html`: `expand`
@@ -59,10 +67,14 @@ codex plugin add escurel
    matching release archive (`macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`,
    `windows-amd64`) from `ESCUREL_RELEASE_BASE_URL` (default GitHub Releases `/latest/download`),
    verifies `SHA256SUMS` strictly before extraction, and caches it under OS app data. Pin a version
-   with `ESCUREL_VERSION=<ver>` or override the binary with `ESCUREL_BIN`.
+   with `ESCUREL_VERSION=<ver>`, override the binary with `ESCUREL_BIN`, or force a fresh download
+   with `ESCUREL_FORCE_DOWNLOAD=1` (launcher-only env vars, not server keys in
+   [`docs/deploy/env.md`](../deploy/env.md); `ESCUREL_VERSION` pins the launcher release here).
 3. **Workspace auto-init & Escurel Desktop:** Creates `~/Escurel/personal/` (`markdown/` + `blobs/`
-   only), keeps `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` in OS
-   app data, and starts the local daemon and **Escurel Desktop** on demand.
+   only), keeps `config.toml` in your OS config directory (`~/.config/escurel/`, or
+   `%APPDATA%\escurel\` on Windows) and the `0600` bearer token, `server.lock`, and
+   `escurel.duckdb` in OS app data, and starts the local daemon on demand (and opens
+   **Escurel Desktop** if already installed; set `ESCUREL_NO_TRAY=1` to prevent that).
 
 ### Bundled plugin skills (6)
 
@@ -158,7 +170,7 @@ escurel connect claude-desktop --dry-run
 
 `escurel connect claude-desktop` locates `claude_desktop_config.json` on macOS, Windows, and Linux,
 creates a `.bak` backup before editing, and registers `escurel mcp --profile personal --autostart`
-(or wire it with 1 click from **Escurel Desktop**).
+(or wire it with 1 click from [**Escurel Desktop**](desktop-ui.md#ai-clients)).
 
 ---
 

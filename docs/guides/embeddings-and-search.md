@@ -26,11 +26,20 @@ escurel up
 ```
 
 Or save a key safely into OS app data (`<data_dir>/secrets/<provider>.key`, mode `0600` on Unix)
-via `escurel embedding set --provider <p> --api-key-file <path>`. **Escurel Desktop** also detects
-standard env vars (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
-`ESCUREL_EMBEDDING_GEMINI_API_KEY`, `ESCUREL_EMBEDDING_OPENAI_API_KEY`) and lets you propose or
-override them without ever placing keys inside `~/Escurel/`. You can also edit `[embedding]` in
+via `escurel embedding set --provider <p> --api-key-file <path>`. You can also edit `[embedding]` in
 your OS `config.toml` and restart (`escurel down && escurel up`).
+
+To read a key from a file you manage (for example a mounted secret), point the server at it. A key
+file takes precedence over the key variables in the table:
+
+| Env var | Used by |
+|---|---|
+| `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE` | `gemini` |
+| `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | `openai`, `openrouter` |
+
+**Escurel Desktop** proposes keys it finds in `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`,
+or `OPENROUTER_API_KEY`. On save, it stores the key privately as a `0600` file in OS app data, never
+inside `~/Escurel/`. See [Escurel Desktop UI — Search & Models](desktop-ui.md#search--models).
 
 ---
 
@@ -48,7 +57,34 @@ environment — Escurel does **not** crash or silently pretend semantic search i
   - `notices`: includes `"semantic_search_disabled"` when running in `fts_only` mode.
 - `escurel doctor --format table` and `escurel ui` display the live retrieval mode directly.
 
-In production server deployments where silent FTS fallback is undesirable, set
+### When the provider rejects the key or is unreachable
+
+A key can be present and still be wrong. Escurel therefore makes one short test call to a hosted
+provider before it trusts it with your pages:
+
+- **On local boot,** a failed test call degrades the workspace to `fts_only` instead of failing
+  startup.
+- **During `embedding_reload`,** a failed test call refuses the change. The previously active
+  embedder stays in use, and the tool's response carries the diagnostic.
+
+After a degraded boot, `/readyz` explains the cause under `components.embedding_diagnostic`:
+
+```json
+{ "code": "embedding_auth_failed", "provider": "gemini", "http_status": 401 }
+```
+
+| `code` | Meaning |
+|---|---|
+| `embedding_auth_failed` | The provider rejected the API key |
+| `embedding_unavailable` | The provider was unreachable, timed out, or refused the request (model, quota, base URL) |
+
+`http_status` is omitted if the provider never answered. The same `code` appears in `notices`
+alongside `semantic_search_disabled`. The diagnostic never contains the API key or the provider's raw
+response body.
+
+### Refusing the fallback
+
+Where an FTS fallback is undesirable, typically in production server deployments, set
 `ESCUREL_EMBEDDER_REQUIRED=1` so the server refuses to boot if semantic embeddings are unavailable.
 
 ---

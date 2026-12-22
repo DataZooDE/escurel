@@ -25,9 +25,10 @@ live guide at [escurel.io/start/quickstart/](https://escurel.io/start/quickstart
   ```
 
 On first use, both plugins invoke `escurel-launcher` to fetch the latest release binary, verify
-`SHA256SUMS`, initialize `~/Escurel/personal/`, and start **Escurel Desktop**. Ask your AI client
-to set up Escurel or run `/escurel:setup` (`escurel-setup` plugin skill) to detect sync folders and
-wire other clients — see [Claude & MCP](claude-and-mcp.md).
+`SHA256SUMS`, initialize `~/Escurel/personal/`, and start the local daemon (opening **Escurel
+Desktop** too if already installed). Ask your AI client to set up Escurel or run `/escurel:setup`
+(`escurel-setup` plugin skill) to detect sync folders and wire other clients — see
+[Claude & MCP](claude-and-mcp.md).
 
 ### Option B — Escurel Desktop & CLI
 
@@ -52,7 +53,7 @@ If you prefer alternate OS installers:
   scoop bucket add datazoode https://github.com/DataZooDE/scoop-bucket
   scoop install escurel
   ```
-- **Linux:** `.AppImage`, `.deb`, or `.tar.gz` from GitHub Releases. On headless Linux, WSL, or
+- **Linux:** `.AppImage` / `.deb` (`amd64`) or `.tar.gz` (`amd64` / `arm64`) from GitHub Releases. On headless Linux, WSL, or
   SSH sessions without a display server, Escurel runs `escurel-server --local` and `escurel ui`
   directly.
 
@@ -68,6 +69,9 @@ workspace and start the local daemon:
 escurel init --pack personal-kb
 escurel up
 ```
+
+The `personal-kb` pack is embedded in `escurel-server` and seeds the workspace automatically on first
+local boot. It defines five skills: `Note`, `Project`, `Decision`, `Person`, and `Document`.
 
 Pass `--workspace`, `--pack project-memory`, `--provider`, or `--sync-dir` to customize
 initialization (see [Workspaces & Sync](workspaces-and-sync.md) and
@@ -144,15 +148,19 @@ Open **Escurel Desktop** for menu-bar status, the built-in **Knowledge Explorer 
 (shared Lit UI kit with VS Code and the 7 `ui://` MCP Apps), clickable **`Running` → Runtime
 Details** (live processes, DuckDB sizes, MCP endpoints/apps/tools with `Personal (10)` /
 `Knowledge (21)` / `All` pills, and ANSI-stripped redacted logs), workspace switching, 1-click AI
-client connectors, and conflict badges. The bundled **`escurel-runner`** stays off by default;
+client connectors, and conflict badges. See [Escurel Desktop UI](desktop-ui.md) for screenshots and
+walkthroughs of Explore, Draft Review, Runtime Details, and the Workbench. The bundled **`escurel-runner`** stays off by default;
 start it on demand when you want local event-driven runs:
 
 ```sh
-escurel runner detect                    # discovers claude, codex, gemini, agy
+escurel runner detect                    # discovers claude, codex, gemini, agy, plus pi (detect-only) and echo
 escurel runner up --harness claude       # binds 127.0.0.1:18520..=18599; unlocks Inbox & Runs in Desktop
 escurel runner status
 escurel runner down
 ```
+
+`escurel-runner --version` checks the bundled runner binary without creating a ledger or binding a
+port.
 
 Use `escurel connect vscode` for deep Markdown/diff editing and `Escurel: Open inbox` /
 `Escurel: Open inspector`, or open the interactive **k9s-style terminal browser**:
@@ -176,14 +184,16 @@ that self-heals automatically on boot if corrupted or deleted.
 # Snapshot canonical markdown/, blobs/, and config.toml (never secrets or .duckdb)
 escurel backup --keep 7
 
-# Restore canonical files from a backup archive (DuckDB rebuilds cleanly on next boot)
-escurel restore /path/to/escurel-personal-2026-12-19.tar.gz --force
+# Restore canonical files from a backup archive (DuckDB rebuilds cleanly on next boot).
+# Real archive names carry an extra nanosecond suffix after the timestamp.
+escurel restore /path/to/escurel-personal-20261219T120000Z.tar.gz --force
 ```
 
 ---
 
 ## Next Steps
 
+- **Tour every view of the desktop app:** [Escurel Desktop UI](desktop-ui.md)
 - **Connect Claude Desktop, Claude Code, Codex, or VS Code:** [Claude & MCP Guide](claude-and-mcp.md)
 - **Sync across devices or a small team (2–15 people):** [Workspaces & Sync Guide](workspaces-and-sync.md)
 - **Turn on hybrid semantic search (Gemini / OpenAI / OpenRouter):** [Embeddings & Search Guide](embeddings-and-search.md)
