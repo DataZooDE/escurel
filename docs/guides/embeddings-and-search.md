@@ -25,7 +25,12 @@ escurel init --pack personal-kb --provider gemini
 escurel up
 ```
 
-Or edit `[embedding]` in your OS `config.toml` and restart (`escurel down && escurel up`).
+Or save a key safely into OS app data (`<data_dir>/secrets/<provider>.key`, mode `0600` on Unix)
+via `escurel embedding set --provider <p> --api-key-file <path>`. **Escurel Desktop** also detects
+standard env vars (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
+`ESCUREL_EMBEDDING_GEMINI_API_KEY`, `ESCUREL_EMBEDDING_OPENAI_API_KEY`) and lets you propose or
+override them without ever placing keys inside `~/Escurel/`. You can also edit `[embedding]` in
+your OS `config.toml` and restart (`escurel down && escurel up`).
 
 ---
 

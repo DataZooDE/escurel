@@ -118,12 +118,20 @@ app data (`~/Library/Application Support/escurel/`, `~/.local/share/escurel/`, o
 ### 🎯 Token-efficient MCP & Tool Profiles
 *Guide: [Connecting Claude Code, Claude Desktop, VS Code & MCP](docs/guides/claude-and-mcp.md)*
 
-- **Lean by default:** `personal` exposes **10 core tools under `< 8 KB`** (`list_skills`,
-  `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`,
-  `ingest_upload`, `provenance_ancestry`) so tool definitions don't eat your prompt budget.
-- **Scale up as needed:** `knowledge` (15 tools), `agent` (all non-admin agent tools), and `full`
-  (all 60+ tools including admin). Per-request `?profile=` / `X-Escurel-Profile` can only narrow,
-  never widen, the server's configured profile.
+- **Lean by default:** `personal` exposes **10 core tools under `< 8 KB`** (`6,533` bytes;
+  `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`,
+  `delete_page`, `ingest_upload`, `provenance_ancestry`) so tool definitions don't eat your prompt
+  budget.
+- **Scale up as needed (trimmed in Solo):** `knowledge` (15 tools), `agent` (49 in Solo local mode /
+  52 in server mode), and `full` (**76 tools in Solo local mode**, excluding 34 cloud/multi-tenant
+  tools like `tenant_*`, `mint_user_token`, `mint_agent_token`, `admin_quota`,
+  `admin_webhook_deliveries`, and remote store-mirror controls on both `tools/list` and `tools/call`
+  with `-32001` / `local_mode_restricted`; **110 tools** in server mode). Per-request `?profile=` /
+  `X-Escurel-Profile` can only narrow, never widen, the server's configured profile.
+- **7 offline MCP Apps (`ui://`, SEP-1865):** `escurel-server` embeds self-contained single-file
+  HTML views (`explorer`, `page`, `skill`, `review`, `inspector`, `run`, `inbox`) with empty CSP
+  arrays (`connectDomains: []`, `resourceDomains: []`) served via `resources/list` and
+  `resources/read` (`text/html;profile=mcp-app`) without enlarging `?profile=personal`.
 - **Zero-friction stdio bridge:** `escurel mcp --autostart` speaks concurrent JSON-RPC 2.0 over
   `stdin`/`stdout`, starts `escurel-server --local` on demand, and switches seamlessly to remote
   servers when `ESCUREL_SERVER` and `ESCUREL_TOKEN` are set.
@@ -234,9 +242,10 @@ Full package matrix and compatibility notes: [escurel.io/start/install/](https:/
 | **Docker** | `cd deploy/compose && docker compose up -d --build` | Team / Organisation server mode ([docs/deploy/README.md](docs/deploy/README.md)) |
 | **Source** | `cargo build --release -p escurel-cli -p escurel-server` | Rust ≥ 1.91; `libduckdb` downloads automatically |
 
-Every desktop release archive bundles `escurel`, `escurel-server`, `libduckdb`, the `personal-kb`
-and `project-memory` starter packs, and embeds the matching VS Code `.vsix` inside `escurel` so
-`escurel connect vscode` works offline.
+Every desktop release archive bundles `escurel`, `escurel-server`, `escurel-runner`, `libduckdb`,
+the `personal-kb` and `project-memory` starter packs (inside `Escurel.app/Contents/Helpers/` on
+macOS for strict `codesign` compliance), and embeds the matching VS Code `.vsix` inside `escurel`
+so `escurel connect vscode` works offline.
 
 ---
 
@@ -250,6 +259,8 @@ pass `--format table` for human output. Errors are emitted as JSON on stderr wit
 escurel init --pack personal-kb [--provider gemini] [--sync-dir ~/OneDrive/Escurel]
 escurel workspace list | add <name> | use <name> | remove <name>
 escurel up | down | status | doctor
+escurel runner detect | up [--harness claude] | status | down
+escurel embedding status | set --provider <p> --api-key-file <path>
 escurel backup --keep 7 | restore <archive.tar.gz>
 escurel mirror login onedrive|gdrive --folder "Escurel/KB" --client-id <id>
 escurel connect claude-code | claude-desktop | codex | vscode
@@ -273,10 +284,20 @@ escurel agent token issue scribe --ttl 30d
 escurel admin tenant list
 ```
 
-- **Escurel Desktop:** Native menu-bar / system-tray app for guided `~/Escurel` setup, live
-  `/readyz` status (`fts_only` vs `hybrid`), workspace switching, 1-click AI client connectors,
-  sync-conflict badges, backups, and login autostart. On headless Linux / WSL / SSH, Escurel runs
-  `escurel-server --local` directly with the CLI and `escurel ui`.
+- **Escurel Desktop:** Native menu-bar / system-tray app (`apps/escurel-desktop/`) featuring a
+  built-in **Knowledge Explorer (`Explore`)** sharing Lit 3.2 components (`packages/escurel-ui/`)
+  with VS Code and the 7 `ui://` MCP Apps, a clickable **`Running` → Runtime Details** inspector
+  (live `escurel-server` / `escurel-runner` processes, DuckDB/ledger sizes, MCP endpoints/apps/tools
+  with **`Personal (10)` | `Knowledge (15)` | `All`** filter pills, and ANSI-stripped redacted
+  `server.log` / `runner.log` tails), self-healing local ports (`127.0.0.1:8080` → `18420..=18499`;
+  runner `18520..=18599`), safe `0600` OS app-data API key detection (proposing `GEMINI_API_KEY`,
+  `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or overrides), workspace switching, 1-click AI client connectors,
+  sync-conflict badges, backups, and login autostart. The bundled **`escurel-runner`** stays off
+  by default; starting it (`escurel runner up` or the Desktop toggle) unlocks **Inbox & Events**,
+  **Runs & Harnesses**, **Run with Harness…**, and live run controls (**Pause/Resume**, **Cancel**,
+  **Retry**, **Steer**). **Inspector** in Solo mode is toggled under **Settings → Developer
+  Inspector**; **Chat** unlocks on remote Team/Organisation gateways. On headless Linux / WSL / SSH,
+  Escurel runs `escurel-server --local` directly with the CLI and `escurel ui`.
 - **Terminal UI (`escurel ui`):** Interactive k9s-style browser (`crates/escurel-tui`) with skill →
   instance → page drilldown, search, workspace switcher, health/retrieval status, and sync
   conflicts (`/` filter, `?` help, `q` / `Ctrl-C` quit).
@@ -323,7 +344,7 @@ four bounded read-only provenance tools over stock DuckDB: `provenance_ancestry`
 ```sh
 scripts/install-hooks.sh       # once per clone: enables .githooks/pre-push
 scripts/check.sh               # fmt, clippy (+ shipped features), workspace tests
-scripts/check.sh --list        # all steps, including explore / vscode / release / test-store-features
+scripts/check.sh --list        # all steps, including ui / vscode / release / test-store-features
 bash scripts/test-packaging.sh # verify release workflow, Homebrew/Scoop manifests & starter packs
 bash scripts/test-plugin.sh    # verify Claude Code plugin, CLI/MCP parity & relative doc links
 ```

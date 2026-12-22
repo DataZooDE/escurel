@@ -11,14 +11,26 @@ and retrieve only the exact blocks and pages needed. Online docs:
 
 | Profile | Tools | Schema size | Included tools |
 |---|---|---|---|
-| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
+| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** (`6,533` B) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
 | `knowledge` | **15** | Compact | `personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `query_instance` |
-| `agent` | All non-admin | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
-| `full` | All (60+) | Full | Includes admin/operator tools (requires admin role when auth is enabled) |
+| `agent` | **49** (Solo) / **52** (server) | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
+| `full` | **76** (Solo) / **110** (server) | Reduced / Full | In `ESCUREL_MODE=local`, excludes 34 cloud/multi-tenant tools (`tenant_*`, `mint_user_token`, `mint_agent_token`, `issue_agent_token`, `revoke_agent_tokens`, RBAC group tools, `admin_quota`, `admin_audit`, `admin_webhook_deliveries`, `admin_index_query`, `admin_delete_chat_history`, `admin_purge_events`, `admin_list_lanes`, `admin_lane_keys`, `admin_lane_blob`, `publish_snapshot`, and owned remote store-mirror tools) on both `tools/list` and `tools/call` (`-32001` / `local_mode_restricted`). |
 
 Profiles are **strictly non-widening**: a client requesting `?profile=full` (or header
 `X-Escurel-Profile: full`) against a server started with `ESCUREL_MCP_TOOL_PROFILE=personal` stays
 capped at `personal`.
+
+### MCP Apps (`ui://`, SEP-1865)
+
+`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 10 tools (`6,533` bytes `< 8,192`).
+
+- `explorer.html`: `search`, `list_skills`, `list_instances`
+- `page.html`: `expand`
+- `skill.html`: skill schema & instances view
+- `review.html`: `update_page`, `get_draft`, `list_drafts`
+- `inspector.html`: `list_runtimes`, `validate_bindings`, `validate_endpoints`, `list_credentials`, `list_endpoints`, `admin_webhook_deliveries`
+- `run.html`: `get_run_tool_calls`, `list_lineage`, `list_events`
+- `inbox.html`: `list_inbox`, `capture_event`, `assign_event`
 
 ---
 
@@ -182,7 +194,8 @@ Inside VS Code you get the Knowledge browser, Markdown/form editor, **Workspace 
   escurel mcp --profile personal --autostart --auto-init
   escurel --workspace work mcp --profile knowledge --no-autostart
   ```
-- **Direct HTTP MCP:** `POST http://127.0.0.1:8080/w/<workspace>/mcp?profile=personal` with header
+- **Direct HTTP MCP:** `POST http://127.0.0.1:8080/w/<workspace>/mcp?profile=personal` (or the
+  active fallback port in `18420..=18499` when `8080` is occupied) with header
   `Authorization: Bearer <token>`.
 
 ---

@@ -83,10 +83,10 @@ escurel doctor --format table
 ls ~/Escurel/personal/
 ```
 
-- `escurel status` reports the loopback daemon (`127.0.0.1:8080`) and the `personal` workspace as
-  ready.
-- `escurel doctor` verifies the `0600` bearer token, `server.lock`, active retrieval mode
-  (`fts_only` vs `hybrid`), and zero sync conflicts.
+- `escurel status` reports the loopback daemon (`127.0.0.1:8080`, automatically falling back to a
+  free port in `18420..=18499` if occupied) and the `personal` workspace as ready.
+- `escurel doctor` verifies the `0600` bearer token, `server.lock` / `server.lock.guard`, active
+  retrieval mode (`fts_only` vs `hybrid`), optional Solo runner status, and zero sync conflicts.
 - **Visible workspace folder vs. OS app data:**
 
 | Platform | Visible Workspace *(plain `.md` + `blobs/` only)* | Default `config.toml` | OS App Data (`token`, `server.lock`, `workspaces/<name>/escurel.duckdb`, cached binaries) |
@@ -140,9 +140,22 @@ escurel resolve '[[decision::use-offline-bm25]]'
 escurel page expand markdown/instances/decision/use-offline-bm25.md
 ```
 
-Open **Escurel Desktop** for menu-bar status, workspace switching, 1-click AI client connectors, and
-conflict badges; use `escurel connect vscode` for deep Markdown/diff editing; or open the
-interactive **k9s-style terminal browser**:
+Open **Escurel Desktop** for menu-bar status, the built-in **Knowledge Explorer (`Explore`)**
+(shared Lit UI kit with VS Code and the 7 `ui://` MCP Apps), clickable **`Running` → Runtime
+Details** (live processes, DuckDB sizes, MCP endpoints/apps/tools with `Personal (10)` /
+`Knowledge (15)` / `All` pills, and ANSI-stripped redacted logs), workspace switching, 1-click AI
+client connectors, and conflict badges. The bundled **`escurel-runner`** stays off by default;
+start it on demand when you want local event-driven runs:
+
+```sh
+escurel runner detect                    # discovers claude, codex, gemini, agy
+escurel runner up --harness claude       # binds 127.0.0.1:18520..=18599; unlocks Inbox & Runs in Desktop
+escurel runner status
+escurel runner down
+```
+
+Use `escurel connect vscode` for deep Markdown/diff editing and `Escurel: Open inbox` /
+`Escurel: Open inspector`, or open the interactive **k9s-style terminal browser**:
 
 ```sh
 escurel ui
