@@ -84,19 +84,26 @@ After wiring Claude Desktop (via `escurel.mcpb` or `escurel connect claude-deskt
 
 ### Step 3 — Verify daemon health & run a sample ingest
 
+In zero-pre-install plugin mode, `escurel` may not be on `PATH`. Always invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (or fall back to `escurel` if on `PATH`):
+
 ```sh
-escurel init --pack personal-kb          # skipped if already auto-initialized
-escurel up                               # starts 127.0.0.1:8080 if stopped
-escurel status --format table
-escurel doctor --format table
+ESCUREL="${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"
+if [ ! -x "$ESCUREL" ]; then ESCUREL="$(command -v escurel)"; fi
+
+"$ESCUREL" init --pack personal-kb        # skipped if already auto-initialized
+"$ESCUREL" up                             # starts 127.0.0.1:8080 if stopped
+"$ESCUREL" status --format table
+"$ESCUREL" doctor --format table
 ```
 
 Offer to ingest a small sample folder (PDF, DOCX, PPTX, XLSX, or Markdown) and verify recall immediately:
 
 ```sh
-escurel ingest <sample-folder> --recursive --fail-on-error
-escurel search "<query from sample>" --k 5 --format table
+"$ESCUREL" ingest <sample-folder> --recursive --fail-on-error
+"$ESCUREL" search "<query from sample>" --k 5 --format table
 ```
+
+(When running outside a plugin session with standalone CLI installed, the same commands are available as `escurel doctor`, `escurel status`, `escurel ingest`, etc.)
 
 Confirm that `~/Escurel/personal/` contains only `markdown/` and `blobs/`, while `config.toml`, the `0600` bearer token, `server.lock`, and `escurel.duckdb` remain in OS app data.
 

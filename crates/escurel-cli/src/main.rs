@@ -341,18 +341,109 @@ async fn run(cli: Cli) -> Result<()> {
         }
         other => {
             let fail_on_error = matches!(&other, Command::Ingest(a) if a.fail_on_error);
+            let compact_draft_table = matches!(
+                (&other, fmt),
+                (Command::Draft(agent::DraftCmd::List { full: false, .. }), Format::Table)
+            );
             let client = Client::connect(&server, token).await?;
-            let value = agent::run(&client, other).await?;
-            output::emit(&value, fmt)?;
-            if fail_on_error
-                && let Some(failed) = value.get("failed").and_then(serde_json::Value::as_u64)
-                && failed > 0
+            let mut value = agent::run(&client, other).await?;
+            if compact_draft_table
+                && let Some(drafts) = value
+                    .get_mut("drafts")
+                    .and_then(serde_json::Value::as_array_mut)
             {
-                anyhow::bail!("{failed} file(s) failed during ingest");
+                for d in drafts {
+                    if let Some(raw) = d.get("content").and_then(serde_json::Value::as_str) {
+                        d["content"] = json!(agent::draft_preview(raw));
+                    }
+                }
+            }
+            output::emit(&value, fmt)?;
+            if fail_on_error && let Some(msg) = ingest_error_message(&value) {
+                anyhow::bail!("{msg}");
             }
             return Ok(());
         }
     };
     output::emit(&value, fmt)?;
     Ok(())
+}
+
+/// Inspect an `ingest` response (batch summary or single-file result) and
+/// return an error message when `--fail-on-error` should exit non-zero.
+fn ingest_error_message(value: &serde_json::Value) -> Option<String> {
+    if let Some(failed) = value.get("failed").and_then(serde_json::Value::as_u64)
+        && failed > 0
+    {
+        return Some(format!("{failed} file(s) failed during ingest"));
+    }
+    let status = value.get("status").and_then(serde_json::Value::as_str);
+    let issue = value.get("issue").filter(|v| !v.is_null());
+    if matches!(status, Some("no_handler" | "failed" | "error")) || issue.is_some() {
+        let status_label = status.unwrap_or("error");
+        let detail = issue
+            .and_then(|i| {
+                let code = i.get("code").and_then(serde_json::Value::as_str);
+                let msg = i.get("message").and_then(serde_json::Value::as_str);
+                match (code, msg) {
+                    (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+                    (Some(c), None) => Some(c.to_owned()),
+                    (None, Some(m)) => Some(m.to_owned()),
+                    (None, None) => None,
+                }
+            })
+            .unwrap_or_default();
+        return if detail.is_empty() {
+            Some(format!("ingest failed with status `{status_label}`"))
+        } else {
+            Some(format!("ingest failed with status `{status_label}` ({detail})"))
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ingest_error_message;
+
+    #[test]
+    fn ingest_error_message_detects_batch_and_single_file_failures() {
+        assert!(
+            ingest_error_message(&json!({ "indexed": 1, "failed": 1 }))
+                .unwrap()
+                .contains("1 file(s) failed")
+        );
+        assert_eq!(ingest_error_message(&json!({ "indexed": 2, "failed": 0 })), None);
+
+        let no_handler = json!({
+            "event_id": "01TEST",
+            "status": "no_handler",
+            "issue": {
+                "code": "no_handler_skill",
+                "message": "no document skill accepts content type 'text/markdown'"
+            }
+        });
+        let msg = ingest_error_message(&no_handler).unwrap();
+        assert!(msg.contains("no_handler"), "{msg}");
+        assert!(msg.contains("no_handler_skill"), "{msg}");
+
+        assert!(ingest_error_message(&json!({ "status": "failed" })).is_some());
+        assert!(ingest_error_message(&json!({ "status": "error" })).is_some());
+        assert!(
+            ingest_error_message(&json!({
+                "status": "materialised",
+                "issue": { "code": "truncated", "message": "partial extract" }
+            }))
+            .is_some()
+        );
+        assert_eq!(
+            ingest_error_message(&json!({
+                "status": "materialised",
+                "issue": null
+            })),
+            None
+        );
+    }
 }

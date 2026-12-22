@@ -8,7 +8,7 @@ Diagnose an Escurel issue from live state and give a concrete, verified fix. Arg
 Use the `escurel-operate` and `escurel-setup` skills.
 
 1. Determine whether the user is targeting a **local** workspace or a **remote** server (`ESCUREL_SERVER` set).
-2. For local mode, run read-only diagnostics first:
+2. For local mode, run read-only diagnostics first (invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` in plugin mode, or fall back to `escurel` if on `PATH`):
    - `escurel --version`
    - `escurel status --format table`
    - `escurel doctor --format table`

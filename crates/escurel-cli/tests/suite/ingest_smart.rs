@@ -494,3 +494,62 @@ async fn smart_ingest_fail_on_error_exits_nonzero_while_emitting_summary() {
 
     h.process.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_file_ingest_fail_on_error_exits_nonzero_on_no_handler() {
+    let process = EscurelProcess::spawn(Opts {
+        auth: AuthMode::TestIssuer,
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant(TENANT)
+                .skill("note", NOTE_SKILL)
+                .done(),
+        ),
+        config_overrides: ConfigOverrides {
+            fts_refresh: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    })
+    .await;
+    let addr = process
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+    let bearer = process.mint_token(TENANT, Role::Admin);
+    let h = Harness {
+        process,
+        addr,
+        bearer,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let md_file = dir.path().join("incident.md");
+    std::fs::write(&md_file, "# Incident Briefing\n\nNo document skill seeded.\n").unwrap();
+
+    let out = run_cli(
+        &h,
+        vec![
+            "ingest".into(),
+            md_file.to_string_lossy().into_owned(),
+            "--fail-on-error".into(),
+        ],
+    )
+    .await;
+
+    assert!(
+        !out.status.success(),
+        "single-file --fail-on-error must exit non-zero on no_handler: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected structured JSON response on stdout even with --fail-on-error ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(body["status"], "no_handler", "body: {body}");
+
+    h.process.shutdown().await;
+}

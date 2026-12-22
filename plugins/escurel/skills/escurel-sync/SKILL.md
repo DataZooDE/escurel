@@ -17,7 +17,7 @@ user-invocable: false
 
 ## Managing named workspaces
 
-One local daemon serves all workspaces under `/w/<name>/mcp`:
+One local daemon serves all workspaces under `/w/<name>/mcp` (in zero-pre-install plugin mode, invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` or fall back to `escurel` if on `PATH`):
 
 ```sh
 escurel workspace list

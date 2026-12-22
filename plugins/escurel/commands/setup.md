@@ -8,8 +8,9 @@ Run the Escurel 3-step setup check for the user. Arguments: $ARGUMENTS
 Use the `escurel-setup` skill for exact flags, OS paths, and package commands.
 
 1. **Check installation & workspace state:**
-   - The plugin self-bootstraps via `escurel-launcher` (verifying `SHA256SUMS` and initializing `~/Escurel/personal/` with `--auto-init`).
-   - Run `escurel --version` and `escurel status --format table`. If `escurel` is not yet on `PATH` and the user wants the standalone CLI or Escurel Desktop, point them to `brew install --cask datazoode/tap/escurel` (macOS), `winget install DataZoo.Escurel` (Windows), `brew install datazoode/tap/escurel` (Linux), `uvx escurel init --pack personal-kb`, or GitHub Releases.
+   - The plugin self-bootstraps via `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (verifying `SHA256SUMS` and initializing `~/Escurel/personal/` with `--auto-init`).
+   - In zero-pre-install plugin mode, `escurel` may not be on `PATH`. Invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (or fall back to `escurel` if on `PATH`) for all CLI commands below (`--version`, `status --format table`, `doctor --format table`, `init`, `workspace`, `up`, `ingest`, `search`).
+   - Run `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" --version` and `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher" status --format table` (falling back to `escurel` if on `PATH`). If `escurel` is not yet on `PATH` and the user wants the standalone CLI or Escurel Desktop, point them to `brew install --cask datazoode/tap/escurel` (macOS), `winget install DataZoo.Escurel` (Windows), `brew install datazoode/tap/escurel` (Linux), `uvx escurel init --pack personal-kb`, or GitHub Releases.
    - If local config is not yet initialized, run `escurel init --workspace <name> --pack <pack> --provider <provider>` (defaulting to `personal`, `personal-kb`, and `zero` offline BM25 FTS; pass `--sync-dir <path>` if requested). If adding a second workspace, run `escurel workspace add <name> --pack <pack>` and `escurel workspace use <name>`.
 2. **Step 1 — Detect cloud sync & vault folders:**
    - Check for existing **OneDrive**, **Google Drive**, **iCloud**, **Dropbox**, and **Obsidian** folders (ask before moving or linking any folder).

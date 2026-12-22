@@ -52,6 +52,12 @@ fn render(v: &Value) -> String {
                 }
             }
         }
+        Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
+            out.push_str(&table(items));
+        }
+        Value::Array(items) if items.is_empty() => {
+            out.push_str("(none)\n");
+        }
         _ => out.push_str(&format!("{}\n", scalar(v))),
     }
     out
@@ -110,5 +116,36 @@ fn scalar(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::render;
+
+    #[test]
+    fn render_formats_top_level_object_array_as_table() {
+        let val = json!([
+            { "name": "echo", "path": "/usr/local/bin/escurel-echo-harness" },
+            { "name": "pi", "path": "/usr/bin/pi" },
+        ]);
+        let rendered = render(&val);
+        assert!(
+            rendered.contains("name") && rendered.contains("path") && rendered.contains("----"),
+            "expected formatted table headers and separator, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.trim_start().starts_with('['),
+            "top-level object array must not dump raw JSON in table mode:\n{rendered}"
+        );
+        assert!(rendered.contains("echo") && rendered.contains("/usr/bin/pi"));
+    }
+
+    #[test]
+    fn render_formats_empty_top_level_array_cleanly() {
+        let rendered = render(&json!([]));
+        assert_eq!(rendered.trim(), "(none)");
     }
 }

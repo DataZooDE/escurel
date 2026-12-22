@@ -17,6 +17,8 @@ user-invocable: false
 
 ## First-line local triage
 
+In zero-pre-install plugin mode, invoke `"${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher"` (or fall back to `escurel` if it is on `PATH`).
+
 ```sh
 escurel status --format table
 escurel doctor --format table
