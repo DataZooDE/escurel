@@ -1186,8 +1186,13 @@ fn escurel_runner_bin() -> PathBuf {
     panic!("escurel-runner binary missing after cargo build");
 }
 
+/// Runners pick their port from one shared range, and `runner up` cannot tell whose
+/// `/healthz` answered, so only one test at a time may start them.
+static RUNNER_PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn solo_runner_up_processes_captured_event_and_stops_cleanly() {
+    let _ports = RUNNER_PORTS.lock().await;
     let cli = IsolatedCli::new();
     let runner_bin = escurel_runner_bin();
 
@@ -1408,4 +1413,515 @@ async fn solo_runner_up_processes_captured_event_and_stops_cleanly() {
     );
     let rstatus_after = cli.run_json(&["runner", "status", "--json"]);
     assert_eq!(rstatus_after["running"], false);
+}
+
+// ---- Error contract, doctor hints, uninstall safety, process signalling ----
+
+impl IsolatedCli {
+    fn init_personal(&self) -> Value {
+        self.run_json(&[
+            "init",
+            "--workspace",
+            "personal",
+            "--provider",
+            "zero",
+            "--pack",
+            "personal-kb",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+    }
+
+    fn cmd_env(&self, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+        let mut cmd = Command::new(escurel_bin());
+        cmd.args(args)
+            .env("HOME", self._root.path())
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("ESCUREL_SERVER_BIN", &self.server_bin)
+            .env_remove("ESCUREL_SERVER")
+            .env_remove("ESCUREL_TOKEN")
+            .env_remove("ESCUREL_CONFIG")
+            .env_remove("ESCUREL_SERVER_DATA_DIR");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run escurel CLI")
+    }
+}
+
+/// The `"error"` string of a failed `--json` command.
+fn json_error(out: &std::process::Output) -> String {
+    assert!(!out.status.success(), "expected a failing command");
+    let raw = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !raw.contains('\u{1b}') && !raw.to_ascii_lowercase().contains("\\u001b"),
+        "terminal escapes leaked into the JSON error: {raw}"
+    );
+    let body: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("stderr is not JSON ({e}): {raw}"));
+    body["error"].as_str().expect("error string").to_owned()
+}
+
+fn doctor_check<'a>(doctor: &'a Value, name: &str) -> &'a Value {
+    doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no `{name}` check in {doctor}"))
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn malformed_config_json_error_keeps_toml_cause_without_echoing_the_line() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    std::fs::write(
+        cli.config_path(),
+        "[server]\nmode = \"local\"\nclient_secret = hunter2-not-quoted\n",
+    )
+    .unwrap();
+
+    let err = json_error(&cli.cmd(&["--json", "up"]));
+    assert!(err.contains("parse config"), "{err}");
+    assert!(err.contains("line 3"), "the TOML cause must survive: {err}");
+    assert!(
+        !err.contains("hunter2"),
+        "must not echo config content: {err}"
+    );
+
+    let human = cli.cmd(&["--format", "table", "up"]);
+    assert!(String::from_utf8_lossy(&human.stderr).contains("line 3"));
+
+    let doctor = cli.run_json(&["doctor"]);
+    let detail = doctor_check(&doctor, "config")["detail"].as_str().unwrap();
+    assert!(detail.contains("line 3"), "{detail}");
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn up_failure_json_error_has_no_ansi_and_daemon_gets_no_color() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    let stub = cli._root.path().join("stub-server");
+    write_script(
+        &stub,
+        "#!/bin/sh\nprintf '\\033[2m2026\\033[0m \\033[31mERROR\\033[0m boom NO_COLOR=%s\\n' \"$NO_COLOR\"\nexit 3\n",
+    );
+    let err = json_error(&cli.cmd(&["--json", "up", "--server-bin", stub.to_str().unwrap()]));
+    assert!(err.contains("ERROR boom NO_COLOR=1"), "{err}");
+}
+
+#[test]
+fn doctor_before_first_up_hints_how_to_seed_the_pack() {
+    const HINT: &str = "run `escurel up` to auto-seed the embedded personal-kb pack";
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+
+    let doctor = cli.run_json(&["doctor"]);
+    let pack = doctor_check(&doctor, "workspace:personal:pack");
+    assert_eq!(pack["ok"], false);
+    assert_eq!(pack["status"], "pack_not_seeded");
+    assert!(pack["detail"].as_str().unwrap().contains(HINT), "{pack}");
+    assert_eq!(pack["fix_hint"], HINT);
+
+    let table = cli.cmd(&["doctor", "--format", "table"]);
+    assert!(String::from_utf8_lossy(&table.stdout).contains(HINT));
+
+    // With the daemon up, `up` would fail, so the hint must be a restart.
+    cli.run_json(&["up"]);
+    let skills = cli._root.path().join("Escurel/personal/markdown/skills");
+    std::fs::remove_dir_all(&skills).unwrap();
+    let doctor = cli.run_json(&["doctor"]);
+    let pack = doctor_check(&doctor, "workspace:personal:pack");
+    assert_eq!(pack["status"], "pack_not_seeded");
+    assert!(
+        pack["fix_hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("run `escurel down && escurel up`"),
+        "{pack}"
+    );
+    cli.run_json(&["down"]);
+}
+
+#[test]
+fn doctor_checks_the_internal_content_root_when_no_folder_is_synced() {
+    let cli = IsolatedCli::new();
+    let env = [("ESCUREL_DEFAULT_SYNC_DIR", "0")];
+    let init = cli.cmd_env(
+        &["init", "--provider", "zero", "--listen", "127.0.0.1:0"],
+        &env,
+    );
+    assert!(init.status.success());
+    assert!(!cli._root.path().join("Escurel").exists());
+
+    let before = cli.run_json(&["doctor"]);
+    let detail = doctor_check(&before, "workspace:personal:pack")["detail"].clone();
+    assert!(
+        detail
+            .as_str()
+            .unwrap()
+            .contains(cli.data_dir().to_str().unwrap()),
+        "doctor must look where the content lives: {detail}"
+    );
+
+    cli.run_json(&["up"]);
+    let after = cli.run_json(&["doctor"]);
+    let pack = doctor_check(&after, "workspace:personal:pack");
+    assert_eq!(pack["ok"], true, "{pack}");
+    cli.run_json(&["down"]);
+}
+
+#[test]
+fn doctor_lists_sync_conflict_copies() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    cli.run_json(&["up"]);
+    let notes = cli
+        ._root
+        .path()
+        .join("Escurel/personal/markdown/instances/note");
+    std::fs::create_dir_all(&notes).unwrap();
+    let body = "---\nkind: instance\nskill: note\nid: plan\ntitle: Plan\n---\n# Plan\n";
+    std::fs::write(notes.join("plan.md"), body).unwrap();
+    std::fs::write(notes.join("plan.conflict-laptop-1700000000.md"), body).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let doctor = cli.run_json(&["doctor"]);
+        let found = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "workspace:personal:sync_conflicts")
+            .cloned();
+        if let Some(check) = found {
+            assert_eq!(check["ok"], false);
+            assert_eq!(doctor["ok"], false);
+            assert!(
+                check["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("plan.conflict-laptop-1700000000.md"),
+                "{check}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "conflict never reported: {doctor}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    cli.run_json(&["down"]);
+}
+
+#[test]
+fn runner_up_reports_port_fallback_only_when_the_requested_port_was_busy() {
+    let _ports = RUNNER_PORTS.blocking_lock();
+    let cli = IsolatedCli::new();
+    let runner_bin = escurel_runner_bin();
+    let runner_env = [("ESCUREL_RUNNER_BIN", runner_bin.to_str().unwrap())];
+    cli.init_personal();
+    cli.run_json(&["up"]);
+
+    let up = |listen: &str, fmt: &str| {
+        let out = cli.cmd_env(
+            &[
+                "runner",
+                "up",
+                "--harness",
+                "echo",
+                "--listen",
+                listen,
+                "--format",
+                fmt,
+            ],
+            &runner_env,
+        );
+        assert!(
+            out.status.success(),
+            "runner up: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        cli.run_json(&["runner", "down"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let v: Value = serde_json::from_str(&up(&addr, "json")).unwrap();
+    assert_eq!(v["port_fallback_from"], addr, "{v}");
+    assert!(!v["url"].as_str().unwrap().ends_with(&format!(":{port}")));
+    let table = up(&addr, "table");
+    assert!(
+        table.contains(&format!("port_fallback_from: {addr}")),
+        "{table}"
+    );
+
+    drop(busy);
+    for free in [format!("localhost:{port}"), "127.0.0.1:0".to_owned()] {
+        let v: Value = serde_json::from_str(&up(&free, "json")).unwrap();
+        assert!(v.get("port_fallback_from").is_none(), "{free}: {v}");
+    }
+    cli.run_json(&["down"]);
+}
+
+#[test]
+fn uninstall_removes_only_an_empty_default_config_dir() {
+    let cli = IsolatedCli::new();
+    let config_dir = cli.config_home.join("escurel");
+    let workspace = cli._root.path().join("Escurel/personal");
+
+    cli.init_personal();
+    cli.run_json(&["uninstall", "--yes"]);
+    assert!(!config_dir.exists(), "empty config dir must go");
+    assert!(cli.config_home.exists(), "never the parent of it");
+    assert!(workspace.join("markdown").is_dir());
+
+    cli.init_personal();
+    std::fs::write(config_dir.join("notes.txt"), "mine").unwrap();
+    cli.run_json(&["uninstall", "--yes"]);
+    assert!(config_dir.join("notes.txt").is_file());
+    assert!(!cli.config_path().exists());
+
+    // The parent of a custom --config belongs to the user.
+    let custom_dir = cli._root.path().join("my-dir");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let custom = custom_dir.join("escurel.toml");
+    let custom = custom.to_str().unwrap();
+    cli.run_json(&["--config", custom, "init", "--provider", "zero"]);
+    cli.run_json(&["--config", custom, "uninstall", "--yes"]);
+    assert!(custom_dir.is_dir());
+    assert!(workspace.join("markdown").is_dir());
+}
+
+#[test]
+fn uninstall_refuses_a_data_dir_holding_home_or_a_kept_workspace() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    let home = cli._root.path().to_str().unwrap().to_owned();
+    let note = cli._root.path().join("Escurel/personal/markdown/n.md");
+    std::fs::write(&note, "keep").unwrap();
+    let escurel_root = cli._root.path().join("Escurel");
+    let inside = note.parent().unwrap().to_owned();
+    // Preview only: a regression must not be able to delete the real root.
+    let root = cli.cmd_env(
+        &["uninstall", "--dry-run"],
+        &[("ESCUREL_SERVER_DATA_DIR", "/")],
+    );
+    assert!(json_error(&root).contains("filesystem root"));
+    for dir in [
+        &home,
+        escurel_root.to_str().unwrap(),
+        inside.to_str().unwrap(),
+    ] {
+        for flag in ["--dry-run", "--yes"] {
+            let out = cli.cmd_env(&["uninstall", flag], &[("ESCUREL_SERVER_DATA_DIR", dir)]);
+            let err = json_error(&out);
+            assert!(err.contains("refusing"), "{dir} {flag}: {err}");
+        }
+    }
+    assert!(note.is_file() && cli.config_path().is_file());
+}
+
+#[test]
+fn uninstall_keeps_backups_and_internal_workspaces_unless_told_otherwise() {
+    let cli = IsolatedCli::new();
+    let env = [("ESCUREL_DEFAULT_SYNC_DIR", "0")];
+    let init = || {
+        let out = cli.cmd_env(
+            &["init", "--provider", "zero", "--listen", "127.0.0.1:0"],
+            &env,
+        );
+        assert!(out.status.success());
+    };
+    init();
+    let tenant_root = cli.data_dir().join("workspaces/personal/tenants/personal");
+    let page = tenant_root.join("markdown/instances/note/only-copy.md");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "the only copy").unwrap();
+    let archive = cli.run_json(&["backup"])["archive"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let backups = cli.data_dir().join("backups").display().to_string();
+    let internal = tenant_root.display().to_string();
+
+    let dry = cli.run_json(&["uninstall", "--dry-run"]);
+    let kept = str_list(&dry["preserved"]);
+    assert!(kept.contains(&backups) && kept.contains(&internal), "{dry}");
+    assert!(
+        !str_list(&dry["removed"]).contains(&cli.data_dir().display().to_string()),
+        "must not claim the whole data dir goes: {dry}"
+    );
+
+    let done = cli.run_json(&["uninstall", "--yes"]);
+    assert_eq!(done["removed"], dry["removed"]);
+    assert!(Path::new(&archive).is_file(), "backups must survive");
+    assert!(page.is_file(), "the only canonical copy must survive");
+    assert!(!cli.data_dir().join("token").exists());
+    assert!(!cli.config_path().exists());
+
+    init();
+    cli.run_json(&["uninstall", "--yes", "--remove-workspaces"]);
+    assert!(!page.exists());
+    assert!(Path::new(&archive).is_file(), "backups are never wiped");
+}
+
+/// Write a `runner.lock` that names `pid`.
+fn write_runner_lock(cli: &IsolatedCli, pid: u32) -> PathBuf {
+    let lock = cli.data_dir().join("runner.lock");
+    let info = serde_json::json!({
+        "pid": pid,
+        "url": "http://127.0.0.1:9",
+        "workspace": "personal",
+        "default_harness": "echo",
+        "allowed_harnesses": ["echo"],
+        "runner_id": "solo:test",
+        "started_at": "2026-01-01T00:00:00Z",
+    });
+    std::fs::write(&lock, info.to_string()).unwrap();
+    lock
+}
+
+#[cfg(unix)]
+#[test]
+fn down_does_not_signal_reused_runner_pid() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let lock = write_runner_lock(&cli, bystander.id());
+
+    let status = cli.run_json(&["runner", "status"]);
+    let down = cli.run_json(&["down", "--force"]);
+    let alive = bystander.try_wait().unwrap().is_none();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    assert!(alive, "an unrelated process was signalled: {down}");
+    assert_eq!(status["running"], false, "{status}");
+    assert_eq!(status["stale_lock"], true, "{status}");
+    assert_eq!(down["runner"]["was_running"], false, "{down}");
+    assert!(!lock.exists(), "the stale lock must be cleared");
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_stops_runner_when_server_is_already_stopped() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    // A real process that is named escurel-runner.
+    let fake = cli._root.path().join("escurel-runner");
+    write_script(&fake, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
+    let mut runner = Command::new(&fake).spawn().unwrap();
+    write_runner_lock(&cli, runner.id());
+    // Reap it once stopped: a zombie still answers `kill -0`.
+    let reaper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if runner.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = runner.kill();
+        let _ = runner.wait();
+        false
+    });
+    let out = cli.run_json(&["uninstall", "--yes"]);
+    assert!(reaper.join().unwrap(), "runner was orphaned: {out}");
+    assert_eq!(out["stopped_daemon"], false);
+    assert_eq!(out["stopped_runner"], true, "{out}");
+    assert!(!cli.data_dir().exists());
+}
+
+#[test]
+fn down_refuses_to_signal_maintenance_lock_holder() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    // This test process holds the lock: signalling its PID would kill the suite.
+    let guard = escurel_local::LocalInstanceLock::acquire_maintenance(
+        &cli.data_dir(),
+        "restore",
+        &["personal".to_owned()],
+    )
+    .unwrap();
+    let want = format!(
+        "maintenance operation \"restore\" in progress (pid={})",
+        std::process::id()
+    );
+    for args in [
+        &["down"][..],
+        &["down", "--force"],
+        &["up"],
+        &["uninstall", "--yes"],
+    ] {
+        let err = json_error(&cli.cmd(args));
+        assert!(err.contains(&want), "{args:?}: {err}");
+    }
+    let status = cli.run_json(&["status"]);
+    assert_eq!(status["running"], false, "{status}");
+    assert_eq!(status["maintenance"], "restore", "{status}");
+    drop(guard);
+    assert_eq!(cli.run_json(&["down"])["was_running"], false);
+}
+
+#[test]
+fn init_force_backs_up_config_and_refuses_while_running() {
+    let cli = IsolatedCli::new();
+    cli.init_personal();
+    cli.run_json(&["workspace", "add", "acme-team"]);
+    let before = std::fs::read_to_string(cli.config_path()).unwrap();
+    let force = [
+        "init",
+        "--force",
+        "--provider",
+        "zero",
+        "--listen",
+        "127.0.0.1:0",
+    ];
+
+    cli.run_json(&["up"]);
+    let err = json_error(&cli.cmd(&force));
+    assert!(err.contains("escurel down"), "{err}");
+    assert_eq!(std::fs::read_to_string(cli.config_path()).unwrap(), before);
+    cli.run_json(&["down"]);
+
+    let before = std::fs::read_to_string(cli.config_path()).unwrap();
+    let out = cli.run_json(&force);
+    let backup = out["backup_path"].as_str().expect("backup_path");
+    assert!(backup.ends_with(".bak"), "{backup}");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), before);
+    assert!(before.contains("acme-team"));
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_removes_the_target_of_a_symlinked_data_dir() {
+    let cli = IsolatedCli::new();
+    let target = cli._root.path().join("big-disk/escurel");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, cli.data_dir()).unwrap();
+    cli.init_personal();
+    assert!(target.join("token").is_file());
+    cli.run_json(&["uninstall", "--yes"]);
+    assert!(!cli.data_dir().is_symlink());
+    assert!(!target.exists(), "token and index were left behind");
 }

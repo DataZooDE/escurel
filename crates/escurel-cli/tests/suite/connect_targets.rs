@@ -1013,3 +1013,58 @@ fn connect_codex_dry_run_does_not_write() {
     assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", codex_cfg.display())).exists());
 }
+
+#[test]
+fn connect_remote_omits_workspace_and_threads_explicit_config() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&["init", "--workspace", "acme", "--provider", "zero"]);
+    let target = env.root.path().join("desktop.json");
+    let target = target.to_str().unwrap();
+    let desktop = [
+        "connect",
+        "claude-desktop",
+        "--dry-run",
+        "--config-path",
+        target,
+    ];
+
+    // Remote without --workspace: the local default must not leak in.
+    let mut args = vec!["--server", "https://team.example"];
+    args.extend(desktop);
+    let out = env.run_json(&args);
+    assert_eq!(
+        out["entry"]["args"],
+        json!([
+            "--server",
+            "https://team.example",
+            "mcp",
+            "--profile",
+            "personal"
+        ])
+    );
+    assert_eq!(out["workspace"], Value::Null, "{out}");
+
+    // An explicit (here: relative) --config is threaded through as absolute.
+    env.run_json(&[
+        "--config",
+        "own.toml",
+        "init",
+        "--provider",
+        "zero",
+        "--force",
+    ]);
+    let mut args = vec!["--config", "own.toml"];
+    args.extend(desktop);
+    let out = env.run_json(&args);
+    let got = out["entry"]["args"].as_array().unwrap();
+    assert_eq!(got[0], "--config", "{out}");
+    let threaded = Path::new(got[1].as_str().unwrap());
+    assert!(threaded.is_absolute() && threaded.ends_with("own.toml") && threaded.is_file());
+
+    // Without one, the generated entry stays as it was.
+    let out = env.run_json(&desktop);
+    assert_eq!(
+        out["entry"]["args"],
+        json!(["mcp", "--workspace", "acme", "--profile", "personal"])
+    );
+}

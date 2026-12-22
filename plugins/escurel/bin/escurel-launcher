@@ -171,10 +171,20 @@ fi
 
 mkdir -p "$CACHE_ROOT"
 TMP_DIR="$(mktemp -d "${CACHE_ROOT}/.tmp.XXXXXX")"
+OLD_DIR=""
+VERSION_DIR=""
 cleanup() {
+    # Interrupted mid-replacement: put the previous install back first.
+    if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ] && [ ! -d "$VERSION_DIR" ]; then
+        mv "$OLD_DIR" "$VERSION_DIR" 2>/dev/null || true
+    fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# A signal trap that merely returns would resume the install; exit instead
+# (the EXIT trap then cleans up).
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 SUMS_FILE="${TMP_DIR}/SHA256SUMS"
 log "downloading checksum manifest from ${RELEASE_URL}/SHA256SUMS"
@@ -262,7 +272,8 @@ fi
 
 VERSION_DIR="${CACHE_ROOT}/${VERSION}"
 if [ -d "$VERSION_DIR" ]; then
-    if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" = "1" ]; then
+    # Replace on a forced refresh, or when the cached dir lost its binary.
+    if [ "${ESCUREL_FORCE_DOWNLOAD:-0}" = "1" ] || [ ! -x "${VERSION_DIR}/escurel" ]; then
         OLD_DIR="${TMP_DIR}/old-${VERSION}"
         mv "$VERSION_DIR" "$OLD_DIR"
         if ! mv "$STAGED_DIR" "$VERSION_DIR"; then

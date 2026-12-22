@@ -17,5 +17,5 @@ Use the `escurel-knowledge` and `escurel-modeling` skills.
    - Choose the best matching skill (`note`, `decision`, `project`, `person`, or custom skill) and a clear lowercase kebab-case slug (`markdown/instances/<skill>/<slug>.md`).
    - Include valid YAML frontmatter matching the skill's `fields:` and **always quote wikilinks in frontmatter** (e.g. `project: "[[project::atlas]]"`).
    - Link related entities discovered during step 2 with `[[skill::slug]]` wikilinks.
-   - Write via `update_page`.
+   - Write via `update_page` with `base_sha256=""` (create-only: it fails with a conflict instead of overwriting an existing page with the same slug).
 5. Report the created/updated `page_id`, its `[[skill::slug]]` wikilink, and any linked pages concisely.

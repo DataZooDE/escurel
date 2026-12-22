@@ -35,6 +35,8 @@ user-invocable: false
 
 Per-request narrowing (`?profile=` or `X-Escurel-Profile`) can only narrow — never widen — the server's configured profile.
 
+**Held writes in `personal`:** when `list_skills` returns `open_draft_count`, that many visible drafts await review (the field is omitted when the count is zero). `personal` has no draft tools, so tell the user to review them with `escurel draft list` or by reconnecting with `?profile=knowledge`.
+
 ## Recall loop
 
 1. `search(q="...", k=5)` — optionally filter with `skill="decision"` or `page_kind="instance"`.
@@ -51,16 +53,18 @@ Per-request narrowing (`?profile=` or `X-Escurel-Profile`) can only narrow — n
    kind: instance
    skill: decision
    id: adopt-duckir
+   at: 2026-12-19T10:00:00Z
    title: Adopt DuckIR vector index on DuckDB 2.0.1
-   status: accepted
+   status: active
    project: "[[project::escurel-local]]"
-   owner: "[[person::alex]]"
+   decided_by: "[[person::alex]]"
    ---
 
    ## Context
    ...
    ```
-4. Write via `update_page(page_id="markdown/instances/decision/adopt-duckir.md", content=..., base_sha256=...)` (omit `base_sha256` only when creating a brand-new page).
+   Typed links must point at existing pages: create the linked `project` and `person` first (or leave the field out), otherwise the write fails with `relation_unresolved`.
+4. Write via `update_page(page_id="markdown/instances/decision/adopt-duckir.md", content=..., base_sha256="")` when creating a brand-new page: the empty string means create-only, so an existing page with that slug is reported as a conflict instead of overwritten. When editing, pass the `content_sha256` from `expand`. Never omit `base_sha256` — omitting it skips overwrite protection entirely.
 5. On a team server with `autonomy: review`, prefer `capture_event` (`knowledge`/`agent`/`full`) or `create_draft` (`agent`/`full`) so a human reviews and promotes the change.
 
 ## CLI equivalents (JSON default, `--format table` for humans)

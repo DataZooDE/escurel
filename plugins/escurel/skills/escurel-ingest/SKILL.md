@@ -18,8 +18,11 @@ user-invocable: false
 
 A skill declaring an external `document` backend (such as `document` in `examples/personal-kb`) accepts binary and text files, stores the original blob under `blobs/`, creates a canonical Markdown overlay page under `markdown/instances/<skill>/`, and extracts + chunks the text into DuckDB for hybrid vector + BM25 search.
 
-Supported extensions (inferred automatically when `--content-type` is omitted):
-`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.md`, `.txt`, `.csv`, `.json`, `.html`, `.xml`, and common text/office formats.
+**Formats the shipped `document` skill accepts:** PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), Markdown (`.md`), and plain text (`.txt`).
+
+**Types the CLI only infers:** without `--content-type`, `escurel ingest` also recognizes `.csv`, `.json`, `.html`, and `.xml`. The shipped `document` skill does **not** accept those types, so they end as `no_handler_skill` until you add a custom `document`-backend skill whose accepted MIME types include them.
+
+**Titles:** for Markdown, `--title` wins, then the frontmatter `title:`; batch ingest falls back to the filename.
 
 ## CLI ingestion (single file, multi-file, recursive folder)
 
@@ -45,6 +48,6 @@ When a file is already available in context or small enough to upload directly o
 
 ## Gotchas
 
-- **Requires a `document`-backend skill:** Workspaces initialized with `--pack personal-kb` already include `markdown/skills/document.md`. If ingest returns "no matching document skill", verify `escurel skill list` includes a skill whose backend is `document` and whose accepted MIME types match the file.
+- **Requires a `document`-backend skill:** Workspaces initialized with `--pack personal-kb` already include `markdown/skills/document.md`. If ingest returns `no_handler_skill`, verify `escurel skill list` includes a skill whose backend is `document` and whose accepted MIME types match the file.
 - **Symlinks & ignored files:** Recursive `escurel ingest` skips ignored system junk (`.DS_Store`, `Thumbs.db`, temporary Office `~$*` lock files, `.git/`) and guards against symlink escapes.
 - **Synced folders:** Plain `.md` files dropped directly into a workspace's `markdown/` folder (or `--sync-dir`) are picked up automatically by the local folder watcher in local mode — you only need `escurel ingest` for binary documents (PDF/DOCX/PPTX/XLSX) or when pushing to a remote server.

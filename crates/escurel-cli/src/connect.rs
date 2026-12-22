@@ -16,6 +16,7 @@ use crate::json_file::{
 };
 use crate::local::{self, non_empty_env};
 use crate::mcp_stdio::profile_value_parser;
+use crate::output::strip_ansi;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_vsix.rs"));
 
@@ -341,40 +342,66 @@ fn resolve_code_bin_for(
     }
 }
 
+/// The workspace a generated MCP entry is for.
+struct EntryWorkspace {
+    /// Names the entry and its skill.
+    label: String,
+    /// The `--workspace` argument. `None` for a remote server when none was given: the
+    /// local default means nothing there.
+    pinned: Option<String>,
+}
+
 fn resolve_workspace_name(
     cli_server: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
-) -> Result<String> {
+) -> Result<EntryWorkspace> {
     if let Some(server) = cli_server.map(str::trim).filter(|s| !s.is_empty()) {
-        let local_probe = local::resolve_local_info(Some(server), None, None, cli_config);
-        let targeting_local = local_probe.as_ref().is_ok_and(|i| i.targeting_local);
-        if !targeting_local {
-            let ws = cli_workspace.unwrap_or("personal").to_owned();
-            local::validate_workspace_name(&ws)?;
-            return Ok(ws);
+        let probe = local::resolve_local_info(Some(server), None, None, cli_config)?;
+        if !probe.targeting_local {
+            let label = cli_workspace.unwrap_or("personal").to_owned();
+            local::validate_workspace_name(&label)?;
+            return Ok(EntryWorkspace {
+                label,
+                pinned: cli_workspace.map(str::to_owned),
+            });
         }
     }
     let info = local::resolve_local_info(cli_server, None, cli_workspace, cli_config)?;
     let ws = info.workspace.unwrap_or_else(|| "personal".to_owned());
     local::validate_workspace_name(&ws)?;
-    Ok(ws)
+    Ok(EntryWorkspace {
+        label: ws.clone(),
+        pinned: Some(ws),
+    })
 }
 
-fn build_mcp_args(cli_server: Option<&str>, workspace: &str, profile: ToolProfile) -> Vec<String> {
+fn build_mcp_args(
+    cli_server: Option<&str>,
+    cli_config: Option<&Path>,
+    workspace: Option<&str>,
+    profile: ToolProfile,
+) -> Result<Vec<String>> {
     let mut mcp_args = Vec::new();
     if let Some(server) = cli_server.map(str::trim).filter(|s| !s.is_empty()) {
         mcp_args.push("--server".to_owned());
         mcp_args.push(server.to_owned());
     }
-    mcp_args.extend([
-        "mcp".to_owned(),
-        "--workspace".to_owned(),
-        workspace.to_owned(),
-        "--profile".to_owned(),
-        profile.as_str().to_owned(),
-    ]);
-    mcp_args
+    // The client starts us from its own directory and without our environment.
+    if let Some(config) = cli_config {
+        let config = std::path::absolute(config)
+            .with_context(|| format!("resolve config path {}", config.display()))?;
+        mcp_args.push("--config".to_owned());
+        mcp_args.push(config.display().to_string());
+    }
+    mcp_args.push("mcp".to_owned());
+    if let Some(ws) = workspace {
+        mcp_args.push("--workspace".to_owned());
+        mcp_args.push(ws.to_owned());
+    }
+    mcp_args.push("--profile".to_owned());
+    mcp_args.push(profile.as_str().to_owned());
+    Ok(mcp_args)
 }
 
 fn merge_mcp_server_entry(
@@ -420,7 +447,10 @@ fn run_claude_code(
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
+    let EntryWorkspace {
+        label: workspace,
+        pinned,
+    } = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
     let skill_rel = format!(".claude/skills/escurel-kb-{workspace}/SKILL.md");
@@ -438,7 +468,7 @@ fn run_claude_code(
 
     let (mut root, existed) = read_json_object(&config_path, false)?;
     let original_obj = existed.then(|| root.clone());
-    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
+    let mcp_args = build_mcp_args(cli_server, cli_config, pinned.as_deref(), args.profile)?;
     let entry = json!({
         "type": "stdio",
         "command": escurel_cmd,
@@ -453,7 +483,7 @@ fn run_claude_code(
             "dry_run": true,
             "target": "claude-code",
             "scope": args.scope.as_str(),
-            "workspace": workspace,
+            "workspace": pinned,
             "profile": args.profile.as_str(),
             "server_name": server_name,
             "config_path": config_path.display().to_string(),
@@ -483,7 +513,7 @@ fn run_claude_code(
         "status": "connected",
         "target": "claude-code",
         "scope": args.scope.as_str(),
-        "workspace": workspace,
+        "workspace": pinned,
         "profile": args.profile.as_str(),
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
@@ -498,7 +528,10 @@ fn run_claude_desktop(
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
+    let EntryWorkspace {
+        label: workspace,
+        pinned,
+    } = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
 
@@ -519,7 +552,7 @@ fn run_claude_desktop(
 
     let (mut root, existed) = read_json_object(&config_path, false)?;
     let original_obj = existed.then(|| root.clone());
-    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
+    let mcp_args = build_mcp_args(cli_server, cli_config, pinned.as_deref(), args.profile)?;
     let entry = json!({
         "command": escurel_cmd,
         "args": mcp_args,
@@ -531,7 +564,7 @@ fn run_claude_desktop(
             "status": "dry_run",
             "dry_run": true,
             "target": "claude-desktop",
-            "workspace": workspace,
+            "workspace": pinned,
             "profile": args.profile.as_str(),
             "server_name": server_name,
             "config_path": config_path.display().to_string(),
@@ -543,7 +576,7 @@ fn run_claude_desktop(
     Ok(json!({
         "status": "connected",
         "target": "claude-desktop",
-        "workspace": workspace,
+        "workspace": pinned,
         "profile": args.profile.as_str(),
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
@@ -670,7 +703,10 @@ fn run_codex(
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let workspace = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
+    let EntryWorkspace {
+        label: workspace,
+        pinned,
+    } = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
 
@@ -685,7 +721,7 @@ fn run_codex(
 
     let (mut root, existed) = read_toml_table(&config_path)?;
     let original_table = existed.then(|| root.clone());
-    let mcp_args = build_mcp_args(cli_server, &workspace, args.profile);
+    let mcp_args = build_mcp_args(cli_server, cli_config, pinned.as_deref(), args.profile)?;
 
     let mut entry_table = toml::Table::new();
     entry_table.insert(
@@ -708,7 +744,7 @@ fn run_codex(
             "status": "dry_run",
             "dry_run": true,
             "target": "codex",
-            "workspace": workspace,
+            "workspace": pinned,
             "profile": args.profile.as_str(),
             "server_name": server_name,
             "config_path": config_path.display().to_string(),
@@ -720,7 +756,7 @@ fn run_codex(
     Ok(json!({
         "status": "connected",
         "target": "codex",
-        "workspace": workspace,
+        "workspace": pinned,
         "profile": args.profile.as_str(),
         "server_name": server_name,
         "config_path": config_path.display().to_string(),
@@ -922,8 +958,8 @@ fn run_vscode(
             )
         })?;
 
-    let install_stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let install_stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let install_stdout = strip_ansi(String::from_utf8_lossy(&output.stdout).trim());
+    let install_stderr = strip_ansi(String::from_utf8_lossy(&output.stderr).trim());
     if !output.status.success() {
         bail!(
             "`{} --install-extension {} --force` failed ({}): stdout=`{}` stderr=`{}`",

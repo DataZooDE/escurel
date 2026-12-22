@@ -1289,6 +1289,25 @@ async fn check_already_indexed(
     (matches_blob && status_ok).then_some(page_id)
 }
 
+/// The `title:` a Markdown file declares in its frontmatter. Anything unusable
+/// (other type, not UTF-8, no or malformed frontmatter, blank or non-string
+/// title) is `None`: a title is never a reason to refuse an upload.
+fn markdown_title(path: &std::path::Path, mime: &str, bytes: &[u8]) -> Option<String> {
+    let markdown =
+        mime.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/markdown"))
+            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown")
+            });
+    if !markdown {
+        return None;
+    }
+    let (fields, _body) = escurel_md::split_frontmatter(std::str::from_utf8(bytes).ok()?).ok()?;
+    let title = fields.get("title")?.as_str()?.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
 async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
     let batch_mode =
         a.recursive || a.paths.len() > 1 || a.paths.first().is_some_and(|p| p.is_dir());
@@ -1297,7 +1316,8 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
         let file = &a.paths[0];
         let mime = resolve_mime(file, a.content_type.as_deref())?;
         let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
-        return Ok(client.ingest_upload(mime, &bytes, a.title, a.skill).await?);
+        let title = a.title.or_else(|| markdown_title(file, mime, &bytes));
+        return Ok(client.ingest_upload(mime, &bytes, title, a.skill).await?);
     }
 
     let entries = collect_ingest_entries(&a.paths, a.recursive)?;
@@ -1370,6 +1390,7 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
         let title = a
             .title
             .clone()
+            .or_else(|| markdown_title(&path, mime, &bytes))
             .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
 
         match client
@@ -2002,7 +2023,7 @@ async fn chat_list(client: &Client, a: ChatListArgs) -> Result<Value> {
 mod tests {
     use std::path::Path;
 
-    use super::{infer_mime_from_path, is_ignored_temp_file, resolve_mime};
+    use super::{infer_mime_from_path, is_ignored_temp_file, markdown_title, resolve_mime};
 
     #[test]
     fn infer_mime_covers_standard_extensions_case_insensitively() {
@@ -2035,6 +2056,29 @@ mod tests {
         }
         assert_eq!(infer_mime_from_path(Path::new("archive.bin")), None);
         assert_eq!(infer_mime_from_path(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn markdown_title_reads_frontmatter_and_never_fails() {
+        let md = |raw: &[u8]| markdown_title(Path::new("n.md"), "text/markdown", raw);
+        for (raw, want) in [
+            ("---\ntitle: Plain\n---\nx", Some("Plain")),
+            ("---\ntitle: \"Q4: Plan\"\n---\nx", Some("Q4: Plan")),
+            ("---\r\ntitle: Crlf\r\n---\r\nx", Some("Crlf")),
+            ("\u{feff}---\ntitle: Bom\n---\nx", Some("Bom")),
+            ("---\ntitle: \"  \"\n---\nx", None),
+            ("---\ntitle: 42\n---\nx", None),
+            ("---\ntitle: [unclosed\n---\nx", None),
+            ("---\ntitle: Unterminated\n", None),
+            ("# title: none\n", None),
+        ] {
+            assert_eq!(md(raw.as_bytes()).as_deref(), want, "{raw:?}");
+        }
+        assert_eq!(md(b"---\ntitle: \xff\n---\n"), None);
+        let raw = b"---\ntitle: T\n---\n";
+        assert_eq!(markdown_title(Path::new("n.txt"), "text/plain", raw), None);
+        assert!(markdown_title(Path::new("n.markdown"), "text/plain", raw).is_some());
+        assert!(markdown_title(Path::new("n"), "text/markdown; charset=utf-8", raw).is_some());
     }
 
     #[test]

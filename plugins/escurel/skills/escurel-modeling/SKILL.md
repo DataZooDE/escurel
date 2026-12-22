@@ -80,7 +80,7 @@ Capture decisions with links to `[[decision::...]]` and follow-up tasks clearly.
 - **Keep `id` stable and kebab-case:** `page_id` is `markdown/skills/<id>.md` for skills and `markdown/instances/<skill>/<id>.md` for instances.
 - **Tighten `acl:` when moving from solo to team:** Starter packs ship with `public` read/create for zero-friction local onboarding. On shared OIDC servers, restrict sensitive skills to named groups (e.g., `read: [owner, engineering]`).
 - **Human-in-the-loop review (`autonomy: review`):** Add `autonomy: review` to high-stakes skills (e.g. `decision`) when autonomous agents should hold writes as drafts and humans approve via `escurel draft promote` or VS Code/Desktop Review. Note which MCP profile exposes each tool:
-  - `personal` (10 tools): core read/search/write/ingest/provenance only — **no** draft or inbox tools.
+  - `personal` (10 tools): core read/search/write/ingest/provenance only — **no** draft or inbox tools. With `?profile=personal`, `list_skills` returns `open_draft_count` when drafts are waiting (omitted when zero); point the user to `escurel draft list` or `?profile=knowledge`.
   - `knowledge` (21 tools): adds `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` — **no** `create_draft`.
   - `agent` / `full`: additionally include `create_draft`, sessions, chat, and run tools.
 - **Validate before promoting:** In `knowledge`/`agent` profiles (or via `escurel page validate`), check frontmatter types and link targets before writing.

@@ -113,6 +113,8 @@ app data, the launcher prefers its cached `<data_dir>/escurel/bin/current/escure
 
 ## Privacy
 
-The plugin collects no telemetry. The launcher executes your locally verified `escurel` binary and
-talks only to your loopback local daemon (default `http://127.0.0.1:8080`) or the remote
-`ESCUREL_SERVER` you explicitly configure, using your own local bearer token or `ESCUREL_TOKEN`.
+The plugin collects no telemetry. When no `escurel` binary is cached or on `PATH`, the
+launcher downloads one from GitHub Releases (or `ESCUREL_RELEASE_BASE_URL`) and verifies it against
+`SHA256SUMS`. Apart from that download, the plugin talks only to your loopback local daemon (default
+`http://127.0.0.1:8080`) or the remote `ESCUREL_SERVER` you explicitly configure, using your own
+local bearer token or `ESCUREL_TOKEN`.

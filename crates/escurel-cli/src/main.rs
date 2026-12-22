@@ -185,10 +185,11 @@ async fn main() {
     if let Err(e) = run(cli).await {
         // JSON-on-stderr error contract: an agent parses this; a human
         // still reads it. Always non-zero exit.
-        let body = json!({ "error": e.to_string() });
+        let msg = output::error_text(&e);
+        let body = json!({ "error": msg });
         match fmt {
             Format::Json => eprintln!("{}", serde_json::to_string_pretty(&body).unwrap()),
-            Format::Table => eprintln!("error: {e}"),
+            Format::Table => eprintln!("error: {msg}"),
         }
         std::process::exit(1);
     }
