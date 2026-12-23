@@ -17,8 +17,6 @@ path = "src/main.rs"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-# The state store: DuckDB, like the runner's ledger (never SQLite).
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-auth = { path = "../escurel-auth" }
 escurel-client = { path = "../escurel-client" }
 escurel-obs = { path = "../escurel-obs" }
@@ -41,6 +39,13 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+
+# The state store: DuckDB, like the runner's ledger (never SQLite).
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

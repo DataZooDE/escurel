@@ -354,8 +354,9 @@ jobs:
       - name: Verify headless exit
         run: env -u DISPLAY -u WAYLAND_DISPLAY ./apps/escurel-desktop/target/debug/escurel-desktop
 
-  # Windows Solo smoke gate: validates packaging launchers plus escurel-local
-  # and escurel-desktop unit tests on windows-latest.
+  # Windows Solo smoke gate: validates packaging launchers plus escurel-local,
+  # escurel-runner-harness (proving static bundled DuckDB compiles/links with no
+  # duckdb.dll), and escurel-desktop unit tests on windows-latest.
   windows-solo-smoke:
     name: windows solo smoke
     runs-on: windows-latest
@@ -377,17 +378,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-solo-smoke
-          cache-directories: target/duckdb-download
+          shared-key: windows-solo-smoke-static
           cache-on-failure: true
-
-      - name: Ensure libduckdb is present (cache-restore safety)
-        shell: bash
-        run: |
-          if ! ls target/duckdb-download/*/*/duckdb.dll >/dev/null 2>&1; then
-            echo "duckdb.dll not in restored cache — forcing libduckdb-sys rebuild"
-            cargo clean -p libduckdb-sys || true
-          fi
 
       - name: MCP bundle (mcpb) tests
         shell: bash
@@ -400,6 +392,10 @@ jobs:
       - name: cargo test -p escurel-local
         shell: bash
         run: cargo test -p escurel-local
+
+      - name: cargo test -p escurel-runner-harness --lib
+        shell: bash
+        run: cargo test -p escurel-runner-harness --lib
 
       - name: cargo test (escurel-desktop)
         shell: bash

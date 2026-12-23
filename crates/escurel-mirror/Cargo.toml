@@ -12,10 +12,6 @@ homepage.workspace = true
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
-# The ledger and journal are a DuckDB file of their own in the tenant
-# directory (not the index, which can be dropped and rebuilt). Same
-# precompiled libduckdb as escurel-index (see `.cargo/config.toml`).
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 # The page parser the gateway validates with, so a new file's header is read
 # the same way here (kind, id) as there.
 escurel-md = { path = "../escurel-md" }
@@ -36,6 +32,15 @@ rand = "0.8"
 escurel-storage = { path = "../escurel-storage", features = ["graph-store-mock", "drive-mock"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+# The ledger and journal are a DuckDB file of their own in the tenant
+# directory (not the index, which can be dropped and rebuilt). Downloaded
+# libduckdb on Unix/macOS (see `.cargo/config.toml`), statically bundled on Windows.
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

@@ -51,7 +51,7 @@ function detectTarget() {
     return { target: "macos-amd64", ext: "tar.gz", lib: "libduckdb.dylib", exe: "" };
   }
   if (process.platform === "win32" && process.arch === "x64") {
-    return { target: "windows-amd64", ext: "zip", lib: "duckdb.dll", exe: ".exe" };
+    return { target: "windows-amd64", ext: "zip", lib: null, exe: ".exe" };
   }
   throw new Error(`Unsupported test host: ${process.platform}/${process.arch}`);
 }
@@ -78,7 +78,9 @@ function buildMockArchive(archivePath, version, { target, ext, lib, exe }, tag =
     fs.writeFileSync(escurelBin, stubEscurel, { mode: 0o755 });
     const serverBin = path.join(stageDir, `escurel-server${exe}`);
     fs.writeFileSync(serverBin, "#!/bin/sh\necho server\n", { mode: 0o755 });
-    fs.writeFileSync(path.join(stageDir, lib), "fake-duckdb-shared-lib\n");
+    if (lib) {
+      fs.writeFileSync(path.join(stageDir, lib), "fake-duckdb-shared-lib\n");
+    }
     fs.writeFileSync(
       path.join(stageDir, "packs", "personal-kb", "skills", "note.md"),
       "---\nkind: skill\nid: note\n---\n",

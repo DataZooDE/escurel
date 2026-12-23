@@ -36,14 +36,6 @@ contextualize-llm = ["dep:reqwest"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
-# DuckDB via the downloaded precompiled libduckdb release (NOT the
-# bundled C++ compile). The `DUCKDB_DOWNLOAD_LIB=1` env in
-# `.cargo/config.toml` makes libduckdb-sys fetch the matching DuckDB
-# release from github.com/duckdb/duckdb/releases and link it, skipping
-# the ~2–3 min cold C++ amalgamation compile. Any project that builds
-# these crates MUST set that env var (there is no bundled fallback);
-# see docs/notes/discovered/2026-06-20-duckdb-download-instead-of-build.md.
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 anyhow = "1"
 # Lock-free hot-swap cell backing `snapshot::IndexerHandle` — request
 # paths `load` the current `Arc<Indexer>` while a snapshot adoption
@@ -118,6 +110,19 @@ testcontainers-modules = { version = "0.15", features = ["postgres"] }
 tokio-postgres = "0.7"
 # contextualize_llm.rs timeout regression test (#569), feature `contextualize-llm`.
 wiremock = "0.6"
+
+# On non-Windows targets (Linux/macOS), link DuckDB via the downloaded
+# precompiled libduckdb release (`DUCKDB_DOWNLOAD_LIB=1` in `.cargo/config.toml`)
+# to skip the cold C++ amalgamation compile; see
+# docs/notes/discovered/2026-06-20-duckdb-download-instead-of-build.md.
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+# On Windows, compile DuckDB statically with the same built-in extensions
+# (core_functions, json, parquet, icu) that upstream prebuilt libduckdb links,
+# so Windows binaries are self-contained and require no external duckdb.dll.
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

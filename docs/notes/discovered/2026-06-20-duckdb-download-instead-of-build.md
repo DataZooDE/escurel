@@ -1,7 +1,13 @@
 # DuckDB: download the precompiled libduckdb instead of compiling it
 
-**Date:** 2026-06-20
-**Scope:** whole workspace build time
+**Date:** 2026-06-20 (updated 2026-12-23: Windows uses static `bundled`)
+**Scope:** whole workspace build time (non-Windows targets)
+
+> **Windows exception (2026-12-23):** Windows targets (`cfg(windows)`) enable
+> `duckdb` with `features = ["bundled", "json", "parquet", "bundled-icu"]` so
+> shipped Windows `.exe` binaries link DuckDB statically and require no external
+> `duckdb.dll`. The `download-lib` backend documented below applies to
+> `cfg(not(windows))` (Linux and macOS).
 
 ## Symptom
 

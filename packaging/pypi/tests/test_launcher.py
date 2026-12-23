@@ -77,7 +77,6 @@ def _build_zip(
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(prefix + "escurel.exe", f"fake-win-escurel:{marker}".encode("utf-8"))
         zf.writestr(prefix + "escurel-server.exe", b"fake-win-server")
-        zf.writestr(prefix + "duckdb.dll", b"fake-dll")
         zf.writestr(prefix + "packs/personal-kb/skills/document.md", b"# Document\n")
     return dest.read_bytes()
 
@@ -223,7 +222,7 @@ class TestExtractionSafety(unittest.TestCase):
             root = extract_archive(archive, dest, "zip")
             self.assertTrue((root / "escurel.exe").is_file())
             self.assertTrue((root / "escurel-server.exe").is_file())
-            self.assertTrue((root / "duckdb.dll").is_file())
+            self.assertFalse((root / "duckdb.dll").exists())
             self.assertTrue((root / "packs" / "personal-kb" / "skills" / "document.md").is_file())
 
     def test_extract_tar_rejects_path_traversal(self) -> None:

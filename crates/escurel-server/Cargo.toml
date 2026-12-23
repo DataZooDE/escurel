@@ -84,7 +84,6 @@ dashmap = "6"
 # through feature unification — which is precisely why they are named here:
 # an upstream dropping them would otherwise break this crate's build.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-admin = { path = "../escurel-admin" }
 escurel-auth = { path = "../escurel-auth" }
 escurel-crdt = { path = "../escurel-crdt" }
@@ -124,7 +123,6 @@ assert_cmd = "2"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-admin = { path = "../escurel-admin" }
 escurel-client = { path = "../escurel-client" }
 escurel-crdt = { path = "../escurel-crdt" }
@@ -162,6 +160,18 @@ opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "testing"] }
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # Seed / mutate / observe the live Postgres of `sql_rows_postgres` with a real libpq-protocol client.
 tokio-postgres = "0.7"
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

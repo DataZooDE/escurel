@@ -10,13 +10,13 @@ name: release
 # (artifacts only, no Release created) so the cross-platform build can be
 # validated before cutting a real tag.
 #
-# NOTE on DuckDB: escurel links libduckdb *dynamically* (the download
-# backend in .cargo/config.toml). The downloaded `libduckdb_static.a` is
-# a core-only lib missing the extension-loader symbols the bindings need,
-# so static linking is not viable — instead we bundle the shared
-# libduckdb next to `escurel-server` and fix its rpath to load it from
-# its own directory. The `escurel` CLI does not link DuckDB, so it ships
-# as a single self-contained binary.
+# NOTE on DuckDB: on Linux and macOS, escurel links libduckdb *dynamically*
+# (the download backend in .cargo/config.toml), bundles libduckdb.{so,dylib}
+# next to `escurel-server` and `escurel-runner`, and fixes their rpath to load
+# it from their own directory. On Windows, Cargo manifests enable DuckDB's
+# `bundled` feature (plus `json`, `parquet`, `bundled-icu`) so every Windows
+# `.exe` links DuckDB statically and ships with zero `duckdb.dll`. The `escurel`
+# CLI and `escurel-echo-harness` do not link DuckDB on any platform.
 on:
   push:
     tags: ["v*"]
@@ -202,10 +202,11 @@ jobs:
           ESCUREL_EMBED_VSIX: ${{ steps.vsix.outputs.path }}
         run: cargo build --locked --release --features s3,gcs,duckvfs,graph-store,drive-store --bin escurel --bin escurel-server --bin escurel-runner --bin escurel-echo-harness
 
-      # Stage the binaries, bundle the dynamic libduckdb next to them, and fix
-      # the rpath of each one that links it (the server and the runner today) so
-      # it loads libduckdb from its own dir. Then check that the patch took: a
-      # binary that still points into the build tree works here and nowhere else.
+      # Stage the binaries. On Linux/macOS, bundle dynamic libduckdb next to
+      # them and fix the rpath of each one that links it (the server and the
+      # runner today) so it loads libduckdb from its own dir. On Windows,
+      # DuckDB is statically linked (`bundled` + `json`, `parquet`,
+      # `bundled-icu`), so assert that NO `duckdb.dll` is staged or imported.
       - name: Stage + bundle
         id: stage
         shell: bash
@@ -223,21 +224,21 @@ jobs:
           # The runner looks for its built-in `echo` harness next to itself.
           cp "target/release/escurel-echo-harness${EXE}" "$STAGE/"
 
-          # Locate the downloaded shared libduckdb (copied next to the build
-          # artifacts by libduckdb-sys; name differs per platform).
-          lib="$(ls target/release/deps/libduckdb.so \
-                    target/release/deps/libduckdb.dylib \
-                    target/release/deps/duckdb.dll \
-                    target/duckdb-download/*/*/libduckdb.so \
-                    target/duckdb-download/*/*/libduckdb.dylib \
-                    target/duckdb-download/*/*/duckdb.dll 2>/dev/null | head -1 || true)"
-          if [[ -z "$lib" ]]; then
-            echo "ERROR: could not locate libduckdb shared library"; find target -name 'libduckdb*' -o -name 'duckdb.dll' | head; exit 1
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            # Locate the downloaded shared libduckdb (copied next to the build
+            # artifacts by libduckdb-sys; name differs per platform).
+            lib="$(ls target/release/deps/libduckdb.so \
+                      target/release/deps/libduckdb.dylib \
+                      target/duckdb-download/*/*/libduckdb.so \
+                      target/duckdb-download/*/*/libduckdb.dylib 2>/dev/null | head -1 || true)"
+            if [[ -z "$lib" ]]; then
+              echo "ERROR: could not locate libduckdb shared library"; find target -name 'libduckdb*' | head; exit 1
+            fi
+            echo "Bundling libduckdb: $lib"
+            cp "$lib" "$STAGE/"
           fi
-          echo "Bundling libduckdb: $lib"
-          cp "$lib" "$STAGE/"
 
-          BINS=("$STAGE/escurel" "$STAGE/escurel-server" "$STAGE/escurel-runner" "$STAGE/escurel-echo-harness")
+          BINS=("$STAGE/escurel${EXE}" "$STAGE/escurel-server${EXE}" "$STAGE/escurel-runner${EXE}" "$STAGE/escurel-echo-harness${EXE}")
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
@@ -286,7 +287,67 @@ jobs:
               [[ "$patched" -gt 0 ]] || { echo "ERROR: no staged binary links libduckdb"; exit 1; }
               ;;
             Windows)
-              : # Windows resolves DLLs from the executable's directory — nothing to do.
+              # Windows builds link DuckDB statically — reject any staged or imported duckdb.dll.
+              test ! -e "$STAGE/duckdb.dll" || { echo "ERROR: unexpected duckdb.dll in $STAGE"; exit 1; }
+              python3 - "${BINS[@]}" <<'PY'
+          import os, struct, sys
+
+          def pe_imports(path):
+              data = open(path, "rb").read()
+              if data[:2] != b"MZ":
+                  raise ValueError(f"{path}: missing MZ header")
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[pe_off:pe_off + 4] != b"PE\0\0":
+                  raise ValueError(f"{path}: missing PE signature")
+              coff = pe_off + 4
+              num_sections = struct.unpack_from("<H", data, coff + 2)[0]
+              opt_size = struct.unpack_from("<H", data, coff + 16)[0]
+              opt = coff + 20
+              magic = struct.unpack_from("<H", data, opt)[0]
+              if magic == 0x20B:  # PE32+
+                  dd_off = opt + 112
+              elif magic == 0x10B:  # PE32
+                  dd_off = opt + 96
+              else:
+                  raise ValueError(f"{path}: unknown PE optional magic {magic:#x}")
+              imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+              sec_off = opt + opt_size
+              sections = []
+              for i in range(num_sections):
+                  s = sec_off + i * 40
+                  vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, s + 8)
+                  sections.append((vaddr, max(vsize, raw_size), raw_ptr))
+              def rva_to_off(rva):
+                  for vaddr, span, raw_ptr in sections:
+                      if vaddr <= rva < vaddr + span:
+                          return raw_ptr + (rva - vaddr)
+                  raise ValueError(f"{path}: unmapped RVA {rva:#x}")
+              if imp_rva == 0 or imp_size == 0:
+                  return []
+              dlls = []
+              off = rva_to_off(imp_rva)
+              while True:
+                  orig_ft, ts, fwd, name_rva, ft = struct.unpack_from("<IIIII", data, off)
+                  if (orig_ft, ts, fwd, name_rva, ft) == (0, 0, 0, 0, 0):
+                      break
+                  noff = rva_to_off(name_rva)
+                  end = data.index(b"\0", noff)
+                  dlls.append(data[noff:end].decode("ascii", errors="replace"))
+                  off += 20
+              return dlls
+
+          bad = []
+          for p in sys.argv[1:]:
+              size = os.path.getsize(p)
+              if size == 0:
+                  sys.exit(f"ERROR: empty binary {p}")
+              dlls = pe_imports(p)
+              print(f"{p} ({size} bytes): {', '.join(dlls)}")
+              if any(d.lower() == "duckdb.dll" for d in dlls):
+                  bad.append(p)
+          if bad:
+              sys.exit(f"ERROR: Windows binary unexpectedly imports duckdb.dll: {', '.join(bad)}")
+          PY
               ;;
           esac
 
@@ -785,12 +846,12 @@ jobs:
           mkdir -p "$DEST"
           TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
+            test ! -e "$SRC/duckdb.dll" || { echo "ERROR: unexpected duckdb.dll in $SRC"; exit 1; }
             cp "$SRC/escurel.exe" "$DEST/escurel-${TRIPLE}.exe"
             cp "$SRC/escurel-server.exe" "$DEST/escurel-server-${TRIPLE}.exe"
             cp "$SRC/escurel-runner.exe" "$DEST/escurel-runner-${TRIPLE}.exe"
             cp "$SRC/escurel-echo-harness.exe" "$DEST/escurel-echo-harness-${TRIPLE}.exe"
-            cp "$SRC/duckdb.dll" "$DEST/duckdb.dll"
-            LIB_NAME="duckdb.dll"
+            LIB_NAME=""
           else
             cp "$SRC/escurel" "$DEST/escurel-${TRIPLE}"
             cp "$SRC/escurel-server" "$DEST/escurel-server-${TRIPLE}"
@@ -803,19 +864,24 @@ jobs:
           cp -R "$SRC/packs" "$DEST/packs"
           python3 - "$LIB_NAME" "$DEST/escurel-server-${TRIPLE}" "$DEST/escurel-runner-${TRIPLE}" <<'PY'
           import json, os, subprocess, sys
-          # Every sidecar that links libduckdb.
+          # Every sidecar that links libduckdb dynamically (empty lib_name on Windows static builds).
           lib_name, *duckdb_bins = sys.argv[1:]
           cfg_path = "apps/escurel-desktop/tauri.conf.json"
           with open(cfg_path, encoding="utf-8") as f:
               base_cfg = json.load(f)
           product = base_cfg.get("productName", "Escurel")
-          if os.name != "nt":
+          if os.name != "nt" and lib_name:
               rpath = f"$ORIGIN:$ORIGIN/../lib/{product}:$ORIGIN/../lib/{product.lower()}"
               for path in duckdb_bins:
                   subprocess.check_call(["patchelf", "--set-rpath", rpath, path])
                   got = subprocess.check_output(["patchelf", "--print-rpath", path], text=True)
                   if got.strip() != rpath:
                       sys.exit(f"ERROR: {path} has rpath {got.strip()!r}, not {rpath!r}")
+          resources = {
+              "ci-sidecars/packs": "packs",
+          }
+          if lib_name:
+              resources[f"ci-sidecars/{lib_name}"] = lib_name
           overlay = {
               "bundle": {
                   "externalBin": [
@@ -824,10 +890,7 @@ jobs:
                       "ci-sidecars/escurel-runner",
                       "ci-sidecars/escurel-echo-harness",
                   ],
-                  "resources": {
-                      f"ci-sidecars/{lib_name}": lib_name,
-                      "ci-sidecars/packs": "packs",
-                  },
+                  "resources": resources,
               }
           }
           if lib_name == "libduckdb.so":

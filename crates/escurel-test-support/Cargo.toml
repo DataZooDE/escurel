@@ -28,7 +28,6 @@ escurel-server = { path = "../escurel-server", default-features = false, feature
 escurel-storage = { path = "../escurel-storage" }
 base64 = "0.22"
 bytes = "1"
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 jsonwebtoken = "9"
 # Mint real Loro op blobs for consumer-side live-session (CRDT) tests.
 loro = "1.12"
@@ -46,6 +45,12 @@ wiremock = "0.6"
 [[bin]]
 name = "escurel-test-gateway"
 path = "src/bin/test_gateway.rs"
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

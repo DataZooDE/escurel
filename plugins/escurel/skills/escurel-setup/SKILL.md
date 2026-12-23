@@ -29,7 +29,7 @@ user-invocable: true
   ```
 - **Claude Desktop:** Download `escurel.mcpb` from [GitHub Releases](https://github.com/DataZooDE/escurel/releases), double-click it (or drag into **Settings → Extensions**), and confirm `~/Escurel` in the native folder picker.
 
-On first use, `escurel-launcher` downloads the matching release archive (`macos-arm64.tar.gz`, `linux-amd64.tar.gz`, or `windows-amd64.zip`), verifies its digest against `SHA256SUMS`, caches `escurel`, `escurel-server`, `libduckdb.*`, and `packs/` in OS app data, initializes `~/Escurel/personal/`, and starts the local daemon.
+On first use, `escurel-launcher` downloads the matching release archive (`macos-arm64.tar.gz`, `linux-amd64.tar.gz`, or `windows-amd64.zip`), verifies its digest against `SHA256SUMS`, caches `escurel`, `escurel-server`, `libduckdb.{so,dylib}` (Linux/macOS; Windows links DuckDB statically with no `duckdb.dll`), and `packs/` in OS app data, initializes `~/Escurel/personal/`, and starts the local daemon.
 
 ## Escurel Desktop & CLI packages
 
@@ -49,7 +49,7 @@ On first use, `escurel-launcher` downloads the matching release archive (`macos-
   ```sh
   uvx escurel init --pack personal-kb
   ```
-- **GitHub Releases:** Download the platform archive and verify `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS` on macOS). Keep `escurel`, `escurel-server`, `libduckdb.*`, and `packs/` together in one directory.
+- **GitHub Releases:** Download the platform archive and verify `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS` on macOS). Keep `escurel`, `escurel-server`, `packs/`, and (on Linux/macOS) `libduckdb.{so,dylib}` together in one directory; Windows binaries are self-contained with DuckDB linked statically (no `duckdb.dll`).
 
 ## 3-Step Setup Check
 

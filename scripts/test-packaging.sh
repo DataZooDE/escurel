@@ -107,10 +107,13 @@ else:
         "node scripts/test-mcpb.mjs",
         "packaging/pypi/tests",
         "cargo test -p escurel-local",
+        "cargo test -p escurel-runner-harness --lib",
         "cargo test --manifest-path apps/escurel-desktop/Cargo.toml",
     ):
         if cmd not in ws_run:
             errors.append(f"windows-solo-smoke missing command {cmd!r}")
+    if "duckdb.dll" in ws_run:
+        errors.append("windows-solo-smoke must not require duckdb.dll (Windows links DuckDB statically)")
 
 if errors:
     for e in errors:
@@ -178,6 +181,10 @@ else:
     for required in ("examples/personal-kb", "packs/personal-kb", "examples/project-memory", "packs/project-memory"):
         if required not in stage_run:
             errors.append(f"stage step missing {required!r}")
+    if 'cp "$lib" "$STAGE/"' not in stage_run or 'RUNNER_OS" != "Windows"' not in stage_run:
+        errors.append("stage step must only bundle shared libduckdb on non-Windows targets")
+    if 'test ! -e "$STAGE/duckdb.dll"' not in stage_run or 'pe_imports' not in stage_run:
+        errors.append("stage step must reject staged or imported duckdb.dll on Windows")
 
 # Gated macOS codesign + notarytool
 sign_steps = [
@@ -343,6 +350,10 @@ if "desktop" in jobs:
     ):
         if tok not in desktop_run:
             errors.append(f"desktop job missing {tok!r}")
+    if 'cp "$SRC/duckdb.dll"' in desktop_run:
+        errors.append("desktop job must not copy duckdb.dll into Windows sidecars (static link)")
+    if 'test ! -e "$SRC/duckdb.dll"' not in desktop_run:
+        errors.append("desktop job must assert Windows CLI archive omits duckdb.dll")
 
 if "create-release" in jobs:
     cr_needs = jobs["create-release"].get("needs", [])

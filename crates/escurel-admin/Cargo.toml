@@ -11,7 +11,6 @@ homepage.workspace = true
 
 [dependencies]
 async-trait = "0.1"
-duckdb = { version = "1", default-features = false, features = ["download-lib"] }
 escurel-index = { path = "../escurel-index" }
 escurel-types = { path = "../escurel-types" }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +21,12 @@ tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true
