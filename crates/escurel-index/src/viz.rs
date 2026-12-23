@@ -52,7 +52,7 @@ pub const DEFAULT_VIZ_WIDTH: u32 = 760;
 /// Default panel height when a chunk omits `#| height:`.
 const DEFAULT_PANEL_HEIGHT: u32 = 320;
 
-const ESCUREL_LIGHT_THEME: &str = r##"{"extends":"light","palette":["#0d7377","#94a3b8","#d97706","#2563eb","#dc2626","#16a34a"],"dark":{"palette":["#2dd4bf","#64748b","#f59e0b","#60a5fa","#f87171","#4ade80"]}}"##;
+const DEFAULT_LIGHT_THEME: &str = r##"{"extends":"light","palette":["#0d7377","#94a3b8","#d97706","#2563eb","#dc2626","#16a34a"],"dark":{"palette":["#2dd4bf","#64748b","#f59e0b","#60a5fa","#f87171","#4ade80"]}}"##;
 
 /// Theme variant requested for rendered visualizations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -822,7 +822,7 @@ fn run_sandboxed_blocks(
             columns: if explicit_columns { 2 } else { 1 },
             panel_height: b.height.unwrap_or(DEFAULT_PANEL_HEIGHT).clamp(120, 1200),
             gap: 14,
-            theme: Some(ESCUREL_LIGHT_THEME.to_owned()),
+            theme: Some(DEFAULT_LIGHT_THEME.to_owned()),
             variant: b.theme.unwrap_or(opts.theme).variant(),
             single: !multi,
             ..DashboardOptions::default()
