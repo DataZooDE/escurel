@@ -573,9 +573,68 @@ pub(crate) fn link_entries(
         if target.exists() {
             continue;
         }
-        std::os::unix::fs::symlink(entry.path(), target)?;
+        link_or_copy_entry(&entry.path(), &target)?;
     }
     Ok(())
+}
+
+fn link_or_copy_entry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(src)?;
+        let res = if meta.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        };
+        match res {
+            Ok(()) => Ok(()),
+            // On Windows without Developer Mode or elevation, symlinks fail
+            // with ERROR_PRIVILEGE_NOT_HELD (1314) / PermissionDenied. Fall
+            // back to a bounded copy (skipping nested symlinks).
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1314) =>
+            {
+                copy_entry_bounded(src, dst, 32)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        copy_entry_bounded(src, dst, 32)
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_entry_bounded(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if depth == 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_entry_bounded(&child_src, &child_dst, depth - 1)?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(|_| ())
 }
 
 /// Shared fixed boundary for in-process text evaluations. Input bytes conservatively
@@ -859,5 +918,30 @@ mod cancel_tests {
         .await
         .expect("runs");
         assert_eq!(output.stdout, b"task+mid-run\n");
+    }
+
+    #[test]
+    fn link_entries_mirrors_files_and_dirs_skipping_excluded() {
+        let from = tempfile::tempdir().unwrap();
+        let into = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("keep.txt"), "hello").unwrap();
+        std::fs::write(from.path().join("skip.txt"), "ignored").unwrap();
+        std::fs::create_dir(from.path().join("sub")).unwrap();
+        std::fs::write(from.path().join("sub/nested.txt"), "world").unwrap();
+        std::fs::create_dir(from.path().join("skip-dir")).unwrap();
+        std::fs::write(from.path().join("skip-dir/x.txt"), "no").unwrap();
+
+        link_entries(from.path(), into.path(), &["skip.txt", "skip-dir"]).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(into.path().join("keep.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(into.path().join("sub/nested.txt")).unwrap(),
+            "world"
+        );
+        assert!(!into.path().join("skip.txt").exists());
+        assert!(!into.path().join("skip-dir").exists());
     }
 }
