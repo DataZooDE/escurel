@@ -20,7 +20,7 @@ pub mod document;
 pub mod remote;
 pub mod rows;
 pub mod rows_write;
-mod sql_view;
+pub(crate) mod sql_view;
 mod sql_view_search;
 pub use sql_view_search::ProjectionRefresh;
 

@@ -249,10 +249,11 @@ export class McpAppTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean): Promise<ExpandResponse> {
+  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
     const args: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) args.full = full;
     if (raw !== undefined) args.raw = raw;
+    if (renderViz) args.render_viz = true;
     return this.callTool<ExpandResponse>('expand', args);
   }
 

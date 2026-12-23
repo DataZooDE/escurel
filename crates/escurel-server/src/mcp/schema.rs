@@ -124,7 +124,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "scenario": { "type": "string", "description": "What-if overlay to read against; absent = base only." },
                     "full": { "type": "boolean", "description": "Return ALL chunks of a document instance instead of the bounded lead (REQ-DOC-05)." },
                     "include_schema": { "type": "boolean", "description": "Row pages (`instances: rows`): also return the column schema (`backend_projection.columns`) and the raw source row (`rows`). Default off: the values are in `backend_projection.source` and the frontmatter." },
-                    "raw": { "type": "boolean", "description": "Also return the STORED markdown verbatim as `content` — the bytes behind `content_sha256` — for an editor that must show and re-save the author's own text. Plain reads only (never under as_of/scenario)." }
+                    "raw": { "type": "boolean", "description": "Also return the STORED markdown verbatim as `content` — the bytes behind `content_sha256` — for an editor that must show and re-save the author's own text. Plain reads only (never under as_of/scenario)." },
+                    "render_viz": { "type": "boolean", "description": "Execute embedded anofox-visualization blocks ({sql}, viz, anofox-viz) in a read-only sandbox and return drawing-only SVG data URIs under `rendered_viz`. Default false (UI clients opt in; keeps agent context compact)." },
+                    "viz_theme": { "type": "string", "enum": ["light", "dark"], "description": "Theme variant for rendered visualizations (default: light)." },
+                    "viz_width": { "type": "integer", "minimum": 240, "maximum": 1600, "description": "Target pixel width for rendered visualizations (default: 760)." }
                 }
             }),
         ),

@@ -208,6 +208,9 @@ pub struct Indexer {
     /// server installs it. `None` (a bare indexer, most tests) uses the stored value as it is.
     pub(crate) credential_resolver:
         std::sync::RwLock<Option<crate::credential_resolver::SharedResolver>>,
+    /// Per-workspace `data/` directory used to resolve relative `data/...` directory-connector
+    /// relations (e.g. `csv_dir` with `relation: data/suppliers.csv`) in Local mode.
+    pub(crate) workspace_data_root: std::sync::RwLock<Option<std::path::PathBuf>>,
     /// Who may write a skill page (`ESCUREL_SKILL_ADMIN_GROUPS`); the server installs it.
     pub(crate) skill_write_policy: std::sync::RwLock<crate::skill_pages::SkillWritePolicy>,
 }
@@ -561,6 +564,7 @@ impl Indexer {
             rows_query_timeout: crate::backend::rows::ROWS_QUERY_TIMEOUT,
             sql_connect_timeout: crate::backend::SQL_CONNECT_TIMEOUT,
             credential_resolver: std::sync::RwLock::new(None),
+            workspace_data_root: std::sync::RwLock::new(None),
             skill_write_policy: std::sync::RwLock::new(Default::default()),
         })
     }
@@ -924,6 +928,22 @@ impl Indexer {
 
     pub(crate) fn credential_resolver(&self) -> Option<crate::credential_resolver::SharedResolver> {
         self.credential_resolver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Configure the per-workspace `data/` root used to resolve relative `data/...`
+    /// directory-connector relations (e.g. `data/suppliers.csv`) cleanly across OSes.
+    pub fn set_workspace_data_root(&self, root: std::path::PathBuf) {
+        *self
+            .workspace_data_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
+    }
+
+    pub(crate) fn workspace_data_root(&self) -> Option<std::path::PathBuf> {
+        self.workspace_data_root
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1413,29 +1433,10 @@ impl Indexer {
 
         // links: full refresh for this src page.
         tx.execute("DELETE FROM links WHERE src_page = ?", params![page_id])?;
-        for wl in wikilinks {
-            let link_skill = wl.skill.as_deref().unwrap_or("");
-            let dst_page = wl.id.as_deref().unwrap_or("");
-            if dst_page.is_empty() {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO links \
-                 (src_page, src_anchor, src_field, dst_page, dst_anchor, link_skill, link_version) \
-                 VALUES (?, '', NULL, ?, ?, ?, ?)",
-                params![
-                    page_id,
-                    dst_page,
-                    wl.anchor.as_deref().unwrap_or(""),
-                    link_skill,
-                    wl.version.as_deref(),
-                ],
-            )?;
-        }
         // Frontmatter-sourced links carry the originating field in
-        // `src_field` (e.g. `frontmatter.about`). `INSERT OR IGNORE`
-        // lets a body link for the same edge win the (PK) row; the edge
-        // is reachable from `neighbours` either way.
+        // `src_field` (e.g. `frontmatter.motivated_by`). Insert them BEFORE
+        // body links so `INSERT OR IGNORE` lets the typed provenance relation
+        // win the PK row when the body also mentions the same target.
         for (field, wl) in fm_wikilinks {
             let link_skill = wl.skill.as_deref().unwrap_or("");
             let dst_page = wl.id.as_deref().unwrap_or("");
@@ -1450,6 +1451,27 @@ impl Indexer {
                 params![
                     page_id,
                     src_field,
+                    dst_page,
+                    wl.anchor.as_deref().unwrap_or(""),
+                    link_skill,
+                    wl.version.as_deref(),
+                ],
+            )?;
+        }
+        // Body wikilinks are untyped mentions (`src_field = NULL`). Any edge
+        // already inserted from frontmatter keeps its typed relation.
+        for wl in wikilinks {
+            let link_skill = wl.skill.as_deref().unwrap_or("");
+            let dst_page = wl.id.as_deref().unwrap_or("");
+            if dst_page.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO links \
+                 (src_page, src_anchor, src_field, dst_page, dst_anchor, link_skill, link_version) \
+                 VALUES (?, '', NULL, ?, ?, ?, ?)",
+                params![
+                    page_id,
                     dst_page,
                     wl.anchor.as_deref().unwrap_or(""),
                     link_skill,
@@ -3108,5 +3130,68 @@ mod kind_scan_tests {
             "the removed key is not a skill"
         );
         assert!(!is_skill("---\nkind: instance\nskill: a\nid: b\n---\n"));
+    }
+}
+
+#[cfg(test)]
+mod link_precedence_tests {
+    use std::sync::Arc;
+
+    use duckdb::Connection;
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use super::Indexer;
+    use crate::Migrator;
+
+    #[tokio::test]
+    async fn frontmatter_relation_wins_over_body_mention_of_same_target() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = Connection::open_in_memory().unwrap();
+        Migrator::up(&conn).unwrap();
+        let indexer = Indexer::new(store, embedder, conn, "t").unwrap();
+
+        indexer
+            .update_page(
+                "markdown/skills/expectation.md",
+                "---\nkind: skill\nid: expectation\ndescription: exp\n---\n# expectation\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/skills/decision.md",
+                "---\nkind: skill\nid: decision\ndescription: dec\n---\n# decision\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/expectation/e1.md",
+                "---\nkind: instance\nskill: expectation\nid: e1\nat: \"2026-01-01T00:00:00Z\"\n---\n# e1\n",
+            )
+            .await
+            .unwrap();
+        indexer
+            .update_page(
+                "markdown/instances/decision/d1.md",
+                "---\nkind: instance\nskill: decision\nid: d1\nat: \"2026-02-01T00:00:00Z\"\nmotivated_by: \"[[expectation::e1]]\"\n---\nBody also mentions [[expectation::e1]].\n",
+            )
+            .await
+            .unwrap();
+
+        let conn = indexer.conn.lock().await;
+        let relation: Option<String> = conn
+            .query_row(
+                "SELECT relation FROM resolved_links \
+                 WHERE src_page_id = 'markdown/instances/decision/d1.md' \
+                   AND dst_page_id = 'markdown/instances/expectation/e1.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(relation.as_deref(), Some("motivated_by"));
     }
 }

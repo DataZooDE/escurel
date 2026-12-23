@@ -146,6 +146,15 @@ export interface PageRef {
   last_written_by?: string | null;
 }
 
+export interface RenderedVizBlock {
+  index: number;
+  label: string;
+  caption?: string;
+  kind: 'chart' | 'table' | 'kpi' | 'dashboard' | string;
+  src?: string;
+  error?: string;
+}
+
 export interface ExpandRequest {
   page_id: string;
   as_of?: string;
@@ -153,6 +162,10 @@ export interface ExpandRequest {
   full?: boolean;
   /** Also return the stored markdown verbatim as `content` (plain reads only). */
   raw?: boolean;
+  /** Render embedded `anofox-visualization` blocks into SVG data URIs under `rendered_viz`. */
+  render_viz?: boolean;
+  viz_theme?: 'light' | 'dark';
+  viz_width?: number;
 }
 
 export interface WikilinkParsed {
@@ -278,6 +291,8 @@ export interface ExpandResponse {
   /** `document` pages: how many chunks the document has, and whether `blocks` holds only the lead. */
   chunks_total?: number;
   chunks_truncated?: boolean;
+  /** Server-rendered `anofox-visualization` SVG blocks when `render_viz: true`. */
+  rendered_viz?: RenderedVizBlock[];
 }
 
 export interface ValidationIssue {

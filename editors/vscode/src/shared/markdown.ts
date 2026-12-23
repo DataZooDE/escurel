@@ -89,6 +89,83 @@ export function chartRefs(src: string): { comparison: string; chart: string }[] 
   return found;
 }
 
+/**
+ * Whether a fenced code block info string selects an embedded `anofox-visualization` chunk
+ * (`{sql}`, `{sql ...}`, `anofox-viz`, `anofox`, `viz`). Plain `sql` fences stay code blocks.
+ */
+export function isVizLang(lang?: string): boolean {
+  if (!lang) return false;
+  const t = lang.trim().toLowerCase();
+  if (t === '{sql}') return true;
+  if (t.startsWith('{sql') && t.endsWith('}')) {
+    const rest = t.slice(4, -1);
+    return rest === '' || rest.startsWith(' ') || rest.startsWith('\t') || rest.startsWith(',');
+  }
+  return t === 'anofox-viz' || t === 'anofox' || t === 'viz';
+}
+
+export interface VizFenceMeta {
+  include: boolean;
+  label?: string;
+  caption?: string;
+  sql: string;
+}
+
+function unquoteVizDirective(raw: string): string {
+  const t = raw.trim();
+  if (
+    t.length >= 2 &&
+    ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))
+  ) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+/** Parse leading `#| key: value` directives from an `anofox-visualization` fence body. */
+export function parseVizFence(code: string): VizFenceMeta {
+  const opts = new Map<string, string>();
+  const body: string[] = [];
+  let inHead = true;
+  for (const line of code.replace(/\r\n?/g, '\n').split('\n')) {
+    if (inHead) {
+      const t = line.trimStart();
+      if (t.startsWith('#|')) {
+        const rest = t.slice(2);
+        const colon = rest.indexOf(':');
+        if (colon !== -1) {
+          const key = rest.slice(0, colon).trim().toLowerCase();
+          const val = unquoteVizDirective(rest.slice(colon + 1));
+          opts.set(key, val);
+        }
+        continue;
+      }
+      if (t === '' && opts.size === 0) continue;
+      inHead = false;
+    }
+    body.push(line);
+  }
+  const include = opts.get('include')?.toLowerCase() !== 'false';
+  const label = opts.get('label');
+  const caption = opts.get('fig-cap') ?? opts.get('tbl-cap') ?? opts.get('caption');
+  return {
+    include,
+    ...(label ? { label } : {}),
+    ...(caption ? { caption } : {}),
+    sql: body.join('\n'),
+  };
+}
+
+/** True when a Markdown body contains at least one visible `anofox-visualization` fence. */
+export function hasVizBlocks(src: string): boolean {
+  for (const b of parseMarkdown(src)) {
+    if (b.t === 'code' && isVizLang(b.lang) && parseVizFence(b.v).include) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseMarkdown(src: string): Block[] {
   return parseBlocks(src.replace(/\r\n?/g, '\n').split('\n'), 0);
 }
@@ -97,7 +174,7 @@ export function parseMarkdown(src: string): Block[] {
 
 const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
 const HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([\w+-]*)[ \t]*$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/;
 const LIST_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
 const QUOTE = /^ {0,3}>[ \t]?(.*)$/;
 const TABLE_SEPARATOR = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;

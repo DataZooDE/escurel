@@ -409,7 +409,7 @@ export interface EscurelTransport {
     cursor?: string,
     filter?: Record<string, string>,
   ): Promise<ListInstancesResponse>;
-  expand(pageId: string, full?: boolean, raw?: boolean): Promise<ExpandResponse>;
+  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse>;
   search(query: string): Promise<SearchResponse>;
   resolve(wikilink: string): Promise<ResolveResponse>;
   neighbours(

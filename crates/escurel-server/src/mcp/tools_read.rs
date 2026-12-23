@@ -604,6 +604,16 @@ pub(super) struct ExpandArgs {
     /// comments intact — under the same CAS. Plain reads only.
     #[serde(default)]
     raw: bool,
+    /// Render embedded `anofox-visualization` blocks into SVG data URIs under `rendered_viz`.
+    /// Default false so agent tool calls stay compact; UI hosts opt in.
+    #[serde(default)]
+    render_viz: bool,
+    /// Theme variant for `render_viz` (`"light"` or `"dark"`).
+    #[serde(default)]
+    viz_theme: Option<String>,
+    /// Target pixel width for `render_viz` (clamped 240..=1600).
+    #[serde(default)]
+    viz_width: Option<u32>,
 }
 
 pub(super) async fn tool_expand(
@@ -804,6 +814,21 @@ async fn tool_expand_stored(
                     e.page.slug.as_deref(),
                 )
                 .await;
+            }
+            if a.render_viz && escurel_index::viz::has_viz_blocks(&e.body) {
+                let viz_opts = escurel_index::viz::VizRenderOptions {
+                    width: a
+                        .viz_width
+                        .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+                        .clamp(240, 1600),
+                    theme: escurel_index::viz::VizTheme::from_wire(a.viz_theme.as_deref()),
+                };
+                let rendered = indexer
+                    .render_page_viz(&e.body, &e.frontmatter, &caller, &viz_opts)
+                    .await;
+                if !rendered.is_empty() {
+                    page["rendered_viz"] = json!(rendered);
+                }
             }
             Ok(page)
         }
@@ -1340,13 +1365,14 @@ async fn expand_remote_row(
         // human-gated `write_back` draft. Said in the data so it does not read as a contradiction.
         projection["writable_via"] = json!("write_back");
     }
-    Ok(compose_row_page(
+    let out = compose_row_page(
         stored,
         has_stored && src.cfg.linked,
         (&page_id, id, &src.skill),
         &fields,
         projection,
-    ))
+    );
+    Ok(out)
 }
 
 /// ONE instance from a live row and its linked notes: the companion's own page when it is used (else
@@ -1403,7 +1429,16 @@ async fn expand_row(
 ) -> Result<Value, JsonRpcError> {
     let page_id = instance_page_id(&src.skill, id);
     let include_schema = args["include_schema"].as_bool().unwrap_or(false);
-    let stored = tool_expand_stored(state, indexer, caller, args).await?;
+    let render_viz = args["render_viz"].as_bool().unwrap_or(false);
+    let viz_theme = args["viz_theme"].as_str().map(str::to_owned);
+    let viz_width = args["viz_width"].as_u64().map(|w| w as u32);
+    // Render viz after merging the live row fields into frontmatter so `getvariable(...)`
+    // sees row keys like `supplier_id` / `name` on linked pages (e.g. `supplier/SUP-04.md`).
+    let mut inner_args = args;
+    if let Some(obj) = inner_args.as_object_mut() {
+        obj.insert("render_viz".to_owned(), Value::Bool(false));
+    }
+    let stored = tool_expand_stored(state, indexer, caller, inner_args).await?;
     let has_stored = !stored["page"].is_null();
     let row = indexer
         .rows_get(src, id)
@@ -1469,13 +1504,30 @@ async fn expand_row(
         projection["writable_columns"] = json!(src.cfg.writable_columns);
         projection["writable_via"] = json!("write_back");
     }
-    Ok(compose_row_page(
+    let mut out = compose_row_page(
         stored,
         has_stored && src.cfg.linked,
         (&page_id, id, &src.skill),
         &fields,
         projection,
-    ))
+    );
+    if render_viz
+        && let Some(body) = out["body"].as_str()
+        && escurel_index::viz::has_viz_blocks(body)
+    {
+        let viz_opts = escurel_index::viz::VizRenderOptions {
+            width: viz_width
+                .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+                .clamp(240, 1600),
+            theme: escurel_index::viz::VizTheme::from_wire(viz_theme.as_deref()),
+        };
+        let fm = out["frontmatter"].clone();
+        let rendered = indexer.render_page_viz(body, &fm, &caller, &viz_opts).await;
+        if !rendered.is_empty() {
+            out["rendered_viz"] = json!(rendered);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]

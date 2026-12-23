@@ -63,6 +63,7 @@ mod tool_calls;
 mod traversal;
 pub mod usage;
 pub mod validate;
+pub mod viz;
 
 pub use acl::{
     AclCaller, AclContext, CAPTURED_BY_FIELD, CAPTURED_VIA_FIELD, captured_by, is_page_chat,

@@ -81,6 +81,9 @@ tokio-postgres = "0.7"
 ulid = "1"
 # Base64 cursor encoding for list_chat_messages pagination.
 base64 = "0.22"
+# Embedded SVG/chart/KPI/table renderer from SQL (default-features = false:
+# ggplot-rs + serde_json + roxmltree + sha2 only — no server/auth/wasmi/typst).
+anofox-visualization = { git = "https://github.com/DataZooDE/anofox-visualization", tag = "v2026.12.16", default-features = false }
 # In-process document extractor (PDF/DOCX/PPTX), behind the `kreuzberg`
 # feature. ELv2-licensed (see deny.toml). `bundled-pdfium` vendors pdfium.
 kreuzberg = { version = "4.9.9", default-features = false, features = [

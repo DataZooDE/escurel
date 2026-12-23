@@ -388,6 +388,55 @@ export class EscurelPageAsUi extends LitElement {
         color: var(--vscode-errorForeground);
       }
 
+      .unset-fields {
+        margin-top: 8px;
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+      .unset-fields summary {
+        cursor: pointer;
+        user-select: none;
+        padding: 2px 0;
+      }
+      .unset-fields-list {
+        margin-top: 4px;
+      }
+      .report-meta {
+        margin-top: 8px;
+      }
+      .report-meta-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      .report-meta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+        color: var(--escurel-muted);
+        font-size: 0.82em;
+      }
+      .report-props {
+        margin-top: 6px;
+        color: var(--escurel-muted);
+        font-size: 0.86em;
+      }
+      .report-props summary {
+        cursor: pointer;
+        user-select: none;
+      }
+      .report-body-section {
+        margin-top: 10px;
+      }
+      .report-body {
+        border: 0;
+        padding: 0;
+      }
       .summary {
         white-space: pre-wrap;
       }
@@ -711,20 +760,96 @@ export class EscurelPageAsUi extends LitElement {
       ${m.source && !m.thread ? html`<p class="muted no-thread-note">${noThreadNote(true, false)}</p>` : nothing}
       ${m.source ? this.sourceStrip(m.source, m.writeBack) : m.writeBack ? this.writeBackLine(m.writeBack) : nothing}
 
-      <section class="fields">
-        ${m.fields.map((f) => html`<escurel-field .field=${f} ?editable=${m.editable} ?source=${isSourceField(m.source, f)}></escurel-field>`)}
-        ${
-          m.source
-            ? nothing
-            : html`<p class="muted readonly-note">
-                ${
-                  m.editable
-                    ? 'Editing a field updates your live draft.'
-                    : this.saveNote(gate)
-                }
-              </p>`
+      ${(() => {
+        const isEmptyField = (f: PageModel['fields'][number]) =>
+          f.value === null ||
+          f.value === undefined ||
+          (typeof f.value === 'string' && f.value.trim() === '') ||
+          (Array.isArray(f.value) && f.value.length === 0) ||
+          (!f.links?.length && (f.display ?? '').trim() === '');
+        const isVisualReport = !m.editable && !!m.renderedViz?.length;
+        if (isVisualReport) {
+          const nonEmpty = m.fields.filter((f) => !isEmptyField(f) && f.name !== 'title' && f.name !== 'summary');
+          const pills: string[] = [];
+          for (const f of nonEmpty) {
+            if (Array.isArray(f.value)) {
+              for (const item of f.value) {
+                const s = String(item ?? '').trim();
+                if (s && pills.length < 6) pills.push(s);
+              }
+            } else if (f.display.trim() && pills.length < 6) {
+              pills.push(f.display.trim());
+            }
+          }
+          return html`<section class="report-meta">
+            ${pills.length
+              ? html`<div class="report-meta-strip">
+                  ${pills.map((pill) => html`<span class="report-meta-pill">${pill}</span>`)}
+                </div>`
+              : nothing}
+            ${m.fields.length
+              ? html`<details class="report-props">
+                  <summary>Properties</summary>
+                  <div class="unset-fields-list">
+                    ${m.fields.map(
+                      (f) =>
+                        html`<escurel-field
+                          .field=${f}
+                          ?editable=${false}
+                          ?source=${isSourceField(m.source, f)}
+                        ></escurel-field>`,
+                    )}
+                  </div>
+                </details>`
+              : nothing}
+          </section>`;
         }
-      </section>
+        const shouldSplit = !m.editable && !m.source;
+        const shownFields = shouldSplit
+          ? m.fields.filter((f) => f.required || !isEmptyField(f))
+          : m.fields;
+        const emptyFields = shouldSplit
+          ? m.fields.filter((f) => !f.required && isEmptyField(f))
+          : [];
+        return html`<section class="fields">
+          ${shownFields.map(
+            (f) =>
+              html`<escurel-field
+                .field=${f}
+                ?editable=${m.editable}
+                ?source=${isSourceField(m.source, f)}
+              ></escurel-field>`,
+          )}
+          ${emptyFields.length
+            ? html`<details class="unset-fields">
+                <summary>
+                  + ${emptyFields.length} unset optional field${emptyFields.length === 1 ? '' : 's'}
+                </summary>
+                <div class="unset-fields-list">
+                  ${emptyFields.map(
+                    (f) =>
+                      html`<escurel-field
+                        .field=${f}
+                        ?editable=${m.editable}
+                        ?source=${isSourceField(m.source, f)}
+                      ></escurel-field>`,
+                  )}
+                </div>
+              </details>`
+            : nothing}
+          ${
+            m.source
+              ? nothing
+              : html`<p class="muted readonly-note">
+                  ${
+                    m.editable
+                      ? 'Editing a field updates your live draft.'
+                      : this.saveNote(gate)
+                  }
+                </p>`
+          }
+        </section>`;
+      })()}
 
       ${m.report ? this.reportSection(m.report) : nothing}
       ${
@@ -760,10 +885,14 @@ export class EscurelPageAsUi extends LitElement {
           : nothing
       }
 
-      <section>
-        <h2>Body</h2>
-        <div class="body md">
-          ${renderMarkdown(m.body, m.charts ? new Map(Object.entries(m.charts)) : undefined)}
+      <section class=${!m.editable && m.renderedViz?.length ? 'report-body-section' : ''}>
+        ${!m.editable && m.renderedViz?.length ? nothing : html`<h2>Body</h2>`}
+        <div class=${`body md ${!m.editable && m.renderedViz?.length ? 'report-body' : ''}`}>
+          ${renderMarkdown(
+            m.body,
+            m.charts ? new Map(Object.entries(m.charts)) : undefined,
+            m.renderedViz,
+          )}
         </div>
       </section>
 

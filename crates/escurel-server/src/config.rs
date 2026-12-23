@@ -4800,18 +4800,38 @@ impl EscurelConfig {
 
             let attach_cfg = self.clone();
             let ws_name_for_attach = ws.name.clone();
+            let ws_data_root = if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                sync_path.join("data")
+            } else {
+                ws_dir.join("data")
+            };
+            let ws_extra_data_dir = ws_dir.join("data");
+            let mut ws_server_egress = self.egress.clone();
+            ws_server_egress.sql_file_dirs.push(ws_data_root.clone());
+            if ws_extra_data_dir != ws_data_root {
+                ws_server_egress
+                    .sql_file_dirs
+                    .push(ws_extra_data_dir.clone());
+            }
             let attach: AttachRetrievalFn = Arc::new(move |base: Indexer| {
                 let cfg = attach_cfg.clone();
                 let ws_name = ws_name_for_attach.clone();
+                let data_root = ws_data_root.clone();
+                let extra_dir = ws_extra_data_dir.clone();
                 Box::pin(async move {
                     let base = base
                         .with_rows_query_timeout(cfg.rows_query_timeout)
                         .with_sql_connect_timeout(cfg.sql_connect_timeout);
+                    let mut ws_egress = cfg.egress.clone();
+                    ws_egress.sql_file_dirs.push(data_root.clone());
+                    if extra_dir != data_root {
+                        ws_egress.sql_file_dirs.push(extra_dir);
+                    }
+                    base.set_workspace_data_root(data_root);
                     base.set_credential_resolver(Arc::new(
-                        crate::credential_policy::ServerCredentialPolicy::new(
-                            cfg.egress.clone(),
-                            &ws_name,
-                        ),
+                        crate::credential_policy::ServerCredentialPolicy::new(ws_egress, &ws_name),
                     ));
                     cfg.attach_retrieval(base).await
                 })
@@ -4897,7 +4917,7 @@ impl EscurelConfig {
                 ),
                 toolcall_detail: crate::ToolcallDetailMode::from_env(),
                 autonomy_lint: crate::AutonomyLintMode::from_env(),
-                egress: self.egress.clone(),
+                egress: ws_server_egress,
                 listen: actual_listen.clone(),
                 version: self.version.clone(),
                 readiness,

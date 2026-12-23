@@ -1,6 +1,7 @@
 import '../components/page-as-ui/page-as-ui';
 import type { EscurelPageAsUi } from '../components/page-as-ui/page-as-ui';
 import { buildPageModel } from '../shared/page';
+import { hasVizBlocks } from '../shared/markdown';
 import type { ExpandResponse, Skill } from '../shared/types';
 import { McpAppTransport } from '../transport/mcp-app';
 import type { WebviewToHost } from '../shared/protocol';
@@ -18,7 +19,7 @@ function openPage(pageId: string): void {
   openPageId = pageId;
   el.error = undefined;
   void transport
-    .expand(pageId, true)
+    .expand(pageId, true, false, true)
     .then((expanded) => {
       if (openPageId === pageId) hydratePage(expanded);
     })
@@ -93,21 +94,38 @@ function hydratePage(data: unknown): void {
   if (payloadSkill) {
     skillCache.set(payloadSkill.id, payloadSkill);
     renderExpanded(expanded, payloadSkill);
-    return;
-  }
-  const cached = skillCache.get(skillId);
-  if (cached) {
-    renderExpanded(expanded, cached);
-    return;
-  }
-  // Render immediately while resolving real skill autonomy & description via list_skills.
-  renderExpanded(expanded, fallbackSkill(skillId));
-  void ensureSkillsLoaded().then(() => {
-    const resolved = skillCache.get(skillId);
-    if (resolved) {
-      renderExpanded(expanded, resolved);
+  } else {
+    const cached = skillCache.get(skillId);
+    if (cached) {
+      renderExpanded(expanded, cached);
+    } else {
+      // Render immediately while resolving real skill autonomy & description via list_skills.
+      renderExpanded(expanded, fallbackSkill(skillId));
+      void ensureSkillsLoaded().then(() => {
+        const resolved = skillCache.get(skillId);
+        if (resolved) {
+          renderExpanded(expanded, resolved);
+        }
+      });
     }
-  });
+  }
+  // When Claude called `expand` without `render_viz`, fetch rendered SVGs iframe-side (0 LLM tokens).
+  if (
+    typeof expanded.body === 'string' &&
+    hasVizBlocks(expanded.body) &&
+    !expanded.rendered_viz?.length
+  ) {
+    const targetId = expanded.page.page_id;
+    void transport
+      .expand(targetId, true, false, true)
+      .then((withViz) => {
+        if (openPageId === targetId && withViz.rendered_viz?.length) {
+          const sk = skillCache.get(skillId) ?? fallbackSkill(skillId);
+          renderExpanded(withViz, sk);
+        }
+      })
+      .catch(() => undefined);
+  }
 }
 
 transport.onToolResult((result) => {

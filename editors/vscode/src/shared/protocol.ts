@@ -94,6 +94,15 @@ export interface PageModel {
    * them; a name with no entry here is shown as its description.
    */
   charts?: Record<string, { src: string; alt: string }>;
+  /** Server-rendered `anofox-visualization` blocks embedded in `body`. */
+  renderedViz?: {
+    index: number;
+    label: string;
+    caption?: string;
+    kind: string;
+    src?: string;
+    error?: string;
+  }[];
 }
 
 export type HostToWebview =

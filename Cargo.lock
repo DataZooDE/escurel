@@ -77,6 +77,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anofox-visualization"
+version = "2026.12.16"
+source = "git+https://github.com/DataZooDE/anofox-visualization?tag=v2026.12.16#90fb7859ae9fc62235a691449a8b68a3881e11f5"
+dependencies = [
+ "ggplot-rs",
+ "libc",
+ "roxmltree",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2728,6 +2740,7 @@ dependencies = [
 name = "escurel-index"
 version = "1.0.0"
 dependencies = [
+ "anofox-visualization",
  "anyhow",
  "arc-swap",
  "async-trait",
@@ -3564,6 +3577,15 @@ dependencies = [
  "wasip2",
  "wasip3",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "ggplot-rs"
+version = "0.76.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "761d8b883c9976d391b98dfbb2feab3b2ce880b806cf14b8defe29203a02e291"
+dependencies = [
+ "indexmap 2.14.0",
 ]
 
 [[package]]

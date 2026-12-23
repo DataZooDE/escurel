@@ -107,7 +107,10 @@ export class PageAsUiEditor implements vscode.CustomReadonlyEditorProvider {
             message: { type: 'error', message: `not an escurel page: ${doc.uri.toString()}` },
           };
         const c = this.client();
-        const [e, skills] = await Promise.all([c.expand({ page_id: pageId }), c.listSkills()]);
+        const [e, skills] = await Promise.all([
+          c.expand({ page_id: pageId, render_viz: true }),
+          c.listSkills(),
+        ]);
         if (!e.page)
           return {
             message: {

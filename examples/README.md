@@ -30,3 +30,8 @@ Use these to:
   and expectation-aware provenance graph starter pack (Stakeholder, Goal,
   Expectation, Constraint, Hypothesis, Analysis, Result, Decision, …)
   companion to [ADR-0010](../docs/adr/0010-project-memory-provenance-graph.md).
+- [`supplier-lead-times/`](supplier-lead-times/) — end-to-end supply-chain
+  scenario combining live `csv_dir` `sql_view` rows (6 suppliers, 15 SKUs,
+  873 PO lines, 986 receipts, CUSUM monitor), embedded `anofox-visualization`
+  charts/KPIs/sparkline tables in Markdown pages, ADR-0010 expectation drift,
+  German/English document ingestion, and human-gated approval decisions.

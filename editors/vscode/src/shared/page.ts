@@ -84,6 +84,7 @@ export function buildPageModel(
     editable: false,
     actions,
     ...(source ? { source } : {}),
+    ...(e.rendered_viz?.length ? { renderedViz: e.rendered_viz } : {}),
   };
 }
 

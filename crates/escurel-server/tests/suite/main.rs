@@ -206,6 +206,7 @@ mod sql_write_back;
 mod stale_lake_boot;
 mod store_check_cmd;
 mod store_errors;
+mod supplier_lead_times;
 mod surface_consolidation;
 mod synchronous_lake_durability;
 mod system_skills;

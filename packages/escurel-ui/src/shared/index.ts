@@ -22,6 +22,7 @@ export type {
   Runtime,
   ListRuntimesResponse,
   ExpandResponse,
+  RenderedVizBlock,
   ValidationIssue,
   UpdatePageRequest,
   UpdatePageResponse,
@@ -98,6 +99,7 @@ export * from './hostCapabilities';
 export * from './fieldText';
 export * from './freshness';
 export * from './schedule';
+export * from './draftSummary';
 export * from './text';
 export * from './runTitle';
 export * from './runModel';

@@ -167,10 +167,11 @@ export class VsCodeTransport implements EscurelTransport {
     );
   }
 
-  expand(pageId: string, full?: boolean, raw?: boolean): Promise<ExpandResponse> {
+  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
     const params: Record<string, unknown> = { page_id: pageId };
     if (full !== undefined) params.full = full;
     if (raw !== undefined) params.raw = raw;
+    if (renderViz) params.render_viz = true;
     return this.request<ExpandResponse>('expand', params);
   }
 
