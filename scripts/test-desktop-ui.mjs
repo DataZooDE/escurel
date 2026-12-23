@@ -1,0 +1,665 @@
+#!/usr/bin/env node
+/**
+ * Regression test harness for apps/escurel-desktop/ui/app.js onboarding/status
+ * error state transitions and OS-aware Search & Models hints.
+ *
+ * Exercises the real app.js in a Node vm context with a lightweight DOM stub
+ * and __ESCUREL_MOCK_TAURI__.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const appJsSource = fs.readFileSync(
+  path.join(repoRoot, "apps/escurel-desktop/ui/app.js"),
+  "utf8"
+);
+const indexHtmlSource = fs.readFileSync(
+  path.join(repoRoot, "apps/escurel-desktop/ui/index.html"),
+  "utf8"
+);
+
+class MockClassList {
+  constructor(initial = []) {
+    this._set = new Set(initial.filter(Boolean));
+  }
+  add(...names) {
+    for (const n of names) if (n) this._set.add(n);
+  }
+  remove(...names) {
+    for (const n of names) this._set.delete(n);
+  }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this._set.has(name)) {
+        this._set.delete(name);
+        return false;
+      }
+      this._set.add(name);
+      return true;
+    }
+    if (force) {
+      this._set.add(name);
+      return true;
+    }
+    this._set.delete(name);
+    return false;
+  }
+  contains(name) {
+    return this._set.has(name);
+  }
+}
+
+class MockElement {
+  constructor(tag = "div", id = "", initialClasses = [], attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.classList = new MockClassList(initialClasses);
+    this.attrs = { ...attrs };
+    this.dataset = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k.startsWith("data-")) {
+        const camel = k
+          .slice(5)
+          .replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = v;
+      }
+    }
+    this.children = [];
+    this.parentNode = null;
+    this._listeners = new Map();
+    this._textContent = "";
+    this.value = attrs.value ?? "";
+    this.type = attrs.type ?? "";
+    this.placeholder = attrs.placeholder ?? "";
+    this.disabled = false;
+    this.checked = false;
+    this.selected = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+    this.style = {};
+    this.options = [];
+    this.selectedOptions = [];
+  }
+
+  get className() {
+    return Array.from(this.classList._set).join(" ");
+  }
+  set className(val) {
+    this.classList = new MockClassList(String(val || "").split(/\s+/));
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(val) {
+    this.children = [];
+    this._textContent = String(val ?? "");
+  }
+
+  setAttribute(k, v) {
+    const s = String(v);
+    this.attrs[k] = s;
+    if (k === "id") this.id = s;
+    if (k === "class") this.className = s;
+    if (k.startsWith("data-")) {
+      const camel = k
+        .slice(5)
+        .replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = s;
+    }
+  }
+  getAttribute(k) {
+    return this.attrs[k] ?? null;
+  }
+
+  appendChild(child) {
+    if (!child) return child;
+    child.parentNode = this;
+    this.children.push(child);
+    if (this.tagName === "SELECT" && child.tagName === "OPTION") {
+      this.options.push(child);
+    }
+    return child;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._textContent = "";
+    if (this.tagName === "SELECT") {
+      this.options = [];
+    }
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === "string" || typeof n === "number") {
+        const tn = new MockElement("#text");
+        tn._textContent = String(n);
+        this.appendChild(tn);
+      } else {
+        this.appendChild(n);
+      }
+    }
+  }
+
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  async dispatch(type, event = {}) {
+    const list = this._listeners.get(type) || [];
+    for (const fn of list) {
+      await fn({ target: this, preventDefault() {}, ...event });
+    }
+  }
+  async click() {
+    await this.dispatch("click");
+  }
+  focus() {}
+  blur() {}
+  closest() {
+    return null;
+  }
+  contains(node) {
+    if (node === this) return true;
+    return this.children.some((c) => c.contains && c.contains(node));
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const visit = (node) => {
+      for (const ch of node.children || []) {
+        if (matchesSimpleSelector(ch, selector)) out.push(ch);
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+function matchesSimpleSelector(node, selector) {
+  if (!node || !selector || node.tagName === "#TEXT") return false;
+  const parts = selector.trim().split(/\s+/);
+  const last = parts[parts.length - 1];
+  const attrMatch = last.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+  if (attrMatch) {
+    const [, attr, val] = attrMatch;
+    if (!(attr in node.attrs)) return false;
+    return val === undefined ? true : node.attrs[attr] === val;
+  }
+  if (last.startsWith(".")) {
+    return node.classList.contains(last.slice(1));
+  }
+  if (last.startsWith("#")) {
+    return node.id === last.slice(1);
+  }
+  return node.tagName === last.toUpperCase();
+}
+
+function parseElementsFromHtml(html) {
+  const byId = new Map();
+  const root = new MockElement("body");
+  const stack = [root];
+  const voidTags = new Set(["meta", "link", "input", "br", "hr", "img", "path", "rect", "circle", "line", "polygon", "polyline"]);
+  const tagRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)(\/?)>/g;
+  let match;
+  while ((match = tagRe.exec(html)) !== null) {
+    if (match[1]) {
+      const closing = match[1].toUpperCase();
+      while (stack.length > 1) {
+        const top = stack.pop();
+        if (top.tagName === closing) break;
+      }
+      continue;
+    }
+    if (!match[2]) continue;
+    const tag = match[2];
+    const attrStr = match[3] || "";
+    const selfClosing = Boolean(match[4]) || voidTags.has(tag.toLowerCase());
+    const attrs = {};
+    const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*"([^"]*)")?/g;
+    let am;
+    while ((am = attrRe.exec(attrStr)) !== null) {
+      attrs[am[1]] = am[2] ?? "";
+    }
+    const classes = attrs.class ? attrs.class.split(/\s+/).filter(Boolean) : [];
+    const el = new MockElement(tag, attrs.id || "", classes, attrs);
+    if (attrs.id) byId.set(attrs.id, el);
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClosing) stack.push(el);
+  }
+  return { root, byId };
+}
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+async function bootApp(mockInvoke) {
+  const { root, byId } = parseElementsFromHtml(indexHtmlSource);
+  const docListeners = new Map();
+  const intervals = [];
+  const timeouts = [];
+
+  const mockDocument = {
+    body: root,
+    hidden: false,
+    activeElement: null,
+    getElementById(id) {
+      if (!byId.has(id)) return null;
+      return byId.get(id);
+    },
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    createElementNS(_ns, tag) {
+      return new MockElement(tag);
+    },
+    createTextNode(text) {
+      const tn = new MockElement("#text");
+      tn._textContent = String(text ?? "");
+      return tn;
+    },
+    querySelector(selector) {
+      if (selector.startsWith("#")) return byId.get(selector.slice(1)) || null;
+      return root.querySelector(selector);
+    },
+    querySelectorAll(selector) {
+      if (selector.includes(" ")) {
+        const [containerSel, innerSel] = selector.split(/\s+/, 2);
+        const container = containerSel.startsWith("#")
+          ? byId.get(containerSel.slice(1))
+          : root.querySelector(containerSel);
+        return container ? container.querySelectorAll(innerSel) : [];
+      }
+      return root.querySelectorAll(selector);
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  const mockWindow = {
+    __ESCUREL_MOCK_TAURI__: {
+      invoke: mockInvoke,
+      listen: async () => () => {},
+    },
+  };
+
+  const context = vm.createContext({
+    window: mockWindow,
+    document: mockDocument,
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+    },
+    console,
+    setTimeout: (fn, ms) => {
+      const id = timeouts.push({ fn, ms });
+      return id;
+    },
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => {
+      const id = intervals.push({ fn, ms });
+      return id;
+    },
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => fn(),
+  });
+
+  vm.runInContext(appJsSource, context, { filename: "app.js" });
+
+  for (const fn of docListeners.get("DOMContentLoaded") || []) {
+    await fn();
+  }
+  await flushMicrotasks();
+
+  return {
+    byId,
+    intervals,
+    async tickPoll() {
+      for (const iv of intervals) {
+        await iv.fn();
+      }
+      await flushMicrotasks();
+    },
+  };
+}
+
+function makeSnapshot({
+  platformOs = "windows",
+  binaryPath = "C:\\Users\\jr\\AppData\\Local\\escurel\\bin\\current\\escurel.exe",
+  status = null,
+  error = null,
+} = {}) {
+  return {
+    app_version: "1.0.0",
+    platform_os: platformOs,
+    binary_path: binaryPath,
+    status,
+    detected_folders: [],
+    detected_clients: [],
+    detected_env_keys: [],
+    detected_harnesses: [],
+    content_counts: { skills: 4, instances: 12 },
+    data_dir: "C:\\Users\\jr\\AppData\\Local\\escurel",
+    default_root: "C:\\Users\\jr\\Escurel",
+    autostart_enabled: false,
+    remote_gateways: [],
+    active_target: "local",
+    error,
+  };
+}
+
+function makeStatus(overrides = {}) {
+  return {
+    state: "running",
+    running: true,
+    stale_lock: false,
+    listen_url: "http://127.0.0.1:8080",
+    pid: 15340,
+    active_workspace: "personal",
+    retrieval_mode: "hybrid",
+    sync_conflict_count: 0,
+    sync_conflict_paths: [],
+    embedding_provider: "openai",
+    version: "1.0.0",
+    config_path: "C:\\Users\\jr\\AppData\\Roaming\\escurel\\config.toml",
+    data_dir: "C:\\Users\\jr\\AppData\\Local\\escurel",
+    config_exists: true,
+    initialized: true,
+    workspaces: [
+      {
+        name: "personal",
+        is_default: true,
+        sync_path: "C:\\Users\\jr\\Escurel\\personal",
+        sync_kind: "local_folder",
+        pack: "personal-kb",
+        db_exists: true,
+        ready: true,
+        retrieval_mode: "hybrid",
+        sync_conflict_count: 0,
+        sync_conflict_paths: [],
+      },
+    ],
+    runner: null,
+    ...overrides,
+  };
+}
+
+function visibleShells(byId) {
+  return {
+    missing: !byId.get("shell-missing").classList.contains("hidden"),
+    onboarding: !byId.get("shell-onboarding").classList.contains("hidden"),
+    app: !byId.get("shell-app").classList.contains("hidden"),
+  };
+}
+
+async function runTests() {
+  // 1. Startup with binary_path != null, status: null, error set
+  {
+    const { byId } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        return makeSnapshot({
+          status: null,
+          error: "parse config failed at line 1",
+        });
+      }
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    assert.deepEqual(visibleShells(byId), {
+      missing: true,
+      onboarding: false,
+      app: false,
+    });
+    assert.equal(
+      byId.get("missing-cli-title").textContent,
+      "Could not read Escurel status"
+    );
+    assert.equal(
+      byId.get("missing-cli-detail").textContent,
+      "parse config failed at line 1"
+    );
+    assert.equal(byId.get("missing-refresh-btn").textContent, "Retry");
+    console.log("PASS 1: startup status error shows status error screen, never onboarding");
+  }
+
+  // 2. Initialized app on Search & Models receives transient poll with status: null
+  {
+    let calls = 0;
+    const { byId, tickPoll } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        calls += 1;
+        if (calls === 1) return makeSnapshot({ status: makeStatus() });
+        return makeSnapshot({
+          status: null,
+          error: "transient sharing violation",
+        });
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    await byId.get("nav-search").click();
+    await flushMicrotasks();
+    assert.deepEqual(visibleShells(byId), {
+      missing: false,
+      onboarding: false,
+      app: true,
+    });
+    assert.equal(byId.get("view-search").classList.contains("hidden"), false);
+    assert.match(
+      byId.get("embedding-key-hint").textContent,
+      /%USERPROFILE%\\Escurel\\/
+    );
+    assert.doesNotMatch(byId.get("embedding-key-hint").textContent, /0600/);
+
+    await tickPoll();
+    assert.deepEqual(visibleShells(byId), {
+      missing: false,
+      onboarding: false,
+      app: true,
+    });
+    assert.equal(byId.get("view-search").classList.contains("hidden"), false);
+    assert.match(
+      byId.get("toast-slot").textContent,
+      /Could not refresh status: transient sharing violation/
+    );
+    console.log("PASS 2: transient poll failure preserves status, stays on Search & Models, and uses Windows hint");
+  }
+
+  // 3. Snapshot with initialized: false, config_exists: true or running: true never opens onboarding
+  for (const label of ["config_exists", "running"]) {
+    const overrides =
+      label === "config_exists"
+        ? { initialized: false, config_exists: true, running: false, state: "stopped", workspaces: [] }
+        : { initialized: false, config_exists: false, running: true, state: "running", workspaces: [] };
+    const { byId } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        return makeSnapshot({ status: makeStatus(overrides) });
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    assert.deepEqual(visibleShells(byId), {
+      missing: false,
+      onboarding: false,
+      app: true,
+    });
+    console.log(`PASS 3 (${label}): never flips to onboarding`);
+  }
+
+  // 4. Genuine first-run uninitialized snapshot opens onboarding and completes Steps 1 -> 2 -> 3
+  {
+    let initCalled = 0;
+    let upCalled = 0;
+    let initialized = false;
+    let running = false;
+    const { byId } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        return makeSnapshot({
+          status: makeStatus({
+            state: running ? "running" : "stopped",
+            running,
+            config_exists: initialized,
+            initialized,
+            workspaces: initialized ? makeStatus().workspaces : [],
+          }),
+        });
+      }
+      if (cmd === "run_init_cmd") {
+        initCalled += 1;
+        initialized = true;
+        return { status: "initialized" };
+      }
+      if (cmd === "run_up_cmd") {
+        upCalled += 1;
+        running = true;
+        return { status: "running" };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    assert.deepEqual(visibleShells(byId), {
+      missing: false,
+      onboarding: true,
+      app: false,
+    });
+    await byId.get("wizard-next-1").click();
+    await flushMicrotasks();
+    await byId.get("wizard-init-btn").click();
+    await flushMicrotasks();
+    assert.equal(initCalled, 1);
+    assert.equal(upCalled, 1);
+    assert.equal(byId.get("wizard-step-3").classList.contains("hidden"), false);
+    console.log("PASS 4: genuine first-run completes onboarding Steps 1 -> 2 -> 3");
+  }
+
+  // 5. External init race while onboarding is open recovers seamlessly without error or double-up
+  {
+    let snapCall = 0;
+    let initCalled = 0;
+    let upCalled = 0;
+    const { byId } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        snapCall += 1;
+        // First load is uninitialized; right before wizard-init-btn runs, external CLI initialized & started.
+        if (snapCall === 1) {
+          return makeSnapshot({
+            status: makeStatus({
+              state: "stopped",
+              running: false,
+              config_exists: false,
+              initialized: false,
+              workspaces: [],
+            }),
+          });
+        }
+        return makeSnapshot({
+          status: makeStatus({
+            state: "running",
+            running: true,
+            config_exists: true,
+            initialized: true,
+          }),
+        });
+      }
+      if (cmd === "run_init_cmd") {
+        initCalled += 1;
+        throw new Error(
+          "config already exists at C:\\Users\\jr\\AppData\\Roaming\\escurel\\config.toml"
+        );
+      }
+      if (cmd === "run_up_cmd") {
+        upCalled += 1;
+        return { status: "running" };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    assert.deepEqual(visibleShells(byId), {
+      missing: false,
+      onboarding: true,
+      app: false,
+    });
+    await byId.get("wizard-next-1").click();
+    await flushMicrotasks();
+    await byId.get("wizard-init-btn").click();
+    await flushMicrotasks();
+    assert.equal(initCalled, 0, "should skip run_init_cmd when preflight sees initialized");
+    assert.equal(upCalled, 0, "should skip run_up_cmd when daemon is already running");
+    assert.equal(byId.get("wizard-step-3").classList.contains("hidden"), false);
+    assert.doesNotMatch(byId.get("ob-toast-slot").textContent, /config already exists/i);
+    console.log("PASS 5a: wizard preflight skips init and up when already configured externally");
+  }
+
+  // 5b. Race right after preflight where run_init_cmd itself returns "config already exists"
+  {
+    let initCalled = 0;
+    let upCalled = 0;
+    let postRace = false;
+    const { byId } = await bootApp(async (cmd) => {
+      if (cmd === "get_snapshot") {
+        if (!postRace) {
+          return makeSnapshot({
+            status: makeStatus({
+              state: "stopped",
+              running: false,
+              config_exists: false,
+              initialized: false,
+              workspaces: [],
+            }),
+          });
+        }
+        return makeSnapshot({
+          status: makeStatus({
+            state: "running",
+            running: true,
+            config_exists: true,
+            initialized: true,
+          }),
+        });
+      }
+      if (cmd === "run_init_cmd") {
+        initCalled += 1;
+        postRace = true;
+        throw new Error(
+          "config already exists at C:\\Users\\jr\\AppData\\Roaming\\escurel\\config.toml (use `escurel workspace add` or pass `--force`)"
+        );
+      }
+      if (cmd === "run_up_cmd") {
+        upCalled += 1;
+        return { status: "running" };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    await byId.get("wizard-next-1").click();
+    await flushMicrotasks();
+    await byId.get("wizard-init-btn").click();
+    await flushMicrotasks();
+    assert.equal(initCalled, 1);
+    assert.equal(upCalled, 0);
+    assert.equal(byId.get("wizard-step-3").classList.contains("hidden"), false);
+    assert.doesNotMatch(byId.get("ob-toast-slot").textContent, /config already exists/i);
+    console.log("PASS 5b: wizard recovers cleanly if run_init_cmd hits config already exists race");
+  }
+
+  console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

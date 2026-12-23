@@ -405,8 +405,67 @@ fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+pub(crate) fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn configure_detached_daemon(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(not(unix))]
+fn read_config_file_with_retry(path: &Path) -> std::io::Result<String> {
+    const RETRY_ATTEMPTS: usize = 10;
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+    let mut attempt = 0;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => return Ok(raw),
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+                    && attempt < RETRY_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub(crate) fn load_config(path: &Path) -> Result<LocalConfig> {
+    #[cfg(unix)]
     let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {} (run `escurel init` first)", path.display()))?;
+    #[cfg(not(unix))]
+    let raw = read_config_file_with_retry(path)
         .with_context(|| format!("cannot read {} (run `escurel init` first)", path.display()))?;
     // The TOML error's own rendering quotes the offending line, which may hold a
     // credential: report the position and reason only.
@@ -473,9 +532,10 @@ fn pid_is_runner(pid: u32) -> bool {
         }
     }
     let output = if cfg!(windows) {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+        configure_no_window(&mut cmd);
+        cmd.output()
     } else {
         Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -595,7 +655,9 @@ fn solo_runner_hostname() -> String {
             return val;
         }
     }
-    if let Ok(out) = Command::new("hostname").output()
+    let mut host_cmd = Command::new("hostname");
+    configure_no_window(&mut host_cmd);
+    if let Ok(out) = host_cmd.output()
         && out.status.success()
     {
         let h = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -1110,11 +1172,7 @@ async fn cmd_runner_up(
         }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
+    configure_detached_daemon(&mut cmd);
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -1679,11 +1737,7 @@ pub async fn cmd_up(args: UpArgs, cli_config: Option<&Path>) -> Result<Value> {
         .with_context(|| format!("open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
+    configure_detached_daemon(&mut cmd);
 
     let mut child = cmd
         // The output goes to a log file, not to a terminal.
@@ -1814,6 +1868,7 @@ fn stop_pid(pid: u32, force: bool) -> Result<()> {
         if force {
             cmd.arg("/F");
         }
+        configure_no_window(&mut cmd);
         let out = cmd.output().context("invoke taskkill")?;
         if !out.status.success() {
             let why = strip_ansi(String::from_utf8_lossy(&out.stderr).trim());
@@ -1967,8 +2022,8 @@ pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value
 
 pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
     let config_path = resolve_config_path(cli_config)?;
-    let cfg = config_path
-        .exists()
+    let config_exists = config_path.exists();
+    let cfg = config_exists
         .then(|| load_config(&config_path))
         .transpose()?;
     let data_dir = resolve_data_dir(cfg.as_ref())?;
@@ -2048,6 +2103,7 @@ pub async fn cmd_status(cli_config: Option<&Path>) -> Result<Value> {
         "url": url,
         "started_at": started_at,
         "embedding_provider": cfg.as_ref().and_then(|c| c.embedding.provider.clone()),
+        "config_exists": cfg.is_some() || config_exists,
         "config_path": config_path.display().to_string(),
         "data_dir": data_dir.display().to_string(),
         "default_workspace": cfg.as_ref().and_then(|c| c.server.default_workspace.clone()),
@@ -2494,8 +2550,10 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
     // Check 3: escurel-server binary availability.
     match find_server_binary(args.server_bin.as_deref()) {
         Ok(bin) => {
-            let ver = Command::new(&bin)
-                .arg("--version")
+            let mut ver_cmd = Command::new(&bin);
+            ver_cmd.arg("--version");
+            configure_no_window(&mut ver_cmd);
+            let ver = ver_cmd
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -3881,5 +3939,31 @@ path = {}
             found_path.iter().find(|h| h.name == "echo").unwrap().path,
             echo_path
         );
+    }
+
+    #[tokio::test]
+    async fn cmd_status_reports_config_exists_before_and_after_init() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+
+        let before = cmd_status(Some(&config_path)).await.unwrap();
+        assert_eq!(before["config_exists"], false);
+        assert_eq!(before["workspaces"].as_array().unwrap().len(), 0);
+
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg = LocalConfig {
+            server: ServerSection {
+                mode: Some("local".to_owned()),
+                data_dir: Some(data_dir.display().to_string()),
+                default_workspace: Some("personal".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_config(&config_path, &cfg).unwrap();
+
+        let after = cmd_status(Some(&config_path)).await.unwrap();
+        assert_eq!(after["config_exists"], true);
     }
 }

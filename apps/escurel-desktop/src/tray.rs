@@ -393,6 +393,7 @@ mod tests {
             version: None,
             config_path: None,
             data_dir: None,
+            config_exists: false,
             initialized: true,
             workspaces: Vec::new(),
             runner: None,

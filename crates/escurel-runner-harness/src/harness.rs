@@ -331,6 +331,8 @@ pub(crate) async fn run_capture(
     let harness = spawn.harness;
     let mut cmd = tokio::process::Command::new(spawn.bin);
     cmd.args(spawn.args);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     for (k, v) in &spawn.envs {
         cmd.env(k, v);
     }
@@ -562,6 +564,7 @@ async fn stop_child(child: &mut tokio::process::Child, grace: std::time::Duratio
         let pid_str = pid.to_string();
         let graceful_ok = tokio::process::Command::new("taskkill")
             .args(["/PID", &pid_str, "/T"])
+            .creation_flags(0x0800_0000)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -573,6 +576,7 @@ async fn stop_child(child: &mut tokio::process::Child, grace: std::time::Duratio
         }
         let _ = tokio::process::Command::new("taskkill")
             .args(["/PID", &pid_str, "/T", "/F"])
+            .creation_flags(0x0800_0000)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

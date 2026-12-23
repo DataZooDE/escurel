@@ -103,11 +103,13 @@ pub async fn probe_harnesses(harnesses: &[HarnessSpec]) -> Vec<RuntimeHarness> {
 }
 
 async fn probe_version(bin: &str) -> Result<Option<String>, String> {
-    let run = tokio::process::Command::new(bin)
-        .arg("--version")
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--version")
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let run = cmd.output();
     let output = tokio::time::timeout(PROBE_TIMEOUT, run)
         .await
         .map_err(|_| format!("`{bin} --version` timed out"))?

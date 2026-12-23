@@ -233,6 +233,8 @@ pub struct DaemonStatus {
     pub version: Option<String>,
     pub config_path: Option<String>,
     pub data_dir: Option<String>,
+    #[serde(default)]
+    pub config_exists: bool,
     pub initialized: bool,
     pub workspaces: Vec<WorkspaceSummary>,
     #[serde(default)]
@@ -1000,7 +1002,11 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         .map(str::to_owned);
     let runner = obj.get("runner").and_then(parse_runner_status_value);
 
-    let initialized = !workspaces.is_empty() || resolved_active.is_some();
+    let config_exists = obj
+        .get("config_exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let initialized = !workspaces.is_empty() || resolved_active.is_some() || running || config_exists;
 
     Ok(DaemonStatus {
         state,
@@ -1016,6 +1022,7 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         version,
         config_path,
         data_dir,
+        config_exists,
         initialized,
         workspaces,
         runner,
@@ -1464,6 +1471,109 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 
+#[cfg(not(unix))]
+const SHARING_RETRY_ATTEMPTS: usize = 10;
+#[cfg(not(unix))]
+const SHARING_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+#[cfg(not(unix))]
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(unix))]
+fn rename_with_sharing_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_sharing_error(&err) && attempt < SHARING_RETRY_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(SHARING_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Replace `dst` with `src` atomically on Unix, and via sharing-retry + backup
+/// rollback on non-Unix targets (Windows) where `rename` cannot overwrite an
+/// existing destination file.
+#[cfg(any(not(unix), test))]
+fn replace_file_atomic_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let first = rename_with_sharing_retry(src, dst);
+    #[cfg(unix)]
+    let first = std::fs::rename(src, dst);
+
+    match first {
+        Ok(()) => Ok(()),
+        Err(first_err) if dst.exists() => {
+            let parent = dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stem = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("escurel");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let backup = parent.join(format!(".{stem}.bak.{}.{nanos}", std::process::id()));
+            #[cfg(not(unix))]
+            let move_aside = rename_with_sharing_retry(dst, &backup);
+            #[cfg(unix)]
+            let move_aside = std::fs::rename(dst, &backup);
+            move_aside.map_err(|_| first_err)?;
+
+            #[cfg(not(unix))]
+            let swap_in = rename_with_sharing_retry(src, dst);
+            #[cfg(unix)]
+            let swap_in = std::fs::rename(src, dst);
+            match swap_in {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(swap_err) => {
+                    #[cfg(not(unix))]
+                    let _ = rename_with_sharing_retry(&backup, dst);
+                    #[cfg(unix)]
+                    let _ = std::fs::rename(&backup, dst);
+                    Err(swap_err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        replace_file_atomic_fallback(src, dst)
+    }
+}
+
+fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Supported API-key embedding providers whose secrets can be stored under OS app data.
 pub const API_KEY_PROVIDERS: &[&str] = &["gemini", "openai", "openrouter"];
 
@@ -1575,7 +1685,7 @@ pub fn save_provider_api_key_file(
         }
     }
 
-    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+    if let Err(e) = replace_file_atomic(&tmp_path, &target_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(CliError::new(format!(
             "failed to finalize secret file `{}`: {e}",
@@ -1875,6 +1985,7 @@ pub fn run_cli_with_env(
 ) -> Result<String, CliError> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
+    configure_no_window(&mut cmd);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -2658,7 +2769,7 @@ pub fn save_remote_gateways(
         }
     }
 
-    if let Err(e) = std::fs::rename(&tmp, &target) {
+    if let Err(e) = replace_file_atomic(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("failed to finalize remote_gateways.json: {e}"));
     }
@@ -2913,7 +3024,8 @@ fn send_https_mcp_post(
     // so neither bearer tokens nor user page/chat content appear in process argv.
     let cfg = build_curl_mcp_config(full_url, token, req_body);
 
-    let mut child = Command::new("curl")
+    let mut curl_cmd = Command::new("curl");
+    curl_cmd
         .args([
             "-sS",
             "--proto",
@@ -2935,7 +3047,9 @@ fn send_https_mcp_post(
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_no_window(&mut curl_cmd);
+    let mut child = curl_cmd
         .spawn()
         .map_err(|e| redact(&format!("HTTPS MCP request unavailable (curl error: {e})")))?;
 
@@ -3413,19 +3527,21 @@ fn fetch_url_body(url: &str) -> Result<String, String> {
     }
 
     if url.starts_with("https://") {
-        let output = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--max-time",
-                "5",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                &format!("User-Agent: escurel-desktop/{CURRENT_VERSION}"),
-                url,
-            ])
+        let mut curl_cmd = Command::new("curl");
+        curl_cmd.args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--max-time",
+            "5",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("User-Agent: escurel-desktop/{CURRENT_VERSION}"),
+            url,
+        ]);
+        configure_no_window(&mut curl_cmd);
+        let output = curl_cmd
             .output()
             .map_err(|e| format!("update check unavailable (curl error: {e})"))?;
         if !output.status.success() {
@@ -4537,13 +4653,60 @@ mod tests {
             r#"{
                 "running": false,
                 "stale_lock": false,
+                "config_exists": false,
                 "default_workspace": null,
                 "workspaces": []
             }"#,
         )
         .expect("uninit status");
         assert_eq!(uninit.state, DaemonState::Stopped);
+        assert!(!uninit.config_exists);
         assert!(!uninit.initialized);
+
+        let config_only = parse_status_json(
+            r#"{
+                "running": false,
+                "stale_lock": false,
+                "config_exists": true,
+                "default_workspace": null,
+                "workspaces": []
+            }"#,
+        )
+        .expect("config_exists status");
+        assert!(config_only.config_exists);
+        assert!(config_only.initialized);
+
+        let running_only = parse_status_json(
+            r#"{
+                "running": true,
+                "stale_lock": false,
+                "default_workspace": null,
+                "workspaces": []
+            }"#,
+        )
+        .expect("running status");
+        assert!(running_only.running);
+        assert!(running_only.initialized);
+    }
+
+    #[test]
+    fn replace_file_atomic_fallback_overwrites_and_rolls_back() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("openai.key");
+        let src1 = tmp.path().join("src1.tmp");
+        let src2 = tmp.path().join("src2.tmp");
+        std::fs::write(&src1, "first\n").unwrap();
+        replace_file_atomic_fallback(&src1, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "first\n");
+
+        std::fs::write(&src2, "second\n").unwrap();
+        replace_file_atomic_fallback(&src2, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "second\n");
+
+        let missing = tmp.path().join("missing.tmp");
+        let err = replace_file_atomic_fallback(&missing, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "second\n");
     }
 
     #[test]
@@ -4753,6 +4916,7 @@ mod tests {
             version: None,
             config_path: None,
             data_dir: None,
+            config_exists: false,
             initialized: true,
             runner: None,
             workspaces: vec![
@@ -4977,6 +5141,7 @@ esac
             version: None,
             config_path: None,
             data_dir: None,
+            config_exists: false,
             initialized: true,
             runner: None,
             workspaces: vec![WorkspaceSummary {
@@ -5169,6 +5334,7 @@ esac
             version: None,
             config_path: None,
             data_dir: None,
+            config_exists: false,
             initialized: true,
             runner: None,
             workspaces: vec![WorkspaceSummary {
@@ -5346,6 +5512,7 @@ esac
             version: None,
             config_path: None,
             data_dir: None,
+            config_exists: false,
             initialized,
             workspaces: Vec::new(),
             runner: None,
@@ -6649,6 +6816,7 @@ echo "{\"args\":\"$*\"}"
             version: Some("1.0.0".to_owned()),
             config_path: Some(config_path.to_string_lossy().into_owned()),
             data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            config_exists: true,
             initialized: true,
             workspaces: vec![WorkspaceSummary {
                 name: "personal".to_owned(),

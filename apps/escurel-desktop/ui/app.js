@@ -159,6 +159,8 @@
     activeView: "overview",
     wizardStep: 1,
     wizardInitializing: false,
+    hasInitializedSession: false,
+    statusPollErrorToast: false,
     selectedOption: { kind: "default" },
     customFolder: "",
     workspaceName: "personal",
@@ -1505,11 +1507,36 @@
     renderTopbar(state.snapshot);
     try {
       const snap = await tauriInvoke("get_snapshot");
-      state.snapshot = snap;
-      syncEmbeddingStateFromSnapshot(snap);
-      syncRunnerConfigFromSnapshot(snap);
+      if (snap && snap.binary_path && !snap.status && state.snapshot?.status) {
+        state.snapshot = {
+          ...snap,
+          status: state.snapshot.status,
+          content_counts: state.snapshot.content_counts,
+        };
+        if (snap.error && !state.toast) {
+          setToast("warning", `Could not refresh status: ${snap.error}`);
+          state.statusPollErrorToast = true;
+        }
+      } else {
+        state.snapshot = snap;
+        if (snap?.status && state.statusPollErrorToast) {
+          setToast(null, null);
+          state.statusPollErrorToast = false;
+        }
+      }
+      if (
+        snap?.status &&
+        (snap.status.initialized || snap.status.running || snap.status.config_exists) &&
+        !state.wizardInitializing &&
+        state.wizardStep !== 3
+      ) {
+        state.hasInitializedSession = true;
+        state.wizardStep = 4;
+      }
+      syncEmbeddingStateFromSnapshot(state.snapshot);
+      syncRunnerConfigFromSnapshot(state.snapshot);
       render();
-      void probeCapabilitiesIfNeeded(snap);
+      void probeCapabilitiesIfNeeded(state.snapshot);
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${errorText(err)}`);
     } finally {
@@ -1796,10 +1823,21 @@
     $("shell-missing").classList.remove("hidden");
     $("shell-onboarding").classList.add("hidden");
     $("shell-app").classList.add("hidden");
-    $("missing-cli-detail").textContent =
-      snap?.error ||
-      "Install the escurel CLI or set ESCUREL_BIN to point at the escurel executable, then click Check Again.";
-    $("missing-refresh-btn").disabled = state.busy || state.refreshing;
+    const isStatusError = Boolean(snap?.binary_path && !snap?.status);
+    const titleEl = $("missing-cli-title");
+    if (titleEl) {
+      titleEl.textContent = isStatusError
+        ? "Could not read Escurel status"
+        : "Escurel CLI not found";
+    }
+    $("missing-cli-detail").textContent = isStatusError
+      ? snap?.error ||
+        "Unable to inspect your local Escurel configuration. Fix the issue and click Retry."
+      : snap?.error ||
+        "Install the escurel CLI or set ESCUREL_BIN to point at the escurel executable, then click Check Again.";
+    const btn = $("missing-refresh-btn");
+    btn.textContent = isStatusError ? "Retry" : "Check Again";
+    btn.disabled = state.busy || state.refreshing;
   }
 
   function renderWizard(snap) {
@@ -2594,7 +2632,9 @@
         envBanner.className = "env-proposal";
         envTitle.textContent = `Proposed: use ${detectedEnv.env_var} from environment`;
         envNote.textContent =
-          "Imported privately as a 0600 key file in OS app data on save. Paste a key or choose a file below to override.";
+          snap.platform_os === "windows"
+            ? "Imported privately into OS app data on save. Paste a key or choose a file below to override."
+            : "Imported privately as a 0600 key file in OS app data on save. Paste a key or choose a file below to override.";
         envActionBtn.textContent = "Don't use";
         envActionBtn.className = "btn btn-sm btn-ghost";
         keyInput.placeholder = `Using ${detectedEnv.env_var} — paste a key here to override`;
@@ -2605,6 +2645,25 @@
         envActionBtn.textContent = `Use ${detectedEnv.env_var}`;
         envActionBtn.className = "btn btn-sm btn-primary";
         keyInput.placeholder = "Paste API key (stored privately in OS app data)";
+      }
+    }
+
+    const keyHintEl = $("embedding-key-hint");
+    if (keyHintEl) {
+      if (snap.platform_os === "windows") {
+        keyHintEl.replaceChildren(
+          "Saved strictly inside user-private OS app data. Keys are never written into ",
+          el("code", { text: "%USERPROFILE%\\Escurel\\" }),
+          "."
+        );
+      } else {
+        keyHintEl.replaceChildren(
+          "Saved strictly inside OS app data with owner-only permissions (",
+          el("code", { text: "0600" }),
+          "). Keys are never written into ",
+          el("code", { text: "~/Escurel/" }),
+          "."
+        );
       }
     }
 
@@ -3650,11 +3709,15 @@
 
   function isWizardActive() {
     const snap = state.snapshot;
-    if (!snap || !snap.binary_path) return false;
+    if (!snap || !snap.binary_path || !snap.status) return false;
+    if (state.wizardInitializing) return true;
+    if (state.wizardStep === 3 && Boolean(snap.status.initialized)) return true;
+    if (state.hasInitializedSession) return false;
     return (
-      state.wizardInitializing ||
-      (!snap.status?.initialized && state.wizardStep <= 3) ||
-      (state.wizardStep === 3 && Boolean(snap.status?.initialized))
+      snap.status.initialized === false &&
+      snap.status.running !== true &&
+      snap.status.config_exists !== true &&
+      state.wizardStep <= 3
     );
   }
 
@@ -3665,7 +3728,7 @@
     document.body.classList.toggle("is-macos", snap.platform_os === "macos");
     renderToasts();
 
-    if (!snap.binary_path) {
+    if (!snap.binary_path || !snap.status) {
       renderMissingCli(snap);
       return;
     }
@@ -4282,28 +4345,80 @@
       const syncDir = computeSelectedSyncDir();
       state.wizardInitializing = true;
       try {
-        if (!state.snapshot?.status?.initialized) {
-          const initRes = await runAction(
-            "Initialize workspace",
-            () =>
-              tauriInvoke("run_init_cmd", {
-                workspace: state.workspaceName,
-                pack: state.packName,
-                syncDir,
-              }),
+        try {
+          const fresh = await tauriInvoke("get_snapshot");
+          if (fresh?.status) {
+            state.snapshot = fresh;
+          }
+        } catch {
+          // Proceed using current snapshot.
+        }
+
+        const alreadyConfigured = Boolean(
+          state.snapshot?.status?.initialized ||
+            state.snapshot?.status?.config_exists ||
+            state.snapshot?.status?.running
+        );
+        if (!alreadyConfigured) {
+          let initError = null;
+          state.busy = true;
+          render();
+          try {
+            await tauriInvoke("run_init_cmd", {
+              workspace: state.workspaceName,
+              pack: state.packName,
+              syncDir,
+            });
+          } catch (err) {
+            initError = err;
+          } finally {
+            state.busy = false;
+          }
+          if (initError) {
+            const msg = errorText(initError);
+            const isAlreadyExists = msg.toLowerCase().includes("config already exists");
+            if (isAlreadyExists) {
+              try {
+                const fresh = await tauriInvoke("get_snapshot");
+                if (fresh?.status?.initialized || fresh?.status?.running) {
+                  state.snapshot = fresh;
+                  setToast(null, null);
+                } else {
+                  setToast("danger", `Initialize workspace failed: ${msg}`);
+                  render();
+                  return;
+                }
+              } catch {
+                setToast("danger", `Initialize workspace failed: ${msg}`);
+                render();
+                return;
+              }
+            } else {
+              await refresh();
+              setToast("danger", `Initialize workspace failed: ${msg}`);
+              render();
+              return;
+            }
+          }
+        }
+
+        if (!state.snapshot?.status?.running) {
+          const upRes = await runAction(
+            "Start daemon",
+            () => tauriInvoke("run_up_cmd"),
             { refreshAfter: false }
           );
-          if (!initRes) return;
+          if (!upRes) return;
         }
-        const upRes = await runAction(
-          "Start daemon",
-          () => tauriInvoke("run_up_cmd"),
-          { refreshAfter: false }
-        );
-        if (!upRes) return;
         state.wizardStep = 3;
+        state.hasInitializedSession = true;
         await refresh();
-        setToast("success", "Workspace initialized and daemon started.");
+        setToast(
+          "success",
+          alreadyConfigured
+            ? "Existing workspace loaded."
+            : "Workspace initialized and daemon started."
+        );
       } finally {
         state.wizardInitializing = false;
         render();

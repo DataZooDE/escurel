@@ -652,11 +652,10 @@ fn probe_existing_duckdb(db_path: &Path) -> DbHealthProbe {
     let Ok(server_bin) = find_server_binary(None) else {
         return DbHealthProbe::Healthy;
     };
-    let Ok(out) = Command::new(server_bin)
-        .arg("inspect-db")
-        .arg(db_path)
-        .output()
-    else {
+    let mut cmd = Command::new(server_bin);
+    cmd.arg("inspect-db").arg(db_path);
+    crate::local::configure_no_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
         return DbHealthProbe::Healthy;
     };
     if out.status.success() {

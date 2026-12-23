@@ -946,17 +946,17 @@ fn run_vscode(
         .context("write .vsix bytes to temp file")?;
     let tmp_path = tmp_vsix.into_temp_path();
 
-    let output = Command::new(&resolved_code_bin)
-        .arg("--install-extension")
+    let mut cmd = Command::new(&resolved_code_bin);
+    cmd.arg("--install-extension")
         .arg(&*tmp_path)
-        .arg("--force")
-        .output()
-        .with_context(|| {
-            format!(
-                "invoke `{}` --install-extension",
-                resolved_code_bin.display()
-            )
-        })?;
+        .arg("--force");
+    crate::local::configure_no_window(&mut cmd);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "invoke `{}` --install-extension",
+            resolved_code_bin.display()
+        )
+    })?;
 
     let install_stdout = strip_ansi(String::from_utf8_lossy(&output.stdout).trim());
     let install_stderr = strip_ansi(String::from_utf8_lossy(&output.stderr).trim());

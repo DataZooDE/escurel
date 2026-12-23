@@ -90,10 +90,41 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(not(unix))]
+const SHARING_RETRY_ATTEMPTS: usize = 10;
+#[cfg(not(unix))]
+const SHARING_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[cfg(not(unix))]
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(unix))]
+fn rename_with_sharing_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_sharing_error(&err) && attempt < SHARING_RETRY_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(SHARING_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Safe overwrite helper for platforms (like Windows) where `std::fs::rename`
 /// refuses to overwrite an existing destination file.
 pub fn replace_file_with_backup_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
+    #[cfg(not(unix))]
+    let first_rename = rename_with_sharing_retry(src, dst);
+    #[cfg(unix)]
+    let first_rename = std::fs::rename(src, dst);
+
+    match first_rename {
         Ok(()) => Ok(()),
         Err(first_err) if dst.exists() => {
             let parent = dst
@@ -109,13 +140,25 @@ pub fn replace_file_with_backup_fallback(src: &Path, dst: &Path) -> std::io::Res
                 std::process::id(),
                 random_hex(6)
             ));
-            std::fs::rename(dst, &backup).map_err(|_| first_err)?;
-            match std::fs::rename(src, dst) {
+            #[cfg(not(unix))]
+            let move_aside = rename_with_sharing_retry(dst, &backup);
+            #[cfg(unix)]
+            let move_aside = std::fs::rename(dst, &backup);
+            move_aside.map_err(|_| first_err)?;
+
+            #[cfg(not(unix))]
+            let swap_in = rename_with_sharing_retry(src, dst);
+            #[cfg(unix)]
+            let swap_in = std::fs::rename(src, dst);
+            match swap_in {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&backup);
                     Ok(())
                 }
                 Err(swap_err) => {
+                    #[cfg(not(unix))]
+                    let _ = rename_with_sharing_retry(&backup, dst);
+                    #[cfg(unix)]
                     let _ = std::fs::rename(&backup, dst);
                     Err(swap_err)
                 }
@@ -228,5 +271,30 @@ mod tests {
         let err = replace_file_with_backup_fallback(&missing_src, &dst).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "keep = true\n");
+    }
+
+    #[test]
+    fn atomic_replace_and_write_overwrite_cleanly_without_leftover_bak_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dst = dir.path().join("config.toml");
+        for i in 0..5 {
+            let src = dir.path().join(format!("src-{i}.tmp"));
+            std::fs::write(&src, format!("version = {i}\n")).unwrap();
+            atomic_replace_file(&src, &dst).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&dst).unwrap(),
+                format!("version = {i}\n")
+            );
+            write_file_atomic(&dst, format!("atomic = {i}\n").as_bytes()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&dst).unwrap(),
+                format!("atomic = {i}\n")
+            );
+        }
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_owned()]);
     }
 }
