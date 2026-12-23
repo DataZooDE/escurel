@@ -1027,6 +1027,10 @@ pub fn cmd_restore(
 mod tests {
     use super::*;
 
+    fn toml_path(p: &Path) -> String {
+        toml::Value::String(p.display().to_string()).to_string()
+    }
+
     #[test]
     fn is_excluded_name_preserves_secrets_management_md_and_excludes_exact_secrets() {
         assert!(!is_excluded_name(Path::new(
@@ -1082,8 +1086,8 @@ mod tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
-                data_dir.display()
+                "[server]\nmode = \"local\"\ndata_dir = {}\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -1133,8 +1137,8 @@ mod tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
-                data_dir.display()
+                "[server]\nmode = \"local\"\ndata_dir = {}\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -1178,8 +1182,8 @@ mod tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
-                data_dir.display()
+                "[server]\nmode = \"local\"\ndata_dir = {}\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -1273,8 +1277,8 @@ mod tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
-                data_dir.display()
+                "[server]\nmode = \"local\"\ndata_dir = {}\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n",
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -1312,8 +1316,8 @@ mod tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n\n[workspaces.work]\npack = \"personal-kb\"\n",
-                data_dir.display()
+                "[server]\nmode = \"local\"\ndata_dir = {}\ndefault_workspace = \"personal\"\n\n[workspaces.personal]\npack = \"personal-kb\"\n\n[workspaces.work]\npack = \"personal-kb\"\n",
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -1359,7 +1363,7 @@ mod tests {
             format!(
                 r#"[server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 default_workspace = "personal"
 
 [workspaces.personal]
@@ -1367,10 +1371,10 @@ pack = "personal-kb"
 
 [workspaces.personal.sync]
 kind = "local_folder"
-path = "{}"
+path = {}
 "#,
-                a_data.display(),
-                a_sync.display()
+                toml_path(&a_data),
+                toml_path(&a_sync)
             ),
         )
         .unwrap();

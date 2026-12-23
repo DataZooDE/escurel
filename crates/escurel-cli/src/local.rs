@@ -3068,6 +3068,10 @@ async fn cmd_mirror_login(
 mod tests {
     use super::*;
 
+    fn toml_path(p: &Path) -> String {
+        toml::Value::String(p.display().to_string()).to_string()
+    }
+
     #[test]
     fn remote_server_never_receives_local_bearer_token() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3083,14 +3087,14 @@ mod tests {
                 r#"
 [server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 listen_http = "127.0.0.1:8080"
 default_workspace = "personal"
 
 [workspaces.personal]
 pack = "personal-kb"
 "#,
-                data_dir.display()
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -3264,7 +3268,7 @@ pack = "personal-kb"
                 r#"
 [server]
 mode = "local"
-data_dir = "{data}"
+data_dir = {data}
 listen_http = "127.0.0.1:8080"
 default_workspace = "personal"
 rebuild_index_on_boot = "if-missing"
@@ -3300,12 +3304,12 @@ pack = "personal-kb"
 
 [workspaces.personal.sync]
 kind = "local_folder"
-path = "{sync_p}"
+path = {sync_p}
 debounce_ms = 650
 ignore = [".obsidian/**", "*.tmp"]
 "#,
-                data = data_dir.display(),
-                sync_p = sync_p.display(),
+                data = toml_path(&data_dir),
+                sync_p = toml_path(&sync_p),
             ),
         )
         .unwrap();
@@ -3402,14 +3406,14 @@ ignore = [".obsidian/**", "*.tmp"]
                 r#"
 [server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 listen_http = "127.0.0.1:8080"
 default_workspace = "personal"
 
 [workspaces.personal]
 pack = "personal-kb"
 "#,
-                data_dir.display()
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -3446,7 +3450,7 @@ pack = "personal-kb"
                 r#"
 [server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 listen_http = "0.0.0.0:8080"
 default_workspace = "personal"
 
@@ -3455,10 +3459,10 @@ pack = "personal-kb"
 
 [workspaces.personal.sync]
 kind = "local_folder"
-path = "{}"
+path = {}
 "#,
-                data_dir.display(),
-                missing_sync.display(),
+                toml_path(&data_dir),
+                toml_path(&missing_sync),
             ),
         )
         .unwrap();
@@ -3508,7 +3512,7 @@ path = "{}"
                 r#"
 [server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 default_workspace = "personal"
 
 [workspaces.personal]
@@ -3517,7 +3521,7 @@ pack = "personal-kb"
 [workspaces.acme]
 pack = "personal-kb"
 "#,
-                data_dir.display()
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -3557,7 +3561,7 @@ pack = "personal-kb"
             format!(
                 r#"[server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 listen_http = "127.0.0.1:0"
 default_workspace = "personal"
 
@@ -3569,10 +3573,10 @@ pack = "personal-kb"
 
 [workspaces.personal.sync]
 kind = "local_folder"
-path = "{}"
+path = {}
 "#,
-                data_dir.display(),
-                sync_dir.display(),
+                toml_path(&data_dir),
+                toml_path(&sync_dir),
             ),
         )
         .unwrap();
@@ -3616,7 +3620,7 @@ path = "{}"
             format!(
                 r#"[server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 default_workspace = "personal"
 
 [workspaces.personal]
@@ -3625,7 +3629,7 @@ pack = "personal-kb"
 [workspaces.work]
 pack = "project-memory"
 "#,
-                data_dir.display()
+                toml_path(&data_dir)
             ),
         )
         .unwrap();
@@ -3671,7 +3675,7 @@ pack = "project-memory"
                 r#"
 [server]
 mode = "local"
-data_dir = "{}"
+data_dir = {}
 listen_http = "127.0.0.1:8080"
 default_workspace = "personal"
 
@@ -3680,10 +3684,10 @@ pack = "personal-kb"
 
 [workspaces.personal.sync]
 kind = "local_folder"
-path = "{}"
+path = {}
 "#,
-                data_dir.display(),
-                sync_dir.display(),
+                toml_path(&data_dir),
+                toml_path(&sync_dir),
             ),
         )
         .unwrap();

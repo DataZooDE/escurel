@@ -1134,8 +1134,18 @@ mod tests {
         } else {
             "escurel"
         };
-        let versioned = dir.path().join("escurel/bin/2026.12.19").join(exe_name);
-        let current = dir.path().join("escurel/bin/current").join(exe_name);
+        let versioned = dir
+            .path()
+            .join("escurel")
+            .join("bin")
+            .join("2026.12.19")
+            .join(exe_name);
+        let current = dir
+            .path()
+            .join("escurel")
+            .join("bin")
+            .join("current")
+            .join(exe_name);
         std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
         std::fs::create_dir_all(current.parent().unwrap()).unwrap();
         std::fs::write(&versioned, b"bin").unwrap();
@@ -1147,7 +1157,12 @@ mod tests {
         );
 
         // Unmanaged install path outside `bin/<ver>/` stays verbatim.
-        let other = dir.path().join("usr/local/bin").join(exe_name);
+        let other = dir
+            .path()
+            .join("usr")
+            .join("local")
+            .join("bin")
+            .join(exe_name);
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, b"bin").unwrap();
         assert_eq!(
