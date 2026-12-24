@@ -558,4 +558,61 @@ describe('<escurel-inbox-panel>', () => {
     expect(el.shadowRoot?.textContent).to.not.include('Open run →');
     expect(el.shadowRoot?.querySelector('[data-event-id="evt-elig"]')?.textContent).to.not.include('eligible');
   });
+
+  it('gates Dismiss on dismiss_event, confirms inline, dismisses, and advances to next unassigned item', async () => {
+    const ev1: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-dismiss-1',
+      title: 'Noise event',
+      instance_page_id: null,
+    };
+    const ev2: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-dismiss-2',
+      title: 'Follow-up event',
+      instance_page_id: null,
+    };
+    let dismissedFirst = false;
+
+    // 1. Hidden when dismiss_event is not advertised.
+    const withoutTool = createInboxTransport(true);
+    withoutTool.listTools = async () => ['list_inbox', 'assign_event'];
+    withoutTool.listInbox = async () => ({ events: [ev1, ev2], has_more: false });
+    const elNo = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    elNo.transport = withoutTool;
+    await elNo.refresh();
+    await wait(40);
+    await elNo.updateComplete;
+    expect(elNo.shadowRoot?.querySelector('button[data-action="dismiss-event"]')).to.not.exist;
+
+    // 2. Shown when dismiss_event is advertised and wired.
+    const transport = createInboxTransport(true);
+    transport.listTools = async () => ['list_inbox', 'assign_event', 'dismiss_event'];
+    transport.listInbox = async () => ({
+      events: dismissedFirst ? [ev2] : [ev1, ev2],
+      has_more: false,
+    });
+    transport.dismissEvent = async (eventId) => {
+      dismissedFirst = true;
+      transport.calls.push({ method: 'dismissEvent', args: [eventId] });
+      return { event_id: eventId, status: 'dismissed' };
+    };
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait(40);
+    await el.updateComplete;
+
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-dismiss-event="evt-dismiss-1"]')?.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.textContent).to.include('Dismiss "Noise event" from Inbox?');
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button.confirm-yes')?.click();
+    await wait(60);
+    await el.updateComplete;
+
+    expect(transport.calls.find((c) => c.method === 'dismissEvent')?.args).to.deep.equal(['evt-dismiss-1']);
+    expect(el.shadowRoot?.querySelector('.detail-inner')?.getAttribute('data-detail-event-id')).to.equal(
+      'evt-dismiss-2',
+    );
+  });
 });

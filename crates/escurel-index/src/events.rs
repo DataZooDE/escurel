@@ -2100,6 +2100,84 @@ impl Indexer {
         }
     }
 
+    /// Dismiss a single non-system inbox event (`status = 'dismissed'`).
+    /// Idempotent when the event is already dismissed; refuses system events,
+    /// protected `write-back:` events, and events already assigned (`processed`).
+    pub async fn dismiss_event(&self, event_id: &str) -> Result<(), IndexerError> {
+        if event_id.starts_with("write-back:") {
+            return Err(IndexerError::EventDismissRefused {
+                event_id: event_id.to_owned(),
+                reason: "write-back witness events cannot be dismissed".to_owned(),
+            });
+        }
+        let conn = self.conn.lock().await;
+        let table = self.events_table();
+        let updated = match self.events_tenant_scope() {
+            None => conn.execute(
+                &format!(
+                    "UPDATE {table} SET status = 'dismissed' \
+                     WHERE event_id = ? AND status = 'inbox' AND kind != 'system'"
+                ),
+                params![event_id],
+            )?,
+            Some(tenant) => conn.execute(
+                &format!(
+                    "UPDATE {table} SET status = 'dismissed' \
+                     WHERE event_id = ? AND tenant = ? AND status = 'inbox' AND kind != 'system'"
+                ),
+                params![event_id, tenant],
+            )?,
+        };
+        if updated > 0 {
+            return Ok(());
+        }
+
+        let row = match self.events_tenant_scope() {
+            None => conn.query_row(
+                &format!("SELECT status, kind, instance_page_id FROM {table} WHERE event_id = ?"),
+                params![event_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            ),
+            Some(tenant) => conn.query_row(
+                &format!(
+                    "SELECT status, kind, instance_page_id FROM {table} \
+                     WHERE event_id = ? AND tenant = ?"
+                ),
+                params![event_id, tenant],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            ),
+        };
+
+        match row {
+            Err(duckdb::Error::QueryReturnedNoRows) => Err(IndexerError::EventNotFound {
+                event_id: event_id.to_owned(),
+            }),
+            Err(e) => Err(e.into()),
+            Ok((_, kind, _)) if kind == "system" => Err(IndexerError::EventDismissRefused {
+                event_id: event_id.to_owned(),
+                reason: "system events cannot be dismissed".to_owned(),
+            }),
+            Ok((status, _, _)) if status == "dismissed" => Ok(()),
+            Ok((_, _, instance)) => Err(IndexerError::EventAlreadyAssigned {
+                event_id: event_id.to_owned(),
+                existing: instance.unwrap_or_else(|| "<none>".to_owned()),
+                requested: "<dismissed>".to_owned(),
+            }),
+        }
+    }
+
     /// Run a `select_cols`-shaped query, filtered by an optional
     /// `instance_page_id` bind (placeholder order: `instance_page_id`
     /// first, then `tenant`, matching [`Self::list_inbox`]'s /

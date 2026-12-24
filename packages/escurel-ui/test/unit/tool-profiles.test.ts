@@ -28,6 +28,7 @@ const EXPECTED_KNOWLEDGE_EXTRA = [
   'list_events',
   'list_inbox',
   'assign_event',
+  'dismiss_event',
   'query_instance',
   'list_drafts',
   'diff_draft',
@@ -44,7 +45,7 @@ describe('canonical MCP tool profiles', () => {
       ...EXPECTED_KNOWLEDGE_EXTRA,
     ]);
     expect(new Set(PERSONAL_PROFILE_TOOL_NAMES).size).toBe(10);
-    expect(new Set(KNOWLEDGE_PROFILE_TOOL_NAMES).size).toBe(21);
+    expect(new Set(KNOWLEDGE_PROFILE_TOOL_NAMES).size).toBe(22);
   });
 
   it('filters tool descriptors strictly by personal, knowledge, and all profiles', () => {

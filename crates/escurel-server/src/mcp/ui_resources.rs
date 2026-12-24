@@ -87,7 +87,7 @@ pub(super) fn tool_ui_resource_uri(tool_name: &str) -> Option<&'static str> {
         | "list_endpoints"
         | "admin_webhook_deliveries" => INSPECTOR_URI,
         "get_run_tool_calls" | "list_lineage" | "list_events" => RUN_URI,
-        "list_inbox" | "capture_event" | "assign_event" => INBOX_URI,
+        "list_inbox" | "capture_event" | "assign_event" | "dismiss_event" => INBOX_URI,
         _ => return None,
     })
 }

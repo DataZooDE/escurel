@@ -28,6 +28,8 @@ const JSON_TEXT_KEYS = ['summary', 'message', 'text', 'body', 'description', 'ti
 function stripMarkdownNoise(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\s*---\s*[\s\S]*?\s*---\s*/, ' ')
+    .replace(/---\s*(?:title|name|id|skill|kind)\s*:[\s\S]*?---\s*/gi, ' ')
     .replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g, '$1')
     .replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g, (_m, id: string) =>
       String(id).replace(/[_-]+/g, ' ').trim(),

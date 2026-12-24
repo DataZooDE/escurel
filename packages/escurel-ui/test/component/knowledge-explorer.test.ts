@@ -440,4 +440,52 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(pageEl?.shadowRoot?.querySelector('.toggle')).to.not.exist;
     expect(el.shadowRoot?.querySelector('.toggle-raw')?.textContent?.trim()).to.equal('Raw Markdown');
   });
+
+  it('confirms inline before deleting an instance and surfaces backend refusal messages', async () => {
+    const base = createFakeTransport();
+    const deleted: string[] = [];
+    let refuse = false;
+    const transport: EscurelTransport = {
+      ...base,
+      async deletePage(pageId) {
+        if (refuse) {
+          return {
+            ok: false as unknown as true,
+            issues: [{ message: 'cannot delete: referenced by another record' }],
+          };
+        }
+        deleted.push(pageId);
+        return { ok: true };
+      },
+    };
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer
+        .transport=${transport}
+        .initialPageId=${'instances/vendor/nordic-freight'}
+      ></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    // 1. Refusal surfaces cleanly as an error banner without deleting.
+    refuse = true;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="delete-page"]')?.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.confirm')).to.exist;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button.confirm-yes')?.click();
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+    expect(el.shadowRoot?.textContent).to.include('referenced by another record');
+    expect(deleted).to.deep.equal([]);
+
+    // 2. Successful delete calls deletePage and shows confirmation.
+    refuse = false;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="delete-page"]')?.click();
+    await el.updateComplete;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button.confirm-yes')?.click();
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+    expect(deleted).to.deep.equal(['instances/vendor/nordic-freight']);
+    expect(el.shadowRoot?.textContent).to.include('Deleted:');
+  });
 });

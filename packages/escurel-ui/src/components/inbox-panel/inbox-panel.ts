@@ -19,6 +19,7 @@ import { describeRunEvent, hasRawBody } from '../../shared/runEventText';
 import { readableSummary } from '../../shared/trace';
 import { errorText } from '../../transport/errors';
 import { pageFile, pageSlug } from '../../shared/pageId';
+import { confirmRow, confirmStyles } from '../shared/confirm';
 import {
   buildEventPreviewExcerpt,
   buildEventSearchQuery,
@@ -126,6 +127,9 @@ export class EscurelInboxPanel extends LitElement {
 
   @state() private assignDrafts: Record<string, string> = {};
   @state() private assigningId?: string;
+  @state() private canDismiss = false;
+  @state() private confirmDismissId?: string;
+  @state() private dismissingId?: string;
   @state() private assistExpandedByEvent: Record<string, boolean> = {};
   @state() private assistMode: AssistMode = 'search';
 
@@ -174,6 +178,7 @@ export class EscurelInboxPanel extends LitElement {
 
   static override styles = [
     theme,
+    confirmStyles,
     css`
       :host {
         display: flex;
@@ -1111,6 +1116,27 @@ export class EscurelInboxPanel extends LitElement {
         font-weight: 500;
       }
 
+      button.btn-delete {
+        background: transparent;
+        border-color: var(--escurel-border);
+        color: var(--escurel-muted);
+        font-size: 0.84em;
+        padding: 3px 9px;
+      }
+
+      button.btn-delete:hover:not(:disabled) {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 8%, transparent);
+      }
+
+      .detail-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+      }
+
       button:disabled {
         opacity: 0.55;
         cursor: not-allowed;
@@ -1138,13 +1164,21 @@ export class EscurelInboxPanel extends LitElement {
     `,
   ];
 
+  private readonly onWindowKeydown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.previewOpen) {
+      this.previewOpen = false;
+    }
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
     this.isConnectedLive = true;
+    window.addEventListener('keydown', this.onWindowKeydown);
   }
 
   override disconnectedCallback(): void {
     this.isConnectedLive = false;
+    window.removeEventListener('keydown', this.onWindowKeydown);
     if (this.spotlightTimer) {
       clearTimeout(this.spotlightTimer);
       this.spotlightTimer = undefined;
@@ -1231,18 +1265,22 @@ export class EscurelInboxPanel extends LitElement {
     this.candidatesByEvent = {};
     this.ingestDocByEvent = {};
     try {
-      const [rtRes, skillsRes] = await Promise.all([
+      const [rtRes, skillsRes, toolsRes] = await Promise.all([
         this.transport.listRuntimes
           ? this.transport.listRuntimes().catch(() => ({ runtimes: [] }))
           : Promise.resolve({ runtimes: [] }),
         this.transport.listSkills
           ? this.transport.listSkills().catch(() => [] as Skill[])
           : Promise.resolve([] as Skill[]),
+        this.transport.listTools
+          ? this.transport.listTools().catch(() => [] as string[])
+          : Promise.resolve([] as string[]),
         this.loadInbox(false),
         this.tab === 'log' ? this.loadEventLog(false) : Promise.resolve(),
       ]);
       this.runtimes = rtRes.runtimes ?? [];
       this.skills = skillsRes ?? [];
+      this.canDismiss = toolsRes.includes('dismiss_event');
       this.syncSelection();
       this.syncHarnessStatesFromInbox();
       const selected = this.selectedEvent;
@@ -1488,6 +1526,7 @@ export class EscurelInboxPanel extends LitElement {
   private selectEvent(eventId: string): void {
     if (this.selectedEventId === eventId) return;
     this.selectedEventId = eventId;
+    this.confirmDismissId = undefined;
     this.spotlightQuery = '';
     this.spotlightSkill = '';
     this.spotlightResults = [];
@@ -1684,6 +1723,40 @@ export class EscurelInboxPanel extends LitElement {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.assigningId = undefined;
+    }
+  }
+
+  private async dismissInboxEvent(ev: EscurelEvent): Promise<void> {
+    if (!this.transport?.dismissEvent) {
+      this.errorMessage = 'This transport does not support dismiss_event.';
+      return;
+    }
+    this.dismissingId = ev.event_id;
+    this.errorMessage = '';
+    try {
+      await this.transport.dismissEvent(ev.event_id);
+      const helper = this.harnessTriageByEvent[ev.event_id];
+      if (helper?.helperEventId) {
+        void this.transport.dismissEvent(helper.helperEventId).catch(() => {});
+      }
+      this.confirmDismissId = undefined;
+      this.statusMessage = `Dismissed "${ev.title || ev.event_id}".`;
+      this.statusOpenPageId = undefined;
+      this.lastCaptured = undefined;
+      await this.loadInbox(false);
+      const next = this.visibleInboxEvents.find(
+        (item) => !item.instance_page_id && item.event_id !== ev.event_id,
+      );
+      this.selectedEventId = next?.event_id ?? this.visibleInboxEvents[0]?.event_id;
+      if (next) {
+        this.syncCreateFormForEvent(next);
+        void this.ensureCandidates(next);
+      }
+    } catch (err) {
+      this.errorMessage = err instanceof Error ? err.message : String(err);
+      this.confirmDismissId = undefined;
+    } finally {
+      this.dismissingId = undefined;
     }
   }
 
@@ -1946,6 +2019,10 @@ export class EscurelInboxPanel extends LitElement {
   private renderInlinePreview() {
     if (!this.previewOpen) return nothing;
     const p = this.previewPage;
+    const selected = this.selectedEvent;
+    const canAssign = Boolean(
+      selected && !selected.instance_page_id && p?.pageId && !this.previewLoading && !this.previewError,
+    );
     return html`
       <div
         class="inline-preview-backdrop"
@@ -1962,15 +2039,33 @@ export class EscurelInboxPanel extends LitElement {
               <span class="candidate-title">${p?.title || 'Loading…'}</span>
               ${p?.skill ? html`<span class="skill-pill">${this.humanizeSkillLabel(p.skill)}</span>` : nothing}
             </div>
-            <button
-              type="button"
-              data-action="close-inline-preview"
-              @click=${() => {
-                this.previewOpen = false;
-              }}
-            >
-              Close
-            </button>
+            <div class="candidate-actions">
+              ${canAssign
+                ? html`<button
+                    type="button"
+                    class="primary"
+                    data-action="assign-inline-preview"
+                    ?disabled=${this.assigningId === selected!.event_id}
+                    @click=${() => {
+                      const targetId = p!.pageId;
+                      const title = p!.title;
+                      this.previewOpen = false;
+                      void this.assignTarget(selected!.event_id, targetId, title);
+                    }}
+                  >
+                    Assign
+                  </button>`
+                : nothing}
+              <button
+                type="button"
+                data-action="close-inline-preview"
+                @click=${() => {
+                  this.previewOpen = false;
+                }}
+              >
+                ← Back
+              </button>
+            </div>
           </div>
           <div class="inline-preview-body">
             ${this.previewLoading
@@ -2676,10 +2771,40 @@ export class EscurelInboxPanel extends LitElement {
         <div class="detail-header">
           <div class="detail-title-row">
             <h2 class="detail-title">${ev.title || ev.event_id}</h2>
-            <span class=${`badge ${status.tone}`} data-diag-state=${diag?.state ?? ''}>
-              <span class="event-status-dot" aria-hidden="true"></span>${status.label}
-            </span>
+            <div class="detail-header-actions">
+              <span class=${`badge ${status.tone}`} data-diag-state=${diag?.state ?? ''}>
+                <span class="event-status-dot" aria-hidden="true"></span>${status.label}
+              </span>
+              ${this.canDismiss && this.transport?.dismissEvent && ev.status === 'inbox'
+                ? html`<button
+                    type="button"
+                    class="btn-delete"
+                    data-action="dismiss-event"
+                    data-dismiss-event=${ev.event_id}
+                    ?disabled=${this.dismissingId === ev.event_id}
+                    @click=${() => {
+                      this.confirmDismissId =
+                        this.confirmDismissId === ev.event_id ? undefined : ev.event_id;
+                    }}
+                  >
+                    Dismiss
+                  </button>`
+                : nothing}
+            </div>
           </div>
+          ${this.confirmDismissId === ev.event_id
+            ? confirmRow(
+                {
+                  message: `Dismiss "${ev.title || ev.event_id}" from Inbox?`,
+                  button: 'Dismiss',
+                  detail: 'Removes this item from your Inbox without assigning it to a record.',
+                },
+                () => void this.dismissInboxEvent(ev),
+                () => {
+                  this.confirmDismissId = undefined;
+                },
+              )
+            : nothing}
           <div class="event-meta">
             <span>${this.humanizeSkillLabel(ev.label_skill)}</span>
             ${ev.source ? html`<span>· ${this.humanizeSkillLabel(ev.source)}</span>` : nothing}

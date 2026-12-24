@@ -85,6 +85,7 @@ export interface EscurelCapabilities {
   hasInbox: boolean;
   hasCaptureEvent: boolean;
   hasAssignEvent: boolean;
+  hasDismissEvent: boolean;
   hasRunControl: boolean;
 }
 
@@ -101,6 +102,12 @@ export interface CaptureEventResponse {
 export interface AssignEventResponse {
   event_id: string;
   instance_page_id: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export interface DismissEventResponse {
+  event_id: string;
   status?: string;
   [key: string]: unknown;
 }
@@ -440,6 +447,7 @@ export interface EscurelTransport {
   listInbox?(req?: ListInboxRequest): Promise<EventsPage>;
   captureEvent?(req: CaptureEventRequest): Promise<CaptureEventResponse>;
   assignEvent?(eventId: string, instancePageId: string): Promise<AssignEventResponse>;
+  dismissEvent?(eventId: string): Promise<DismissEventResponse>;
   sendRunControl?(
     req: RunControlInput,
     opts?: SendRunControlOptions,
@@ -489,6 +497,7 @@ export function deriveCapabilities(
     hasInbox: has('list_inbox'),
     hasCaptureEvent: has('capture_event'),
     hasAssignEvent: has('assign_event'),
+    hasDismissEvent: has('dismiss_event'),
     hasRunControl: has('capture_event') && has('list_events'),
   };
 }

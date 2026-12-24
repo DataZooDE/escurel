@@ -43,6 +43,7 @@ import {
   type CaptureEventResponse,
   type DeletePageResponse,
   type DiscardDraftResponse,
+  type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
   type ListCredentialsResponse,
@@ -269,6 +270,12 @@ export class VsCodeTransport implements EscurelTransport {
     return this.request<AssignEventResponse>('assign_event', {
       event_id: eventId,
       instance_page_id: instancePageId,
+    });
+  }
+
+  dismissEvent(eventId: string): Promise<DismissEventResponse> {
+    return this.request<DismissEventResponse>('dismiss_event', {
+      event_id: eventId,
     });
   }
 

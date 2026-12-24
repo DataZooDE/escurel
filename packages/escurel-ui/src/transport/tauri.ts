@@ -44,6 +44,7 @@ import {
   type CaptureEventResponse,
   type DeletePageResponse,
   type DiscardDraftResponse,
+  type DismissEventResponse,
   type EscurelCapabilities,
   type EscurelTransport,
   type ListCredentialsResponse,
@@ -254,6 +255,12 @@ export class TauriTransport implements EscurelTransport {
     return this.callTool<AssignEventResponse>('assign_event', {
       event_id: eventId,
       instance_page_id: instancePageId,
+    });
+  }
+
+  dismissEvent(eventId: string): Promise<DismissEventResponse> {
+    return this.callTool<DismissEventResponse>('dismiss_event', {
+      event_id: eventId,
     });
   }
 

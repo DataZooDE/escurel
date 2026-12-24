@@ -422,6 +422,8 @@ pub enum IndexerError {
         existing: String,
         requested: String,
     },
+    #[error("event `{event_id}` cannot be dismissed: {reason}")]
+    EventDismissRefused { event_id: String, reason: String },
 }
 
 /// What a DuckDB→DuckDB merge does on a `page_id` already in the target.

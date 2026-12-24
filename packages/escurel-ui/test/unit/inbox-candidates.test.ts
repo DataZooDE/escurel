@@ -223,6 +223,32 @@ describe('inboxCandidates helpers', () => {
     expect(cleanHits).toHaveLength(1);
     expect(cleanHits[0]!.snippet).toBe('Following furnace relining, SUP 04 drifted.');
     expect(cleanHits[0]!.snippet).not.toContain('[[');
+
+    const fmDoc = makeEvent({
+      source: 'ingest',
+      label_skill: 'document',
+      title: 'Echter Prüfbericht Übermaß',
+      body: '',
+      provenance: { blob_id: 'sha256:abcdef1234567890' },
+    });
+    const fmHits = rankInboxCandidates(fmDoc, [
+      makeHit({
+        page_id: 'markdown/instances/document/doc-abcdef123456.md',
+        slug: 'doc-abcdef123456',
+        skill: 'document',
+        score: 0.016,
+        snippet: '--- title: Echter Prüfbericht Übermaß --- Echter Prüfbericht Kühlmittelpumpe im Werk Schwärzweg getestet.',
+        frontmatter_excerpt: { title: 'Echter Prüfbericht Übermaß' },
+      }),
+    ], {
+      ingestDoc: {
+        pageId: 'markdown/instances/document/doc-abcdef123456.md',
+        title: 'Echter Prüfbericht Übermaß',
+        skill: 'document',
+      },
+    });
+    expect(fmHits[0]!.snippet).toBe('Echter Prüfbericht Kühlmittelpumpe im Werk Schwärzweg getestet.');
+    expect(fmHits[0]!.snippet).not.toContain('---');
   });
 
   it('extracts triage parent id and builds triage capture request + clipboard prompt', () => {

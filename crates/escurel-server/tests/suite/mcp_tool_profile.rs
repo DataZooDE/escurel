@@ -35,6 +35,7 @@ const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
     "capture_event",
     "diff_draft",
     "discard_draft",
+    "dismiss_event",
     "fetch_blob",
     "list_drafts",
     "list_events",
@@ -258,7 +259,7 @@ async fn knowledge_and_agent_profiles_and_invalid_profile_handling() {
     })
     .await;
 
-    // Knowledge profile: 21 tools (10 personal + 11 knowledge).
+    // Knowledge profile: 22 tools (10 personal + 12 knowledge).
     let k_resp = tools_list(&format!("{}?profile=knowledge", p.mcp_url()), None, None).await;
     let mut got_k = tool_names(&k_resp);
     got_k.sort();
@@ -1031,7 +1032,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         Some(("X-Escurel-Profile", "  KnOwLeDgE  ")),
     )
     .await;
-    assert_eq!(tool_names(&header_ws).len(), 21);
+    assert_eq!(tool_names(&header_ws).len(), 22);
 
     for bad_url in [
         format!("{}?profile=", p.mcp_url()),
@@ -1075,7 +1076,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         Some(("X-Escurel-Profile", "agent")),
     )
     .await;
-    assert_eq!(tool_names(&k_list).len(), 21);
+    assert_eq!(tool_names(&k_list).len(), 22);
     let k_refused = tools_call(
         &format!("{}?profile=full", pk.mcp_url()),
         Some(&admin_k),

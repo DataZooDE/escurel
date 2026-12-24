@@ -4,7 +4,7 @@ import { safePost } from '../shared/safePost';
 import { webviewHtml, webviewOptions } from '../shared/webviewHtml';
 import { dispatchInspectorRequest } from '../inspector/dispatch';
 
-const INBOX_EXTRA_ALLOWED_METHODS: ReadonlySet<string> = new Set(['update_page']);
+const INBOX_EXTRA_ALLOWED_METHODS: ReadonlySet<string> = new Set(['update_page', 'dismiss_event']);
 
 type OpenInboxTarget = string | { event?: { event_id?: string } } | undefined;
 
@@ -99,7 +99,10 @@ export class InboxPanelController implements vscode.Disposable {
       if (response) {
         safePost(panel, response);
         const method = (msg as { method?: string } | undefined)?.method;
-        if (!response.error && (method === 'assign_event' || method === 'update_page')) {
+        if (
+          !response.error &&
+          (method === 'assign_event' || method === 'update_page' || method === 'dismiss_event')
+        ) {
           await vscode.commands.executeCommand('escurel.refresh');
         }
       }

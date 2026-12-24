@@ -21,6 +21,7 @@ export const KNOWLEDGE_EXTRA_TOOL_NAMES = [
   'list_events',
   'list_inbox',
   'assign_event',
+  'dismiss_event',
   'query_instance',
   'list_drafts',
   'diff_draft',

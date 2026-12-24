@@ -34,6 +34,7 @@ pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
     "list_events",
     "list_inbox",
     "assign_event",
+    "dismiss_event",
     "query_instance",
     "list_drafts",
     "diff_draft",

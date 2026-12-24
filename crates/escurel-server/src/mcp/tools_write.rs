@@ -2033,7 +2033,7 @@ pub(super) async fn tool_delete_page(
     // backend, not the markdown write surface — deleting the overlay here
     // would desync it. Evaluated against the stored content.
     if let Some(reason) = indexer
-        .backend_read_only_rejection(&a.page_id, &existing)
+        .backend_delete_rejection(&a.page_id, &existing)
         .await
         .map_err(|e| JsonRpcError::internal(format!("delete_page backend guard: {e}")))?
     {
@@ -4599,6 +4599,80 @@ pub(super) async fn tool_assign_event(
     Ok(
         json!({ "event_id": a.event_id, "instance_page_id": a.instance_page_id, "status": "processed" }),
     )
+}
+
+#[derive(Deserialize)]
+pub(super) struct DismissEventArgs {
+    event_id: String,
+}
+
+pub(super) async fn tool_dismiss_event(
+    indexer: &Indexer,
+    caller: AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
+    assigned_tx: &tokio::sync::broadcast::Sender<std::sync::Arc<EventInfo>>,
+    args: Value,
+) -> Result<Value, JsonRpcError> {
+    let a: DismissEventArgs = parse_args(args, "dismiss_event")?;
+    let event = indexer
+        .get_event(&a.event_id)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("dismiss_event acl: {e}")))?;
+    let private = if let Some(event) = event.as_ref() {
+        indexer
+            .requires_private_event_acl(event)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("dismiss_event private acl: {e}")))?
+    } else {
+        false
+    };
+    if (private || event_acl != crate::server::EventAclMode::Off)
+        && let Some(event) = event
+    {
+        let allowed = indexer
+            .may_read_event(&caller, &event)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("dismiss_event acl: {e}")))?;
+        if !allowed {
+            if event_acl == crate::server::EventAclMode::Log && !private {
+                tracing::warn!(
+                    subject = %caller.subject, event_id = %a.event_id,
+                    "event-ACL would refuse this dismiss (log mode) — allowing"
+                );
+            } else {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "dismiss_event: {}",
+                    IndexerError::EventNotFound {
+                        event_id: a.event_id.clone(),
+                    }
+                ))
+                .with_code("event_not_found", false));
+            }
+        }
+    }
+
+    indexer
+        .dismiss_event(&a.event_id)
+        .await
+        .map_err(|e| match e {
+            IndexerError::EventNotFound { .. } => {
+                JsonRpcError::invalid_params(format!("dismiss_event: {e}"))
+                    .with_code("event_not_found", false)
+            }
+            IndexerError::EventAlreadyAssigned { .. } => {
+                JsonRpcError::invalid_params(format!("dismiss_event: {e}"))
+                    .with_code("already_assigned", false)
+            }
+            IndexerError::EventDismissRefused { .. } => {
+                JsonRpcError::invalid_params(format!("dismiss_event: {e}"))
+                    .with_code("dismiss_refused", false)
+            }
+            other => JsonRpcError::internal(format!("dismiss_event: {other}")),
+        })?;
+    if let Ok(Some(stored)) = indexer.get_event(&a.event_id).await {
+        let _ = assigned_tx.send(std::sync::Arc::new(stored));
+    }
+    Ok(json!({ "event_id": a.event_id, "status": "dismissed" }))
 }
 
 pub(crate) fn event_to_json(e: &EventInfo) -> Value {

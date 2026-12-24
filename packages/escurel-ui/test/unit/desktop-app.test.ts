@@ -306,4 +306,22 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     await page.waitForTimeout(200);
     expect(await pre.evaluate((n) => n.scrollTop)).toBe(50);
   });
+
+  it('shows Back to Inbox when previewing a record from Inbox and returns on click', async () => {
+    await open({ runner: true });
+    await nav('inbox');
+    await page.waitForSelector('#inbox-mount > *');
+    expect(await page.locator('#runtime-back-btn').isVisible()).toBe(false);
+
+    expect(await emit('#inbox-mount', 'escurel-open-page', { pageId: 'markdown/instances/note/x.md' })).toBe(true);
+    await page.waitForSelector('#explore-mount > *');
+    const backBtn = page.locator('#runtime-back-btn');
+    expect(await backBtn.isVisible()).toBe(true);
+    expect((await backBtn.textContent())?.trim()).toBe('Back to Inbox');
+
+    await backBtn.click();
+    await page.waitForSelector('#inbox-mount > *');
+    expect(await page.locator('#view-inbox').isVisible()).toBe(true);
+    expect(await backBtn.isVisible()).toBe(false);
+  });
 });

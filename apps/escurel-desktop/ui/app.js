@@ -226,6 +226,7 @@
     remoteGwStatus: null,
     runtimeTab: "processes",
     runtimePreviousView: "overview",
+    exploreReturnView: null,
     runtimeDetails: null,
     runtimeError: null,
     runtimeLoading: false,
@@ -1228,6 +1229,9 @@
 
   /** Show Explore and call `method(id)` on the explorer, now or once it is mounted. */
   function openInExplore(method, id) {
+    if (state.activeView && state.activeView !== "explore") {
+      state.exploreReturnView = state.activeView;
+    }
     if (id && $("explore-mount")?.querySelector("escurel-knowledge-explorer")) {
       state.explorePending = { method, id };
     } else if (method === "openPage") {
@@ -2076,7 +2080,22 @@
       $("topbar-subtitle").textContent = meta.subtitle || "";
     }
 
-    $("runtime-back-btn")?.classList.toggle("hidden", state.activeView !== "runtime");
+    const backBtn = $("runtime-back-btn");
+    const showExploreBack = state.activeView === "explore" && Boolean(state.exploreReturnView);
+    const showBack = state.activeView === "runtime" || showExploreBack;
+    if (backBtn) {
+      backBtn.classList.toggle("hidden", !showBack);
+      const backLabel = showExploreBack
+        ? ({
+            inbox: "Back to Inbox",
+            runs: "Back to Runs",
+            overview: "Back to Overview",
+          }[state.exploreReturnView] || "Back")
+        : "Back";
+      const labelEl = backBtn.querySelector("span");
+      if (labelEl) labelEl.textContent = backLabel;
+      backBtn.setAttribute("aria-label", backLabel);
+    }
     $("topbar-sidebar-expand-btn")?.classList.toggle("hidden", !state.sidebarCollapsed);
 
     const st = snap?.status;
@@ -3958,7 +3977,10 @@
 
     // Sidebar navigation
     for (const viewId of Object.keys(VIEW_META)) {
-      $(`nav-${viewId}`)?.addEventListener("click", () => setView(viewId));
+      $(`nav-${viewId}`)?.addEventListener("click", () => {
+        state.exploreReturnView = null;
+        setView(viewId);
+      });
     }
 
     // Topbar status pill opens Runtime Details; sidebar collapse toggle
@@ -3987,8 +4009,14 @@
     });
     $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
 
-    // Runtime Details controls
+    // Runtime Details & contextual Explore Back button
     $("runtime-back-btn")?.addEventListener("click", () => {
+      if (state.activeView === "explore" && state.exploreReturnView) {
+        const dest = state.exploreReturnView;
+        state.exploreReturnView = null;
+        setView(dest);
+        return;
+      }
       setView(state.runtimePreviousView || "overview");
     });
     $("runtime-refresh-btn")?.addEventListener("click", () => {
@@ -4677,6 +4705,19 @@
         } else if (state.activeView === "runtime") {
           setView(state.runtimePreviousView || "overview");
         }
+        return;
+      }
+
+      if (
+        state.activeView === "explore" &&
+        state.exploreReturnView &&
+        ((e.altKey && e.key === "ArrowLeft") ||
+          ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === "["))
+      ) {
+        e.preventDefault();
+        const dest = state.exploreReturnView;
+        state.exploreReturnView = null;
+        setView(dest);
         return;
       }
 

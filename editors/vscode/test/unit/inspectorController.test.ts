@@ -111,5 +111,18 @@ describe('InspectorController transport dispatcher', () => {
     expect(allowed?.error).toBeUndefined();
     expect(allowed?.result).toEqual({ ok: true });
     expect(client.callTool).toHaveBeenCalledTimes(1);
+
+    const dismissed = await dispatchInspectorRequest(
+      client,
+      {
+        type: 'escurel-transport-request',
+        requestId: 'd1',
+        method: 'dismiss_event',
+        params: { event_id: 'evt-1' },
+      },
+      new Set(['update_page', 'dismiss_event']),
+    );
+    expect(dismissed?.error).toBeUndefined();
+    expect(client.callTool).toHaveBeenCalledWith('dismiss_event', { event_id: 'evt-1' });
   });
 });

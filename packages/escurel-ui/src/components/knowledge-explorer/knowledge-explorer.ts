@@ -71,6 +71,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private loadingSkills: Record<string, boolean> = {};
   @state() private drafts: Draft[] = [];
   @state() private canListDrafts = false;
+  @state() private canDeletePage = true;
+  @state() private confirmDeletePageId: string | undefined;
+  @state() private deleting = false;
 
   @state() private searchQuery = '';
   @state() private searchHits: SearchHit[] = [];
@@ -816,6 +819,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .loading-note {
         padding: 16px;
       }
+      button.btn-delete {
+        background: transparent;
+        border-color: var(--escurel-border);
+        color: var(--escurel-muted);
+      }
+      button.btn-delete:hover:not(:disabled) {
+        color: var(--vscode-errorForeground, #b91c1c);
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 8%, transparent);
+      }
+      .confirm-wrap {
+        padding: 0 20px 8px;
+      }
     `,
   ];
 
@@ -840,6 +856,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   /** Leaves whatever is on screen: nothing of the old view may show, or be saved, under the new one. */
   private navigate(view: ActiveView): number {
     this.activeView = view;
+    this.confirmDeletePageId = undefined;
     this.rawMode = false;
     this.rawContent = '';
     this.rawBaseline = '';
@@ -903,6 +920,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.skills = skills;
       this.runtimes = rtRes.runtimes ?? [];
       this.canListDrafts = tools.includes('list_drafts');
+      this.canDeletePage = tools.length === 0 || tools.includes('delete_page');
 
       const failed = new Set<string>();
       const eagerSkills = skills.filter((s) => !this.isDataFeedSkill(s));
@@ -1634,8 +1652,43 @@ export class EscurelKnowledgeExplorer extends LitElement {
               >
                 Run with Harness…
               </button>
+              ${this.isPageDeletable(view)
+                ? html`<button
+                    type="button"
+                    class="btn-delete"
+                    data-action="delete-page"
+                    ?disabled=${this.deleting}
+                    @click=${() => {
+                      const targetId = `markdown/skills/${view.skillId}.md`;
+                      this.confirmDeletePageId =
+                        this.confirmDeletePageId === targetId ? undefined : targetId;
+                    }}
+                  >
+                    Delete
+                  </button>`
+                : nothing}
             </div>
           </div>
+          ${this.confirmDeletePageId === `markdown/skills/${view.skillId}.md`
+            ? html`<div class="confirm-wrap">
+                ${confirmRow(
+                  {
+                    message: `Delete skill "${skill?.title || view.skillId}"?`,
+                    button: 'Delete skill',
+                    detail: 'Only skills with no remaining records can be deleted.',
+                  },
+                  () =>
+                    void this.executeDeletePage(
+                      `markdown/skills/${view.skillId}.md`,
+                      skill?.title || view.skillId,
+                      'skill',
+                    ),
+                  () => {
+                    this.confirmDeletePageId = undefined;
+                  },
+                )}
+              </div>`
+            : nothing}
           <div class="doc-measure">
             ${banners}
             <escurel-skill-page
@@ -1936,8 +1989,43 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   </button>
                 `
               : nothing}
+            ${this.isPageDeletable(view)
+              ? html`<button
+                  type="button"
+                  class="btn-delete"
+                  data-action="delete-page"
+                  ?disabled=${this.deleting}
+                  @click=${() => {
+                    this.confirmDeletePageId =
+                      this.confirmDeletePageId === view.pageId ? undefined : view.pageId;
+                  }}
+                >
+                  Delete
+                </button>`
+              : nothing}
           </div>
         </div>
+        ${this.confirmDeletePageId === view.pageId
+          ? html`<div class="confirm-wrap">
+              ${confirmRow(
+                {
+                  message: `Delete "${this.resolvePageTitle(view.pageId, this.activePageModel?.title)}"?`,
+                  button: 'Delete',
+                  detail: 'Removes this record from Explore and search (archived in history).',
+                },
+                () =>
+                  void this.executeDeletePage(
+                    view.pageId,
+                    this.resolvePageTitle(view.pageId, this.activePageModel?.title),
+                    'page',
+                    this.activePage?.page?.skill,
+                  ),
+                () => {
+                  this.confirmDeletePageId = undefined;
+                },
+              )}
+            </div>`
+          : nothing}
         ${banners}
         ${this.rawMode
           ? html`
@@ -1966,6 +2054,68 @@ export class EscurelKnowledgeExplorer extends LitElement {
             `}
       </main>
     `;
+  }
+
+  private isPageDeletable(view: ActiveView): boolean {
+    if (!this.canDeletePage || !this.transport?.deletePage) return false;
+    if (view.kind === 'skill') {
+      const skill = this.skills.find((s) => s.id === view.skillId);
+      return Boolean(skill && skill.layer === 'overlay' && !isSystemSkillId(skill.id));
+    }
+    if (view.kind === 'page' && this.activePage) {
+      const skillId = this.activePage.page?.skill ?? '';
+      if (isSystemSkillId(skillId)) return false;
+      const skill = this.skills.find((s) => s.id === skillId);
+      const layer = String(this.activePage.frontmatter?.layer ?? skill?.layer ?? 'overlay');
+      if (layer.startsWith('base@')) return false;
+      const backendKind = skill?.backend?.kind;
+      if (backendKind === 'sql_view' || backendKind === 'openapi' || backendKind === 'mcp') {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private async executeDeletePage(
+    pageId: string,
+    title: string,
+    kind: 'page' | 'skill',
+    parentSkillId?: string,
+  ): Promise<void> {
+    if (!this.transport?.deletePage || this.deleting) return;
+    this.deleting = true;
+    this.errorMessage = '';
+    this.statusMessage = '';
+    try {
+      const res = (await this.transport.deletePage(pageId)) as {
+        ok?: boolean;
+        issues?: Array<{ message?: string }>;
+      };
+      if (res?.ok === false) {
+        const msg =
+          res.issues
+            ?.map((i) => i.message)
+            .filter(Boolean)
+            .join('; ') || `Could not delete ${title}.`;
+        this.errorMessage = msg;
+        this.confirmDeletePageId = undefined;
+        return;
+      }
+      this.confirmDeletePageId = undefined;
+      if (kind === 'page' && parentSkillId) {
+        this.openSkill(parentSkillId);
+      } else {
+        this.navigate({ kind: 'home' });
+      }
+      this.statusMessage = `Deleted: ${title}`;
+      await this.bootstrap({ preserveView: true });
+    } catch (err) {
+      this.errorMessage = errorText(err);
+      this.confirmDeletePageId = undefined;
+    } finally {
+      this.deleting = false;
+    }
   }
 
   private renderContextRail() {

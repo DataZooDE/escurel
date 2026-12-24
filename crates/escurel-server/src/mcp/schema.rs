@@ -1325,6 +1325,22 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             }),
         ),
         tool_entry(
+            "dismiss_event",
+            Execution::Orchestration,
+            Scope::Agent,
+            Touches::shared(Surface::Events),
+            "Dismiss a single non-system inbox event without assigning it to a \
+                 record. Idempotent if already dismissed; refuses system events \
+                 and events already assigned (`processed`).",
+            json!({
+                "type": "object",
+                "required": ["event_id"],
+                "properties": {
+                    "event_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool_entry(
             "open_session",
             Execution::Orchestration,
             Scope::Agent,
@@ -2356,7 +2372,8 @@ fn group_of(name: &str, scope: Scope) -> &'static str {
             "[SESSION]"
         }
         "update_page" | "delete_page" | "move_page" | "append_message" | "capture_event"
-        | "assign_event" | "write_instance" | "create_draft" | "ingest_upload" => "[WRITE]",
+        | "assign_event" | "dismiss_event" | "write_instance" | "create_draft"
+        | "ingest_upload" => "[WRITE]",
         _ => "[READ]",
     }
 }
@@ -2419,6 +2436,7 @@ fn annotations_of(name: &str) -> Value {
         && matches!(
             name,
             "delete_page"
+                | "dismiss_event"
                 | "purge_page"
                 | "store_detach"
                 | "store_take_over"
@@ -2886,6 +2904,10 @@ fn output_schema_for(name: &str) -> Option<Value> {
         })),
         "capture_event" | "assign_event" => obj(json!({
             "event_id": { "type": "string" }
+        })),
+        "dismiss_event" => obj(json!({
+            "event_id": { "type": "string" },
+            "status": { "type": "string" }
         })),
         "claim_event" | "renew_claim" => obj(json!({
             "event_id": { "type": "string" },

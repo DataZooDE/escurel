@@ -947,6 +947,7 @@ fn dimension_for(method: &str, params: &Value) -> Option<Dimension> {
         | "claim_event"
         | "renew_claim"
         | "assign_event"
+        | "dismiss_event"
         | "create_draft"
         | "promote_draft"
         | "discard_draft"
@@ -2010,6 +2011,25 @@ async fn dispatch_tools_call(
                 tracing::warn!(event_id = %id, error = %e, "assign_event: claim not released");
             }
             Ok(assigned)
+        }
+        "dismiss_event" => {
+            let event_id = params.arguments["event_id"].as_str().map(str::to_owned);
+            let dismissed = tool_dismiss_event(
+                indexer,
+                caller,
+                state.event_acl,
+                &state.assigned_tx,
+                params.arguments,
+            )
+            .await?;
+            if let Some(id) = event_id
+                && let Err(e) = state
+                    .event_claims
+                    .release(&id, crate::event_claims::now_ms())
+            {
+                tracing::warn!(event_id = %id, error = %e, "dismiss_event: claim not released");
+            }
+            Ok(dismissed)
         }
         // Admin-gated ops tools (mirror the documented MCP admin
         // surface; delegate to the same logic as EscurelAdmin gRPC).

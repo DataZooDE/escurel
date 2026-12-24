@@ -438,6 +438,38 @@ impl Indexer {
         )))
     }
 
+    /// Guard for `delete_page` (soft-delete/archive): allows removing uploaded
+    /// `document` instances while keeping `sql_view`/`openapi`/`mcp` projections
+    /// protected. `update_page` and `move_page` continue using
+    /// [`Self::backend_read_only_rejection`].
+    pub async fn backend_delete_rejection(
+        &self,
+        page_id: &str,
+        content: &str,
+    ) -> Result<Option<String>, IndexerError> {
+        let Ok(parsed) = parse(content) else {
+            return Ok(None);
+        };
+        if parsed.frontmatter.page_kind != PageKind::Instance {
+            return Ok(None);
+        }
+        let skill = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(escurel_md::YamlValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if skill.is_empty() {
+            return Ok(None);
+        }
+        let binding = self.skill_backend(&skill).await?;
+        if binding.kind == BackendKind::Document {
+            return Ok(None);
+        }
+        self.backend_read_only_rejection(page_id, content).await
+    }
+
     /// The stored page's `layer` frontmatter, or `None` when the page does
     /// not exist or declares no layer (⇒ `overlay`, the default — every
     /// pre-layer page).
