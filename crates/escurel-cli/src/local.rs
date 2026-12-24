@@ -829,6 +829,7 @@ fn runner_plist_path(data_dir: &Path) -> PathBuf {
     data_dir.join(format!("{RUNNER_LAUNCHD_LABEL}.plist"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn escape_xml(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -837,6 +838,7 @@ fn escape_xml(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(any(unix, test))]
 fn enriched_runner_path_for(current: Option<&str>, home: Option<&str>, is_macos: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(cur) = current {
@@ -873,6 +875,7 @@ fn enriched_runner_path() -> String {
     enriched_runner_path_for(cur.as_deref(), home.as_deref(), cfg!(target_os = "macos"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn render_runner_launchd_plist(
     label: &str,
     runner_bin: &Path,
@@ -921,6 +924,7 @@ fn render_runner_launchd_plist(
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_launchctl_service_pid(stdout: &str) -> Option<u32> {
     for line in stdout.lines() {
         let trimmed = line.trim();

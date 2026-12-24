@@ -609,7 +609,30 @@ async fn notify_desktop_cmd(title: String, body: String) -> Result<(), String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = (&clean_title, &clean_body);
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Pass title/body strictly via environment variables and XML-escape in PowerShell
+            // to prevent command or XML injection.
+            let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$t = [System.Security.SecurityElement]::Escape($env:ESCUREL_NOTIFY_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:ESCUREL_NOTIFY_BODY)
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Escurel Desktop').Show($toast)
+"#;
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("ESCUREL_NOTIFY_TITLE", &clean_title)
+                .env("ESCUREL_NOTIFY_BODY", &clean_body)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     })
     .await;
@@ -1316,4 +1339,21 @@ fn main() {
             eprintln!("escurel-desktop: failed to start Tauri runtime: {err}");
             std::process::exit(1);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_notification_text;
+
+    #[test]
+    fn sanitize_notification_text_strips_controls_collapses_spaces_and_caps() {
+        assert_eq!(
+            sanitize_notification_text("  Run\r\nfailed:\t  claude\u{0007}login  ", 120),
+            "Run failed: claude login"
+        );
+        assert_eq!(
+            sanitize_notification_text("abcdefghij", 5),
+            "abcde"
+        );
+    }
 }
