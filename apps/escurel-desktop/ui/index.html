@@ -218,6 +218,25 @@
         </div>
 
         <div class="sidebar-scroll">
+          <div id="sidebar-knowledge-bases-section" class="sidebar-section sidebar-kb-switcher">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Knowledge Bases</span>
+              <button
+                type="button"
+                id="sidebar-add-ws-btn"
+                class="icon-btn icon-btn-xs"
+                title="Add knowledge base"
+                aria-label="Add knowledge base"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+              </button>
+            </div>
+            <div id="sidebar-workspaces-list" class="ws-list"></div>
+          </div>
+
           <div class="sidebar-section sidebar-pin-home">
             <nav class="nav-list" aria-label="Home">
               <button type="button" id="nav-overview" class="nav-item active" data-view="overview" title="Overview (Ctrl/Cmd+1)">
@@ -324,25 +343,6 @@
                 <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
               </button>
             </nav>
-          </div>
-
-          <div class="sidebar-section">
-            <div class="sidebar-section-header">
-              <span class="sidebar-section-label">Knowledge Bases</span>
-              <button
-                type="button"
-                id="sidebar-add-ws-btn"
-                class="icon-btn icon-btn-xs"
-                title="Add knowledge base"
-                aria-label="Add knowledge base"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 5v14" />
-                  <path d="M5 12h14" />
-                </svg>
-              </button>
-            </div>
-            <div id="sidebar-workspaces-list" class="ws-list"></div>
           </div>
         </div>
 

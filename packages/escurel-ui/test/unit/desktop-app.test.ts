@@ -280,6 +280,9 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(await page.locator('#sidebar-status-strip').count()).toBe(0);
     expect(await page.locator('#sidebar-workbench-section #nav-explore').count()).toBe(1);
     expect(await page.locator('.sidebar-section-label', { hasText: 'Knowledge Bases' }).count()).toBe(1);
+    expect(
+      await page.locator('.sidebar-scroll > .sidebar-section').first().getAttribute('id'),
+    ).toBe('sidebar-knowledge-bases-section');
     await page.locator('#status-badge').click();
     const bases = page.locator('#view-body .path-base');
     await bases.first().waitFor();

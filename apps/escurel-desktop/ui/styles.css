@@ -342,6 +342,12 @@ code {
   margin-bottom: 18px;
 }
 
+.sidebar-kb-switcher {
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
 .sidebar-section-header {
   display: flex;
   align-items: center;
