@@ -907,6 +907,16 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   }
 
+  private emitCountsChanged(): void {
+    this.dispatchEvent(
+      new CustomEvent<{ drafts: number }>('escurel-counts-changed', {
+        detail: { drafts: this.drafts.length },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
   async bootstrap(options: { preserveView?: boolean } = {}): Promise<void> {
     const t = this.transport;
     if (!t) return;
@@ -950,6 +960,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.failedSkills = failed;
       this.drafts = drafts;
       this.draftsFailed = draftsFailed;
+      if (this.canListDrafts && !draftsFailed) {
+        this.emitCountsChanged();
+      }
 
       this.loaded = true;
 
@@ -1203,6 +1216,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       if ((res as { ok?: boolean } | undefined)?.ok === false)
         throw new Error(`The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`);
       this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
+      this.emitCountsChanged();
       if (gen === this.loadGeneration) this.navigate({ kind: 'home' });
       this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
       await this.bootstrap({ preserveView: true });

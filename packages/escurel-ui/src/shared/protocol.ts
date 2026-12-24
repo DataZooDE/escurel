@@ -531,6 +531,7 @@ export interface RunView {
   attempts: RunAttempt[];
   maxAttempts?: number;
   plan: PlanStep[];
+  planNote?: string;
   summary?: string;
   /** Why a failed run failed, in full: the reason the runner gave, else the last attempt's error. */
   failure?: string;

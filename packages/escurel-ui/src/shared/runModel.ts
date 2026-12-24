@@ -31,7 +31,7 @@ function stringValue(value: unknown): string | undefined {
 
 /** Free text that may legitimately span lines (an error, a summary). */
 function blockValue(value: unknown): string | undefined {
-  return typeof value === 'string' ? cleanBlock(value, 2000) : undefined;
+  return typeof value === 'string' ? cleanBlock(value, 8000) : undefined;
 }
 
 function numberValue(value: unknown): number | undefined {
@@ -107,6 +107,7 @@ function runnerHarness(events: Event[]): string | undefined {
  */
 export function buildRunView(runNode: LineageNode | undefined, runEvents: Event[]): RunView {
   let progressPlan: PlanStep[] | undefined;
+  let progressNote: string | undefined;
   let progressTime = Number.NEGATIVE_INFINITY;
   let progressPosition = -1;
   let finished: Body = {};
@@ -145,9 +146,11 @@ export function buildRunView(runNode: LineageNode | undefined, runEvents: Event[
       }
     } else if (event.title === 'run-progress') {
       const plan = planSteps(body.plan);
+      const note = blockValue(body.note);
       const time = parseGatewayTime(event.at)?.getTime() ?? Number.NEGATIVE_INFINITY;
-      if (plan && (time > progressTime || (time === progressTime && position > progressPosition))) {
-        progressPlan = plan;
+      if ((plan || note) && (time > progressTime || (time === progressTime && position > progressPosition))) {
+        if (plan) progressPlan = plan;
+        if (note !== undefined) progressNote = note;
         progressTime = time;
         progressPosition = position;
       }
@@ -212,6 +215,7 @@ export function buildRunView(runNode: LineageNode | undefined, runEvents: Event[
     attempts,
     maxAttempts: numberValue(runNode?.max_attempts) ?? numberValue(finished.max_attempts),
     plan: planSteps(finished.plan) ?? progressPlan ?? planSteps(runNode?.plan) ?? [],
+    ...(progressNote ? { planNote: progressNote } : {}),
     summary: blockValue(runNode?.summary) ?? blockValue(finished.summary),
     ...(failure ? { failure } : {}),
     toolCallCount: numberValue(runNode?.tool_calls) ?? numberValue(finished.tool_calls),

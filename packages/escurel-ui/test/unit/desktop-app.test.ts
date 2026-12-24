@@ -537,4 +537,45 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       .poll(() => page.evaluate(() => (window as any).__rtCount as number))
       .toBeGreaterThan(beforeRefresh);
   });
+
+  it('updates Explore and Inbox todo badges on escurel-counts-changed and on refresh', async () => {
+    await open({
+      on: `(cmd, args) => {
+        const w = window;
+        if (w.__drafts === undefined) {
+          w.__drafts = [{ draft_id: 'd1' }, { draft_id: 'd2' }];
+          w.__inbox = [{ event_id: 'e1', label_skill: 'document' }, { event_id: 'e2', label_skill: 'document' }, { event_id: 'e3', label_skill: 'document' }];
+        }
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: w.__drafts } };
+          if (name === 'list_inbox') return { structuredContent: { events: w.__inbox, has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('3');
+
+    await nav('explore');
+    await page.waitForSelector('#explore-mount > *');
+    await emit('#explore-mount', 'escurel-counts-changed', { drafts: 1 });
+    expect(await page.locator('#nav-explore-badge').textContent()).toBe('1');
+
+    await nav('inbox');
+    await page.waitForSelector('#inbox-mount > *');
+    await emit('#inbox-mount', 'escurel-counts-changed', { inbox: 2 });
+    expect(await page.locator('#nav-inbox-badge').textContent()).toBe('2');
+
+    await page.evaluate(() => {
+      (window as any).__drafts = [];
+      (window as any).__inbox = [];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    await expect.poll(() => page.locator('#nav-inbox-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+  });
 });

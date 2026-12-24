@@ -1364,6 +1364,16 @@ export class EscurelInboxPanel extends LitElement {
     };
   }
 
+  private emitCountsChanged(): void {
+    this.dispatchEvent(
+      new CustomEvent<{ inbox: number }>('escurel-counts-changed', {
+        detail: { inbox: this.visibleInboxEvents.length },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
   private async loadInbox(append: boolean): Promise<void> {
     if (!this.transport?.listInbox) return;
     let diagnostics = append ? this.diagnostics : undefined;
@@ -1382,6 +1392,7 @@ export class EscurelInboxPanel extends LitElement {
       return res;
     });
     this.diagnostics = diagnostics;
+    this.emitCountsChanged();
   }
 
   private async loadEventLog(append: boolean): Promise<void> {

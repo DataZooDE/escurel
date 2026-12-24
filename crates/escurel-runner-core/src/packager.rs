@@ -181,8 +181,20 @@ pub fn plan_tools() -> Vec<&'static str> {
 pub const PLAN_PARAGRAPH: &str = "\n\n## Plan only\n\n\
     This is a PLANNING run. Do not write anything: no page, no draft, no message. \
     Read what you need, then call `report_progress` ONCE with the whole plan you \
-    would follow — every step with status `pending` — and stop. A human reviews \
-    the plan and may start a run that executes it.";
+    would follow — 3 to 8 concrete steps, each with status `pending`, plus a concise \
+    Markdown `note` summarizing the recommendation and risks — and stop. \
+    Format your final response as scannable Markdown (no raw JSON dumps) using:\n\
+    - `### Recommendation`\n\
+    - `### Proposed Steps` (numbered list)\n\
+    - `### Risks & Open Questions` (bullets)\n\
+    Reference existing records with `[[skill::slug]]` wikilinks. \
+    A human reviews the plan and may start a run that executes it.";
+
+/// Appended to instructions for non-plan runs so run summaries stay scannable.
+pub const SUMMARY_PROTOCOL: &str = "\n\n## Final response format\n\n\
+    Conclude with a concise, scannable Markdown summary (no raw JSON dumps): \
+    `### Outcome`, a short bulleted list of changes with `[[skill::slug]]` links \
+    to referenced or updated records, and `### Follow-ups` if anything needs human review.";
 
 pub const PROGRESS_PARAGRAPH: &str = "\n\n## Report your plan\n\n\
 Before you act, call `report_progress` with your whole plan as a list of \
@@ -965,6 +977,8 @@ pub async fn package_captured(
     );
     if plan_mode {
         instructions.push_str(PLAN_PARAGRAPH);
+    } else {
+        instructions.push_str(SUMMARY_PROTOCOL);
     }
     // An approval (P2-5b): the plan a human approved rides at the top of the
     // input, so the harness executes what was reviewed rather than

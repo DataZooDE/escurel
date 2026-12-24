@@ -160,4 +160,38 @@ describe('<escurel-runs-panel> controls (UI-12)', () => {
     await settle(el);
     expect(Boolean(el.shadowRoot!.querySelector('escurel-run-detail'))).to.equal(true);
   });
+
+  it('renders plan summary and plan note as rich Markdown with clickable wikilinks', async () => {
+    const { el, detailRoot } = await mount();
+    const detail = el.shadowRoot!.querySelector('escurel-run-detail') as HTMLElement & { view: any };
+    detail.view = {
+      ...detail.view,
+      status: 'planned',
+      plan: [{ step: 'Check supplier record', status: 'pending' }],
+      planNote: '**Risk:** safety stock increases by €12.4k',
+      summary: '### Recommendation\n\n1. **Castings (SUP-04)** — update `lead_time` on [[supplier::SUP-04]]',
+    };
+    await settle(el);
+    const root = detailRoot();
+    const summaryCard = root.querySelector('.summary-card')!;
+    expect(summaryCard, 'summary should render in .summary-card').to.exist;
+    expect(summaryCard.querySelector('h3')?.textContent).to.equal('Recommendation');
+    expect(summaryCard.querySelector('strong')?.textContent).to.equal('Castings (SUP-04)');
+    expect(summaryCard.querySelector('code')?.textContent).to.equal('lead_time');
+    expect(summaryCard.querySelector('ol li')).to.exist;
+    expect(summaryCard.textContent).to.not.include('###');
+    expect(summaryCard.textContent).to.not.include('**');
+
+    const planNote = root.querySelector('.plan-note')!;
+    expect(planNote, 'planNote should render under Plan').to.exist;
+    expect(planNote.querySelector('strong')?.textContent).to.equal('Risk:');
+
+    let clickedLink = '';
+    el.addEventListener('escurel-wikilink', (e) => {
+      e.preventDefault();
+      clickedLink = (e as CustomEvent<string>).detail;
+    });
+    summaryCard.querySelector<HTMLButtonElement>('button.wikilink')!.click();
+    expect(clickedLink).to.equal('[[supplier::SUP-04]]');
+  });
 });

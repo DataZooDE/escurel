@@ -1496,6 +1496,19 @@
       "escurel-view-skill": (detail) => openInExplore("openSkill", detail?.skill || ""),
       "escurel-show-runs": handleShowRuns,
       "escurel-start-runner": handleStartRunnerEvent,
+      "escurel-counts-changed": (detail) => {
+        if (!detail || typeof detail !== "object") return;
+        const prev = state.liveCounts || { skills: null, drafts: 0, inbox: 0 };
+        state.liveCounts = {
+          skills: prev.skills,
+          drafts: typeof detail.drafts === "number" ? detail.drafts : prev.drafts,
+          inbox: typeof detail.inbox === "number" ? detail.inbox : prev.inbox,
+        };
+        if (state.snapshot) {
+          renderSidebar(state.snapshot);
+          if (state.activeView === "overview") renderOverviewView(state.snapshot);
+        }
+      },
     };
     for (const [type, handle] of Object.entries(handlers)) {
       el.addEventListener(type, (e) => {
@@ -1509,6 +1522,7 @@
   function refreshMountedWorkbenchPanels() {
     if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
       void probeOnlineRuntimesForLocal(state.snapshot);
+      void probeLiveCounts(state.snapshot, { force: true });
     }
     const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
     if (inboxEl && typeof inboxEl.refresh === "function") {
@@ -1539,6 +1553,7 @@
   function refreshActiveLiveViews() {
     if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
       void probeOnlineRuntimesForLocal(state.snapshot);
+      void probeLiveCounts(state.snapshot, { force: true });
     }
     if (state.activeView === "inbox") {
       const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
@@ -1701,6 +1716,9 @@
       render();
       if (runnerChanged) {
         refreshMountedWorkbenchPanels();
+      }
+      if (state.snapshot?.status?.state === "running") {
+        void probeLiveCounts(state.snapshot, { force: true });
       }
       void probeCapabilitiesIfNeeded(state.snapshot);
     } catch (err) {
@@ -2341,11 +2359,11 @@
     return raw;
   }
 
-  async function probeLiveCounts(snap) {
+  async function probeLiveCounts(snap, { force = false } = {}) {
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
-    if (state.liveCountsProbing || state.liveCountsKey === key) return;
+    if (state.liveCountsProbing || (!force && state.liveCountsKey === key)) return;
     state.liveCountsProbing = true;
     try {
       const call = (name, args = {}) =>
@@ -2364,7 +2382,10 @@
       const allSkills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : Array.isArray(skillsRes) ? skillsRes : [];
       const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
       const draftList = Array.isArray(draftsRes?.drafts) ? draftsRes.drafts : Array.isArray(draftsRes) ? draftsRes : [];
-      const inboxList = Array.isArray(inboxRes?.events) ? inboxRes.events : Array.isArray(inboxRes) ? inboxRes : [];
+      const rawInboxList = Array.isArray(inboxRes?.events) ? inboxRes.events : Array.isArray(inboxRes) ? inboxRes : [];
+      const inboxList = rawInboxList.filter(
+        (ev) => ev?.label_skill !== "escurel:triage-helper" && ev?.source !== "triage-helper"
+      );
       const docsList = Array.isArray(docsRes?.instances) ? docsRes.instances : [];
       state.liveCounts = {
         skills: userSkills.length || null,

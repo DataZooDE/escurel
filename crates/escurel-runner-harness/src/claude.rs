@@ -136,16 +136,19 @@ impl ClaudeHarness {
             "--output-format".to_owned(),
             "stream-json".to_owned(),
             "--verbose".to_owned(),
-            // Unattended runner: no interactive permission prompts — or, for
-            // a planning run (workbench backend P2-5b), claude's own plan
-            // mode, which reads and plans but never writes.
+            // Unattended runner: no interactive permission prompts.
+            // In plan mode, disable all built-in local tools (`--tools ""`) so
+            // Claude can only invoke the read-only MCP `plan_tools()` plus
+            // `report_progress`. Do NOT pass `--permission-mode plan` because
+            // Claude Code's built-in plan mode blocks non-readOnlyHint MCP
+            // callbacks such as `report_progress`.
             "--permission-mode".to_owned(),
-            if task.plan_mode {
-                "plan".to_owned()
-            } else {
-                "bypassPermissions".to_owned()
-            },
+            "bypassPermissions".to_owned(),
         ];
+        if task.plan_mode {
+            args.push("--tools".to_owned());
+            args.push(String::new());
+        }
         // `--allowedTools` takes a space/comma-separated list; pass each id as
         // its own token so tool names never need escaping.
         args.push("--allowedTools".to_owned());
@@ -597,6 +600,40 @@ mod tests {
     fn model_is_omitted_when_unset() {
         let args = ClaudeHarness::new("claude").build_args(&task(), "/tmp/mcp.json");
         assert!(!args.iter().any(|a| a == "--model"));
+    }
+
+    #[test]
+    fn plan_mode_disables_builtin_tools_and_allows_report_progress() {
+        let mut t = task();
+        t.plan_mode = true;
+        t.allowed_tools = escurel_runner_core::plan_tools()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let args = ClaudeHarness::new("claude").build_args(&t, "/tmp/mcp.json");
+        let tools_idx = args
+            .iter()
+            .position(|a| a == "--tools")
+            .expect("--tools present in plan mode");
+        assert_eq!(args[tools_idx + 1], "");
+        let pm = args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("--permission-mode present");
+        assert_eq!(
+            args[pm + 1],
+            "bypassPermissions",
+            "Claude plan mode blocks report_progress MCP callbacks"
+        );
+        assert!(args.iter().any(|a| a == "mcp__escurel__report_progress"));
+        for forbidden in [
+            "mcp__escurel__update_page",
+            "mcp__escurel__create_draft",
+            "mcp__escurel__assign_event",
+            "mcp__escurel__delete_page",
+        ] {
+            assert!(!args.iter().any(|a| a == forbidden), "unexpected {forbidden}");
+        }
     }
 
     #[test]

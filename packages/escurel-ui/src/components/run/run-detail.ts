@@ -27,6 +27,7 @@ import { formatClock, formatDateTime, formatDuration } from '../../shared/time';
 import { theme } from '../../theme/theme.css';
 import { confirmRow, confirmStyles } from '../shared/confirm';
 import { confirmationFor } from '../../shared/controlWording';
+import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
 
 const glyphs = { completed: '✓', in_progress: '◐', pending: '○', blocked: '!', unfinished: '◌' };
 
@@ -55,6 +56,7 @@ export class EscurelRunDetail extends LitElement {
   static styles = [
     theme,
     confirmStyles,
+    markdownStyles,
     css`
       :host {
         padding: 12px 20px 40px;
@@ -299,35 +301,77 @@ export class EscurelRunDetail extends LitElement {
       .attempt-error {
         margin-top: 4px;
       }
+      .plan-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
       .plan-step {
         display: flex;
         align-items: baseline;
         gap: 8px;
+        padding: 7px 10px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 6px;
+        background: var(--vscode-editorWidget-background, rgba(15, 23, 42, 0.02));
       }
       .plan-step.blocked {
         color: var(--vscode-editorWarning-foreground);
+        border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground) 45%, var(--escurel-border));
         font-weight: 600;
       }
       .plan-step .glyph {
         width: 1.2em;
         text-align: center;
+        flex-shrink: 0;
+      }
+      .plan-step .step-text {
+        flex: 1;
+        min-width: 0;
       }
       .plan-step .step-status {
+        font-size: 0.8em;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
         color: var(--escurel-muted);
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .plan-step.blocked .step-status {
         color: inherit;
+        border-color: currentColor;
       }
       .plan-step.unfinished {
         color: var(--escurel-muted);
+      }
+      .plan-note {
+        margin-top: 10px;
+        padding: 10px 14px;
+        border-left: 3px solid var(--vscode-button-background, #0B4F4A);
+        border-radius: 0 6px 6px 0;
+        background: color-mix(in srgb, var(--vscode-button-background, #0B4F4A) 5%, transparent);
+        line-height: 1.5;
       }
       .run-id {
         color: var(--escurel-muted);
         font-size: 0.8em;
         font-weight: normal;
       }
-      .summary {
-        white-space: pre-wrap;
+      .summary-card {
+        padding: 14px 18px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-editorWidget-background, #FFFFFF);
+        line-height: 1.55;
+      }
+      .summary-card > :first-child,
+      .plan-note > :first-child {
+        margin-top: 0;
+      }
+      .summary-card > :last-child,
+      .plan-note > :last-child {
+        margin-bottom: 0;
       }
       .failure-banner {
         margin: 8px 0 0;
@@ -993,47 +1037,39 @@ export class EscurelRunDetail extends LitElement {
 
   private detailsPanel(run: RunView): TemplateResult {
     return html`<div role="tabpanel" id="panel-details" aria-labelledby="tab-details">
-      <section aria-label="Attempts">
-        <h2>Attempts</h2>
-        ${
-          run.attempts.length
-            ? run.attempts.map(
-                (attempt) => html`
-                  <div class="attempt">
-                    <div class="attempt-line">
-                      <strong>#${attempt.n}</strong
-                      ><span
-                        >${formatDateTime(attempt.startedAt) || '—'} →
-                        ${formatDateTime(attempt.endedAt) || '—'}</span
-                      ><span>· ${formatDuration(attempt.startedAt, attempt.endedAt) || '—'}</span
-                      ><span>· ${attempt.outcome}</span>
-                    </div>
-                    ${attempt.error ? html`<div class="attempt-error">${attempt.error}</div>` : nothing}
-                  </div>
-                `,
-              )
-            : html`<p class="muted">${emptyAttempts(run.status)}</p>`
-        }
-      </section>
-      ${this.injectionsSection(run)}
+      ${
+        run.summary
+          ? html`<section aria-label="Summary">
+              <h2>${run.status === 'planned' ? 'Plan Summary' : 'Summary'}</h2>
+              <div class="md summary-card">${renderMarkdown(run.summary)}</div>
+            </section>`
+          : nothing
+      }
       <section aria-label="Plan">
         <h2>Plan</h2>
         ${
           run.plan.length
-            ? run.plan.map((step) => {
-                // A finished run is not still doing a step.
-                const shown = displayStepStatus(step.status, run.status);
-                return html`
-                  <div class="plan-step ${shown}">
-                    <span class="glyph" aria-hidden="true">${glyphs[shown]}</span
-                    ><span>${step.step}</span
-                    ><span class="step-status"
-                      >${shown === 'unfinished' ? 'not finished' : shown.replace('_', ' ')}</span
-                    >
-                  </div>
-                `;
-              })
+            ? html`<div class="plan-list">
+                ${run.plan.map((step) => {
+                  // A finished run is not still doing a step.
+                  const shown = displayStepStatus(step.status, run.status);
+                  return html`
+                    <div class="plan-step ${shown}">
+                      <span class="glyph" aria-hidden="true">${glyphs[shown]}</span
+                      ><span class="step-text">${step.step}</span
+                      ><span class="step-status"
+                        >${shown === 'unfinished' ? 'not finished' : shown.replace('_', ' ')}</span
+                      >
+                    </div>
+                  `;
+                })}
+              </div>`
             : html`<p class="muted">${emptyPlan(run.status)}</p>`
+        }
+        ${
+          run.planNote
+            ? html`<div class="md plan-note">${renderMarkdown(run.planNote)}</div>`
+            : nothing
         }
       </section>
       <section aria-label="What the agent did">
@@ -1096,14 +1132,29 @@ export class EscurelRunDetail extends LitElement {
         }
         ${typeof run.nextAfter === 'number' ? html`<button class="load-more" ?disabled=${this.loadingMore} @click=${() => this.loadMore(run.nextAfter!)}>Load more</button>` : nothing}
       </section>
-      ${
-        run.summary
-          ? html`<section>
-              <h2>Summary</h2>
-              <div class="summary">${run.summary}</div>
-            </section>`
-          : nothing
-      }
+      ${this.injectionsSection(run)}
+      <section aria-label="Attempts">
+        <h2>Attempts</h2>
+        ${
+          run.attempts.length
+            ? run.attempts.map(
+                (attempt) => html`
+                  <div class="attempt">
+                    <div class="attempt-line">
+                      <strong>#${attempt.n}</strong
+                      ><span
+                        >${formatDateTime(attempt.startedAt) || '—'} →
+                        ${formatDateTime(attempt.endedAt) || '—'}</span
+                      ><span>· ${formatDuration(attempt.startedAt, attempt.endedAt) || '—'}</span
+                      ><span>· ${attempt.outcome}</span>
+                    </div>
+                    ${attempt.error ? html`<div class="attempt-error">${attempt.error}</div>` : nothing}
+                  </div>
+                `,
+              )
+            : html`<p class="muted">${emptyAttempts(run.status)}</p>`
+        }
+      </section>
     </div>`;
   }
 }

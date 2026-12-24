@@ -70,7 +70,7 @@ describe('untrusted text is cleaned where it enters the models', () => {
         target_page_id: EVIL,
       }),
     ]);
-    expectClean(view, 5000);
+    expectClean(view, 8000);
     const merged = mergeToolCallPage(view, {
       calls: [
         {
