@@ -121,8 +121,7 @@ async fn dismiss_event_removes_from_inbox_is_idempotent_and_refuses_system() {
         let url = p.mcp_url();
         let token = token.clone();
         async move {
-            let resp = http
-                .post(url)
+            http.post(url)
                 .bearer_auth(token)
                 .header("Accept", "application/json, text/event-stream")
                 .json(&serde_json::json!({
@@ -136,8 +135,7 @@ async fn dismiss_event_removes_from_inbox_is_idempotent_and_refuses_system() {
                 .expect("send mcp")
                 .json::<serde_json::Value>()
                 .await
-                .expect("parse mcp json");
-            resp
+                .expect("parse mcp json")
         }
     };
 

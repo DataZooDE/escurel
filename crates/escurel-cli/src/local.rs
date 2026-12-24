@@ -929,7 +929,7 @@ fn parse_launchctl_service_pid(stdout: &str) -> Option<u32> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("pid =") {
-            let digits = rest.trim().split_whitespace().next()?;
+            let digits = rest.split_whitespace().next()?;
             if let Ok(pid) = digits.parse::<u32>()
                 && pid > 0
             {
