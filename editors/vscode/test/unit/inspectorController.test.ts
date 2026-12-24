@@ -83,4 +83,33 @@ describe('InspectorController transport dispatcher', () => {
     }
     expect(client.callTool).toHaveBeenCalledTimes(3);
   });
+
+  it('rejects update_page by default but allows it when passed in extraAllowed for Inbox Create & Assign', async () => {
+    const client = {
+      listTools: vi.fn(async () => []),
+      callTool: vi.fn(async () => ({ ok: true })),
+    };
+    const denied = await dispatchInspectorRequest(client, {
+      type: 'escurel-transport-request',
+      requestId: 'u1',
+      method: 'update_page',
+      params: { page_id: 'markdown/instances/note/x.md', content: '# X', base_sha256: '' },
+    });
+    expect(denied?.error?.code).toBe(-32601);
+    expect(client.callTool).not.toHaveBeenCalled();
+
+    const allowed = await dispatchInspectorRequest(
+      client,
+      {
+        type: 'escurel-transport-request',
+        requestId: 'u2',
+        method: 'update_page',
+        params: { page_id: 'markdown/instances/note/x.md', content: '# X', base_sha256: '' },
+      },
+      new Set(['update_page']),
+    );
+    expect(allowed?.error).toBeUndefined();
+    expect(allowed?.result).toEqual({ ok: true });
+    expect(client.callTool).toHaveBeenCalledTimes(1);
+  });
 });

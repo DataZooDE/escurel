@@ -100,6 +100,8 @@ for (const app of mcpApps) {
 <style>
 ${nidorelLightCss}
 html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
+#app { height: 100%; min-height: 540px; display: flex; flex-direction: column; }
+#app > * { flex: 1; min-height: 0; }
 </style>
 </head>
 <body>

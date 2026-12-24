@@ -49,13 +49,15 @@
   --vscode-widget-shadow: rgba(15, 23, 42, 0.08);
 }
 html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
+#app { height: 100%; min-height: 540px; display: flex; flex-direction: column; }
+#app > * { flex: 1; min-height: 0; }
 </style>
 </head>
 <body>
 <div id="app"></div>
-<script>"use strict";(()=>{var st=Object.defineProperty;var rt=Object.getOwnPropertyDescriptor;var h=(s,e,t,n)=>{for(var r=n>1?void 0:n?rt(e,t):e,o=s.length-1,i;o>=0;o--)(i=s[o])&&(r=(n?i(e,t,r):i(r))||r);return n&&r&&st(e,t,r),r};var H=globalThis,z=H.ShadowRoot&&(H.ShadyCSS===void 0||H.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,ee=Symbol(),be=new WeakMap,P=class{constructor(e,t,n){if(this._$cssResult$=!0,n!==ee)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=e,this.t=t}get styleSheet(){let e=this.o,t=this.t;if(z&&e===void 0){let n=t!==void 0&&t.length===1;n&&(e=be.get(t)),e===void 0&&((this.o=e=new CSSStyleSheet).replaceSync(this.cssText),n&&be.set(t,e))}return e}toString(){return this.cssText}},ve=s=>new P(typeof s=="string"?s:s+"",void 0,ee),w=(s,...e)=>{let t=s.length===1?s[0]:e.reduce((n,r,o)=>n+(i=>{if(i._$cssResult$===!0)return i.cssText;if(typeof i=="number")return i;throw Error("Value passed to 'css' function must be a 'css' function result: "+i+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(r)+s[o+1],s[0]);return new P(t,s,ee)},ye=(s,e)=>{if(z)s.adoptedStyleSheets=e.map(t=>t instanceof CSSStyleSheet?t:t.styleSheet);else for(let t of e){let n=document.createElement("style"),r=H.litNonce;r!==void 0&&n.setAttribute("nonce",r),n.textContent=t.cssText,s.appendChild(n)}},te=z?s=>s:s=>s instanceof CSSStyleSheet?(e=>{let t="";for(let n of e.cssRules)t+=n.cssText;return ve(t)})(s):s;var{is:ot,defineProperty:it,getOwnPropertyDescriptor:at,getOwnPropertyNames:lt,getOwnPropertySymbols:dt,getPrototypeOf:ut}=Object,W=globalThis,_e=W.trustedTypes,ct=_e?_e.emptyScript:"",pt=W.reactiveElementPolyfillSupport,M=(s,e)=>s,L={toAttribute(s,e){switch(e){case Boolean:s=s?ct:null;break;case Object:case Array:s=s==null?s:JSON.stringify(s)}return s},fromAttribute(s,e){let t=s;switch(e){case Boolean:t=s!==null;break;case Number:t=s===null?null:Number(s);break;case Object:case Array:try{t=JSON.parse(s)}catch{t=null}}return t}},V=(s,e)=>!ot(s,e),xe={attribute:!0,type:String,converter:L,reflect:!1,useDefault:!1,hasChanged:V};Symbol.metadata??=Symbol("metadata"),W.litPropertyMetadata??=new WeakMap;var y=class extends HTMLElement{static addInitializer(e){this._$Ei(),(this.l??=[]).push(e)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(e,t=xe){if(t.state&&(t.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(e)&&((t=Object.create(t)).wrapped=!0),this.elementProperties.set(e,t),!t.noAccessor){let n=Symbol(),r=this.getPropertyDescriptor(e,n,t);r!==void 0&&it(this.prototype,e,r)}}static getPropertyDescriptor(e,t,n){let{get:r,set:o}=at(this.prototype,e)??{get(){return this[t]},set(i){this[t]=i}};return{get:r,set(i){let a=r?.call(this);o?.call(this,i),this.requestUpdate(e,a,n)},configurable:!0,enumerable:!0}}static getPropertyOptions(e){return this.elementProperties.get(e)??xe}static _$Ei(){if(this.hasOwnProperty(M("elementProperties")))return;let e=ut(this);e.finalize(),e.l!==void 0&&(this.l=[...e.l]),this.elementProperties=new Map(e.elementProperties)}static finalize(){if(this.hasOwnProperty(M("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(M("properties"))){let t=this.properties,n=[...lt(t),...dt(t)];for(let r of n)this.createProperty(r,t[r])}let e=this[Symbol.metadata];if(e!==null){let t=litPropertyMetadata.get(e);if(t!==void 0)for(let[n,r]of t)this.elementProperties.set(n,r)}this._$Eh=new Map;for(let[t,n]of this.elementProperties){let r=this._$Eu(t,n);r!==void 0&&this._$Eh.set(r,t)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(e){let t=[];if(Array.isArray(e)){let n=new Set(e.flat(1/0).reverse());for(let r of n)t.unshift(te(r))}else e!==void 0&&t.push(te(e));return t}static _$Eu(e,t){let n=t.attribute;return n===!1?void 0:typeof n=="string"?n:typeof e=="string"?e.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(e=>this.enableUpdating=e),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(e=>e(this))}addController(e){(this._$EO??=new Set).add(e),this.renderRoot!==void 0&&this.isConnected&&e.hostConnected?.()}removeController(e){this._$EO?.delete(e)}_$E_(){let e=new Map,t=this.constructor.elementProperties;for(let n of t.keys())this.hasOwnProperty(n)&&(e.set(n,this[n]),delete this[n]);e.size>0&&(this._$Ep=e)}createRenderRoot(){let e=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return ye(e,this.constructor.elementStyles),e}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(e=>e.hostConnected?.())}enableUpdating(e){}disconnectedCallback(){this._$EO?.forEach(e=>e.hostDisconnected?.())}attributeChangedCallback(e,t,n){this._$AK(e,n)}_$ET(e,t){let n=this.constructor.elementProperties.get(e),r=this.constructor._$Eu(e,n);if(r!==void 0&&n.reflect===!0){let o=(n.converter?.toAttribute!==void 0?n.converter:L).toAttribute(t,n.type);this._$Em=e,o==null?this.removeAttribute(r):this.setAttribute(r,o),this._$Em=null}}_$AK(e,t){let n=this.constructor,r=n._$Eh.get(e);if(r!==void 0&&this._$Em!==r){let o=n.getPropertyOptions(r),i=typeof o.converter=="function"?{fromAttribute:o.converter}:o.converter?.fromAttribute!==void 0?o.converter:L;this._$Em=r;let a=i.fromAttribute(t,o.type);this[r]=a??this._$Ej?.get(r)??a,this._$Em=null}}requestUpdate(e,t,n,r=!1,o){if(e!==void 0){let i=this.constructor;if(r===!1&&(o=this[e]),n??=i.getPropertyOptions(e),!((n.hasChanged??V)(o,t)||n.useDefault&&n.reflect&&o===this._$Ej?.get(e)&&!this.hasAttribute(i._$Eu(e,n))))return;this.C(e,t,n)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(e,t,{useDefault:n,reflect:r,wrapped:o},i){n&&!(this._$Ej??=new Map).has(e)&&(this._$Ej.set(e,i??t??this[e]),o!==!0||i!==void 0)||(this._$AL.has(e)||(this.hasUpdated||n||(t=void 0),this._$AL.set(e,t)),r===!0&&this._$Em!==e&&(this._$Eq??=new Set).add(e))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(t){Promise.reject(t)}let e=this.scheduleUpdate();return e!=null&&await e,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[r,o]of this._$Ep)this[r]=o;this._$Ep=void 0}let n=this.constructor.elementProperties;if(n.size>0)for(let[r,o]of n){let{wrapped:i}=o,a=this[r];i!==!0||this._$AL.has(r)||a===void 0||this.C(r,void 0,o,a)}}let e=!1,t=this._$AL;try{e=this.shouldUpdate(t),e?(this.willUpdate(t),this._$EO?.forEach(n=>n.hostUpdate?.()),this.update(t)):this._$EM()}catch(n){throw e=!1,this._$EM(),n}e&&this._$AE(t)}willUpdate(e){}_$AE(e){this._$EO?.forEach(t=>t.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(e)),this.updated(e)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(e){return!0}update(e){this._$Eq&&=this._$Eq.forEach(t=>this._$ET(t,this[t])),this._$EM()}updated(e){}firstUpdated(e){}};y.elementStyles=[],y.shadowRootOptions={mode:"open"},y[M("elementProperties")]=new Map,y[M("finalized")]=new Map,pt?.({ReactiveElement:y}),(W.reactiveElementVersions??=[]).push("2.1.2");var le=globalThis,Re=s=>s,G=le.trustedTypes,we=G?G.createPolicy("lit-html",{createHTML:s=>s}):void 0,Se="$lit$",x=`lit$${Math.random().toFixed(9).slice(2)}$`,Ce="?"+x,gt=`<${Ce}>`,E=document,O=()=>E.createComment(""),D=s=>s===null||typeof s!="object"&&typeof s!="function",de=Array.isArray,ht=s=>de(s)||typeof s?.[Symbol.iterator]=="function",ne=`[ 	
-\f\r]`,I=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,ke=/-->/g,$e=/>/g,k=RegExp(`>|${ne}(?:([^\\s"'>=/]+)(${ne}*=${ne}*(?:[^ 	
-\f\r"'\`<>=]|("|')|))|$)`,"g"),Ee=/'/g,Te=/"/g,Pe=/^(?:script|style|textarea|title)$/i,ue=s=>(e,...t)=>({_$litType$:s,strings:e,values:t}),c=ue(1),Nt=ue(2),qt=ue(3),T=Symbol.for("lit-noChange"),d=Symbol.for("lit-nothing"),Ae=new WeakMap,$=E.createTreeWalker(E,129);function Me(s,e){if(!de(s)||!s.hasOwnProperty("raw"))throw Error("invalid template strings array");return we!==void 0?we.createHTML(e):e}var ft=(s,e)=>{let t=s.length-1,n=[],r,o=e===2?"<svg>":e===3?"<math>":"",i=I;for(let a=0;a<t;a++){let l=s[a],u,m,g=-1,v=0;for(;v<l.length&&(i.lastIndex=v,m=i.exec(l),m!==null);)v=i.lastIndex,i===I?m[1]==="!--"?i=ke:m[1]!==void 0?i=$e:m[2]!==void 0?(Pe.test(m[2])&&(r=RegExp("</"+m[2],"g")),i=k):m[3]!==void 0&&(i=k):i===k?m[0]===">"?(i=r??I,g=-1):m[1]===void 0?g=-2:(g=i.lastIndex-m[2].length,u=m[1],i=m[3]===void 0?k:m[3]==='"'?Te:Ee):i===Te||i===Ee?i=k:i===ke||i===$e?i=I:(i=k,r=void 0);let _=i===k&&s[a+1].startsWith("/>")?" ":"";o+=i===I?l+gt:g>=0?(n.push(u),l.slice(0,g)+Se+l.slice(g)+x+_):l+x+(g===-2?a:_)}return[Me(s,o+(s[t]||"<?>")+(e===2?"</svg>":e===3?"</math>":"")),n]},F=class s{constructor({strings:e,_$litType$:t},n){let r;this.parts=[];let o=0,i=0,a=e.length-1,l=this.parts,[u,m]=ft(e,t);if(this.el=s.createElement(u,n),$.currentNode=this.el.content,t===2||t===3){let g=this.el.content.firstChild;g.replaceWith(...g.childNodes)}for(;(r=$.nextNode())!==null&&l.length<a;){if(r.nodeType===1){if(r.hasAttributes())for(let g of r.getAttributeNames())if(g.endsWith(Se)){let v=m[i++],_=r.getAttribute(g).split(x),U=/([.?@])?(.*)/.exec(v);l.push({type:1,index:o,name:U[2],strings:_,ctor:U[1]==="."?re:U[1]==="?"?oe:U[1]==="@"?ie:S}),r.removeAttribute(g)}else g.startsWith(x)&&(l.push({type:6,index:o}),r.removeAttribute(g));if(Pe.test(r.tagName)){let g=r.textContent.split(x),v=g.length-1;if(v>0){r.textContent=G?G.emptyScript:"";for(let _=0;_<v;_++)r.append(g[_],O()),$.nextNode(),l.push({type:2,index:++o});r.append(g[v],O())}}}else if(r.nodeType===8)if(r.data===Ce)l.push({type:2,index:o});else{let g=-1;for(;(g=r.data.indexOf(x,g+1))!==-1;)l.push({type:7,index:o}),g+=x.length-1}o++}}static createElement(e,t){let n=E.createElement("template");return n.innerHTML=e,n}};function A(s,e,t=s,n){if(e===T)return e;let r=n!==void 0?t._$Co?.[n]:t._$Cl,o=D(e)?void 0:e._$litDirective$;return r?.constructor!==o&&(r?._$AO?.(!1),o===void 0?r=void 0:(r=new o(s),r._$AT(s,t,n)),n!==void 0?(t._$Co??=[])[n]=r:t._$Cl=r),r!==void 0&&(e=A(s,r._$AS(s,e.values),r,n)),e}var se=class{constructor(e,t){this._$AV=[],this._$AN=void 0,this._$AD=e,this._$AM=t}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(e){let{el:{content:t},parts:n}=this._$AD,r=(e?.creationScope??E).importNode(t,!0);$.currentNode=r;let o=$.nextNode(),i=0,a=0,l=n[0];for(;l!==void 0;){if(i===l.index){let u;l.type===2?u=new N(o,o.nextSibling,this,e):l.type===1?u=new l.ctor(o,l.name,l.strings,this,e):l.type===6&&(u=new ae(o,this,e)),this._$AV.push(u),l=n[++a]}i!==l?.index&&(o=$.nextNode(),i++)}return $.currentNode=E,r}p(e){let t=0;for(let n of this._$AV)n!==void 0&&(n.strings!==void 0?(n._$AI(e,n,t),t+=n.strings.length-2):n._$AI(e[t])),t++}},N=class s{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(e,t,n,r){this.type=2,this._$AH=d,this._$AN=void 0,this._$AA=e,this._$AB=t,this._$AM=n,this.options=r,this._$Cv=r?.isConnected??!0}get parentNode(){let e=this._$AA.parentNode,t=this._$AM;return t!==void 0&&e?.nodeType===11&&(e=t.parentNode),e}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(e,t=this){e=A(this,e,t),D(e)?e===d||e==null||e===""?(this._$AH!==d&&this._$AR(),this._$AH=d):e!==this._$AH&&e!==T&&this._(e):e._$litType$!==void 0?this.$(e):e.nodeType!==void 0?this.T(e):ht(e)?this.k(e):this._(e)}O(e){return this._$AA.parentNode.insertBefore(e,this._$AB)}T(e){this._$AH!==e&&(this._$AR(),this._$AH=this.O(e))}_(e){this._$AH!==d&&D(this._$AH)?this._$AA.nextSibling.data=e:this.T(E.createTextNode(e)),this._$AH=e}$(e){let{values:t,_$litType$:n}=e,r=typeof n=="number"?this._$AC(e):(n.el===void 0&&(n.el=F.createElement(Me(n.h,n.h[0]),this.options)),n);if(this._$AH?._$AD===r)this._$AH.p(t);else{let o=new se(r,this),i=o.u(this.options);o.p(t),this.T(i),this._$AH=o}}_$AC(e){let t=Ae.get(e.strings);return t===void 0&&Ae.set(e.strings,t=new F(e)),t}k(e){de(this._$AH)||(this._$AH=[],this._$AR());let t=this._$AH,n,r=0;for(let o of e)r===t.length?t.push(n=new s(this.O(O()),this.O(O()),this,this.options)):n=t[r],n._$AI(o),r++;r<t.length&&(this._$AR(n&&n._$AB.nextSibling,r),t.length=r)}_$AR(e=this._$AA.nextSibling,t){for(this._$AP?.(!1,!0,t);e!==this._$AB;){let n=Re(e).nextSibling;Re(e).remove(),e=n}}setConnected(e){this._$AM===void 0&&(this._$Cv=e,this._$AP?.(e))}},S=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(e,t,n,r,o){this.type=1,this._$AH=d,this._$AN=void 0,this.element=e,this.name=t,this._$AM=r,this.options=o,n.length>2||n[0]!==""||n[1]!==""?(this._$AH=Array(n.length-1).fill(new String),this.strings=n):this._$AH=d}_$AI(e,t=this,n,r){let o=this.strings,i=!1;if(o===void 0)e=A(this,e,t,0),i=!D(e)||e!==this._$AH&&e!==T,i&&(this._$AH=e);else{let a=e,l,u;for(e=o[0],l=0;l<o.length-1;l++)u=A(this,a[n+l],t,l),u===T&&(u=this._$AH[l]),i||=!D(u)||u!==this._$AH[l],u===d?e=d:e!==d&&(e+=(u??"")+o[l+1]),this._$AH[l]=u}i&&!r&&this.j(e)}j(e){e===d?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,e??"")}},re=class extends S{constructor(){super(...arguments),this.type=3}j(e){this.element[this.name]=e===d?void 0:e}},oe=class extends S{constructor(){super(...arguments),this.type=4}j(e){this.element.toggleAttribute(this.name,!!e&&e!==d)}},ie=class extends S{constructor(e,t,n,r,o){super(e,t,n,r,o),this.type=5}_$AI(e,t=this){if((e=A(this,e,t,0)??d)===T)return;let n=this._$AH,r=e===d&&n!==d||e.capture!==n.capture||e.once!==n.once||e.passive!==n.passive,o=e!==d&&(n===d||r);r&&this.element.removeEventListener(this.name,this,n),o&&this.element.addEventListener(this.name,this,e),this._$AH=e}handleEvent(e){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,e):this._$AH.handleEvent(e)}},ae=class{constructor(e,t,n){this.element=e,this.type=6,this._$AN=void 0,this._$AM=t,this.options=n}get _$AU(){return this._$AM._$AU}_$AI(e){A(this,e)}};var mt=le.litHtmlPolyfillSupport;mt?.(F,N),(le.litHtmlVersions??=[]).push("3.3.3");var Le=(s,e,t)=>{let n=t?.renderBefore??e,r=n._$litPart$;if(r===void 0){let o=t?.renderBefore??null;n._$litPart$=r=new N(e.insertBefore(O(),o),o,void 0,t??{})}return r._$AI(s),r};var ce=globalThis,R=class extends y{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let e=super.createRenderRoot();return this.renderOptions.renderBefore??=e.firstChild,e}update(e){let t=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(e),this._$Do=Le(t,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return T}};R._$litElement$=!0,R.finalized=!0,ce.litElementHydrateSupport?.({LitElement:R});var bt=ce.litElementPolyfillSupport;bt?.({LitElement:R});(ce.litElementVersions??=[]).push("4.2.2");var vt={attribute:!0,type:String,converter:L,reflect:!1,hasChanged:V},yt=(s=vt,e,t)=>{let{kind:n,metadata:r}=t,o=globalThis.litPropertyMetadata.get(r);if(o===void 0&&globalThis.litPropertyMetadata.set(r,o=new Map),n==="setter"&&((s=Object.create(s)).wrapped=!0),o.set(t.name,s),n==="accessor"){let{name:i}=t;return{set(a){let l=e.get.call(this);e.set.call(this,a),this.requestUpdate(i,l,s,!0,a)},init(a){return a!==void 0&&this.C(i,void 0,s,a),a}}}if(n==="setter"){let{name:i}=t;return function(a){let l=this[i];e.call(this,a),this.requestUpdate(i,l,s,!0,a)}}throw Error("Unsupported decorator location: "+n)};function q(s){return(e,t)=>typeof t=="object"?yt(s,e,t):((n,r,o)=>{let i=r.hasOwnProperty(o);return r.constructor.createProperty(o,n),i?Object.getOwnPropertyDescriptor(r,o):void 0})(s,e,t)}function f(s){return q({...s,state:!0,attribute:!1})}var Ie=w`
+<script>"use strict";(()=>{var jt=Object.defineProperty;var zt=Object.getOwnPropertyDescriptor;var v=(s,t,e,n)=>{for(var i=n>1?void 0:n?zt(t,e):t,r=s.length-1,o;r>=0;r--)(o=s[r])&&(i=(n?o(t,e,i):o(i))||i);return n&&i&&jt(t,e,i),i};var ie=globalThis,re=ie.ShadowRoot&&(ie.ShadyCSS===void 0||ie.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,ke=Symbol(),Ge=new WeakMap,U=class{constructor(t,e,n){if(this._$cssResult$=!0,n!==ke)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=t,this.t=e}get styleSheet(){let t=this.o,e=this.t;if(re&&t===void 0){let n=e!==void 0&&e.length===1;n&&(t=Ge.get(e)),t===void 0&&((this.o=t=new CSSStyleSheet).replaceSync(this.cssText),n&&Ge.set(e,t))}return t}toString(){return this.cssText}},Ke=s=>new U(typeof s=="string"?s:s+"",void 0,ke),I=(s,...t)=>{let e=s.length===1?s[0]:t.reduce((n,i,r)=>n+(o=>{if(o._$cssResult$===!0)return o.cssText;if(typeof o=="number")return o;throw Error("Value passed to 'css' function must be a 'css' function result: "+o+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(i)+s[r+1],s[0]);return new U(e,s,ke)},Je=(s,t)=>{if(re)s.adoptedStyleSheets=t.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of t){let n=document.createElement("style"),i=ie.litNonce;i!==void 0&&n.setAttribute("nonce",i),n.textContent=e.cssText,s.appendChild(n)}},_e=re?s=>s:s=>s instanceof CSSStyleSheet?(t=>{let e="";for(let n of t.cssRules)e+=n.cssText;return Ke(e)})(s):s;var{is:Ut,defineProperty:Wt,getOwnPropertyDescriptor:Vt,getOwnPropertyNames:Qt,getOwnPropertySymbols:Gt,getPrototypeOf:Kt}=Object,oe=globalThis,Xe=oe.trustedTypes,Jt=Xe?Xe.emptyScript:"",Xt=oe.reactiveElementPolyfillSupport,W=(s,t)=>s,V={toAttribute(s,t){switch(t){case Boolean:s=s?Jt:null;break;case Object:case Array:s=s==null?s:JSON.stringify(s)}return s},fromAttribute(s,t){let e=s;switch(t){case Boolean:e=s!==null;break;case Number:e=s===null?null:Number(s);break;case Object:case Array:try{e=JSON.parse(s)}catch{e=null}}return e}},ae=(s,t)=>!Ut(s,t),Ye={attribute:!0,type:String,converter:V,reflect:!1,useDefault:!1,hasChanged:ae};Symbol.metadata??=Symbol("metadata"),oe.litPropertyMetadata??=new WeakMap;var $=class extends HTMLElement{static addInitializer(t){this._$Ei(),(this.l??=[]).push(t)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(t,e=Ye){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(t)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(t,e),!e.noAccessor){let n=Symbol(),i=this.getPropertyDescriptor(t,n,e);i!==void 0&&Wt(this.prototype,t,i)}}static getPropertyDescriptor(t,e,n){let{get:i,set:r}=Vt(this.prototype,t)??{get(){return this[e]},set(o){this[e]=o}};return{get:i,set(o){let a=i?.call(this);r?.call(this,o),this.requestUpdate(t,a,n)},configurable:!0,enumerable:!0}}static getPropertyOptions(t){return this.elementProperties.get(t)??Ye}static _$Ei(){if(this.hasOwnProperty(W("elementProperties")))return;let t=Kt(this);t.finalize(),t.l!==void 0&&(this.l=[...t.l]),this.elementProperties=new Map(t.elementProperties)}static finalize(){if(this.hasOwnProperty(W("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(W("properties"))){let e=this.properties,n=[...Qt(e),...Gt(e)];for(let i of n)this.createProperty(i,e[i])}let t=this[Symbol.metadata];if(t!==null){let e=litPropertyMetadata.get(t);if(e!==void 0)for(let[n,i]of e)this.elementProperties.set(n,i)}this._$Eh=new Map;for(let[e,n]of this.elementProperties){let i=this._$Eu(e,n);i!==void 0&&this._$Eh.set(i,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(t){let e=[];if(Array.isArray(t)){let n=new Set(t.flat(1/0).reverse());for(let i of n)e.unshift(_e(i))}else t!==void 0&&e.push(_e(t));return e}static _$Eu(t,e){let n=e.attribute;return n===!1?void 0:typeof n=="string"?n:typeof t=="string"?t.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(t=>this.enableUpdating=t),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(t=>t(this))}addController(t){(this._$EO??=new Set).add(t),this.renderRoot!==void 0&&this.isConnected&&t.hostConnected?.()}removeController(t){this._$EO?.delete(t)}_$E_(){let t=new Map,e=this.constructor.elementProperties;for(let n of e.keys())this.hasOwnProperty(n)&&(t.set(n,this[n]),delete this[n]);t.size>0&&(this._$Ep=t)}createRenderRoot(){let t=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return Je(t,this.constructor.elementStyles),t}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(t=>t.hostConnected?.())}enableUpdating(t){}disconnectedCallback(){this._$EO?.forEach(t=>t.hostDisconnected?.())}attributeChangedCallback(t,e,n){this._$AK(t,n)}_$ET(t,e){let n=this.constructor.elementProperties.get(t),i=this.constructor._$Eu(t,n);if(i!==void 0&&n.reflect===!0){let r=(n.converter?.toAttribute!==void 0?n.converter:V).toAttribute(e,n.type);this._$Em=t,r==null?this.removeAttribute(i):this.setAttribute(i,r),this._$Em=null}}_$AK(t,e){let n=this.constructor,i=n._$Eh.get(t);if(i!==void 0&&this._$Em!==i){let r=n.getPropertyOptions(i),o=typeof r.converter=="function"?{fromAttribute:r.converter}:r.converter?.fromAttribute!==void 0?r.converter:V;this._$Em=i;let a=o.fromAttribute(e,r.type);this[i]=a??this._$Ej?.get(i)??a,this._$Em=null}}requestUpdate(t,e,n,i=!1,r){if(t!==void 0){let o=this.constructor;if(i===!1&&(r=this[t]),n??=o.getPropertyOptions(t),!((n.hasChanged??ae)(r,e)||n.useDefault&&n.reflect&&r===this._$Ej?.get(t)&&!this.hasAttribute(o._$Eu(t,n))))return;this.C(t,e,n)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(t,e,{useDefault:n,reflect:i,wrapped:r},o){n&&!(this._$Ej??=new Map).has(t)&&(this._$Ej.set(t,o??e??this[t]),r!==!0||o!==void 0)||(this._$AL.has(t)||(this.hasUpdated||n||(e=void 0),this._$AL.set(t,e)),i===!0&&this._$Em!==t&&(this._$Eq??=new Set).add(t))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let t=this.scheduleUpdate();return t!=null&&await t,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[i,r]of this._$Ep)this[i]=r;this._$Ep=void 0}let n=this.constructor.elementProperties;if(n.size>0)for(let[i,r]of n){let{wrapped:o}=r,a=this[i];o!==!0||this._$AL.has(i)||a===void 0||this.C(i,void 0,r,a)}}let t=!1,e=this._$AL;try{t=this.shouldUpdate(e),t?(this.willUpdate(e),this._$EO?.forEach(n=>n.hostUpdate?.()),this.update(e)):this._$EM()}catch(n){throw t=!1,this._$EM(),n}t&&this._$AE(e)}willUpdate(t){}_$AE(t){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(t)),this.updated(t)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(t){return!0}update(t){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(t){}firstUpdated(t){}};$.elementStyles=[],$.shadowRootOptions={mode:"open"},$[W("elementProperties")]=new Map,$[W("finalized")]=new Map,Xt?.({ReactiveElement:$}),(oe.reactiveElementVersions??=[]).push("2.1.2");var Ce=globalThis,Ze=s=>s,le=Ce.trustedTypes,et=le?le.createPolicy("lit-html",{createHTML:s=>s}):void 0,ot="$lit$",T=`lit$${Math.random().toFixed(9).slice(2)}$`,at="?"+T,Yt=`<${at}>`,L=document,G=()=>L.createComment(""),K=s=>s===null||typeof s!="object"&&typeof s!="function",Ie=Array.isArray,Zt=s=>Ie(s)||typeof s?.[Symbol.iterator]=="function",$e=`[ 	
+\f\r]`,Q=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,tt=/-->/g,nt=/>/g,P=RegExp(`>|${$e}(?:([^\\s"'>=/]+)(${$e}*=${$e}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),st=/'/g,it=/"/g,lt=/^(?:script|style|textarea|title)$/i,Pe=s=>(t,...e)=>({_$litType$:s,strings:t,values:e}),c=Pe(1),Dn=Pe(2),qn=Pe(3),O=Symbol.for("lit-noChange"),p=Symbol.for("lit-nothing"),rt=new WeakMap,M=L.createTreeWalker(L,129);function dt(s,t){if(!Ie(s)||!s.hasOwnProperty("raw"))throw Error("invalid template strings array");return et!==void 0?et.createHTML(t):t}var en=(s,t)=>{let e=s.length-1,n=[],i,r=t===2?"<svg>":t===3?"<math>":"",o=Q;for(let a=0;a<e;a++){let l=s[a],u,f,d=-1,g=0;for(;g<l.length&&(o.lastIndex=g,f=o.exec(l),f!==null);)g=o.lastIndex,o===Q?f[1]==="!--"?o=tt:f[1]!==void 0?o=nt:f[2]!==void 0?(lt.test(f[2])&&(i=RegExp("</"+f[2],"g")),o=P):f[3]!==void 0&&(o=P):o===P?f[0]===">"?(o=i??Q,d=-1):f[1]===void 0?d=-2:(d=o.lastIndex-f[2].length,u=f[1],o=f[3]===void 0?P:f[3]==='"'?it:st):o===it||o===st?o=P:o===tt||o===nt?o=Q:(o=P,i=void 0);let h=o===P&&s[a+1].startsWith("/>")?" ":"";r+=o===Q?l+Yt:d>=0?(n.push(u),l.slice(0,d)+ot+l.slice(d)+T+h):l+T+(d===-2?a:h)}return[dt(s,r+(s[e]||"<?>")+(t===2?"</svg>":t===3?"</math>":"")),n]},J=class s{constructor({strings:t,_$litType$:e},n){let i;this.parts=[];let r=0,o=0,a=t.length-1,l=this.parts,[u,f]=en(t,e);if(this.el=s.createElement(u,n),M.currentNode=this.el.content,e===2||e===3){let d=this.el.content.firstChild;d.replaceWith(...d.childNodes)}for(;(i=M.nextNode())!==null&&l.length<a;){if(i.nodeType===1){if(i.hasAttributes())for(let d of i.getAttributeNames())if(d.endsWith(ot)){let g=f[o++],h=i.getAttribute(d).split(T),x=/([.?@])?(.*)/.exec(g);l.push({type:1,index:r,name:x[2],strings:h,ctor:x[1]==="."?Ee:x[1]==="?"?Te:x[1]==="@"?Se:N}),i.removeAttribute(d)}else d.startsWith(T)&&(l.push({type:6,index:r}),i.removeAttribute(d));if(lt.test(i.tagName)){let d=i.textContent.split(T),g=d.length-1;if(g>0){i.textContent=le?le.emptyScript:"";for(let h=0;h<g;h++)i.append(d[h],G()),M.nextNode(),l.push({type:2,index:++r});i.append(d[g],G())}}}else if(i.nodeType===8)if(i.data===at)l.push({type:2,index:r});else{let d=-1;for(;(d=i.data.indexOf(T,d+1))!==-1;)l.push({type:7,index:r}),d+=T.length-1}r++}}static createElement(t,e){let n=L.createElement("template");return n.innerHTML=t,n}};function H(s,t,e=s,n){if(t===O)return t;let i=n!==void 0?e._$Co?.[n]:e._$Cl,r=K(t)?void 0:t._$litDirective$;return i?.constructor!==r&&(i?._$AO?.(!1),r===void 0?i=void 0:(i=new r(s),i._$AT(s,e,n)),n!==void 0?(e._$Co??=[])[n]=i:e._$Cl=i),i!==void 0&&(t=H(s,i._$AS(s,t.values),i,n)),t}var Re=class{constructor(t,e){this._$AV=[],this._$AN=void 0,this._$AD=t,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(t){let{el:{content:e},parts:n}=this._$AD,i=(t?.creationScope??L).importNode(e,!0);M.currentNode=i;let r=M.nextNode(),o=0,a=0,l=n[0];for(;l!==void 0;){if(o===l.index){let u;l.type===2?u=new X(r,r.nextSibling,this,t):l.type===1?u=new l.ctor(r,l.name,l.strings,this,t):l.type===6&&(u=new Ae(r,this,t)),this._$AV.push(u),l=n[++a]}o!==l?.index&&(r=M.nextNode(),o++)}return M.currentNode=L,i}p(t){let e=0;for(let n of this._$AV)n!==void 0&&(n.strings!==void 0?(n._$AI(t,n,e),e+=n.strings.length-2):n._$AI(t[e])),e++}},X=class s{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(t,e,n,i){this.type=2,this._$AH=p,this._$AN=void 0,this._$AA=t,this._$AB=e,this._$AM=n,this.options=i,this._$Cv=i?.isConnected??!0}get parentNode(){let t=this._$AA.parentNode,e=this._$AM;return e!==void 0&&t?.nodeType===11&&(t=e.parentNode),t}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(t,e=this){t=H(this,t,e),K(t)?t===p||t==null||t===""?(this._$AH!==p&&this._$AR(),this._$AH=p):t!==this._$AH&&t!==O&&this._(t):t._$litType$!==void 0?this.$(t):t.nodeType!==void 0?this.T(t):Zt(t)?this.k(t):this._(t)}O(t){return this._$AA.parentNode.insertBefore(t,this._$AB)}T(t){this._$AH!==t&&(this._$AR(),this._$AH=this.O(t))}_(t){this._$AH!==p&&K(this._$AH)?this._$AA.nextSibling.data=t:this.T(L.createTextNode(t)),this._$AH=t}$(t){let{values:e,_$litType$:n}=t,i=typeof n=="number"?this._$AC(t):(n.el===void 0&&(n.el=J.createElement(dt(n.h,n.h[0]),this.options)),n);if(this._$AH?._$AD===i)this._$AH.p(e);else{let r=new Re(i,this),o=r.u(this.options);r.p(e),this.T(o),this._$AH=r}}_$AC(t){let e=rt.get(t.strings);return e===void 0&&rt.set(t.strings,e=new J(t)),e}k(t){Ie(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,n,i=0;for(let r of t)i===e.length?e.push(n=new s(this.O(G()),this.O(G()),this,this.options)):n=e[i],n._$AI(r),i++;i<e.length&&(this._$AR(n&&n._$AB.nextSibling,i),e.length=i)}_$AR(t=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);t!==this._$AB;){let n=Ze(t).nextSibling;Ze(t).remove(),t=n}}setConnected(t){this._$AM===void 0&&(this._$Cv=t,this._$AP?.(t))}},N=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(t,e,n,i,r){this.type=1,this._$AH=p,this._$AN=void 0,this.element=t,this.name=e,this._$AM=i,this.options=r,n.length>2||n[0]!==""||n[1]!==""?(this._$AH=Array(n.length-1).fill(new String),this.strings=n):this._$AH=p}_$AI(t,e=this,n,i){let r=this.strings,o=!1;if(r===void 0)t=H(this,t,e,0),o=!K(t)||t!==this._$AH&&t!==O,o&&(this._$AH=t);else{let a=t,l,u;for(t=r[0],l=0;l<r.length-1;l++)u=H(this,a[n+l],e,l),u===O&&(u=this._$AH[l]),o||=!K(u)||u!==this._$AH[l],u===p?t=p:t!==p&&(t+=(u??"")+r[l+1]),this._$AH[l]=u}o&&!i&&this.j(t)}j(t){t===p?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,t??"")}},Ee=class extends N{constructor(){super(...arguments),this.type=3}j(t){this.element[this.name]=t===p?void 0:t}},Te=class extends N{constructor(){super(...arguments),this.type=4}j(t){this.element.toggleAttribute(this.name,!!t&&t!==p)}},Se=class extends N{constructor(t,e,n,i,r){super(t,e,n,i,r),this.type=5}_$AI(t,e=this){if((t=H(this,t,e,0)??p)===O)return;let n=this._$AH,i=t===p&&n!==p||t.capture!==n.capture||t.once!==n.once||t.passive!==n.passive,r=t!==p&&(n===p||i);i&&this.element.removeEventListener(this.name,this,n),r&&this.element.addEventListener(this.name,this,t),this._$AH=t}handleEvent(t){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,t):this._$AH.handleEvent(t)}},Ae=class{constructor(t,e,n){this.element=t,this.type=6,this._$AN=void 0,this._$AM=e,this.options=n}get _$AU(){return this._$AM._$AU}_$AI(t){H(this,t)}};var tn=Ce.litHtmlPolyfillSupport;tn?.(J,X),(Ce.litHtmlVersions??=[]).push("3.3.3");var ct=(s,t,e)=>{let n=e?.renderBefore??t,i=n._$litPart$;if(i===void 0){let r=e?.renderBefore??null;n._$litPart$=i=new X(t.insertBefore(G(),r),r,void 0,e??{})}return i._$AI(s),i};var Me=globalThis,S=class extends ${constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let t=super.createRenderRoot();return this.renderOptions.renderBefore??=t.firstChild,t}update(t){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(t),this._$Do=ct(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return O}};S._$litElement$=!0,S.finalized=!0,Me.litElementHydrateSupport?.({LitElement:S});var nn=Me.litElementPolyfillSupport;nn?.({LitElement:S});(Me.litElementVersions??=[]).push("4.2.2");var sn={attribute:!0,type:String,converter:V,reflect:!1,hasChanged:ae},rn=(s=sn,t,e)=>{let{kind:n,metadata:i}=e,r=globalThis.litPropertyMetadata.get(i);if(r===void 0&&globalThis.litPropertyMetadata.set(i,r=new Map),n==="setter"&&((s=Object.create(s)).wrapped=!0),r.set(e.name,s),n==="accessor"){let{name:o}=e;return{set(a){let l=t.get.call(this);t.set.call(this,a),this.requestUpdate(o,l,s,!0,a)},init(a){return a!==void 0&&this.C(o,void 0,s,a),a}}}if(n==="setter"){let{name:o}=e;return function(a){let l=this[o];t.call(this,a),this.requestUpdate(o,l,s,!0,a)}}throw Error("Unsupported decorator location: "+n)};function D(s){return(t,e)=>typeof e=="object"?rn(s,t,e):((n,i,r)=>{let o=i.hasOwnProperty(r);return i.constructor.createProperty(r,n),o?Object.getOwnPropertyDescriptor(i,r):void 0})(s,t,e)}function b(s){return D({...s,state:!0,attribute:!1})}var ut=I`
   :host {
     --escurel-skill: var(--vscode-charts-purple, #6D28D9);
     --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
@@ -134,7 +136,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       forced-color-adjust: auto;
     }
   }
-`,Tn=w`
+`,$s=I`
   .split {
     position: relative;
     display: inline-flex;
@@ -208,7 +210,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
     font-size: 0.85em;
     color: var(--escurel-muted);
   }
-`,An=w`
+`,Rs=I`
   escurel-field {
     display: contents;
   }
@@ -253,8 +255,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
   textarea:disabled {
     opacity: 0.8;
   }
-`;var j=class extends Error{constructor(e,t){super(e),this.name="EscurelRpcError",this.code=t}};function Oe(s){return s!==null&&typeof s=="object"?s:void 0}function B(s,e="The request failed."){if(s instanceof j)return s;if(typeof s=="string")return new j(s||e);let t=Oe(s),n=[Oe(t?.data)?.code,t?.code].find(o=>typeof o=="string"&&o!==""),r=typeof t?.message=="string"&&t.message?t.message:e;return new j(r,n)}function De(s){return s instanceof Error?s.message:String(s)}function _t(s){if(!(s.label_skill!=="escurel:run-control-result"||!s.body))try{let e=JSON.parse(s.body);if(!e||typeof e!="object")return;let t=e;if(typeof t.action!="string"||typeof t.outcome!="string")return;let n=s.provenance?.control;return{action:t.action,outcome:t.outcome,runId:typeof t.run_id=="string"?t.run_id:null,detail:typeof t.detail=="string"?t.detail:null,newRunId:typeof t.new_run_id=="string"?t.new_run_id:void 0,requestEventId:typeof n?.request_event_id=="string"?n.request_event_id:void 0}}catch{return}}function xt(s,e){for(let t of s){let n=_t(t);if(n?.action===e.action&&n.requestEventId===e.eventId&&(!e.runId||n.runId===e.runId))return n}}async function Fe(s,e,t=5){let n;for(let r=0;r<t;r+=1){let{events:o,next_cursor:i,has_more:a}=await s(n),l=xt(o,e);if(l)return l;if(!a||!i)return;n=i}}async function Ne(s){let e=s.now()+s.timeoutMs,t=!1;for(;!s.cancelled()&&s.now()<e;){try{let n=await s.find();if(t=!1,n!==void 0)return{kind:"result",result:n}}catch{t=!0}if(s.cancelled())break;await s.sleep(s.intervalMs)}return s.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:t}}function Rt(s,e){return e&&(s===9||s===10)?!1:s<=31||s>=127&&s<=159||s>=8203&&s<=8207||s>=8234&&s<=8238||s>=8288&&s<=8292||s>=8294&&s<=8297||s===65279}function qe(s,e){let t="";for(let n of s)Rt(n.codePointAt(0),e)||(t+=n);return t}function J(s,e=400){s.length>e*8&&(s=s.slice(0,e*8));let t=qe(s.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),n=[...t];return n.length<=e?t:`${n.slice(0,e-1).join("")}\u2026`}function Q(s,e=4e3){s.length>e*4&&(s=s.slice(0,e*4));let t=[...qe(s.replace(/\r\n?/g,`
-`),!0)];return t.length<=e?t.join(""):t.slice(0,e).join("")}function wt(s){return s.split("/").pop().replace(/\.md$/,"")}function je(s,e){let t=wt(s);if(e)return J(t.startsWith(`${e}__`)?t.slice(e.length+2):t,160);let n=t.indexOf("__");return J(n>=0?t.slice(n+2):t,160)}var kt=8192;function Be(s){if(!s.trim())return"Write a message first.";if(new TextEncoder().encode(s).length>kt)return"The message is too long: at most 8 KiB."}var $t="escurel:run-control",Et="escurel:run-control-result";function pe(s){let e=s.filter(o=>o.status==="online"),t=new Map,n=0,r=0;for(let o of e){n+=o.live_runs??0,r+=o.max_concurrent??0;for(let i of o.harnesses??[]){if(i.available===!1)continue;let a=i.name.trim().toLowerCase();if(!a)continue;let l=t.get(a);l?l.supports_inject!==!0&&i.supports_inject===!0&&t.set(a,i):t.set(a,i)}}return{onlineCount:e.length,onlineRunners:e,harnesses:[...t.values()],liveRuns:n,maxConcurrent:r}}function Ue(s){let e=s.skill.trim();if(!e)throw new Error("A skill name is required to trigger a run.");let t=s.pageId?.trim(),n=s.harness?.trim(),r=s.title?.trim()||(t?je(t):"Started from the workbench"),o=s.body?.trim()||"Started from the workbench.";return{label_skill:e,...t?{instance_page_id:t}:{},source:"workbench",mime:"text/plain",title:r,body:o,provenance:{manual:{mode:s.mode,...n?{harness:n}:{}}}}}function Tt(s){let e={action:s.action};if(s.action==="cancel"||s.action==="retry"||s.action==="inject"){let n=s.runId.trim();if(!n)throw new Error(`${s.action} needs the run (a run id)`);e.run_id=n}if(s.action==="inject"){let n=Be(s.text);if(n)throw new Error(`inject needs a message: ${n}`);e.text=s.text}else if(s.action==="requeue"){let n=s.eventId.trim();if(!n)throw new Error("requeue needs the dead-lettered event (an event id)");e.event_id=n}let t=s.reason?.trim();return t&&(e.reason=t),{label_skill:$t,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(e)}}async function He(s,e,t={}){if(!s.captureEvent||!s.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let n;try{n=(await s.captureEvent(Tt(e))).event_id}catch(o){return{kind:"refused",message:o instanceof Error?o.message:String(o)}}let r="runId"in e?e.runId:void 0;return Ne({find:()=>Fe(o=>s.listEvents({label_skill:Et,newest_first:!0,include_system:!0,limit:50,...o?{cursor:o}:{}}),{eventId:n,action:e.action,...r?{runId:r}:{}}),now:t.now??Date.now,sleep:t.sleep??(o=>new Promise(i=>setTimeout(i,o))),timeoutMs:t.timeoutMs??3e4,intervalMs:t.intervalMs??500,cancelled:t.cancelled??(()=>!1)})}var ze="escurel-agent";function We(s,e){let t=new Set(e),n=s.is_admin===!0||s.role==="admin",r=o=>t.has(o);return{isAdmin:n,subject:s.subject,...typeof s.tenant=="string"?{tenant:s.tenant}:{},...typeof s.workspace=="string"?{workspace:s.workspace}:{},...typeof s.service=="string"?{service:s.service}:{},availableTools:[...t].sort((o,i)=>o.localeCompare(i)),hasRuns:r("list_events")||r("list_lineage")||r("get_run_tool_calls"),hasChat:r("list_messages")&&r("append_message"),hasAgents:r("list_instances")&&(r("usage_report")||r("list_runtimes")||r("list_events")),hasRuntimes:r("list_runtimes"),hasBackends:n&&(r("list_credentials")||r("list_endpoints")||r("validate_bindings")||r("list_packs")),hasWebhooks:n&&r("admin_webhook_deliveries"),hasInbox:r("list_inbox"),hasCaptureEvent:r("capture_event"),hasAssignEvent:r("assign_event"),hasRunControl:r("capture_event")&&r("list_events")}}function ge(s){return Array.isArray(s)?s.flatMap(e=>typeof e=="string"?[{name:e}]:e&&typeof e=="object"&&typeof e.name=="string"?[e]:[]):s&&typeof s=="object"&&Array.isArray(s.tools)?ge(s.tools):[]}function he(s){if(s&&typeof s=="object"){let e=s;if(e.isError){let n=(Array.isArray(e.content)?e.content:[]).find(o=>typeof o=="object"&&o!==null&&"text"in o&&typeof o.text=="string"),r=e.structuredContent;throw B({message:n?.text,code:r?.code},"MCP tool call failed")}if("structuredContent"in e&&e.structuredContent!==void 0)return e.structuredContent;if(Array.isArray(e.content)){let t=e.content.find(n=>typeof n=="object"&&n!==null&&"text"in n&&typeof n.text=="string");if(t)try{return JSON.parse(t.text)}catch{return t.text}}}return s}function Ve(s,e,t){let n={skill_id:s};if(e&&(n.cursor=e),t){let r=Object.entries(t);r[0]&&(n.frontmatter_key=r[0][0],n.frontmatter_value=r[0][1])}return n}function Ge(s="both"){return s==="inbound"||s==="in"?"in":s==="outbound"||s==="out"?"out":"both"}function Ke(s,e){if(e&&typeof e=="object"){let t=e;if(Array.isArray(t.edges)){let o=[],i=[];for(let a of t.edges){if(!a||typeof a!="object")continue;let l=typeof a.src_page=="string"?a.src_page:void 0,u=typeof a.dst_page=="string"?a.dst_page:void 0,m=typeof a.link_skill=="string"?a.link_skill:void 0;u===s&&l&&l!==s?o.push({page_id:l,skill:m,direction:"inbound",link_type:"wikilink"}):l===s&&u?i.push({page_id:u,skill:m,direction:"outbound",link_type:"wikilink"}):l&&l!==s?o.push({page_id:l,skill:m,direction:"inbound",link_type:"wikilink"}):u&&u!==s&&i.push({page_id:u,skill:m,direction:"outbound",link_type:"wikilink"})}return{page_id:s,inbound:o,outbound:i}}let n=Array.isArray(t.inbound)?t.inbound:Array.isArray(t.backlinks)?t.backlinks:[],r=Array.isArray(t.outbound)?t.outbound:Array.isArray(t.links)?t.links:[];return{page_id:typeof t.page_id=="string"?t.page_id:s,inbound:n,outbound:r}}return{page_id:s,inbound:[],outbound:[]}}var At=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function C(s){if(typeof s!="string")return;let e=At.exec(s.trim());if(!e)return;let[,t,n,r,o]=e,i=(r??"").slice(0,3).padEnd(3,"0"),a=new Date(`${t}T${n}.${i}${o??"Z"}`);return Number.isNaN(a.getTime())?void 0:a}var fe=s=>String(s).padStart(2,"0");function St(s){let e=C(s);return e?`${fe(e.getUTCHours())}:${fe(e.getUTCMinutes())}:${fe(e.getUTCSeconds())}`:""}function Je(s){let e=C(s);return e?`${e.toISOString().slice(0,10)} ${St(s)} UTC`:""}function Qe(s,e){let t=C(s),n=C(e);return!t||!n?"":Ct(n.getTime()-t.getTime())}function Ct(s,e={}){let t=Math.max(0,Math.round(s));if(t<1e3)return`${t} ms`;if(e.tenths&&t<1e4&&t%1e3!==0)return`${(t/1e3).toFixed(1).replace(/\.0$/,"")} s`;let n=Math.round(t/1e3);if(n<60)return`${n} s`;let r=n%60;return r?`${Math.floor(n/60)} min ${r} s`:`${Math.floor(n/60)} min`}function Ye(s){try{let e=JSON.parse(s.body??"{}");return e!==null&&typeof e=="object"&&!Array.isArray(e)?e:{}}catch{return{}}}function Ze(s){switch(s){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return s.replaceAll("_"," ")}}var Xe=600;function b(s){return typeof s=="string"?Q(s,Xe).trim():""}function et(s){let e=(s.body??"").trim();if(s.label_skill!=="escurel:run")return e==="{}"||e==="[]"||e==="null"?"":Q(e,Xe);let t=Ye(s);switch(s.title){case"run-started":return"Run started.";case"run-attempt":{let n=b(t.outcome)||"ended",r=Qe(t.started_at,t.ended_at),o=b(t.error);return`Attempt ${typeof t.attempt=="number"?t.attempt:"?"} ${n}${r?` after ${r}`:""}${o?`: ${o}`:"."}`}case"run-finished":{let n=b(t.status),r=b(t.summary)||b(t.reason)||b(t.error);return[`Run ${n?Ze(n):"finished"}.`,r].filter(Boolean).join(" ")}case"run-progress":{let n=Array.isArray(t.plan)?t.plan:[],r=n.filter(o=>o?.status==="completed").length;return n.length?`Progress: ${r} of ${n.length} steps done.`:"The agent reported progress."}case"run-inject":return b(t.text)?`Message to the agent: ${b(t.text)}`:"A message was sent to the agent.";default:return b(t.summary)||b(t.reason)}}function tt(s){let e=(s.body??"").trim();return e.startsWith("{")&&e!=="{}"}function nt(s){if(!s)return"";try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}var p=class extends R{constructor(){super(...arguments);this.hideHeader=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.assignDrafts={};this.recordSuggestions=[];this.recordSuggestionsLoaded=!1;this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1}static{this.styles=[Ie,w`
+`;var Y=class extends Error{constructor(t,e){super(t),this.name="EscurelRpcError",this.code=e}};function pt(s){return s!==null&&typeof s=="object"?s:void 0}function Z(s,t="The request failed."){if(s instanceof Y)return s;if(typeof s=="string")return new Y(s||t);let e=pt(s),n=[pt(e?.data)?.code,e?.code].find(r=>typeof r=="string"&&r!==""),i=typeof e?.message=="string"&&e.message?e.message:t;return new Y(i,n)}function gt(s){return s instanceof Error?s.message:String(s)}function on(s){if(!(s.label_skill!=="escurel:run-control-result"||!s.body))try{let t=JSON.parse(s.body);if(!t||typeof t!="object")return;let e=t;if(typeof e.action!="string"||typeof e.outcome!="string")return;let n=s.provenance?.control;return{action:e.action,outcome:e.outcome,runId:typeof e.run_id=="string"?e.run_id:null,detail:typeof e.detail=="string"?e.detail:null,newRunId:typeof e.new_run_id=="string"?e.new_run_id:void 0,requestEventId:typeof n?.request_event_id=="string"?n.request_event_id:void 0}}catch{return}}function an(s,t){for(let e of s){let n=on(e);if(n?.action===t.action&&n.requestEventId===t.eventId&&(!t.runId||n.runId===t.runId))return n}}async function ht(s,t,e=5){let n;for(let i=0;i<e;i+=1){let{events:r,next_cursor:o,has_more:a}=await s(n),l=an(r,t);if(l)return l;if(!a||!o)return;n=o}}async function ft(s){let t=s.now()+s.timeoutMs,e=!1;for(;!s.cancelled()&&s.now()<t;){try{let n=await s.find();if(e=!1,n!==void 0)return{kind:"result",result:n}}catch{e=!0}if(s.cancelled())break;await s.sleep(s.intervalMs)}return s.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:e}}function ln(s,t){return t&&(s===9||s===10)?!1:s<=31||s>=127&&s<=159||s>=8203&&s<=8207||s>=8234&&s<=8238||s>=8288&&s<=8292||s>=8294&&s<=8297||s===65279}function mt(s,t){let e="";for(let n of s)ln(n.codePointAt(0),t)||(e+=n);return e}function ce(s,t=400){s.length>t*8&&(s=s.slice(0,t*8));let e=mt(s.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),n=[...e];return n.length<=t?e:`${n.slice(0,t-1).join("")}\u2026`}function ue(s,t=4e3){s.length>t*4&&(s=s.slice(0,t*4));let e=[...mt(s.replace(/\r\n?/g,`
+`),!0)];return e.length<=t?e.join(""):e.slice(0,t).join("")}function ee(s){return s.split("/").pop().replace(/\.md$/,"")}function R(s,t){let e=ee(s);if(t)return ce(e.startsWith(`${t}__`)?e.slice(t.length+2):e,160);let n=e.indexOf("__");return ce(n>=0?e.slice(n+2):e,160)}var dn=8192;function vt(s){if(!s.trim())return"Write a message first.";if(new TextEncoder().encode(s).length>dn)return"The message is too long: at most 8 KiB."}var cn="escurel:run-control",un="escurel:run-control-result";function pe(s){let t=s.filter(r=>r.status==="online"),e=new Map,n=0,i=0;for(let r of t){n+=r.live_runs??0,i+=r.max_concurrent??0;for(let o of r.harnesses??[]){if(o.available===!1)continue;let a=o.name.trim().toLowerCase();if(!a)continue;let l=e.get(a);l?l.supports_inject!==!0&&o.supports_inject===!0&&e.set(a,o):e.set(a,o)}}return{onlineCount:t.length,onlineRunners:t,harnesses:[...e.values()],liveRuns:n,maxConcurrent:i}}function bt(s){let t=s.skill.trim();if(!t)throw new Error("A skill name is required to trigger a run.");let e=s.pageId?.trim(),n=s.harness?.trim(),i=s.title?.trim()||(e?R(e):"Started from the workbench"),r=s.body?.trim()||"Started from the workbench.";return{label_skill:t,...e?{instance_page_id:e}:{},source:"workbench",mime:"text/plain",title:i,body:r,provenance:{manual:{mode:s.mode,...n?{harness:n}:{}}}}}function pn(s){let t={action:s.action};if(s.action==="cancel"||s.action==="retry"||s.action==="inject"){let n=s.runId.trim();if(!n)throw new Error(`${s.action} needs the run (a run id)`);t.run_id=n}if(s.action==="inject"){let n=vt(s.text);if(n)throw new Error(`inject needs a message: ${n}`);t.text=s.text}else if(s.action==="requeue"){let n=s.eventId.trim();if(!n)throw new Error("requeue needs the dead-lettered event (an event id)");t.event_id=n}let e=s.reason?.trim();return e&&(t.reason=e),{label_skill:cn,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(t)}}async function yt(s,t,e={}){if(!s.captureEvent||!s.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let n;try{n=(await s.captureEvent(pn(t))).event_id}catch(r){return{kind:"refused",message:r instanceof Error?r.message:String(r)}}let i="runId"in t?t.runId:void 0;return ft({find:()=>ht(r=>s.listEvents({label_skill:un,newest_first:!0,include_system:!0,limit:50,...r?{cursor:r}:{}}),{eventId:n,action:t.action,...i?{runId:i}:{}}),now:e.now??Date.now,sleep:e.sleep??(r=>new Promise(o=>setTimeout(o,r))),timeoutMs:e.timeoutMs??3e4,intervalMs:e.intervalMs??500,cancelled:e.cancelled??(()=>!1)})}var xt="escurel-agent";function wt(s,t){let e=new Set(t),n=s.is_admin===!0||s.role==="admin",i=r=>e.has(r);return{isAdmin:n,subject:s.subject,...typeof s.tenant=="string"?{tenant:s.tenant}:{},...typeof s.workspace=="string"?{workspace:s.workspace}:{},...typeof s.service=="string"?{service:s.service}:{},availableTools:[...e].sort((r,o)=>r.localeCompare(o)),hasRuns:i("list_events")||i("list_lineage")||i("get_run_tool_calls"),hasChat:i("list_messages")&&i("append_message"),hasAgents:i("list_instances")&&(i("usage_report")||i("list_runtimes")||i("list_events")),hasRuntimes:i("list_runtimes"),hasBackends:n&&(i("list_credentials")||i("list_endpoints")||i("validate_bindings")||i("list_packs")),hasWebhooks:n&&i("admin_webhook_deliveries"),hasInbox:i("list_inbox"),hasCaptureEvent:i("capture_event"),hasAssignEvent:i("assign_event"),hasRunControl:i("capture_event")&&i("list_events")}}function Le(s){return Array.isArray(s)?s.flatMap(t=>typeof t=="string"?[{name:t}]:t&&typeof t=="object"&&typeof t.name=="string"?[t]:[]):s&&typeof s=="object"&&Array.isArray(s.tools)?Le(s.tools):[]}function Oe(s){if(s&&typeof s=="object"){let t=s;if(t.isError){let n=(Array.isArray(t.content)?t.content:[]).find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string"),i=t.structuredContent;throw Z({message:n?.text,code:i?.code},"MCP tool call failed")}if("structuredContent"in t&&t.structuredContent!==void 0)return t.structuredContent;if(Array.isArray(t.content)){let e=t.content.find(n=>typeof n=="object"&&n!==null&&"text"in n&&typeof n.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return s}function kt(s,t){let e={q:s};return t&&(t.k!==void 0&&(e.k=t.k),t.granularity!==void 0&&(e.granularity=t.granularity),t.page_kind!==void 0&&(e.page_kind=t.page_kind),t.skill!==void 0&&t.skill!==""&&(e.skill=t.skill),t.filter!==void 0&&(e.filter=t.filter)),e}function _t(s,t,e){let n={skill_id:s};if(t&&(n.cursor=t),e){let i=Object.entries(e);i[0]&&(n.frontmatter_key=i[0][0],n.frontmatter_value=i[0][1])}return n}function $t(s="both"){return s==="inbound"||s==="in"?"in":s==="outbound"||s==="out"?"out":"both"}function Rt(s,t){if(t&&typeof t=="object"){let e=t;if(Array.isArray(e.edges)){let r=[],o=[];for(let a of e.edges){if(!a||typeof a!="object")continue;let l=typeof a.src_page=="string"?a.src_page:void 0,u=typeof a.dst_page=="string"?a.dst_page:void 0,f=typeof a.link_skill=="string"?a.link_skill:void 0;u===s&&l&&l!==s?r.push({page_id:l,skill:f,direction:"inbound",link_type:"wikilink"}):l===s&&u?o.push({page_id:u,skill:f,direction:"outbound",link_type:"wikilink"}):l&&l!==s?r.push({page_id:l,skill:f,direction:"inbound",link_type:"wikilink"}):u&&u!==s&&o.push({page_id:u,skill:f,direction:"outbound",link_type:"wikilink"})}return{page_id:s,inbound:r,outbound:o}}let n=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],i=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:s,inbound:n,outbound:i}}return{page_id:s,inbound:[],outbound:[]}}var gn=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function q(s){if(typeof s!="string")return;let t=gn.exec(s.trim());if(!t)return;let[,e,n,i,r]=t,o=(i??"").slice(0,3).padEnd(3,"0"),a=new Date(`${e}T${n}.${o}${r??"Z"}`);return Number.isNaN(a.getTime())?void 0:a}var te=s=>String(s).padStart(2,"0");function hn(s){let t=q(s);return t?`${te(t.getUTCHours())}:${te(t.getUTCMinutes())}:${te(t.getUTCSeconds())}`:""}function ge(s){let t=q(s);return t?`${t.toISOString().slice(0,10)} ${hn(s)} UTC`:""}var fn=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];function De(s){let t=q(s);return t?`${fn[t.getUTCMonth()]??""} ${t.getUTCDate()}, ${te(t.getUTCHours())}:${te(t.getUTCMinutes())}`:""}function Et(s,t){let e=q(s),n=q(t);return!e||!n?"":mn(n.getTime()-e.getTime())}function mn(s,t={}){let e=Math.max(0,Math.round(s));if(e<1e3)return`${e} ms`;if(t.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let n=Math.round(e/1e3);if(n<60)return`${n} s`;let i=n%60;return i?`${Math.floor(n/60)} min ${i} s`:`${Math.floor(n/60)} min`}function Tt(s){try{let t=JSON.parse(s.body??"{}");return t!==null&&typeof t=="object"&&!Array.isArray(t)?t:{}}catch{return{}}}function St(s){switch(s){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return s.replaceAll("_"," ")}}var At=600;function _(s){return typeof s=="string"?ue(s,At).trim():""}function qe(s){let t=(s.body??"").trim();if(s.label_skill!=="escurel:run")return t==="{}"||t==="[]"||t==="null"?"":ue(t,At);let e=Tt(s);switch(s.title){case"run-started":return"Run started.";case"run-attempt":{let n=_(e.outcome)||"ended",i=Et(e.started_at,e.ended_at),r=_(e.error);return`Attempt ${typeof e.attempt=="number"?e.attempt:"?"} ${n}${i?` after ${i}`:""}${r?`: ${r}`:"."}`}case"run-finished":{let n=_(e.status),i=_(e.summary)||_(e.reason)||_(e.error);return[`Run ${n?St(n):"finished"}.`,i].filter(Boolean).join(" ")}case"run-progress":{let n=Array.isArray(e.plan)?e.plan:[],i=n.filter(r=>r?.status==="completed").length;return n.length?`Progress: ${i} of ${n.length} steps done.`:"The agent reported progress."}case"run-inject":return _(e.text)?`Message to the agent: ${_(e.text)}`:"A message was sent to the agent.";default:return _(e.summary)||_(e.reason)}}function Be(s){let t=(s.body??"").trim();return t.startsWith("{")&&t!=="{}"}function Fe(s){if(!s)return"";try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}var vn=["summary","message","text","body","description","title","reason"];function fe(s){return s.replace(/```[\s\S]*?```/g," ").replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g,"$1").replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g,(t,e)=>String(e).replace(/[_-]+/g," ").trim()).replace(/`([^`]*)`/g,"$1").replace(/^\s*#{1,6}\s+/gm,"").replace(/[*_~>|]+/g," ").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/\s+/g," ").trim()}function Ne(s){let t=(s.body??"").trim();if(!t)return"";if(s.mime==="application/json"||t.startsWith("{")||t.startsWith("["))try{let n=JSON.parse(t);if(n&&typeof n=="object"&&!Array.isArray(n)){let i=n,r=[];for(let o of vn){let a=i[o];typeof a=="string"&&a.trim()&&r.push(a.trim())}return fe(r.join(" "))}return""}catch{}return fe(t)}function Pt(s){let t=fe(s.title??""),e=Ne(s).slice(0,240).trim();return[t,e].filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,320).trim()}function j(s,t=280){let e=Ne(s);return e?e.length>t?`${e.slice(0,t-1).trimEnd()}\u2026`:e:""}function je(s){let t=[],e=new Set,n=/\[\[([^\]|#]+::[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g,i;for(;(i=n.exec(s))!==null;){let r=i[1].trim();!r||e.has(r)||(e.add(r),t.push(r))}return t}function Mt(s){if(s.source!=="ingest")return;let t=s.provenance;if(!t||typeof t!="object")return;let e=t.blob_id;if(typeof e!="string")return;let n=e.replace(/^sha256:/i,"").trim().toLowerCase();if(!/^[0-9a-f]{12,}$/.test(n))return;let i=(s.label_skill??"").trim()||"document";if(!i.startsWith("escurel:"))return`markdown/instances/${i}/doc-${n.slice(0,12)}.md`}function Ct(s){return s==="escurel"||s.startsWith("escurel:")||s.startsWith("escurel-")}function me(s){return s.replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,t=>t.toUpperCase())}function bn(s){let t=s.frontmatter_excerpt;if(t&&typeof t=="object"){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return s.slug&&s.slug.trim()?me(s.slug):me(R(s.page_id)||ee(s.page_id)||s.page_id)}var yn=new Set(["the","and","for","from","with","this","that","into","have","been","will","about","after","before","under","over","between","across","during","until","against","sent","draft","review","check","all","are","but","not","was","were","has","had","can","may","one","two","per","via","new","old","now","our","your","its","their","der","die","das","und","f\xFCr","mit","von","auf","aus","bei","nach","\xFCber","eine","einer","eines","einem","einen","dem","den","des","ist","sind","wurde","wird"]);function he(s){let t=new Set;for(let e of s.toLowerCase().split(/[^a-z0-9äöüß]+/i))e.length<3||yn.has(e)||/^20\d{2}$/.test(e)||/^q[1-4]$/.test(e)||t.add(e);return t}function xn(s,t,e){let n=s.frontmatter_excerpt??{},i=Array.isArray(n.tags)?n.tags.join(" "):typeof n.tags=="string"?n.tags:"",r=typeof n.summary=="string"?n.summary:"",o=typeof n.statement=="string"?n.statement:"",a=typeof n.id=="string"?n.id:"";return[t,s.slug??"",a,i,r,o,e].join(" ")}function It(s,t){let e=0;for(let n of s)t.has(n)&&e++;return e}function Lt(s,t,e){let i=[],r=new Set;for(let y of e?.wikilinkPages??[])!y.pageId||Ct(y.skill)||r.has(y.pageId)||(r.add(y.pageId),i.push({pageId:y.pageId,title:y.title.trim()||me(R(y.pageId)),skill:y.skill,snippet:"",reason:"Referenced in event",confidence:"high",source:"wikilink",score:10}));let o=new Map;for(let y of t){if(!y.page_id||y.page_kind==="skill"||Ct(y.skill)||r.has(y.page_id))continue;let w=fe(y.snippet??""),k=o.get(y.page_id);if(!k)o.set(y.page_id,{hit:y,snippet:w});else{let B=y.score>k.hit.score?y:k.hit,F=y.score>k.hit.score?w||k.snippet:k.snippet||w;o.set(y.page_id,{hit:B,snippet:F})}}let a=[...o.values()].sort((y,w)=>w.hit.score-y.hit.score),l=e?.ingestDoc?.pageId,u=`${s.title??""} ${Ne(s)}`,f=he(u),d=he(s.title??""),g=[];for(let{hit:y,snippet:w}of a){let k=bn(y),B=typeof y.similarity=="number"?y.similarity:void 0,F=!!(l&&y.page_id===l),Ht=he(xn(y,k,w)),Nt=he(`${k} ${y.slug??""}`),we=It(f,Ht),Ue=It(d,Nt),We=B!==void 0&&B>=.45;if(!F&&!We&&we<2&&Ue<1)continue;let Ve=g.length===0&&i.length===0,Qe=B!==void 0&&B>=.55||we>=3||Ve&&(We||Ue>=1||we>=2);g.push({pageId:y.page_id,title:k,skill:y.skill,snippet:w,reason:F?"Uploaded document":Ve&&Qe?"Best match":"Semantic match",confidence:F?"medium":Qe?"high":"medium",source:F?"ingest_doc":"semantic",score:y.score})}let h=e?.ingestDoc,x=!!(h&&g.some(y=>y.pageId===h.pageId)),C=!!(h&&!r.has(h.pageId)&&!x),z=Math.max(0,4-i.length-(C?1:0));for(let y of g){if(i.length>=4)break;r.has(y.pageId)||i.filter(w=>w.source==="semantic").length>=z&&y.source==="semantic"||(r.add(y.pageId),i.push(y))}return h&&!r.has(h.pageId)&&i.length<4&&(r.add(h.pageId),i.push({pageId:h.pageId,title:h.title.trim()||me(R(h.pageId)),skill:h.skill||"document",snippet:"",reason:"Uploaded document",confidence:i.length===0?"medium":"low",source:"ingest_doc",score:.1})),i.slice(0,4)}function ze(s){let t=s.provenance?.triage_for_event_id;return typeof t=="string"&&t.trim()?t.trim():void 0}function wn(s){let t=[],e=/markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g,n;for(;(n=e.exec(s))!==null;)t.push({pageId:n[0],rationale:s.trim()});for(let i of je(s))t.push({wikilink:i,rationale:s.trim()});return t}function Ot(s,t,e){let n={helperEventId:s,...e.runId?{runId:e.runId}:{},mode:e.mode,...e.harness?{harness:e.harness}:{},status:"queued",steps:[],suggestedCandidates:[]},i=t.filter(a=>a.root_event_id===s||e.runId&&a.run_id===e.runId).slice().sort((a,l)=>(a.at??"").localeCompare(l.at??"")),r=new Set,o=a=>{for(let l of wn(a)){let u=l.pageId??l.wikilink??"";!u||r.has(u)||(r.add(u),n.suggestedCandidates.push(l))}};for(let a of i){!n.runId&&a.run_id&&(n.runId=a.run_id);let l;if(a.body&&a.body.trim().startsWith("{"))try{let u=JSON.parse(a.body);u&&typeof u=="object"&&(l=u)}catch{}if(a.title==="run-started")n.status==="queued"&&(n.status="running");else if(a.title==="run-progress"){n.status==="queued"&&(n.status="running");let u=l?.plan;if(Array.isArray(u)){let f=[];for(let d of u){let g=typeof d=="string"?d.trim():d&&typeof d=="object"&&typeof d.step=="string"?d.step.trim():"";g&&(f.push(g),o(g))}f.length&&(n.steps=f)}}else if(a.title==="run-finished"){n.status="completed";let u=typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():a.body?.trim()||void 0;u&&(n.summary=u,o(u))}else if(a.title==="run-failed"){n.status="failed";let u=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():a.body?.trim()||"Harness run failed.";n.summary=u}}return n}function Dt(s,t){let e=t.skillId.trim();if(!e)throw new Error("A skill is required to ask a harness to triage this event.");let n=t.harness?.trim(),i=j(s,500),r=[`Triage unassigned inbox event \`${s.event_id}\`.`,s.title?`Title: ${s.title}`:"",`Original skill: ${s.label_skill||"unknown"}`,s.source?`Source: ${s.source}`:"",t.linkedDocPageId?`Linked uploaded document: \`${t.linkedDocPageId}\``:"",i?`Excerpt: ${i}`:"","","Search the knowledge base with `search` and `list_instances` to find the best matching target record.",t.mode==="plan"?"Report the top 1\u20133 candidate `markdown/instances/...md` page IDs and a one-line reason for each via `report_progress`. Do not modify or assign the event yet.":`Call \`assign_event\` with \`event_id: "${s.event_id}"\` and the best matching \`instance_page_id\` (or create a new record first if none exists).`].filter((o,a,l)=>o!==""||a>0&&l[a-1]!=="");return{label_skill:e,source:"workbench",mime:"text/plain",title:`Triage: ${s.title||s.event_id}`,body:r.join(`
+`).trim(),provenance:{manual:{mode:t.mode,...n?{harness:n}:{}},triage_for_event_id:s.event_id}}}function qt(s,t){let e=j(s,500);return[`Please triage unassigned Escurel inbox event \`${s.event_id}\`.`,s.title?`- Title: ${s.title}`:"",`- Skill: ${s.label_skill||"unknown"}`,s.source?`- Source: ${s.source}`:"",t?`- Uploaded document: \`${t}\``:"",e?`- Excerpt: ${e}`:"","","Use `search` (and `list_instances` if needed) to find the best matching record, confirm it briefly, and assign it with `assign_event` (`event_id`, `instance_page_id`). If no suitable record exists, suggest creating one first."].filter((i,r,o)=>i!==""||r>0&&o[r-1]!=="").join(`
+`).trim()}function kn(s){return s.toLowerCase().replace(/ä/g,"ae").replace(/ö/g,"oe").replace(/ü/g,"ue").replace(/ß/g,"ss").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,64).replace(/-+$/g,"")||`record-${Date.now()}`}function He(s){return/^[a-zA-Z0-9._-]+$/.test(s)?s:JSON.stringify(s)}function Bt(s,t){let e=t.title.trim()||t.event.title?.trim()||"Untitled record",n=kn(e),i=`markdown/instances/${s.id}/${n}.md`,r=new Set(s.required_frontmatter??[]),o=new Map((s.fields??[]).map(h=>[h.name,h])),a=t.fieldValues??{},l=["---","kind: instance",`id: ${He(n)}`,`skill: ${He(s.id)}`],u=new Set(["kind","id","skill"]),f=(h,x)=>{u.has(h)||!x.trim()||(u.add(h),l.push(`${h}: ${He(x.trim())}`))};r.has("name")||!r.has("title")&&o.has("name")&&!o.has("title")?f("name",a.name||e):f("title",a.title||e);for(let h of r){if(u.has(h))continue;let x=o.get(h),C=a[h]?.trim();if(C)f(h,C);else if(h==="at"||x?.kind==="date"||x?.kind==="datetime"){let z=(t.event.at??"").trim(),y=x?.kind==="date"?z?z.slice(0,10):new Date().toISOString().slice(0,10):z||new Date().toISOString();f(h,y)}else x?.kind==="enum"&&x.values&&x.values.length>0?f(h,x.values[0]):x?.kind==="bool"?f(h,"false"):(x?.kind==="int"||x?.kind==="float")&&f(h,"0")}for(let[h,x]of Object.entries(a))!u.has(h)&&x.trim()&&f(h,x);l.push("---");let d=["",`# ${e}`,""],g=(t.summary??"").trim()||j(t.event,500);if(g&&d.push(g,""),t.linkedDocPageId){let h=R(t.linkedDocPageId),x=t.linkedDocPageId.split("/")[2]||"document";h&&d.push(`Source document: [[${x}::${h}]]`,"")}return d.push(`Created from inbox event \`${t.event.event_id}\`.`,""),{pageId:i,content:l.join(`
+`)+d.join(`
+`)}}var _n=2500,Ft=9e4,$n=6,Rn=2;function ve(s){return s==="escurel"||s.startsWith("escurel:")||s.startsWith("escurel-")}function En(s){return!ve(s.id)&&s.backend?.kind==="markdown"&&s.capabilities?.writable===!0}function A(s,t,e){if(t){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return(e&&e.trim()||R(s)||ee(s)||s).replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,i=>i.toUpperCase())}var m=class extends S{constructor(){super(...arguments);this.hideHeader=!1;this.inlinePreview=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.queueFilter="all";this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.skills=[];this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.candidatesByEvent={};this.candidatesLoadingByEvent={};this.ingestDocByEvent={};this.resolvedTitlesByPage={};this.assignDrafts={};this.assistExpandedByEvent={};this.assistMode="search";this.spotlightQuery="";this.spotlightSkill="";this.spotlightResults=[];this.spotlightLoading=!1;this.spotlightTouched=!1;this.harnessChoice="";this.harnessMode="plan";this.harnessTriageByEvent={};this.createSkillId="";this.createTitle="";this.createNotes="";this.createFields={};this.creating=!1;this.previewOpen=!1;this.previewLoading=!1;this.previewError="";this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1;this.candidateReqSeq=new Map;this.spotlightReqSeq=0;this.harnessPollStartedAt=new Map;this.isConnectedLive=!1}static{this.styles=[ut,I`
       :host {
         display: flex;
         flex-direction: column;
@@ -283,6 +289,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
 
       .tabs {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 4px;
         padding: 6px 14px;
@@ -305,57 +312,96 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         font-weight: 600;
       }
 
+      .tabs-spacer {
+        margin-right: auto;
+      }
+
+      .tabs-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
       .runner-pill {
         display: inline-flex;
         align-items: center;
         gap: 6px;
         padding: 3px 9px;
         border-radius: 999px;
-        font-size: 0.84em;
+        font-size: 0.82em;
         border: 1px solid var(--escurel-border);
       }
 
       .runner-pill.online {
-        color: var(--vscode-charts-green);
-        background: color-mix(in srgb, currentColor 12%, transparent);
-        border-color: color-mix(in srgb, currentColor 35%, transparent);
+        color: var(--vscode-charts-green, #0b6b63);
+        background: color-mix(in srgb, currentColor 11%, transparent);
+        border-color: color-mix(in srgb, currentColor 30%, transparent);
       }
 
       .runner-pill.offline {
-        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
-        background: color-mix(in srgb, currentColor 12%, transparent);
-        border-color: color-mix(in srgb, currentColor 35%, transparent);
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
+        background: color-mix(in srgb, currentColor 11%, transparent);
+        border-color: color-mix(in srgb, currentColor 30%, transparent);
       }
 
       .badge {
         display: inline-flex;
         align-items: center;
-        padding: 2px 7px;
+        padding: 2px 8px;
         border-radius: 999px;
-        font-size: 0.78em;
+        font-size: 0.76em;
         font-weight: 600;
         border: 1px solid var(--escurel-border);
+        white-space: nowrap;
       }
 
       .badge.ok,
       .badge.warn,
       .badge.bad,
-      .badge.accent {
-        background: color-mix(in srgb, currentColor 12%, transparent);
-        border-color: color-mix(in srgb, currentColor 35%, transparent);
+      .badge.accent,
+      .badge.teal {
+        background: color-mix(in srgb, currentColor 11%, transparent);
+        border-color: color-mix(in srgb, currentColor 30%, transparent);
       }
 
       .badge.ok {
-        color: var(--vscode-charts-green);
+        color: var(--vscode-charts-green, #15803d);
       }
       .badge.warn {
-        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
       }
       .badge.bad {
-        color: var(--vscode-errorForeground);
+        color: var(--vscode-errorForeground, #b91c1c);
       }
       .badge.accent {
-        color: var(--vscode-textLink-foreground);
+        color: var(--vscode-textLink-foreground, #1d4ed8);
+      }
+      .badge.teal {
+        color: #0b6b63;
+      }
+
+      .event-status-dot {
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: currentColor;
+        margin-right: 5px;
+        flex: none;
+      }
+
+      .skill-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.75em;
+        font-weight: 500;
+        color: var(--escurel-muted);
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #f8fafc);
+        white-space: nowrap;
       }
 
       .capture-drawer {
@@ -387,16 +433,24 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       select,
       textarea {
         font: inherit;
-        padding: 5px 8px;
-        border-radius: 6px;
+        padding: 6px 9px;
+        border-radius: 7px;
         border: 1px solid var(--vscode-input-border, var(--escurel-border));
         background: var(--vscode-input-background, #ffffff);
         color: var(--vscode-input-foreground, #0f172a);
         box-sizing: border-box;
       }
 
+      input[type='text']:focus,
+      select:focus,
+      textarea:focus {
+        outline: 2px solid color-mix(in srgb, #0b6b63 35%, transparent);
+        outline-offset: 0;
+        border-color: #0b6b63;
+      }
+
       textarea {
-        min-height: 54px;
+        min-height: 60px;
         resize: vertical;
       }
 
@@ -410,18 +464,630 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       main.body {
         flex: 1;
         min-height: 0;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      main.body.log-view {
         overflow: auto;
         padding: 12px 14px;
+        gap: 10px;
+      }
+
+      .banner-wrap {
+        padding: 8px 14px 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        flex: none;
+      }
+
+      .banner {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--escurel-border);
+        font-size: 0.88em;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .banner.error {
+        color: var(--vscode-errorForeground, #b91c1c);
+        background: color-mix(in srgb, currentColor 10%, transparent);
+        border-color: color-mix(in srgb, currentColor 28%, transparent);
+      }
+
+      .banner.ok {
+        color: #0b6b63;
+        background: color-mix(in srgb, #0b6b63 9%, transparent);
+        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+      }
+
+      .banner-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .inbox-tabpanel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      /* ── Master–Detail Split View ── */
+      .triage-split {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: 300px minmax(0, 1fr);
+      }
+
+      .queue-pane {
+        border-right: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #f8fafc);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+      }
+
+      .queue-filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 10px 10px 8px;
+        border-bottom: 1px solid var(--escurel-border);
+      }
+
+      .filter-chip {
+        font-size: 0.78em;
+        font-weight: 500;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-editor-background, #ffffff);
+        color: var(--escurel-muted);
+      }
+
+      .filter-chip[aria-pressed='true'] {
+        background: color-mix(in srgb, #0b6b63 12%, transparent);
+        border-color: color-mix(in srgb, #0b6b63 35%, transparent);
+        color: #084c46;
+        font-weight: 600;
+      }
+
+      .queue-list {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .inbox-row {
+        width: 100%;
+        text-align: left;
+        padding: 9px 10px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: inherit;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+
+      .inbox-row:hover {
+        background: color-mix(in srgb, var(--vscode-foreground, #0f172a) 4%, transparent);
+      }
+
+      .inbox-row[aria-current='true'] {
+        background: color-mix(in srgb, #0b6b63 11%, #ffffff);
+        border-color: color-mix(in srgb, #0b6b63 26%, transparent);
+      }
+
+      .row-top {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .row-title {
+        font-weight: 600;
+        font-size: 0.9em;
+        color: var(--vscode-foreground, #0f172a);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .row-date {
+        font-size: 0.74em;
+        color: var(--escurel-muted);
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+        flex: none;
+      }
+
+      .row-bottom {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .row-meta {
+        font-size: 0.78em;
+        color: var(--escurel-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .row-state {
+        display: inline-flex;
+        align-items: center;
+        font-size: 0.73em;
+        font-weight: 600;
+        white-space: nowrap;
+        flex: none;
+      }
+
+      .row-state.teal {
+        color: #0b6b63;
+      }
+      .row-state.warn {
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
+      }
+      .row-state.ok {
+        color: var(--vscode-charts-green, #15803d);
+      }
+      .row-state.accent {
+        color: var(--vscode-textLink-foreground, #1d4ed8);
+      }
+      .row-state.bad {
+        color: var(--vscode-errorForeground, #b91c1c);
+      }
+
+      .queue-more {
+        margin-top: 4px;
+        width: 100%;
+      }
+
+      /* ── Right Triage Canvas ── */
+      .detail-pane {
+        min-height: 0;
+        min-width: 0;
+        overflow-y: auto;
+        padding: 20px 24px 28px;
+      }
+
+      .detail-inner {
+        max-width: 760px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .detail-header {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .detail-title-row {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .detail-title {
+        margin: 0;
+        font-size: 1.25em;
+        font-weight: 650;
+        line-height: 1.3;
+        overflow-wrap: anywhere;
+      }
+
+      .event-meta {
+        font-size: 0.84em;
+        color: var(--escurel-muted);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+
+      .preview-block {
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--vscode-sideBar-background, #f8fafc);
+        border: 1px solid var(--escurel-border);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .event-body {
+        margin: 0;
+        font-size: 0.91em;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .linked-doc-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.84em;
+        color: var(--escurel-muted);
+        padding-top: 4px;
+        border-top: 1px solid var(--escurel-border);
+      }
+
+      .diag-line {
+        font-size: 0.84em;
+        color: var(--escurel-muted);
+      }
+
+      .section-label {
+        font-size: 0.74em;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--escurel-muted);
+        margin: 0;
+      }
+
+      /* ── Assigned Card ── */
+      .assigned-card {
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+        padding: 14px 16px;
+        background: var(--vscode-editor-background, #ffffff);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .assigned-info {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+      }
+
+      .assigned-title {
+        font-weight: 600;
+        font-size: 0.98em;
+      }
+
+      /* ── Top Candidate Card ── */
+      .candidate-primary {
+        border: 1px solid color-mix(in srgb, #0b6b63 32%, var(--escurel-border));
+        border-radius: 12px;
+        padding: 15px 16px;
+        background: color-mix(in srgb, #0b6b63 5%, var(--vscode-editor-background, #ffffff));
         display: flex;
         flex-direction: column;
         gap: 10px;
       }
 
+      .candidate-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .candidate-title-group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .candidate-title {
+        font-size: 1.02em;
+        font-weight: 650;
+        color: var(--vscode-foreground, #0f172a);
+        overflow-wrap: anywhere;
+      }
+
+      .candidate-snippet {
+        margin: 0;
+        font-size: 0.87em;
+        line-height: 1.45;
+        color: var(--escurel-muted);
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+
+      .candidate-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .other-matches {
+        border: 1px solid var(--escurel-border);
+        border-radius: 10px;
+        background: var(--vscode-editor-background, #ffffff);
+        overflow: hidden;
+      }
+
+      .match-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px;
+        border-top: 1px solid var(--escurel-border);
+      }
+
+      .match-row:first-child {
+        border-top: 0;
+      }
+
+      .match-row-main {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .match-row-title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .match-row-name {
+        font-weight: 600;
+        font-size: 0.9em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .match-row-snippet {
+        font-size: 0.8em;
+        color: var(--escurel-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .match-row-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
+
+      /* ── Harness Recommendation Card ── */
+      .harness-card {
+        border: 1px solid color-mix(in srgb, #1d4ed8 26%, var(--escurel-border));
+        border-radius: 12px;
+        padding: 13px 15px;
+        background: color-mix(in srgb, #1d4ed8 4%, var(--vscode-editor-background, #ffffff));
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .harness-steps {
+        margin: 0;
+        padding-left: 18px;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      /* ── Guided Assignment Assistant ── */
+      .assist-toggle {
+        align-self: flex-start;
+        background: transparent;
+        border: 1px solid var(--escurel-border);
+        color: var(--escurel-muted);
+        font-size: 0.85em;
+        font-weight: 500;
+        padding: 5px 11px;
+        border-radius: 8px;
+      }
+
+      .assist-toggle:hover {
+        color: var(--vscode-foreground, #0f172a);
+        background: var(--vscode-sideBar-background, #f8fafc);
+      }
+
+      .assist-box {
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+        background: var(--vscode-editor-background, #ffffff);
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .empty-match-lead {
+        margin: 0;
+        font-size: 0.92em;
+        color: var(--escurel-muted);
+      }
+
+      .empty-match-lead strong {
+        color: var(--vscode-foreground, #0f172a);
+      }
+
+      .segmented {
+        display: inline-flex;
+        flex-wrap: wrap;
+        gap: 3px;
+        padding: 3px;
+        border-radius: 9px;
+        background: var(--vscode-sideBar-background, #f8fafc);
+        border: 1px solid var(--escurel-border);
+        align-self: flex-start;
+      }
+
+      .seg-btn {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--escurel-muted);
+        font-size: 0.83em;
+        font-weight: 500;
+        padding: 4px 11px;
+        border-radius: 6px;
+      }
+
+      .seg-btn[aria-pressed='true'] {
+        background: var(--vscode-editor-background, #ffffff);
+        border-color: var(--escurel-border);
+        color: var(--vscode-foreground, #0f172a);
+        font-weight: 600;
+        box-shadow: 0 1px 2px color-mix(in srgb, #0f172a 7%, transparent);
+      }
+
+      .spotlight-input {
+        width: 100%;
+      }
+
+      .pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+
+      .helper-note {
+        font-size: 0.83em;
+        color: var(--escurel-muted);
+        margin: 0;
+      }
+
+      .loading-card {
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px dashed var(--escurel-border);
+        font-size: 0.87em;
+        color: var(--escurel-muted);
+      }
+
+      .create-grid {
+        display: grid;
+        grid-template-columns: minmax(170px, 220px) minmax(0, 1fr);
+        gap: 10px;
+      }
+
+      .create-grid .full-row {
+        grid-column: 1 / -1;
+      }
+
+      .create-grid input[type='text'],
+      .create-grid select,
+      .create-grid textarea {
+        width: 100%;
+      }
+
+      .inline-preview-backdrop {
+        position: fixed;
+        inset: 0;
+        background: color-mix(in srgb, var(--vscode-foreground, #0f172a) 28%, transparent);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        z-index: 40;
+      }
+
+      .inline-preview-card {
+        width: min(640px, 100%);
+        max-height: min(76vh, 620px);
+        background: var(--vscode-editor-background, #ffffff);
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+        box-shadow: 0 18px 48px color-mix(in srgb, var(--vscode-foreground, #0f172a) 18%, transparent);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .inline-preview-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #f8fafc);
+      }
+
+      .inline-preview-body {
+        padding: 14px 16px;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .inline-preview-pre {
+        margin: 0;
+        font-size: 0.88em;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      /* ── Event Log Rows ── */
       .filter-bar {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         gap: 8px;
+      }
+
+      .rows {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        width: 100%;
+        max-width: 960px;
+        margin-inline: auto;
       }
 
       .event-card {
@@ -436,37 +1102,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
 
       .event-top {
         display: flex;
-        flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
+        justify-content: space-between;
+        gap: 10px;
       }
 
       .event-title {
         font-weight: 600;
-      }
-
-      .event-meta {
-        font-size: 0.84em;
-        color: var(--escurel-muted);
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-      }
-
-      .event-body {
-        margin: 0;
-        font-size: 0.9em;
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-      }
-
-      .diag-line {
-        font-size: 0.84em;
-        color: var(--escurel-muted);
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 6px;
       }
 
       .event-actions {
@@ -475,65 +1117,6 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         align-items: center;
         gap: 8px;
         margin-top: 2px;
-      }
-
-      .assign-input {
-        min-width: 220px;
-        flex: 1;
-        max-width: 340px;
-      }
-
-      .banner {
-        width: 100%;
-        max-width: 960px;
-        margin-inline: auto;
-        box-sizing: border-box;
-        padding: 8px 10px;
-        border-radius: 6px;
-        border: 1px solid var(--escurel-border);
-        font-size: 0.9em;
-      }
-
-      .banner.error {
-        color: var(--vscode-errorForeground);
-        background: color-mix(in srgb, currentColor 12%, transparent);
-        border-color: color-mix(in srgb, currentColor 35%, transparent);
-      }
-
-      .banner.ok {
-        color: var(--vscode-charts-green);
-        background: color-mix(in srgb, currentColor 12%, transparent);
-        border-color: color-mix(in srgb, currentColor 35%, transparent);
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
-
-      .rows {
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-        width: 100%;
-        max-width: 960px;
-        margin-inline: auto;
-      }
-
-      .event-top {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-      }
-
-      .event-status-dot {
-        display: inline-block;
-        width: 7px;
-        height: 7px;
-        border-radius: 999px;
-        background: currentColor;
-        margin-right: 5px;
       }
 
       details.event-details > summary {
@@ -552,19 +1135,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         overflow-wrap: anywhere;
       }
 
-      .tabs-spacer {
-        margin-right: auto;
-      }
-
-      .tabs-actions {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-
       .event-raw > summary {
         cursor: pointer;
-        font-size: 0.85em;
+        font-size: 0.84em;
         color: var(--escurel-muted);
       }
 
@@ -572,7 +1145,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         margin: 6px 0 0;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
-        font-size: 0.85em;
+        font-size: 0.84em;
       }
 
       .empty-state {
@@ -580,13 +1153,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         text-align: center;
         color: var(--escurel-muted);
         border: 1px dashed var(--escurel-border);
-        border-radius: 8px;
+        border-radius: 10px;
+      }
+
+      .empty-state-margin {
+        margin: 16px;
       }
 
       button {
         font: inherit;
-        padding: 4px 10px;
-        border-radius: 6px;
+        padding: 5px 11px;
+        border-radius: 7px;
         border: 1px solid var(--escurel-border);
         background: var(--vscode-button-secondaryBackground);
         color: var(--vscode-button-secondaryForeground);
@@ -594,17 +1171,30 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       }
 
       button.primary {
-        background: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
+        background: var(--vscode-button-background, #0b6b63);
+        color: var(--vscode-button-foreground, #ffffff);
         border-color: transparent;
+        font-weight: 500;
+      }
+
+      button.ghost {
+        background: transparent;
+        border-color: transparent;
+        color: var(--vscode-textLink-foreground, #0b6b63);
+        padding: 4px 8px;
+      }
+
+      button.ghost:hover {
+        background: color-mix(in srgb, #0b6b63 8%, transparent);
       }
 
       button.link {
         background: none;
         border: none;
         padding: 0;
-        color: var(--vscode-textLink-foreground);
+        color: var(--vscode-textLink-foreground, #0b6b63);
         text-decoration: underline;
+        font-weight: 500;
       }
 
       button:disabled {
@@ -612,19 +1202,58 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         cursor: not-allowed;
       }
 
-      @container (max-width: 720px) {
-        header.panel-header,
-        .tabs,
-        .capture-drawer,
-        main.body {
-          padding-left: 10px;
-          padding-right: 10px;
+      @container (max-width: 780px) {
+        .triage-split {
+          grid-template-columns: 1fr;
+          grid-template-rows: minmax(150px, 34%) minmax(0, 1fr);
         }
-        .assign-input {
-          min-width: 140px;
+        .queue-pane {
+          border-right: 0;
+          border-bottom: 1px solid var(--escurel-border);
+        }
+        .detail-pane {
+          padding: 14px 14px 20px;
+        }
+        .match-row {
+          flex-wrap: wrap;
+        }
+        .create-grid {
+          grid-template-columns: 1fr;
         }
       }
-    `]}updated(t){t.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh()))}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="";try{let[t]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve(),this.loadRecordSuggestions()]);this.runtimes=t.runtimes??[]}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.loading=!1}}}async loadRecordSuggestions(){if(!(!this.transport?.listSkills||!this.transport?.listInstances||this.recordSuggestionsLoaded)){this.recordSuggestionsLoaded=!0;try{let n=(await this.transport.listSkills()).filter(o=>!o.id.startsWith("escurel:")).slice(0,12),r=await Promise.all(n.map(o=>this.transport.listInstances(o.id).then(i=>(i.instances??[]).slice(0,30).map(a=>({pageId:a.page_id,label:typeof a.frontmatter?.title=="string"&&a.frontmatter.title.trim()||typeof a.frontmatter?.name=="string"&&a.frontmatter.name.trim()||a.page_id.replace(/\\/g,"/").split("/").pop()?.replace(/\.md$/i,"")||a.page_id,skill:o.id}))).catch(()=>[])));this.recordSuggestions=r.flat()}catch{this.recordSuggestionsLoaded=!1}}}async loadRows(t,n,r){let o=await r(n?t.cursor:void 0),i=new Map((n?t.events:[]).map(l=>[l.event_id,l])),a=l=>(l.events??[]).forEach(u=>i.set(u.event_id,u));for(a(o);!n&&i.size<t.events.length&&o.has_more&&o.next_cursor;)o=await r(o.next_cursor),a(o);return{events:[...i.values()],...o.next_cursor?{cursor:o.next_cursor}:{},hasMore:!!(o.has_more&&o.next_cursor)}}async loadInbox(t){if(!this.transport?.listInbox)return;let n=t?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,t,async r=>{let o=await this.transport.listInbox({include_diagnostics:!0,limit:50,...r?{cursor:r}:{}});return o.diagnostics&&(n={...o.diagnostics,events:{...n?.events,...o.diagnostics.events}}),o}),this.diagnostics=n}async loadEventLog(t){if(!this.transport?.listEvents)return;let n=this.logLabelFilter.trim()||"escurel:run",r=n===this.logLabel?this.log:{events:[],hasMore:!1},o=await this.loadRows(r,t,i=>this.transport.listEvents({label_skill:n,newest_first:!0,include_system:!0,limit:50,...i?{cursor:i}:{}}));this.logLabel=n,this.log=o}async guard(t){this.errorMessage="";try{await t()}catch(n){this.errorMessage=De(n)}}async switchTab(t){this.tab=t,t==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(t){let n=this.tab==="inbox"?"log":"inbox",r={ArrowRight:n,ArrowLeft:n,Home:"inbox",End:"log"}[t.key];r&&(t.preventDefault(),this.switchTab(r),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${r}`)?.focus()))}async assign(t){let n=(this.assignDrafts[t]??"").trim();if(!n){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=t,this.errorMessage="";try{await this.transport.assignEvent(t,n),this.lastCaptured=void 0,this.statusMessage=`Assigned ${t} to ${n}.`,this.assignDrafts={...this.assignDrafts,[t]:""},await this.loadInbox(!1)}catch(r){this.errorMessage=r instanceof Error?r.message:String(r)}finally{this.assigningId=void 0}}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let t=this.captureSkill.trim();if(!t){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let n=Ue({skill:t,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),r=await this.transport.captureEvent(n);this.lastCaptured={eventId:r.event_id,...r.run_id?{runId:r.run_id}:{}},this.statusMessage=`Captured event ${r.event_id}.`,this.captureTitle="",this.captureBody="",await this.loadInbox(!1)}catch(n){this.errorMessage=n instanceof Error?n.message:String(n)}finally{this.capturing=!1}}emitOpenPage(t){this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:t},bubbles:!0,composed:!0}))}emitOpenRun(t){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:t,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(t){return t==="eligible"||t==="ready"||t==="processed"?"ok":t==="claimed"?"accent":t==="incomplete"||t==="unavailable"||t==="awaiting_assignment"||t==="queued"?"warn":t==="requirements_unmet"||t==="rejected"||t==="error"||t==="dead_letter"?"bad":"accent"}renderCaptureDrawer(){if(!this.captureOpen)return d;let t=pe(this.runtimes);return c`
+    `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0}disconnectedCallback(){this.isConnectedLive=!1,this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}updated(e){e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),e.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId)}selectEventById(e){let n=e.trim();n&&(this.tab="inbox",this.initialEventId=n,this.queueFilter="all",this.visibleInboxEvents.some(i=>i.event_id===n)?this.selectEvent(n):this.selectedEventId=n)}reportError(e){this.errorMessage=e}get visibleInboxEvents(){return this.inbox.events.filter(e=>!ze(e))}get filteredQueueEvents(){let e=this.visibleInboxEvents;return this.queueFilter==="unassigned"?e.filter(n=>!n.instance_page_id):this.queueFilter==="assigned"?e.filter(n=>!!n.instance_page_id):e}get selectedEvent(){let e=this.filteredQueueEvents;if(e.length){if(this.selectedEventId){let n=e.find(i=>i.event_id===this.selectedEventId);if(n)return n}return e[0]}}get userSkills(){return this.skills.filter(e=>!ve(e.id))}get writableSkills(){return this.skills.filter(En)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[e,n]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);this.runtimes=e.runtimes??[],this.skills=n??[],this.syncSelection(),this.syncHarnessStatesFromInbox();let i=this.selectedEvent;i&&(this.syncCreateFormForEvent(i),i.instance_page_id?this.ensureTitleForPage(i.instance_page_id):this.ensureCandidates(i)),this.prefetchCandidates()}catch(e){this.errorMessage=e instanceof Error?e.message:String(e)}finally{this.loading=!1}}}syncSelection(){let e=this.visibleInboxEvents;if(this.initialEventId&&e.some(i=>i.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&e.some(i=>i.event_id===this.selectedEventId))return;let n=e.find(i=>!i.instance_page_id);this.selectedEventId=n?.event_id??e[0]?.event_id}syncHarnessStatesFromInbox(){let e=!1,n={...this.harnessTriageByEvent};for(let i of this.inbox.events){let r=ze(i);if(r){if(!n[r]){let o=i.provenance?.manual;n[r]={helperEventId:i.event_id,...i.run_id?{runId:i.run_id}:{},mode:o?.mode==="run"?"run":"plan",...o?.harness?{harness:o.harness}:{},status:i.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(n[r].status==="queued"||n[r].status==="running")&&(e=!0,this.harnessPollStartedAt.has(r)||this.harnessPollStartedAt.set(r,Date.now()))}}this.harnessTriageByEvent=n,e&&this.startHarnessPolling()}async loadRows(e,n,i){let r=await i(n?e.cursor:void 0),o=new Map((n?e.events:[]).map(l=>[l.event_id,l])),a=l=>(l.events??[]).forEach(u=>o.set(u.event_id,u));for(a(r);!n&&o.size<e.events.length&&r.has_more&&r.next_cursor;)r=await i(r.next_cursor),a(r);return{events:[...o.values()],...r.next_cursor?{cursor:r.next_cursor}:{},hasMore:!!(r.has_more&&r.next_cursor)}}async loadInbox(e){if(!this.transport?.listInbox)return;let n=e?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,e,async i=>{let r=await this.transport.listInbox({include_diagnostics:!0,limit:50,...i?{cursor:i}:{}});return r.diagnostics&&(n={...r.diagnostics,events:{...n?.events,...r.diagnostics.events}}),r}),this.diagnostics=n}async loadEventLog(e){if(!this.transport?.listEvents)return;let n=this.logLabelFilter.trim()||"escurel:run",i=n===this.logLabel?this.log:{events:[],hasMore:!1},r=await this.loadRows(i,e,o=>this.transport.listEvents({label_skill:n,newest_first:!0,include_system:!0,limit:50,...o?{cursor:o}:{}}));this.logLabel=n,this.log=r}async ensureTitleForPage(e){if(!(!e||this.resolvedTitlesByPage[e]||!this.transport?.expand))try{let n=await this.transport.expand(e),i=A(e,n.frontmatter,n.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[e]:{title:i,skill:n.page?.skill??e.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(e){let n=this.transport;if(!n)return[];let i=[],r=je(`${e.title??""}
+${e.body??""}`).slice(0,4);if(r.length&&n.resolve){let g=await Promise.all(r.map(async h=>{try{let x=await n.resolve(`[[${h}]]`);return!x.exists||!x.page?.page_id?null:{pageId:x.page.page_id,title:A(x.page.page_id,void 0,x.page.slug),skill:x.page.skill}}catch{return null}}));for(let h of g)h&&i.push(h)}let o,a=Mt(e);if(a){let g,h=e.label_skill||"document";if(n.expand)try{let x=await n.expand(a);g=A(a,x.frontmatter,x.page?.slug),h=x.page?.skill??h}catch{}g&&(o={pageId:a,title:g,skill:h},this.ingestDocByEvent={...this.ingestDocByEvent,[e.event_id]:o},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[a]:{title:g,skill:h}})}let l=[],u=Pt(e);if(u&&n.search)try{l=(await n.search(u,{k:8,page_kind:"instance"}))?.hits??[]}catch{l=[]}let f=Lt(e,l,{wikilinkPages:i,...o?{ingestDoc:o}:{}}),d={};for(let g of f)this.resolvedTitlesByPage[g.pageId]||(d[g.pageId]={title:g.title,skill:g.skill});return Object.keys(d).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...d}),f}async ensureCandidates(e){if(!this.transport||e.instance_page_id||this.candidatesByEvent[e.event_id]!==void 0||this.candidatesLoadingByEvent[e.event_id])return;let n=(this.candidateReqSeq.get(e.event_id)??0)+1;this.candidateReqSeq.set(e.event_id,n),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!0};try{let i=await this.findCandidatesForEvent(e);if(this.candidateReqSeq.get(e.event_id)!==n)return;this.candidatesByEvent={...this.candidatesByEvent,[e.event_id]:i}}finally{this.candidateReqSeq.get(e.event_id)===n&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!1})}}async prefetchCandidates(){let e=this.visibleInboxEvents.filter(r=>!r.instance_page_id&&this.candidatesByEvent[r.event_id]===void 0).slice(0,$n),n=0,i=async()=>{for(;this.isConnectedLive&&n<e.length;){let r=e[n++];await this.ensureCandidates(r)}};await Promise.all(Array.from({length:Math.min(Rn,e.length)},()=>i()))}selectEvent(e){if(this.selectedEventId===e)return;this.selectedEventId=e,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let n=this.visibleInboxEvents.find(i=>i.event_id===e);n&&(this.syncCreateFormForEvent(n),n.instance_page_id?this.ensureTitleForPage(n.instance_page_id):this.ensureCandidates(n))}onQueueKey(e){if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;let n=this.filteredQueueEvents;if(!n.length)return;let i=Math.max(0,n.findIndex(a=>a.event_id===this.selectedEvent?.event_id)),r=e.key==="ArrowDown"?Math.min(n.length-1,i+1):Math.max(0,i-1),o=n[r];o&&(e.preventDefault(),this.selectEvent(o.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(o.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(e){if(this.createInitEventId===e.event_id)return;this.createInitEventId=e.event_id;let n=this.writableSkills,i=n.find(o=>o.id===e.label_skill)??n.find(o=>o.id==="note")??n[0];this.createSkillId=i?.id??"",this.createTitle=e.title?.trim()??"",this.createNotes=j(e,400);let r={};for(let o of i?.fields??[])o.required&&o.kind==="enum"&&o.values?.length&&(r[o.name]=o.values[0]);this.createFields=r}onCreateSkillChange(e){this.createSkillId=e;let n=this.writableSkills.find(r=>r.id===e),i={};for(let r of n?.fields??[])r.required&&r.kind==="enum"&&r.values?.length&&(i[r.name]=this.createFields[r.name]||r.values[0]);this.createFields=i}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let e=++this.spotlightReqSeq,n=this.spotlightQuery.trim(),i=this.spotlightSkill;this.spotlightLoading=!0;try{let r=[];if(n&&this.transport.search?r=((await this.transport.search(n,{k:10,page_kind:"instance",...i?{skill:i}:{}}))?.hits??[]).filter(a=>a.page_kind!=="skill"&&!ve(a.skill)).reduce((a,l)=>(a.some(u=>u.pageId===l.page_id)||a.push({pageId:l.page_id,title:A(l.page_id,l.frontmatter_excerpt,l.slug),skill:l.skill,snippet:(l.snippet??"").replace(/\s+/g," ").trim()}),a),[]):i&&this.transport.listInstances&&(r=((await this.transport.listInstances(i))?.instances??[]).slice(0,20).map(a=>({pageId:a.page_id,title:A(a.page_id,a.frontmatter),skill:a.skill||i,snippet:typeof a.frontmatter?.summary=="string"?a.frontmatter.summary.trim():""}))),e!==this.spotlightReqSeq)return;this.spotlightResults=r}catch{if(e!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{e===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(e){this.errorMessage="";try{await e()}catch(n){this.errorMessage=gt(n)}}async switchTab(e){this.tab=e,e==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(e){let n=this.tab==="inbox"?"log":"inbox",i={ArrowRight:n,ArrowLeft:n,Home:"inbox",End:"log"}[e.key];i&&(e.preventDefault(),this.switchTab(i),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${i}`)?.focus()))}async assignTarget(e,n,i){let r=n.trim();if(!r){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=e,this.errorMessage="";try{await this.transport.assignEvent(e,r);let o=this.harnessTriageByEvent[e];o?.helperEventId&&this.transport.assignEvent(o.helperEventId,r).catch(()=>{}),this.lastCaptured=void 0;let a=i||this.resolveTargetLabel(r);this.statusMessage=`Assigned to ${a}.`,this.statusOpenPageId=r,this.assignDrafts={...this.assignDrafts,[e]:""},await this.loadInbox(!1);let l=this.visibleInboxEvents.find(u=>!u.instance_page_id&&u.event_id!==e);this.selectedEventId=l?.event_id??this.visibleInboxEvents[0]?.event_id,l&&(this.syncCreateFormForEvent(l),this.ensureCandidates(l))}catch(o){this.errorMessage=o instanceof Error?o.message:String(o)}finally{this.assigningId=void 0}}async createAndAssign(e){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let n=this.writableSkills.find(r=>r.id===this.createSkillId);if(!n){this.errorMessage="Choose a writable skill first.";return}let i=this.createTitle.trim();if(!i){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let r=this.ingestDocByEvent[e.event_id]?.pageId,o=Bt(n,{title:i,summary:this.createNotes,fieldValues:this.createFields,event:e,...r?{linkedDocPageId:r}:{}});await this.transport.updatePage(o.pageId,o.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[o.pageId]:{title:i,skill:n.id}},this.candidatesByEvent={},await this.assignTarget(e.event_id,o.pageId,i)}catch(r){this.errorMessage=r instanceof Error?r.message:String(r)}finally{this.creating=!1}}async askHarnessToTriage(e){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let n=this.skills.find(i=>i.id===e.label_skill&&!ve(i.id))?.id||this.userSkills[0]?.id||e.label_skill;if(!n){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=e.event_id,this.errorMessage="";try{let i=this.ingestDocByEvent[e.event_id]?.pageId,r=Dt(e,{skillId:n,mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},...i?{linkedDocPageId:i}:{}}),o=await this.transport.captureEvent(r),a={helperEventId:o.event_id,...o.run_id?{runId:o.run_id}:{},mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[e.event_id]:a},this.harnessPollStartedAt.set(e.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates()}catch(i){this.errorMessage=i instanceof Error?i.message:String(i)}finally{this.harnessStartingFor=void 0}}startHarnessPolling(){this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{this.pollHarnessStates()},_n))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let e=Object.entries(this.harnessTriageByEvent).filter(([,a])=>a.status==="queued"||a.status==="running");if(!e.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let n=Date.now(),i={...this.harnessTriageByEvent},r=!1;for(let[a,l]of e){let u=this.harnessPollStartedAt.get(a)??n;if(!(n-u>Ft))try{let f=await this.transport.listEvents({root_event_id:l.helperEventId,include_system:!0,limit:50}),d=Ot(l.helperEventId,f.events??[],{mode:l.mode,...l.harness?{harness:l.harness}:{},...l.runId?{runId:l.runId}:{}});for(let g of d.suggestedCandidates)if(!g.pageId&&g.wikilink&&this.transport.resolve)try{let h=await this.transport.resolve(`[[${g.wikilink}]]`);h.exists&&h.page?.page_id&&(g.pageId=h.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[h.page.page_id]:{title:A(h.page.page_id,void 0,h.page.slug),skill:h.page.skill}})}catch{}i[a]=d,r=!0}catch{}}r&&(this.harnessTriageByEvent=i),!Object.values(i).some(a=>(a.status==="queued"||a.status==="running")&&n-(this.harnessPollStartedAt.get(a.helperEventId)??n)<=Ft)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(e){let n=this.ingestDocByEvent[e.event_id]?.pageId,i=qt(e,n);try{await navigator.clipboard.writeText(i)}catch{}this.copiedForEvent=e.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===e.event_id&&(this.copiedForEvent=void 0)},2500)}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let e=this.captureSkill.trim();if(!e){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let n=bt({skill:e,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),i=await this.transport.captureEvent(n);this.lastCaptured={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{}},this.statusMessage=`Captured event ${i.event_id}.`,this.statusOpenPageId=void 0,this.captureTitle="",this.captureBody="",await this.loadInbox(!1)}catch(n){this.errorMessage=n instanceof Error?n.message:String(n)}finally{this.capturing=!1}}emitOpenPage(e){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(e);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:e},bubbles:!0,composed:!0}))}async openInlinePreview(e){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:e,title:this.resolveTargetLabel(e),skill:e.split("/")[2]||"record",body:""};try{let n=await this.transport.expand(e),i=n.frontmatter??{},r=A(e,i,n.page?.slug),o=n.page?.skill??(e.split("/")[2]||"record"),a=typeof i.summary=="string"&&i.summary.trim()?i.summary.trim():void 0,l=(n.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:e,title:r,skill:o,...a?{summary:a}:{},body:l}}catch(n){this.previewError=n instanceof Error?n.message:String(n)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return p;let e=this.previewPage;return c`
+      <div
+        class="inline-preview-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label=${e?.title||"Record preview"}
+        @click=${n=>{n.target===n.currentTarget&&(this.previewOpen=!1)}}
+      >
+        <div class="inline-preview-card" data-inline-preview=${e?.pageId??""}>
+          <div class="inline-preview-head">
+            <div class="candidate-title-group">
+              <span class="candidate-title">${e?.title||"Loading\u2026"}</span>
+              ${e?.skill?c`<span class="skill-pill">${this.humanizeSkillLabel(e.skill)}</span>`:p}
+            </div>
+            <button
+              type="button"
+              data-action="close-inline-preview"
+              @click=${()=>{this.previewOpen=!1}}
+            >
+              Close
+            </button>
+          </div>
+          <div class="inline-preview-body">
+            ${this.previewLoading?c`<div class="loading-card">Loading record…</div>`:this.previewError?c`<div class="banner error">${this.previewError}</div>`:c`
+                    ${e?.summary?c`<p class="event-body"><strong>${e.summary}</strong></p>`:p}
+                    ${e?.body?c`<pre class="inline-preview-pre">${e.body.slice(0,4e3)}</pre>`:c`<p class="helper-note">No body text on this record.</p>`}
+                    <span class="row-meta">${e?.pageId}</span>
+                  `}
+          </div>
+        </div>
+      </div>
+    `}emitOpenRun(e){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:e,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(e){return e==="eligible"||e==="ready"||e==="processed"?"ok":e==="claimed"?"accent":e==="incomplete"||e==="unavailable"||e==="awaiting_assignment"||e==="queued"?"warn":e==="requirements_unmet"||e==="rejected"||e==="error"||e==="dead_letter"?"bad":"accent"}humanizeSkillLabel(e){return e.replace(/[_-]+/g," ").replace(/\b\w/g,n=>n.toUpperCase())}humanizeStatus(e,n,i){let r=n?.state??"";return e.status==="processed"||r==="processed"?{label:"Processed",tone:"ok"}:r==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:r==="dead_letter"||r==="error"||r==="rejected"?{label:"Failed",tone:"bad",...n?.reason?{hint:n.reason}:{}}:!e.instance_page_id&&!e.run_id?i?.hasSuggestedCandidate?{label:"Match suggested",tone:"teal"}:{label:"Needs assignment",tone:"warn"}:r==="eligible"||r==="ready"?{label:"Ready",tone:"ok"}:r==="incomplete"?{label:"Incomplete",tone:"warn",hint:"Waiting for an eligible runner."}:r==="requirements_unmet"||r==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:{label:e.status==="inbox"?"Waiting":e.status,tone:this.diagTone(r||e.status)}}resolveTargetLabel(e){let n=this.resolvedTitlesByPage[e];return n?n.title:A(e)}renderCaptureDrawer(){if(!this.captureOpen)return p;let e=pe(this.runtimes);return c`
       <section class="capture-drawer" aria-label="Capture event or quick trigger">
         <div class="field">
           <label for="capture-skill">Skill (label_skill)</label>
@@ -669,7 +1298,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
             @change=${n=>{this.captureHarness=n.target.value}}
           >
             <option value="">Auto</option>
-            ${t.harnesses.map(n=>c`<option value=${n.name}>${n.name}</option>`)}
+            ${e.harnesses.map(n=>c`<option value=${n.name}>${n.name}</option>`)}
           </select>
         </div>
         <div class="field full-row">
@@ -711,78 +1340,617 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           </button>
         </div>
       </section>
-    `}humanizeSkillLabel(t){return t.replace(/[_-]+/g," ").replace(/\b\w/g,n=>n.toUpperCase())}humanizeStatus(t,n){let r=n?.state??"";return t.status==="processed"||r==="processed"?{label:"Processed",tone:"ok"}:r==="eligible"||r==="ready"?{label:"Ready",tone:"ok",...n?.reason?{hint:n.reason}:{}}:r==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:r==="incomplete"?{label:"Incomplete",tone:"warn",...n?.reason?{hint:n.reason}:{}}:r==="requirements_unmet"||r==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:r==="awaiting_assignment"||!t.instance_page_id&&!t.run_id?{label:"Needs assignment",tone:"warn",hint:"Assign to a record so an agent can work on it."}:r==="dead_letter"||r==="error"||r==="rejected"?{label:"Failed",tone:"bad",...n?.reason?{hint:n.reason}:{}}:{label:t.status==="inbox"?"Waiting":t.status,tone:this.diagTone(r||t.status),...n?.reason?{hint:n.reason}:{}}}resolveTargetLabel(t){let n=this.recordSuggestions.find(o=>o.pageId===t);return n?`${n.label} (${this.humanizeSkillLabel(n.skill)})`:(t.replace(/\\/g,"/").split("/").pop()??t).replace(/\.md$/i,"")}renderEventCard(t,n){let r=n?this.diagnostics?.events?.[t.event_id]:void 0,o=et(t),i=this.assignDrafts[t.event_id]??"",a=this.humanizeStatus(t,r),l=`inbox-records-${t.event_id.replace(/[^a-zA-Z0-9_-]/g,"")}`;return c`
-      <article class="event-card" data-event-id=${t.event_id}>
-        <div class="event-top">
-          <span class="event-title">${t.title||t.event_id}</span>
-          <span class=${`badge ${a.tone}`} data-diag-state=${r?.state??""}>
-            <span class="event-status-dot" aria-hidden="true"></span>${a.label}
+    `}renderHarnessCard(e){let n=this.harnessTriageByEvent[e.event_id];if(!n)return p;let i=n.status==="queued"||n.status==="running";return c`
+      <section class="harness-card" data-harness-triage=${e.event_id}>
+        <div class="candidate-head">
+          <span class="section-label">
+            ${i?"Harness triaging\u2026":n.status==="failed"?"Harness triage failed":"Harness recommendation"}
           </span>
+          <div class="candidate-actions">
+            ${n.harness?c`<span class="skill-pill">${n.harness}</span>`:p}
+            <button
+              type="button"
+              class="ghost"
+              data-open-run=${n.runId??n.helperEventId}
+              @click=${()=>this.emitOpenRun({eventId:n.helperEventId,...n.runId?{runId:n.runId}:{}})}
+            >
+              Open run →
+            </button>
+          </div>
         </div>
-        <div class="event-meta">
-          <span>${this.humanizeSkillLabel(t.label_skill)}</span>
-          ${t.source?c`<span>· ${this.humanizeSkillLabel(t.source)}</span>`:d}
-          ${t.at?c`<span>· ${Je(t.at)}</span>`:d}
-          ${t.instance_page_id?c`<span>· ${this.resolveTargetLabel(t.instance_page_id)}</span>`:c`<span>· Unassigned</span>`}
-        </div>
-        ${o?c`<p class="event-body">${o}</p>`:d}
-        ${a.hint?c`<div class="diag-line">${a.hint}</div>`:d}
-        <div class="event-actions">
-          ${t.instance_page_id?c`<button
+        ${n.summary?c`<p class="event-body">${n.summary}</p>`:p}
+        ${n.steps.length?c`<ul class="harness-steps">
+              ${n.steps.map(r=>c`<li>${r}</li>`)}
+            </ul>`:i?c`<p class="helper-note">Searching your knowledge base and preparing suggestions…</p>`:p}
+        ${n.suggestedCandidates.some(r=>r.pageId)?c`<div class="other-matches">
+              ${n.suggestedCandidates.filter(r=>!!r.pageId).map(r=>c`
+                    <div class="match-row">
+                      <div class="match-row-main">
+                        <div class="match-row-title">
+                          <span class="match-row-name">${this.resolveTargetLabel(r.pageId)}</span>
+                          <span class="skill-pill">${this.humanizeSkillLabel(r.pageId.split("/")[2]||"record")}</span>
+                        </div>
+                        ${r.rationale?c`<span class="match-row-snippet">${r.rationale}</span>`:p}
+                      </div>
+                      <div class="match-row-actions">
+                        <button
+                          type="button"
+                          class="ghost"
+                          @click=${()=>this.emitOpenPage(r.pageId)}
+                        >
+                          Preview
+                        </button>
+                        <button
+                          type="button"
+                          class="primary"
+                          data-assign-harness-btn=${r.pageId}
+                          ?disabled=${this.assigningId===e.event_id}
+                          @click=${()=>void this.assignTarget(e.event_id,r.pageId)}
+                        >
+                          Assign
+                        </button>
+                      </div>
+                    </div>
+                  `)}
+            </div>`:p}
+      </section>
+    `}renderAssignmentAssistant(e,n){let i=pe(this.runtimes),r=i.onlineCount>0,o=this.assistExpandedByEvent[e.event_id]??!n,a=this.spotlightQuery.trim(),l=a.startsWith("markdown/")||a.startsWith("instances/");if(!o)return c`
+        <button
+          type="button"
+          class="assist-toggle"
+          data-action="toggle-assist"
+          @click=${()=>{this.assistExpandedByEvent={...this.assistExpandedByEvent,[e.event_id]:!0}}}
+        >
+          Find another record, ask a harness, or create new
+        </button>
+      `;let f=(this.writableSkills.find(d=>d.id===this.createSkillId)?.fields??[]).filter(d=>d.required&&d.name!=="title"&&d.name!=="name"&&d.name!=="at");return c`
+      <section class="assist-box" data-assist-panel=${e.event_id}>
+        ${n?c`<div class="candidate-head">
+              <span class="section-label">Assignment assistant</span>
+              <button
                 type="button"
-                data-open-page=${t.instance_page_id}
-                @click=${()=>this.emitOpenPage(t.instance_page_id)}
+                class="ghost"
+                @click=${()=>{this.assistExpandedByEvent={...this.assistExpandedByEvent,[e.event_id]:!1}}}
               >
-                Open record
-              </button>`:n?c`
-                  <input
-                    type="text"
-                    class="assign-input"
-                    list=${l}
-                    placeholder="Search or pick a record…"
-                    data-assign-input=${t.event_id}
-                    .value=${i}
-                    @input=${u=>{this.assignDrafts={...this.assignDrafts,[t.event_id]:u.target.value}}}
-                  />
-                  ${this.recordSuggestions.length?c`<datalist id=${l}>
-                        ${this.recordSuggestions.map(u=>c`<option value=${u.pageId}>${u.label} (${u.skill})</option>`)}
-                      </datalist>`:d}
+                Hide
+              </button>
+            </div>`:c`<p class="empty-match-lead">
+              <strong>No strong match found yet</strong> — search your knowledge base, ask an agent harness, or create a new record.
+            </p>`}
+
+        <div class="segmented" role="group" aria-label="Assignment options">
+          <button
+            type="button"
+            class="seg-btn"
+            data-assist-mode="search"
+            aria-pressed=${this.assistMode==="search"?"true":"false"}
+            @click=${()=>{this.assistMode="search"}}
+          >
+            Search
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            data-assist-mode="harness"
+            aria-pressed=${this.assistMode==="harness"?"true":"false"}
+            @click=${()=>{this.assistMode="harness"}}
+          >
+            Ask Harness
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            data-assist-mode="create"
+            aria-pressed=${this.assistMode==="create"?"true":"false"}
+            @click=${()=>{this.assistMode="create",this.syncCreateFormForEvent(e)}}
+          >
+            Create New
+          </button>
+        </div>
+
+        ${this.assistMode==="search"?c`
+              <input
+                type="text"
+                class="spotlight-input"
+                data-spotlight-search=${e.event_id}
+                placeholder="Search records semantically or by keyword…"
+                .value=${this.spotlightQuery}
+                @input=${d=>{this.spotlightQuery=d.target.value,this.scheduleSpotlightSearch()}}
+              />
+              ${this.userSkills.length?c`<div class="pill-row" role="group" aria-label="Filter search by skill">
+                    <button
+                      type="button"
+                      class="filter-chip"
+                      aria-pressed=${this.spotlightSkill===""?"true":"false"}
+                      @click=${()=>{this.spotlightSkill="",this.spotlightTouched=!!this.spotlightQuery.trim(),this.runSpotlightSearch()}}
+                    >
+                      All
+                    </button>
+                    ${this.userSkills.slice(0,8).map(d=>c`
+                        <button
+                          type="button"
+                          class="filter-chip"
+                          data-skill-filter=${d.id}
+                          aria-pressed=${this.spotlightSkill===d.id?"true":"false"}
+                          @click=${()=>{this.spotlightSkill=d.id,this.spotlightTouched=!0,this.runSpotlightSearch()}}
+                        >
+                          ${d.title||this.humanizeSkillLabel(d.id)}
+                        </button>
+                      `)}
+                  </div>`:p}
+              ${this.spotlightLoading?c`<div class="loading-card">Searching records…</div>`:this.spotlightResults.length||l?c`<div class="other-matches">
+                      ${l?c`
+                            <div class="match-row">
+                              <div class="match-row-main">
+                                <div class="match-row-title">
+                                  <span class="match-row-name">${a}</span>
+                                  <span class="skill-pill">Direct path</span>
+                                </div>
+                              </div>
+                              <div class="match-row-actions">
+                                <button
+                                  type="button"
+                                  class="primary"
+                                  data-assign-direct-btn=${e.event_id}
+                                  ?disabled=${this.assigningId===e.event_id}
+                                  @click=${()=>void this.assignTarget(e.event_id,a)}
+                                >
+                                  Assign
+                                </button>
+                              </div>
+                            </div>
+                          `:p}
+                      ${this.spotlightResults.map(d=>c`
+                          <div class="match-row" data-search-hit=${d.pageId}>
+                            <div class="match-row-main">
+                              <div class="match-row-title">
+                                <span class="match-row-name" title=${d.title}>${d.title}</span>
+                                <span class="skill-pill">${this.humanizeSkillLabel(d.skill)}</span>
+                              </div>
+                              ${d.snippet?c`<span class="match-row-snippet">${d.snippet}</span>`:p}
+                            </div>
+                            <div class="match-row-actions">
+                              <button
+                                type="button"
+                                class="ghost"
+                                @click=${()=>this.emitOpenPage(d.pageId)}
+                              >
+                                Preview
+                              </button>
+                              <button
+                                type="button"
+                                data-assign-search-btn=${d.pageId}
+                                ?disabled=${this.assigningId===e.event_id}
+                                @click=${()=>void this.assignTarget(e.event_id,d.pageId,d.title)}
+                              >
+                                Assign
+                              </button>
+                            </div>
+                          </div>
+                        `)}
+                    </div>`:this.spotlightTouched?c`<p class="helper-note">No matching records found. Try another term, pick a skill above, or switch to Create New.</p>`:c`<p class="helper-note">Type a topic or click a skill pill to browse existing records.</p>`}
+            `:p}
+
+        ${this.assistMode==="harness"?r?c`
+                <p class="helper-note">
+                  Ask a local runner harness to search your knowledge base and recommend or assign the best record.
+                </p>
+                <div class="field">
+                  <label>Harness</label>
+                  <div class="pill-row">
+                    <button
+                      type="button"
+                      class="filter-chip"
+                      aria-pressed=${this.harnessChoice===""?"true":"false"}
+                      @click=${()=>{this.harnessChoice=""}}
+                    >
+                      Auto
+                    </button>
+                    ${i.harnesses.map(d=>c`
+                        <button
+                          type="button"
+                          class="filter-chip"
+                          aria-pressed=${this.harnessChoice===d.name?"true":"false"}
+                          @click=${()=>{this.harnessChoice=d.name}}
+                        >
+                          ${d.name}
+                        </button>
+                      `)}
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Mode</label>
+                  <div class="pill-row">
+                    <button
+                      type="button"
+                      class="filter-chip"
+                      aria-pressed=${this.harnessMode==="plan"?"true":"false"}
+                      @click=${()=>{this.harnessMode="plan"}}
+                    >
+                      Suggest first (Plan)
+                    </button>
+                    <button
+                      type="button"
+                      class="filter-chip"
+                      aria-pressed=${this.harnessMode==="run"?"true":"false"}
+                      @click=${()=>{this.harnessMode="run"}}
+                    >
+                      Auto-assign (Run)
+                    </button>
+                  </div>
+                </div>
+                <div class="drawer-actions">
                   <button
                     type="button"
                     class="primary"
-                    data-assign-btn=${t.event_id}
-                    ?disabled=${this.assigningId===t.event_id}
-                    @click=${()=>void this.assign(t.event_id)}
+                    data-ask-harness-btn=${e.event_id}
+                    ?disabled=${this.harnessStartingFor===e.event_id}
+                    @click=${()=>void this.askHarnessToTriage(e)}
                   >
-                    ${this.assigningId===t.event_id?"Assigning\u2026":"Assign"}
+                    ${this.harnessStartingFor===e.event_id?"Starting harness\u2026":"Ask Harness to Triage"}
                   </button>
-                `:d}
-          ${t.run_id?c`<button
+                  <button
+                    type="button"
+                    data-copy-prompt-btn=${e.event_id}
+                    @click=${()=>void this.copyTriagePrompt(e)}
+                  >
+                    ${this.copiedForEvent===e.event_id?"Copied":"Copy Triage Prompt"}
+                  </button>
+                </div>
+              `:c`
+                <p class="helper-note">
+                  Local runner is offline — start it to run an agent harness right here, or copy a ready-made prompt for Claude / Codex.
+                </p>
+                <div class="drawer-actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    data-action="start-runner"
+                    @click=${()=>this.emitStartRunner()}
+                  >
+                    Start Local Runner
+                  </button>
+                  <button
+                    type="button"
+                    data-copy-prompt-btn=${e.event_id}
+                    @click=${()=>void this.copyTriagePrompt(e)}
+                  >
+                    ${this.copiedForEvent===e.event_id?"Copied":"Copy Triage Prompt"}
+                  </button>
+                </div>
+              `:p}
+
+        ${this.assistMode==="create"?this.writableSkills.length?c`
+                <div class="create-grid">
+                  <div class="field">
+                    <label for="create-skill">Skill</label>
+                    <select
+                      id="create-skill"
+                      .value=${this.createSkillId}
+                      @change=${d=>{this.onCreateSkillChange(d.target.value)}}
+                    >
+                      ${this.writableSkills.map(d=>c`<option value=${d.id}>${d.title||this.humanizeSkillLabel(d.id)}</option>`)}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="create-title">Title</label>
+                    <input
+                      id="create-title"
+                      type="text"
+                      data-create-title=${e.event_id}
+                      .value=${this.createTitle}
+                      @input=${d=>{this.createTitle=d.target.value}}
+                    />
+                  </div>
+                  ${f.map(d=>d.kind==="enum"&&d.values?.length?c`
+                          <div class="field">
+                            <label for=${`create-field-${d.name}`}>${d.label||this.humanizeSkillLabel(d.name)}</label>
+                            <select
+                              id=${`create-field-${d.name}`}
+                              .value=${this.createFields[d.name]??d.values[0]}
+                              @change=${g=>{this.createFields={...this.createFields,[d.name]:g.target.value}}}
+                            >
+                              ${d.values.map(g=>c`<option value=${g}>${g}</option>`)}
+                            </select>
+                          </div>
+                        `:c`
+                          <div class="field">
+                            <label for=${`create-field-${d.name}`}>${d.label||this.humanizeSkillLabel(d.name)}</label>
+                            <input
+                              id=${`create-field-${d.name}`}
+                              type="text"
+                              .value=${this.createFields[d.name]??""}
+                              @input=${g=>{this.createFields={...this.createFields,[d.name]:g.target.value}}}
+                            />
+                          </div>
+                        `)}
+                  <div class="field full-row">
+                    <label for="create-notes">Notes (optional)</label>
+                    <textarea
+                      id="create-notes"
+                      .value=${this.createNotes}
+                      @input=${d=>{this.createNotes=d.target.value}}
+                    ></textarea>
+                  </div>
+                </div>
+                <div class="drawer-actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    data-create-assign-btn=${e.event_id}
+                    ?disabled=${this.creating||this.assigningId===e.event_id}
+                    @click=${()=>void this.createAndAssign(e)}
+                  >
+                    ${this.creating?"Creating\u2026":"Create & Assign"}
+                  </button>
+                </div>
+              `:c`<p class="helper-note">No writable markdown skills are available in this knowledge base.</p>`:p}
+      </section>
+    `}renderDetailPane(e){let n=this.diagnostics?.events?.[e.event_id],i=this.candidatesByEvent[e.event_id],r=!!this.candidatesLoadingByEvent[e.event_id],o=!!(!e.instance_page_id&&i?.some(g=>g.confidence==="high"||g.confidence==="medium")),a=this.humanizeStatus(e,n,{hasSuggestedCandidate:o}),l=qe(e)||j(e,420),u=this.ingestDocByEvent[e.event_id],f=i?.[0],d=i?.slice(1)??[];return c`
+      <div class="detail-inner" data-detail-event-id=${e.event_id}>
+        <div class="detail-header">
+          <div class="detail-title-row">
+            <h2 class="detail-title">${e.title||e.event_id}</h2>
+            <span class=${`badge ${a.tone}`} data-diag-state=${n?.state??""}>
+              <span class="event-status-dot" aria-hidden="true"></span>${a.label}
+            </span>
+          </div>
+          <div class="event-meta">
+            <span>${this.humanizeSkillLabel(e.label_skill)}</span>
+            ${e.source?c`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:p}
+            ${e.at?c`<span title=${ge(e.at)}>· ${De(e.at)}</span>`:p}
+          </div>
+        </div>
+
+        ${l||u&&f?.pageId!==u.pageId?c`
+              <div class="preview-block">
+                ${l?c`<p class="event-body">${l}</p>`:p}
+                ${u&&f?.pageId!==u.pageId?c`<div class="linked-doc-row">
+                      <span>Uploaded file: <strong>${u.title}</strong></span>
+                      <button
+                        type="button"
+                        class="link"
+                        @click=${()=>this.emitOpenPage(u.pageId)}
+                      >
+                        Open
+                      </button>
+                    </div>`:p}
+              </div>
+            `:p}
+
+        ${a.hint?c`<div class="diag-line">${a.hint}</div>`:p}
+
+        ${e.instance_page_id?c`
+              <section class="assigned-card">
+                <div class="assigned-info">
+                  <span class="section-label">Assigned record</span>
+                  <span class="assigned-title">${this.resolveTargetLabel(e.instance_page_id)}</span>
+                </div>
+                <div class="candidate-actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    data-open-page=${e.instance_page_id}
+                    @click=${()=>this.emitOpenPage(e.instance_page_id)}
+                  >
+                    Open record
+                  </button>
+                  ${e.run_id?c`<button
+                        type="button"
+                        data-open-run=${e.run_id}
+                        @click=${()=>this.emitOpenRun({runId:e.run_id,eventId:e.event_id,skill:e.label_skill,pageId:e.instance_page_id})}
+                      >
+                        View run →
+                      </button>`:p}
+                </div>
+              </section>
+            `:c`
+              ${r&&!i?c`<div class="loading-card">Searching your knowledge base for matching records…</div>`:f?c`
+                      <section class="candidate-primary" data-top-candidate=${f.pageId}>
+                        <div class="candidate-head">
+                          <span class="section-label">Suggested match</span>
+                          <span class="badge teal">${f.reason}</span>
+                        </div>
+                        <div class="candidate-title-group">
+                          <span class="candidate-title">${f.title}</span>
+                          <span class="skill-pill">${this.humanizeSkillLabel(f.skill)}</span>
+                        </div>
+                        ${f.snippet?c`<p class="candidate-snippet">${f.snippet}</p>`:p}
+                        <div class="candidate-actions">
+                          <button
+                            type="button"
+                            class="primary"
+                            data-assign-candidate-btn=${f.pageId}
+                            ?disabled=${this.assigningId===e.event_id}
+                            @click=${()=>void this.assignTarget(e.event_id,f.pageId,f.title)}
+                          >
+                            ${this.assigningId===e.event_id?"Assigning\u2026":`Assign to "${f.title}"`}
+                          </button>
+                          <button
+                            type="button"
+                            @click=${()=>this.emitOpenPage(f.pageId)}
+                          >
+                            Preview
+                          </button>
+                        </div>
+                      </section>
+                      ${d.length?c`
+                            <span class="section-label">Other close matches</span>
+                            <div class="other-matches">
+                              ${d.map(g=>c`
+                                  <div class="match-row" data-candidate-row=${g.pageId}>
+                                    <div class="match-row-main">
+                                      <div class="match-row-title">
+                                        <span class="match-row-name" title=${g.title}>${g.title}</span>
+                                        <span class="skill-pill">${this.humanizeSkillLabel(g.skill)}</span>
+                                      </div>
+                                      ${g.snippet?c`<span class="match-row-snippet">${g.snippet}</span>`:c`<span class="match-row-snippet">${g.reason}</span>`}
+                                    </div>
+                                    <div class="match-row-actions">
+                                      <button
+                                        type="button"
+                                        class="ghost"
+                                        @click=${()=>this.emitOpenPage(g.pageId)}
+                                      >
+                                        Preview
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-assign-candidate-btn=${g.pageId}
+                                        ?disabled=${this.assigningId===e.event_id}
+                                        @click=${()=>void this.assignTarget(e.event_id,g.pageId,g.title)}
+                                      >
+                                        Assign
+                                      </button>
+                                    </div>
+                                  </div>
+                                `)}
+                            </div>
+                          `:p}
+                    `:p}
+
+              ${this.renderHarnessCard(e)}
+              ${!r||i?this.renderAssignmentAssistant(e,!!f):p}
+            `}
+
+        <details class="event-details">
+          <summary>Technical details</summary>
+          <div class="details-grid">
+            <span>Event ID: ${e.event_id}</span>
+            ${e.instance_page_id?c`<span>Target path: ${e.instance_page_id}</span>`:p}
+            ${n?.reason?c`<span>Diagnostic: ${n.reason}</span>`:p}
+            ${Be(e)?c`<details class="event-raw">
+                  <summary>Raw event data</summary>
+                  <pre>${Fe(e.body??void 0)}</pre>
+                </details>`:p}
+          </div>
+        </details>
+      </div>
+    `}renderLogEventCard(e){let n=qe(e),i=this.humanizeStatus(e,void 0);return c`
+      <article class="event-card" data-event-id=${e.event_id}>
+        <div class="event-top">
+          <span class="event-title">${e.title||e.event_id}</span>
+          <span class=${`badge ${i.tone}`}>
+            <span class="event-status-dot" aria-hidden="true"></span>${i.label}
+          </span>
+        </div>
+        <div class="event-meta">
+          <span>${this.humanizeSkillLabel(e.label_skill)}</span>
+          ${e.source?c`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:p}
+          ${e.at?c`<span>· ${ge(e.at)}</span>`:p}
+          ${e.instance_page_id?c`<span>· ${this.resolveTargetLabel(e.instance_page_id)}</span>`:c`<span>· Unassigned</span>`}
+        </div>
+        ${n?c`<p class="event-body">${n}</p>`:p}
+        <div class="event-actions">
+          ${e.instance_page_id?c`<button
                 type="button"
-                data-open-run=${t.run_id}
-                @click=${()=>this.emitOpenRun({runId:t.run_id,eventId:t.event_id,skill:t.label_skill,...t.instance_page_id?{pageId:t.instance_page_id}:{}})}
+                data-open-page=${e.instance_page_id}
+                @click=${()=>this.emitOpenPage(e.instance_page_id)}
+              >
+                Open record
+              </button>`:p}
+          ${e.run_id?c`<button
+                type="button"
+                data-open-run=${e.run_id}
+                @click=${()=>this.emitOpenRun({runId:e.run_id,eventId:e.event_id,skill:e.label_skill,...e.instance_page_id?{pageId:e.instance_page_id}:{}})}
               >
                 View run →
-              </button>`:d}
+              </button>`:p}
         </div>
         <details class="event-details">
           <summary>Details</summary>
           <div class="details-grid">
-            <span>Event ID: ${t.event_id}</span>
-            ${t.instance_page_id?c`<span>Target path: ${t.instance_page_id}</span>`:d}
-            ${r?.reason?c`<span>Diagnostic: ${r.reason}</span>`:d}
-            ${tt(t)?c`<details class="event-raw">
+            <span>Event ID: ${e.event_id}</span>
+            ${e.instance_page_id?c`<span>Target path: ${e.instance_page_id}</span>`:p}
+            ${Be(e)?c`<details class="event-raw">
                   <summary>Raw event data</summary>
-                  <pre>${nt(t.body??void 0)}</pre>
-                </details>`:d}
+                  <pre>${Fe(e.body??void 0)}</pre>
+                </details>`:p}
           </div>
         </details>
       </article>
-    `}render(){let t=pe(this.runtimes),n=t.onlineCount>0,r=c`
+    `}renderInboxView(){let e=this.visibleInboxEvents;if(!e.length)return c`
+        <div class="empty-state empty-state-margin" role="status">
+          ${this.loading?"Loading inbox\u2026":"Inbox is clear. Capture an event to trigger a run."}
+        </div>
+      `;let n=e.filter(l=>!l.instance_page_id).length,i=e.length-n,r=n>0&&i>0,o=this.filteredQueueEvents,a=this.selectedEvent;return c`
+      <div class="triage-split">
+        <aside class="queue-pane" aria-label="Inbox queue">
+          ${r?c`
+                <div class="queue-filters" role="group" aria-label="Filter inbox items">
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    data-queue-filter="all"
+                    aria-pressed=${this.queueFilter==="all"?"true":"false"}
+                    @click=${()=>{this.queueFilter="all"}}
+                  >
+                    All (${e.length})
+                  </button>
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    data-queue-filter="unassigned"
+                    aria-pressed=${this.queueFilter==="unassigned"?"true":"false"}
+                    @click=${()=>{this.queueFilter="unassigned"}}
+                  >
+                    Needs assignment (${n})
+                  </button>
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    data-queue-filter="assigned"
+                    aria-pressed=${this.queueFilter==="assigned"?"true":"false"}
+                    @click=${()=>{this.queueFilter="assigned"}}
+                  >
+                    Assigned (${i})
+                  </button>
+                </div>
+              `:p}
+          <div class="queue-list" @keydown=${this.onQueueKey}>
+            ${o.map(l=>{let u=this.diagnostics?.events?.[l.event_id],f=this.candidatesByEvent[l.event_id],d=!!(!l.instance_page_id&&f?.some(C=>C.confidence==="high"||C.confidence==="medium")),g=this.humanizeStatus(l,u,{hasSuggestedCandidate:d}),h=g.label==="Match suggested"?"Suggested":g.label,x=a?.event_id===l.event_id;return c`
+                <button
+                  type="button"
+                  class="inbox-row"
+                  data-event-id=${l.event_id}
+                  data-diag-state=${u?.state??""}
+                  aria-current=${x?"true":"false"}
+                  @click=${()=>this.selectEvent(l.event_id)}
+                >
+                  <div class="row-top">
+                    <span class="row-title" title=${l.title||l.event_id}>
+                      ${l.title||l.event_id}
+                    </span>
+                    ${l.at?c`<span class="row-date" title=${ge(l.at)}>${De(l.at)}</span>`:p}
+                  </div>
+                  <div class="row-bottom">
+                    <span class="row-meta">
+                      ${this.humanizeSkillLabel(l.label_skill)}${l.source?` \xB7 ${this.humanizeSkillLabel(l.source)}`:""}
+                    </span>
+                    <span class=${`row-state ${g.tone}`}>
+                      <span class="event-status-dot" aria-hidden="true"></span>${h}
+                    </span>
+                  </div>
+                </button>
+              `})}
+            ${this.inbox.hasMore?c`<button
+                  type="button"
+                  class="queue-more"
+                  @click=${()=>void this.guard(()=>this.loadInbox(!0))}
+                >
+                  Load more
+                </button>`:p}
+          </div>
+        </aside>
+        <section class="detail-pane" aria-label="Selected inbox item">
+          ${a?this.renderDetailPane(a):c`<div class="empty-state">Select an inbox item to triage it.</div>`}
+        </section>
+      </div>
+    `}render(){let e=pe(this.runtimes),n=e.onlineCount>0,i=this.visibleInboxEvents.length,r=c`
       <span class=${`runner-pill ${n?"online":"offline"}`}>
-        ${n?`${t.onlineCount} runner${t.onlineCount===1?"":"s"} online`:"No runner online"}
+        ${n?`${e.onlineCount} runner${e.onlineCount===1?"":"s"} online`:"No runner online"}
       </span>
-      ${n?d:c`<button
+      ${n?p:c`<button
             type="button"
             data-action="start-runner"
             @click=${()=>this.emitStartRunner()}
@@ -797,9 +1965,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       >
         ${this.captureOpen?"Close Drawer":"+ Run Skill"}
       </button>
-      ${this.hideHeader?d:c`<button type="button" @click=${()=>void this.refresh()}>Refresh</button>`}
+      ${this.hideHeader?p:c`<button type="button" @click=${()=>void this.refresh()}>Refresh</button>`}
     `;return c`
-      ${this.hideHeader?d:c`<header class="panel-header">
+      ${this.hideHeader?p:c`<header class="panel-header">
             <span class="title">Inbox &amp; Events</span>
             ${r}
           </header>`}
@@ -816,7 +1984,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           aria-selected=${this.tab==="inbox"?"true":"false"}
           @click=${()=>void this.switchTab("inbox")}
         >
-          Inbox (${this.inbox.events.length})
+          Inbox (${i})
         </button>
         <button
           type="button"
@@ -831,33 +1999,48 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         >
           Event Log
         </button>
-        ${this.hideHeader?c`<span class="tabs-spacer"></span><div class="tabs-actions">${r}</div>`:d}
+        ${this.hideHeader?c`<span class="tabs-spacer"></span><div class="tabs-actions">${r}</div>`:p}
       </nav>
 
       ${this.renderCaptureDrawer()}
 
-      <main class="body">
-        ${this.errorMessage?c`<div class="banner error" role="alert">${this.errorMessage}</div>`:d}
-        ${this.statusMessage?c`<div class="banner ok" role="status">
-              <span>${this.statusMessage}</span>
-              ${this.lastCaptured?c`<button
-                    type="button"
-                    class="link"
-                    @click=${()=>this.emitOpenRun({eventId:this.lastCaptured.eventId,...this.lastCaptured.runId?{runId:this.lastCaptured.runId}:{}})}
-                  >
-                    Open run →
-                  </button>`:d}
-            </div>`:d}
+      <main class=${this.tab==="log"?"body log-view":"body"}>
+        ${this.errorMessage||this.statusMessage?c`<div class="banner-wrap">
+              ${this.errorMessage?c`<div class="banner error" role="alert">${this.errorMessage}</div>`:p}
+              ${this.statusMessage?c`<div class="banner ok" role="status">
+                    <span>${this.statusMessage}</span>
+                    <span class="banner-actions">
+                      ${this.statusOpenPageId?c`<button
+                            type="button"
+                            class="link"
+                            @click=${()=>this.emitOpenPage(this.statusOpenPageId)}
+                          >
+                            Open record →
+                          </button>`:p}
+                      ${this.lastCaptured?c`<button
+                            type="button"
+                            class="link"
+                            @click=${()=>this.emitOpenRun({eventId:this.lastCaptured.eventId,...this.lastCaptured.runId?{runId:this.lastCaptured.runId}:{}})}
+                          >
+                            Open run →
+                          </button>`:p}
+                    </span>
+                  </div>`:p}
+            </div>`:p}
 
-        <div id="events-panel" class="rows" role="tabpanel" aria-labelledby=${`tab-${this.tab}`}>
-        ${this.tab==="inbox"?this.inbox.events.length?c`
-                ${this.inbox.events.map(o=>this.renderEventCard(o,!0))}
-                ${this.inbox.hasMore?c`<button type="button" @click=${()=>void this.guard(()=>this.loadInbox(!0))}>
-                      Load more
-                    </button>`:d}
-              `:c`<div class="empty-state" role="status">
-                ${this.loading?"Loading inbox\u2026":"Inbox is clear. Capture an event to trigger a run."}
-              </div>`:c`
+        ${this.tab==="inbox"?c`<div
+              id="events-panel"
+              class="inbox-tabpanel"
+              role="tabpanel"
+              aria-labelledby="tab-inbox"
+            >
+              ${this.renderInboxView()}
+            </div>`:c`<div
+              id="events-panel"
+              class="rows"
+              role="tabpanel"
+              aria-labelledby="tab-log"
+            >
               <div class="filter-bar">
                 <label for="log-label-filter">Filter by skill</label>
                 <input
@@ -877,17 +2060,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
                 </button>
               </div>
               ${this.log.events.length?c`
-                    ${this.log.events.map(o=>this.renderEventCard(o,!1))}
+                    ${this.log.events.map(o=>this.renderLogEventCard(o))}
                     ${this.log.hasMore?c`<button type="button" @click=${()=>void this.guard(()=>this.loadEventLog(!0))}>
                           Load more
-                        </button>`:d}
+                        </button>`:p}
                   `:c`<div class="empty-state" role="status">
                     No events found for <code>${this.logLabelFilter||"escurel:run"}</code>.
                   </div>`}
-            `}
-        </div>
+            </div>`}
       </main>
-    `}};h([q({attribute:!1})],p.prototype,"transport",2),h([q({type:Boolean})],p.prototype,"hideHeader",2),h([f()],p.prototype,"tab",2),h([f()],p.prototype,"inbox",2),h([f()],p.prototype,"diagnostics",2),h([f()],p.prototype,"log",2),h([f()],p.prototype,"logLabelFilter",2),h([f()],p.prototype,"runtimes",2),h([f()],p.prototype,"loading",2),h([f()],p.prototype,"errorMessage",2),h([f()],p.prototype,"statusMessage",2),h([f()],p.prototype,"assignDrafts",2),h([f()],p.prototype,"assigningId",2),h([f()],p.prototype,"recordSuggestions",2),h([f()],p.prototype,"captureOpen",2),h([f()],p.prototype,"captureSkill",2),h([f()],p.prototype,"capturePageId",2),h([f()],p.prototype,"captureTitle",2),h([f()],p.prototype,"captureBody",2),h([f()],p.prototype,"captureMode",2),h([f()],p.prototype,"captureHarness",2),h([f()],p.prototype,"capturing",2),h([f()],p.prototype,"lastCaptured",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",p);function Pt(s){try{return{data:he(s)}}catch(e){return{error:B(e)}}}var Y=class{constructor(e={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=e=>{if(e.source!==this.win.parent)return;let t=e.data;if(!t||typeof t!="object")return;let n=t;if(n.jsonrpc==="2.0"){if(n.method==="ui/resource-teardown"&&n.id!==void 0){this.win.parent.postMessage({jsonrpc:"2.0",id:n.id,result:{}},this.targetOrigin);return}if(n.method===void 0&&n.id!==void 0&&this.pending.has(n.id)){let r=this.pending.get(n.id);this.pending.delete(n.id),n.error?r.reject(B(n.error,"MCP App RPC error")):r.resolve(n.result);return}if(n.method==="ui/notifications/tool-input"&&n.params)for(let r of this.toolInputListeners)r(n.params);else if(n.method==="ui/notifications/tool-result"&&n.params){let r=Pt(n.params);for(let o of this.toolResultListeners)o(r)}}};this.win=e.targetWindow??window,this.targetOrigin=e.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,e]of this.pending)e.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(e,t={}){let n=this.nextId++;return new Promise((r,o)=>{this.pending.set(n,{resolve:i=>r(i),reject:o}),this.win.parent.postMessage({jsonrpc:"2.0",id:n,method:e,params:t},this.targetOrigin)})}rpcNotify(e,t={}){this.win.parent.postMessage({jsonrpc:"2.0",method:e,params:t},this.targetOrigin)}async initialize(e){let t=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:e,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),t}onToolInput(e){return this.toolInputListeners.add(e),()=>this.toolInputListeners.delete(e)}onToolResult(e){return this.toolResultListeners.add(e),()=>this.toolResultListeners.delete(e)}notifySizeChange(e,t){this.rpcNotify("ui/notifications/size-changed",{width:e,height:t})}async callTool(e,t={}){let n=await this.rpcRequest("tools/call",{name:e,arguments:t});return he(n)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(e=>e.name)}async listToolDescriptors(){let e=await this.rpcRequest("tools/list");return ge(e)}async getCapabilities(){let[e,t]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return We(e,t)}async listSkills(){let e=await this.callTool("list_skills");return Array.isArray(e)?e:e?.skills??[]}listInstances(e,t,n){return this.callTool("list_instances",Ve(e,t,n))}expand(e,t,n,r){let o={page_id:e};return t!==void 0&&(o.full=t),n!==void 0&&(o.raw=n),r&&(o.render_viz=!0),this.callTool("expand",o)}search(e){return this.callTool("search",{q:e})}resolve(e){return this.callTool("resolve",{wikilink:e})}async neighbours(e,t="both"){let n=await this.callTool("neighbours",{page_id:e,direction:Ge(t)});return Ke(e,n)}updatePage(e,t,n,r){return this.callTool("update_page",{page_id:e,content:t,base_sha256:n})}deletePage(e){return this.callTool("delete_page",{page_id:e})}async listDrafts(){let e=await this.callTool("list_drafts");return Array.isArray(e)?e:e?.drafts??[]}async getDraft(e){let t=await this.callTool("get_draft",{draft_id:e});return"draft"in t?t.draft:t}diffDraft(e){return this.callTool("diff_draft",{draft_id:e})}promoteDraft(e){return this.callTool("promote_draft",{draft_id:e})}discardDraft(e){return this.callTool("discard_draft",{draft_id:e})}async listAgents(){return(await this.callTool("list_instances",{skill_id:ze,limit:100}))?.instances??[]}usageReport(e){return this.callTool("usage_report",{...e})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(e){return this.callTool("list_events",{...e})}listInbox(e={}){return this.callTool("list_inbox",{...e})}captureEvent(e){return this.callTool("capture_event",{...e})}assignEvent(e,t){return this.callTool("assign_event",{event_id:e,instance_page_id:t})}sendRunControl(e,t){return He(this,e,t)}listLineage(e){return this.callTool("list_lineage",{...e})}getRunToolCalls(e){return this.callTool("get_run_tool_calls",{...e})}fetchRunTranscript(e){return this.callTool("fetch_blob",{run_id:e})}listMessages(e){return this.callTool("list_messages",{...e})}appendMessage(e){return this.callTool("append_message",{...e})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(e){return this.callTool("query_instance",{...e})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(e){return this.callTool("admin_webhook_deliveries",e!==void 0?{limit:e}:{})}};var Z=document.getElementById("app")??document.body,X=new Y,me;X.onToolResult(()=>{me&&me.refresh()});var Mt=new ResizeObserver(()=>{X.notifySizeChange(Z.scrollWidth,Z.scrollHeight)});Mt.observe(Z);(async()=>{await X.initialize({name:"escurel-inbox",version:"0.1.0"}).catch(()=>{});let s=document.createElement("escurel-inbox-panel");s.transport=X,me=s,Z.replaceChildren(s)})();})();
+      ${this.renderInlinePreview()}
+    `}};v([D({attribute:!1})],m.prototype,"transport",2),v([D({type:Boolean})],m.prototype,"hideHeader",2),v([D({type:String})],m.prototype,"initialEventId",2),v([D({type:Boolean})],m.prototype,"inlinePreview",2),v([b()],m.prototype,"tab",2),v([b()],m.prototype,"inbox",2),v([b()],m.prototype,"diagnostics",2),v([b()],m.prototype,"queueFilter",2),v([b()],m.prototype,"selectedEventId",2),v([b()],m.prototype,"log",2),v([b()],m.prototype,"logLabelFilter",2),v([b()],m.prototype,"skills",2),v([b()],m.prototype,"runtimes",2),v([b()],m.prototype,"loading",2),v([b()],m.prototype,"errorMessage",2),v([b()],m.prototype,"statusMessage",2),v([b()],m.prototype,"statusOpenPageId",2),v([b()],m.prototype,"candidatesByEvent",2),v([b()],m.prototype,"candidatesLoadingByEvent",2),v([b()],m.prototype,"ingestDocByEvent",2),v([b()],m.prototype,"resolvedTitlesByPage",2),v([b()],m.prototype,"assignDrafts",2),v([b()],m.prototype,"assigningId",2),v([b()],m.prototype,"assistExpandedByEvent",2),v([b()],m.prototype,"assistMode",2),v([b()],m.prototype,"spotlightQuery",2),v([b()],m.prototype,"spotlightSkill",2),v([b()],m.prototype,"spotlightResults",2),v([b()],m.prototype,"spotlightLoading",2),v([b()],m.prototype,"spotlightTouched",2),v([b()],m.prototype,"harnessChoice",2),v([b()],m.prototype,"harnessMode",2),v([b()],m.prototype,"harnessStartingFor",2),v([b()],m.prototype,"harnessTriageByEvent",2),v([b()],m.prototype,"copiedForEvent",2),v([b()],m.prototype,"createSkillId",2),v([b()],m.prototype,"createTitle",2),v([b()],m.prototype,"createNotes",2),v([b()],m.prototype,"createFields",2),v([b()],m.prototype,"creating",2),v([b()],m.prototype,"previewOpen",2),v([b()],m.prototype,"previewLoading",2),v([b()],m.prototype,"previewError",2),v([b()],m.prototype,"previewPage",2),v([b()],m.prototype,"captureOpen",2),v([b()],m.prototype,"captureSkill",2),v([b()],m.prototype,"capturePageId",2),v([b()],m.prototype,"captureTitle",2),v([b()],m.prototype,"captureBody",2),v([b()],m.prototype,"captureMode",2),v([b()],m.prototype,"captureHarness",2),v([b()],m.prototype,"capturing",2),v([b()],m.prototype,"lastCaptured",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",m);function Tn(s){try{return{data:Oe(s)}}catch(t){return{error:Z(t)}}}var be=class{constructor(t={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=t=>{if(t.source!==this.win.parent)return;let e=t.data;if(!e||typeof e!="object")return;let n=e;if(n.jsonrpc==="2.0"){if(n.method==="ui/resource-teardown"&&n.id!==void 0){this.win.parent.postMessage({jsonrpc:"2.0",id:n.id,result:{}},this.targetOrigin);return}if(n.method===void 0&&n.id!==void 0&&this.pending.has(n.id)){let i=this.pending.get(n.id);this.pending.delete(n.id),n.error?i.reject(Z(n.error,"MCP App RPC error")):i.resolve(n.result);return}if(n.method==="ui/notifications/tool-input"&&n.params)for(let i of this.toolInputListeners)i(n.params);else if(n.method==="ui/notifications/tool-result"&&n.params){let i=Tn(n.params);for(let r of this.toolResultListeners)r(i)}}};this.win=t.targetWindow??window,this.targetOrigin=t.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,t]of this.pending)t.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(t,e={}){let n=this.nextId++;return new Promise((i,r)=>{this.pending.set(n,{resolve:o=>i(o),reject:r}),this.win.parent.postMessage({jsonrpc:"2.0",id:n,method:t,params:e},this.targetOrigin)})}rpcNotify(t,e={}){this.win.parent.postMessage({jsonrpc:"2.0",method:t,params:e},this.targetOrigin)}async initialize(t){let e=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:t,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),e}onToolInput(t){return this.toolInputListeners.add(t),()=>this.toolInputListeners.delete(t)}onToolResult(t){return this.toolResultListeners.add(t),()=>this.toolResultListeners.delete(t)}notifySizeChange(t,e){this.rpcNotify("ui/notifications/size-changed",{width:t,height:e})}async callTool(t,e={}){let n=await this.rpcRequest("tools/call",{name:t,arguments:e});return Oe(n)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(t=>t.name)}async listToolDescriptors(){let t=await this.rpcRequest("tools/list");return Le(t)}async getCapabilities(){let[t,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return wt(t,e)}async listSkills(){let t=await this.callTool("list_skills");return Array.isArray(t)?t:t?.skills??[]}listInstances(t,e,n){return this.callTool("list_instances",_t(t,e,n))}expand(t,e,n,i){let r={page_id:t};return e!==void 0&&(r.full=e),n!==void 0&&(r.raw=n),i&&(r.render_viz=!0),this.callTool("expand",r)}search(t,e){return this.callTool("search",kt(t,e))}resolve(t){return this.callTool("resolve",{wikilink:t})}async neighbours(t,e="both"){let n=await this.callTool("neighbours",{page_id:t,direction:$t(e)});return Rt(t,n)}updatePage(t,e,n,i){return this.callTool("update_page",{page_id:t,content:e,base_sha256:n})}deletePage(t){return this.callTool("delete_page",{page_id:t})}async listDrafts(){let t=await this.callTool("list_drafts");return Array.isArray(t)?t:t?.drafts??[]}async getDraft(t){let e=await this.callTool("get_draft",{draft_id:t});return"draft"in e?e.draft:e}diffDraft(t){return this.callTool("diff_draft",{draft_id:t})}promoteDraft(t){return this.callTool("promote_draft",{draft_id:t})}discardDraft(t){return this.callTool("discard_draft",{draft_id:t})}async listAgents(){return(await this.callTool("list_instances",{skill_id:xt,limit:100}))?.instances??[]}usageReport(t){return this.callTool("usage_report",{...t})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(t){return this.callTool("list_events",{...t})}listInbox(t={}){return this.callTool("list_inbox",{...t})}captureEvent(t){return this.callTool("capture_event",{...t})}assignEvent(t,e){return this.callTool("assign_event",{event_id:t,instance_page_id:e})}sendRunControl(t,e){return yt(this,t,e)}listLineage(t){return this.callTool("list_lineage",{...t})}getRunToolCalls(t){return this.callTool("get_run_tool_calls",{...t})}fetchRunTranscript(t){return this.callTool("fetch_blob",{run_id:t})}listMessages(t){return this.callTool("list_messages",{...t})}appendMessage(t){return this.callTool("append_message",{...t})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(t){return this.callTool("query_instance",{...t})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(t){return this.callTool("admin_webhook_deliveries",t!==void 0?{limit:t}:{})}};var xe=document.getElementById("app")??document.body,se=new be,E,ne,ye;function Sn(s){let t=s.arguments??s;if(typeof t.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();E?E.selectEventById(e):ne=e}}function An(s){if(s.error){E?E.reportError(s.error.message):ye=s.error.message;return}let t=s.data;if(typeof t?.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();E?E.selectEventById(e):ne=e}E&&E.refresh()}se.onToolInput(Sn);se.onToolResult(An);var Cn=new ResizeObserver(()=>{se.notifySizeChange(xe.scrollWidth,xe.scrollHeight)});Cn.observe(xe);(async()=>{await se.initialize({name:"escurel-inbox",version:"0.1.0"}).catch(()=>{});let s=document.createElement("escurel-inbox-panel");s.inlinePreview=!0,ne&&(s.initialEventId=ne,ne=void 0),s.transport=se,E=s,xe.replaceChildren(s),ye&&(s.reportError(ye),ye=void 0)})();})();
 /*! Bundled license information:
 
 @lit/reactive-element/css-tag.js:

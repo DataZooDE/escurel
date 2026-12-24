@@ -1,5 +1,6 @@
 import { expect, fixture, html } from '@open-wc/testing';
 import type { EscurelTransport } from '../../src/transport/types';
+import type { Event as EscurelEvent, SearchHit } from '../../src/shared/types';
 import {
   DATAZOO_INBOX_PAGE,
   DATAZOO_RUNTIMES,
@@ -24,22 +25,35 @@ function createInboxTransport(online = true): EscurelTransport & {
     async listSkills() {
       return DATAZOO_SKILLS;
     },
-    async listInstances() {
+    async listInstances(skillId) {
+      calls.push({ method: 'listInstances', args: [skillId] });
       return { instances: [], next_cursor: null };
     },
     async expand(pageId) {
-      return { page: { page_id: pageId, slug: pageId, skill: 'vendor', page_kind: 'instance' }, frontmatter: {}, body: '', blocks: [], wikilinks_out: [] };
+      return {
+        page: { page_id: pageId, slug: pageId, skill: 'vendor', page_kind: 'instance' },
+        frontmatter: { title: pageId },
+        body: '',
+        blocks: [],
+        wikilinks_out: [],
+      };
     },
-    async search() {
+    async search(query, opts) {
+      calls.push({ method: 'search', args: [query, opts] });
       return { hits: [], granularity: 'block' };
     },
     async resolve() {
-      return { parsed: { skill: null, id: null, anchor: null, version: null, alias: null }, page: null, exists: false };
+      return {
+        parsed: { skill: null, id: null, anchor: null, version: null, alias: null },
+        page: null,
+        exists: false,
+      };
     },
     async neighbours(pageId) {
       return { page_id: pageId, inbound: [], outbound: [] };
     },
-    async updatePage() {
+    async updatePage(pageId, content, baseSha256) {
+      calls.push({ method: 'updatePage', args: [pageId, content, baseSha256] });
       return { ok: true, issues: [] };
     },
     async deletePage() {
@@ -103,12 +117,15 @@ function createInboxTransport(online = true): EscurelTransport & {
   };
 }
 
+const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
+
 describe('<escurel-inbox-panel>', () => {
-  it('renders Inbox rows with admission diagnostics and passes include_diagnostics: true', async () => {
+  it('renders master-detail Inbox queue with admission diagnostics and passes include_diagnostics: true', async () => {
     const transport = createInboxTransport(true);
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait();
     await el.updateComplete;
 
     const inboxCall = transport.calls.find((c) => c.method === 'listInbox');
@@ -127,6 +144,7 @@ describe('<escurel-inbox-panel>', () => {
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait();
     await el.updateComplete;
 
     const openedRuns: unknown[] = [];
@@ -134,14 +152,16 @@ describe('<escurel-inbox-panel>', () => {
     const openedPages: unknown[] = [];
     el.addEventListener('escurel-open-page', (e) => openedPages.push((e as CustomEvent).detail));
 
+    // Select an assigned item to verify Open record emits escurel-open-page.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row[data-event-id="evt:gothenburg-sla-01"]')?.click();
+    await el.updateComplete;
     const openPageBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-open-page]');
     openPageBtn?.click();
     expect(openedPages.length).to.equal(1);
 
     const logTab = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-tab="log"]');
     logTab?.click();
-    await el.updateComplete;
-    await new Promise((r) => setTimeout(r, 20));
+    await wait();
     await el.updateComplete;
 
     const listEvCall = transport.calls.find((c) => c.method === 'listEvents');
@@ -160,6 +180,7 @@ describe('<escurel-inbox-panel>', () => {
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait();
     await el.updateComplete;
 
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();
@@ -178,7 +199,7 @@ describe('<escurel-inbox-panel>', () => {
       titleInput.dispatchEvent(new Event('input', { bubbles: true }));
     }
     submitBtn!.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await wait();
     await el.updateComplete;
 
     const capCall = transport.calls.find((c) => c.method === 'captureEvent');
@@ -191,61 +212,286 @@ describe('<escurel-inbox-panel>', () => {
     expect(el.shadowRoot?.textContent).to.include('evt-captured-99');
   });
 
-  it('assigns an unassigned inbox event via assignEvent', async () => {
+  it('suggests semantic matches automatically, assigns in one click, and advances to the next unassigned item', async () => {
     const transport = createInboxTransport(true);
+    let assignedFirst = false;
+    const ev1: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-unassigned-1',
+      title: 'CUSUM alarm: Castings (SUP-04)',
+      body: 'Furnace relining pushed lead time to 21.4 days.',
+      instance_page_id: null,
+    };
+    const ev2: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-unassigned-2',
+      title: 'Second unassigned item',
+      body: 'Completely unrelated topic.',
+      instance_page_id: null,
+    };
+    transport.listInbox = async () => ({
+      events: [assignedFirst ? { ...ev1, instance_page_id: 'markdown/instances/supplier/SUP-04.md' } : ev1, ev2],
+      has_more: false,
+      diagnostics: {
+        checked_at: '2026-12-24T08:00:00Z',
+        complete: false,
+        events: {
+          'evt-unassigned-1': {
+            state: 'incomplete',
+            reason: 'No match in visible current evidence; other runtimes may be eligible',
+          },
+        },
+      },
+    });
+    transport.search = async (q, opts) => {
+      transport.calls.push({ method: 'search', args: [q, opts] });
+      const hits: SearchHit[] = q.includes('Castings')
+        ? [
+            {
+              page_id: 'markdown/instances/supplier/SUP-04.md',
+              slug: 'SUP-04',
+              skill: 'supplier',
+              page_kind: 'instance',
+              anchor: null,
+              snippet: 'Castings supplier hit by furnace relining in Q3.',
+              score: 0.91,
+              similarity: 0.78,
+              frontmatter_excerpt: { title: 'Castings (SUP-04)' },
+            },
+          ]
+        : [];
+      return { hits, granularity: 'block' };
+    };
+    transport.assignEvent = async (eventId, pageId) => {
+      assignedFirst = true;
+      transport.calls.push({ method: 'assignEvent', args: [eventId, pageId] });
+      return { event_id: eventId, instance_page_id: pageId, status: 'processed' };
+    };
+
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait(60);
     await el.updateComplete;
 
-    const assignInput = el.shadowRoot?.querySelector<HTMLInputElement>(
-      'input[data-assign-input="evt:workshop-action-03"]',
+    // Raw backend jargon must NEVER show in the main card body; badge reads "Match suggested".
+    const detailText = el.shadowRoot?.querySelector('.detail-inner')?.textContent ?? '';
+    expect(detailText).to.include('Match suggested');
+    expect(detailText).to.include('Assign to "Castings (SUP-04)"');
+    expect(el.shadowRoot?.querySelector('.diag-line')?.textContent ?? '').to.not.include(
+      'No match in visible current evidence',
     );
-    const assignBtn = el.shadowRoot?.querySelector<HTMLButtonElement>(
-      'button[data-assign-btn="evt:workshop-action-03"]',
-    );
-    expect(assignInput).to.exist;
-    expect(assignBtn).to.exist;
+    expect(transport.calls.some((c) => c.method === 'search' && (c.args[1] as { page_kind?: string })?.page_kind === 'instance')).to.equal(true);
 
-    assignInput!.value = 'instances/workshop/anofox-kickoff';
-    assignInput!.dispatchEvent(new Event('input', { bubbles: true }));
-    assignBtn!.click();
-    await new Promise((r) => setTimeout(r, 30));
+    // One-click assign advances cleanly to evt-unassigned-2.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assign-candidate-btn="markdown/instances/supplier/SUP-04.md"]')?.click();
+    await wait(60);
     await el.updateComplete;
 
+    expect(transport.calls.find((c) => c.method === 'assignEvent')?.args).to.deep.equal([
+      'evt-unassigned-1',
+      'markdown/instances/supplier/SUP-04.md',
+    ]);
+    expect(el.shadowRoot?.querySelector('.detail-inner')?.getAttribute('data-detail-event-id')).to.equal(
+      'evt-unassigned-2',
+    );
+  });
+
+  it('auto-opens guided assistant when no match is found, supports Spotlight search and Create & Assign', async () => {
+    const transport = createInboxTransport(true);
+    transport.listSkills = async () => [
+      {
+        id: 'note',
+        title: 'Note',
+        description: 'Topical note',
+        required_frontmatter: ['title'],
+        optional_frontmatter: [],
+        is_event_typed: false,
+        visibility: 'public',
+        owner_field: null,
+        backend: { kind: 'markdown' },
+        capabilities: { writable: true, granularity: 'page', search: 'hybrid', supports_crdt: false },
+        layer: 'overlay',
+      },
+      {
+        id: 'document',
+        title: 'Document',
+        description: 'Uploaded file',
+        required_frontmatter: [],
+        optional_frontmatter: [],
+        is_event_typed: false,
+        visibility: 'public',
+        owner_field: null,
+        backend: { kind: 'document' },
+        capabilities: { writable: false, granularity: 'page', search: 'hybrid', supports_crdt: false },
+        layer: 'overlay',
+      },
+    ];
+    transport.listInbox = async () => ({
+      events: [
+        {
+          ...DATAZOO_INBOX_PAGE.events[2]!,
+          event_id: 'evt-nomatch',
+          title: 'Q4 Munich Office Lease',
+          body: 'Landlord sent draft renewal terms.',
+          label_skill: 'document',
+          instance_page_id: null,
+        },
+      ],
+      has_more: false,
+    });
+    transport.search = async (q) => {
+      if (q.includes('lease-lookup')) {
+        return {
+          hits: [
+            {
+              page_id: 'markdown/instances/note/munich-office.md',
+              slug: 'munich-office',
+              skill: 'note',
+              page_kind: 'instance',
+              anchor: null,
+              snippet: 'Existing office notes.',
+              score: 0.7,
+              frontmatter_excerpt: { title: 'Munich Office' },
+            },
+          ],
+          granularity: 'block',
+        };
+      }
+      return { hits: [], granularity: 'block' };
+    };
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait(60);
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('[data-assist-panel="evt-nomatch"]')).to.exist;
+    expect(el.shadowRoot?.textContent).to.include('No strong match found yet');
+
+    // Spotlight search finds matching record.
+    const searchInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[data-spotlight-search="evt-nomatch"]')!;
+    searchInput.value = 'lease-lookup';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait(260);
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('[data-search-hit="markdown/instances/note/munich-office.md"]')).to.exist;
+
+    // Switch to Create New and verify writable markdown skill creation + assign.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assist-mode="create"]')?.click();
+    await el.updateComplete;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-create-assign-btn="evt-nomatch"]')?.click();
+    await wait(60);
+    await el.updateComplete;
+
+    const updateCall = transport.calls.find((c) => c.method === 'updatePage');
     const assignCall = transport.calls.find((c) => c.method === 'assignEvent');
+    expect(updateCall?.args[0]).to.equal('markdown/instances/note/q4-munich-office-lease.md');
+    expect(updateCall?.args[2]).to.equal('');
     expect(assignCall?.args).to.deep.equal([
-      'evt:workshop-action-03',
-      'instances/workshop/anofox-kickoff',
+      'evt-nomatch',
+      'markdown/instances/note/q4-munich-office-lease.md',
     ]);
   });
 
-  it('emits escurel-start-runner when no runner is online', async () => {
-    const transport = createInboxTransport(false);
+  it('supports harness-assisted triage online and Start Local Runner + Copy Prompt offline', async () => {
+    // 1. Online runner: capture triage helper, hide it from queue, surface run-progress recommendation.
+    const transport = createInboxTransport(true);
+    const parentEv: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-parent',
+      title: 'Ambiguous invoice',
+      body: 'PDF invoice from unknown vendor.',
+      instance_page_id: null,
+    };
+    const helperEv: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-helper-1',
+      title: 'Triage: Ambiguous invoice',
+      provenance: { manual: { mode: 'plan' }, triage_for_event_id: 'evt-parent' },
+      instance_page_id: null,
+    };
+    transport.listInbox = async () => ({ events: [parentEv, helperEv], has_more: false });
+    transport.captureEvent = async (req) => {
+      transport.calls.push({ method: 'captureEvent', args: [req] });
+      return { event_id: 'evt-helper-1', status: 'inbox', label_skill: req.label_skill };
+    };
+    transport.listEvents = async (req) => {
+      if (req.root_event_id === 'evt-helper-1') {
+        return {
+          events: [
+            {
+              ...parentEv,
+              event_id: 'sys-prog',
+              kind: 'system',
+              label_skill: 'escurel:run',
+              title: 'run-progress',
+              root_event_id: 'evt-helper-1',
+              run_id: 'run-triage-1',
+              body: JSON.stringify({
+                plan: [{ step: 'Recommend markdown/instances/supplier/SUP-04.md for this invoice.' }],
+              }),
+            },
+          ],
+          has_more: false,
+        };
+      }
+      return { events: [], has_more: false };
+    };
+
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait(60);
     await el.updateComplete;
 
+    // Helper event is hidden from Inbox queue.
+    expect(el.shadowRoot?.querySelectorAll('.inbox-row')).to.have.length(1);
+    expect(el.shadowRoot?.querySelector('[data-tab="inbox"]')?.textContent?.trim()).to.equal('Inbox (1)');
+
+    // Ask harness surfaces the recommendation card with 1-click Assign.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assist-mode="harness"]')?.click();
+    await el.updateComplete;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-ask-harness-btn="evt-parent"]')?.click();
+    await wait(80);
+    await el.updateComplete;
+
+    const cap = transport.calls.find((c) => c.method === 'captureEvent')?.args[0] as {
+      provenance?: { triage_for_event_id?: string };
+    };
+    expect(cap?.provenance?.triage_for_event_id).to.equal('evt-parent');
+    expect(el.shadowRoot?.querySelector('[data-assign-harness-btn="markdown/instances/supplier/SUP-04.md"]')).to.exist;
+
+    // 2. Offline runner emits escurel-start-runner and shows Copy Triage Prompt.
+    const offline = createInboxTransport(false);
+    offline.listInbox = async () => ({ events: [parentEv], has_more: false });
+    const elOff = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    elOff.transport = offline;
+    await elOff.refresh();
+    await wait(60);
+    await elOff.updateComplete;
+
     let started = false;
-    el.addEventListener('escurel-start-runner', () => {
+    elOff.addEventListener('escurel-start-runner', () => {
       started = true;
     });
-    const btn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="start-runner"]');
-    expect(btn).to.exist;
-    btn!.click();
+    elOff.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assist-mode="harness"]')?.click();
+    await elOff.updateComplete;
+    expect(elOff.shadowRoot?.querySelector('button[data-copy-prompt-btn="evt-parent"]')).to.exist;
+    elOff.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="start-runner"]')?.click();
     expect(started).to.equal(true);
   });
 
-  it('maps real server diagnostic states accurately and clears stale lastCaptured after assign', async () => {
+  it('maps real server diagnostic states accurately for assigned items and clears stale lastCaptured after assign', async () => {
     const transport = createInboxTransport(true);
     let includeDiag = true;
     transport.listInbox = async () => ({
       events: [
         { ...DATAZOO_INBOX_PAGE.events[0]!, event_id: 'evt-elig' },
         { ...DATAZOO_INBOX_PAGE.events[1]!, event_id: 'evt-claim' },
-        { ...DATAZOO_INBOX_PAGE.events[2]!, event_id: 'evt-unmet' },
-        { ...DATAZOO_INBOX_PAGE.events[2]!, event_id: 'evt-inc' },
+        { ...DATAZOO_INBOX_PAGE.events[0]!, event_id: 'evt-unmet' },
+        { ...DATAZOO_INBOX_PAGE.events[2]!, event_id: 'evt-inc-unassigned', instance_page_id: null },
       ],
       has_more: false,
       ...(includeDiag
@@ -257,7 +503,7 @@ describe('<escurel-inbox-panel>', () => {
                 'evt-elig': { state: 'eligible', reason: 'ready' },
                 'evt-claim': { state: 'claimed', reason: 'leased' },
                 'evt-unmet': { state: 'requirements_unmet', reason: 'missing harness' },
-                'evt-inc': { state: 'incomplete', reason: 'budget exceeded' },
+                'evt-inc-unassigned': { state: 'incomplete', reason: 'No match in visible current evidence' },
               },
             },
           }
@@ -267,39 +513,46 @@ describe('<escurel-inbox-panel>', () => {
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
     await el.refresh();
+    await wait(60);
     await el.updateComplete;
 
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-elig"] .badge.ok') ?? [])].map((n) => n.textContent?.trim()),
+      el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-elig"]')?.textContent,
     ).to.include('Ready');
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-claim"] .badge.accent') ?? [])].map((n) => n.textContent?.trim()),
+      el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-claim"]')?.textContent,
     ).to.include('Agent working');
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-unmet"] .badge.warn') ?? [])].map((n) => n.textContent?.trim()),
+      el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-unmet"]')?.textContent,
     ).to.include('Paused');
+    // Unassigned item with `incomplete` diagnostic shows calm "Needs assignment" instead of "Incomplete".
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-inc"] .badge.warn') ?? [])].map((n) => n.textContent?.trim()),
-    ).to.include('Incomplete');
-    expect(el.shadowRoot?.querySelector('[data-event-id="evt-unmet"] [data-diag-state="requirements_unmet"]')).to.exist;
+      el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-inc-unassigned"]')?.textContent,
+    ).to.include('Needs assignment');
+    expect(
+      el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-unmet"][data-diag-state="requirements_unmet"]'),
+    ).to.exist;
 
-    // Trigger a capture so lastCaptured is set, then assign and verify the stale Open run link clears.
+    // Trigger a capture so lastCaptured is set, then assign evt-inc-unassigned via direct path and verify Open run link clears.
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();
     await el.updateComplete;
     const skillInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[name="capture-skill"]')!;
     skillInput.value = 'vendor';
     skillInput.dispatchEvent(new Event('input', { bubbles: true }));
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="submit-capture"]')?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await wait();
     await el.updateComplete;
     expect(el.shadowRoot?.textContent).to.include('Open run →');
 
     includeDiag = false;
-    const assignInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[data-assign-input="evt-unmet"]')!;
-    assignInput.value = 'instances/workshop/anofox-kickoff';
-    assignInput.dispatchEvent(new Event('input', { bubbles: true }));
-    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assign-btn="evt-unmet"]')?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row[data-event-id="evt-inc-unassigned"]')?.click();
+    await el.updateComplete;
+    const searchInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[data-spotlight-search="evt-inc-unassigned"]')!;
+    searchInput.value = 'instances/workshop/anofox-kickoff';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await el.updateComplete;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-assign-direct-btn="evt-inc-unassigned"]')?.click();
+    await wait(60);
     await el.updateComplete;
 
     expect(el.shadowRoot?.textContent).to.not.include('Open run →');

@@ -54,6 +54,7 @@ export interface InspectorTransportResponse {
 export async function dispatchInspectorRequest(
   client: InspectorTransportClient,
   raw: unknown,
+  extraAllowed?: ReadonlySet<string>,
 ): Promise<InspectorTransportResponse | undefined> {
   if (!raw || typeof raw !== 'object') return undefined;
   const req = raw as Partial<InspectorTransportRequest>;
@@ -64,7 +65,7 @@ export async function dispatchInspectorRequest(
   ) {
     return undefined;
   }
-  if (!ALLOWED_INSPECTOR_METHODS.has(req.method)) {
+  if (!ALLOWED_INSPECTOR_METHODS.has(req.method) && !extraAllowed?.has(req.method)) {
     return {
       type: 'escurel-transport-response',
       requestId: req.requestId,

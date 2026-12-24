@@ -1042,6 +1042,11 @@
           "group": "navigation@1"
         },
         {
+          "command": "escurel.openInbox",
+          "when": "view == escurel.inbox",
+          "group": "navigation@0"
+        },
+        {
           "command": "escurel.refresh",
           "when": "view == escurel.inbox",
           "group": "navigation@1"
@@ -1272,6 +1277,11 @@
           "command": "escurel.startSkill",
           "when": "view == escurel.knowledge && viewItem =~ /^(instance|skill)/",
           "group": "2_run@1"
+        },
+        {
+          "command": "escurel.openInbox",
+          "when": "view == escurel.inbox && viewItem == event",
+          "group": "inline"
         },
         {
           "command": "escurel.openInstance",

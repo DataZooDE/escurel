@@ -105,6 +105,91 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', () => {
     h.done();
   });
 
+  it('inbox renders master-detail triage with semantic suggestion, inline preview, and assign_event', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const h = await host('inbox', {
+      list_runtimes: () => ({ runtimes: [] }),
+      list_skills: () => ({ skills: [] }),
+      list_inbox: () => ({
+        events: [
+          {
+            event_id: 'evt-mcp-1',
+            at: '2026-12-24T08:15:00Z',
+            source: 'lead_time_monitor',
+            mime: 'text/plain',
+            label_skill: 'triage_drift_alarm',
+            instance_page_id: null,
+            status: 'inbox',
+            title: 'CUSUM alarm: Castings (SUP-04)',
+            body: 'Furnace relining pushed lead time above threshold.',
+            provenance: null,
+            kind: 'user',
+            root_event_id: 'evt-mcp-1',
+            run_id: null,
+          },
+        ],
+        has_more: false,
+      }),
+      search: (a) => {
+        calls.push({ name: 'search', args: a });
+        return {
+          hits: [
+            {
+              page_id: 'markdown/instances/supplier/SUP-04.md',
+              slug: 'SUP-04',
+              skill: 'supplier',
+              page_kind: 'instance',
+              anchor: null,
+              snippet: 'Castings supplier furnace relining disruption.',
+              score: 0.9,
+              similarity: 0.72,
+              frontmatter_excerpt: { title: 'Castings (SUP-04)' },
+            },
+          ],
+          granularity: 'block',
+        };
+      },
+      expand: (a) => ({
+        page: { page_id: String(a.page_id), skill: 'supplier', slug: 'SUP-04', page_kind: 'instance' },
+        frontmatter: { title: 'Castings (SUP-04)', summary: 'EU castings supplier.' },
+        body: 'Delivering pump housings and impeller covers.',
+        blocks: [],
+        wikilinks_out: [],
+      }),
+      assign_event: (a) => {
+        calls.push({ name: 'assign_event', args: a });
+        return { event_id: String(a.event_id), instance_page_id: String(a.instance_page_id), status: 'processed' };
+      },
+    });
+    await h.result({ content: [], structuredContent: { events: [] } });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const root = h.doc().querySelector('escurel-inbox-panel')!.shadowRoot!;
+    expect(root.querySelector('.triage-split')).to.exist;
+    expect(root.textContent).to.include('Assign to "Castings (SUP-04)"');
+
+    // Preview expands inline inside the MCP App iframe.
+    const previewBtn = [...root.querySelectorAll('.candidate-actions button')].find(
+      (b) => b.textContent?.trim() === 'Preview',
+    ) as HTMLButtonElement | undefined;
+    expect(previewBtn).to.exist;
+    previewBtn!.click();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(root.querySelector('[data-inline-preview="markdown/instances/supplier/SUP-04.md"]')?.textContent).to.include(
+      'EU castings supplier.',
+    );
+    root.querySelector<HTMLButtonElement>('button[data-action="close-inline-preview"]')?.click();
+
+    // Assign calls assign_event over JSON-RPC tools/call.
+    root.querySelector<HTMLButtonElement>('button[data-assign-candidate-btn="markdown/instances/supplier/SUP-04.md"]')?.click();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(calls.find((c) => c.name === 'assign_event')?.args).to.deep.equal({
+      event_id: 'evt-mcp-1',
+      instance_page_id: 'markdown/instances/supplier/SUP-04.md',
+    });
+    h.done();
+  });
+
   it('answers a teardown request', async () => {
     const h = await host('inbox');
     h.post({ id: 'bye', method: 'ui/resource-teardown', params: {} });

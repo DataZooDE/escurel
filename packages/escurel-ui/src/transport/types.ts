@@ -25,6 +25,7 @@ import type {
   ResolveResponse,
   Runtime,
   RuntimeHarness,
+  SearchRequest,
   SearchResponse,
   Skill,
   UpdatePageResponse,
@@ -410,7 +411,7 @@ export interface EscurelTransport {
     filter?: Record<string, string>,
   ): Promise<ListInstancesResponse>;
   expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse>;
-  search(query: string): Promise<SearchResponse>;
+  search(query: string, opts?: Omit<SearchRequest, 'q'>): Promise<SearchResponse>;
   resolve(wikilink: string): Promise<ResolveResponse>;
   neighbours(
     pageId: string,
@@ -540,6 +541,22 @@ export function unwrapMcpToolResult<T>(raw: unknown): T {
     }
   }
   return raw as T;
+}
+
+/** Build `search` MCP arguments cleanly, omitting undefined keys so `{ q }` stays verbatim. */
+export function buildSearchArgs(
+  query: string,
+  opts?: Omit<SearchRequest, 'q'>,
+): Record<string, unknown> {
+  const args: Record<string, unknown> = { q: query };
+  if (opts) {
+    if (opts.k !== undefined) args.k = opts.k;
+    if (opts.granularity !== undefined) args.granularity = opts.granularity;
+    if (opts.page_kind !== undefined) args.page_kind = opts.page_kind;
+    if (opts.skill !== undefined && opts.skill !== '') args.skill = opts.skill;
+    if (opts.filter !== undefined) args.filter = opts.filter;
+  }
+  return args;
 }
 
 /** Build `list_instances` MCP arguments cleanly from optional cursor and filter. */

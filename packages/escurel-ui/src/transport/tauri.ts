@@ -23,6 +23,7 @@ import type {
   QueryInstanceRequest,
   QueryInstanceResponse,
   ResolveResponse,
+  SearchRequest,
   SearchResponse,
   Skill,
   UpdatePageResponse,
@@ -32,6 +33,7 @@ import type {
 import {
   AGENT_SKILL_ID,
   buildListInstancesArgs,
+  buildSearchArgs,
   deriveCapabilities,
   normalizeNeighbours,
   normalizeToolDescriptors,
@@ -160,8 +162,8 @@ export class TauriTransport implements EscurelTransport {
     return this.callTool<ExpandResponse>('expand', args);
   }
 
-  search(query: string): Promise<SearchResponse> {
-    return this.callTool<SearchResponse>('search', { q: query });
+  search(query: string, opts?: Omit<SearchRequest, 'q'>): Promise<SearchResponse> {
+    return this.callTool<SearchResponse>('search', buildSearchArgs(query, opts));
   }
 
   resolve(wikilink: string): Promise<ResolveResponse> {

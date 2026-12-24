@@ -64,7 +64,7 @@ describe('<escurel-inbox-panel> event log (UI-29, UI-36)', () => {
     await wait();
     await el.refresh();
     await wait();
-    expect(root.querySelectorAll('.event-card')).to.have.length(2);
+    expect(root.querySelectorAll('.inbox-row')).to.have.length(2);
   });
 
   it('moves between tabs with the arrow keys', async () => {

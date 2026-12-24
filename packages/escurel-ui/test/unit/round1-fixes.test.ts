@@ -162,10 +162,11 @@ describe('Round 1 UI fixes — unit tests', () => {
     });
   });
 
-  it('provides a searchable record picker for inbox-panel assignment', () => {
+  it('provides semantic Spotlight search and master-detail triage for inbox-panel assignment', () => {
     const src = readFileSync(resolve('src/components/inbox-panel/inbox-panel.ts'), 'utf8');
-    expect(src).toContain('placeholder="Search or pick a record…"');
-    expect(src).toContain('list=${listId}');
+    expect(src).toContain('placeholder="Search records semantically or by keyword…"');
+    expect(src).toContain('data-spotlight-search=');
+    expect(src).not.toContain('<datalist');
   });
 
   it('sets Desktop default window dimensions to 1220x780 with min 900x640', () => {
