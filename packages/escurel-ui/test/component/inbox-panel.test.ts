@@ -118,7 +118,8 @@ describe('<escurel-inbox-panel>', () => {
     expect(text).to.include('Gothenburg SLA breach');
     expect(text).to.include('S&OP demand shock');
     expect(text).to.include('Unassigned workshop action');
-    expect(text).to.include('awaiting_assignment');
+    expect(text).to.include('Needs assignment');
+    expect(el.shadowRoot?.querySelector('[data-diag-state="awaiting_assignment"]')).to.exist;
   });
 
   it('filters Event Log using a required label_skill filter and emits open-run / open-page', async () => {
@@ -269,17 +270,18 @@ describe('<escurel-inbox-panel>', () => {
     await el.updateComplete;
 
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-elig"] .badge.ok') ?? [])].map((n) => n.textContent),
-    ).to.include('eligible');
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-elig"] .badge.ok') ?? [])].map((n) => n.textContent?.trim()),
+    ).to.include('Ready');
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-claim"] .badge.accent') ?? [])].map((n) => n.textContent),
-    ).to.include('claimed');
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-claim"] .badge.accent') ?? [])].map((n) => n.textContent?.trim()),
+    ).to.include('Agent working');
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-unmet"] .badge.bad') ?? [])].map((n) => n.textContent),
-    ).to.include('requirements_unmet');
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-unmet"] .badge.warn') ?? [])].map((n) => n.textContent?.trim()),
+    ).to.include('Paused');
     expect(
-      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-inc"] .badge.warn') ?? [])].map((n) => n.textContent),
-    ).to.include('incomplete');
+      [...(el.shadowRoot?.querySelectorAll('[data-event-id="evt-inc"] .badge.warn') ?? [])].map((n) => n.textContent?.trim()),
+    ).to.include('Incomplete');
+    expect(el.shadowRoot?.querySelector('[data-event-id="evt-unmet"] [data-diag-state="requirements_unmet"]')).to.exist;
 
     // Trigger a capture so lastCaptured is set, then assign and verify the stale Open run link clears.
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();

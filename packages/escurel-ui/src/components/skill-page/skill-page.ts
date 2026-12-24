@@ -140,6 +140,18 @@ export class EscurelSkillPage extends LitElement {
       .actions button {
         border-color: var(--escurel-skill);
       }
+      details.schema-disclosure {
+        margin-top: 18px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        padding: 8px 12px;
+      }
+      details.schema-disclosure > summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 0.92em;
+        color: var(--escurel-muted);
+      }
       .status.error {
         color: var(--vscode-errorForeground);
       }
@@ -202,44 +214,30 @@ export class EscurelSkillPage extends LitElement {
           : nothing
       }
 
-      <section class="about">
-        <h2>
-          About ${m.readOnly ? html`<span class="chip">${lockIcon()} read-only</span>` : nothing}
-        </h2>
-        <dl class="facts">
-          ${m.facts.map(
-            (f) =>
-              html`<dt title=${f.hint ?? nothing}>${f.label}</dt>
-                <dd>${f.value}</dd>`,
-          )}
-        </dl>
-      </section>
-
       ${
-        m.fields.length
-          ? html`<section class="fields">
-              <h2>Fields <span class="muted">what each ${m.id} record holds</span></h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Field</th>
-                    <th>Needed</th>
-                    <th>Holds</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${m.fields.map(
-                    (f) =>
-                      html`<tr>
-                        <td>
-                          ${f.label}${f.description ? html`<div class="muted">${f.description}</div>` : nothing}
-                        </td>
-                        <td>${f.required ? 'required' : 'optional'}</td>
-                        <td>${f.detail}</td>
-                      </tr>`,
-                  )}
-                </tbody>
-              </table>
+        m.instances.items.length
+          ? html`<section class="instances">
+              <h2>
+                Records
+                <span class="muted"
+                  >${m.instances.items.length}${m.instances.more ? '+' : ''}</span
+                >
+              </h2>
+              <ul class="rows">
+                ${m.instances.items.map(
+                  (i) =>
+                    html`<li>
+                      ${this.can('open-page')
+                        ? html`<button
+                            class="link"
+                            @click=${() => this.send({ type: 'open-page', pageId: i.pageId })}
+                          >
+                            ${i.title}
+                          </button>`
+                        : i.title}
+                    </li>`,
+                )}
+              </ul>
             </section>`
           : nothing
       }
@@ -247,7 +245,7 @@ export class EscurelSkillPage extends LitElement {
         m.actions.length || m.declaredActions?.length
           ? html`<section class="follow-ups">
               <h2>
-                What it can start <span class="muted">actions declared by this skill</span>
+                Actions <span class="muted">declared by this skill</span>
               </h2>
               ${m.actions.length && this.can('start-skill')
                 ? html`<div class="actions">
@@ -281,34 +279,6 @@ export class EscurelSkillPage extends LitElement {
                   )}
                 </ul>`;
               })()}
-            </section>`
-          : nothing
-      }
-      ${
-        m.instances.items.length
-          ? html`<section class="instances">
-              <h2>
-                Records
-                <span class="muted"
-                  >first
-                  ${m.instances.items.length}${m.instances.more ? ', more in Knowledge' : ''}</span
-                >
-              </h2>
-              <ul class="rows">
-                ${m.instances.items.map(
-                  (i) =>
-                    html`<li>
-                      ${this.can('open-page')
-                        ? html`<button
-                            class="link"
-                            @click=${() => this.send({ type: 'open-page', pageId: i.pageId })}
-                          >
-                            ${i.title}
-                          </button>`
-                        : i.title}
-                    </li>`,
-                )}
-              </ul>
             </section>`
           : nothing
       }
@@ -347,6 +317,51 @@ export class EscurelSkillPage extends LitElement {
             </section>`
           : nothing
       }
+      <details class="schema-disclosure">
+        <summary>
+          Schema &amp; fields${m.fields.length ? ` (${m.fields.length})` : ''}
+        </summary>
+        <section class="about">
+          <h2>
+            About ${m.readOnly ? html`<span class="chip">${lockIcon()} read-only</span>` : nothing}
+          </h2>
+          <dl class="facts">
+            ${m.facts.map(
+              (f) =>
+                html`<dt title=${f.hint ?? nothing}>${f.label}</dt>
+                  <dd>${f.value}</dd>`,
+            )}
+          </dl>
+        </section>
+        ${
+          m.fields.length
+            ? html`<section class="fields">
+                <h2>Fields <span class="muted">what each ${m.id} record holds</span></h2>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Field</th>
+                      <th>Needed</th>
+                      <th>Holds</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${m.fields.map(
+                      (f) =>
+                        html`<tr>
+                          <td>
+                            ${f.label}${f.description ? html`<div class="muted">${f.description}</div>` : nothing}
+                          </td>
+                          <td>${f.required ? 'required' : 'optional'}</td>
+                          <td>${f.detail}</td>
+                        </tr>`,
+                    )}
+                  </tbody>
+                </table>
+              </section>`
+            : nothing
+        }
+      </details>
       ${empty.length ? html`<p class="muted nothing-yet">${sentence(empty)}.</p>` : nothing}
     `;
   }

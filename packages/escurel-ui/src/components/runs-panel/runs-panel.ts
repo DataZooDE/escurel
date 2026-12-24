@@ -349,6 +349,17 @@ export function buildThreadGraph(
     return false;
   };
 
+  const isActiveOrTerminalRun = (id: string): string | undefined => {
+    const child = byId.get(id);
+    if (!child || nodeKindOf(child.type) !== 'run') return undefined;
+    const st = (child.state ?? '').toLowerCase();
+    if (st === 'running') return 'claimed';
+    if (['processed', 'done', 'succeeded', 'failed', 'dead_letter', 'cancelled'].includes(st)) {
+      return 'processed';
+    }
+    return undefined;
+  };
+
   const threadNodes: ThreadNode[] = rawNodes.map((n) => {
     const kind = nodeKindOf(n.type);
     const parent = n.parent && byId.has(n.parent) ? n.parent : null;
@@ -362,19 +373,25 @@ export function buildThreadGraph(
     if (skill && !title.startsWith(skill)) meta.push(skill);
     const at = formatDateTime(n.at ?? n.started_at ?? n.created_at);
     if (at) meta.push(at);
+    let effectiveState = n.state ?? null;
+    if (kind === 'event' && (!effectiveState || ['inbox', 'waiting', 'queued'].includes(effectiveState.toLowerCase()))) {
+      const childStates = children.map(isActiveOrTerminalRun).filter((s): s is string => Boolean(s));
+      if (childStates.includes('processed')) effectiveState = 'processed';
+      else if (childStates.includes('claimed')) effectiveState = 'claimed';
+    }
     return {
       id: n.id,
       kind,
       parent,
       children,
-      state: n.state ?? null,
-      tone: toneForStatus(kind, n.state ?? null),
+      state: effectiveState,
+      tone: toneForStatus(kind, effectiveState),
       title,
       meta,
       ...(skill ? { skill } : {}),
       ...(pageId ? { pageId } : {}),
       ...(kind === 'run' ? { runId: n.id } : {}),
-      chips: n.state ? [{ text: statusWord(n.state), tone: toneForStatus(kind, n.state) }] : [],
+      chips: effectiveState ? [{ text: statusWord(effectiveState), tone: toneForStatus(kind, effectiveState) }] : [],
       target: nodeTargetOf(kind, n, rootEventId),
       collapsible: children.length > 0,
     };
@@ -489,7 +506,12 @@ export class EscurelRunsPanel extends LitElement {
   @property({ type: String })
   initialRunId = '';
 
+  @property({ type: Boolean })
+  hideHeader = false;
+
   @state() private recentRuns: RecentRunEntry[] = [];
+  @state() private runFilter = '';
+  @state() private runnerPaused = false;
   @state() private runView?: RunView;
   @state() private transcript?: TranscriptState;
   @state() private threadView?: ThreadView;
@@ -595,9 +617,22 @@ export class EscurelRunsPanel extends LitElement {
         flex: 1;
         min-height: 0;
         overflow: auto;
-        padding: 10px 14px;
+        padding: 12px 20px;
         display: flex;
         flex-direction: column;
+      }
+
+      .runs-detail-measure {
+        width: 100%;
+        max-width: 980px;
+        margin-inline: auto;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .runs-detail-measure escurel-run-detail {
+        padding: 12px 0 40px;
       }
 
       escurel-thread-canvas {
@@ -626,6 +661,199 @@ export class EscurelRunsPanel extends LitElement {
 
       .runner-bar .spacer {
         margin-right: auto;
+      }
+
+      .toolbar-segmented {
+        display: inline-flex;
+        border: 1px solid var(--escurel-border);
+        border-radius: 6px;
+        overflow: hidden;
+      }
+
+      .toolbar-segmented button {
+        border: none;
+        border-radius: 0;
+        padding: 4px 10px;
+        background: transparent;
+        color: var(--escurel-muted);
+      }
+
+      .toolbar-segmented button + button {
+        border-left: 1px solid var(--escurel-border);
+      }
+
+      .toolbar-segmented button[aria-pressed='true'] {
+        background: var(--vscode-editor-background);
+        color: var(--vscode-foreground);
+        font-weight: 600;
+      }
+
+      details.runner-info {
+        position: relative;
+      }
+
+      details.runner-info > summary {
+        list-style: none;
+        cursor: pointer;
+      }
+
+      details.runner-info > summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .runner-popover {
+        position: absolute;
+        top: calc(100% + 6px);
+        left: 0;
+        z-index: 30;
+        min-width: 220px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-editor-background);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .runner-popover-harnesses {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .run-list-empty {
+        padding: 6px 4px;
+        font-size: 0.86em;
+      }
+
+      .runs-layout {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: 270px minmax(0, 1fr);
+      }
+
+      .runs-sidebar {
+        border-right: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background);
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        overflow: auto;
+        min-width: 0;
+      }
+
+      .runs-sidebar .run-input {
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        font-family: var(--vscode-font-family);
+      }
+
+      .run-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .run-list-item {
+        width: 100%;
+        text-align: left;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 7px 9px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+      }
+
+      .run-list-item:hover {
+        background: var(--vscode-list-hoverBackground, #F1F5F9);
+      }
+
+      .run-list-item[aria-pressed='true'] {
+        background: var(--vscode-editor-inactiveSelectionBackground, #E2E8F0);
+        border-color: var(--escurel-border);
+        color: var(--vscode-foreground);
+      }
+
+      .run-list-item-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        width: 100%;
+      }
+
+      .run-list-title {
+        font-weight: 600;
+        font-size: 0.9em;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .run-list-meta {
+        font-size: 0.78em;
+        color: var(--escurel-muted);
+      }
+
+      .lineage-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        margin-bottom: 10px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+        font-size: 0.86em;
+      }
+
+      .lineage-strip-label {
+        font-weight: 600;
+        color: var(--escurel-muted);
+        margin-right: 4px;
+      }
+
+      .lineage-node {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-editor-background);
+      }
+
+      .lineage-node strong {
+        font-weight: 600;
+      }
+
+      .lineage-node.done,
+      .lineage-node.processed {
+        border-color: color-mix(in srgb, var(--vscode-charts-green) 45%, transparent);
+      }
+
+      .lineage-node.failed,
+      .lineage-node.dead_letter {
+        border-color: color-mix(in srgb, var(--vscode-errorForeground) 45%, transparent);
+      }
+
+      @container (max-width: 760px) {
+        .runs-layout {
+          grid-template-columns: 1fr;
+        }
+        .runs-sidebar {
+          border-right: none;
+          border-bottom: 1px solid var(--escurel-border);
+          max-height: 180px;
+        }
       }
 
       .badge {
@@ -1053,8 +1281,10 @@ export class EscurelRunsPanel extends LitElement {
       if (outcome.kind === 'refused') {
         this.controlBanner = { tone: 'error', text: outcome.message };
       } else if (outcome.kind === 'result') {
+        this.runnerPaused = action === 'pause';
         this.controlBanner = { tone: 'ok', text: describeOutcome(outcome.result) };
       } else if (outcome.kind === 'timeout') {
+        this.runnerPaused = action === 'pause';
         this.controlBanner = {
           tone: 'warn',
           text: outcome.lookupFailed
@@ -1228,66 +1458,59 @@ export class EscurelRunsPanel extends LitElement {
     const hasThread = Boolean(this.threadView && this.threadLayout && this.threadFocus);
     const summary = summarizeOnlineRuntimes(this.runtimes);
     const hasOnline = summary.onlineCount > 0;
+    const q = this.runFilter.trim().toLowerCase();
+    const filteredRuns = q
+      ? this.recentRuns.filter(
+          (r) =>
+            r.title.toLowerCase().includes(q) ||
+            r.runId.toLowerCase().includes(q) ||
+            r.status.toLowerCase().includes(q),
+        )
+      : this.recentRuns;
+    const inlineLineageNodes =
+      this.threadView && this.threadView.nodes.length > 0 && this.threadView.nodes.length <= 4
+        ? this.threadView.nodes
+        : [];
     return html`
-      <header class="runs-header">
-        <span class="title">Runs ${this.runIdInput ? `· ${this.runIdInput}` : ''}</span>
-        <input
-          class="run-input"
-          aria-label="Run ID"
-          placeholder="supplier-risk-audit"
-          .value=${this.runIdInput}
-          @input=${(e: Event) => {
-            this.runIdInput = (e.target as HTMLInputElement).value;
-          }}
-        />
-        <button
-          type="button"
-          class="primary"
-          @click=${() =>
-            void (this.runIdInput.trim() ? this.loadRun(this.runIdInput) : this.discoverRuns())}
-        >
-          Refresh
-        </button>
-        <button
-          type="button"
-          data-subtab="detail"
-          aria-pressed=${this.subTab === 'detail' ? 'true' : 'false'}
-          @click=${() => {
-            this.subTab = 'detail';
-          }}
-        >
-          Detail & Transcript
-        </button>
-        <button
-          type="button"
-          data-subtab="thread"
-          aria-pressed=${this.subTab === 'thread' ? 'true' : 'false'}
-          @click=${() => {
-            this.subTab = 'thread';
-            const target = this.runIdInput.trim();
-            if (target && target !== this.runView?.runId && !this.loading) {
-              void this.loadRun(target);
-            }
-          }}
-        >
-          Thread Graph
-        </button>
-      </header>
-      <section class="runner-bar" aria-label="Runner status bar">
-        <span class=${`badge ${hasOnline ? 'ok' : 'warn'}`}>
-          ${hasOnline
-            ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online (${summary.liveRuns}/${summary.maxConcurrent || '∞'} active)`
-            : 'No runner online'}
-        </span>
-        ${summary.onlineRunners.map(
-          (r) => html`<span class="muted">${r.runner_id}</span>`,
-        )}
-        ${summary.harnesses.map(
-          (h) => html`<span class="badge accent">${h.name}</span>`,
-        )}
-        <span class="spacer"></span>
+      ${this.hideHeader
+        ? nothing
+        : html`<header class="runs-header">
+            <span class="title">Runs &amp; Harnesses</span>
+            <button
+              type="button"
+              @click=${() =>
+                void (this.runIdInput.trim() ? this.loadRun(this.runIdInput) : this.discoverRuns())}
+            >
+              Refresh
+            </button>
+          </header>`}
+      <section class="runner-bar" aria-label="Runner toolbar">
+        <details class="runner-info">
+          <summary class=${`badge ${hasOnline ? 'ok' : 'warn'}`}>
+            ${hasOnline
+              ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online (${summary.liveRuns}/${summary.maxConcurrent || '∞'}) ▾`
+              : 'No runner online ▾'}
+          </summary>
+          <div class="runner-popover">
+            ${summary.onlineRunners.length
+              ? summary.onlineRunners.map((r) => html`<span class="muted">${r.runner_id}</span>`)
+              : html`<span class="muted">No active local or external runner connected.</span>`}
+            ${summary.harnesses.length
+              ? html`<div class="runner-popover-harnesses">
+                  ${summary.harnesses.map((h) => html`<span class="badge accent">${h.name}</span>`)}
+                </div>`
+              : nothing}
+          </div>
+        </details>
         ${hasOnline
-          ? nothing
+          ? html`<button
+              type="button"
+              data-action=${this.runnerPaused ? 'resume-runner' : 'pause-runner'}
+              ?disabled=${this.runnerActionPending}
+              @click=${() => void this.runTenantControl(this.runnerPaused ? 'resume' : 'pause')}
+            >
+              ${this.runnerPaused ? 'Resume Runner' : 'Pause Runner'}
+            </button>`
           : html`<button
               type="button"
               data-action="start-runner"
@@ -1298,6 +1521,33 @@ export class EscurelRunsPanel extends LitElement {
             >
               Start Local Runner
             </button>`}
+        <span class="spacer"></span>
+        <div class="toolbar-segmented" role="group" aria-label="Run view mode">
+          <button
+            type="button"
+            data-subtab="detail"
+            aria-pressed=${this.subTab === 'detail' ? 'true' : 'false'}
+            @click=${() => {
+              this.subTab = 'detail';
+            }}
+          >
+            Detail
+          </button>
+          <button
+            type="button"
+            data-subtab="thread"
+            aria-pressed=${this.subTab === 'thread' ? 'true' : 'false'}
+            @click=${() => {
+              this.subTab = 'thread';
+              const target = this.runIdInput.trim();
+              if (target && target !== this.runView?.runId && !this.loading) {
+                void this.loadRun(target);
+              }
+            }}
+          >
+            Thread Graph
+          </button>
+        </div>
         <button
           type="button"
           class="primary"
@@ -1306,84 +1556,119 @@ export class EscurelRunsPanel extends LitElement {
             this.triggerOpen = true;
           }}
         >
-          + Trigger Run
-        </button>
-        <button
-          type="button"
-          data-action="pause-runner"
-          ?disabled=${this.runnerActionPending}
-          @click=${() => void this.runTenantControl('pause')}
-        >
-          Pause Runner
-        </button>
-        <button
-          type="button"
-          data-action="resume-runner"
-          ?disabled=${this.runnerActionPending}
-          @click=${() => void this.runTenantControl('resume')}
-        >
-          Resume Runner
+          + Run Skill
         </button>
       </section>
-      ${this.recentRuns.length
-        ? html`<nav class="recent-runs" aria-label="Recent runs">
-            <span class="recent-label">Recent:</span>
-            ${this.recentRuns.map(
+      <div class="runs-layout">
+        <aside class="runs-sidebar" aria-label="Runs list">
+          <input
+            class="run-input"
+            aria-label="Filter runs or paste Run ID"
+            placeholder="Filter runs or paste ID…"
+            .value=${this.runFilter}
+            @input=${(e: Event) => {
+              this.runFilter = (e.target as HTMLInputElement).value;
+            }}
+            @keydown=${(e: KeyboardEvent) => {
+              if (e.key === 'Enter' && this.runFilter.trim()) {
+                void this.loadRun(this.runFilter.trim());
+              }
+            }}
+          />
+          <div class="run-list">
+            ${filteredRuns.map(
               (r) => html`<button
                 type="button"
+                class="run-list-item"
                 data-run-id=${r.runId}
                 title=${r.runId}
                 aria-pressed=${this.runIdInput === r.runId ? 'true' : 'false'}
                 @click=${() => void this.loadRun(r.runId)}
               >
-                ${r.title} · ${r.shortId} (${r.status})
+                <span class="run-list-item-top">
+                  <span class="run-list-title">${r.title}</span>
+                  <span class="badge">${r.status}</span>
+                </span>
+                <span class="run-list-meta">${r.at ? formatDateTime(r.at) : r.shortId}</span>
               </button>`,
             )}
-          </nav>`
-        : nothing}
-      <main class="runs-body">
-        ${this.controlBanner
-          ? html`<div class=${`control-banner ${this.controlBanner.tone}`} role="status">
-              <span>${this.controlBanner.text}</span>
-              ${this.controlBanner.newRunId
-                ? html`<button
-                    type="button"
-                    class="link-btn"
-                    @click=${() => void this.loadRun(this.controlBanner!.newRunId!)}
-                  >
-                    Open ${this.controlBanner.newRunId} →
-                  </button>`
-                : nothing}
-            </div>`
-          : nothing}
-        ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
-        ${this.loading ? html`<div class="muted">Loading run ${this.runIdInput}…</div>` : nothing}
-        ${showEmpty
-          ? html`<div class="empty-state" role="status">
-              No runs recorded yet. Trigger a skill or enter a run ID above.
-            </div>`
-          : this.subTab === 'detail'
-            ? this.runView
-              ? html`<escurel-run-detail
-                  .view=${this.runView}
-                  .transcript=${this.transcript}
-                  .steerReply=${this.steerReplyState}
-                  @escurel-message=${(e: CustomEvent<RunWebviewToHost>) =>
-                    void this.handleRunMessage(e.detail)}
-                ></escurel-run-detail>`
-              : nothing
-            : hasThread
-              ? html`<escurel-thread-canvas
-                  .view=${this.threadView}
-                  .layout=${this.threadLayout}
-                  .focus=${this.threadFocus}
-                  @escurel-message=${(e: CustomEvent<ThreadWebviewToHost>) =>
-                    void this.handleThreadMessage(e.detail)}
-                ></escurel-thread-canvas>`
-              : html`<div class="empty-state" role="status">
-                  No lineage graph available for this run yet.
-                </div>`}
-      </main>
+            ${!filteredRuns.length && !this.loading
+              ? html`<span class="muted run-list-empty">
+                  ${this.runFilter.trim()
+                    ? 'Press Enter to load this Run ID.'
+                    : 'No runs recorded yet.'}
+                </span>`
+              : nothing}
+          </div>
+        </aside>
+        <main class="runs-body">
+          ${this.controlBanner || this.error || this.loading
+            ? html`<div class="runs-detail-measure">
+                ${this.controlBanner
+                  ? html`<div class=${`control-banner ${this.controlBanner.tone}`} role="status">
+                      <span>${this.controlBanner.text}</span>
+                      ${this.controlBanner.newRunId
+                        ? html`<button
+                            type="button"
+                            class="link-btn"
+                            @click=${() => void this.loadRun(this.controlBanner!.newRunId!)}
+                          >
+                            Open ${this.controlBanner.newRunId} →
+                          </button>`
+                        : nothing}
+                    </div>`
+                  : nothing}
+                ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
+                ${this.loading ? html`<div class="muted">Loading run ${this.runIdInput}…</div>` : nothing}
+              </div>`
+            : nothing}
+          ${showEmpty
+            ? html`<div class="runs-detail-measure">
+                <div class="empty-state" role="status">
+                  No runs recorded yet. Click + Run Skill or paste a Run ID on the left.
+                </div>
+              </div>`
+            : this.subTab === 'detail'
+              ? this.runView
+                ? html`<div class="runs-detail-measure">
+                    ${inlineLineageNodes.length
+                      ? html`<div class="lineage-strip" aria-label="Lineage">
+                          <span class="lineage-strip-label">Lineage:</span>
+                          ${inlineLineageNodes.map(
+                            (n, idx) => html`
+                              ${idx > 0 ? html`<span class="muted" aria-hidden="true">→</span>` : nothing}
+                              <span class=${`lineage-node ${n.state ?? ''}`}>
+                                <strong>${n.title}</strong>
+                                ${n.chips[0] ? html`<span class="muted">${n.chips[0].text}</span>` : nothing}
+                              </span>
+                            `,
+                          )}
+                        </div>`
+                      : nothing}
+                    <escurel-run-detail
+                      .view=${this.runView}
+                      .transcript=${this.transcript}
+                      .steerReply=${this.steerReplyState}
+                      @escurel-message=${(e: CustomEvent<RunWebviewToHost>) =>
+                        void this.handleRunMessage(e.detail)}
+                    ></escurel-run-detail>
+                  </div>`
+                : nothing
+              : hasThread
+                ? html`<escurel-thread-canvas
+                    .view=${this.threadView}
+                    .layout=${this.threadLayout}
+                    .focus=${this.threadFocus}
+                    @escurel-message=${(e: CustomEvent<ThreadWebviewToHost>) =>
+                      void this.handleThreadMessage(e.detail)}
+                  ></escurel-thread-canvas>`
+                : html`<div class="runs-detail-measure">
+                    <div class="empty-state" role="status">
+                      No lineage graph available for this run yet.
+                    </div>
+                  </div>`}
+        </main>
+      </div>
       <escurel-trigger-dialog
         .open=${this.triggerOpen}
         .transport=${this.transport}

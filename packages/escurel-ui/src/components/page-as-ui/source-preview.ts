@@ -118,10 +118,8 @@ export class EscurelSourcePreview extends LitElement {
   }
 
   private head(source: string) {
+    if (!source && !this.resource) return nothing;
     return html`<header>
-      <span class="badge" title="This data lives in the source system; edit it there"
-        >${lockIcon()}read-only (source)</span
-      >
       ${source ? html`<span class="source">${source}</span>` : nothing}
       ${
         this.resource

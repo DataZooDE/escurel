@@ -17,12 +17,17 @@ describe('knowledge-explorer responsive container layout', () => {
     const paneCtxIdx = source.indexOf('.pane-context {');
     expect(paneCtxIdx).toBeGreaterThan(-1);
     const paneCtxEnd = source.indexOf('}', paneCtxIdx);
-    expect(source.slice(paneCtxIdx, paneCtxEnd)).toContain('display: flex;');
+    expect(source.slice(paneCtxIdx, paneCtxEnd)).toContain('display: none;');
+
+    const openRuleIdx = source.indexOf('.shell.context-open .pane-context {');
+    expect(openRuleIdx).toBeGreaterThan(paneCtxEnd);
+    const openRuleEnd = source.indexOf('}', openRuleIdx);
+    expect(source.slice(openRuleIdx, openRuleEnd)).toContain('display: flex;');
 
     const containerIdx = source.indexOf('@container (max-width: 860px)');
-    expect(containerIdx).toBeGreaterThan(paneCtxEnd);
-    const afterContainer = source.slice(containerIdx, containerIdx + 240);
-    expect(afterContainer).toContain('.pane-context');
-    expect(afterContainer).toContain('display: none;');
+    expect(containerIdx).toBeGreaterThan(openRuleEnd);
+    const afterContainer = source.slice(containerIdx, containerIdx + 320);
+    expect(afterContainer).toContain('.shell.context-open .pane-context');
+    expect(afterContainer).toContain('position: absolute;');
   });
 });

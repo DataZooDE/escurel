@@ -58,7 +58,8 @@
 
   const FULLBLEED_VIEWS = new Set(["explore", "inbox", "runs", "chat", "inspector", "runtime"]);
 
-  const VIEW_SHORTCUTS = ["overview", "explore", "ingest", "clients", "search", "health"];
+  const VIEW_SHORTCUTS = ["overview", "explore", "inbox", "runs", "ingest", "clients", "search", "health"];
+  const SIDEBAR_COLLAPSED_STORAGE_KEY = "escurel.sidebar.collapsed";
 
   const CLIENTS = [
     {
@@ -101,7 +102,7 @@
   };
 
   const DOCTOR_CHECK_TITLES = {
-    config: "Workspace Configuration",
+    config: "Knowledge Base Configuration",
     listen: "Loopback Listener",
     local_token: "Local Access Token",
     token: "Local Access Token",
@@ -111,11 +112,14 @@
     daemon: "Background Daemon",
   };
 
-  const STARTER_PROMPTS = [
-    "Save a decision note about choosing our next project milestone.",
-    "Search my knowledge base for recent notes and open questions.",
-    "Ingest this PDF into my personal workspace and summarize it.",
-  ];
+  function getStarterPrompts(wsName) {
+    const label = wsName || "my knowledge base";
+    return [
+      `Save a decision note in ${label} about our next milestone.`,
+      `Search ${label} for recent notes and open questions.`,
+      `Ingest this PDF into ${label} and summarize the key findings.`,
+    ];
+  }
 
   // Clean IPC abstraction: checks window.__ESCUREL_MOCK_TAURI__ when window.__TAURI__ is absent.
   function stripAnsi(text) {
@@ -227,6 +231,19 @@
     runtimeLoading: false,
     runtimeToolsFilter: "",
     runtimeToolsProfile: "personal",
+    runtimeShowAllStorage: false,
+    liveCounts: null,
+    liveCountsKey: "",
+    liveCountsProbing: false,
+    persistedDocs: null,
+    persistedDocsKey: "",
+    sidebarCollapsed: (() => {
+      try {
+        return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+      } catch {
+        return false;
+      }
+    })(),
     runtimeLogs: { server: null, runner: null },
     /** Scroll position per log, or null while following the newest line. */
     runtimeLogScroll: { server: null, runner: null },
@@ -481,7 +498,7 @@
     if (!name) return "Check";
     if (DOCTOR_CHECK_TITLES[name]) return DOCTOR_CHECK_TITLES[name];
     if (name.startsWith("workspace:")) {
-      return `Workspace: ${name.slice("workspace:".length)}`;
+      return `Knowledge Base: ${name.slice("workspace:".length)}`;
     }
     return name.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
   }
@@ -1003,8 +1020,12 @@
     const availMap = getHarnessAvailabilityMap(snap);
     const availableNames = getHarnessNames(snap, availMap).filter((h) => availMap.has(h));
     const defaultNames = availableNames.filter((h) => DEFAULT_HARNESSES.includes(h));
+    const configuredDefault = (runner?.default_harness || "").trim().toLowerCase();
+    // Keep dropdown synchronized with the live runner's active harness when running.
+    if (runner?.running && configuredDefault && DEFAULT_HARNESSES.includes(configuredDefault)) {
+      state.runnerDefaultHarness = configuredDefault;
+    }
     if (!state.runnerConfigInitialized) {
-      const configuredDefault = (runner?.default_harness || "").trim().toLowerCase();
       if (DEFAULT_HARNESSES.includes(configuredDefault)) {
         state.runnerDefaultHarness = configuredDefault;
       } else if (defaultNames.length > 0) {
@@ -1036,11 +1057,10 @@
   function computeWorkbenchVisibility(snap) {
     const remoteActive = isRemoteTargetActive(snap);
     if (!remoteActive) {
-      // Solo Local daemon stays clean when runner is off; starting the Solo runner
-      // dynamically unlocks Inbox & Events and Runs & Harnesses (Chat remains remote-only).
-      const runnerActive = isSoloRunnerRunning(snap);
-      const showInbox = runnerActive;
-      const showRuns = runnerActive;
+      // Workbench (Explore, Inbox & Events, Runs & Harnesses) is always visible in Solo local mode.
+      // Runner state is surfaced as an inline status indicator inside the views, never by hiding nav.
+      const showInbox = true;
+      const showRuns = true;
       const showChat = false;
       const showInspector = Boolean(state.devInspectorEnabled);
       return {
@@ -1048,7 +1068,7 @@
         showRuns,
         showChat,
         showInspector,
-        showSection: showInbox || showRuns || showChat || showInspector,
+        showSection: true,
       };
     }
     const caps = state.capabilities;
@@ -1070,7 +1090,7 @@
       showRuns,
       showChat,
       showInspector,
-      showSection: showInbox || showRuns || showChat || showInspector,
+      showSection: true,
     };
   }
 
@@ -1320,12 +1340,12 @@
     state.runsOpenThreadTab = false;
     state.runsPendingEventId = "";
     if (eventId) {
-      setView("runs");
-      if (state.activeView !== "runs" && !isRemoteTargetActive(state.snapshot)) {
-        // The Runs view is locked until a runner is started.
+      if (!isRemoteTargetActive(state.snapshot) && !isSoloRunnerRunning(state.snapshot)) {
+        // Guide users to start the local runner before waiting on an event run.
         handleStartRunnerEvent();
         return;
       }
+      setView("runs");
       void openRunForEvent(eventId);
       return;
     }
@@ -1682,10 +1702,10 @@
   // =========================================================
   // Shared Components
   // =========================================================
-  function renderStarterPrompts(container) {
+  function renderStarterPrompts(container, wsName) {
     if (!container) return;
     container.replaceChildren();
-    for (const prompt of STARTER_PROMPTS) {
+    for (const prompt of getStarterPrompts(wsName)) {
       const copyBtn = el("button", { type: "button", class: "btn btn-sm" }, [
         makeIcon("copy", 12),
         el("span", { text: "Copy" }),
@@ -1937,16 +1957,32 @@
 
     const degraded = isHealthDegraded(snap);
     $("nav-health-dot").classList.toggle("hidden", !degraded);
-    $("nav-health-kbd").classList.toggle("hidden", degraded);
 
-    // Capability-gated Workbench sidebar section (clean in Solo default;
-    // unlocks Inbox & Runs dynamically when Solo runner runs, or via capabilities on remote gateways).
+    // Workbench sidebar section (Explore, Inbox & Events, Runs & Harnesses always visible in Solo mode).
     const wb = computeWorkbenchVisibility(snap);
     $("sidebar-workbench-section")?.classList.toggle("hidden", !wb.showSection);
     $("nav-inbox")?.classList.toggle("hidden", !wb.showInbox);
     $("nav-runs")?.classList.toggle("hidden", !wb.showRuns);
     $("nav-chat")?.classList.toggle("hidden", !wb.showChat);
     $("nav-inspector")?.classList.toggle("hidden", !wb.showInspector);
+
+    // Subtle sidebar badges for pending approvals, inbox items, and runner health.
+    const exploreBadge = $("nav-explore-badge");
+    if (exploreBadge) {
+      const n = state.liveCounts?.drafts ?? 0;
+      exploreBadge.textContent = String(n);
+      exploreBadge.classList.toggle("hidden", n <= 0);
+    }
+    const inboxBadge = $("nav-inbox-badge");
+    if (inboxBadge) {
+      const n = state.liveCounts?.inbox ?? 0;
+      inboxBadge.textContent = String(n);
+      inboxBadge.classList.toggle("hidden", n <= 0);
+    }
+    const runsDot = $("nav-runs-dot");
+    if (runsDot) {
+      runsDot.classList.toggle("is-online", isSoloRunnerRunning(snap));
+    }
 
     // Highlight active nav item
     for (const viewId of Object.keys(VIEW_META)) {
@@ -1958,12 +1994,12 @@
       }
     }
 
-    // Workspaces list (1Password Vaults style)
+    // Knowledge Bases list
     const wsList = $("sidebar-workspaces-list");
     wsList.replaceChildren();
     const workspaces = st?.workspaces || [];
     if (!workspaces.length) {
-      wsList.appendChild(el("div", { class: "ws-empty", text: "No workspaces" }));
+      wsList.appendChild(el("div", { class: "ws-empty", text: "No knowledge bases" }));
     } else {
       const activeWs = getActiveWorkspace(snap);
       for (const ws of workspaces) {
@@ -1990,7 +2026,7 @@
                 tauriInvoke("run_workspace_use_cmd", { name: ws.name })
               );
               if (res) {
-                setToast("success", `Switched active workspace to "${ws.name}".`);
+                setToast("success", `Switched active knowledge base to "${ws.name}".`);
               }
             },
           },
@@ -2003,28 +2039,6 @@
         wsList.appendChild(row);
       }
     }
-
-    // Status strip
-    const ver = snap?.app_version || st?.version || "";
-    const verSuffix = ver ? ` · v${ver}` : "";
-    const dotEl = $("sidebar-status-dot");
-    const txtEl = $("sidebar-status-text");
-    const stripEl = $("sidebar-status-strip");
-    if (stripEl) {
-      const isRuntimeActive = state.activeView === "runtime";
-      stripEl.classList.toggle("is-active", isRuntimeActive);
-      stripEl.setAttribute("aria-pressed", String(isRuntimeActive));
-    }
-    if (st?.state === "running") {
-      dotEl.className = "status-dot dot-running";
-      txtEl.textContent = `Running${verSuffix}`;
-    } else if (st?.state === "stale") {
-      dotEl.className = "status-dot dot-warn";
-      txtEl.textContent = `Needs restart${verSuffix}`;
-    } else {
-      dotEl.className = "status-dot dot-stopped";
-      txtEl.textContent = `Stopped${verSuffix}`;
-    }
   }
 
   function renderTopbar(snap) {
@@ -2034,7 +2048,7 @@
     if (state.activeView === "overview") {
       $("topbar-subtitle").textContent = activeWs
         ? `${activeWs.name} · ${formatSyncBadge(activeWs)}`
-        : "Local workspace";
+        : "Local knowledge base";
     } else if (state.activeView === "explore") {
       const remote = getActiveRemoteGateway(snap);
       $("topbar-subtitle").textContent = remote
@@ -2051,15 +2065,27 @@
       const remote = getActiveRemoteGateway(snap);
       const targetLabel = remote ? `${remote.name} (${remote.url})` : "Local daemon";
       $("topbar-subtitle").textContent = `${getEffectiveWorkspaceName(snap)} · ${targetLabel}`;
+    } else if (state.activeView === "runtime") {
+      const ws = state.runtimeDetails?.workspace || activeWs?.name || "personal";
+      const procs = state.runtimeDetails?.processes || [];
+      const runningCount = procs.filter((p) => p.running).length;
+      $("topbar-subtitle").textContent = procs.length
+        ? `${ws} · ${runningCount}/${procs.length} running`
+        : `${ws} · Runtime inspector`;
     } else {
       $("topbar-subtitle").textContent = meta.subtitle || "";
     }
+
+    $("runtime-back-btn")?.classList.toggle("hidden", state.activeView !== "runtime");
+    $("topbar-sidebar-expand-btn")?.classList.toggle("hidden", !state.sidebarCollapsed);
 
     const st = snap?.status;
     const badge = $("status-badge");
     const badgeText = $("status-badge-text");
     const toggleBtn = $("toggle-daemon-btn");
     const refreshBtn = $("refresh-btn");
+    const ver = snap?.app_version || st?.version || "";
+    const verSuffix = ver ? ` · v${ver}` : "";
 
     refreshBtn.disabled = state.busy || state.refreshing;
     refreshBtn.classList.toggle("is-spinning", state.refreshing);
@@ -2071,17 +2097,17 @@
 
     if (st?.state === "running") {
       badge.className = `pill pill-running pill-interactive${isRuntimeActive ? " is-active" : ""}`;
-      badgeText.textContent = "Running";
-      toggleBtn.textContent = "Stop";
-      toggleBtn.className = "btn btn-sm btn-danger";
+      badgeText.textContent = `Running${verSuffix}`;
+      // Hide permanent red Stop button on reading views; Stop/Restart live inside Runtime Details & tray.
+      toggleBtn.classList.add("hidden");
     } else if (st?.state === "stale") {
       badge.className = `pill pill-warning pill-interactive${isRuntimeActive ? " is-active" : ""}`;
-      badgeText.textContent = "Needs restart";
-      toggleBtn.textContent = "Start";
+      badgeText.textContent = `Needs restart${verSuffix}`;
+      toggleBtn.textContent = "Restart";
       toggleBtn.className = "btn btn-sm btn-primary";
     } else {
       badge.className = `pill pill-stopped pill-interactive${isRuntimeActive ? " is-active" : ""}`;
-      badgeText.textContent = "Stopped";
+      badgeText.textContent = `Stopped${verSuffix}`;
       toggleBtn.textContent = "Start";
       toggleBtn.className = "btn btn-sm btn-primary";
     }
@@ -2090,6 +2116,66 @@
   // =========================================================
   // View Renderers
   // =========================================================
+  function unwrapMcpResponse(raw) {
+    if (!raw || typeof raw !== "object") return raw;
+    if (raw.isError) return null;
+    if (raw.structuredContent !== undefined) return raw.structuredContent;
+    if (Array.isArray(raw.content)) {
+      const textItem = raw.content.find((c) => c && typeof c.text === "string");
+      if (textItem) {
+        try {
+          return JSON.parse(textItem.text);
+        } catch {
+          return textItem.text;
+        }
+      }
+    }
+    return raw;
+  }
+
+  async function probeLiveCounts(snap) {
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    const ws = getEffectiveWorkspaceName(snap);
+    const key = `${getTargetKey(snap)}::${ws}`;
+    if (state.liveCountsProbing || state.liveCountsKey === key) return;
+    state.liveCountsProbing = true;
+    try {
+      const call = (name, args = {}) =>
+        tauriInvoke("mcp_call_cmd", {
+          workspace: ws,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }).then(unwrapMcpResponse).catch(() => null);
+      const [skillsRes, draftsRes, inboxRes, docsRes] = await Promise.all([
+        call("list_skills"),
+        call("list_drafts"),
+        call("list_inbox", { limit: 50 }),
+        call("list_instances", { skill_id: "document", limit: 10 }),
+      ]);
+      if (!state.snapshot || getEffectiveWorkspaceName(state.snapshot) !== ws) return;
+      const allSkills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : Array.isArray(skillsRes) ? skillsRes : [];
+      const userSkills = allSkills.filter((s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report");
+      const draftList = Array.isArray(draftsRes?.drafts) ? draftsRes.drafts : Array.isArray(draftsRes) ? draftsRes : [];
+      const inboxList = Array.isArray(inboxRes?.events) ? inboxRes.events : Array.isArray(inboxRes) ? inboxRes : [];
+      const docsList = Array.isArray(docsRes?.instances) ? docsRes.instances : [];
+      state.liveCounts = {
+        skills: userSkills.length || null,
+        drafts: draftList.length,
+        inbox: inboxList.length,
+      };
+      state.persistedDocs = docsList;
+      state.persistedDocsKey = key;
+      state.liveCountsKey = key;
+      renderSidebar(state.snapshot);
+      if (state.activeView === "overview") renderOverviewView(state.snapshot);
+      if (state.activeView === "ingest") renderIngestView(state.snapshot);
+    } catch {
+      // Best-effort live count probe; keep filesystem counts.
+    } finally {
+      state.liveCountsProbing = false;
+    }
+  }
+
   function renderOverviewView(snap) {
     const st = snap.status;
     const activeWs = getActiveWorkspace(snap);
@@ -2097,29 +2183,44 @@
     const modeLabel = formatRetrievalMode(st?.retrieval_mode);
 
     $("overview-ws-name").textContent = activeWs?.name || "personal";
-    $("overview-pack-pill").textContent = activeWs?.pack || "personal-kb";
+    const packPill = $("overview-pack-pill");
+    if (packPill) {
+      const packName = (activeWs?.pack || "").trim();
+      packPill.textContent = packName;
+      packPill.classList.toggle("hidden", !packName);
+    }
     $("overview-sync-pill").textContent = formatSyncBadge(activeWs);
-    $("overview-endpoint").textContent = st?.listen_url
-      ? st.pid ? `${st.listen_url} · PID ${st.pid}` : st.listen_url
-      : st?.state === "running" ? "Running locally" : "Daemon stopped";
-    $("overview-mode-chip").textContent = modeLabel;
+    $("overview-endpoint").textContent =
+      st?.state === "running" ? "Running locally" : "Daemon stopped";
 
     $("overview-folder-path").textContent = folderPath || "No synced folder configured";
     $("overview-copy-path-btn").disabled = !folderPath;
     $("overview-reveal-btn").disabled = !folderPath;
     $("overview-reveal-label").textContent = revealButtonLabel(snap.platform_os);
 
-    const skills = snap.content_counts?.skills ?? 0;
+    const isRunning = st?.state === "running";
+    if (isRunning) void probeLiveCounts(snap);
+
+    const skills = (isRunning && state.liveCounts?.skills != null)
+      ? state.liveCounts.skills
+      : (snap.content_counts?.skills ?? 0);
     const pages = snap.content_counts?.instances ?? 0;
+    const draftsCount = state.liveCounts?.drafts ?? 0;
     const conflicts = st?.sync_conflict_count ?? 0;
+
+    const skillsLabelEl = $("metric-skills-label");
+    if (skillsLabelEl) skillsLabelEl.textContent = isRunning && state.liveCounts?.skills != null ? "Skills" : "Skill Files";
+    const pagesLabelEl = $("metric-pages-label");
+    if (pagesLabelEl) pagesLabelEl.textContent = isRunning ? "Markdown Files" : "Markdown Files";
 
     $("metric-skills").textContent = String(skills);
     $("metric-pages").textContent = String(pages);
+    const draftsEl = $("metric-drafts");
+    if (draftsEl) {
+      draftsEl.textContent = String(draftsCount);
+      draftsEl.classList.toggle("is-warn", draftsCount > 0);
+    }
     $("metric-search").textContent = modeLabel;
-    const conflictEl = $("metric-conflicts");
-    conflictEl.textContent = String(conflicts);
-    conflictEl.classList.toggle("is-ok", conflicts === 0);
-    conflictEl.classList.toggle("is-warn", conflicts > 0);
 
     // Conditional conflict strip
     const conflictStrip = $("conflict-strip");
@@ -2169,10 +2270,8 @@
           pill.className = "pill pill-running";
           pillText.textContent = "Runner On";
           detail.textContent = runner.default_harness
-            ? `Active harness: ${runner.default_harness}${runner.pid ? ` · PID ${runner.pid}` : ""}`
-            : runner.pid
-              ? `Running locally · PID ${runner.pid}`
-              : "Running locally";
+            ? `Active harness: ${runner.default_harness}`
+            : "Running locally";
           toggleBtn.textContent = "Stop Runner";
           toggleBtn.className = "btn btn-sm btn-danger";
           toggleBtn.disabled = state.busy;
@@ -2203,7 +2302,7 @@
       }
     }
 
-    renderStarterPrompts($("overview-starter-prompts"));
+    renderStarterPrompts($("overview-starter-prompts"), activeWs?.name);
   }
 
   let explorerModulePromise = null;
@@ -2375,6 +2474,7 @@
             });
             mountEl.replaceChildren(el);
           }
+          if (el) el.hideHeader = true;
         } else if (viewId === "runs") {
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
             el = mod.mountEscurelRuns(mountEl, {
@@ -2390,6 +2490,7 @@
             });
             mountEl.replaceChildren(el);
           }
+          if (el) el.hideHeader = true;
           if (state.runsOpenThreadTab) {
             switchRunsToThreadTab(el);
             state.runsOpenThreadTab = false;
@@ -2432,11 +2533,15 @@
 
   function renderIngestView(snap) {
     const activeWs = getActiveWorkspace(snap);
-    $("ingest-ws-target").textContent = activeWs?.name || "personal";
+    const wsName = activeWs?.name || "personal";
+    const titleEl = $("ingest-ws-title");
+    if (titleEl) titleEl.textContent = wsName;
+    $("ingest-ws-target").textContent = wsName;
     $("ingest-pick-files-btn").disabled = state.busy;
     $("ingest-pick-folder-btn").disabled = state.busy;
     $("ingest-path-btn").disabled = state.busy;
     $("ingest-path-input").placeholder = osExamplePath(snap.platform_os);
+    if (snap?.status?.state === "running") void probeLiveCounts(snap);
 
     const statusEl = $("ingest-status");
     if (state.ingestStatus?.text) {
@@ -2451,11 +2556,12 @@
     listEl.replaceChildren();
     $("ingest-clear-btn").classList.toggle("hidden", state.ingestActivity.length === 0);
 
-    if (state.ingestActivity.length === 0) {
+    const docs = Array.isArray(state.persistedDocs) ? state.persistedDocs : [];
+    if (state.ingestActivity.length === 0 && docs.length === 0) {
       listEl.appendChild(
         el("div", {
           class: "activity-empty",
-          text: "No files ingested in this session yet. Drop items above or choose files to get started.",
+          text: "No documents indexed yet. Drop files above or choose files to get started.",
         })
       );
       return;
@@ -2485,6 +2591,34 @@
         ])
       );
     }
+
+    if (docs.length > 0 && state.ingestActivity.length === 0) {
+      for (const doc of docs) {
+        listEl.appendChild(
+          el("div", { class: "activity-row" }, [
+            el("div", { class: "activity-main" }, [
+              el("div", {
+                class: "activity-target",
+                text:
+                  (typeof doc.frontmatter?.title === "string" && doc.frontmatter.title.trim()) ||
+                  (typeof doc.frontmatter?.name === "string" && doc.frontmatter.name.trim()) ||
+                  doc.title ||
+                  doc.slug ||
+                  String(doc.page_id || "").split("/").pop()?.replace(/\.md$/i, "") ||
+                  doc.page_id,
+              }),
+              el("div", { class: "activity-meta", text: "Indexed document" }),
+            ]),
+            el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              text: "Open in Explore →",
+              onClick: () => openInExplore("openPage", doc.page_id),
+            }),
+          ])
+        );
+      }
+    }
   }
 
   function renderClientsView(snap) {
@@ -2497,16 +2631,15 @@
       const connected = Boolean(detected?.connected || session?.kind === "ok");
 
       const badges = [];
-      if (detected) {
-        badges.push(
-          el("span", {
-            class: installed ? "chip" : "chip chip-muted",
-            text: installed ? "Installed" : "Not detected",
-          })
-        );
-      }
       if (connected) {
         badges.push(el("span", { class: "chip chip-ok", text: "Connected" }));
+      } else if (detected) {
+        badges.push(
+          el("span", {
+            class: installed ? "chip chip-teal" : "chip chip-muted",
+            text: installed ? "Ready" : "Not installed",
+          })
+        );
       }
 
       const callout =
@@ -2533,7 +2666,7 @@
 
       const btn = el("button", {
         type: "button",
-        class: connected ? "btn btn-sm" : "btn btn-sm btn-primary",
+        class: !connected && installed ? "btn btn-sm btn-primary" : "btn btn-sm",
         text: connected ? "Reconnect" : "Connect",
         disabled: state.busy,
         onClick: () => connectClient(client),
@@ -2552,13 +2685,7 @@
           ]),
           el("div", { class: "client-badges" }, badges),
           callout,
-          el("div", { class: "client-card-footer" }, [
-            el("span", {
-              class: "step-caption",
-              text: connected ? "MCP configured" : "Not configured",
-            }),
-            btn,
-          ]),
+          el("div", { class: "client-card-footer" }, [btn]),
           techDetails,
         ])
       );
@@ -2800,9 +2927,12 @@
     sw.disabled = state.busy;
 
     const dataDir = snap.data_dir || snap.status?.data_dir || "";
-    $("settings-data-dir").textContent = dataDir || "Unavailable";
-    $("settings-reveal-data-btn").disabled = !dataDir;
-    $("settings-bin-path").textContent = snap.binary_path || "Not found";
+    const dataDirEl = $("settings-data-dir");
+    if (dataDirEl) dataDirEl.textContent = dataDir || "Unavailable";
+    const revealDataBtn = $("settings-reveal-data-btn");
+    if (revealDataBtn) revealDataBtn.disabled = !dataDir;
+    const binPathEl = $("settings-bin-path");
+    if (binPathEl) binPathEl.textContent = snap.binary_path || "Not found";
 
     const ver = snap.app_version || snap.status?.version || "";
     $("settings-version").textContent = ver ? `Escurel Desktop v${ver}` : "Escurel Desktop";
@@ -2867,7 +2997,7 @@
         runnerToggle.disabled = state.busy || !daemonRunning;
         if (runnerDesc) {
           runnerDesc.textContent = daemonRunning
-            ? "Runs local agent CLIs against captured events in this workspace. Stays off by default and binds strictly to loopback."
+            ? "Runs local agent CLIs against captured events in this knowledge base. Stays off by default and binds strictly to loopback."
             : "Start the local daemon first before starting the opt-in Local Runner.";
         }
       }
@@ -3369,9 +3499,16 @@
 
     const mcpCountBadge = $("rt-tab-mcp-count");
     if (mcpCountBadge) {
-      const total =
-        (details?.mcp_tools?.length || 0) + (details?.mcp_resources?.length || 0);
-      mcpCountBadge.textContent = String(total);
+      const allTools = Array.isArray(details?.mcp_tools) ? details.mcp_tools : [];
+      const isRemote = isRemoteTargetActive(snap);
+      const profile = state.runtimeToolsProfile || "personal";
+      const visibleTools =
+        isRemote || profile === "all"
+          ? allTools.length
+          : profile === "knowledge"
+            ? allTools.filter((t) => KNOWLEDGE_PROFILE_TOOL_SET.has(String(t?.name || ""))).length
+            : allTools.filter((t) => PERSONAL_PROFILE_TOOL_SET.has(String(t?.name || ""))).length;
+      mcpCountBadge.textContent = String(visibleTools);
     }
 
     // Tab 1: Processes
@@ -3479,7 +3616,7 @@
                 el("div", { class: "runtime-kv-val", text: p.embedding_provider || "zero" }),
               ]),
               el("div", { class: "runtime-kv" }, [
-                el("div", { class: "runtime-kv-label", text: "Workspace" }),
+                el("div", { class: "runtime-kv-label", text: "Knowledge Base" }),
                 el("div", { class: "runtime-kv-val", text: p.workspace || "—" }),
               ])
             );
@@ -3536,12 +3673,20 @@
       }
     }
 
-    // Tab 1: Databases & Storage table
+    // Tab 1: Databases & Storage table (defaults to active knowledge base unless toggled)
     const dbTbody = $("rt-databases-tbody");
     const dbCount = $("rt-db-count");
     if (dbTbody && dbCount) {
       dbTbody.replaceChildren();
-      const dbs = details?.databases || [];
+      const allDbs = details?.databases || [];
+      const activeWsName = details?.workspace || getActiveWorkspace(snap)?.name || "";
+      const showAllCheckbox = $("rt-db-show-all");
+      if (showAllCheckbox) showAllCheckbox.checked = Boolean(state.runtimeShowAllStorage);
+      const dbs = state.runtimeShowAllStorage
+        ? allDbs
+        : allDbs.filter(
+            (entry) => !entry.workspace || entry.workspace === activeWsName
+          );
       dbCount.textContent = `${dbs.length} item${dbs.length === 1 ? "" : "s"}`;
       if (!dbs.length) {
         dbTbody.appendChild(
@@ -3740,12 +3885,13 @@
     $("shell-missing").classList.add("hidden");
     $("shell-onboarding").classList.add("hidden");
     $("shell-app").classList.remove("hidden");
+    $("shell-app").classList.toggle("sidebar-collapsed", Boolean(state.sidebarCollapsed));
 
     renderSidebar(snap);
     renderTopbar(snap);
 
     if (
-      !isRemoteTargetActive(snap) &&
+      isRemoteTargetActive(snap) &&
       state.capabilitiesTargetKey === getTargetKey(snap) &&
       (state.activeView === "inbox" || state.activeView === "runs" || state.activeView === "chat") &&
       !isWorkbenchViewVisible(state.activeView, snap)
@@ -3815,9 +3961,31 @@
       $(`nav-${viewId}`)?.addEventListener("click", () => setView(viewId));
     }
 
-    // Status pill & sidebar footer open Runtime Details
+    // Topbar status pill opens Runtime Details; sidebar collapse toggle
     $("status-badge")?.addEventListener("click", () => openRuntimeDetails());
-    $("sidebar-status-strip")?.addEventListener("click", () => openRuntimeDetails());
+    $("sidebar-toggle-btn")?.addEventListener("click", () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, state.sidebarCollapsed ? "1" : "0");
+      } catch {
+        // Optional storage
+      }
+      render(state.snapshot);
+    });
+    $("topbar-sidebar-expand-btn")?.addEventListener("click", () => {
+      state.sidebarCollapsed = false;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, "0");
+      } catch {
+        // Optional storage
+      }
+      render(state.snapshot);
+    });
+    $("rt-db-show-all")?.addEventListener("change", (e) => {
+      state.runtimeShowAllStorage = Boolean(e.target.checked);
+      renderRuntimeView(state.snapshot);
+    });
+    $("settings-open-runtime-btn")?.addEventListener("click", () => openRuntimeDetails());
 
     // Runtime Details controls
     $("runtime-back-btn")?.addEventListener("click", () => {
@@ -3889,6 +4057,11 @@
     $("refresh-btn").addEventListener("click", () => {
       setToast(null, null);
       refresh();
+      if (state.activeView === "runtime") {
+        void loadRuntimeDetails();
+        if (state.runtimeTab === "server-log") void loadRuntimeLog("server");
+        if (state.runtimeTab === "runner-log") void loadRuntimeLog("runner");
+      }
     });
 
     $("toggle-daemon-btn").addEventListener("click", async () => {
@@ -4159,7 +4332,7 @@
           "success",
           count != null
             ? `Restored ${count} file${count === 1 ? "" : "s"} from backup.`
-            : "Workspace restored from backup."
+            : "Knowledge base restored from backup."
         );
       }
       renderHealthView(state.snapshot);
@@ -4261,7 +4434,7 @@
       }
     });
 
-    $("settings-reveal-data-btn").addEventListener("click", () => {
+    $("settings-reveal-data-btn")?.addEventListener("click", () => {
       const dataDir = state.snapshot?.data_dir || state.snapshot?.status?.data_dir;
       if (dataDir) revealPath(dataDir);
     });
@@ -4384,18 +4557,18 @@
                   state.snapshot = fresh;
                   setToast(null, null);
                 } else {
-                  setToast("danger", `Initialize workspace failed: ${msg}`);
+                  setToast("danger", `Initialize knowledge base failed: ${msg}`);
                   render();
                   return;
                 }
               } catch {
-                setToast("danger", `Initialize workspace failed: ${msg}`);
+                setToast("danger", `Initialize knowledge base failed: ${msg}`);
                 render();
                 return;
               }
             } else {
               await refresh();
-              setToast("danger", `Initialize workspace failed: ${msg}`);
+              setToast("danger", `Initialize knowledge base failed: ${msg}`);
               render();
               return;
             }
@@ -4416,8 +4589,8 @@
         setToast(
           "success",
           alreadyConfigured
-            ? "Existing workspace loaded."
-            : "Workspace initialized and daemon started."
+            ? "Existing knowledge base loaded."
+            : "Knowledge base initialized and daemon started."
         );
       } finally {
         state.wizardInitializing = false;
@@ -4463,7 +4636,7 @@
     $("add-ws-submit-btn").addEventListener("click", async () => {
       const name = $("add-ws-name").value.trim();
       if (!name) {
-        setToast("warning", "Enter a workspace name first.");
+        setToast("warning", "Enter a knowledge base name first.");
         $("add-ws-name").focus();
         return;
       }
@@ -4476,7 +4649,7 @@
       } else if (sel.value) {
         syncDir = selOpt?.dataset?.provider === "obsidian" ? sel.value : `${sel.value}/${name}`;
       }
-      const res = await runAction("Create workspace", () =>
+      const res = await runAction("Create knowledge base", () =>
         tauriInvoke("run_workspace_add_cmd", {
           name,
           pack: state.addWsPack,
@@ -4488,7 +4661,7 @@
         state.addWsPickedDir = "";
         $("add-ws-name").value = "";
         $("add-ws-custom-dir").value = "";
-        setToast("success", `Workspace "${name}" created.`);
+        setToast("success", `Knowledge base "${name}" created.`);
         render();
       }
     });
@@ -4518,7 +4691,18 @@
       if (isVisibleField && e.key.toLowerCase() !== "r") return;
       if (isWizardActive() || !state.snapshot?.binary_path) return;
 
-      if (e.key >= "1" && e.key <= "6") {
+      if (e.key === "\\") {
+        e.preventDefault();
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        try {
+          localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, state.sidebarCollapsed ? "1" : "0");
+        } catch {
+          // Optional storage
+        }
+        render(state.snapshot);
+        return;
+      }
+      if (e.key >= "1" && e.key <= "8") {
         const viewId = VIEW_SHORTCUTS[Number(e.key) - 1];
         if (viewId) {
           e.preventDefault();

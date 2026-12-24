@@ -65,7 +65,7 @@
 
         <!-- Step 1: Folder -->
         <div id="wizard-step-1" class="wizard-step">
-          <h1 class="onboarding-title">Choose your workspace folder</h1>
+          <h1 class="onboarding-title">Choose your knowledge base folder</h1>
           <p class="onboarding-desc">
             Plain Markdown notes and files live here so you always own them. Indexes, cache, and
             access tokens stay strictly inside OS app data.
@@ -98,15 +98,15 @@
           </div>
         </div>
 
-        <!-- Step 2: Workspace & Starter Pack -->
+        <!-- Step 2: Knowledge Base & Starter Pack -->
         <div id="wizard-step-2" class="wizard-step hidden">
-          <h1 class="onboarding-title">Name your workspace</h1>
+          <h1 class="onboarding-title">Name your knowledge base</h1>
           <p class="onboarding-desc">
-            Escurel creates your local workspace, seeds starter templates, and starts its private
+            Escurel creates your local knowledge base, seeds starter templates, and starts its private
             loopback daemon.
           </p>
           <div class="field">
-            <label for="wizard-workspace-input">Workspace name</label>
+            <label for="wizard-workspace-input">Knowledge base name</label>
             <input
               id="wizard-workspace-input"
               type="text"
@@ -140,7 +140,7 @@
           </div>
           <div class="summary-strip">
             <div class="summary-cell">
-              <div class="summary-label">Workspace</div>
+              <div class="summary-label">Knowledge Base</div>
               <div id="wizard-summary-ws" class="summary-value">personal</div>
             </div>
             <div class="summary-cell">
@@ -187,29 +187,40 @@
       <!-- Left Source-List Sidebar -->
       <aside class="sidebar" aria-label="Navigation">
         <div class="sidebar-top" data-tauri-drag-region>
-          <div class="brand-row" data-tauri-drag-region>
-            <div class="brand-mark" aria-hidden="true">
-              <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
-                <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
-                <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
-                <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
-                <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
-                <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
-                <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
-              </svg>
+          <div class="sidebar-top-row" data-tauri-drag-region>
+            <div class="brand-row" data-tauri-drag-region>
+              <div class="brand-mark" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+                  <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
+                  <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
+                  <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
+                  <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
+                  <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
+                  <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
+                </svg>
+              </div>
+              <span class="brand-name">Escurel</span>
+              <span class="solo-pill">Solo</span>
             </div>
-            <span class="brand-name">Escurel</span>
-            <span class="solo-pill">Solo</span>
+            <button
+              type="button"
+              id="sidebar-toggle-btn"
+              class="icon-btn icon-btn-xs"
+              title="Collapse sidebar (Ctrl/Cmd+\\)"
+              aria-label="Collapse sidebar"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18" />
+              </svg>
+            </button>
           </div>
         </div>
 
         <div class="sidebar-scroll">
-          <div class="sidebar-section">
-            <div class="sidebar-section-header">
-              <span class="sidebar-section-label">Navigate</span>
-            </div>
-            <nav class="nav-list" aria-label="Primary views">
-              <button type="button" id="nav-overview" class="nav-item active" data-view="overview">
+          <div class="sidebar-section sidebar-pin-home">
+            <nav class="nav-list" aria-label="Home">
+              <button type="button" id="nav-overview" class="nav-item active" data-view="overview" title="Overview (Ctrl/Cmd+1)">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="3" y="3" width="7" height="7" rx="1.5" />
                   <rect x="14" y="3" width="7" height="7" rx="1.5" />
@@ -217,80 +228,40 @@
                   <rect x="14" y="14" width="7" height="7" rx="1.5" />
                 </svg>
                 <span class="nav-label">Overview</span>
-                <span class="nav-kbd" aria-hidden="true">1</span>
               </button>
+            </nav>
+          </div>
 
-              <button type="button" id="nav-explore" class="nav-item" data-view="explore">
+          <div id="sidebar-workbench-section" class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Workbench</span>
+            </div>
+            <nav class="nav-list" aria-label="Workbench views">
+              <button type="button" id="nav-explore" class="nav-item" data-view="explore" title="Explore (Ctrl/Cmd+2)">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
                   <path d="M8 7h8" />
                   <path d="M8 11h6" />
                 </svg>
                 <span class="nav-label">Explore</span>
-                <span class="nav-kbd" aria-hidden="true">2</span>
+                <span id="nav-explore-badge" class="nav-count-badge hidden" aria-label="Pending drafts">0</span>
               </button>
 
-              <button type="button" id="nav-ingest" class="nav-item" data-view="ingest">
-                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 3v12" />
-                  <path d="m7 8 5-5 5 5" />
-                  <path d="M5 19h14a2 2 0 0 0 2-2v-3" />
-                  <path d="M3 14v3a2 2 0 0 0 2 2" />
-                </svg>
-                <span class="nav-label">Ingest</span>
-                <span class="nav-kbd" aria-hidden="true">3</span>
-              </button>
-
-              <button type="button" id="nav-clients" class="nav-item" data-view="clients">
-                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 22v-5" />
-                  <path d="M9 8V2" />
-                  <path d="M15 8V2" />
-                  <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
-                </svg>
-                <span class="nav-label">AI Clients</span>
-                <span id="nav-clients-count" class="nav-pill">0/4</span>
-              </button>
-
-              <button type="button" id="nav-search" class="nav-item" data-view="search">
-                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
-                <span class="nav-label">Search &amp; Models</span>
-                <span class="nav-kbd" aria-hidden="true">5</span>
-              </button>
-
-              <button type="button" id="nav-health" class="nav-item" data-view="health">
-                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                  <path d="m9 12 2 2 4-4" />
-                </svg>
-                <span class="nav-label">Backups &amp; Health</span>
-                <span id="nav-health-kbd" class="nav-kbd" aria-hidden="true">6</span>
-                <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
-              </button>
-            </nav>
-          </div>
-
-          <div id="sidebar-workbench-section" class="sidebar-section hidden">
-            <div class="sidebar-section-header">
-              <span class="sidebar-section-label">Workbench</span>
-            </div>
-            <nav class="nav-list" aria-label="Workbench views">
-              <button type="button" id="nav-inbox" class="nav-item hidden" data-view="inbox">
+              <button type="button" id="nav-inbox" class="nav-item" data-view="inbox" title="Inbox &amp; Events (Ctrl/Cmd+3)">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
                   <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
                 </svg>
                 <span class="nav-label">Inbox &amp; Events</span>
+                <span id="nav-inbox-badge" class="nav-count-badge hidden" aria-label="Inbox items">0</span>
               </button>
 
-              <button type="button" id="nav-runs" class="nav-item hidden" data-view="runs">
+              <button type="button" id="nav-runs" class="nav-item" data-view="runs" title="Runs &amp; Harnesses (Ctrl/Cmd+4)">
                 <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
                 </svg>
                 <span class="nav-label">Runs &amp; Harnesses</span>
+                <span id="nav-runs-dot" class="nav-runner-dot" title="Runner status"></span>
               </button>
 
               <button type="button" id="nav-chat" class="nav-item hidden" data-view="chat">
@@ -312,13 +283,58 @@
 
           <div class="sidebar-section">
             <div class="sidebar-section-header">
-              <span class="sidebar-section-label">Workspaces</span>
+              <span class="sidebar-section-label">Manage</span>
+            </div>
+            <nav class="nav-list" aria-label="Manage knowledge base">
+              <button type="button" id="nav-ingest" class="nav-item" data-view="ingest" title="Ingest (Ctrl/Cmd+5)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M5 19h14a2 2 0 0 0 2-2v-3" />
+                  <path d="M3 14v3a2 2 0 0 0 2 2" />
+                </svg>
+                <span class="nav-label">Ingest</span>
+              </button>
+
+              <button type="button" id="nav-clients" class="nav-item" data-view="clients" title="AI Clients (Ctrl/Cmd+6)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22v-5" />
+                  <path d="M9 8V2" />
+                  <path d="M15 8V2" />
+                  <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
+                </svg>
+                <span class="nav-label">AI Clients</span>
+                <span id="nav-clients-count" class="nav-pill">0/4</span>
+              </button>
+
+              <button type="button" id="nav-search" class="nav-item" data-view="search" title="Search &amp; Models (Ctrl/Cmd+7)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" />
+                </svg>
+                <span class="nav-label">Search &amp; Models</span>
+              </button>
+
+              <button type="button" id="nav-health" class="nav-item" data-view="health" title="Backups &amp; Health (Ctrl/Cmd+8)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+                <span class="nav-label">Backups &amp; Health</span>
+                <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Knowledge Bases</span>
               <button
                 type="button"
                 id="sidebar-add-ws-btn"
                 class="icon-btn icon-btn-xs"
-                title="Add workspace"
-                aria-label="Add workspace"
+                title="Add knowledge base"
+                aria-label="Add knowledge base"
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 5v14" />
@@ -331,22 +347,12 @@
         </div>
 
         <div class="sidebar-footer">
-          <button type="button" id="nav-settings" class="nav-item" data-view="settings">
+          <button type="button" id="nav-settings" class="nav-item" data-view="settings" title="Settings (Ctrl/Cmd+,)">
             <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
             <span class="nav-label">Settings</span>
-          </button>
-          <button
-            type="button"
-            id="sidebar-status-strip"
-            class="sidebar-status-strip"
-            title="Inspect running processes, databases, MCP tools, and logs"
-            aria-label="Inspect running processes, databases, MCP tools, and logs"
-          >
-            <span id="sidebar-status-dot" class="status-dot dot-stopped"></span>
-            <span id="sidebar-status-text">Stopped</span>
           </button>
         </div>
       </aside>
@@ -354,9 +360,34 @@
       <!-- Right Detail Pane -->
       <main class="detail-pane">
         <header class="topbar" data-tauri-drag-region>
-          <div class="topbar-title-group" data-tauri-drag-region>
-            <h1 id="topbar-title" class="topbar-title">Overview</h1>
-            <p id="topbar-subtitle" class="topbar-subtitle">—</p>
+          <div class="topbar-left" data-tauri-drag-region>
+            <button
+              type="button"
+              id="topbar-sidebar-expand-btn"
+              class="icon-btn hidden"
+              title="Expand sidebar (Ctrl/Cmd+\\)"
+              aria-label="Expand sidebar"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="runtime-back-btn"
+              class="btn btn-sm btn-ghost hidden"
+              aria-label="Back"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+              <span>Back</span>
+            </button>
+            <div class="topbar-title-group" data-tauri-drag-region>
+              <h1 id="topbar-title" class="topbar-title">Overview</h1>
+              <p id="topbar-subtitle" class="topbar-subtitle">—</p>
+            </div>
           </div>
           <div class="topbar-actions">
             <button
@@ -403,13 +434,12 @@
                   <div class="hero-title-stack">
                     <div class="hero-title-row">
                       <h2 id="overview-ws-name" class="hero-title">personal</h2>
-                      <span id="overview-pack-pill" class="chip">personal-kb</span>
+                      <span id="overview-pack-pill" class="chip hidden"></span>
                       <span id="overview-sync-pill" class="chip">Local</span>
                     </div>
                     <div id="overview-endpoint" class="hero-meta">Local daemon</div>
                   </div>
                 </div>
-                <div id="overview-mode-chip" class="chip chip-teal">Offline keyword</div>
               </div>
 
               <div class="path-bar">
@@ -434,20 +464,20 @@
 
               <div class="metrics-strip">
                 <div class="metric-cell">
-                  <div class="metric-label">Skills</div>
+                  <div id="metric-skills-label" class="metric-label">Skills</div>
                   <div id="metric-skills" class="metric-value tabular">0</div>
                 </div>
                 <div class="metric-cell">
-                  <div class="metric-label">Pages</div>
+                  <div id="metric-pages-label" class="metric-label">Records</div>
                   <div id="metric-pages" class="metric-value tabular">0</div>
                 </div>
                 <div class="metric-cell">
-                  <div class="metric-label">Search</div>
-                  <div id="metric-search" class="metric-value metric-value-sm">Offline keyword</div>
+                  <div id="metric-drafts-label" class="metric-label">Pending Drafts</div>
+                  <div id="metric-drafts" class="metric-value tabular">0</div>
                 </div>
                 <div class="metric-cell">
-                  <div class="metric-label">Sync Conflicts</div>
-                  <div id="metric-conflicts" class="metric-value tabular is-ok">0</div>
+                  <div id="metric-search-label" class="metric-label">Search</div>
+                  <div id="metric-search" class="metric-value metric-value-sm">Offline keyword</div>
                 </div>
               </div>
 
@@ -536,7 +566,7 @@
                     </span>
                     <span class="action-row-body">
                       <span class="action-row-title">Create Backup</span>
-                      <span class="action-row-desc">Export a portable workspace archive</span>
+                      <span class="action-row-desc">Export a portable knowledge base archive</span>
                     </span>
                     <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="m9 18 6-6-6-6" />
@@ -561,12 +591,13 @@
                 </div>
               </div>
 
-              <div class="panel-card">
-                <div class="panel-card-header">
-                  <h3 class="panel-title">Try Asking Claude</h3>
-                </div>
+              <details class="panel-card prompts-disclosure">
+                <summary>
+                  <span>Suggested Prompts</span>
+                  <span class="chip">Optional</span>
+                </summary>
                 <div id="overview-starter-prompts" class="prompt-list"></div>
-              </div>
+              </details>
             </div>
           </section>
 
@@ -678,10 +709,10 @@
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 </svg>
               </div>
-              <h2 class="dropzone-title">Drop files or folders to index</h2>
+              <h2 class="dropzone-title">Add documents to <span id="ingest-ws-title">your knowledge base</span></h2>
               <p class="dropzone-sub">
-                PDF, DOCX, PPTX, XLSX, Markdown, and plain text. Folders are scanned recursively
-                into <strong id="ingest-ws-target">personal</strong>.
+                Drop PDFs, Word/Excel files, or Markdown notes. Files become searchable Document
+                pages in Explore for <strong id="ingest-ws-target">personal</strong>.
               </p>
               <div class="dropzone-actions">
                 <button id="ingest-pick-files-btn" type="button" class="btn btn-primary">
@@ -828,29 +859,32 @@
                 </p>
               </div>
 
-              <div class="field">
-                <label>Or use an existing key file</label>
-                <div class="picker-inline">
-                  <button id="embedding-pick-key-btn" type="button" class="btn btn-sm">
-                    Choose Key File…
-                  </button>
-                  <span id="embedding-key-file-path" class="path-inline">None selected</span>
-                  <button id="embedding-clear-key-btn" type="button" class="btn btn-sm btn-ghost hidden">
-                    Clear
-                  </button>
+              <details class="advanced-fields">
+                <summary>Advanced embedding options</summary>
+                <div class="field">
+                  <label>Or use an existing key file</label>
+                  <div class="picker-inline">
+                    <button id="embedding-pick-key-btn" type="button" class="btn btn-sm">
+                      Choose Key File…
+                    </button>
+                    <span id="embedding-key-file-path" class="path-inline">None selected</span>
+                    <button id="embedding-clear-key-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                      Clear
+                    </button>
+                  </div>
                 </div>
-              </div>
 
-              <div class="field">
-                <label for="embedding-model-input">Model override (optional)</label>
-                <input
-                  id="embedding-model-input"
-                  type="text"
-                  class="input"
-                  placeholder="Default for provider"
-                  spellcheck="false"
-                />
-              </div>
+                <div class="field">
+                  <label for="embedding-model-input">Model override (optional)</label>
+                  <input
+                    id="embedding-model-input"
+                    type="text"
+                    class="input"
+                    placeholder="Default for provider"
+                    spellcheck="false"
+                  />
+                </div>
+              </details>
             </div>
 
             <div class="save-bar">
@@ -898,7 +932,7 @@
                 </div>
               </div>
               <p class="panel-desc">
-                Archives capture canonical Markdown and blobs from your active workspace. Indexes
+                Archives capture canonical Markdown and blobs from your active knowledge base. Indexes
                 rebuild automatically on restore.
               </p>
 
@@ -914,10 +948,10 @@
 
               <div id="restore-confirm-bar" class="confirm-bar hidden">
                 <div class="confirm-bar-body">
-                  <div class="confirm-bar-title">Restore backup into active workspace?</div>
+                  <div class="confirm-bar-title">Restore backup into active knowledge base?</div>
                   <div id="restore-archive-path" class="confirm-bar-path">—</div>
                   <div class="confirm-bar-warn">
-                    Matching canonical Markdown and blob files in this workspace will be overwritten.
+                    Matching canonical Markdown and blob files in this knowledge base will be overwritten.
                   </div>
                 </div>
                 <div class="confirm-bar-actions">
@@ -962,23 +996,18 @@
             </div>
 
             <div class="pref-group">
-              <div class="pref-group-label">Storage &amp; Diagnostics</div>
+              <div class="pref-group-label">Diagnostics &amp; Version</div>
               <div class="pref-card">
                 <div class="pref-row">
                   <div class="pref-row-text">
-                    <div class="pref-row-title">OS App Data</div>
-                    <div id="settings-data-dir" class="pref-row-mono">—</div>
+                    <div class="pref-row-title">Runtime Details &amp; Paths</div>
+                    <div class="pref-row-desc">
+                      Inspect running processes, OS app data, databases, MCP tools, and live logs.
+                    </div>
                   </div>
-                  <button id="settings-reveal-data-btn" type="button" class="btn btn-sm">
-                    Reveal
+                  <button id="settings-open-runtime-btn" type="button" class="btn btn-sm">
+                    Inspect Runtime ›
                   </button>
-                </div>
-
-                <div class="pref-row">
-                  <div class="pref-row-text">
-                    <div class="pref-row-title">CLI Binary</div>
-                    <div id="settings-bin-path" class="pref-row-mono">—</div>
-                  </div>
                 </div>
 
                 <div class="pref-row">
@@ -1033,7 +1062,7 @@
                       </span>
                     </div>
                     <div id="runner-status-desc" class="pref-row-desc">
-                      Runs local agent CLIs against captured events in this workspace. Stays off by default and binds strictly to loopback.
+                      Runs local agent CLIs against captured events in this knowledge base. Stays off by default and binds strictly to loopback.
                     </div>
                   </div>
                   <div class="header-btn-group">
@@ -1068,7 +1097,7 @@
                   </div>
 
                   <p class="field-hint">
-                    State, logs, and run ledgers stay inside OS app data with owner-only permissions. Starting the runner unlocks <strong>Inbox &amp; Events</strong> and <strong>Runs &amp; Harnesses</strong> in the sidebar.
+                    State, logs, and run ledgers stay inside OS app data with owner-only permissions.
                   </p>
                   <div id="runner-status-feedback" class="inline-feedback-text"></div>
                 </div>
@@ -1095,64 +1124,67 @@
 
                 <div id="remote-gateways-list" class="gw-list"></div>
 
-                <div class="gw-form">
-                  <div class="gw-form-grid">
-                    <div class="field">
-                      <label for="remote-gw-name">Profile name</label>
-                      <input
-                        id="remote-gw-name"
-                        type="text"
-                        class="input"
-                        placeholder="team-prod"
-                        spellcheck="false"
-                      />
+                <details class="disclosure-card">
+                  <summary>+ Add Remote Gateway</summary>
+                  <div class="gw-form">
+                    <div class="gw-form-grid">
+                      <div class="field">
+                        <label for="remote-gw-name">Profile name</label>
+                        <input
+                          id="remote-gw-name"
+                          type="text"
+                          class="input"
+                          placeholder="team-prod"
+                          spellcheck="false"
+                        />
+                      </div>
+                      <div class="field">
+                        <label for="remote-gw-workspace">Knowledge base (optional)</label>
+                        <input
+                          id="remote-gw-workspace"
+                          type="text"
+                          class="input"
+                          placeholder="ops"
+                          spellcheck="false"
+                        />
+                      </div>
                     </div>
                     <div class="field">
-                      <label for="remote-gw-workspace">Workspace (optional)</label>
+                      <label for="remote-gw-url">Gateway URL</label>
                       <input
-                        id="remote-gw-workspace"
+                        id="remote-gw-url"
                         type="text"
                         class="input"
-                        placeholder="ops"
+                        placeholder="https://escurel.team.internal"
                         spellcheck="false"
                       />
+                      <p class="field-hint">
+                        Requires <code>https://</code> (or loopback <code>http://</code> for local testing).
+                      </p>
+                    </div>
+                    <div class="field">
+                      <label>Bearer token file (optional)</label>
+                      <div class="picker-inline">
+                        <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
+                          Choose Token File…
+                        </button>
+                        <span id="remote-gw-token-label" class="path-inline">None selected</span>
+                        <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                          Clear
+                        </button>
+                      </div>
+                      <p class="field-hint">
+                        Read strictly inside Rust; tokens never enter the WebView.
+                      </p>
+                    </div>
+                    <div class="gw-form-actions">
+                      <span id="remote-gw-status" class="inline-feedback-text"></span>
+                      <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
+                        Save &amp; Connect
+                      </button>
                     </div>
                   </div>
-                  <div class="field">
-                    <label for="remote-gw-url">Gateway URL</label>
-                    <input
-                      id="remote-gw-url"
-                      type="text"
-                      class="input"
-                      placeholder="https://escurel.team.internal"
-                      spellcheck="false"
-                    />
-                    <p class="field-hint">
-                      Requires <code>https://</code> (or loopback <code>http://</code> for local testing).
-                    </p>
-                  </div>
-                  <div class="field">
-                    <label>Bearer token file (optional)</label>
-                    <div class="picker-inline">
-                      <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
-                        Choose Token File…
-                      </button>
-                      <span id="remote-gw-token-label" class="path-inline">None selected</span>
-                      <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
-                        Clear
-                      </button>
-                    </div>
-                    <p class="field-hint">
-                      Read strictly inside Rust; tokens never enter the WebView.
-                    </p>
-                  </div>
-                  <div class="gw-form-actions">
-                    <span id="remote-gw-status" class="inline-feedback-text"></span>
-                    <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
-                      Save &amp; Connect
-                    </button>
-                  </div>
-                </div>
+                </details>
               </div>
             </div>
 
@@ -1187,30 +1219,6 @@
 
           <!-- View 7: Runtime Details & Plain Output Logs (Full-bleed) -->
           <section id="view-runtime" class="view-panel view-panel-fullbleed runtime-view hidden" aria-label="Runtime Details">
-            <div class="runtime-header">
-              <div class="runtime-header-left">
-                <button id="runtime-back-btn" type="button" class="btn btn-sm btn-ghost">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="m15 18-6-6 6-6" />
-                  </svg>
-                  <span>Back</span>
-                </button>
-                <div class="runtime-heading">
-                  <h2 class="runtime-title">Runtime Details</h2>
-                  <p id="runtime-subtitle" class="runtime-subtitle">Inspecting local runtime…</p>
-                </div>
-              </div>
-              <div class="runtime-header-right">
-                <button id="runtime-refresh-btn" type="button" class="btn btn-sm">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                    <path d="M21 3v6h-6" />
-                  </svg>
-                  <span>Refresh</span>
-                </button>
-              </div>
-            </div>
-
             <div class="runtime-tabs" role="tablist" aria-label="Runtime Inspector sections">
               <button type="button" id="rt-tab-processes" class="runtime-tab active" role="tab" aria-selected="true" aria-controls="rt-panel-processes" data-rt-tab="processes">
                 <span>Processes &amp; Databases</span>
@@ -1249,13 +1257,17 @@
                       <h3 class="panel-title">Databases &amp; Storage</h3>
                       <span id="rt-db-count" class="chip">0 items</span>
                     </div>
+                    <label class="rt-db-filter-label">
+                      <input type="checkbox" id="rt-db-show-all" />
+                      <span>Show all knowledge bases &amp; internal files</span>
+                    </label>
                   </div>
                   <div class="runtime-table-wrap">
                     <table class="runtime-table">
                       <thead>
                         <tr>
                           <th>Item</th>
-                          <th>Workspace</th>
+                          <th>Knowledge Base</th>
                           <th>Path</th>
                           <th class="runtime-col-num">Size</th>
                           <th class="runtime-col-action">Action</th>
@@ -1380,11 +1392,11 @@
       </main>
     </div>
 
-    <!-- Add Workspace Modal Sheet -->
+    <!-- Add Knowledge Base Modal Sheet -->
     <div id="modal-add-ws" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-add-ws-title">
       <div class="modal-sheet">
         <div class="modal-header">
-          <h2 id="modal-add-ws-title" class="modal-title">Add Workspace</h2>
+          <h2 id="modal-add-ws-title" class="modal-title">Add Knowledge Base</h2>
           <button id="add-ws-close-btn" type="button" class="icon-btn icon-btn-xs" aria-label="Close">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18 6 6 18" />
@@ -1394,7 +1406,7 @@
         </div>
         <div class="modal-body">
           <div class="field">
-            <label for="add-ws-name">Workspace name</label>
+            <label for="add-ws-name">Knowledge base name</label>
             <input id="add-ws-name" type="text" class="input" placeholder="work" spellcheck="false" />
           </div>
           <div class="field">
@@ -1440,7 +1452,7 @@
         <div class="modal-footer">
           <button id="add-ws-cancel-btn" type="button" class="btn">Cancel</button>
           <button id="add-ws-submit-btn" type="button" class="btn btn-primary">
-            Create Workspace
+            Create Knowledge Base
           </button>
         </div>
       </div>

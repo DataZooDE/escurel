@@ -277,7 +277,10 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
 
   it('keeps file names readable and follows the log until the reader scrolls (UI-27, UI-33)', async () => {
     await open();
-    await page.locator('#sidebar-status-strip').click();
+    expect(await page.locator('#sidebar-status-strip').count()).toBe(0);
+    expect(await page.locator('#sidebar-workbench-section #nav-explore').count()).toBe(1);
+    expect(await page.locator('.sidebar-section-label', { hasText: 'Knowledge Bases' }).count()).toBe(1);
+    await page.locator('#status-badge').click();
     const bases = page.locator('#view-body .path-base');
     await bases.first().waitFor();
     const names = await bases.allTextContents();

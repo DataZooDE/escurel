@@ -89,7 +89,7 @@ describe('<escurel-runs-panel> run projection and live updates', () => {
     expect(detail() === before).to.equal(true);
     expect((before as unknown as { view: { runId: string } }).view.runId).to.equal(RUN_A);
     expect(detailRoot().querySelector<HTMLTextAreaElement>('#steer-text')!.value).to.equal('Check the feeder first');
-    expect(el.shadowRoot!.querySelectorAll('.recent-runs button')).to.have.length(2);
+    expect(el.shadowRoot!.querySelectorAll('.run-list button')).to.have.length(2);
   });
 
   it('shows a missing transcript as neutral status text (UI-11)', async () => {

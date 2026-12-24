@@ -103,7 +103,25 @@ function inferSkillId(targetPageId: string, fmEntries: Array<{ key: string; valu
 }
 
 function humanizeFieldLabel(key: string): string {
+  if (key.toLowerCase().endsWith('_eur')) {
+    return `${key.slice(0, -4).replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())} (EUR)`;
+  }
   return key.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** Format currency and plain numeric values nicely for 5-second approval scannability. */
+export function formatApprovalFieldValue(key: string, value: string | undefined): string {
+  if (!value) return '';
+  if (key.toLowerCase().endsWith('_eur')) {
+    const cleaned = value.trim().replace(/,/g, '');
+    if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
+      const n = Number(cleaned);
+      if (Number.isFinite(n)) {
+        return `€${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+      }
+    }
+  }
+  return value;
 }
 
 function friendlyBlockKind(kind: string): string {
@@ -155,6 +173,9 @@ export function buildApprovalBrief(
       : `Update ${skillLabel}`;
   const approveLabel = isNewPage ? 'Approve & Create' : 'Approve & Apply';
 
+  const proposedSummary = fmEntries.find((e) => e.key === 'summary')?.value?.trim();
+  const showSummaryInHeader = Boolean(isNewPage && proposedSummary);
+
   const boilerplateFields: FormattedFrontmatterChange[] = [];
   const keyFields: ApprovalKeyField[] = [];
 
@@ -176,6 +197,7 @@ export function buildApprovalBrief(
     // For new pages (or when diff_draft is unavailable), surface meaningful proposed fields directly.
     for (const entry of fmEntries) {
       if (entry.key === 'title' || entry.key === 'name') continue;
+      if (showSummaryInHeader && entry.key === 'summary') continue;
       if (PLUMBING_METADATA_KEYS.has(entry.key)) {
         boilerplateFields.push({ key: entry.key, kind: 'added', toText: entry.value });
       } else {
@@ -200,7 +222,9 @@ export function buildApprovalBrief(
   );
 
   let effectSummary: string;
-  if (isNewPage) {
+  if (showSummaryInHeader && proposedSummary) {
+    effectSummary = proposedSummary;
+  } else if (isNewPage) {
     const fieldNote =
       keyFields.length === 0
         ? ''

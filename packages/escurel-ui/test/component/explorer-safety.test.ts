@@ -150,7 +150,7 @@ describe('<escurel-knowledge-explorer> navigation (UI-14, UI-16)', () => {
     root.querySelector<HTMLButtonElement>('.home-btn')!.click();
     await settle(el);
     expect(Boolean(root.querySelector('escurel-details'))).to.equal(false);
-    expect(root.querySelector('.context-card h3')!.textContent).to.include('Workspace');
+    expect(root.querySelector('.context-card h3')!.textContent).to.include('Knowledge Base');
   });
 });
 
@@ -212,7 +212,7 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
     await el.openPage(ICE_TEA);
     await settle(el);
     expect(Boolean(pageRoot(root).querySelector('.show-runs'))).to.equal(false);
-    expect(Boolean(root.querySelector('escurel-details')!.shadowRoot!.querySelector('.explain'))).to.equal(false);
+    expect(Boolean(root.querySelector('escurel-details'))).to.equal(false);
 
     el.hostCapabilities = ['show-runs'];
     await settle(el);
@@ -222,13 +222,13 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
     expect(shown).to.equal(ICE_TEA);
   });
 
-  it('describes what a save does on a page that needs no review', async () => {
+  it('shows the calm Auto-updated gate chip on a page that needs no review', async () => {
     const { el, root } = await mount();
     await el.openPage(ICE_TEA);
     await settle(el);
-    const note = pageRoot(root).querySelector('.readonly-note')!.textContent!;
-    expect(note).to.include('Saving applies your change directly.');
-    expect(note).to.not.include('draft');
+    const gate = pageRoot(root).querySelector('.gate')!.textContent!;
+    expect(gate).to.include('Auto-updated');
+    expect(gate).to.not.include('draft');
   });
 
   it('keeps the file name readable in a 672px document', async () => {
@@ -240,20 +240,17 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
     expect(path.textContent!.trim()).to.equal('s02-ice-tea');
   });
 
-  it('lets the rail scroll as one, with wikilinks as chips and arrays as text', async () => {
-    const { el, root, calls } = await mount({}, '1220px');
+  it('keeps the context rail collapsed by default and opens it via Info button', async () => {
+    const { el, root } = await mount({}, '1220px');
     await el.openPage(ICE_TEA);
     await settle(el);
-    const details = root.querySelector<HTMLElement>('escurel-details')!;
-    expect(details.scrollWidth).to.be.at.most(details.clientWidth);
-    expect(details.scrollHeight).to.equal(details.clientHeight);
-    const inspector = details.shadowRoot!.querySelector('escurel-thread-inspector')!.shadowRoot!;
-    expect(inspector.textContent).to.include('Ulm, Graz').and.not.include('[[');
-    const chip = inspector.querySelector<HTMLButtonElement>('button.wikilink')!;
-    expect(chip.textContent!.trim()).to.equal('alpine-beverages');
-    chip.click();
+    const shell = root.querySelector<HTMLElement>('.shell')!;
+    expect(shell.classList.contains('context-open')).to.equal(false);
+    root.querySelector<HTMLButtonElement>('button[data-action="toggle-context"]')!.click();
     await settle(el);
-    expect(calls).to.include('resolve [[supplier::alpine-beverages]]');
+    expect(shell.classList.contains('context-open')).to.equal(true);
+    const pane = root.querySelector<HTMLElement>('.pane-context')!;
+    expect(pane.textContent).to.include('Provenance');
   });
 
   it('picks up new drafts live but leaves an edited page alone', async () => {

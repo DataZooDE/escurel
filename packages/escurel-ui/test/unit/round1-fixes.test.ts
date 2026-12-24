@@ -162,9 +162,10 @@ describe('Round 1 UI fixes — unit tests', () => {
     });
   });
 
-  it('fixes inbox-panel assign target placeholder to markdown/instances/<skill>/<slug>.md', () => {
+  it('provides a searchable record picker for inbox-panel assignment', () => {
     const src = readFileSync(resolve('src/components/inbox-panel/inbox-panel.ts'), 'utf8');
-    expect(src).toContain('placeholder="markdown/instances/<skill>/<slug>.md"');
+    expect(src).toContain('placeholder="Search or pick a record…"');
+    expect(src).toContain('list=${listId}');
   });
 
   it('sets Desktop default window dimensions to 1220x780 with min 900x640', () => {

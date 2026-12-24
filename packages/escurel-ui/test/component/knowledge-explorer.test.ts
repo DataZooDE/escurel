@@ -162,7 +162,6 @@ describe('<escurel-knowledge-explorer>', () => {
     await el.updateComplete;
 
     expect(el.shadowRoot?.querySelector('escurel-page-as-ui')).to.exist;
-    expect(el.shadowRoot?.querySelector('escurel-details')).to.exist;
     expect(transport.calls.some((c) => c.method === 'neighbours')).to.be.true;
     const contextText = el.shadowRoot?.querySelector('.pane-context')?.textContent ?? '';
     expect(contextText).to.include('Q1 2027 EMEA Demand Plan');
@@ -400,7 +399,7 @@ describe('<escurel-knowledge-explorer>', () => {
 
     expect(transport.calls.some((c) => c.method === 'diffDraft')).to.equal(true);
     const diffText = el.shadowRoot?.querySelector('.draft-structured-diff')?.textContent ?? '';
-    expect(diffText).to.include('sla_pct');
+    expect(diffText).to.include('Sla Pct');
     expect(diffText).to.include('98');
     expect(diffText).to.include('95');
     expect(diffText).to.include('SLA breached due to storm.');

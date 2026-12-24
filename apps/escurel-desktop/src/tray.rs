@@ -188,8 +188,8 @@ fn build_menu<R: Runtime>(
     let open_item = MenuItemBuilder::with_id("open", "Open Escurel").build(app)?;
     builder = builder.item(&open_item);
 
-    // Workspace switcher submenu
-    let mut ws_sub = SubmenuBuilder::new(app, "Workspaces");
+    // Knowledge Base switcher submenu
+    let mut ws_sub = SubmenuBuilder::new(app, "Knowledge Bases");
     if let Some(st) = status
         && !st.workspaces.is_empty()
     {
@@ -202,7 +202,7 @@ fn build_menu<R: Runtime>(
             ws_sub = ws_sub.item(&item);
         }
     } else {
-        let none_item = MenuItemBuilder::with_id("ws_none", "No workspaces yet")
+        let none_item = MenuItemBuilder::with_id("ws_none", "No knowledge bases yet")
             .enabled(false)
             .build(app)?;
         ws_sub = ws_sub.item(&none_item);
@@ -212,7 +212,7 @@ fn build_menu<R: Runtime>(
     let open_folder_enabled = status
         .and_then(|st| resolve_workspace_folder(st, None))
         .is_some();
-    let open_folder_item = MenuItemBuilder::with_id("open_folder", "Open Workspace Folder")
+    let open_folder_item = MenuItemBuilder::with_id("open_folder", "Open Knowledge Base Folder")
         .enabled(open_folder_enabled)
         .build(app)?;
     builder = builder.item(&open_folder_item);

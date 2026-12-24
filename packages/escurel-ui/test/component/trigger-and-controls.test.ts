@@ -549,7 +549,7 @@ describe('<escurel-runs-panel> runner status bar and live run controls', () => {
     await el.updateComplete;
 
     // Verify Recent pills never show literal run-finished / (processed) / (inbox).
-    const pills = Array.from(el.shadowRoot?.querySelectorAll('nav.recent-runs button') ?? []);
+    const pills = Array.from(el.shadowRoot?.querySelectorAll('.run-list button') ?? []);
     expect(pills.length).to.equal(2);
     const pillTexts = pills.map((p) => p.textContent?.trim() ?? '').join(' | ');
     expect(pillTexts).to.not.include('run-finished');
@@ -563,16 +563,13 @@ describe('<escurel-runs-panel> runner status bar and live run controls', () => {
     let canvas = el.shadowRoot?.querySelector('escurel-thread-canvas') as (HTMLElement & { view?: { rootEventId: string } }) | null;
     expect(canvas?.view?.rootEventId).to.equal('evt:root-A');
 
-    // Switch input to run-B and click Refresh (without clicking the pill).
+    // Switch input to run-B and press Enter (without clicking the sidebar row).
     const input = el.shadowRoot?.querySelector<HTMLInputElement>('input.run-input')!;
     input.value = 'run-B';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     await el.updateComplete;
 
-    const refreshBtn = Array.from(el.shadowRoot?.querySelectorAll<HTMLButtonElement>('header.runs-header button') ?? []).find(
-      (b) => b.textContent?.trim() === 'Refresh',
-    )!;
-    refreshBtn.click();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await new Promise((r) => setTimeout(r, 60));
     await el.updateComplete;
 

@@ -340,18 +340,26 @@ export const markdownStyles = css`
     border: 1px solid var(--escurel-border);
     border-radius: 3px;
   }
+  .md p,
+  .md li,
+  .md blockquote {
+    max-width: 72ch;
+  }
   .md figure.anofox-viz {
     margin: 1em 0;
     padding: 12px 14px 10px;
     border: 1px solid var(--escurel-border);
     border-radius: 8px;
+    max-width: 920px;
     background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
   }
   .md figure.anofox-viz img {
     display: block;
-    width: 100%;
+    width: auto;
     max-width: 100%;
+    max-height: 460px;
     height: auto;
+    margin-inline: auto;
     border-radius: 4px;
   }
   .md figure.anofox-viz .viz-footer {

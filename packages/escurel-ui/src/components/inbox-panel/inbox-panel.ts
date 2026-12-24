@@ -26,6 +26,7 @@ interface PagedRows {
  */
 export class EscurelInboxPanel extends LitElement {
   @property({ attribute: false }) transport?: EscurelTransport;
+  @property({ type: Boolean }) hideHeader = false;
 
   @state() private tab: 'inbox' | 'log' = 'inbox';
   @state() private inbox: PagedRows = { events: [], hasMore: false };
@@ -43,6 +44,8 @@ export class EscurelInboxPanel extends LitElement {
 
   @state() private assignDrafts: Record<string, string> = {};
   @state() private assigningId?: string;
+  @state() private recordSuggestions: Array<{ pageId: string; label: string; skill: string }> = [];
+  private recordSuggestionsLoaded = false;
 
   @state() private captureOpen = false;
   @state() private captureSkill = '';
@@ -286,6 +289,10 @@ export class EscurelInboxPanel extends LitElement {
       }
 
       .banner {
+        width: 100%;
+        max-width: 960px;
+        margin-inline: auto;
+        box-sizing: border-box;
         padding: 8px 10px;
         border-radius: 6px;
         border: 1px solid var(--escurel-border);
@@ -313,6 +320,51 @@ export class EscurelInboxPanel extends LitElement {
         display: flex;
         flex-direction: column;
         gap: 10px;
+        width: 100%;
+        max-width: 960px;
+        margin-inline: auto;
+      }
+
+      .event-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .event-status-dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: currentColor;
+        margin-right: 5px;
+      }
+
+      details.event-details > summary {
+        cursor: pointer;
+        font-size: 0.82em;
+        color: var(--escurel-muted);
+      }
+
+      details.event-details .details-grid {
+        margin-top: 6px;
+        font-size: 0.82em;
+        color: var(--escurel-muted);
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        overflow-wrap: anywhere;
+      }
+
+      .tabs-spacer {
+        margin-right: auto;
+      }
+
+      .tabs-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
       }
 
       .event-raw > summary {
@@ -400,12 +452,41 @@ export class EscurelInboxPanel extends LitElement {
           : Promise.resolve({ runtimes: [] }),
         this.loadInbox(false),
         this.tab === 'log' ? this.loadEventLog(false) : Promise.resolve(),
+        this.loadRecordSuggestions(),
       ]);
       this.runtimes = rtRes.runtimes ?? [];
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.loading = false;
+    }
+  }
+
+  private async loadRecordSuggestions(): Promise<void> {
+    if (!this.transport?.listSkills || !this.transport?.listInstances || this.recordSuggestionsLoaded) return;
+    this.recordSuggestionsLoaded = true;
+    try {
+      const skills = await this.transport.listSkills();
+      const userSkills = skills.filter((s) => !s.id.startsWith('escurel:')).slice(0, 12);
+      const lists = await Promise.all(
+        userSkills.map((s) =>
+          this.transport!
+            .listInstances(s.id)
+            .then((r) => (r.instances ?? []).slice(0, 30).map((i) => ({
+              pageId: i.page_id,
+              label:
+                (typeof i.frontmatter?.title === 'string' && i.frontmatter.title.trim()) ||
+                (typeof i.frontmatter?.name === 'string' && i.frontmatter.name.trim()) ||
+                i.page_id.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ||
+                i.page_id,
+              skill: s.id,
+            })))
+            .catch(() => []),
+        ),
+      );
+      this.recordSuggestions = lists.flat();
+    } catch {
+      this.recordSuggestionsLoaded = false;
     }
   }
 
@@ -504,7 +585,7 @@ export class EscurelInboxPanel extends LitElement {
   private async assign(eventId: string): Promise<void> {
     const target = (this.assignDrafts[eventId] ?? '').trim();
     if (!target) {
-      this.errorMessage = 'Enter a target instance_page_id before assigning.';
+      this.errorMessage = 'Choose a record before assigning.';
       return;
     }
     if (!this.transport?.assignEvent) {
@@ -718,34 +799,70 @@ export class EscurelInboxPanel extends LitElement {
     `;
   }
 
+  private humanizeSkillLabel(raw: string): string {
+    return raw.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  private humanizeStatus(
+    ev: EscurelEvent,
+    diag: { state: string; reason?: string } | undefined,
+  ): { label: string; tone: string; hint?: string } {
+    const state = diag?.state ?? '';
+    if (ev.status === 'processed' || state === 'processed') {
+      return { label: 'Processed', tone: 'ok' };
+    }
+    if (state === 'eligible' || state === 'ready') {
+      return { label: 'Ready', tone: 'ok', ...(diag?.reason ? { hint: diag.reason } : {}) };
+    }
+    if (state === 'claimed') {
+      return { label: 'Agent working', tone: 'accent', hint: 'Agent working on this now…' };
+    }
+    if (state === 'incomplete') {
+      return { label: 'Incomplete', tone: 'warn', ...(diag?.reason ? { hint: diag.reason } : {}) };
+    }
+    if (state === 'requirements_unmet' || state === 'unavailable') {
+      return { label: 'Paused', tone: 'warn', hint: 'Paused — start the local runner to process this item.' };
+    }
+    if (state === 'awaiting_assignment' || (!ev.instance_page_id && !ev.run_id)) {
+      return { label: 'Needs assignment', tone: 'warn', hint: 'Assign to a record so an agent can work on it.' };
+    }
+    if (state === 'dead_letter' || state === 'error' || state === 'rejected') {
+      return { label: 'Failed', tone: 'bad', ...(diag?.reason ? { hint: diag.reason } : {}) };
+    }
+    return { label: ev.status === 'inbox' ? 'Waiting' : ev.status, tone: this.diagTone(state || ev.status), ...(diag?.reason ? { hint: diag.reason } : {}) };
+  }
+
+  private resolveTargetLabel(pageId: string): string {
+    const found = this.recordSuggestions.find((r) => r.pageId === pageId);
+    if (found) return `${found.label} (${this.humanizeSkillLabel(found.skill)})`;
+    const file = pageId.replace(/\\/g, '/').split('/').pop() ?? pageId;
+    return file.replace(/\.md$/i, '');
+  }
+
   private renderEventCard(ev: EscurelEvent, isInbox: boolean) {
     const diag = isInbox ? this.diagnostics?.events?.[ev.event_id] : undefined;
     const sentence = describeRunEvent(ev);
     const draftValue = this.assignDrafts[ev.event_id] ?? '';
+    const status = this.humanizeStatus(ev, diag);
+    const listId = `inbox-records-${ev.event_id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
     return html`
       <article class="event-card" data-event-id=${ev.event_id}>
         <div class="event-top">
           <span class="event-title">${ev.title || ev.event_id}</span>
-          <span class="badge accent">${ev.label_skill}</span>
-          <span class=${`badge ${ev.status === 'processed' ? 'ok' : 'warn'}`}>${ev.status}</span>
-          ${diag ? html`<span class=${`badge ${this.diagTone(diag.state)}`}>${diag.state}</span>` : nothing}
+          <span class=${`badge ${status.tone}`} data-diag-state=${diag?.state ?? ''}>
+            <span class="event-status-dot" aria-hidden="true"></span>${status.label}
+          </span>
         </div>
         <div class="event-meta">
-          <span>${ev.event_id}</span>
-          ${ev.source ? html`<span>source: ${ev.source}</span>` : nothing}
-          ${ev.at ? html`<span>${formatDateTime(ev.at)}</span>` : nothing}
+          <span>${this.humanizeSkillLabel(ev.label_skill)}</span>
+          ${ev.source ? html`<span>· ${this.humanizeSkillLabel(ev.source)}</span>` : nothing}
+          ${ev.at ? html`<span>· ${formatDateTime(ev.at)}</span>` : nothing}
           ${ev.instance_page_id
-            ? html`<span>target: ${ev.instance_page_id}</span>`
-            : html`<span>unassigned</span>`}
+            ? html`<span>· ${this.resolveTargetLabel(ev.instance_page_id)}</span>`
+            : html`<span>· Unassigned</span>`}
         </div>
         ${sentence ? html`<p class="event-body">${sentence}</p>` : nothing}
-        ${hasRawBody(ev)
-          ? html`<details class="event-raw">
-              <summary>Raw event data</summary>
-              <pre>${readableSummary(ev.body ?? undefined)}</pre>
-            </details>`
-          : nothing}
-        ${diag?.reason ? html`<div class="diag-line">Diagnostic: ${diag.reason}</div>` : nothing}
+        ${status.hint ? html`<div class="diag-line">${status.hint}</div>` : nothing}
         <div class="event-actions">
           ${ev.instance_page_id
             ? html`<button
@@ -753,14 +870,15 @@ export class EscurelInboxPanel extends LitElement {
                 data-open-page=${ev.instance_page_id}
                 @click=${() => this.emitOpenPage(ev.instance_page_id!)}
               >
-                Open page
+                Open record
               </button>`
             : isInbox
               ? html`
                   <input
                     type="text"
                     class="assign-input"
-                    placeholder="markdown/instances/<skill>/<slug>.md"
+                    list=${listId}
+                    placeholder="Search or pick a record…"
                     data-assign-input=${ev.event_id}
                     .value=${draftValue}
                     @input=${(e: Event) => {
@@ -770,6 +888,13 @@ export class EscurelInboxPanel extends LitElement {
                       };
                     }}
                   />
+                  ${this.recordSuggestions.length
+                    ? html`<datalist id=${listId}>
+                        ${this.recordSuggestions.map(
+                          (r) => html`<option value=${r.pageId}>${r.label} (${r.skill})</option>`,
+                        )}
+                      </datalist>`
+                    : nothing}
                   <button
                     type="button"
                     class="primary"
@@ -793,10 +918,24 @@ export class EscurelInboxPanel extends LitElement {
                     ...(ev.instance_page_id ? { pageId: ev.instance_page_id } : {}),
                   })}
               >
-                Open run
+                View run →
               </button>`
             : nothing}
         </div>
+        <details class="event-details">
+          <summary>Details</summary>
+          <div class="details-grid">
+            <span>Event ID: ${ev.event_id}</span>
+            ${ev.instance_page_id ? html`<span>Target path: ${ev.instance_page_id}</span>` : nothing}
+            ${diag?.reason ? html`<span>Diagnostic: ${diag.reason}</span>` : nothing}
+            ${hasRawBody(ev)
+              ? html`<details class="event-raw">
+                  <summary>Raw event data</summary>
+                  <pre>${readableSummary(ev.body ?? undefined)}</pre>
+                </details>`
+              : nothing}
+          </div>
+        </details>
       </article>
     `;
   }
@@ -804,35 +943,42 @@ export class EscurelInboxPanel extends LitElement {
   override render() {
     const summary = summarizeOnlineRuntimes(this.runtimes);
     const hasOnline = summary.onlineCount > 0;
-    return html`
-      <header class="panel-header">
-        <span class="title">Inbox &amp; Events</span>
-        <span class=${`runner-pill ${hasOnline ? 'online' : 'offline'}`}>
-          ${hasOnline
-            ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online`
-            : 'No runner online'}
-        </span>
+    const statusAndActions = html`
+      <span class=${`runner-pill ${hasOnline ? 'online' : 'offline'}`}>
         ${hasOnline
-          ? nothing
-          : html`<button
-              type="button"
-              data-action="start-runner"
-              @click=${() => this.emitStartRunner()}
-            >
-              Start Local Runner
-            </button>`}
-        <button
-          type="button"
-          class="primary"
-          data-action="toggle-capture"
-          @click=${() => {
-            this.captureOpen = !this.captureOpen;
-          }}
-        >
-          ${this.captureOpen ? 'Close Drawer' : '+ Capture Event'}
-        </button>
-        <button type="button" @click=${() => void this.refresh()}>Refresh</button>
-      </header>
+          ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online`
+          : 'No runner online'}
+      </span>
+      ${hasOnline
+        ? nothing
+        : html`<button
+            type="button"
+            data-action="start-runner"
+            @click=${() => this.emitStartRunner()}
+          >
+            Start Local Runner
+          </button>`}
+      <button
+        type="button"
+        class="primary"
+        data-action="toggle-capture"
+        @click=${() => {
+          this.captureOpen = !this.captureOpen;
+        }}
+      >
+        ${this.captureOpen ? 'Close Drawer' : '+ Run Skill'}
+      </button>
+      ${this.hideHeader
+        ? nothing
+        : html`<button type="button" @click=${() => void this.refresh()}>Refresh</button>`}
+    `;
+    return html`
+      ${this.hideHeader
+        ? nothing
+        : html`<header class="panel-header">
+            <span class="title">Inbox &amp; Events</span>
+            ${statusAndActions}
+          </header>`}
 
       <nav class="tabs" role="tablist" aria-label="Inbox and Event Log tabs" @keydown=${this.onTabKey}>
         <button
@@ -861,6 +1007,9 @@ export class EscurelInboxPanel extends LitElement {
         >
           Event Log
         </button>
+        ${this.hideHeader
+          ? html`<span class="tabs-spacer"></span><div class="tabs-actions">${statusAndActions}</div>`
+          : nothing}
       </nav>
 
       ${this.renderCaptureDrawer()}

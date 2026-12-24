@@ -89,6 +89,12 @@ code {
 /* =========================================================
  * Main Full-Bleed Shell
  * ========================================================= */
+:root {
+  --measure-form: 860px;
+  --measure-dashboard: 1080px;
+  --measure-table: 1280px;
+}
+
 .app-shell {
   position: fixed;
   inset: 0;
@@ -98,6 +104,151 @@ code {
   height: 100%;
   overflow: hidden;
   background: var(--canvas-bg);
+}
+
+.app-shell.sidebar-collapsed {
+  grid-template-columns: 0 minmax(0, 1fr);
+}
+
+.app-shell.sidebar-collapsed .sidebar {
+  overflow: hidden;
+  border-right: none;
+  visibility: hidden;
+}
+
+.sidebar-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-pin-home {
+  margin-bottom: 10px;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nav-count-badge {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  background: #FEF3C7;
+  color: #92400E;
+  border: 1px solid #FCD34D;
+  line-height: 1.5;
+}
+
+.nav-runner-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #94A3B8;
+  flex-shrink: 0;
+}
+
+.nav-runner-dot.is-online {
+  background: #10B981;
+}
+
+.disclosure-card {
+  border-top: 1px solid var(--line);
+  padding: 10px 14px;
+}
+
+.disclosure-card > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.disclosure-card[open] > summary {
+  margin-bottom: 10px;
+}
+
+.advanced-fields {
+  margin-top: 6px;
+}
+
+.advanced-fields > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-subtle);
+}
+
+.advanced-fields[open] > summary {
+  margin-bottom: 10px;
+}
+
+.rt-db-filter-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-subtle);
+  cursor: pointer;
+}
+
+.prompts-disclosure {
+  padding: 0;
+  align-self: start;
+}
+
+.prompts-disclosure > summary {
+  cursor: pointer;
+  padding: 12px 16px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-lg);
+}
+
+.prompts-disclosure > summary:hover {
+  background: var(--inset-bg);
+}
+
+.prompts-disclosure > summary::before {
+  content: "▸";
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ink-muted);
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.prompts-disclosure[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.prompts-disclosure > summary .chip {
+  margin-left: auto;
+}
+
+.prompts-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.prompts-disclosure[open] > summary {
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+.prompts-disclosure .prompt-list {
+  padding: 12px 16px;
 }
 
 /* Sidebar */
@@ -503,6 +654,26 @@ code {
 }
 
 .view-panel {
+  width: 100%;
+}
+
+#view-ingest,
+#view-search,
+#view-settings {
+  max-width: var(--measure-form);
+  margin-inline: auto;
+}
+
+#view-overview,
+#view-clients,
+#view-health {
+  max-width: var(--measure-dashboard);
+  margin-inline: auto;
+}
+
+#view-runtime .runtime-tab-panel:not(.runtime-log-panel) {
+  max-width: var(--measure-table);
+  margin-inline: auto;
   width: 100%;
 }
 
@@ -1212,6 +1383,7 @@ code {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
+  align-items: start;
 }
 
 .panel-card {
@@ -3114,7 +3286,7 @@ code {
   font-family: var(--font-mono);
   font-size: 11.2px;
   color: var(--ink-muted);
-  max-width: 340px;
+  max-width: 560px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

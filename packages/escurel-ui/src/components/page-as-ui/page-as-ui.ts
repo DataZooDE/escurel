@@ -36,10 +36,10 @@ const EVOLVE_CONTROL_ITEMS = [
 
 const gateWords = (gate: string): string =>
   gate === 'auto'
-    ? 'Agent changes apply without review'
+    ? 'Auto-updated'
     : gate === 'confirm'
-      ? 'Agent asks you to confirm first'
-      : 'Agent changes need your approval';
+      ? 'Confirm first'
+      : 'Approval required';
 
 const gateHint = (gate: string): string =>
   `Autonomy of this skill: ${gate}. ${
@@ -47,6 +47,44 @@ const gateHint = (gate: string): string =>
       ? 'An agent may change this page directly.'
       : 'An agent proposes a change and you decide before anything is applied.'
   }`;
+
+function stripFrontmatterForCompare(raw: string): string {
+  const clean = String(raw ?? '').replace(/^\uFEFF/, '');
+  const m = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(clean);
+  return (m ? clean.slice(m[0].length) : clean).trim();
+}
+
+function normalizeForDupCheck(raw: string): string {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[#>*_`~|-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Returns true when a document page's markdown body merely repeats the extracted preview chunks. */
+export function isDuplicateDocumentBody(
+  body: string,
+  preview: PageModel['preview'],
+): boolean {
+  if (!preview || preview.kind !== 'document') return false;
+  const bodyCore = stripFrontmatterForCompare(body);
+  if (!bodyCore) return true;
+  const chunkText = preview.chunks.map((c) => c.text).join(' ');
+  const nb = normalizeForDupCheck(bodyCore);
+  const nc = normalizeForDupCheck(chunkText);
+  if (!nb) return true;
+  if (!nc) return false;
+  if (nb === nc || nc.includes(nb)) return true;
+  // Also catch the common case where frontmatter + title + text appear verbatim inside chunks or vice versa.
+  const nbShort = nb.slice(0, 120);
+  return nbShort.length >= 24 && nc.includes(nbShort) && nb.length <= nc.length * 1.15;
+}
+
+function formatFactLabel(name: string, label?: string): string {
+  const raw = (label ?? '').trim() || name;
+  return raw.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 /**
  * Page as UI (SPEC §3.4): header with the Skill link, the typed field
@@ -133,10 +171,11 @@ export class EscurelPageAsUi extends LitElement {
       }
       .gate {
         display: inline-flex;
-        gap: 6px;
+        gap: 4px;
         align-items: center;
-        padding: 4px 8px;
-        border-radius: 2px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.85em;
         border: 1px solid var(--vscode-editorWarning-foreground);
         color: color-mix(
           in srgb,
@@ -145,8 +184,25 @@ export class EscurelPageAsUi extends LitElement {
         );
       }
       .gate.auto {
-        border-color: var(--escurel-run);
-        color: var(--escurel-run);
+        border-color: var(--escurel-border);
+        color: var(--escurel-muted);
+      }
+      .meta-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin: 2px 0 6px;
+        color: var(--escurel-muted);
+        font-size: 0.88em;
+      }
+      .meta-dot {
+        opacity: 0.55;
+      }
+      .report-meta-pill strong {
+        font-weight: 600;
+        color: var(--escurel-muted);
+        margin-right: 4px;
       }
       .source-strip .head {
         display: flex;
@@ -642,10 +698,10 @@ export class EscurelPageAsUi extends LitElement {
     if (!m) return html`<div class="status">Loading…</div>`;
     const gate = m.skill.autonomy;
     return html`
-      <header>
-        ${this.hideViewToggle || !this.can('show-raw')
-          ? nothing
-          : html`<span class="toggle" role="group" aria-label="View">
+      ${this.hideViewToggle || !this.can('show-raw')
+        ? nothing
+        : html`<header>
+            <span class="toggle" role="group" aria-label="View">
               <button
                 aria-pressed=${this.view === 'page' ? 'true' : 'false'}
                 @click=${() => (this.view = 'page')}
@@ -658,21 +714,34 @@ export class EscurelPageAsUi extends LitElement {
               >
                 Markdown
               </button>
-            </span>`}
-        <span class="gate ${gate}" title=${gateHint(gate)}
-          >${gate === 'auto' ? '● ' : '⚠ '}${gateWords(gate)}${m.skill.readOnly ? html` · <span class="chip">${m.skill.layer} · read-only</span>` : nothing}</span
-        >
-      </header>
+            </span>
+          </header>`}
       <h1>${m.title}</h1>
-      <div class="subline">
-        ${m.lastWrittenBy ? html`Last written by ${m.lastWrittenBy}` : nothing}
+      <div class="meta-bar">
+        <span class="skill-inline">
+          ${this.can('view-skill')
+            ? html`<button
+                class="skill-link"
+                title="View skill"
+                @click=${() => this.send({ type: 'view-skill', skill: m.skill.id })}
+              >
+                ${m.skill.id}
+              </button>`
+            : m.skill.id}
+        </span>
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <span class="gate ${gate}" title=${gateHint(gate)}>${gateWords(gate)}</span>
+        ${m.skill.readOnly ? html`<span class="chip">${m.skill.layer} · read-only</span>` : nothing}
+        ${m.lastWrittenBy
+          ? html`<span class="meta-dot" aria-hidden="true">·</span><span>Updated by ${m.lastWrittenBy}</span>`
+          : nothing}
         ${this.can('show-runs')
           ? html`<button
               class="runs-link show-runs"
               title="Open Runs, showing only the runs that worked on this record"
               @click=${() => this.send({ type: 'show-runs' })}
             >
-              Runs for this record
+              Runs
             </button>`
           : nothing}
         ${m.chat && this.can('ask-about-record')
@@ -687,31 +756,20 @@ export class EscurelPageAsUi extends LitElement {
       </div>
       <details class="page-meta">
         <summary>Page details</summary>
-        <div>page id ${m.pageId} · data from ${backendLabel(m.skill.backend)}</div>
-      </details>
-      <div class="skill-row">
-        skill
-        ${this.can('view-skill')
-          ? html`<button
-              class="skill-link"
-              title="View skill"
-              @click=${() => this.send({ type: 'view-skill', skill: m.skill.id })}
-            >
-              ${m.skill.id}
-            </button>`
-          : m.skill.id}
-        ${(m.skill.summary ?? m.skill.description)?.trim()
-          ? ` — ${(m.skill.summary ?? m.skill.description).trim()}`
-          : nothing}
-      </div>
-      ${
-        m.skill.facts?.length
+        <div>
+          page id ${m.pageId} · data from ${backendLabel(m.skill.backend)}
+          ${(m.skill.summary ?? m.skill.description)?.trim()
+            ? html` — ${(m.skill.summary ?? m.skill.description).trim()}`
+            : nothing}
+        </div>
+        ${m.source && !m.thread ? html`<p class="muted no-thread-note">${noThreadNote(true, false)}</p>` : nothing}
+        ${m.skill.facts?.length
           ? html`<div class="skill-facts">
               ${m.skill.stale ? html`<span class="stale-badge">Stale</span>` : nothing}
               ${m.skill.facts.filter((f) => f !== 'stale').join(' · ')}
             </div>`
-          : nothing
-      }
+          : nothing}
+      </details>
       ${
         m.viewer && this.can('view-skill')
           ? html`<div class="viewer">
@@ -757,7 +815,6 @@ export class EscurelPageAsUi extends LitElement {
             </div>`
           : nothing
       }
-      ${m.source && !m.thread ? html`<p class="muted no-thread-note">${noThreadNote(true, false)}</p>` : nothing}
       ${m.source ? this.sourceStrip(m.source, m.writeBack) : m.writeBack ? this.writeBackLine(m.writeBack) : nothing}
 
       ${(() => {
@@ -770,21 +827,22 @@ export class EscurelPageAsUi extends LitElement {
         const isVisualReport = !m.editable && !!m.renderedViz?.length;
         if (isVisualReport) {
           const nonEmpty = m.fields.filter((f) => !isEmptyField(f) && f.name !== 'title' && f.name !== 'summary');
-          const pills: string[] = [];
+          const pills: Array<{ label: string; value: string }> = [];
           for (const f of nonEmpty) {
+            const label = formatFactLabel(f.name, f.label);
             if (Array.isArray(f.value)) {
               for (const item of f.value) {
                 const s = String(item ?? '').trim();
-                if (s && pills.length < 6) pills.push(s);
+                if (s && pills.length < 6) pills.push({ label, value: s });
               }
             } else if (f.display.trim() && pills.length < 6) {
-              pills.push(f.display.trim());
+              pills.push({ label, value: f.display.trim() });
             }
           }
           return html`<section class="report-meta">
             ${pills.length
               ? html`<div class="report-meta-strip">
-                  ${pills.map((pill) => html`<span class="report-meta-pill">${pill}</span>`)}
+                  ${pills.map((pill) => html`<span class="report-meta-pill"><strong>${pill.label}</strong>${pill.value}</span>`)}
                 </div>`
               : nothing}
             ${m.fields.length
@@ -805,50 +863,50 @@ export class EscurelPageAsUi extends LitElement {
           </section>`;
         }
         const shouldSplit = !m.editable && !m.source;
-        const shownFields = shouldSplit
-          ? m.fields.filter((f) => f.required || !isEmptyField(f))
+        const hideTitleRow = !m.editable;
+        const baseFields = hideTitleRow
+          ? m.fields.filter((f) => f.name !== 'title' && f.name !== 'name')
           : m.fields;
-        const emptyFields = shouldSplit
-          ? m.fields.filter((f) => !f.required && isEmptyField(f))
+        const shownFields = shouldSplit
+          ? baseFields.filter((f) => f.required || !isEmptyField(f))
+          : baseFields.filter((f) => m.editable || !isEmptyField(f) || f.required);
+        const emptyFields = !m.editable
+          ? baseFields.filter((f) => !f.required && isEmptyField(f))
           : [];
-        return html`<section class="fields">
-          ${shownFields.map(
-            (f) =>
-              html`<escurel-field
-                .field=${f}
-                ?editable=${m.editable}
-                ?source=${isSourceField(m.source, f)}
-              ></escurel-field>`,
-          )}
-          ${emptyFields.length
-            ? html`<details class="unset-fields">
-                <summary>
-                  + ${emptyFields.length} unset optional field${emptyFields.length === 1 ? '' : 's'}
-                </summary>
-                <div class="unset-fields-list">
-                  ${emptyFields.map(
-                    (f) =>
-                      html`<escurel-field
-                        .field=${f}
-                        ?editable=${m.editable}
-                        ?source=${isSourceField(m.source, f)}
-                      ></escurel-field>`,
-                  )}
-                </div>
-              </details>`
-            : nothing}
-          ${
-            m.source
-              ? nothing
-              : html`<p class="muted readonly-note">
-                  ${
-                    m.editable
-                      ? 'Editing a field updates your live draft.'
-                      : this.saveNote(gate)
-                  }
-                </p>`
-          }
-        </section>`;
+        return shownFields.length || emptyFields.length
+          ? html`<section class="fields">
+              ${shownFields.map(
+                (f) =>
+                  html`<escurel-field
+                    .field=${f}
+                    ?editable=${m.editable}
+                    ?source=${isSourceField(m.source, f)}
+                  ></escurel-field>`,
+              )}
+              ${emptyFields.length
+                ? html`<details class="unset-fields">
+                    <summary>
+                      + ${emptyFields.length} unset optional field${emptyFields.length === 1 ? '' : 's'}
+                    </summary>
+                    <div class="unset-fields-list">
+                      ${emptyFields.map(
+                        (f) =>
+                          html`<escurel-field
+                            .field=${f}
+                            ?editable=${m.editable}
+                            ?source=${isSourceField(m.source, f)}
+                          ></escurel-field>`,
+                      )}
+                    </div>
+                  </details>`
+                : nothing}
+              ${
+                m.editable
+                  ? html`<p class="muted readonly-note">Editing a field updates your live draft.</p>`
+                  : nothing
+              }
+            </section>`
+          : nothing;
       })()}
 
       ${m.report ? this.reportSection(m.report) : nothing}
@@ -885,16 +943,20 @@ export class EscurelPageAsUi extends LitElement {
           : nothing
       }
 
-      <section class=${!m.editable && m.renderedViz?.length ? 'report-body-section' : ''}>
-        ${!m.editable && m.renderedViz?.length ? nothing : html`<h2>Body</h2>`}
-        <div class=${`body md ${!m.editable && m.renderedViz?.length ? 'report-body' : ''}`}>
-          ${renderMarkdown(
-            m.body,
-            m.charts ? new Map(Object.entries(m.charts)) : undefined,
-            m.renderedViz,
-          )}
-        </div>
-      </section>
+      ${
+        isDuplicateDocumentBody(m.body, m.preview)
+          ? nothing
+          : html`<section class=${!m.editable && m.renderedViz?.length ? 'report-body-section' : ''}>
+              ${!m.editable && m.renderedViz?.length ? nothing : html`<h2>${m.preview?.kind === 'document' ? 'Notes' : 'Body'}</h2>`}
+              <div class=${`body md ${!m.editable && m.renderedViz?.length ? 'report-body' : ''}`}>
+                ${renderMarkdown(
+                  m.body,
+                  m.charts ? new Map(Object.entries(m.charts)) : undefined,
+                  m.renderedViz,
+                )}
+              </div>
+            </section>`
+      }
 
       ${
         m.actions.length && this.can('start-skill')

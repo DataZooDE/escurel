@@ -36,6 +36,8 @@ export class EscurelTriggerDialog extends LitElement {
   @state() private selectedMode: 'run' | 'plan' = 'run';
   @state() private titleInput = '';
   @state() private bodyInput = '';
+  @state() private pageSuggestions: Array<{ pageId: string; label: string }> = [];
+  private loadedSuggestionsSkill = '';
   @state() private loadingRuntimes = false;
   @state() private submitting = false;
   @state() private errorMessage = '';
@@ -466,17 +468,52 @@ export class EscurelTriggerDialog extends LitElement {
           </div>
 
           <div class="field">
-            <label for="trigger-page">Target page (optional)</label>
-            <input
-              id="trigger-page"
-              name="pageId"
-              type="text"
-              placeholder="instances/vendor/nordic-freight"
-              .value=${this.selectedPageId}
-              @input=${(e: Event) => {
-                this.selectedPageId = (e.target as HTMLInputElement).value;
-              }}
-            />
+            <label for="trigger-page">Target record (optional)</label>
+            ${(() => {
+              if (this.selectedSkill && this.loadedSuggestionsSkill !== this.selectedSkill) {
+                queueMicrotask(() => {
+                  const sk = this.selectedSkill;
+                  if (!this.transport?.listInstances || !sk || this.loadedSuggestionsSkill === sk) return;
+                  this.loadedSuggestionsSkill = sk;
+                  void this.transport
+                    .listInstances(sk)
+                    .then((res) => {
+                      if (this.loadedSuggestionsSkill !== sk) return;
+                      this.pageSuggestions = (res.instances ?? []).slice(0, 50).map((inst) => ({
+                        pageId: inst.page_id,
+                        label:
+                          (typeof inst.frontmatter?.title === 'string' && inst.frontmatter.title.trim()) ||
+                          (typeof inst.frontmatter?.name === 'string' && inst.frontmatter.name.trim()) ||
+                          inst.page_id.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ||
+                          inst.page_id,
+                      }));
+                    })
+                    .catch(() => {
+                      if (this.loadedSuggestionsSkill === sk) this.pageSuggestions = [];
+                    });
+                });
+              }
+              return html`
+                <input
+                  id="trigger-page"
+                  name="pageId"
+                  type="text"
+                  list="trigger-page-options"
+                  placeholder="Search or choose a record…"
+                  .value=${this.selectedPageId}
+                  @input=${(e: Event) => {
+                    this.selectedPageId = (e.target as HTMLInputElement).value;
+                  }}
+                />
+                ${this.pageSuggestions.length
+                  ? html`<datalist id="trigger-page-options">
+                      ${this.pageSuggestions.map(
+                        (opt) => html`<option value=${opt.pageId}>${opt.label}</option>`,
+                      )}
+                    </datalist>`
+                  : nothing}
+              `;
+            })()}
           </div>
 
           <div class="field">
