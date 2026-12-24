@@ -2178,6 +2178,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "explicit path to the built-in `escurel-echo-harness` binary detected by `escurel runner detect` / `escurel status` (when unset, searches next to `escurel` / `escurel-runner` and `PATH`)",
     },
     ConfigKey {
+        name: "ESCUREL_RUNNER_NO_LAUNCHCTL",
+        component: "Cli",
+        default: "unset",
+        doc: "when set to any value on macOS, disables bootstrapping the Solo `escurel-runner` into `gui/<uid>` (`Aqua`) via `launchctl` and spawns it directly in the current session",
+    },
+    ConfigKey {
         name: "ESCUREL_EMBED_VSIX",
         component: "Cli",
         default: "—",

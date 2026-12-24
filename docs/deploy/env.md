@@ -418,6 +418,7 @@ the `escurel` CLI.
 | `ESCUREL_NO_TRAY` | — | set to `1` to prevent `escurel mcp` from auto-launching the `escurel-desktop` tray app for local workspaces |
 | `ESCUREL_SERVER_BIN` | — | explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`) |
 | `ESCUREL_ECHO_HARNESS_BIN` | — | explicit path to the built-in `escurel-echo-harness` binary detected by `escurel runner detect` / `escurel status` (when unset, searches next to `escurel` / `escurel-runner` and `PATH`) |
+| `ESCUREL_RUNNER_NO_LAUNCHCTL` | unset | when set to any value on macOS, disables bootstrapping the Solo `escurel-runner` into `gui/<uid>` (`Aqua`) via `launchctl` and spawns it directly in the current session |
 | `ESCUREL_EMBED_VSIX` | — | build-time path to a packaged `.vsix` archive embedded into the `escurel` CLI binary for offline `escurel connect vscode` |
 
 ## Harness
