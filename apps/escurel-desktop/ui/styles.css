@@ -126,12 +126,14 @@ code {
 .brand-mark {
   width: 26px;
   height: 26px;
-  border-radius: 7px;
-  background: linear-gradient(180deg, #0E7068 0%, #094D47 100%);
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  box-shadow: 0 1px 2px rgba(9, 29, 46, 0.14);
+}
+
+.onboarding-card .brand-mark {
+  width: 28px;
+  height: 28px;
 }
 
 .brand-name {
