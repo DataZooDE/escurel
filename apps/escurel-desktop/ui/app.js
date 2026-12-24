@@ -220,6 +220,7 @@
     capabilitiesTargetKey: null,
     capabilitiesProbing: false,
     liveOnlineRunnerCount: 0,
+    lastRunnerKey: "",
     runnerDefaultHarness: "",
     runnerAllowedHarnesses: [],
     runnerConfigInitialized: false,
@@ -666,6 +667,9 @@
     state.toast = null;
     render();
     syncRuntimeLogPolling();
+    if (viewId === "inbox" || viewId === "runs" || viewId === "explore" || viewId === "chat") {
+      refreshActiveLiveViews();
+    }
     const body = $("view-body");
     if (body) body.scrollTop = 0;
   }
@@ -1502,6 +1506,36 @@
     }
   }
 
+  function refreshMountedWorkbenchPanels() {
+    if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
+      void probeOnlineRuntimesForLocal(state.snapshot);
+    }
+    const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+    if (inboxEl && typeof inboxEl.refresh === "function") {
+      inboxEl.refresh();
+    }
+    const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+    if (runsEl && typeof runsEl.refreshLive === "function") {
+      runsEl.refreshLive();
+    }
+    const explorer = $("explore-mount")?.querySelector("escurel-knowledge-explorer");
+    if (explorer && typeof explorer.refreshLive === "function") {
+      explorer.refreshLive();
+    }
+    const chatEl = $("chat-mount")?.querySelector("escurel-chat-panel");
+    if (chatEl && typeof chatEl.loadMessages === "function") {
+      chatEl.loadMessages();
+    }
+  }
+
+  function scheduleRunnerRegistrationRefresh() {
+    setTimeout(() => {
+      if (!state.busy && state.snapshot?.status?.runner?.running) {
+        refreshMountedWorkbenchPanels();
+      }
+    }, 800);
+  }
+
   function refreshActiveLiveViews() {
     if (!isRemoteTargetActive(state.snapshot) && isTargetReachable(state.snapshot)) {
       void probeOnlineRuntimesForLocal(state.snapshot);
@@ -1549,6 +1583,7 @@
         }
         setToast("success", "Local runner stopped.");
         render();
+        refreshMountedWorkbenchPanels();
       }
       return;
     }
@@ -1582,6 +1617,8 @@
       };
       setToast("success", "Local runner started. Workbench views unlocked.");
       render();
+      refreshMountedWorkbenchPanels();
+      scheduleRunnerRegistrationRefresh();
     }
   }
 
@@ -1618,6 +1655,8 @@
       };
       setToast("success", `Local runner switched to "${workspace}".`);
       render();
+      refreshMountedWorkbenchPanels();
+      scheduleRunnerRegistrationRefresh();
     }
   }
 
@@ -1655,7 +1694,14 @@
       }
       syncEmbeddingStateFromSnapshot(state.snapshot);
       syncRunnerConfigFromSnapshot(state.snapshot);
+      const runnerState = state.snapshot?.status?.runner;
+      const runnerKey = `${runnerState?.running ? 1 : 0}::${runnerState?.workspace || ""}::${runnerState?.pid || ""}`;
+      const runnerChanged = Boolean(state.lastRunnerKey && state.lastRunnerKey !== runnerKey);
+      state.lastRunnerKey = runnerKey;
       render();
+      if (runnerChanged) {
+        refreshMountedWorkbenchPanels();
+      }
       void probeCapabilitiesIfNeeded(state.snapshot);
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${errorText(err)}`);
@@ -4304,6 +4350,7 @@
     $("refresh-btn").addEventListener("click", () => {
       setToast(null, null);
       refresh();
+      refreshActiveLiveViews();
       if (state.activeView === "runtime") {
         void loadRuntimeDetails();
         if (state.runtimeTab === "server-log") void loadRuntimeLog("server");
@@ -5006,6 +5053,7 @@
       } else if (k === "r") {
         e.preventDefault();
         refresh();
+        refreshActiveLiveViews();
       }
     });
 

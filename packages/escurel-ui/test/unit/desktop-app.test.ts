@@ -454,4 +454,87 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(await activity.isVisible()).toBe(false);
     expect(await applyBtn.evaluate((b) => b.classList.contains('is-loading'))).toBe(false);
   });
+
+  it('refreshes Inbox runner status after starting the runner and on topbar refresh', async () => {
+    await open({
+      on: `(cmd, args) => {
+        const w = window;
+        if (w.__runnerOn === undefined) w.__runnerOn = false;
+        if (w.__rtCount === undefined) w.__rtCount = 0;
+        if (cmd === 'start_runner_cmd') {
+          w.__runnerOn = true;
+          return { status: 'running', pid: 42 };
+        }
+        if (cmd === 'get_snapshot') {
+          return {
+            platform_os: 'linux',
+            binary_path: '/usr/bin/escurel',
+            clients: [],
+            detected_env_keys: [],
+            status: {
+              state: 'running',
+              running: true,
+              initialized: true,
+              active_workspace: 'personal',
+              embedding_provider: 'zero',
+              data_dir: '${DATA}',
+              sync_conflict_paths: [],
+              workspaces: [{ name: 'personal', is_default: true, sync_path: '/home/someone/Escurel' }],
+              runner: {
+                running: w.__runnerOn,
+                workspace: w.__runnerOn ? 'personal' : undefined,
+                pid: w.__runnerOn ? 42 : undefined,
+                default_harness: 'claude',
+                allowed_harnesses: ['claude'],
+                detected_harnesses: [{ name: 'claude', path: '/usr/bin/claude' }],
+              },
+            },
+          };
+        }
+        if (cmd === 'mcp_call_cmd' && args?.params?.name === 'list_runtimes') {
+          w.__rtCount += 1;
+          const value = {
+            runtimes: w.__runnerOn
+              ? [{
+                  runner_id: 'solo:mac',
+                  status: 'online',
+                  max_concurrent: 4,
+                  live_runs: 0,
+                  harnesses: [{ name: 'claude', available: true }],
+                }]
+              : [],
+          };
+          return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
+        }
+        return undefined;
+      }`,
+    });
+
+    await nav('inbox');
+    await page.waitForSelector('#inbox-mount escurel-inbox-panel');
+    await page.waitForFunction(() =>
+      document.querySelector('#inbox-mount escurel-inbox-panel')?.shadowRoot?.textContent?.includes('No runner online'),
+    );
+
+    await nav('settings');
+    await page.locator('#runner-toggle-btn').click();
+    await page.waitForFunction(() => (window as any).__runnerOn === true);
+
+    await nav('inbox');
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () => document.querySelector('#inbox-mount escurel-inbox-panel')?.shadowRoot?.textContent ?? '',
+          ),
+        { timeout: 5_000 },
+      )
+      .toContain('1 runner online');
+
+    const beforeRefresh = await page.evaluate(() => (window as any).__rtCount as number);
+    await page.locator('#refresh-btn').click();
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__rtCount as number))
+      .toBeGreaterThan(beforeRefresh);
+  });
 });
