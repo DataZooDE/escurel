@@ -18,7 +18,7 @@ import { errorText } from '../../transport/errors';
 import { fieldText } from '../../shared/fieldText';
 import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { pageFile, pageSlug } from '../../shared/pageId';
-import { formatDateTime } from '../../shared/time';
+import { formatDateTime, formatShortDate } from '../../shared/time';
 import { confirmRow, confirmStyles } from '../shared/confirm';
 import type { NeighbourEdge } from '../../transport/types';
 import { theme } from '../../theme/theme.css';
@@ -118,12 +118,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .shell {
         display: grid;
         position: relative;
-        grid-template-columns: 260px minmax(0, 1fr);
+        grid-template-columns: 276px minmax(0, 1fr);
         height: 100%;
         min-height: 480px;
       }
       .shell.context-open {
-        grid-template-columns: 260px minmax(0, 1fr) 290px;
+        grid-template-columns: 276px minmax(0, 1fr) 290px;
       }
       .pane-catalogue {
         border-right: 1px solid var(--escurel-border);
@@ -276,22 +276,89 @@ export class EscurelKnowledgeExplorer extends LitElement {
         padding: 0;
       }
       .skill-group {
-        margin-bottom: 4px;
+        margin-bottom: 2px;
       }
       .skill-row,
       .instance-row,
-      .draft-item,
       .search-hit,
       .edge-link {
         width: 100%;
         text-align: left;
         border: none;
-        border-radius: 4px;
-        padding: 4px 6px;
+        border-radius: 6px;
+        padding: 4px 8px;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 6px;
+        min-width: 0;
+        box-sizing: border-box;
+      }
+      .skill-row {
+        min-height: 28px;
+        font-weight: 540;
+      }
+      .skill-label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .skill-chevron {
+        width: 10px;
+        flex-shrink: 0;
+        color: var(--escurel-muted);
+        text-align: center;
+      }
+      .row-ellipsis {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .instance-row {
+        min-height: 28px;
+        font-size: 0.92em;
+        color: var(--vscode-foreground, #0F172A);
+      }
+      .instance-row .row-ellipsis {
+        width: 100%;
+      }
+      .loading-row {
+        padding: 4px 8px;
+        font-size: 0.9em;
+      }
+      .draft-item {
+        width: 100%;
+        text-align: left;
+        border: 1px solid var(--escurel-border);
+        border-radius: 7px;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 4px;
+        background: var(--vscode-editor-background, #FFFFFF);
+        min-width: 0;
+        box-sizing: border-box;
+      }
+      .draft-item-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .draft-item-title {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        line-height: 1.32;
+        font-weight: 600;
+        font-size: 0.92em;
+        text-wrap: balance;
       }
       .skill-row:hover,
       .instance-row:hover,
@@ -301,11 +368,20 @@ export class EscurelKnowledgeExplorer extends LitElement {
         background: var(--vscode-list-hoverBackground, #F1F5F9);
       }
       .active {
-        background: var(--vscode-editor-inactiveSelectionBackground, #E2E8F0);
+        background: color-mix(in srgb, #0B6B63 12%, transparent);
+        color: #084C46;
         font-weight: 600;
       }
+      .draft-item.active {
+        border-color: #99D5CE;
+      }
       .instance-list {
-        padding-left: 14px;
+        margin: 2px 0 6px 12px;
+        padding-left: 10px;
+        border-left: 1px solid var(--escurel-border);
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
       }
       .search-hit {
         flex-direction: column;
@@ -323,6 +399,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
         color: var(--escurel-muted);
       }
       .count-badge {
+        flex-shrink: 0;
+        font-variant-numeric: tabular-nums;
         font-size: 0.8em;
         padding: 0 6px;
         border-radius: 999px;
@@ -376,8 +454,19 @@ export class EscurelKnowledgeExplorer extends LitElement {
         gap: 1px;
       }
       .item-title {
-        overflow-wrap: anywhere;
+        display: block;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
         font-weight: 500;
+      }
+      .edge-link .item-title {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: block;
+        max-width: 100%;
       }
       .item-sub {
         font-size: 0.76em;
@@ -1267,23 +1356,28 @@ export class EscurelKnowledgeExplorer extends LitElement {
         : isLoaded
           ? String(items.length)
           : 'feed';
+    const skillLabel = skill.title ?? skill.id;
     return html`
       <li class="skill-group">
         <button
           class=${`skill-row ${isActive ? 'active' : ''}`}
+          title=${skillLabel}
           @click=${() => {
             this.toggleSkillExpanded(skill.id);
             this.openSkill(skill.id);
           }}
         >
-          <span>${expanded ? '▾' : '▸'} ${skill.title ?? skill.id}</span>
+          <span class="skill-label">
+            <span class="skill-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+            <span class="row-ellipsis">${skillLabel}</span>
+          </span>
           <span class="count-badge">${badge}</span>
         </button>
         ${expanded
           ? html`
               <ul class="list instance-list">
                 ${isLoading && !items.length
-                  ? html`<li class="muted" style="padding:4px 6px;">Loading…</li>`
+                  ? html`<li class="muted loading-row">Loading…</li>`
                   : items.map((inst) => {
                       const instActive =
                         this.activeView.kind === 'page' &&
@@ -1293,9 +1387,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         <li>
                           <button
                             class=${`instance-row ${instActive ? 'active' : ''}`}
+                            title=${label}
                             @click=${() => void this.openPage(inst.page_id)}
                           >
-                            <span>${label}</span>
+                            <span class="row-ellipsis">${label}</span>
                           </button>
                         </li>
                       `;
@@ -1363,20 +1458,23 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     this.activeView.kind === 'draft' &&
                     this.activeView.draftId === d.draft_id;
                   const author = d.author === 'anonymous' ? 'Local agent' : d.author;
+                  const fullTitle = draftTitle(d);
+                  const shortDate = formatShortDate(d.created_at);
+                  const fullDate = formatDateTime(d.created_at);
                   return html`
                     <li>
                       <button
                         class=${`draft-item ${dActive ? 'active' : ''}`}
-                        title=${d.target_page_id}
+                        title=${`${fullTitle}\n${d.target_page_id}`}
                         @click=${() => void this.openDraft(d.draft_id)}
                       >
-                        <span class="item-stack">
-                          <span class="item-title">${draftTitle(d)}</span>
-                          <span class="item-sub"
-                            >${[author, formatDateTime(d.created_at)].filter(Boolean).join(' · ')}</span
+                        <span class="draft-item-meta">
+                          <span class="tag">${this.isNewPageDraft(d) ? 'New' : 'Update'}</span>
+                          <span class="item-sub" title=${fullDate}
+                            >${[author, shortDate].filter(Boolean).join(' · ')}</span
                           >
                         </span>
-                        <span class="tag">${this.isNewPageDraft(d) ? 'New' : 'Update'}</span>
+                        <span class="draft-item-title">${fullTitle}</span>
                       </button>
                     </li>
                   `;

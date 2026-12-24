@@ -43,6 +43,16 @@ export function formatDateTime(raw: unknown): string {
   return `${d.toISOString().slice(0, 10)} ${formatClock(raw)} UTC`;
 }
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/** Concise `Dec 23, 22:44` (UTC) for compact sidebar rows and draft cards; full timestamp stays in `title`. */
+export function formatShortDate(raw: unknown): string {
+  const d = parseGatewayTime(raw);
+  if (!d) return '';
+  const month = SHORT_MONTHS[d.getUTCMonth()] ?? '';
+  return `${month} ${d.getUTCDate()}, ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
 /** The time between two gateway timestamps at the scale a person reads it. */
 export function formatDuration(start: unknown, end: unknown): string {
   const a = parseGatewayTime(start);

@@ -85,12 +85,65 @@ describe('page-as-ui anofox-visualization rendering', () => {
     // Setup chunk with include:false must not render a visible figure or code block.
     expect(root.querySelector('.body')?.textContent).to.not.include('CREATE TEMP TABLE helper');
 
-    // Visual report header collapses stacked form into compact metadata strip + no duplicate "Body" header.
-    expect(root.querySelector('.report-meta')).to.exist;
+    // Title-only visual report omits empty metadata strip and redundant Properties drawer; no duplicate "Body" header.
+    expect(root.querySelector('.report-meta')).to.not.exist;
+    expect(root.querySelector('.report-props')).to.not.exist;
     expect(root.querySelector('.report-body')).to.exist;
     expect([...root.querySelectorAll('h2')].map((h) => h.textContent?.trim())).to.not.include('Body');
 
     // Plain ```sql block stays a normal <pre><code> block.
     expect(root.querySelector('.body > pre > code')?.textContent).to.include('SELECT 42 AS plain_sql');
+  });
+
+  it('omits redundant Properties when all fields fit in pills and only lists overflow fields', async () => {
+    const compact: ExpandResponse = {
+      page: { page_id: 'markdown/instances/dashboard/q3.md', slug: 'q3', skill: 'dashboard', page_kind: 'instance' },
+      frontmatter: {
+        title: 'Q3 2026 Supplier Reliability & Safety Stock',
+        period: 'Q3 2026',
+        owner: 'Purchasing Lead',
+        tags: ['suppliers', 'lead-time', 'safety-stock', 'castings'],
+      },
+      body: 'Summary text.',
+      blocks: [],
+      wikilinks_out: [],
+      rendered_viz: [{ index: 0, label: 'fig-ok', kind: 'chart', src: safeSvg }],
+    };
+
+    const el = await fixture<EscurelPageAsUi>(html`<escurel-page-as-ui></escurel-page-as-ui>`);
+    el.model = buildPageModel(compact, skill);
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    expect(root.querySelector('.report-meta')).to.exist;
+    const pills = [...root.querySelectorAll('.report-meta-pill')].map((p) => p.textContent?.trim());
+    expect(pills).to.deep.equal([
+      'PeriodQ3 2026',
+      'OwnerPurchasing Lead',
+      '#suppliers',
+      '#lead-time',
+      '#safety-stock',
+      '#castings',
+    ]);
+    expect(root.querySelector('.report-props')).to.not.exist;
+
+    const overflow: ExpandResponse = {
+      ...compact,
+      frontmatter: {
+        title: 'Q3 2026 Supplier Reliability & Safety Stock',
+        period: 'Q3 2026',
+        owner: 'Purchasing Lead',
+        tags: ['t1', 't2', 't3', 't4', 't5', 't6', 't7'],
+        notes: 'Extra overflow field',
+      },
+    };
+    el.model = buildPageModel(overflow, skill);
+    await el.updateComplete;
+
+    const props = root.querySelector('.report-props');
+    expect(props).to.exist;
+    expect(props!.querySelector('summary')?.textContent?.trim()).to.equal('More properties (2)');
+    const fields = [...props!.querySelectorAll('escurel-field')].map((f) => (f as { field?: { name?: string } }).field?.name);
+    expect(fields).to.deep.equal(['tags', 'notes']);
   });
 });

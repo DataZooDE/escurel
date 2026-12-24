@@ -14,7 +14,7 @@ import {
 import type { Event as EscurelEvent, LineageNode, Runtime, Skill } from '../../shared/types';
 import { buildRunView, mergeToolCallPage, runStatusOf } from '../../shared/runModel';
 import { statusWord } from '../../shared/runWording';
-import { formatDateTime, toIsoUtc } from '../../shared/time';
+import { formatDateTime, formatShortDate, toIsoUtc } from '../../shared/time';
 import { pageSlug } from '../../shared/pageId';
 import { EscurelRpcError, errorText } from '../../transport/errors';
 import { describeOutcome } from '../../shared/controlResult';
@@ -1589,7 +1589,7 @@ export class EscurelRunsPanel extends LitElement {
                   <span class="run-list-title">${r.title}</span>
                   <span class="badge">${r.status}</span>
                 </span>
-                <span class="run-list-meta">${r.at ? formatDateTime(r.at) : r.shortId}</span>
+                <span class="run-list-meta" title=${r.at ? formatDateTime(r.at) : r.runId}>${r.at ? formatShortDate(r.at) : r.shortId}</span>
               </button>`,
             )}
             ${!filteredRuns.length && !this.loading

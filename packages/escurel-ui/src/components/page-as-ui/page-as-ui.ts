@@ -827,29 +827,45 @@ export class EscurelPageAsUi extends LitElement {
         const isVisualReport = !m.editable && !!m.renderedViz?.length;
         if (isVisualReport) {
           const nonEmpty = m.fields.filter((f) => !isEmptyField(f) && f.name !== 'title' && f.name !== 'summary');
-          const pills: Array<{ label: string; value: string }> = [];
+          const pills: Array<{ label: string; value: string; isTag?: boolean }> = [];
+          const shownFieldNames = new Set<string>();
           for (const f of nonEmpty) {
+            const isTag = f.name.toLowerCase() === 'tags';
             const label = formatFactLabel(f.name, f.label);
             if (Array.isArray(f.value)) {
-              for (const item of f.value) {
-                const s = String(item ?? '').trim();
-                if (s && pills.length < 6) pills.push({ label, value: s });
+              const items = f.value.map((item) => String(item ?? '').trim()).filter(Boolean);
+              let shownCount = 0;
+              for (const s of items) {
+                if (pills.length < 8) {
+                  pills.push({ label, value: s, isTag });
+                  shownCount++;
+                }
               }
-            } else if (f.display.trim() && pills.length < 6) {
+              if (items.length > 0 && shownCount === items.length) {
+                shownFieldNames.add(f.name);
+              }
+            } else if (f.display.trim() && pills.length < 8) {
               pills.push({ label, value: f.display.trim() });
+              shownFieldNames.add(f.name);
             }
           }
+          const extraFields = nonEmpty.filter((f) => !shownFieldNames.has(f.name));
+          if (!pills.length && !extraFields.length) return nothing;
           return html`<section class="report-meta">
             ${pills.length
               ? html`<div class="report-meta-strip">
-                  ${pills.map((pill) => html`<span class="report-meta-pill"><strong>${pill.label}</strong>${pill.value}</span>`)}
+                  ${pills.map((pill) =>
+                    pill.isTag
+                      ? html`<span class="report-meta-pill" title=${`Tag: ${pill.value}`}>#${pill.value}</span>`
+                      : html`<span class="report-meta-pill"><strong>${pill.label}</strong>${pill.value}</span>`,
+                  )}
                 </div>`
               : nothing}
-            ${m.fields.length
+            ${extraFields.length
               ? html`<details class="report-props">
-                  <summary>Properties</summary>
+                  <summary>More properties (${extraFields.length})</summary>
                   <div class="unset-fields-list">
-                    ${m.fields.map(
+                    ${extraFields.map(
                       (f) =>
                         html`<escurel-field
                           .field=${f}

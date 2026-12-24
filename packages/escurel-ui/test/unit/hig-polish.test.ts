@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildApprovalBrief, formatApprovalFieldValue } from '../../src/shared/draftSummary';
+import { formatShortDate } from '../../src/shared/time';
 import { isDuplicateDocumentBody } from '../../src/components/page-as-ui/page-as-ui';
 import { buildThreadGraph } from '../../src/components/runs-panel/runs-panel';
 
@@ -81,5 +82,11 @@ describe('Apple HIG polish helpers', () => {
     expect(evNode?.state).toBe('processed');
     expect(evNode?.chips[0]?.text).not.toBe('waiting');
     expect(runNode?.chips[0]?.text).toBe('done');
+  });
+
+  it('formats concise short UTC dates for compact sidebar rows', () => {
+    expect(formatShortDate('2026-12-23T22:44:31Z')).toBe('Dec 23, 22:44');
+    expect(formatShortDate('2026-01-05 09:07:02.123456')).toBe('Jan 5, 09:07');
+    expect(formatShortDate(undefined)).toBe('');
   });
 });
