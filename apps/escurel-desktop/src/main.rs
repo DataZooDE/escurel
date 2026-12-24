@@ -1139,16 +1139,20 @@ async fn open_workspace_folder_cmd(app: AppHandle, path: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn set_autostart_cmd(app: AppHandle, enabled: bool) -> Result<bool, String> {
-    let mgr = app.autolaunch();
-    if enabled {
-        mgr.enable().map_err(|e| format!("enable autostart: {e}"))?;
-    } else {
-        mgr.disable()
-            .map_err(|e| format!("disable autostart: {e}"))?;
-    }
-    mgr.is_enabled()
-        .map_err(|e| format!("query autostart: {e}"))
+async fn set_autostart_cmd(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mgr = app.autolaunch();
+        if enabled {
+            mgr.enable().map_err(|e| format!("enable autostart: {e}"))?;
+        } else {
+            mgr.disable()
+                .map_err(|e| format!("disable autostart: {e}"))?;
+        }
+        mgr.is_enabled()
+            .map_err(|e| format!("query autostart: {e}"))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 fn main() {

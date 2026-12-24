@@ -2264,7 +2264,9 @@ export class EscurelInboxPanel extends LitElement {
             ?disabled=${this.capturing}
             @click=${() => void this.submitCapture()}
           >
-            ${this.capturing ? 'Capturing…' : 'Capture & Trigger'}
+            ${this.capturing
+              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Capturing…`
+              : 'Capture & Trigger'}
           </button>
           <button
             type="button"
@@ -2622,7 +2624,7 @@ export class EscurelInboxPanel extends LitElement {
                     @click=${() => void this.askHarnessToTriage(ev)}
                   >
                     ${this.harnessStartingFor === ev.event_id
-                      ? 'Starting harness…'
+                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting harness…`
                       : 'Ask Harness to Triage'}
                   </button>
                   <button
@@ -2743,7 +2745,9 @@ export class EscurelInboxPanel extends LitElement {
                     ?disabled=${this.creating || this.assigningId === ev.event_id}
                     @click=${() => void this.createAndAssign(ev)}
                   >
-                    ${this.creating ? 'Creating…' : 'Create & Assign'}
+                    ${this.creating
+                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Creating…`
+                      : 'Create & Assign'}
                   </button>
                 </div>
               `
@@ -2802,6 +2806,10 @@ export class EscurelInboxPanel extends LitElement {
                 () => void this.dismissInboxEvent(ev),
                 () => {
                   this.confirmDismissId = undefined;
+                },
+                {
+                  busy: this.dismissingId === ev.event_id,
+                  busyLabel: 'Dismissing…',
                 },
               )
             : nothing}
@@ -2895,7 +2903,7 @@ export class EscurelInboxPanel extends LitElement {
                               void this.assignTarget(ev.event_id, topCandidate.pageId, topCandidate.title)}
                           >
                             ${this.assigningId === ev.event_id
-                              ? 'Assigning…'
+                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Assigning…`
                               : `Assign to "${topCandidate.title}"`}
                           </button>
                           <button
@@ -3186,7 +3194,30 @@ export class EscurelInboxPanel extends LitElement {
         : html`<button type="button" @click=${() => void this.refresh()}>Refresh</button>`}
     `;
 
+    const inboxBusy = Boolean(
+      this.loading ||
+        this.assigningId ||
+        this.dismissingId ||
+        this.creating ||
+        this.harnessStartingFor ||
+        this.capturing,
+    );
+    const inboxBusyLabel = this.dismissingId
+      ? 'Dismissing inbox item…'
+      : this.assigningId
+        ? 'Assigning inbox item…'
+        : this.creating
+          ? 'Creating record…'
+          : this.harnessStartingFor
+            ? 'Starting harness…'
+            : this.capturing
+              ? 'Capturing event…'
+              : 'Loading inbox…';
+
     return html`
+      ${inboxBusy
+        ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${inboxBusyLabel}></div>`
+        : nothing}
       ${this.hideHeader
         ? nothing
         : html`<header class="panel-header">

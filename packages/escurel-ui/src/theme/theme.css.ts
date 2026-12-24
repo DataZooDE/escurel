@@ -62,6 +62,58 @@ export const theme = css`
   .muted {
     color: var(--escurel-muted);
   }
+  @keyframes escurel-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes escurel-progress-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(320%);
+    }
+  }
+  .escurel-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 1.75px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -2px;
+    margin-right: 6px;
+    flex-shrink: 0;
+    animation: escurel-spin 0.7s linear infinite;
+  }
+  .escurel-progress-bar {
+    position: sticky;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 20;
+    height: 2px;
+    width: 100%;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--vscode-button-background, #0B4F4A) 15%, transparent);
+    pointer-events: none;
+    flex-shrink: 0;
+  }
+  .escurel-progress-bar::after {
+    content: '';
+    display: block;
+    height: 100%;
+    width: 32%;
+    border-radius: 999px;
+    background: var(--vscode-button-background, #0B4F4A);
+    animation: escurel-progress-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  button.btn-busy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
   /* For people who ask the system for less motion. */
   @media (prefers-reduced-motion: reduce) {
     *,

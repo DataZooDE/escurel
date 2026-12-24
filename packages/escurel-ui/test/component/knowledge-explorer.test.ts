@@ -488,4 +488,80 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(deleted).to.deep.equal(['instances/vendor/nordic-freight']);
     expect(el.shadowRoot?.textContent).to.include('Deleted:');
   });
+
+  it('shows progress bar and spinners while loading pages, saving raw markdown, and approving drafts', async () => {
+    const base = createFakeTransport();
+    let resolveExpand!: (v: Awaited<ReturnType<EscurelTransport['expand']>>) => void;
+    let resolveSave!: (v: Awaited<ReturnType<NonNullable<EscurelTransport['updatePage']>>>) => void;
+    let resolvePromote!: (v: Awaited<ReturnType<NonNullable<EscurelTransport['promoteDraft']>>>) => void;
+    let deferExpand = true;
+
+    const transport: EscurelTransport = {
+      ...base,
+      async expand(pageId, includeBody, includeLinks, includeBacklinks) {
+        if (deferExpand) {
+          return new Promise((res) => {
+            resolveExpand = res;
+          });
+        }
+        return base.expand(pageId, includeBody, includeLinks, includeBacklinks);
+      },
+      async updatePage() {
+        return new Promise((res) => {
+          resolveSave = res;
+        });
+      },
+      async promoteDraft() {
+        return new Promise((res) => {
+          resolvePromote = res;
+        });
+      },
+    };
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    // 1. Page loading indicator
+    const openPromise = el.openPage('instances/vendor/nordic-freight');
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    expect(el.shadowRoot?.textContent).to.include('Loading page…');
+    deferExpand = false;
+    resolveExpand(await base.expand('instances/vendor/nordic-freight', true, true, true));
+    await openPromise;
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+
+    // 2. Saving raw markdown spinner + progress bar
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button.toggle-raw')?.click();
+    await el.updateComplete;
+    const saveBtn = () => el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="save-raw"]');
+    saveBtn()?.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    expect(saveBtn()?.querySelector('.escurel-spinner')).to.exist;
+    expect(saveBtn()?.textContent).to.include('Saving…');
+    resolveSave({ ok: true, page_id: 'instances/vendor/nordic-freight', new_version: 'v2', issues: [] });
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+
+    // 3. Approving draft spinner + progress bar
+    await el.openDraft('draft-nordic-sla-01');
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+    const approveBtn = () => el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
+    approveBtn()?.click();
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    expect(approveBtn()?.textContent).to.include('Approving…');
+    expect(approveBtn()?.querySelector('.escurel-spinner')).to.exist;
+    resolvePromote({ ok: true });
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+  });
 });

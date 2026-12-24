@@ -421,4 +421,34 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
         { cmd: 'start_runner_cmd', ws: 'supplier-lead-times' },
       ]);
   });
+
+  it('shows topbar progress bar, activity pill, and button spinner while saving settings', async () => {
+    await open({
+      on: `(cmd) => cmd === 'save_api_key_and_set_embedding_cmd'
+        ? new Promise((resolve) => { window.__resolveSave = () => resolve({ ok: true }); })
+        : undefined`,
+    });
+    await nav('search');
+    await page.locator('#mode-card-hybrid').click();
+    await page.locator('#embedding-api-key-input').fill('sk-test-progress');
+
+    const applyBtn = page.locator('#embedding-apply-btn');
+    await applyBtn.click();
+
+    await page.waitForFunction(() => typeof (window as any).__resolveSave === 'function');
+    const bar = page.locator('#topbar-progress-bar');
+    const activity = page.locator('#topbar-activity');
+    expect(await bar.isVisible()).toBe(true);
+    expect(await bar.getAttribute('aria-hidden')).toBe('false');
+    expect(await activity.isVisible()).toBe(true);
+    expect((await activity.innerText()).toLowerCase()).toContain('saving');
+    expect(await applyBtn.evaluate((b) => b.classList.contains('is-loading'))).toBe(true);
+    expect(await applyBtn.isDisabled()).toBe(true);
+    expect((await applyBtn.innerText()).toLowerCase()).toContain('saving');
+
+    await page.evaluate(() => (window as any).__resolveSave());
+    await page.locator('#topbar-progress-bar.hidden').waitFor({ state: 'attached' });
+    expect(await activity.isVisible()).toBe(false);
+    expect(await applyBtn.evaluate((b) => b.classList.contains('is-loading'))).toBe(false);
+  });
 });

@@ -1471,7 +1471,16 @@ export class EscurelRunsPanel extends LitElement {
       this.threadView && this.threadView.nodes.length > 0 && this.threadView.nodes.length <= 4
         ? this.threadView.nodes
         : [];
+    const runsBusy = this.loading || this.runnerActionPending;
+    const runsBusyLabel = this.runnerActionPending
+      ? this.runnerPaused
+        ? 'Resuming runner…'
+        : 'Pausing runner…'
+      : `Loading run ${this.runIdInput || ''}…`.trim();
     return html`
+      ${runsBusy
+        ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${runsBusyLabel}></div>`
+        : nothing}
       ${this.hideHeader
         ? nothing
         : html`<header class="runs-header">
@@ -1509,7 +1518,11 @@ export class EscurelRunsPanel extends LitElement {
               ?disabled=${this.runnerActionPending}
               @click=${() => void this.runTenantControl(this.runnerPaused ? 'resume' : 'pause')}
             >
-              ${this.runnerPaused ? 'Resume Runner' : 'Pause Runner'}
+              ${this.runnerActionPending
+                ? html`<span class="escurel-spinner" aria-hidden="true"></span>${this.runnerPaused ? 'Resuming…' : 'Pausing…'}`
+                : this.runnerPaused
+                  ? 'Resume Runner'
+                  : 'Pause Runner'}
             </button>`
           : html`<button
               type="button"

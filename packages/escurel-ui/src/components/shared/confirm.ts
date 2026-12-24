@@ -24,11 +24,26 @@ export const confirmStyles = css`
   }
 `;
 
-export function confirmRow(c: Confirmation, onConfirm: () => void, onKeep: () => void) {
+export interface ConfirmRowOptions {
+  busy?: boolean;
+  busyLabel?: string;
+}
+
+export function confirmRow(
+  c: Confirmation,
+  onConfirm: () => void,
+  onKeep: () => void,
+  opts?: ConfirmRowOptions,
+) {
+  const busy = Boolean(opts?.busy);
   return html`<div class="confirm" role="alertdialog" aria-label=${c.message}>
     <strong>${c.message}</strong>
-    <button class="danger confirm-yes" @click=${onConfirm}>${c.button}</button>
-    <button class="confirm-no" @click=${onKeep}>Keep it</button>
+    <button class="danger confirm-yes" ?disabled=${busy} @click=${onConfirm}>
+      ${busy
+        ? html`<span class="escurel-spinner" aria-hidden="true"></span>${opts?.busyLabel ?? c.button}`
+        : c.button}
+    </button>
+    <button class="confirm-no" ?disabled=${busy} @click=${onKeep}>Keep it</button>
     <span class="detail">${c.detail}</span>
   </div>`;
 }

@@ -615,4 +615,43 @@ describe('<escurel-inbox-panel>', () => {
       'evt-dismiss-2',
     );
   });
+
+  it('shows progress bar and spinner while dismissing an event', async () => {
+    const ev1: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-busy-1',
+      title: 'Slow dismiss item',
+      instance_page_id: null,
+    };
+    let resolveDismiss!: (v: { event_id: string; status: 'dismissed' }) => void;
+    const transport = createInboxTransport(true);
+    transport.listTools = async () => ['list_inbox', 'assign_event', 'dismiss_event'];
+    transport.listInbox = async () => ({ events: [ev1], has_more: false });
+    transport.dismissEvent = async () =>
+      new Promise((res) => {
+        resolveDismiss = res;
+      });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait(40);
+    await el.updateComplete;
+
+    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-dismiss-event="evt-busy-1"]')?.click();
+    await el.updateComplete;
+    const confirmYes = () => el.shadowRoot?.querySelector<HTMLButtonElement>('button.confirm-yes');
+    confirmYes()?.click();
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;
+    expect(confirmYes()?.disabled).to.equal(true);
+    expect(confirmYes()?.querySelector('.escurel-spinner')).to.exist;
+    expect(confirmYes()?.textContent).to.include('Dismissing…');
+
+    resolveDismiss({ event_id: 'evt-busy-1', status: 'dismissed' });
+    await wait(40);
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
+  });
 });

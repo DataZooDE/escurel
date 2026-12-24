@@ -655,7 +655,7 @@ export class EscurelTriggerDialog extends LitElement {
               @click=${() => void this.submit()}
             >
               ${this.submitting
-                ? 'Queuing…'
+                ? html`<span class="escurel-spinner" aria-hidden="true"></span>Queuing…`
                 : this.selectedMode === 'plan'
                   ? 'Queue Plan'
                   : 'Run Skill'}

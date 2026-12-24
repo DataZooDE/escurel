@@ -390,6 +390,10 @@
             </div>
           </div>
           <div class="topbar-actions">
+            <div id="topbar-activity" class="topbar-activity hidden" role="status" aria-live="polite">
+              <span class="inline-spinner" aria-hidden="true"></span>
+              <span id="topbar-activity-text">Working…</span>
+            </div>
             <button
               type="button"
               id="status-badge"
@@ -415,6 +419,15 @@
                 <path d="M21 3v6h-6" />
               </svg>
             </button>
+          </div>
+          <div
+            id="topbar-progress-bar"
+            class="topbar-progress hidden"
+            role="progressbar"
+            aria-label="Task in progress"
+            aria-hidden="true"
+          >
+            <div class="topbar-progress-indeterminate"></div>
           </div>
         </header>
 

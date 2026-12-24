@@ -90,6 +90,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private rawMode = false;
   @state() private rawContent = '';
   @state() private saving = false;
+  @state() private loadingPage = false;
   @state() private statusMessage = '';
   @state() private errorMessage = '';
   @state() private loaded = false;
@@ -843,6 +844,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   /** The raw Markdown as it was read, to know whether the editor holds unsaved text. */
   private rawBaseline = '';
   @state() private deciding = false;
+  @state() private decidingAction: 'approve' | 'discard' | undefined;
   @state() private confirmDiscard = false;
   @state() private diffError = '';
   @state() private draftTab: 'changes' | 'preview' = 'changes';
@@ -1087,6 +1089,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const t = this.transport;
     if (!t) return;
     const gen = this.navigate({ kind: 'page', pageId });
+    this.loadingPage = true;
     try {
       const [page, neighbours] = await Promise.all([
         t.expand(pageId, true, true, true),
@@ -1097,6 +1100,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.showPage(page, pageId);
     } catch (err) {
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
+    } finally {
+      if (gen === this.loadGeneration) this.loadingPage = false;
     }
   }
 
@@ -1187,6 +1192,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     const gen = this.loadGeneration;
     const title = draftTitle(draft);
     this.deciding = true;
+    this.decidingAction = decision;
     this.confirmDiscard = false;
     this.errorMessage = '';
     try {
@@ -1204,6 +1210,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.errorMessage = errorText(err);
     } finally {
       this.deciding = false;
+      this.decidingAction = undefined;
     }
   }
 
@@ -1611,6 +1618,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
     if (view.kind === 'home') {
       return html`
         <main class="pane-document">
+          ${this.deciding
+            ? html`<div
+                class="escurel-progress-bar"
+                role="progressbar"
+                aria-label=${this.decidingAction === 'discard' ? 'Discarding draft…' : 'Approving draft…'}
+              ></div>`
+            : nothing}
           <div class="doc-measure">
             ${banners}
             <escurel-overview
@@ -1686,6 +1700,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   () => {
                     this.confirmDeletePageId = undefined;
                   },
+                  { busy: this.deleting, busyLabel: 'Deleting…' },
                 )}
               </div>`
             : nothing}
@@ -1721,6 +1736,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
       const displayAuthor = draft?.author === 'anonymous' ? 'Local agent' : (draft?.author ?? '');
       return html`
         <main class="pane-document">
+          ${this.deciding
+            ? html`<div
+                class="escurel-progress-bar"
+                role="progressbar"
+                aria-label=${this.decidingAction === 'discard' ? 'Discarding draft…' : 'Approving draft…'}
+              ></div>`
+            : nothing}
           <div class="doc-measure">
           ${banners}
           ${draft && brief
@@ -1756,7 +1778,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         ?disabled=${this.deciding}
                         @click=${() => void this.decideDraft(draft, 'approve')}
                       >
-                        ${brief.approveLabel}
+                        ${this.deciding && this.decidingAction === 'approve'
+                          ? html`<span class="escurel-spinner" aria-hidden="true"></span>Approving…`
+                          : brief.approveLabel}
                       </button>
                       <button
                         class="draft-discard"
@@ -1786,6 +1810,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         () => {
                           this.confirmDiscard = false;
                         },
+                        { busy: this.deciding && this.decidingAction === 'discard', busyLabel: 'Discarding…' },
                       )
                     : nothing}
                 </section>
@@ -1939,8 +1964,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
     // Active page view
     const linkTotal = (this.neighbours?.inbound?.length ?? 0) + (this.neighbours?.outbound?.length ?? 0);
+    const pageBusy = this.loadingPage || this.saving || this.deleting;
+    const pageBusyLabel = this.saving
+      ? 'Saving changes…'
+      : this.deleting
+        ? 'Deleting record…'
+        : 'Loading page…';
     return html`
       <main class="pane-document">
+        ${pageBusy
+          ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${pageBusyLabel}></div>`
+          : nothing}
         <div class="doc-toolbar">
           <span class="muted doc-path" title=${view.pageId}>${pageFile(view.pageId)}</span>
           <div class="toolbar-actions">
@@ -1982,10 +2016,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
               ? html`
                   <button
                     class="primary save-raw"
+                    data-action="save-raw"
                     ?disabled=${this.saving}
                     @click=${() => void this.saveRaw()}
                   >
-                    ${this.saving ? 'Saving…' : 'Save'}
+                    ${this.saving
+                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Saving…`
+                      : 'Save'}
                   </button>
                 `
               : nothing}
@@ -2023,6 +2060,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 () => {
                   this.confirmDeletePageId = undefined;
                 },
+                { busy: this.deleting, busyLabel: 'Deleting…' },
               )}
             </div>`
           : nothing}
@@ -2040,9 +2078,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 ></textarea>
               </div>
             `
-          : this.errorMessage && !this.activePageModel
-            ? nothing
-            : html`
+          : this.loadingPage && !this.activePage
+            ? html`<p class="muted loading-note"><span class="escurel-spinner" aria-hidden="true"></span>Loading page…</p>`
+            : this.errorMessage && !this.activePageModel
+              ? nothing
+              : html`
               <div class="doc-measure">
                 <escurel-page-as-ui
                   .model=${this.activePageModel}

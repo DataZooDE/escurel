@@ -173,6 +173,8 @@
     addWsPack: "personal-kb",
     addWsPickedDir: "",
     busy: false,
+    busyKey: null,
+    busyLabel: "",
     refreshing: false,
     toast: null,
     clientResults: {},
@@ -1531,8 +1533,10 @@
     const snap = state.snapshot;
     const runner = snap?.status?.runner;
     if (runner?.running) {
-      const res = await runAction("Stop local runner", () =>
-        tauriInvoke("stop_runner_cmd", { force: false })
+      const res = await runAction(
+        "Stop local runner",
+        () => tauriInvoke("stop_runner_cmd", { force: false }),
+        { busyKey: "runner-stop", progressText: "Stopping local runner…" }
       );
       if (res) {
         state.liveOnlineRunnerCount = 0;
@@ -1561,12 +1565,15 @@
     if (harness) allowedSet.add(harness);
     const allowed = Array.from(allowedSet);
 
-    const res = await runAction("Start local runner", () =>
-      tauriInvoke("start_runner_cmd", {
-        workspace,
-        harness,
-        allowed,
-      })
+    const res = await runAction(
+      "Start local runner",
+      () =>
+        tauriInvoke("start_runner_cmd", {
+          workspace,
+          harness,
+          allowed,
+        }),
+      { busyKey: "runner-start", progressText: "Starting local runner…" }
     );
     if (res) {
       state.runnerFeedback = {
@@ -1592,14 +1599,18 @@
     if (harness) allowedSet.add(harness);
     const allowed = Array.from(allowedSet);
 
-    const res = await runAction("Switch local runner", async () => {
-      await tauriInvoke("stop_runner_cmd", { force: false });
-      return tauriInvoke("start_runner_cmd", {
-        workspace,
-        harness,
-        allowed,
-      });
-    });
+    const res = await runAction(
+      "Switch local runner",
+      async () => {
+        await tauriInvoke("stop_runner_cmd", { force: false });
+        return tauriInvoke("start_runner_cmd", {
+          workspace,
+          harness,
+          allowed,
+        });
+      },
+      { busyKey: "runner-switch", progressText: `Switching runner to ${workspace}…` }
+    );
     if (res) {
       state.runnerFeedback = {
         kind: "ok",
@@ -1654,9 +1665,27 @@
     }
   }
 
-  async function runAction(label, fn, { refreshAfter = true } = {}) {
+  function setButtonLoading(btn, isLoading, loadingText, idleText) {
+    if (!btn) return;
+    btn.classList.toggle("is-loading", Boolean(isLoading));
+    if (isLoading) {
+      if (typeof btn.setAttribute === "function") btn.setAttribute("aria-busy", "true");
+      if (typeof loadingText === "string") btn.textContent = loadingText;
+    } else {
+      if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-busy");
+      if (typeof idleText === "string") btn.textContent = idleText;
+    }
+  }
+
+  async function runAction(
+    label,
+    fn,
+    { refreshAfter = true, busyKey = null, progressText = null } = {}
+  ) {
     if (state.busy || !hasIpc()) return null;
     state.busy = true;
+    state.busyKey = busyKey;
+    state.busyLabel = progressText || `${label}…`;
     render();
     try {
       const result = await fn();
@@ -1671,6 +1700,8 @@
       return null;
     } finally {
       state.busy = false;
+      state.busyKey = null;
+      state.busyLabel = "";
       render();
     }
   }
@@ -1687,6 +1718,8 @@
   async function runDoctorCheck() {
     const res = await runAction("Health check", () => tauriInvoke("run_doctor_cmd"), {
       refreshAfter: true,
+      busyKey: "doctor",
+      progressText: "Running health check…",
     });
     if (res) {
       state.doctorReport = res;
@@ -1706,7 +1739,7 @@
     const res = await runAction(
       "Create backup",
       () => tauriInvoke("run_backup_cmd", { workspace: ws }),
-      { refreshAfter: true }
+      { refreshAfter: true, busyKey: "backup", progressText: "Creating backup…" }
     );
     if (res) {
       state.lastBackup = res;
@@ -1744,7 +1777,12 @@
       renderIngestView(state.snapshot);
       return;
     }
-    const res = await runAction("Ingest", () => tauriInvoke("run_ingest_cmd", { paths }));
+    const itemLabel = `${paths.length} item${paths.length === 1 ? "" : "s"}`;
+    state.ingestStatus = { kind: "info", text: `Ingesting ${itemLabel}…` };
+    const res = await runAction("Ingest", () => tauriInvoke("run_ingest_cmd", { paths }), {
+      busyKey: "ingest",
+      progressText: `Ingesting ${itemLabel}…`,
+    });
     if (res) {
       const outcome = formatIngestResult(res);
       state.ingestStatus = { kind: outcome.kind, text: outcome.text };
@@ -1822,6 +1860,8 @@
   async function connectClient(client) {
     if (state.busy || !hasIpc()) return;
     state.busy = true;
+    state.busyKey = `connect:${client.id}`;
+    state.busyLabel = `Connecting ${client.name}…`;
     render();
     try {
       const res = await tauriInvoke("run_connect_cmd", { client: client.id });
@@ -1847,6 +1887,8 @@
       setToast("warning", `Could not connect ${client.name}: ${errorText(err)}`);
     } finally {
       state.busy = false;
+      state.busyKey = null;
+      state.busyLabel = "";
       render();
     }
   }
@@ -1868,10 +1910,11 @@
               ? "Installed"
               : "Not detected";
 
+      const connecting = state.busy && state.busyKey === `connect:${client.id}`;
       const btn = el("button", {
         type: "button",
-        class: isConnected ? "btn btn-sm" : "btn btn-sm btn-primary",
-        text: isConnected ? "Reconnect" : "Connect",
+        class: `${isConnected ? "btn btn-sm" : "btn btn-sm btn-primary"}${connecting ? " is-loading" : ""}`,
+        text: connecting ? "Connecting…" : isConnected ? "Reconnect" : "Connect",
         disabled: state.busy,
         onClick: () => connectClient(client),
       });
@@ -2033,7 +2076,7 @@
 
     const initBtn = $("wizard-init-btn");
     initBtn.disabled = state.busy;
-    initBtn.textContent = state.busy ? "Starting…" : "Initialize & Start";
+    setButtonLoading(initBtn, state.busy && state.busyKey === "wizard-init", "Starting…", "Initialize & Start");
 
     renderMiniConnectors($("wizard-connectors"), snap);
     renderStarterPrompts($("wizard-starter-prompts"));
@@ -2111,8 +2154,10 @@
                 if (state.activeView !== "explore") setView("overview");
                 return;
               }
-              const res = await runAction(`Switch to ${ws.name}`, () =>
-                tauriInvoke("run_workspace_use_cmd", { name: ws.name })
+              const res = await runAction(
+                `Switch to ${ws.name}`,
+                () => tauriInvoke("run_workspace_use_cmd", { name: ws.name }),
+                { busyKey: `ws:${ws.name}`, progressText: `Switching to ${ws.name}…` }
               );
               if (res) {
                 setToast("success", `Switched active knowledge base to "${ws.name}".`);
@@ -2194,6 +2239,19 @@
     refreshBtn.disabled = state.busy || state.refreshing;
     refreshBtn.classList.toggle("is-spinning", state.refreshing);
     toggleBtn.disabled = state.busy;
+
+    const progressBar = $("topbar-progress-bar");
+    if (progressBar) {
+      progressBar.classList.toggle("hidden", !state.busy);
+      progressBar.setAttribute("aria-hidden", String(!state.busy));
+      progressBar.setAttribute("aria-label", state.busy ? (state.busyLabel || "Working…") : "Task in progress");
+    }
+    const activityEl = $("topbar-activity");
+    const activityText = $("topbar-activity-text");
+    if (activityEl) {
+      activityEl.classList.toggle("hidden", !state.busy);
+      if (activityText) activityText.textContent = state.busyLabel || "Working…";
+    }
 
     const isRuntimeActive = state.activeView === "runtime";
     badge.classList.toggle("is-active", isRuntimeActive);
@@ -2376,8 +2434,13 @@
           pill.className = "pill pill-warning";
           pillText.textContent = `Runner on ${runner.workspace}`;
           detail.textContent = `Attached to ${runner.workspace} — switch to ${activeWsName}`;
-          toggleBtn.textContent = `Switch to ${activeWsName}`;
-          toggleBtn.className = "btn btn-sm btn-primary";
+          setButtonLoading(
+            toggleBtn,
+            state.busyKey === "runner-switch",
+            "Switching…",
+            `Switch to ${activeWsName}`
+          );
+          toggleBtn.className = `btn btn-sm btn-primary${state.busyKey === "runner-switch" ? " is-loading" : ""}`;
           toggleBtn.disabled = state.busy || !daemonRunning;
         } else if (runner?.running) {
           pill.className = "pill pill-running";
@@ -2385,8 +2448,8 @@
           detail.textContent = runner.default_harness
             ? `Active harness: ${runner.default_harness}`
             : "Running locally";
-          toggleBtn.textContent = "Stop Runner";
-          toggleBtn.className = "btn btn-sm btn-danger";
+          setButtonLoading(toggleBtn, state.busyKey === "runner-stop", "Stopping…", "Stop Runner");
+          toggleBtn.className = `btn btn-sm btn-danger${state.busyKey === "runner-stop" ? " is-loading" : ""}`;
           toggleBtn.disabled = state.busy;
         } else if (runner?.stale_lock) {
           pill.className = "pill pill-warning";
@@ -2659,11 +2722,23 @@
     const statusEl = $("ingest-status");
     if (state.ingestStatus?.text) {
       statusEl.textContent = state.ingestStatus.text;
-      statusEl.className = `inline-feedback${state.ingestStatus.kind === "ok" ? " is-ok" : " is-err"}`;
+      const cls =
+        state.ingestStatus.kind === "ok"
+          ? " is-ok"
+          : state.ingestStatus.kind === "info"
+            ? " is-info"
+            : " is-err";
+      statusEl.className = `inline-feedback${cls}`;
       statusEl.classList.remove("hidden");
     } else {
       statusEl.classList.add("hidden");
     }
+    setButtonLoading(
+      $("ingest-path-btn"),
+      state.busyKey === "ingest",
+      "Ingesting…",
+      "Ingest"
+    );
 
     const listEl = $("ingest-activity-list");
     listEl.replaceChildren();
@@ -2927,10 +3002,11 @@
     }
 
     $("embedding-dirty-chip").classList.toggle("hidden", !state.embeddingDirty);
-    $("embedding-apply-btn").textContent = st?.running
-      ? "Save & Restart Daemon"
-      : "Save & Start Daemon";
-    $("embedding-apply-btn").disabled = state.busy;
+    const applyBtn = $("embedding-apply-btn");
+    const applyIdle = st?.running ? "Save & Restart Daemon" : "Save & Start Daemon";
+    const applyBusy = st?.running ? "Saving & restarting…" : "Saving & starting…";
+    setButtonLoading(applyBtn, state.busyKey === "embedding-apply", applyBusy, applyIdle);
+    applyBtn.disabled = state.busy;
   }
 
   function renderHealthView(snap) {
@@ -2940,7 +3016,9 @@
     const details = $("doctor-details");
     const rawPre = $("doctor-raw");
 
-    $("doctor-btn").disabled = state.busy;
+    const doctorBtn = $("doctor-btn");
+    setButtonLoading(doctorBtn, state.busyKey === "doctor", "Checking…", "Run Health Check");
+    doctorBtn.disabled = state.busy;
     list.replaceChildren();
 
     if (!state.doctorReport) {
@@ -3002,7 +3080,9 @@
     }
 
     // Backups & Restore
-    $("backup-btn").disabled = state.busy;
+    const backupBtn = $("backup-btn");
+    setButtonLoading(backupBtn, state.busyKey === "backup", "Backing up…", "Create Backup");
+    backupBtn.disabled = state.busy;
     $("restore-pick-btn").disabled = state.busy;
     $("backup-reveal-btn").textContent = revealButtonLabel(snap.platform_os);
 
@@ -3018,7 +3098,9 @@
     if (state.pendingRestorePath) {
       restoreBar.classList.remove("hidden");
       $("restore-archive-path").textContent = state.pendingRestorePath;
-      $("restore-confirm-btn").disabled = state.busy;
+      const restoreConfirmBtn = $("restore-confirm-btn");
+      setButtonLoading(restoreConfirmBtn, state.busyKey === "restore", "Restoring…", "Restore Backup");
+      restoreConfirmBtn.disabled = state.busy;
       $("restore-cancel-btn").disabled = state.busy;
     } else {
       restoreBar.classList.add("hidden");
@@ -3082,7 +3164,12 @@
     if (runnerSwitchBtn) {
       runnerSwitchBtn.classList.toggle("hidden", !onOtherWs);
       if (onOtherWs) {
-        runnerSwitchBtn.textContent = `Switch to ${activeWsName}`;
+        setButtonLoading(
+          runnerSwitchBtn,
+          state.busyKey === "runner-switch",
+          "Switching…",
+          `Switch to ${activeWsName}`
+        );
         runnerSwitchBtn.disabled = state.busy || !daemonRunning;
       }
     }
@@ -3090,8 +3177,8 @@
       if (onOtherWs) {
         runnerPill.className = "pill pill-warning";
         runnerPillText.textContent = `On ${runner.workspace}`;
-        runnerToggle.textContent = "Stop Local Runner";
-        runnerToggle.className = "btn btn-sm btn-danger";
+        setButtonLoading(runnerToggle, state.busyKey === "runner-stop", "Stopping…", "Stop Local Runner");
+        runnerToggle.className = `btn btn-sm btn-danger${state.busyKey === "runner-stop" ? " is-loading" : ""}`;
         runnerToggle.disabled = state.busy;
         if (runnerDesc) {
           const parts = [`Currently attached to ${runner.workspace}. Switch it to ${activeWsName} to run skills here.`];
@@ -3102,8 +3189,8 @@
       } else if (runner?.running) {
         runnerPill.className = "pill pill-running";
         runnerPillText.textContent = "Running";
-        runnerToggle.textContent = "Stop Local Runner";
-        runnerToggle.className = "btn btn-sm btn-danger";
+        setButtonLoading(runnerToggle, state.busyKey === "runner-stop", "Stopping…", "Stop Local Runner");
+        runnerToggle.className = `btn btn-sm btn-danger${state.busyKey === "runner-stop" ? " is-loading" : ""}`;
         runnerToggle.disabled = state.busy;
         if (runnerDesc) {
           const parts = [];
@@ -3118,8 +3205,8 @@
       } else if (runner?.stale_lock) {
         runnerPill.className = "pill pill-warning";
         runnerPillText.textContent = "Needs restart";
-        runnerToggle.textContent = "Start Local Runner";
-        runnerToggle.className = "btn btn-sm btn-primary";
+        setButtonLoading(runnerToggle, state.busyKey === "runner-start", "Starting…", "Start Local Runner");
+        runnerToggle.className = `btn btn-sm btn-primary${state.busyKey === "runner-start" ? " is-loading" : ""}`;
         runnerToggle.disabled = state.busy || !daemonRunning;
         if (runnerDesc) {
           runnerDesc.textContent =
@@ -3128,8 +3215,8 @@
       } else {
         runnerPill.className = "pill pill-stopped";
         runnerPillText.textContent = "Off";
-        runnerToggle.textContent = "Start Local Runner";
-        runnerToggle.className = "btn btn-sm btn-primary";
+        setButtonLoading(runnerToggle, state.busyKey === "runner-start", "Starting…", "Start Local Runner");
+        runnerToggle.className = `btn btn-sm btn-primary${state.busyKey === "runner-start" ? " is-loading" : ""}`;
         runnerToggle.disabled = state.busy || !daemonRunning;
         if (runnerDesc) {
           runnerDesc.textContent = daemonRunning
@@ -3365,9 +3452,14 @@
       }
     }
     const gwSaveBtn = $("remote-gw-save-btn");
-    if (gwSaveBtn) gwSaveBtn.disabled = state.busy;
+    if (gwSaveBtn) {
+      setButtonLoading(gwSaveBtn, state.busyKey === "remote-save", "Saving…", "Save & Connect");
+      gwSaveBtn.disabled = state.busy;
+    }
 
-    $("uninstall-preview-btn").disabled = state.busy;
+    const uninstallBtn = $("uninstall-preview-btn");
+    setButtonLoading(uninstallBtn, state.busyKey === "uninstall-preview", "Checking…", "Preview Uninstall");
+    uninstallBtn.disabled = state.busy;
     const panel = $("uninstall-preview-panel");
     const preservedList = $("uninstall-preserved-list");
     const removedList = $("uninstall-removed-list");
@@ -3695,7 +3787,11 @@
                   text: "Stop",
                   disabled: state.busy,
                   onClick: async () => {
-                    const res = await runAction("Stop daemon", () => tauriInvoke("run_down_cmd"));
+                    const res = await runAction(
+                      "Stop daemon",
+                      () => tauriInvoke("run_down_cmd"),
+                      { busyKey: "daemon", progressText: "Stopping daemon…" }
+                    );
                     if (res) {
                       setToast("success", "Daemon stopped.");
                       void loadRuntimeDetails();
@@ -3711,7 +3807,11 @@
                   text: "Start",
                   disabled: state.busy,
                   onClick: async () => {
-                    const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
+                    const res = await runAction(
+                      "Start daemon",
+                      () => tauriInvoke("run_up_cmd"),
+                      { busyKey: "daemon", progressText: "Starting daemon…" }
+                    );
                     if (res) {
                       setToast("success", "Daemon started.");
                       void loadRuntimeDetails();
@@ -3985,7 +4085,9 @@
       btn.setAttribute("aria-pressed", String(active));
     }
     $("add-ws-picked-path").textContent = state.addWsPickedDir || "Using location above";
-    $("add-ws-submit-btn").disabled = state.busy;
+    const addWsBtn = $("add-ws-submit-btn");
+    setButtonLoading(addWsBtn, state.busyKey === "workspace-add", "Creating…", "Create Knowledge Base");
+    addWsBtn.disabled = state.busy;
   }
 
   function isWizardActive() {
@@ -4418,7 +4520,11 @@
             useEnvVar,
             restartDaemon: true,
           }),
-        { refreshAfter: true }
+        {
+          refreshAfter: true,
+          busyKey: "embedding-apply",
+          progressText: wasRunning ? "Saving & restarting daemon…" : "Saving & starting daemon…",
+        }
       );
       // Never keep a typed key in the page, whether or not the save worked.
       $("embedding-api-key-input").value = "";
@@ -4474,7 +4580,7 @@
       const res = await runAction(
         "Restore backup",
         () => tauriInvoke("run_restore_cmd", { archivePath, workspace: ws, force: true }),
-        { refreshAfter: true }
+        { refreshAfter: true, busyKey: "restore", progressText: "Restoring backup…" }
       );
       if (res) {
         state.pendingRestorePath = null;
@@ -4523,7 +4629,7 @@
       const res = await runAction(
         "Switch to local daemon",
         () => tauriInvoke("set_active_target_cmd", { targetId: "local" }),
-        { refreshAfter: false }
+        { refreshAfter: false, busyKey: "remote-local", progressText: "Switching to local daemon…" }
       );
       if (res) {
         state.capabilitiesTargetKey = null;
@@ -4568,7 +4674,7 @@
             workspace,
             tokenFile,
           }),
-        { refreshAfter: false }
+        { refreshAfter: false, busyKey: "remote-save", progressText: "Saving remote gateway…" }
       );
       if (res) {
         state.remoteTokenFile = "";
@@ -4622,7 +4728,7 @@
       const res = await runAction(
         "Preview uninstall",
         () => tauriInvoke("run_uninstall_dry_run_cmd", {}),
-        { refreshAfter: false }
+        { refreshAfter: false, busyKey: "uninstall-preview", progressText: "Checking uninstall preview…" }
       );
       if (res) {
         state.uninstallPreview = res;
@@ -4687,6 +4793,8 @@
         if (!alreadyConfigured) {
           let initError = null;
           state.busy = true;
+          state.busyKey = "wizard-init";
+          state.busyLabel = "Initializing knowledge base…";
           render();
           try {
             await tauriInvoke("run_init_cmd", {
@@ -4698,6 +4806,8 @@
             initError = err;
           } finally {
             state.busy = false;
+            state.busyKey = null;
+            state.busyLabel = "";
           }
           if (initError) {
             const msg = errorText(initError);
@@ -4801,12 +4911,15 @@
       } else if (sel.value) {
         syncDir = selOpt?.dataset?.provider === "obsidian" ? sel.value : `${sel.value}/${name}`;
       }
-      const res = await runAction("Create knowledge base", () =>
-        tauriInvoke("run_workspace_add_cmd", {
-          name,
-          pack: state.addWsPack,
-          syncDir,
-        })
+      const res = await runAction(
+        "Create knowledge base",
+        () =>
+          tauriInvoke("run_workspace_add_cmd", {
+            name,
+            pack: state.addWsPack,
+            syncDir,
+          }),
+        { busyKey: "workspace-add", progressText: `Creating "${name}"…` }
       );
       if (res) {
         state.addWsOpen = false;
