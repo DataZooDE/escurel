@@ -55,9 +55,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
 </head>
 <body>
 <div id="app"></div>
-<script>"use strict";(()=>{var Ut=Object.defineProperty;var Wt=Object.getOwnPropertyDescriptor;var v=(n,t,e,s)=>{for(var i=s>1?void 0:s?Wt(t,e):t,r=n.length-1,o;r>=0;r--)(o=n[r])&&(i=(s?o(t,e,i):o(i))||i);return s&&i&&Ut(t,e,i),i};var re=globalThis,oe=re.ShadowRoot&&(re.ShadyCSS===void 0||re.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,_e=Symbol(),Qe=new WeakMap,W=class{constructor(t,e,s){if(this._$cssResult$=!0,s!==_e)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=t,this.t=e}get styleSheet(){let t=this.o,e=this.t;if(oe&&t===void 0){let s=e!==void 0&&e.length===1;s&&(t=Qe.get(e)),t===void 0&&((this.o=t=new CSSStyleSheet).replaceSync(this.cssText),s&&Qe.set(e,t))}return t}toString(){return this.cssText}},Ge=n=>new W(typeof n=="string"?n:n+"",void 0,_e),E=(n,...t)=>{let e=n.length===1?n[0]:t.reduce((s,i,r)=>s+(o=>{if(o._$cssResult$===!0)return o.cssText;if(typeof o=="number")return o;throw Error("Value passed to 'css' function must be a 'css' function result: "+o+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(i)+n[r+1],n[0]);return new W(e,n,_e)},Je=(n,t)=>{if(oe)n.adoptedStyleSheets=t.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of t){let s=document.createElement("style"),i=re.litNonce;i!==void 0&&s.setAttribute("nonce",i),s.textContent=e.cssText,n.appendChild(s)}},ke=oe?n=>n:n=>n instanceof CSSStyleSheet?(t=>{let e="";for(let s of t.cssRules)e+=s.cssText;return Ge(e)})(n):n;var{is:Vt,defineProperty:Kt,getOwnPropertyDescriptor:Qt,getOwnPropertyNames:Gt,getOwnPropertySymbols:Jt,getPrototypeOf:Xt}=Object,ae=globalThis,Xe=ae.trustedTypes,Yt=Xe?Xe.emptyScript:"",Zt=ae.reactiveElementPolyfillSupport,V=(n,t)=>n,K={toAttribute(n,t){switch(t){case Boolean:n=n?Yt:null;break;case Object:case Array:n=n==null?n:JSON.stringify(n)}return n},fromAttribute(n,t){let e=n;switch(t){case Boolean:e=n!==null;break;case Number:e=n===null?null:Number(n);break;case Object:case Array:try{e=JSON.parse(n)}catch{e=null}}return e}},le=(n,t)=>!Vt(n,t),Ye={attribute:!0,type:String,converter:K,reflect:!1,useDefault:!1,hasChanged:le};Symbol.metadata??=Symbol("metadata"),ae.litPropertyMetadata??=new WeakMap;var T=class extends HTMLElement{static addInitializer(t){this._$Ei(),(this.l??=[]).push(t)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(t,e=Ye){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(t)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(t,e),!e.noAccessor){let s=Symbol(),i=this.getPropertyDescriptor(t,s,e);i!==void 0&&Kt(this.prototype,t,i)}}static getPropertyDescriptor(t,e,s){let{get:i,set:r}=Qt(this.prototype,t)??{get(){return this[e]},set(o){this[e]=o}};return{get:i,set(o){let l=i?.call(this);r?.call(this,o),this.requestUpdate(t,l,s)},configurable:!0,enumerable:!0}}static getPropertyOptions(t){return this.elementProperties.get(t)??Ye}static _$Ei(){if(this.hasOwnProperty(V("elementProperties")))return;let t=Xt(this);t.finalize(),t.l!==void 0&&(this.l=[...t.l]),this.elementProperties=new Map(t.elementProperties)}static finalize(){if(this.hasOwnProperty(V("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(V("properties"))){let e=this.properties,s=[...Gt(e),...Jt(e)];for(let i of s)this.createProperty(i,e[i])}let t=this[Symbol.metadata];if(t!==null){let e=litPropertyMetadata.get(t);if(e!==void 0)for(let[s,i]of e)this.elementProperties.set(s,i)}this._$Eh=new Map;for(let[e,s]of this.elementProperties){let i=this._$Eu(e,s);i!==void 0&&this._$Eh.set(i,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(t){let e=[];if(Array.isArray(t)){let s=new Set(t.flat(1/0).reverse());for(let i of s)e.unshift(ke(i))}else t!==void 0&&e.push(ke(t));return e}static _$Eu(t,e){let s=e.attribute;return s===!1?void 0:typeof s=="string"?s:typeof t=="string"?t.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(t=>this.enableUpdating=t),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(t=>t(this))}addController(t){(this._$EO??=new Set).add(t),this.renderRoot!==void 0&&this.isConnected&&t.hostConnected?.()}removeController(t){this._$EO?.delete(t)}_$E_(){let t=new Map,e=this.constructor.elementProperties;for(let s of e.keys())this.hasOwnProperty(s)&&(t.set(s,this[s]),delete this[s]);t.size>0&&(this._$Ep=t)}createRenderRoot(){let t=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return Je(t,this.constructor.elementStyles),t}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(t=>t.hostConnected?.())}enableUpdating(t){}disconnectedCallback(){this._$EO?.forEach(t=>t.hostDisconnected?.())}attributeChangedCallback(t,e,s){this._$AK(t,s)}_$ET(t,e){let s=this.constructor.elementProperties.get(t),i=this.constructor._$Eu(t,s);if(i!==void 0&&s.reflect===!0){let r=(s.converter?.toAttribute!==void 0?s.converter:K).toAttribute(e,s.type);this._$Em=t,r==null?this.removeAttribute(i):this.setAttribute(i,r),this._$Em=null}}_$AK(t,e){let s=this.constructor,i=s._$Eh.get(t);if(i!==void 0&&this._$Em!==i){let r=s.getPropertyOptions(i),o=typeof r.converter=="function"?{fromAttribute:r.converter}:r.converter?.fromAttribute!==void 0?r.converter:K;this._$Em=i;let l=o.fromAttribute(e,r.type);this[i]=l??this._$Ej?.get(i)??l,this._$Em=null}}requestUpdate(t,e,s,i=!1,r){if(t!==void 0){let o=this.constructor;if(i===!1&&(r=this[t]),s??=o.getPropertyOptions(t),!((s.hasChanged??le)(r,e)||s.useDefault&&s.reflect&&r===this._$Ej?.get(t)&&!this.hasAttribute(o._$Eu(t,s))))return;this.C(t,e,s)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(t,e,{useDefault:s,reflect:i,wrapped:r},o){s&&!(this._$Ej??=new Map).has(t)&&(this._$Ej.set(t,o??e??this[t]),r!==!0||o!==void 0)||(this._$AL.has(t)||(this.hasUpdated||s||(e=void 0),this._$AL.set(t,e)),i===!0&&this._$Em!==t&&(this._$Eq??=new Set).add(t))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let t=this.scheduleUpdate();return t!=null&&await t,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[i,r]of this._$Ep)this[i]=r;this._$Ep=void 0}let s=this.constructor.elementProperties;if(s.size>0)for(let[i,r]of s){let{wrapped:o}=r,l=this[i];o!==!0||this._$AL.has(i)||l===void 0||this.C(i,void 0,r,l)}}let t=!1,e=this._$AL;try{t=this.shouldUpdate(e),t?(this.willUpdate(e),this._$EO?.forEach(s=>s.hostUpdate?.()),this.update(e)):this._$EM()}catch(s){throw t=!1,this._$EM(),s}t&&this._$AE(e)}willUpdate(t){}_$AE(t){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(t)),this.updated(t)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(t){return!0}update(t){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(t){}firstUpdated(t){}};T.elementStyles=[],T.shadowRootOptions={mode:"open"},T[V("elementProperties")]=new Map,T[V("finalized")]=new Map,Zt?.({ReactiveElement:T}),(ae.reactiveElementVersions??=[]).push("2.1.2");var Ie=globalThis,Ze=n=>n,de=Ie.trustedTypes,et=de?de.createPolicy("lit-html",{createHTML:n=>n}):void 0,ot="$lit$",I=`lit$${Math.random().toFixed(9).slice(2)}$`,at="?"+I,es=`<${at}>`,D=document,G=()=>D.createComment(""),J=n=>n===null||typeof n!="object"&&typeof n!="function",Ae=Array.isArray,ts=n=>Ae(n)||typeof n?.[Symbol.iterator]=="function",$e=`[ 	
-\f\r]`,Q=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,tt=/-->/g,st=/>/g,M=RegExp(`>|${$e}(?:([^\\s"'>=/]+)(${$e}*=${$e}*(?:[^ 	
-\f\r"'\`<>=]|("|')|))|$)`,"g"),nt=/'/g,it=/"/g,lt=/^(?:script|style|textarea|title)$/i,Pe=n=>(t,...e)=>({_$litType$:n,strings:t,values:e}),d=Pe(1),Bs=Pe(2),Fs=Pe(3),O=Symbol.for("lit-noChange"),u=Symbol.for("lit-nothing"),rt=new WeakMap,L=D.createTreeWalker(D,129);function dt(n,t){if(!Ae(n)||!n.hasOwnProperty("raw"))throw Error("invalid template strings array");return et!==void 0?et.createHTML(t):t}var ss=(n,t)=>{let e=n.length-1,s=[],i,r=t===2?"<svg>":t===3?"<math>":"",o=Q;for(let l=0;l<e;l++){let a=n[l],p,f,c=-1,g=0;for(;g<a.length&&(o.lastIndex=g,f=o.exec(a),f!==null);)g=o.lastIndex,o===Q?f[1]==="!--"?o=tt:f[1]!==void 0?o=st:f[2]!==void 0?(lt.test(f[2])&&(i=RegExp("</"+f[2],"g")),o=M):f[3]!==void 0&&(o=M):o===M?f[0]===">"?(o=i??Q,c=-1):f[1]===void 0?c=-2:(c=o.lastIndex-f[2].length,p=f[1],o=f[3]===void 0?M:f[3]==='"'?it:nt):o===it||o===nt?o=M:o===tt||o===st?o=Q:(o=M,i=void 0);let h=o===M&&n[l+1].startsWith("/>")?" ":"";r+=o===Q?a+es:c>=0?(s.push(p),a.slice(0,c)+ot+a.slice(c)+I+h):a+I+(c===-2?l:h)}return[dt(n,r+(n[e]||"<?>")+(t===2?"</svg>":t===3?"</math>":"")),s]},X=class n{constructor({strings:t,_$litType$:e},s){let i;this.parts=[];let r=0,o=0,l=t.length-1,a=this.parts,[p,f]=ss(t,e);if(this.el=n.createElement(p,s),L.currentNode=this.el.content,e===2||e===3){let c=this.el.content.firstChild;c.replaceWith(...c.childNodes)}for(;(i=L.nextNode())!==null&&a.length<l;){if(i.nodeType===1){if(i.hasAttributes())for(let c of i.getAttributeNames())if(c.endsWith(ot)){let g=f[o++],h=i.getAttribute(c).split(I),x=/([.?@])?(.*)/.exec(g);a.push({type:1,index:r,name:x[2],strings:h,ctor:x[1]==="."?Ee:x[1]==="?"?Te:x[1]==="@"?Se:j}),i.removeAttribute(c)}else c.startsWith(I)&&(a.push({type:6,index:r}),i.removeAttribute(c));if(lt.test(i.tagName)){let c=i.textContent.split(I),g=c.length-1;if(g>0){i.textContent=de?de.emptyScript:"";for(let h=0;h<g;h++)i.append(c[h],G()),L.nextNode(),a.push({type:2,index:++r});i.append(c[g],G())}}}else if(i.nodeType===8)if(i.data===at)a.push({type:2,index:r});else{let c=-1;for(;(c=i.data.indexOf(I,c+1))!==-1;)a.push({type:7,index:r}),c+=I.length-1}r++}}static createElement(t,e){let s=D.createElement("template");return s.innerHTML=t,s}};function N(n,t,e=n,s){if(t===O)return t;let i=s!==void 0?e._$Co?.[s]:e._$Cl,r=J(t)?void 0:t._$litDirective$;return i?.constructor!==r&&(i?._$AO?.(!1),r===void 0?i=void 0:(i=new r(n),i._$AT(n,e,s)),s!==void 0?(e._$Co??=[])[s]=i:e._$Cl=i),i!==void 0&&(t=N(n,i._$AS(n,t.values),i,s)),t}var Re=class{constructor(t,e){this._$AV=[],this._$AN=void 0,this._$AD=t,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(t){let{el:{content:e},parts:s}=this._$AD,i=(t?.creationScope??D).importNode(e,!0);L.currentNode=i;let r=L.nextNode(),o=0,l=0,a=s[0];for(;a!==void 0;){if(o===a.index){let p;a.type===2?p=new Y(r,r.nextSibling,this,t):a.type===1?p=new a.ctor(r,a.name,a.strings,this,t):a.type===6&&(p=new Ce(r,this,t)),this._$AV.push(p),a=s[++l]}o!==a?.index&&(r=L.nextNode(),o++)}return L.currentNode=D,i}p(t){let e=0;for(let s of this._$AV)s!==void 0&&(s.strings!==void 0?(s._$AI(t,s,e),e+=s.strings.length-2):s._$AI(t[e])),e++}},Y=class n{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(t,e,s,i){this.type=2,this._$AH=u,this._$AN=void 0,this._$AA=t,this._$AB=e,this._$AM=s,this.options=i,this._$Cv=i?.isConnected??!0}get parentNode(){let t=this._$AA.parentNode,e=this._$AM;return e!==void 0&&t?.nodeType===11&&(t=e.parentNode),t}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(t,e=this){t=N(this,t,e),J(t)?t===u||t==null||t===""?(this._$AH!==u&&this._$AR(),this._$AH=u):t!==this._$AH&&t!==O&&this._(t):t._$litType$!==void 0?this.$(t):t.nodeType!==void 0?this.T(t):ts(t)?this.k(t):this._(t)}O(t){return this._$AA.parentNode.insertBefore(t,this._$AB)}T(t){this._$AH!==t&&(this._$AR(),this._$AH=this.O(t))}_(t){this._$AH!==u&&J(this._$AH)?this._$AA.nextSibling.data=t:this.T(D.createTextNode(t)),this._$AH=t}$(t){let{values:e,_$litType$:s}=t,i=typeof s=="number"?this._$AC(t):(s.el===void 0&&(s.el=X.createElement(dt(s.h,s.h[0]),this.options)),s);if(this._$AH?._$AD===i)this._$AH.p(e);else{let r=new Re(i,this),o=r.u(this.options);r.p(e),this.T(o),this._$AH=r}}_$AC(t){let e=rt.get(t.strings);return e===void 0&&rt.set(t.strings,e=new X(t)),e}k(t){Ae(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,s,i=0;for(let r of t)i===e.length?e.push(s=new n(this.O(G()),this.O(G()),this,this.options)):s=e[i],s._$AI(r),i++;i<e.length&&(this._$AR(s&&s._$AB.nextSibling,i),e.length=i)}_$AR(t=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);t!==this._$AB;){let s=Ze(t).nextSibling;Ze(t).remove(),t=s}}setConnected(t){this._$AM===void 0&&(this._$Cv=t,this._$AP?.(t))}},j=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(t,e,s,i,r){this.type=1,this._$AH=u,this._$AN=void 0,this.element=t,this.name=e,this._$AM=i,this.options=r,s.length>2||s[0]!==""||s[1]!==""?(this._$AH=Array(s.length-1).fill(new String),this.strings=s):this._$AH=u}_$AI(t,e=this,s,i){let r=this.strings,o=!1;if(r===void 0)t=N(this,t,e,0),o=!J(t)||t!==this._$AH&&t!==O,o&&(this._$AH=t);else{let l=t,a,p;for(t=r[0],a=0;a<r.length-1;a++)p=N(this,l[s+a],e,a),p===O&&(p=this._$AH[a]),o||=!J(p)||p!==this._$AH[a],p===u?t=u:t!==u&&(t+=(p??"")+r[a+1]),this._$AH[a]=p}o&&!i&&this.j(t)}j(t){t===u?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,t??"")}},Ee=class extends j{constructor(){super(...arguments),this.type=3}j(t){this.element[this.name]=t===u?void 0:t}},Te=class extends j{constructor(){super(...arguments),this.type=4}j(t){this.element.toggleAttribute(this.name,!!t&&t!==u)}},Se=class extends j{constructor(t,e,s,i,r){super(t,e,s,i,r),this.type=5}_$AI(t,e=this){if((t=N(this,t,e,0)??u)===O)return;let s=this._$AH,i=t===u&&s!==u||t.capture!==s.capture||t.once!==s.once||t.passive!==s.passive,r=t!==u&&(s===u||i);i&&this.element.removeEventListener(this.name,this,s),r&&this.element.addEventListener(this.name,this,t),this._$AH=t}handleEvent(t){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,t):this._$AH.handleEvent(t)}},Ce=class{constructor(t,e,s){this.element=t,this.type=6,this._$AN=void 0,this._$AM=e,this.options=s}get _$AU(){return this._$AM._$AU}_$AI(t){N(this,t)}};var ns=Ie.litHtmlPolyfillSupport;ns?.(X,Y),(Ie.litHtmlVersions??=[]).push("3.3.3");var ct=(n,t,e)=>{let s=e?.renderBefore??t,i=s._$litPart$;if(i===void 0){let r=e?.renderBefore??null;s._$litPart$=i=new Y(t.insertBefore(G(),r),r,void 0,e??{})}return i._$AI(n),i};var Me=globalThis,A=class extends T{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let t=super.createRenderRoot();return this.renderOptions.renderBefore??=t.firstChild,t}update(t){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(t),this._$Do=ct(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return O}};A._$litElement$=!0,A.finalized=!0,Me.litElementHydrateSupport?.({LitElement:A});var is=Me.litElementPolyfillSupport;is?.({LitElement:A});(Me.litElementVersions??=[]).push("4.2.2");var rs={attribute:!0,type:String,converter:K,reflect:!1,hasChanged:le},os=(n=rs,t,e)=>{let{kind:s,metadata:i}=e,r=globalThis.litPropertyMetadata.get(i);if(r===void 0&&globalThis.litPropertyMetadata.set(i,r=new Map),s==="setter"&&((n=Object.create(n)).wrapped=!0),r.set(e.name,n),s==="accessor"){let{name:o}=e;return{set(l){let a=t.get.call(this);t.set.call(this,l),this.requestUpdate(o,a,n,!0,l)},init(l){return l!==void 0&&this.C(o,void 0,n,l),l}}}if(s==="setter"){let{name:o}=e;return function(l){let a=this[o];t.call(this,l),this.requestUpdate(o,a,n,!0,l)}}throw Error("Unsupported decorator location: "+s)};function B(n){return(t,e)=>typeof e=="object"?os(n,t,e):((s,i,r)=>{let o=i.hasOwnProperty(r);return i.constructor.createProperty(r,s),o?Object.getOwnPropertyDescriptor(i,r):void 0})(n,t,e)}function b(n){return B({...n,state:!0,attribute:!1})}var ut=E`
+<script>"use strict";(()=>{var fn=Object.defineProperty;var mn=Object.getOwnPropertyDescriptor;var v=(s,t,e,n)=>{for(var i=n>1?void 0:n?mn(t,e):t,r=s.length-1,o;r>=0;r--)(o=s[r])&&(i=(n?o(t,e,i):o(i))||i);return n&&i&&fn(t,e,i),i};var de=globalThis,ce=de.ShadowRoot&&(de.ShadyCSS===void 0||de.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,Se=Symbol(),it=new WeakMap,Q=class{constructor(t,e,n){if(this._$cssResult$=!0,n!==Se)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=t,this.t=e}get styleSheet(){let t=this.o,e=this.t;if(ce&&t===void 0){let n=e!==void 0&&e.length===1;n&&(t=it.get(e)),t===void 0&&((this.o=t=new CSSStyleSheet).replaceSync(this.cssText),n&&it.set(e,t))}return t}toString(){return this.cssText}},rt=s=>new Q(typeof s=="string"?s:s+"",void 0,Se),R=(s,...t)=>{let e=s.length===1?s[0]:t.reduce((n,i,r)=>n+(o=>{if(o._$cssResult$===!0)return o.cssText;if(typeof o=="number")return o;throw Error("Value passed to 'css' function must be a 'css' function result: "+o+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(i)+s[r+1],s[0]);return new Q(e,s,Se)},ot=(s,t)=>{if(ce)s.adoptedStyleSheets=t.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of t){let n=document.createElement("style"),i=de.litNonce;i!==void 0&&n.setAttribute("nonce",i),n.textContent=e.cssText,s.appendChild(n)}},Ie=ce?s=>s:s=>s instanceof CSSStyleSheet?(t=>{let e="";for(let n of t.cssRules)e+=n.cssText;return rt(e)})(s):s;var{is:vn,defineProperty:bn,getOwnPropertyDescriptor:yn,getOwnPropertyNames:xn,getOwnPropertySymbols:wn,getPrototypeOf:kn}=Object,ue=globalThis,at=ue.trustedTypes,_n=at?at.emptyScript:"",$n=ue.reactiveElementPolyfillSupport,G=(s,t)=>s,J={toAttribute(s,t){switch(t){case Boolean:s=s?_n:null;break;case Object:case Array:s=s==null?s:JSON.stringify(s)}return s},fromAttribute(s,t){let e=s;switch(t){case Boolean:e=s!==null;break;case Number:e=s===null?null:Number(s);break;case Object:case Array:try{e=JSON.parse(s)}catch{e=null}}return e}},pe=(s,t)=>!vn(s,t),lt={attribute:!0,type:String,converter:J,reflect:!1,useDefault:!1,hasChanged:pe};Symbol.metadata??=Symbol("metadata"),ue.litPropertyMetadata??=new WeakMap;var T=class extends HTMLElement{static addInitializer(t){this._$Ei(),(this.l??=[]).push(t)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(t,e=lt){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(t)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(t,e),!e.noAccessor){let n=Symbol(),i=this.getPropertyDescriptor(t,n,e);i!==void 0&&bn(this.prototype,t,i)}}static getPropertyDescriptor(t,e,n){let{get:i,set:r}=yn(this.prototype,t)??{get(){return this[e]},set(o){this[e]=o}};return{get:i,set(o){let a=i?.call(this);r?.call(this,o),this.requestUpdate(t,a,n)},configurable:!0,enumerable:!0}}static getPropertyOptions(t){return this.elementProperties.get(t)??lt}static _$Ei(){if(this.hasOwnProperty(G("elementProperties")))return;let t=kn(this);t.finalize(),t.l!==void 0&&(this.l=[...t.l]),this.elementProperties=new Map(t.elementProperties)}static finalize(){if(this.hasOwnProperty(G("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(G("properties"))){let e=this.properties,n=[...xn(e),...wn(e)];for(let i of n)this.createProperty(i,e[i])}let t=this[Symbol.metadata];if(t!==null){let e=litPropertyMetadata.get(t);if(e!==void 0)for(let[n,i]of e)this.elementProperties.set(n,i)}this._$Eh=new Map;for(let[e,n]of this.elementProperties){let i=this._$Eu(e,n);i!==void 0&&this._$Eh.set(i,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(t){let e=[];if(Array.isArray(t)){let n=new Set(t.flat(1/0).reverse());for(let i of n)e.unshift(Ie(i))}else t!==void 0&&e.push(Ie(t));return e}static _$Eu(t,e){let n=e.attribute;return n===!1?void 0:typeof n=="string"?n:typeof t=="string"?t.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(t=>this.enableUpdating=t),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(t=>t(this))}addController(t){(this._$EO??=new Set).add(t),this.renderRoot!==void 0&&this.isConnected&&t.hostConnected?.()}removeController(t){this._$EO?.delete(t)}_$E_(){let t=new Map,e=this.constructor.elementProperties;for(let n of e.keys())this.hasOwnProperty(n)&&(t.set(n,this[n]),delete this[n]);t.size>0&&(this._$Ep=t)}createRenderRoot(){let t=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return ot(t,this.constructor.elementStyles),t}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(t=>t.hostConnected?.())}enableUpdating(t){}disconnectedCallback(){this._$EO?.forEach(t=>t.hostDisconnected?.())}attributeChangedCallback(t,e,n){this._$AK(t,n)}_$ET(t,e){let n=this.constructor.elementProperties.get(t),i=this.constructor._$Eu(t,n);if(i!==void 0&&n.reflect===!0){let r=(n.converter?.toAttribute!==void 0?n.converter:J).toAttribute(e,n.type);this._$Em=t,r==null?this.removeAttribute(i):this.setAttribute(i,r),this._$Em=null}}_$AK(t,e){let n=this.constructor,i=n._$Eh.get(t);if(i!==void 0&&this._$Em!==i){let r=n.getPropertyOptions(i),o=typeof r.converter=="function"?{fromAttribute:r.converter}:r.converter?.fromAttribute!==void 0?r.converter:J;this._$Em=i;let a=o.fromAttribute(e,r.type);this[i]=a??this._$Ej?.get(i)??a,this._$Em=null}}requestUpdate(t,e,n,i=!1,r){if(t!==void 0){let o=this.constructor;if(i===!1&&(r=this[t]),n??=o.getPropertyOptions(t),!((n.hasChanged??pe)(r,e)||n.useDefault&&n.reflect&&r===this._$Ej?.get(t)&&!this.hasAttribute(o._$Eu(t,n))))return;this.C(t,e,n)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(t,e,{useDefault:n,reflect:i,wrapped:r},o){n&&!(this._$Ej??=new Map).has(t)&&(this._$Ej.set(t,o??e??this[t]),r!==!0||o!==void 0)||(this._$AL.has(t)||(this.hasUpdated||n||(e=void 0),this._$AL.set(t,e)),i===!0&&this._$Em!==t&&(this._$Eq??=new Set).add(t))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let t=this.scheduleUpdate();return t!=null&&await t,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[i,r]of this._$Ep)this[i]=r;this._$Ep=void 0}let n=this.constructor.elementProperties;if(n.size>0)for(let[i,r]of n){let{wrapped:o}=r,a=this[i];o!==!0||this._$AL.has(i)||a===void 0||this.C(i,void 0,r,a)}}let t=!1,e=this._$AL;try{t=this.shouldUpdate(e),t?(this.willUpdate(e),this._$EO?.forEach(n=>n.hostUpdate?.()),this.update(e)):this._$EM()}catch(n){throw t=!1,this._$EM(),n}t&&this._$AE(e)}willUpdate(t){}_$AE(t){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(t)),this.updated(t)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(t){return!0}update(t){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(t){}firstUpdated(t){}};T.elementStyles=[],T.shadowRootOptions={mode:"open"},T[G("elementProperties")]=new Map,T[G("finalized")]=new Map,$n?.({ReactiveElement:T}),(ue.reactiveElementVersions??=[]).push("2.1.2");var Be=globalThis,dt=s=>s,ge=Be.trustedTypes,ct=ge?ge.createPolicy("lit-html",{createHTML:s=>s}):void 0,mt="$lit$",A=`lit$${Math.random().toFixed(9).slice(2)}$`,vt="?"+A,Rn=`<${vt}>`,D=document,Z=()=>D.createComment(""),Y=s=>s===null||typeof s!="object"&&typeof s!="function",De=Array.isArray,En=s=>De(s)||typeof s?.[Symbol.iterator]=="function",Ce=`[ 	
+\f\r]`,X=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,ut=/-->/g,pt=/>/g,O=RegExp(`>|${Ce}(?:([^\\s"'>=/]+)(${Ce}*=${Ce}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),gt=/'/g,ht=/"/g,bt=/^(?:script|style|textarea|title)$/i,qe=s=>(t,...e)=>({_$litType$:s,strings:t,values:e}),d=qe(1),xs=qe(2),ws=qe(3),q=Symbol.for("lit-noChange"),h=Symbol.for("lit-nothing"),ft=new WeakMap,B=D.createTreeWalker(D,129);function yt(s,t){if(!De(s)||!s.hasOwnProperty("raw"))throw Error("invalid template strings array");return ct!==void 0?ct.createHTML(t):t}var Tn=(s,t)=>{let e=s.length-1,n=[],i,r=t===2?"<svg>":t===3?"<math>":"",o=X;for(let a=0;a<e;a++){let l=s[a],u,p,c=-1,g=0;for(;g<l.length&&(o.lastIndex=g,p=o.exec(l),p!==null);)g=o.lastIndex,o===X?p[1]==="!--"?o=ut:p[1]!==void 0?o=pt:p[2]!==void 0?(bt.test(p[2])&&(i=RegExp("</"+p[2],"g")),o=O):p[3]!==void 0&&(o=O):o===O?p[0]===">"?(o=i??X,c=-1):p[1]===void 0?c=-2:(c=o.lastIndex-p[2].length,u=p[1],o=p[3]===void 0?O:p[3]==='"'?ht:gt):o===ht||o===gt?o=O:o===ut||o===pt?o=X:(o=O,i=void 0);let f=o===O&&s[a+1].startsWith("/>")?" ":"";r+=o===X?l+Rn:c>=0?(n.push(u),l.slice(0,c)+mt+l.slice(c)+A+f):l+A+(c===-2?a:f)}return[yt(s,r+(s[e]||"<?>")+(t===2?"</svg>":t===3?"</math>":"")),n]},ee=class s{constructor({strings:t,_$litType$:e},n){let i;this.parts=[];let r=0,o=0,a=t.length-1,l=this.parts,[u,p]=Tn(t,e);if(this.el=s.createElement(u,n),B.currentNode=this.el.content,e===2||e===3){let c=this.el.content.firstChild;c.replaceWith(...c.childNodes)}for(;(i=B.nextNode())!==null&&l.length<a;){if(i.nodeType===1){if(i.hasAttributes())for(let c of i.getAttributeNames())if(c.endsWith(mt)){let g=p[o++],f=i.getAttribute(c).split(A),y=/([.?@])?(.*)/.exec(g);l.push({type:1,index:r,name:y[2],strings:f,ctor:y[1]==="."?Pe:y[1]==="?"?Me:y[1]==="@"?Le:W}),i.removeAttribute(c)}else c.startsWith(A)&&(l.push({type:6,index:r}),i.removeAttribute(c));if(bt.test(i.tagName)){let c=i.textContent.split(A),g=c.length-1;if(g>0){i.textContent=ge?ge.emptyScript:"";for(let f=0;f<g;f++)i.append(c[f],Z()),B.nextNode(),l.push({type:2,index:++r});i.append(c[g],Z())}}}else if(i.nodeType===8)if(i.data===vt)l.push({type:2,index:r});else{let c=-1;for(;(c=i.data.indexOf(A,c+1))!==-1;)l.push({type:7,index:r}),c+=A.length-1}r++}}static createElement(t,e){let n=D.createElement("template");return n.innerHTML=t,n}};function U(s,t,e=s,n){if(t===q)return t;let i=n!==void 0?e._$Co?.[n]:e._$Cl,r=Y(t)?void 0:t._$litDirective$;return i?.constructor!==r&&(i?._$AO?.(!1),r===void 0?i=void 0:(i=new r(s),i._$AT(s,e,n)),n!==void 0?(e._$Co??=[])[n]=i:e._$Cl=i),i!==void 0&&(t=U(s,i._$AS(s,t.values),i,n)),t}var Ae=class{constructor(t,e){this._$AV=[],this._$AN=void 0,this._$AD=t,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(t){let{el:{content:e},parts:n}=this._$AD,i=(t?.creationScope??D).importNode(e,!0);B.currentNode=i;let r=B.nextNode(),o=0,a=0,l=n[0];for(;l!==void 0;){if(o===l.index){let u;l.type===2?u=new te(r,r.nextSibling,this,t):l.type===1?u=new l.ctor(r,l.name,l.strings,this,t):l.type===6&&(u=new Oe(r,this,t)),this._$AV.push(u),l=n[++a]}o!==l?.index&&(r=B.nextNode(),o++)}return B.currentNode=D,i}p(t){let e=0;for(let n of this._$AV)n!==void 0&&(n.strings!==void 0?(n._$AI(t,n,e),e+=n.strings.length-2):n._$AI(t[e])),e++}},te=class s{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(t,e,n,i){this.type=2,this._$AH=h,this._$AN=void 0,this._$AA=t,this._$AB=e,this._$AM=n,this.options=i,this._$Cv=i?.isConnected??!0}get parentNode(){let t=this._$AA.parentNode,e=this._$AM;return e!==void 0&&t?.nodeType===11&&(t=e.parentNode),t}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(t,e=this){t=U(this,t,e),Y(t)?t===h||t==null||t===""?(this._$AH!==h&&this._$AR(),this._$AH=h):t!==this._$AH&&t!==q&&this._(t):t._$litType$!==void 0?this.$(t):t.nodeType!==void 0?this.T(t):En(t)?this.k(t):this._(t)}O(t){return this._$AA.parentNode.insertBefore(t,this._$AB)}T(t){this._$AH!==t&&(this._$AR(),this._$AH=this.O(t))}_(t){this._$AH!==h&&Y(this._$AH)?this._$AA.nextSibling.data=t:this.T(D.createTextNode(t)),this._$AH=t}$(t){let{values:e,_$litType$:n}=t,i=typeof n=="number"?this._$AC(t):(n.el===void 0&&(n.el=ee.createElement(yt(n.h,n.h[0]),this.options)),n);if(this._$AH?._$AD===i)this._$AH.p(e);else{let r=new Ae(i,this),o=r.u(this.options);r.p(e),this.T(o),this._$AH=r}}_$AC(t){let e=ft.get(t.strings);return e===void 0&&ft.set(t.strings,e=new ee(t)),e}k(t){De(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,n,i=0;for(let r of t)i===e.length?e.push(n=new s(this.O(Z()),this.O(Z()),this,this.options)):n=e[i],n._$AI(r),i++;i<e.length&&(this._$AR(n&&n._$AB.nextSibling,i),e.length=i)}_$AR(t=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);t!==this._$AB;){let n=dt(t).nextSibling;dt(t).remove(),t=n}}setConnected(t){this._$AM===void 0&&(this._$Cv=t,this._$AP?.(t))}},W=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(t,e,n,i,r){this.type=1,this._$AH=h,this._$AN=void 0,this.element=t,this.name=e,this._$AM=i,this.options=r,n.length>2||n[0]!==""||n[1]!==""?(this._$AH=Array(n.length-1).fill(new String),this.strings=n):this._$AH=h}_$AI(t,e=this,n,i){let r=this.strings,o=!1;if(r===void 0)t=U(this,t,e,0),o=!Y(t)||t!==this._$AH&&t!==q,o&&(this._$AH=t);else{let a=t,l,u;for(t=r[0],l=0;l<r.length-1;l++)u=U(this,a[n+l],e,l),u===q&&(u=this._$AH[l]),o||=!Y(u)||u!==this._$AH[l],u===h?t=h:t!==h&&(t+=(u??"")+r[l+1]),this._$AH[l]=u}o&&!i&&this.j(t)}j(t){t===h?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,t??"")}},Pe=class extends W{constructor(){super(...arguments),this.type=3}j(t){this.element[this.name]=t===h?void 0:t}},Me=class extends W{constructor(){super(...arguments),this.type=4}j(t){this.element.toggleAttribute(this.name,!!t&&t!==h)}},Le=class extends W{constructor(t,e,n,i,r){super(t,e,n,i,r),this.type=5}_$AI(t,e=this){if((t=U(this,t,e,0)??h)===q)return;let n=this._$AH,i=t===h&&n!==h||t.capture!==n.capture||t.once!==n.once||t.passive!==n.passive,r=t!==h&&(n===h||i);i&&this.element.removeEventListener(this.name,this,n),r&&this.element.addEventListener(this.name,this,t),this._$AH=t}handleEvent(t){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,t):this._$AH.handleEvent(t)}},Oe=class{constructor(t,e,n){this.element=t,this.type=6,this._$AN=void 0,this._$AM=e,this.options=n}get _$AU(){return this._$AM._$AU}_$AI(t){U(this,t)}};var Sn=Be.litHtmlPolyfillSupport;Sn?.(ee,te),(Be.litHtmlVersions??=[]).push("3.3.3");var xt=(s,t,e)=>{let n=e?.renderBefore??t,i=n._$litPart$;if(i===void 0){let r=e?.renderBefore??null;n._$litPart$=i=new te(t.insertBefore(Z(),r),r,void 0,e??{})}return i._$AI(s),i};var Fe=globalThis,P=class extends T{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let t=super.createRenderRoot();return this.renderOptions.renderBefore??=t.firstChild,t}update(t){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(t),this._$Do=xt(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return q}};P._$litElement$=!0,P.finalized=!0,Fe.litElementHydrateSupport?.({LitElement:P});var In=Fe.litElementPolyfillSupport;In?.({LitElement:P});(Fe.litElementVersions??=[]).push("4.2.2");var Cn={attribute:!0,type:String,converter:J,reflect:!1,hasChanged:pe},An=(s=Cn,t,e)=>{let{kind:n,metadata:i}=e,r=globalThis.litPropertyMetadata.get(i);if(r===void 0&&globalThis.litPropertyMetadata.set(i,r=new Map),n==="setter"&&((s=Object.create(s)).wrapped=!0),r.set(e.name,s),n==="accessor"){let{name:o}=e;return{set(a){let l=t.get.call(this);t.set.call(this,a),this.requestUpdate(o,l,s,!0,a)},init(a){return a!==void 0&&this.C(o,void 0,s,a),a}}}if(n==="setter"){let{name:o}=e;return function(a){let l=this[o];t.call(this,a),this.requestUpdate(o,l,s,!0,a)}}throw Error("Unsupported decorator location: "+n)};function F(s){return(t,e)=>typeof e=="object"?An(s,t,e):((n,i,r)=>{let o=i.hasOwnProperty(r);return i.constructor.createProperty(r,n),o?Object.getOwnPropertyDescriptor(i,r):void 0})(s,t,e)}function b(s){return F({...s,state:!0,attribute:!1})}var wt=R`
   :host {
     --escurel-skill: var(--vscode-charts-purple, #6D28D9);
     --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
@@ -188,7 +188,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
       forced-color-adjust: auto;
     }
   }
-`,En=E`
+`,li=R`
   .split {
     position: relative;
     display: inline-flex;
@@ -262,7 +262,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
     font-size: 0.85em;
     color: var(--escurel-muted);
   }
-`,Tn=E`
+`,di=R`
   escurel-field {
     display: contents;
   }
@@ -307,8 +307,8 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
   textarea:disabled {
     opacity: 0.8;
   }
-`;var Z=class extends Error{constructor(t,e){super(t),this.name="EscurelRpcError",this.code=e}};function pt(n){return n!==null&&typeof n=="object"?n:void 0}function ee(n,t="The request failed."){if(n instanceof Z)return n;if(typeof n=="string")return new Z(n||t);let e=pt(n),s=[pt(e?.data)?.code,e?.code].find(r=>typeof r=="string"&&r!==""),i=typeof e?.message=="string"&&e.message?e.message:t;return new Z(i,s)}function gt(n){return n instanceof Error?n.message:String(n)}function as(n){if(!(n.label_skill!=="escurel:run-control-result"||!n.body))try{let t=JSON.parse(n.body);if(!t||typeof t!="object")return;let e=t;if(typeof e.action!="string"||typeof e.outcome!="string")return;let s=n.provenance?.control;return{action:e.action,outcome:e.outcome,runId:typeof e.run_id=="string"?e.run_id:null,detail:typeof e.detail=="string"?e.detail:null,newRunId:typeof e.new_run_id=="string"?e.new_run_id:void 0,requestEventId:typeof s?.request_event_id=="string"?s.request_event_id:void 0}}catch{return}}function ls(n,t){for(let e of n){let s=as(e);if(s?.action===t.action&&s.requestEventId===t.eventId&&(!t.runId||s.runId===t.runId))return s}}async function ht(n,t,e=5){let s;for(let i=0;i<e;i+=1){let{events:r,next_cursor:o,has_more:l}=await n(s),a=ls(r,t);if(a)return a;if(!l||!o)return;s=o}}async function ft(n){let t=n.now()+n.timeoutMs,e=!1;for(;!n.cancelled()&&n.now()<t;){try{let s=await n.find();if(e=!1,s!==void 0)return{kind:"result",result:s}}catch{e=!0}if(n.cancelled())break;await n.sleep(n.intervalMs)}return n.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:e}}function ds(n,t){return t&&(n===9||n===10)?!1:n<=31||n>=127&&n<=159||n>=8203&&n<=8207||n>=8234&&n<=8238||n>=8288&&n<=8292||n>=8294&&n<=8297||n===65279}function mt(n,t){let e="";for(let s of n)ds(s.codePointAt(0),t)||(e+=s);return e}function ue(n,t=400){n.length>t*8&&(n=n.slice(0,t*8));let e=mt(n.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),s=[...e];return s.length<=t?e:`${s.slice(0,t-1).join("")}\u2026`}function pe(n,t=4e3){n.length>t*4&&(n=n.slice(0,t*4));let e=[...mt(n.replace(/\r\n?/g,`
-`),!0)];return e.length<=t?e.join(""):e.slice(0,t).join("")}function te(n){return n.split("/").pop().replace(/\.md$/,"")}function S(n,t){let e=te(n);if(t)return ue(e.startsWith(`${t}__`)?e.slice(t.length+2):e,160);let s=e.indexOf("__");return ue(s>=0?e.slice(s+2):e,160)}var cs=8192;function vt(n){if(!n.trim())return"Write a message first.";if(new TextEncoder().encode(n).length>cs)return"The message is too long: at most 8 KiB."}var us="escurel:run-control",ps="escurel:run-control-result";function z(n){let t=n.filter(r=>r.status==="online"),e=new Map,s=0,i=0;for(let r of t){s+=r.live_runs??0,i+=r.max_concurrent??0;for(let o of r.harnesses??[]){if(o.available===!1)continue;let l=o.name.trim().toLowerCase();if(!l)continue;let a=e.get(l);a?a.supports_inject!==!0&&o.supports_inject===!0&&e.set(l,o):e.set(l,o)}}return{onlineCount:t.length,onlineRunners:t,harnesses:[...e.values()],liveRuns:s,maxConcurrent:i}}function bt(n){let t=n.skill.trim();if(!t)throw new Error("A skill name is required to trigger a run.");let e=n.pageId?.trim(),s=n.harness?.trim(),i=n.title?.trim()||(e?S(e):"Started from the workbench"),r=n.body?.trim()||"Started from the workbench.";return{label_skill:t,...e?{instance_page_id:e}:{},source:"workbench",mime:"text/plain",title:i,body:r,provenance:{manual:{mode:n.mode,...s?{harness:s}:{}}}}}function gs(n){let t={action:n.action};if(n.action==="cancel"||n.action==="retry"||n.action==="inject"){let s=n.runId.trim();if(!s)throw new Error(`${n.action} needs the run (a run id)`);t.run_id=s}if(n.action==="inject"){let s=vt(n.text);if(s)throw new Error(`inject needs a message: ${s}`);t.text=n.text}else if(n.action==="requeue"){let s=n.eventId.trim();if(!s)throw new Error("requeue needs the dead-lettered event (an event id)");t.event_id=s}let e=n.reason?.trim();return e&&(t.reason=e),{label_skill:us,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(t)}}async function yt(n,t,e={}){if(!n.captureEvent||!n.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let s;try{s=(await n.captureEvent(gs(t))).event_id}catch(r){return{kind:"refused",message:r instanceof Error?r.message:String(r)}}let i="runId"in t?t.runId:void 0;return ft({find:()=>ht(r=>n.listEvents({label_skill:ps,newest_first:!0,include_system:!0,limit:50,...r?{cursor:r}:{}}),{eventId:s,action:t.action,...i?{runId:i}:{}}),now:e.now??Date.now,sleep:e.sleep??(r=>new Promise(o=>setTimeout(o,r))),timeoutMs:e.timeoutMs??3e4,intervalMs:e.intervalMs??500,cancelled:e.cancelled??(()=>!1)})}var xt="escurel-agent";function wt(n,t){let e=new Set(t),s=n.is_admin===!0||n.role==="admin",i=r=>e.has(r);return{isAdmin:s,subject:n.subject,...typeof n.tenant=="string"?{tenant:n.tenant}:{},...typeof n.workspace=="string"?{workspace:n.workspace}:{},...typeof n.service=="string"?{service:n.service}:{},availableTools:[...e].sort((r,o)=>r.localeCompare(o)),hasRuns:i("list_events")||i("list_lineage")||i("get_run_tool_calls"),hasChat:i("list_messages")&&i("append_message"),hasAgents:i("list_instances")&&(i("usage_report")||i("list_runtimes")||i("list_events")),hasRuntimes:i("list_runtimes"),hasBackends:s&&(i("list_credentials")||i("list_endpoints")||i("validate_bindings")||i("list_packs")),hasWebhooks:s&&i("admin_webhook_deliveries"),hasInbox:i("list_inbox"),hasCaptureEvent:i("capture_event"),hasAssignEvent:i("assign_event"),hasDismissEvent:i("dismiss_event"),hasRunControl:i("capture_event")&&i("list_events")}}function Le(n){return Array.isArray(n)?n.flatMap(t=>typeof t=="string"?[{name:t}]:t&&typeof t=="object"&&typeof t.name=="string"?[t]:[]):n&&typeof n=="object"&&Array.isArray(n.tools)?Le(n.tools):[]}function De(n){if(n&&typeof n=="object"){let t=n;if(t.isError){let s=(Array.isArray(t.content)?t.content:[]).find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string"),i=t.structuredContent;throw ee({message:s?.text,code:i?.code},"MCP tool call failed")}if("structuredContent"in t&&t.structuredContent!==void 0)return t.structuredContent;if(Array.isArray(t.content)){let e=t.content.find(s=>typeof s=="object"&&s!==null&&"text"in s&&typeof s.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return n}function _t(n,t){let e={q:n};return t&&(t.k!==void 0&&(e.k=t.k),t.granularity!==void 0&&(e.granularity=t.granularity),t.page_kind!==void 0&&(e.page_kind=t.page_kind),t.skill!==void 0&&t.skill!==""&&(e.skill=t.skill),t.filter!==void 0&&(e.filter=t.filter)),e}function kt(n,t,e){let s={skill_id:n};if(t&&(s.cursor=t),e){let i=Object.entries(e);i[0]&&(s.frontmatter_key=i[0][0],s.frontmatter_value=i[0][1])}return s}function $t(n="both"){return n==="inbound"||n==="in"?"in":n==="outbound"||n==="out"?"out":"both"}function Rt(n,t){if(t&&typeof t=="object"){let e=t;if(Array.isArray(e.edges)){let r=[],o=[];for(let l of e.edges){if(!l||typeof l!="object")continue;let a=typeof l.src_page=="string"?l.src_page:void 0,p=typeof l.dst_page=="string"?l.dst_page:void 0,f=typeof l.link_skill=="string"?l.link_skill:void 0;p===n&&a&&a!==n?r.push({page_id:a,skill:f,direction:"inbound",link_type:"wikilink"}):a===n&&p?o.push({page_id:p,skill:f,direction:"outbound",link_type:"wikilink"}):a&&a!==n?r.push({page_id:a,skill:f,direction:"inbound",link_type:"wikilink"}):p&&p!==n&&o.push({page_id:p,skill:f,direction:"outbound",link_type:"wikilink"})}return{page_id:n,inbound:r,outbound:o}}let s=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],i=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:n,inbound:s,outbound:i}}return{page_id:n,inbound:[],outbound:[]}}var hs=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function F(n){if(typeof n!="string")return;let t=hs.exec(n.trim());if(!t)return;let[,e,s,i,r]=t,o=(i??"").slice(0,3).padEnd(3,"0"),l=new Date(`${e}T${s}.${o}${r??"Z"}`);return Number.isNaN(l.getTime())?void 0:l}var se=n=>String(n).padStart(2,"0");function fs(n){let t=F(n);return t?`${se(t.getUTCHours())}:${se(t.getUTCMinutes())}:${se(t.getUTCSeconds())}`:""}function ge(n){let t=F(n);return t?`${t.toISOString().slice(0,10)} ${fs(n)} UTC`:""}var ms=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];function Oe(n){let t=F(n);return t?`${ms[t.getUTCMonth()]??""} ${t.getUTCDate()}, ${se(t.getUTCHours())}:${se(t.getUTCMinutes())}`:""}function Et(n,t){let e=F(n),s=F(t);return!e||!s?"":vs(s.getTime()-e.getTime())}function vs(n,t={}){let e=Math.max(0,Math.round(n));if(e<1e3)return`${e} ms`;if(t.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let s=Math.round(e/1e3);if(s<60)return`${s} s`;let i=s%60;return i?`${Math.floor(s/60)} min ${i} s`:`${Math.floor(s/60)} min`}function Tt(n){try{let t=JSON.parse(n.body??"{}");return t!==null&&typeof t=="object"&&!Array.isArray(t)?t:{}}catch{return{}}}function St(n){switch(n){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return n.replaceAll("_"," ")}}var Ct=600;function R(n){return typeof n=="string"?pe(n,Ct).trim():""}function Be(n){let t=(n.body??"").trim();if(n.label_skill!=="escurel:run")return t==="{}"||t==="[]"||t==="null"?"":pe(t,Ct);let e=Tt(n);switch(n.title){case"run-started":return"Run started.";case"run-attempt":{let s=R(e.outcome)||"ended",i=Et(e.started_at,e.ended_at),r=R(e.error);return`Attempt ${typeof e.attempt=="number"?e.attempt:"?"} ${s}${i?` after ${i}`:""}${r?`: ${r}`:"."}`}case"run-finished":{let s=R(e.status),i=R(e.summary)||R(e.reason)||R(e.error);return[`Run ${s?St(s):"finished"}.`,i].filter(Boolean).join(" ")}case"run-progress":{let s=Array.isArray(e.plan)?e.plan:[],i=s.filter(r=>r?.status==="completed").length;return s.length?`Progress: ${i} of ${s.length} steps done.`:"The agent reported progress."}case"run-inject":return R(e.text)?`Message to the agent: ${R(e.text)}`:"A message was sent to the agent.";default:return R(e.summary)||R(e.reason)}}function Fe(n){let t=(n.body??"").trim();return t.startsWith("{")&&t!=="{}"}function qe(n){if(!n)return"";try{return JSON.stringify(JSON.parse(n),null,2)}catch{return n}}var It=E`
+`;var ne=class extends Error{constructor(t,e){super(t),this.name="EscurelRpcError",this.code=e}};function kt(s){return s!==null&&typeof s=="object"?s:void 0}function se(s,t="The request failed."){if(s instanceof ne)return s;if(typeof s=="string")return new ne(s||t);let e=kt(s),n=[kt(e?.data)?.code,e?.code].find(r=>typeof r=="string"&&r!==""),i=typeof e?.message=="string"&&e.message?e.message:t;return new ne(i,n)}function _t(s){return s instanceof Error?s.message:String(s)}function Pn(s){if(!(s.label_skill!=="escurel:run-control-result"||!s.body))try{let t=JSON.parse(s.body);if(!t||typeof t!="object")return;let e=t;if(typeof e.action!="string"||typeof e.outcome!="string")return;let n=s.provenance?.control;return{action:e.action,outcome:e.outcome,runId:typeof e.run_id=="string"?e.run_id:null,detail:typeof e.detail=="string"?e.detail:null,newRunId:typeof e.new_run_id=="string"?e.new_run_id:void 0,requestEventId:typeof n?.request_event_id=="string"?n.request_event_id:void 0}}catch{return}}function Mn(s,t){for(let e of s){let n=Pn(e);if(n?.action===t.action&&n.requestEventId===t.eventId&&(!t.runId||n.runId===t.runId))return n}}async function $t(s,t,e=5){let n;for(let i=0;i<e;i+=1){let{events:r,next_cursor:o,has_more:a}=await s(n),l=Mn(r,t);if(l)return l;if(!a||!o)return;n=o}}async function Rt(s){let t=s.now()+s.timeoutMs,e=!1;for(;!s.cancelled()&&s.now()<t;){try{let n=await s.find();if(e=!1,n!==void 0)return{kind:"result",result:n}}catch{e=!0}if(s.cancelled())break;await s.sleep(s.intervalMs)}return s.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:e}}function Ln(s,t){return t&&(s===9||s===10)?!1:s<=31||s>=127&&s<=159||s>=8203&&s<=8207||s>=8234&&s<=8238||s>=8288&&s<=8292||s>=8294&&s<=8297||s===65279}function Et(s,t){let e="";for(let n of s)Ln(n.codePointAt(0),t)||(e+=n);return e}function fe(s,t=400){s.length>t*8&&(s=s.slice(0,t*8));let e=Et(s.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),n=[...e];return n.length<=t?e:`${n.slice(0,t-1).join("")}\u2026`}function me(s,t=4e3){s.length>t*4&&(s=s.slice(0,t*4));let e=[...Et(s.replace(/\r\n?/g,`
+`),!0)];return e.length<=t?e.join(""):e.slice(0,t).join("")}function ie(s){return s.split("/").pop().replace(/\.md$/,"")}function S(s,t){let e=ie(s);if(t)return fe(e.startsWith(`${t}__`)?e.slice(t.length+2):e,160);let n=e.indexOf("__");return fe(n>=0?e.slice(n+2):e,160)}var On=8192;function Tt(s){if(!s.trim())return"Write a message first.";if(new TextEncoder().encode(s).length>On)return"The message is too long: at most 8 KiB."}var Bn="escurel:run-control",Dn="escurel:run-control-result";function V(s){let t=s.filter(r=>r.status==="online"),e=new Map,n=0,i=0;for(let r of t){n+=r.live_runs??0,i+=r.max_concurrent??0;for(let o of r.harnesses??[]){if(o.available===!1)continue;let a=o.name.trim().toLowerCase();if(!a)continue;let l=e.get(a);l?l.supports_inject!==!0&&o.supports_inject===!0&&e.set(a,o):e.set(a,o)}}return{onlineCount:t.length,onlineRunners:t,harnesses:[...e.values()],liveRuns:n,maxConcurrent:i}}function St(s){let t=s.skill.trim();if(!t)throw new Error("A skill name is required to trigger a run.");let e=s.pageId?.trim(),n=s.harness?.trim(),i=s.title?.trim()||(e?S(e):"Started from the workbench"),r=s.body?.trim()||"Started from the workbench.";return{label_skill:t,...e?{instance_page_id:e}:{},source:"workbench",mime:"text/plain",title:i,body:r,provenance:{manual:{mode:s.mode,...n?{harness:n}:{}}}}}function qn(s){let t={action:s.action};if(s.action==="cancel"||s.action==="retry"||s.action==="inject"){let n=s.runId.trim();if(!n)throw new Error(`${s.action} needs the run (a run id)`);t.run_id=n}if(s.action==="inject"){let n=Tt(s.text);if(n)throw new Error(`inject needs a message: ${n}`);t.text=s.text}else if(s.action==="requeue"){let n=s.eventId.trim();if(!n)throw new Error("requeue needs the dead-lettered event (an event id)");t.event_id=n}let e=s.reason?.trim();return e&&(t.reason=e),{label_skill:Bn,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(t)}}async function It(s,t,e={}){if(!s.captureEvent||!s.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let n;try{n=(await s.captureEvent(qn(t))).event_id}catch(r){return{kind:"refused",message:r instanceof Error?r.message:String(r)}}let i="runId"in t?t.runId:void 0;return Rt({find:()=>$t(r=>s.listEvents({label_skill:Dn,newest_first:!0,include_system:!0,limit:50,...r?{cursor:r}:{}}),{eventId:n,action:t.action,...i?{runId:i}:{}}),now:e.now??Date.now,sleep:e.sleep??(r=>new Promise(o=>setTimeout(o,r))),timeoutMs:e.timeoutMs??3e4,intervalMs:e.intervalMs??500,cancelled:e.cancelled??(()=>!1)})}var Ct="escurel-agent";function At(s,t){let e=new Set(t),n=s.is_admin===!0||s.role==="admin",i=r=>e.has(r);return{isAdmin:n,subject:s.subject,...typeof s.tenant=="string"?{tenant:s.tenant}:{},...typeof s.workspace=="string"?{workspace:s.workspace}:{},...typeof s.service=="string"?{service:s.service}:{},availableTools:[...e].sort((r,o)=>r.localeCompare(o)),hasRuns:i("list_events")||i("list_lineage")||i("get_run_tool_calls"),hasChat:i("list_messages")&&i("append_message"),hasAgents:i("list_instances")&&(i("usage_report")||i("list_runtimes")||i("list_events")),hasRuntimes:i("list_runtimes"),hasBackends:n&&(i("list_credentials")||i("list_endpoints")||i("validate_bindings")||i("list_packs")),hasWebhooks:n&&i("admin_webhook_deliveries"),hasInbox:i("list_inbox"),hasCaptureEvent:i("capture_event"),hasAssignEvent:i("assign_event"),hasDismissEvent:i("dismiss_event"),hasRunControl:i("capture_event")&&i("list_events")}}function ze(s){return Array.isArray(s)?s.flatMap(t=>typeof t=="string"?[{name:t}]:t&&typeof t=="object"&&typeof t.name=="string"?[t]:[]):s&&typeof s=="object"&&Array.isArray(s.tools)?ze(s.tools):[]}function He(s){if(s&&typeof s=="object"){let t=s;if(t.isError){let n=(Array.isArray(t.content)?t.content:[]).find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string"),i=t.structuredContent;throw se({message:n?.text,code:i?.code},"MCP tool call failed")}if("structuredContent"in t&&t.structuredContent!==void 0)return t.structuredContent;if(Array.isArray(t.content)){let e=t.content.find(n=>typeof n=="object"&&n!==null&&"text"in n&&typeof n.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return s}function Pt(s,t){let e={q:s};return t&&(t.k!==void 0&&(e.k=t.k),t.granularity!==void 0&&(e.granularity=t.granularity),t.page_kind!==void 0&&(e.page_kind=t.page_kind),t.skill!==void 0&&t.skill!==""&&(e.skill=t.skill),t.filter!==void 0&&(e.filter=t.filter)),e}function Mt(s,t,e){let n={skill_id:s};if(t&&(n.cursor=t),e){let i=Object.entries(e);i[0]&&(n.frontmatter_key=i[0][0],n.frontmatter_value=i[0][1])}return n}function Lt(s="both"){return s==="inbound"||s==="in"?"in":s==="outbound"||s==="out"?"out":"both"}function Ot(s,t){if(t&&typeof t=="object"){let e=t;if(Array.isArray(e.edges)){let r=[],o=[];for(let a of e.edges){if(!a||typeof a!="object")continue;let l=typeof a.src_page=="string"?a.src_page:void 0,u=typeof a.dst_page=="string"?a.dst_page:void 0,p=typeof a.link_skill=="string"?a.link_skill:void 0;u===s&&l&&l!==s?r.push({page_id:l,skill:p,direction:"inbound",link_type:"wikilink"}):l===s&&u?o.push({page_id:u,skill:p,direction:"outbound",link_type:"wikilink"}):l&&l!==s?r.push({page_id:l,skill:p,direction:"inbound",link_type:"wikilink"}):u&&u!==s&&o.push({page_id:u,skill:p,direction:"outbound",link_type:"wikilink"})}return{page_id:s,inbound:r,outbound:o}}let n=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],i=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:s,inbound:n,outbound:i}}return{page_id:s,inbound:[],outbound:[]}}var Fn=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function z(s){if(typeof s!="string")return;let t=Fn.exec(s.trim());if(!t)return;let[,e,n,i,r]=t,o=(i??"").slice(0,3).padEnd(3,"0"),a=new Date(`${e}T${n}.${o}${r??"Z"}`);return Number.isNaN(a.getTime())?void 0:a}var re=s=>String(s).padStart(2,"0");function zn(s){let t=z(s);return t?`${re(t.getUTCHours())}:${re(t.getUTCMinutes())}:${re(t.getUTCSeconds())}`:""}function ve(s){let t=z(s);return t?`${t.toISOString().slice(0,10)} ${zn(s)} UTC`:""}var Hn=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];function je(s){let t=z(s);return t?`${Hn[t.getUTCMonth()]??""} ${t.getUTCDate()}, ${re(t.getUTCHours())}:${re(t.getUTCMinutes())}`:""}function Bt(s,t){let e=z(s),n=z(t);return!e||!n?"":jn(n.getTime()-e.getTime())}function jn(s,t={}){let e=Math.max(0,Math.round(s));if(e<1e3)return`${e} ms`;if(t.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let n=Math.round(e/1e3);if(n<60)return`${n} s`;let i=n%60;return i?`${Math.floor(n/60)} min ${i} s`:`${Math.floor(n/60)} min`}function Dt(s){try{let t=JSON.parse(s.body??"{}");return t!==null&&typeof t=="object"&&!Array.isArray(t)?t:{}}catch{return{}}}function qt(s){switch(s){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return s.replaceAll("_"," ")}}var Ft=600;function E(s){return typeof s=="string"?me(s,Ft).trim():""}function Ne(s){let t=(s.body??"").trim();if(s.label_skill!=="escurel:run")return t==="{}"||t==="[]"||t==="null"?"":me(t,Ft);let e=Dt(s);switch(s.title){case"run-started":return"Run started.";case"run-attempt":{let n=E(e.outcome)||"ended",i=Bt(e.started_at,e.ended_at),r=E(e.error);return`Attempt ${typeof e.attempt=="number"?e.attempt:"?"} ${n}${i?` after ${i}`:""}${r?`: ${r}`:"."}`}case"run-finished":{let n=E(e.status),i=E(e.summary)||E(e.reason)||E(e.error);return[`Run ${n?qt(n):"finished"}.`,i].filter(Boolean).join(" ")}case"run-progress":{let n=Array.isArray(e.plan)?e.plan:[],i=n.filter(r=>r?.status==="completed").length;return n.length?`Progress: ${i} of ${n.length} steps done.`:"The agent reported progress."}case"run-inject":return E(e.text)?`Message to the agent: ${E(e.text)}`:"A message was sent to the agent.";default:return E(e.summary)||E(e.reason)}}function Ue(s){let t=(s.body??"").trim();return t.startsWith("{")&&t!=="{}"}function We(s){if(!s)return"";try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}var zt=R`
   .confirm {
     flex-basis: 100%;
     display: flex;
@@ -328,18 +328,284 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
     background: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
   }
-`;function At(n,t,e,s){let i=!!s?.busy;return d`<div class="confirm" role="alertdialog" aria-label=${n.message}>
-    <strong>${n.message}</strong>
+`;function Ht(s,t,e,n){let i=!!n?.busy;return d`<div class="confirm" role="alertdialog" aria-label=${s.message}>
+    <strong>${s.message}</strong>
     <button class="danger confirm-yes" ?disabled=${i} @click=${t}>
-      ${i?d`<span class="escurel-spinner" aria-hidden="true"></span>${s?.busyLabel??n.button}`:n.button}
+      ${i?d`<span class="escurel-spinner" aria-hidden="true"></span>${n?.busyLabel??s.button}`:s.button}
     </button>
     <button class="confirm-no" ?disabled=${i} @click=${e}>Keep it</button>
-    <span class="detail">${n.detail}</span>
-  </div>`}var bs=["summary","message","text","body","description","title","reason"];function fe(n){return n.replace(/```[\s\S]*?```/g," ").replace(/^\s*---\s*[\s\S]*?\s*---\s*/," ").replace(/---\s*(?:title|name|id|skill|kind)\s*:[\s\S]*?---\s*/gi," ").replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g,"$1").replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g,(t,e)=>String(e).replace(/[_-]+/g," ").trim()).replace(/`([^`]*)`/g,"$1").replace(/^\s*#{1,6}\s+/gm,"").replace(/[*_~>|]+/g," ").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/\s+/g," ").trim()}function Ne(n){let t=(n.body??"").trim();if(!t)return"";if(n.mime==="application/json"||t.startsWith("{")||t.startsWith("["))try{let s=JSON.parse(t);if(s&&typeof s=="object"&&!Array.isArray(s)){let i=s,r=[];for(let o of bs){let l=i[o];typeof l=="string"&&l.trim()&&r.push(l.trim())}return fe(r.join(" "))}return""}catch{}return fe(t)}function Lt(n){let t=fe(n.title??""),e=Ne(n).slice(0,240).trim();return[t,e].filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,320).trim()}function U(n,t=280){let e=Ne(n);return e?e.length>t?`${e.slice(0,t-1).trimEnd()}\u2026`:e:""}function je(n){let t=[],e=new Set,s=/\[\[([^\]|#]+::[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g,i;for(;(i=s.exec(n))!==null;){let r=i[1].trim();!r||e.has(r)||(e.add(r),t.push(r))}return t}function Dt(n){if(n.source!=="ingest")return;let t=n.provenance;if(!t||typeof t!="object")return;let e=t.blob_id;if(typeof e!="string")return;let s=e.replace(/^sha256:/i,"").trim().toLowerCase();if(!/^[0-9a-f]{12,}$/.test(s))return;let i=(n.label_skill??"").trim()||"document";if(!i.startsWith("escurel:"))return`markdown/instances/${i}/doc-${s.slice(0,12)}.md`}function Pt(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function me(n){return n.replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,t=>t.toUpperCase())}function ys(n){let t=n.frontmatter_excerpt;if(t&&typeof t=="object"){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return n.slug&&n.slug.trim()?me(n.slug):me(S(n.page_id)||te(n.page_id)||n.page_id)}var xs=new Set(["the","and","for","from","with","this","that","into","have","been","will","about","after","before","under","over","between","across","during","until","against","sent","draft","review","check","all","are","but","not","was","were","has","had","can","may","one","two","per","via","new","old","now","our","your","its","their","der","die","das","und","f\xFCr","mit","von","auf","aus","bei","nach","\xFCber","eine","einer","eines","einem","einen","dem","den","des","ist","sind","wurde","wird"]);function he(n){let t=new Set;for(let e of n.toLowerCase().split(/[^a-z0-9äöüß]+/i))e.length<3||xs.has(e)||/^20\d{2}$/.test(e)||/^q[1-4]$/.test(e)||t.add(e);return t}function ws(n,t,e){let s=n.frontmatter_excerpt??{},i=Array.isArray(s.tags)?s.tags.join(" "):typeof s.tags=="string"?s.tags:"",r=typeof s.summary=="string"?s.summary:"",o=typeof s.statement=="string"?s.statement:"",l=typeof s.id=="string"?s.id:"";return[t,n.slug??"",l,i,r,o,e].join(" ")}function Mt(n,t){let e=0;for(let s of n)t.has(s)&&e++;return e}function Ot(n,t,e){let i=[],r=new Set;for(let y of e?.wikilinkPages??[])!y.pageId||Pt(y.skill)||r.has(y.pageId)||(r.add(y.pageId),i.push({pageId:y.pageId,title:y.title.trim()||me(S(y.pageId)),skill:y.skill,snippet:"",reason:"Referenced in event",confidence:"high",source:"wikilink",score:10}));let o=new Map;for(let y of t){if(!y.page_id||y.page_kind==="skill"||Pt(y.skill)||r.has(y.page_id))continue;let k=fe(y.snippet??""),w=o.get(y.page_id);if(!w)o.set(y.page_id,{hit:y,snippet:k});else{let q=y.score>w.hit.score?y:w.hit,H=y.score>w.hit.score?k||w.snippet:w.snippet||k;o.set(y.page_id,{hit:q,snippet:H})}}let l=[...o.values()].sort((y,k)=>k.hit.score-y.hit.score),a=e?.ingestDoc?.pageId,p=`${n.title??""} ${Ne(n)}`,f=he(p),c=he(n.title??""),g=[];for(let{hit:y,snippet:k}of l){let w=ys(y),q=typeof y.similarity=="number"?y.similarity:void 0,H=!!(a&&y.page_id===a),jt=he(ws(y,w,k)),zt=he(`${w} ${y.slug??""}`),we=Mt(f,jt),Ue=Mt(c,zt),We=q!==void 0&&q>=.45;if(!H&&!We&&we<2&&Ue<1)continue;let Ve=g.length===0&&i.length===0,Ke=q!==void 0&&q>=.55||we>=3||Ve&&(We||Ue>=1||we>=2);g.push({pageId:y.page_id,title:w,skill:y.skill,snippet:k,reason:H?"Uploaded document":Ve&&Ke?"Best match":"Semantic match",confidence:H?"medium":Ke?"high":"medium",source:H?"ingest_doc":"semantic",score:y.score})}let h=e?.ingestDoc,x=!!(h&&g.some(y=>y.pageId===h.pageId)),$=!!(h&&!r.has(h.pageId)&&!x),_=Math.max(0,4-i.length-($?1:0));for(let y of g){if(i.length>=4)break;r.has(y.pageId)||i.filter(k=>k.source==="semantic").length>=_&&y.source==="semantic"||(r.add(y.pageId),i.push(y))}return h&&!r.has(h.pageId)&&i.length<4&&(r.add(h.pageId),i.push({pageId:h.pageId,title:h.title.trim()||me(S(h.pageId)),skill:h.skill||"document",snippet:"",reason:"Uploaded document",confidence:i.length===0?"medium":"low",source:"ingest_doc",score:.1})),i.slice(0,4)}function ze(n){let t=n.provenance?.triage_for_event_id;return typeof t=="string"&&t.trim()?t.trim():void 0}function _s(n){let t=[],e=/markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g,s;for(;(s=e.exec(n))!==null;)t.push({pageId:s[0],rationale:n.trim()});for(let i of je(n))t.push({wikilink:i,rationale:n.trim()});return t}function Bt(n,t,e){let s={helperEventId:n,...e.runId?{runId:e.runId}:{},mode:e.mode,...e.harness?{harness:e.harness}:{},status:"queued",steps:[],suggestedCandidates:[]},i=t.filter(l=>l.root_event_id===n||e.runId&&l.run_id===e.runId).slice().sort((l,a)=>(l.at??"").localeCompare(a.at??"")),r=new Set,o=l=>{for(let a of _s(l)){let p=a.pageId??a.wikilink??"";!p||r.has(p)||(r.add(p),s.suggestedCandidates.push(a))}};for(let l of i){!s.runId&&l.run_id&&(s.runId=l.run_id);let a;if(l.body&&l.body.trim().startsWith("{"))try{let p=JSON.parse(l.body);p&&typeof p=="object"&&(a=p)}catch{}if(l.title==="run-started")s.status==="queued"&&(s.status="running");else if(l.title==="run-progress"){s.status==="queued"&&(s.status="running");let p=a?.plan;if(Array.isArray(p)){let f=[];for(let c of p){let g=typeof c=="string"?c.trim():c&&typeof c=="object"&&typeof c.step=="string"?c.step.trim():"";g&&(f.push(g),o(g))}f.length&&(s.steps=f)}}else if(l.title==="run-finished"){s.status="completed";let p=typeof a?.summary=="string"&&a.summary.trim()?a.summary.trim():l.body?.trim()||void 0;p&&(s.summary=p,o(p))}else if(l.title==="run-failed"){s.status="failed";let p=typeof a?.error=="string"&&a.error.trim()?a.error.trim():typeof a?.summary=="string"&&a.summary.trim()?a.summary.trim():l.body?.trim()||"Harness run failed.";s.summary=p}}return s}function Ft(n,t){let e=t.skillId.trim();if(!e)throw new Error("A skill is required to ask a harness to triage this event.");let s=t.harness?.trim(),i=U(n,500),r=[`Triage unassigned inbox event \`${n.event_id}\`.`,n.title?`Title: ${n.title}`:"",`Original skill: ${n.label_skill||"unknown"}`,n.source?`Source: ${n.source}`:"",t.linkedDocPageId?`Linked uploaded document: \`${t.linkedDocPageId}\``:"",i?`Excerpt: ${i}`:"","","Search the knowledge base with `search` and `list_instances` to find the best matching target record.",t.mode==="plan"?"Report the top 1\u20133 candidate `markdown/instances/...md` page IDs and a one-line reason for each via `report_progress`. Do not modify or assign the event yet.":`Call \`assign_event\` with \`event_id: "${n.event_id}"\` and the best matching \`instance_page_id\` (or create a new record first if none exists).`].filter((o,l,a)=>o!==""||l>0&&a[l-1]!=="");return{label_skill:e,source:"workbench",mime:"text/plain",title:`Triage: ${n.title||n.event_id}`,body:r.join(`
-`).trim(),provenance:{manual:{mode:t.mode,...s?{harness:s}:{}},triage_for_event_id:n.event_id}}}function qt(n,t){let e=U(n,500);return[`Please triage unassigned Escurel inbox event \`${n.event_id}\`.`,n.title?`- Title: ${n.title}`:"",`- Skill: ${n.label_skill||"unknown"}`,n.source?`- Source: ${n.source}`:"",t?`- Uploaded document: \`${t}\``:"",e?`- Excerpt: ${e}`:"","","Use `search` (and `list_instances` if needed) to find the best matching record, confirm it briefly, and assign it with `assign_event` (`event_id`, `instance_page_id`). If no suitable record exists, suggest creating one first."].filter((i,r,o)=>i!==""||r>0&&o[r-1]!=="").join(`
-`).trim()}function ks(n){return n.toLowerCase().replace(/ä/g,"ae").replace(/ö/g,"oe").replace(/ü/g,"ue").replace(/ß/g,"ss").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,64).replace(/-+$/g,"")||`record-${Date.now()}`}function He(n){return/^[a-zA-Z0-9._-]+$/.test(n)?n:JSON.stringify(n)}function Ht(n,t){let e=t.title.trim()||t.event.title?.trim()||"Untitled record",s=ks(e),i=`markdown/instances/${n.id}/${s}.md`,r=new Set(n.required_frontmatter??[]),o=new Map((n.fields??[]).map(h=>[h.name,h])),l=t.fieldValues??{},a=["---","kind: instance",`id: ${He(s)}`,`skill: ${He(n.id)}`],p=new Set(["kind","id","skill"]),f=(h,x)=>{p.has(h)||!x.trim()||(p.add(h),a.push(`${h}: ${He(x.trim())}`))};r.has("name")||!r.has("title")&&o.has("name")&&!o.has("title")?f("name",l.name||e):f("title",l.title||e);for(let h of r){if(p.has(h))continue;let x=o.get(h),$=l[h]?.trim();if($)f(h,$);else if(h==="at"||x?.kind==="date"||x?.kind==="datetime"){let _=(t.event.at??"").trim(),y=x?.kind==="date"?_?_.slice(0,10):new Date().toISOString().slice(0,10):_||new Date().toISOString();f(h,y)}else x?.kind==="enum"&&x.values&&x.values.length>0?f(h,x.values[0]):x?.kind==="bool"?f(h,"false"):(x?.kind==="int"||x?.kind==="float")&&f(h,"0")}for(let[h,x]of Object.entries(l))!p.has(h)&&x.trim()&&f(h,x);a.push("---");let c=["",`# ${e}`,""],g=(t.summary??"").trim()||U(t.event,500);if(g&&c.push(g,""),t.linkedDocPageId){let h=S(t.linkedDocPageId),x=t.linkedDocPageId.split("/")[2]||"document";h&&c.push(`Source document: [[${x}::${h}]]`,"")}return c.push(`Created from inbox event \`${t.event.event_id}\`.`,""),{pageId:i,content:a.join(`
+    <span class="detail">${s.detail}</span>
+  </div>`}var Nn=/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i;function Ve(s){try{return new URL(s).host.replace(/^www\./i,"").toLowerCase()}catch{return""}}function jt(s,t){if(!/^https?:/i.test(t))return!1;let e=Nn.exec(s.trim())?.[1]?.toLowerCase().replace(/^www\./,"");return e?e!==Ve(t):!1}var Un=/^evolve-chart:([A-Za-z0-9_.-]{1,128})\/([a-z0-9_]{1,64})$/;function Nt(s,t){return`${s}/${t}`}function Ut(s){if(!s)return!1;let t=s.trim().toLowerCase();if(t==="{sql}")return!0;if(t.startsWith("{sql")&&t.endsWith("}")){let e=t.slice(4,-1);return e===""||e.startsWith(" ")||e.startsWith("	")||e.startsWith(",")}return t==="anofox-viz"||t==="anofox"||t==="viz"}function Wn(s){let t=s.trim();return t.length>=2&&(t.startsWith('"')&&t.endsWith('"')||t.startsWith("'")&&t.endsWith("'"))?t.slice(1,-1):t}function Wt(s){let t=new Map,e=[],n=!0;for(let a of s.replace(/\r\n?/g,`
+`).split(`
+`)){if(n){let l=a.trimStart();if(l.startsWith("#|")){let u=l.slice(2),p=u.indexOf(":");if(p!==-1){let c=u.slice(0,p).trim().toLowerCase(),g=Wn(u.slice(p+1));t.set(c,g)}continue}if(l===""&&t.size===0)continue;n=!1}e.push(a)}let i=t.get("include")?.toLowerCase()!=="false",r=t.get("label"),o=t.get("fig-cap")??t.get("tbl-cap")??t.get("caption");return{include:i,...r?{label:r}:{},...o?{caption:o}:{},sql:e.join(`
+`)}}function Vt(s){return Jt(s.replace(/\r\n?/g,`
+`).split(`
+`),0)}var Kt=/^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/,Qt=/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,Gt=/^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/,Qe=/^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,be=/^ {0,3}>[ \t]?(.*)$/,Vn=/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;function Kn(s){return Kt.test(s)||Qt.test(s)||Gt.test(s)||be.test(s)||Qe.test(s)}function Jt(s,t){let e=[],n=0;for(;n<s.length;){let i=s[n];if(i.trim()===""){n+=1;continue}let r=Gt.exec(i);if(r){let u=r[1],p=[];for(n+=1;n<s.length&&!s[n].trim().startsWith(u);)p.push(s[n]),n+=1;n+=1,e.push({t:"code",...r[2]?{lang:r[2]}:{},v:p.join(`
+`)});continue}let o=Kt.exec(i);if(o){e.push({t:"h",level:o[1].length,c:M(o[2])}),n+=1;continue}if(Qt.test(i)){e.push({t:"hr"}),n+=1;continue}if(i.includes("|")&&n+1<s.length&&Vn.test(s[n+1])){let u=Ke(i),p=Ke(s[n+1]);if(u.length===p.length&&u.length>0){let c=[];for(n+=2;n<s.length&&s[n].includes("|")&&s[n].trim()!=="";)c.push(Qn(Ke(s[n]),u.length).map(M)),n+=1;e.push({t:"table",align:p.map(Gn),head:u.map(M),rows:c});continue}}if(be.test(i)){let u=[];for(;n<s.length&&be.test(s[n]);)u.push(be.exec(s[n])[1]),n+=1;e.push(t>=6?{t:"p",c:[{t:"text",v:u.join(" ")}]}:{t:"quote",c:Jt(u,t+1)});continue}let a=Qe.exec(i);if(a){let u=/\d/.test(a[2]),p=[];for(;n<s.length;){let c=Qe.exec(s[n]);if(c&&/\d/.test(c[2])===u)p.push(c[3]),n+=1;else{if(c||s[n].trim()===""||!/^\s+\S/.test(s[n]))break;p[p.length-1]+=" "+s[n].trim(),n+=1}}e.push({t:u?"ol":"ul",items:p.map(M)});continue}let l=[i.trim()];for(n+=1;n<s.length&&s[n].trim()!==""&&!Kn(s[n]);)l.push(s[n].trim()),n+=1;e.push({t:"p",c:M(l.join(" "))})}return e}function Ke(s){let t=[],e="";for(let n=0;n<s.length;n+=1){let i=s[n];i==="\\"&&s[n+1]==="|"?(e+="|",n+=1):i==="|"?(t.push(e),e=""):e+=i}return t.push(e),t.length>0&&t[0].trim()===""&&t.shift(),t.length>0&&t[t.length-1].trim()===""&&t.pop(),t.map(n=>n.trim())}function Qn(s,t){let e=s.slice(0,t);for(;e.length<t;)e.push("");return e}function Gn(s){let t=s.startsWith(":"),e=s.endsWith(":");return t&&e?"center":e?"right":t?"left":null}var Jn=/^(?:https?:\/\/|mailto:)\S+$/i;function Xn(s){if(!Jn.test(s))return!1;for(let t=0;t<s.length;t+=1)if(s.charCodeAt(t)<32)return!1;return!0}function H(s,t){let e=s[s.length-1];t.t==="text"&&e?.t==="text"?e.v+=t.v:s.push(t)}function M(s){let t=[],e=0,n=i=>H(t,{t:"text",v:i});for(;e<s.length;){let i=s[e];if(i==="\\"&&e+1<s.length&&/[\\`*_[\]()#+\-.!|>~]/.test(s[e+1])){n(s[e+1]),e+=2;continue}if(i==="`"){let r=1;for(;s[e+r]==="`";)r+=1;let o="`".repeat(r),a=s.indexOf(o,e+r);if(a!==-1){H(t,{t:"code",v:s.slice(e+r,a).trim()}),e=a+r;continue}n(o),e+=r;continue}if(i==="["&&s[e+1]==="["){let r=s.indexOf("]]",e+2);if(r!==-1){let o=s.slice(e+2,r);if(o.trim()!==""&&!o.includes(`
+`)&&!o.includes("[")){let a=o.indexOf("|"),l=(a===-1?o:o.slice(0,a)).trim(),u=a===-1?void 0:o.slice(a+1).trim();if(l){H(t,{t:"wikilink",target:l,...u?{label:u}:{}}),e=r+2;continue}}}}if((i==="["||i==="!"&&s[e+1]==="[")&&!(i==="["&&s[e+1]==="[")){let r=i==="!",o=r?e+1:e,a=Zn(s,o);if(a!==-1&&s[a+1]==="("){let l=s.indexOf(")",a+2);if(l!==-1){let u=s.slice(o+1,a),p=s.slice(a+2,l).trim().split(/\s+/)[0]??"";if(r){let c=Un.exec(p);c?H(t,{t:"chart",comparison:c[1],chart:c[2],alt:u}):n(u),e=l+1;continue}if(Xn(p)){H(t,{t:"link",href:p,c:M(u)}),e=l+1;continue}}}}if((i==="*"||i==="_")&&s[e+1]===i){let r=s.indexOf(i+i,e+2);if(r>e+2){H(t,{t:"strong",c:M(s.slice(e+2,r))}),e=r+2;continue}}if(i==="*"||i==="_"){let r=s[e-1];if((i==="*"||r===void 0||/[\s([{>,.;:!?"'-]/.test(r))&&s[e+1]!==void 0&&!/\s/.test(s[e+1])){let a=s.indexOf(i,e+1);for(;a!==-1&&(s[a+1]===i||/\s/.test(s[a-1]));)a=s[a+1]===i?s.indexOf(i,a+2):s.indexOf(i,a+1);if(a>e+1){let l=s[a+1];if(i==="*"||l===void 0||/[\s)\]}<,.;:!?"'-]/.test(l)){H(t,{t:"em",c:M(s.slice(e+1,a))}),e=a+1;continue}}}}n(i),e+=1}return t}function Zn(s,t){let e=0;for(let n=t;n<s.length;n+=1){let i=s[n];if(i==="\\")n+=1;else if(i==="[")e+=1;else if(i==="]"&&(e-=1,e===0))return n}return-1}var Ge,ye,xe=0,Yn=/^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/;function Zt(s,t,e){Ge=t,ye=e,xe=0;try{return d`${Vt(s).map(en)}`}finally{Ge=void 0,ye=void 0,xe=0}}function Yt(s){return s.map(t=>{switch(t.t){case"text":case"code":return t.v;case"wikilink":return t.label??t.target;case"chart":return t.alt;default:return Yt(t.c)}}).join("")}function I(s){return s.map(t=>{switch(t.t){case"text":return d`${t.v}`;case"strong":return d`<strong>${I(t.c)}</strong>`;case"em":return d`<em>${I(t.c)}</em>`;case"code":return d`<code>${t.v}</code>`;case"link":return d`<a
+          href=${t.href}
+          rel="noopener noreferrer"
+          class=${jt(Yt(t.c),t.href)?"link-mismatch":""}
+          title=${`Opens ${Ve(t.href)||t.href}`}
+          >${I(t.c)}</a
+        >`;case"chart":{let e=Ge?.get(Nt(t.comparison,t.chart));return e?d`<figure class="chart"><img src=${e.src} alt=${e.alt} /></figure>`:d`${t.alt}`}case"wikilink":return d`<button
+          type="button"
+          class="wikilink"
+          title=${t.target}
+          @click=${e=>e.currentTarget.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:`[[${t.target}]]`,bubbles:!0,composed:!0}))}
+        >
+          ${t.label??t.target}
+        </button>`}})}function en(s){switch(s.t){case"h":return es(s.level,I(s.c));case"p":return d`<p>${I(s.c)}</p>`;case"ul":return d`<ul>
+        ${s.items.map(t=>d`<li>${I(t)}</li>`)}
+      </ul>`;case"ol":return d`<ol>
+        ${s.items.map(t=>d`<li>${I(t)}</li>`)}
+      </ol>`;case"code":{if(Ut(s.lang)){let t=Wt(s.v);if(!t.include)return d``;let e=xe;xe+=1;let n=ye?.find(r=>t.label&&r.label===t.label)??ye?.find(r=>r.index===e),i=t.caption??n?.caption;return n?.src&&Yn.test(n.src)?d`<figure
+            class="anofox-viz"
+            data-viz-kind=${n.kind}
+            data-viz-label=${n.label}
+          >
+            <img
+              src=${n.src}
+              alt=${i??n.label??"Anofox visualization"}
+            />
+            <div class="viz-footer">
+              ${i?d`<figcaption>${i}</figcaption>`:d`<span></span>`}
+              <details class="viz-sql">
+                <summary>SQL</summary>
+                <pre><code>${t.sql}</code></pre>
+              </details>
+            </div>
+          </figure>`:n?.error?d`<figure class="anofox-viz anofox-viz-error" data-viz-label=${n.label}>
+            <div class="viz-error-msg">${n.error}</div>
+            ${i?d`<figcaption>${i}</figcaption>`:""}
+            <details class="viz-sql">
+              <summary>SQL</summary>
+              <pre><code>${t.sql}</code></pre>
+            </details>
+          </figure>`:d`<figure class="anofox-viz anofox-viz-pending">
+          <div class="viz-pending-msg">
+            ${i?`${i} \u2014 `:""}Anofox visualization
+          </div>
+          <details class="viz-sql">
+            <summary>SQL</summary>
+            <pre><code>${t.sql}</code></pre>
+          </details>
+        </figure>`}return d`<pre><code>${s.v}</code></pre>`}case"quote":return d`<blockquote>${s.c.map(en)}</blockquote>`;case"hr":return d`<hr />`;case"table":return d`<div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              ${s.head.map((t,e)=>d`<th class=${Xt(s.align[e])} scope="col">${I(t)}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${s.rows.map(t=>d`<tr>
+                  ${t.map((e,n)=>d`<td class=${Xt(s.align[n])}>${I(e)}</td>`)}
+                </tr>`)}
+          </tbody>
+        </table>
+      </div>`}}function Xt(s){return s?`align-${s}`:""}function es(s,t){switch(s){case 1:return d`<h1>${t}</h1>`;case 2:return d`<h2>${t}</h2>`;case 3:return d`<h3>${t}</h3>`;case 4:return d`<h4>${t}</h4>`;case 5:return d`<h5>${t}</h5>`;default:return d`<h6>${t}</h6>`}}var tn=R`
+  .md > :first-child {
+    margin-top: 0;
+  }
+  .md > :last-child {
+    margin-bottom: 0;
+  }
+  .md h1,
+  .md h2,
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 1.1em 0 0.4em;
+  }
+  .md h1 {
+    font-size: 1.35em;
+  }
+  .md h2 {
+    font-size: 1.15em;
+  }
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-size: 1em;
+  }
+  .md p,
+  .md ul,
+  .md ol,
+  .md pre,
+  .md blockquote {
+    margin: 0.5em 0;
+  }
+  .md ul,
+  .md ol {
+    padding-left: 1.6em;
+  }
+  .md code {
+    font-family: var(--vscode-editor-font-family);
+    font-size: 0.95em;
+    background: var(--vscode-textCodeBlock-background);
+    padding: 0 0.3em;
+    border-radius: 2px;
+  }
+  .md pre {
+    background: var(--vscode-textCodeBlock-background);
+    padding: 8px 12px;
+    overflow-x: auto;
+  }
+  .md pre code {
+    background: none;
+    padding: 0;
+  }
+  .md blockquote {
+    border-left: 3px solid var(--escurel-border);
+    padding-left: 12px;
+    color: var(--escurel-muted);
+  }
+  .md hr {
+    border: 0;
+    border-top: 1px solid var(--escurel-border);
+  }
+  .md a {
+    color: var(--vscode-textLink-foreground);
+  }
+  .md a:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md a.link-mismatch {
+    outline: 1px dashed var(--vscode-editorWarning-foreground);
+    outline-offset: 2px;
+  }
+  .md a:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+  }
+  .md .wikilink {
+    all: unset;
+    cursor: pointer;
+    color: var(--vscode-textLink-foreground);
+    border-bottom: 1px dotted currentColor;
+  }
+  .md .wikilink:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md .wikilink:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 1px;
+  }
+  /* The one colour of its own: Evolve's SVG draws dark text on a transparent background, which is
+     unreadable on a dark theme, so the chart sits on a light panel. */
+  .md figure.chart {
+    margin: 0.6em 0;
+  }
+  .md figure.chart img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    background: white;
+    padding: 6px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 3px;
+  }
+  .md p,
+  .md li,
+  .md blockquote {
+    max-width: 72ch;
+  }
+  .md figure.anofox-viz {
+    margin: 1em 0;
+    padding: 12px 14px 10px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 8px;
+    max-width: 920px;
+    background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  }
+  .md figure.anofox-viz img {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    max-height: 460px;
+    height: auto;
+    margin-inline: auto;
+    border-radius: 4px;
+  }
+  .md figure.anofox-viz .viz-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px 14px;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--escurel-border);
+  }
+  .md figure.anofox-viz figcaption {
+    flex: 1 1 220px;
+    margin: 0;
+    font-size: 0.85em;
+    color: var(--escurel-muted);
+    line-height: 1.4;
+  }
+  .md figure.anofox-viz details.viz-sql {
+    margin: 0;
+    font-size: 0.8em;
+    color: var(--escurel-muted);
+  }
+  .md figure.anofox-viz details.viz-sql[open] {
+    flex: 1 0 100%;
+  }
+  .md figure.anofox-viz details.viz-sql summary {
+    cursor: pointer;
+    user-select: none;
+    text-align: right;
+  }
+  .md figure.anofox-viz details.viz-sql pre {
+    margin: 6px 0 0;
+    font-size: 0.92em;
+  }
+  .md figure.anofox-viz-error {
+    border-color: var(--vscode-errorForeground);
+  }
+  .md .viz-error-msg {
+    color: var(--vscode-errorForeground);
+    font-size: 0.9em;
+  }
+  .md .viz-pending-msg {
+    color: var(--escurel-muted);
+    font-size: 0.9em;
+  }
+  .md .table-wrap {
+    overflow-x: auto;
+    margin: 0.6em 0;
+  }
+  .md table {
+    border-collapse: collapse;
+    min-width: 40%;
+  }
+  .md th,
+  .md td {
+    border: 1px solid var(--escurel-border);
+    padding: 4px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .md th {
+    font-weight: 600;
+    background: var(--vscode-editorWidget-background);
+  }
+  .md .align-right {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .md .align-center {
+    text-align: center;
+  }
+`;var ts=["summary","message","text","body","description","title","reason"];function oe(s){return s.replace(/```[\s\S]*?```/g," ").replace(/^\s*---\s*[\s\S]*?\s*---\s*/," ").replace(/---\s*(?:title|name|id|skill|kind)\s*:[\s\S]*?---\s*/gi," ").replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g,"$1").replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g,(t,e)=>String(e).replace(/[_-]+/g," ").trim()).replace(/`([^`]*)`/g,"$1").replace(/^\s*#{1,6}\s+/gm,"").replace(/[*_~>|]+/g," ").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/\s+/g," ").trim()}function Xe(s){let t=(s.body??"").trim();if(!t)return"";if(s.mime==="application/json"||t.startsWith("{")||t.startsWith("["))try{let n=JSON.parse(t);if(n&&typeof n=="object"&&!Array.isArray(n)){let i=n,r=[];for(let o of ts){let a=i[o];typeof a=="string"&&a.trim()&&r.push(a.trim())}return oe(r.join(" "))}return""}catch{}return oe(t)}function rn(s){let t=oe(s.title??""),e=Xe(s).slice(0,240).trim();return[t,e].filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,320).trim()}function K(s,t=280){let e=Xe(s);return e?e.length>t?`${e.slice(0,t-1).trimEnd()}\u2026`:e:""}function Ze(s){let t=[],e=new Set,n=/\[\[([^\]|#]+::[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g,i;for(;(i=n.exec(s))!==null;){let r=i[1].trim();!r||e.has(r)||(e.add(r),t.push(r))}return t}function on(s){if(s.source!=="ingest")return;let t=s.provenance;if(!t||typeof t!="object")return;let e=t.blob_id;if(typeof e!="string")return;let n=e.replace(/^sha256:/i,"").trim().toLowerCase();if(!/^[0-9a-f]{12,}$/.test(n))return;let i=(s.label_skill??"").trim()||"document";if(!i.startsWith("escurel:"))return`markdown/instances/${i}/doc-${n.slice(0,12)}.md`}function nn(s){return s==="escurel"||s.startsWith("escurel:")||s.startsWith("escurel-")}function ke(s){return s.replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,t=>t.toUpperCase())}function ns(s){let t=s.frontmatter_excerpt;if(t&&typeof t=="object"){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return s.slug&&s.slug.trim()?ke(s.slug):ke(S(s.page_id)||ie(s.page_id)||s.page_id)}var ss=new Set(["the","and","for","from","with","this","that","into","have","been","will","about","after","before","under","over","between","across","during","until","against","sent","draft","review","check","all","are","but","not","was","were","has","had","can","may","one","two","per","via","new","old","now","our","your","its","their","der","die","das","und","f\xFCr","mit","von","auf","aus","bei","nach","\xFCber","eine","einer","eines","einem","einen","dem","den","des","ist","sind","wurde","wird"]);function we(s){let t=new Set;for(let e of s.toLowerCase().split(/[^a-z0-9äöüß]+/i))e.length<3||ss.has(e)||/^20\d{2}$/.test(e)||/^q[1-4]$/.test(e)||t.add(e);return t}function is(s,t,e){let n=s.frontmatter_excerpt??{},i=Array.isArray(n.tags)?n.tags.join(" "):typeof n.tags=="string"?n.tags:"",r=typeof n.summary=="string"?n.summary:"",o=typeof n.statement=="string"?n.statement:"",a=typeof n.id=="string"?n.id:"";return[t,s.slug??"",a,i,r,o,e].join(" ")}function sn(s,t){let e=0;for(let n of s)t.has(n)&&e++;return e}function an(s,t,e){let i=[],r=new Set;for(let x of e?.wikilinkPages??[])!x.pageId||nn(x.skill)||r.has(x.pageId)||(r.add(x.pageId),i.push({pageId:x.pageId,title:x.title.trim()||ke(S(x.pageId)),skill:x.skill,snippet:"",reason:"Referenced in event",confidence:"high",source:"wikilink",score:10}));let o=new Map;for(let x of t){if(!x.page_id||x.page_kind==="skill"||nn(x.skill)||r.has(x.page_id))continue;let $=oe(x.snippet??""),k=o.get(x.page_id);if(!k)o.set(x.page_id,{hit:x,snippet:$});else{let j=x.score>k.hit.score?x:k.hit,N=x.score>k.hit.score?$||k.snippet:k.snippet||$;o.set(x.page_id,{hit:j,snippet:N})}}let a=[...o.values()].sort((x,$)=>$.hit.score-x.hit.score),l=e?.ingestDoc?.pageId,u=`${s.title??""} ${Xe(s)}`,p=we(u),c=we(s.title??""),g=[];for(let{hit:x,snippet:$}of a){let k=ns(x),j=typeof x.similarity=="number"?x.similarity:void 0,N=!!(l&&x.page_id===l),gn=we(is(x,k,$)),hn=we(`${k} ${x.slug??""}`),Te=sn(p,gn),et=sn(c,hn),tt=j!==void 0&&j>=.45;if(!N&&!tt&&Te<2&&et<1)continue;let nt=g.length===0&&i.length===0,st=j!==void 0&&j>=.55||Te>=3||nt&&(tt||et>=1||Te>=2);g.push({pageId:x.page_id,title:k,skill:x.skill,snippet:$,reason:N?"Uploaded document":nt&&st?"Best match":"Semantic match",confidence:N?"medium":st?"high":"medium",source:N?"ingest_doc":"semantic",score:x.score})}let f=e?.ingestDoc,y=!!(f&&g.some(x=>x.pageId===f.pageId)),w=!!(f&&!r.has(f.pageId)&&!y),_=Math.max(0,4-i.length-(w?1:0));for(let x of g){if(i.length>=4)break;r.has(x.pageId)||i.filter($=>$.source==="semantic").length>=_&&x.source==="semantic"||(r.add(x.pageId),i.push(x))}return f&&!r.has(f.pageId)&&i.length<4&&(r.add(f.pageId),i.push({pageId:f.pageId,title:f.title.trim()||ke(S(f.pageId)),skill:f.skill||"document",snippet:"",reason:"Uploaded document",confidence:i.length===0?"medium":"low",source:"ingest_doc",score:.1})),i.slice(0,4)}function Ye(s){let t=s.provenance?.triage_for_event_id;return typeof t=="string"&&t.trim()?t.trim():void 0}function rs(s){let t=[],e=oe(s),n=e.length>240?`${e.slice(0,237).trimEnd()}\u2026`:e,i=/markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g,r;for(;(r=i.exec(s))!==null;)t.push({pageId:r[0],rationale:n});for(let o of Ze(s))t.push({wikilink:o,rationale:n});return t}function ln(s,t,e){let n={helperEventId:s,...e.runId?{runId:e.runId}:{},mode:e.mode,...e.harness?{harness:e.harness}:{},status:"queued",steps:[],suggestedCandidates:[]},i=t.filter(a=>a.root_event_id===s||e.runId&&a.run_id===e.runId).slice().sort((a,l)=>(a.at??"").localeCompare(l.at??"")),r=new Set,o=a=>{for(let l of rs(a)){let u=l.pageId??l.wikilink??"";!u||r.has(u)||(r.add(u),n.suggestedCandidates.push(l))}};for(let a of i){!n.runId&&a.run_id&&(n.runId=a.run_id);let l;if(a.body&&a.body.trim().startsWith("{"))try{let u=JSON.parse(a.body);u&&typeof u=="object"&&(l=u)}catch{}if(a.title==="run-started")n.status==="queued"&&(n.status="running");else if(a.title==="run-progress"){n.status==="queued"&&(n.status="running");let u=l?.plan;if(Array.isArray(u)){let p=[];for(let c of u){let g=typeof c=="string"?c.trim():c&&typeof c=="object"&&typeof c.step=="string"?c.step.trim():"";g&&(p.push(g),o(g))}p.length&&(n.steps=p)}}else if(a.title==="run-finished"){let u=typeof l?.status=="string"?l.status.trim().toLowerCase():"",p=["failed","dead_letter","cancelled","error"].includes(u),c=g=>{if(!Array.isArray(g)||n.steps.length>0)return;let f=[];for(let y of g){let w=typeof y=="string"?y.trim():y&&typeof y=="object"&&typeof y.step=="string"?y.step.trim():"";w&&(f.push(w),o(w))}f.length&&(n.steps=f)};if(p){n.status="failed";let g=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():"",f=typeof l?.reason=="string"&&l.reason.trim()?l.reason.trim():"";n.summary=g||(f&&f!=="permanent"?f:"Harness run failed. Open run to inspect the transcript.")}else if(n.status="completed",l){c(l.plan);let g=typeof l.summary=="string"&&l.summary.trim()?l.summary.trim():typeof l.note=="string"&&l.note.trim()?l.note.trim():void 0;g&&(n.summary=g,o(g))}else a.body?.trim()&&(n.summary=a.body.trim(),o(n.summary))}else if(a.title==="run-failed"){n.status="failed";let u=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():a.body?.trim()||"Harness run failed.";n.summary=u}}return n}function dn(s,t){let e=t.skillId.trim();if(!e)throw new Error("A skill is required to ask a harness to triage this event.");let n=t.harness?.trim(),i=K(s,500),r=[`Triage unassigned inbox event \`${s.event_id}\`.`,s.title?`Title: ${s.title}`:"",`Original skill: ${s.label_skill||"unknown"}`,s.source?`Source: ${s.source}`:"",t.linkedDocPageId?`Linked uploaded document: \`${t.linkedDocPageId}\``:"",i?`Excerpt: ${i}`:"","","Search the knowledge base with `search` and `list_instances` to find the best matching target record.",t.mode==="plan"?"Report the top 1\u20133 candidate `markdown/instances/...md` page IDs and a one-line reason for each via `report_progress`. Do not modify or assign the event yet.":`Call \`assign_event\` with \`event_id: "${s.event_id}"\` and the best matching \`instance_page_id\` (or create a new record first if none exists).`].filter((o,a,l)=>o!==""||a>0&&l[a-1]!=="");return{label_skill:e,source:"workbench",mime:"text/plain",title:`Triage: ${s.title||s.event_id}`,body:r.join(`
+`).trim(),provenance:{manual:{mode:t.mode,...n?{harness:n}:{}},triage_for_event_id:s.event_id}}}function cn(s,t){let e=K(s,500);return[`Please triage unassigned Escurel inbox event \`${s.event_id}\`.`,s.title?`- Title: ${s.title}`:"",`- Skill: ${s.label_skill||"unknown"}`,s.source?`- Source: ${s.source}`:"",t?`- Uploaded document: \`${t}\``:"",e?`- Excerpt: ${e}`:"","","Use `search` (and `list_instances` if needed) to find the best matching record, confirm it briefly, and assign it with `assign_event` (`event_id`, `instance_page_id`). If no suitable record exists, suggest creating one first."].filter((i,r,o)=>i!==""||r>0&&o[r-1]!=="").join(`
+`).trim()}function os(s){return s.toLowerCase().replace(/ä/g,"ae").replace(/ö/g,"oe").replace(/ü/g,"ue").replace(/ß/g,"ss").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,64).replace(/-+$/g,"")||`record-${Date.now()}`}function Je(s){return/^[a-zA-Z0-9._-]+$/.test(s)?s:JSON.stringify(s)}function un(s,t){let e=t.title.trim()||t.event.title?.trim()||"Untitled record",n=os(e),i=`markdown/instances/${s.id}/${n}.md`,r=new Set(s.required_frontmatter??[]),o=new Map((s.fields??[]).map(f=>[f.name,f])),a=t.fieldValues??{},l=["---","kind: instance",`id: ${Je(n)}`,`skill: ${Je(s.id)}`],u=new Set(["kind","id","skill"]),p=(f,y)=>{u.has(f)||!y.trim()||(u.add(f),l.push(`${f}: ${Je(y.trim())}`))};r.has("name")||!r.has("title")&&o.has("name")&&!o.has("title")?p("name",a.name||e):p("title",a.title||e);for(let f of r){if(u.has(f))continue;let y=o.get(f),w=a[f]?.trim();if(w)p(f,w);else if(f==="at"||y?.kind==="date"||y?.kind==="datetime"){let _=(t.event.at??"").trim(),x=y?.kind==="date"?_?_.slice(0,10):new Date().toISOString().slice(0,10):_||new Date().toISOString();p(f,x)}else y?.kind==="enum"&&y.values&&y.values.length>0?p(f,y.values[0]):y?.kind==="bool"?p(f,"false"):(y?.kind==="int"||y?.kind==="float")&&p(f,"0")}for(let[f,y]of Object.entries(a))!u.has(f)&&y.trim()&&p(f,y);l.push("---");let c=["",`# ${e}`,""],g=(t.summary??"").trim()||K(t.event,500);if(g&&c.push(g,""),t.linkedDocPageId){let f=S(t.linkedDocPageId),y=t.linkedDocPageId.split("/")[2]||"document";f&&c.push(`Source document: [[${y}::${f}]]`,"")}return c.push(`Created from inbox event \`${t.event.event_id}\`.`,""),{pageId:i,content:l.join(`
 `)+c.join(`
-`)}}var $s=2500,Nt=9e4,Rs=6,Es=2;function ve(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function Ts(n){return!ve(n.id)&&n.backend?.kind==="markdown"&&n.capabilities?.writable===!0}function P(n,t,e){if(t){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return(e&&e.trim()||S(n)||te(n)||n).replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,i=>i.toUpperCase())}var m=class extends A{constructor(){super(...arguments);this.hideHeader=!1;this.inlinePreview=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.queueFilter="all";this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.skills=[];this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.candidatesByEvent={};this.candidatesLoadingByEvent={};this.ingestDocByEvent={};this.resolvedTitlesByPage={};this.assignDrafts={};this.canDismiss=!1;this.assistExpandedByEvent={};this.assistMode="search";this.spotlightQuery="";this.spotlightSkill="";this.spotlightResults=[];this.spotlightLoading=!1;this.spotlightTouched=!1;this.harnessChoice="";this.harnessMode="plan";this.harnessTriageByEvent={};this.createSkillId="";this.createTitle="";this.createNotes="";this.createFields={};this.creating=!1;this.previewOpen=!1;this.previewLoading=!1;this.previewError="";this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1;this.triggeringEventKey="";this.triggeredRunByEvent={};this.candidateReqSeq=new Map;this.spotlightReqSeq=0;this.harnessPollStartedAt=new Map;this.isConnectedLive=!1;this.onWindowKeydown=e=>{e.key==="Escape"&&this.previewOpen&&(this.previewOpen=!1)}}static{this.styles=[ut,It,E`
+`)}}var as=2500,pn=9e4,ls=6,ds=2;function _e(s){return s==="escurel"||s.startsWith("escurel:")||s.startsWith("escurel-")}function cs(s){return!_e(s.id)&&s.backend?.kind==="markdown"&&s.capabilities?.writable===!0}function L(s,t,e){if(t){if(typeof t.title=="string"&&t.title.trim())return t.title.trim();if(typeof t.name=="string"&&t.name.trim())return t.name.trim()}return(e&&e.trim()||S(s)||ie(s)||s).replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,i=>i.toUpperCase())}var m=class extends P{constructor(){super(...arguments);this.hideHeader=!1;this.inlinePreview=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.queueFilter="all";this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.skills=[];this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.candidatesByEvent={};this.candidatesLoadingByEvent={};this.ingestDocByEvent={};this.resolvedTitlesByPage={};this.assignDrafts={};this.canDismiss=!1;this.assistExpandedByEvent={};this.assistMode="search";this.spotlightQuery="";this.spotlightSkill="";this.spotlightResults=[];this.spotlightLoading=!1;this.spotlightTouched=!1;this.harnessChoice="";this.harnessMode="plan";this.harnessTriageByEvent={};this.createSkillId="";this.createTitle="";this.createNotes="";this.createFields={};this.creating=!1;this.previewOpen=!1;this.previewLoading=!1;this.previewError="";this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1;this.triggeringEventKey="";this.triggeredRunByEvent={};this.candidateReqSeq=new Map;this.spotlightReqSeq=0;this.harnessPollStartedAt=new Map;this.isConnectedLive=!1;this.onWindowKeydown=e=>{e.key==="Escape"&&this.previewOpen&&(this.previewOpen=!1)}}static{this.styles=[wt,zt,tn,R`
       :host {
         display: flex;
         flex-direction: column;
@@ -987,6 +1253,36 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
         gap: 8px;
       }
 
+      .harness-card.failed {
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 38%, var(--escurel-border));
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 5%, var(--vscode-editor-background, #ffffff));
+      }
+
+      .harness-card.failed .section-label {
+        color: var(--vscode-errorForeground, #b91c1c);
+      }
+
+      .harness-error-msg {
+        margin: 0;
+        font-size: 0.9em;
+        line-height: 1.45;
+        color: var(--vscode-errorForeground, #b91c1c);
+        overflow-wrap: anywhere;
+      }
+
+      .harness-summary {
+        font-size: 0.92em;
+        line-height: 1.5;
+      }
+
+      .harness-summary :first-child {
+        margin-top: 0;
+      }
+
+      .harness-summary :last-child {
+        margin-bottom: 0;
+      }
+
       .harness-steps {
         margin: 0;
         padding-left: 18px;
@@ -1321,8 +1617,8 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-edito
           grid-template-columns: 1fr;
         }
       }
-    `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0,window.addEventListener("keydown",this.onWindowKeydown)}disconnectedCallback(){this.isConnectedLive=!1,window.removeEventListener("keydown",this.onWindowKeydown),this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}updated(e){e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),e.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId)}selectEventById(e){let s=e.trim();s&&(this.tab="inbox",this.initialEventId=s,this.queueFilter="all",this.visibleInboxEvents.some(i=>i.event_id===s)?this.selectEvent(s):this.selectedEventId=s)}reportError(e){this.errorMessage=e}get visibleInboxEvents(){return this.inbox.events.filter(e=>!ze(e))}get filteredQueueEvents(){let e=this.visibleInboxEvents;return this.queueFilter==="unassigned"?e.filter(s=>!s.instance_page_id):this.queueFilter==="assigned"?e.filter(s=>!!s.instance_page_id):e}get selectedEvent(){let e=this.filteredQueueEvents;if(e.length){if(this.selectedEventId){let s=e.find(i=>i.event_id===this.selectedEventId);if(s)return s}return e[0]}}get userSkills(){return this.skills.filter(e=>!ve(e.id))}get writableSkills(){return this.skills.filter(Ts)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[e,s,i]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.transport.listTools?this.transport.listTools().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);this.runtimes=e.runtimes??[],this.skills=s??[],this.canDismiss=i.includes("dismiss_event"),this.syncSelection(),this.syncHarnessStatesFromInbox();let r=this.selectedEvent;r&&(this.syncCreateFormForEvent(r),r.instance_page_id?this.ensureTitleForPage(r.instance_page_id):this.ensureCandidates(r)),this.prefetchCandidates()}catch(e){this.errorMessage=e instanceof Error?e.message:String(e)}finally{this.loading=!1}}}syncSelection(){let e=this.visibleInboxEvents;if(this.initialEventId&&e.some(i=>i.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&e.some(i=>i.event_id===this.selectedEventId))return;let s=e.find(i=>!i.instance_page_id);this.selectedEventId=s?.event_id??e[0]?.event_id}syncHarnessStatesFromInbox(){let e=!1,s={...this.harnessTriageByEvent};for(let i of this.inbox.events){let r=ze(i);if(r){if(!s[r]){let o=i.provenance?.manual;s[r]={helperEventId:i.event_id,...i.run_id?{runId:i.run_id}:{},mode:o?.mode==="run"?"run":"plan",...o?.harness?{harness:o.harness}:{},status:i.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(s[r].status==="queued"||s[r].status==="running")&&(e=!0,this.harnessPollStartedAt.has(r)||this.harnessPollStartedAt.set(r,Date.now()))}}this.harnessTriageByEvent=s,e&&this.startHarnessPolling()}async loadRows(e,s,i){let r=await i(s?e.cursor:void 0),o=new Map((s?e.events:[]).map(a=>[a.event_id,a])),l=a=>(a.events??[]).forEach(p=>o.set(p.event_id,p));for(l(r);!s&&o.size<e.events.length&&r.has_more&&r.next_cursor;)r=await i(r.next_cursor),l(r);return{events:[...o.values()],...r.next_cursor?{cursor:r.next_cursor}:{},hasMore:!!(r.has_more&&r.next_cursor)}}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{inbox:this.visibleInboxEvents.length},bubbles:!0,composed:!0}))}async loadInbox(e){if(!this.transport?.listInbox)return;let s=e?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,e,async i=>{let r=await this.transport.listInbox({include_diagnostics:!0,limit:50,...i?{cursor:i}:{}});return r.diagnostics&&(s={...r.diagnostics,events:{...s?.events,...r.diagnostics.events}}),r}),this.diagnostics=s,this.emitCountsChanged()}async loadEventLog(e){if(!this.transport?.listEvents)return;let s=this.logLabelFilter.trim()||"escurel:run",i=s===this.logLabel?this.log:{events:[],hasMore:!1},r=await this.loadRows(i,e,o=>this.transport.listEvents({label_skill:s,newest_first:!0,include_system:!0,limit:50,...o?{cursor:o}:{}}));this.logLabel=s,this.log=r}async ensureTitleForPage(e){if(!(!e||this.resolvedTitlesByPage[e]||!this.transport?.expand))try{let s=await this.transport.expand(e),i=P(e,s.frontmatter,s.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[e]:{title:i,skill:s.page?.skill??e.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(e){let s=this.transport;if(!s)return[];let i=[],r=je(`${e.title??""}
-${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map(async h=>{try{let x=await s.resolve(`[[${h}]]`);return!x.exists||!x.page?.page_id?null:{pageId:x.page.page_id,title:P(x.page.page_id,void 0,x.page.slug),skill:x.page.skill}}catch{return null}}));for(let h of g)h&&i.push(h)}let o,l=Dt(e);if(l){let g,h=e.label_skill||"document";if(s.expand)try{let x=await s.expand(l);g=P(l,x.frontmatter,x.page?.slug),h=x.page?.skill??h}catch{}g&&(o={pageId:l,title:g,skill:h},this.ingestDocByEvent={...this.ingestDocByEvent,[e.event_id]:o},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[l]:{title:g,skill:h}})}let a=[],p=Lt(e);if(p&&s.search)try{a=(await s.search(p,{k:8,page_kind:"instance"}))?.hits??[]}catch{a=[]}let f=Ot(e,a,{wikilinkPages:i,...o?{ingestDoc:o}:{}}),c={};for(let g of f)this.resolvedTitlesByPage[g.pageId]||(c[g.pageId]={title:g.title,skill:g.skill});return Object.keys(c).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...c}),f}async ensureCandidates(e){if(!this.transport||e.instance_page_id||this.candidatesByEvent[e.event_id]!==void 0||this.candidatesLoadingByEvent[e.event_id])return;let s=(this.candidateReqSeq.get(e.event_id)??0)+1;this.candidateReqSeq.set(e.event_id,s),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!0};try{let i=await this.findCandidatesForEvent(e);if(this.candidateReqSeq.get(e.event_id)!==s)return;this.candidatesByEvent={...this.candidatesByEvent,[e.event_id]:i}}finally{this.candidateReqSeq.get(e.event_id)===s&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!1})}}async prefetchCandidates(){let e=this.visibleInboxEvents.filter(r=>!r.instance_page_id&&this.candidatesByEvent[r.event_id]===void 0).slice(0,Rs),s=0,i=async()=>{for(;this.isConnectedLive&&s<e.length;){let r=e[s++];await this.ensureCandidates(r)}};await Promise.all(Array.from({length:Math.min(Es,e.length)},()=>i()))}selectEvent(e){if(this.selectedEventId===e)return;this.selectedEventId=e,this.confirmDismissId=void 0,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let s=this.visibleInboxEvents.find(i=>i.event_id===e);s&&(this.syncCreateFormForEvent(s),s.instance_page_id?this.ensureTitleForPage(s.instance_page_id):this.ensureCandidates(s))}onQueueKey(e){if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;let s=this.filteredQueueEvents;if(!s.length)return;let i=Math.max(0,s.findIndex(l=>l.event_id===this.selectedEvent?.event_id)),r=e.key==="ArrowDown"?Math.min(s.length-1,i+1):Math.max(0,i-1),o=s[r];o&&(e.preventDefault(),this.selectEvent(o.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(o.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(e){if(this.createInitEventId===e.event_id)return;this.createInitEventId=e.event_id;let s=this.writableSkills,i=s.find(o=>o.id===e.label_skill)??s.find(o=>o.id==="note")??s[0];this.createSkillId=i?.id??"",this.createTitle=e.title?.trim()??"",this.createNotes=U(e,400);let r={};for(let o of i?.fields??[])o.required&&o.kind==="enum"&&o.values?.length&&(r[o.name]=o.values[0]);this.createFields=r}onCreateSkillChange(e){this.createSkillId=e;let s=this.writableSkills.find(r=>r.id===e),i={};for(let r of s?.fields??[])r.required&&r.kind==="enum"&&r.values?.length&&(i[r.name]=this.createFields[r.name]||r.values[0]);this.createFields=i}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let e=++this.spotlightReqSeq,s=this.spotlightQuery.trim(),i=this.spotlightSkill;this.spotlightLoading=!0;try{let r=[];if(s&&this.transport.search?r=((await this.transport.search(s,{k:10,page_kind:"instance",...i?{skill:i}:{}}))?.hits??[]).filter(l=>l.page_kind!=="skill"&&!ve(l.skill)).reduce((l,a)=>(l.some(p=>p.pageId===a.page_id)||l.push({pageId:a.page_id,title:P(a.page_id,a.frontmatter_excerpt,a.slug),skill:a.skill,snippet:(a.snippet??"").replace(/\s+/g," ").trim()}),l),[]):i&&this.transport.listInstances&&(r=((await this.transport.listInstances(i))?.instances??[]).slice(0,20).map(l=>({pageId:l.page_id,title:P(l.page_id,l.frontmatter),skill:l.skill||i,snippet:typeof l.frontmatter?.summary=="string"?l.frontmatter.summary.trim():""}))),e!==this.spotlightReqSeq)return;this.spotlightResults=r}catch{if(e!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{e===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(e){this.errorMessage="";try{await e()}catch(s){this.errorMessage=gt(s)}}async switchTab(e){this.tab=e,e==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(e){let s=this.tab==="inbox"?"log":"inbox",i={ArrowRight:s,ArrowLeft:s,Home:"inbox",End:"log"}[e.key];i&&(e.preventDefault(),this.switchTab(i),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${i}`)?.focus()))}async assignTarget(e,s,i){let r=s.trim();if(!r){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=e,this.errorMessage="";try{await this.transport.assignEvent(e,r);let o=this.harnessTriageByEvent[e];o?.helperEventId&&this.transport.assignEvent(o.helperEventId,r).catch(()=>{}),this.lastCaptured=void 0;let l=i||this.resolveTargetLabel(r);this.statusMessage=`Assigned to ${l}.`,this.statusOpenPageId=r,this.assignDrafts={...this.assignDrafts,[e]:""},await this.loadInbox(!1);let a=this.visibleInboxEvents.find(p=>!p.instance_page_id&&p.event_id!==e);this.selectedEventId=a?.event_id??this.visibleInboxEvents[0]?.event_id,a&&(this.syncCreateFormForEvent(a),this.ensureCandidates(a))}catch(o){this.errorMessage=o instanceof Error?o.message:String(o)}finally{this.assigningId=void 0}}async dismissInboxEvent(e){if(!this.transport?.dismissEvent){this.errorMessage="This transport does not support dismiss_event.";return}this.dismissingId=e.event_id,this.errorMessage="";try{await this.transport.dismissEvent(e.event_id);let s=this.harnessTriageByEvent[e.event_id];s?.helperEventId&&this.transport.dismissEvent(s.helperEventId).catch(()=>{}),this.confirmDismissId=void 0,this.statusMessage=`Dismissed "${e.title||e.event_id}".`,this.statusOpenPageId=void 0,this.lastCaptured=void 0,await this.loadInbox(!1);let i=this.visibleInboxEvents.find(r=>!r.instance_page_id&&r.event_id!==e.event_id);this.selectedEventId=i?.event_id??this.visibleInboxEvents[0]?.event_id,i&&(this.syncCreateFormForEvent(i),this.ensureCandidates(i))}catch(s){this.errorMessage=s instanceof Error?s.message:String(s),this.confirmDismissId=void 0}finally{this.dismissingId=void 0}}async createAndAssign(e){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let s=this.writableSkills.find(r=>r.id===this.createSkillId);if(!s){this.errorMessage="Choose a writable skill first.";return}let i=this.createTitle.trim();if(!i){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let r=this.ingestDocByEvent[e.event_id]?.pageId,o=Ht(s,{title:i,summary:this.createNotes,fieldValues:this.createFields,event:e,...r?{linkedDocPageId:r}:{}});await this.transport.updatePage(o.pageId,o.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[o.pageId]:{title:i,skill:s.id}},this.candidatesByEvent={},await this.assignTarget(e.event_id,o.pageId,i)}catch(r){this.errorMessage=r instanceof Error?r.message:String(r)}finally{this.creating=!1}}async askHarnessToTriage(e){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let s=this.skills.find(i=>i.id===e.label_skill&&!ve(i.id))?.id||this.userSkills[0]?.id||e.label_skill;if(!s){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=e.event_id,this.errorMessage="";try{let i=this.ingestDocByEvent[e.event_id]?.pageId,r=Ft(e,{skillId:s,mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},...i?{linkedDocPageId:i}:{}}),o=await this.transport.captureEvent(r),l={helperEventId:o.event_id,...o.run_id?{runId:o.run_id}:{},mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[e.event_id]:l},this.harnessPollStartedAt.set(e.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates()}catch(i){this.errorMessage=i instanceof Error?i.message:String(i)}finally{this.harnessStartingFor=void 0}}startHarnessPolling(){this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{this.pollHarnessStates()},$s))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let e=Object.entries(this.harnessTriageByEvent).filter(([,l])=>l.status==="queued"||l.status==="running");if(!e.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let s=Date.now(),i={...this.harnessTriageByEvent},r=!1;for(let[l,a]of e){let p=this.harnessPollStartedAt.get(l)??s;if(!(s-p>Nt))try{let f=await this.transport.listEvents({root_event_id:a.helperEventId,include_system:!0,limit:50}),c=Bt(a.helperEventId,f.events??[],{mode:a.mode,...a.harness?{harness:a.harness}:{},...a.runId?{runId:a.runId}:{}});for(let g of c.suggestedCandidates)if(!g.pageId&&g.wikilink&&this.transport.resolve)try{let h=await this.transport.resolve(`[[${g.wikilink}]]`);h.exists&&h.page?.page_id&&(g.pageId=h.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[h.page.page_id]:{title:P(h.page.page_id,void 0,h.page.slug),skill:h.page.skill}})}catch{}i[l]=c,r=!0}catch{}}r&&(this.harnessTriageByEvent=i),!Object.values(i).some(l=>(l.status==="queued"||l.status==="running")&&s-(this.harnessPollStartedAt.get(l.helperEventId)??s)<=Nt)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(e){let s=this.ingestDocByEvent[e.event_id]?.pageId,i=qt(e,s);try{await navigator.clipboard.writeText(i)}catch{}this.copiedForEvent=e.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===e.event_id&&(this.copiedForEvent=void 0)},2500)}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let e=this.captureSkill.trim();if(!e){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let s=bt({skill:e,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),i=await this.transport.captureEvent(s);this.lastCaptured={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{}},this.statusMessage=`Captured event ${i.event_id}.`,this.statusOpenPageId=void 0,this.captureTitle="",this.captureBody="",await this.loadInbox(!1)}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}finally{this.capturing=!1}}emitOpenPage(e){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(e);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:e},bubbles:!0,composed:!0}))}async openInlinePreview(e){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:e,title:this.resolveTargetLabel(e),skill:e.split("/")[2]||"record",body:""};try{let s=await this.transport.expand(e),i=s.frontmatter??{},r=P(e,i,s.page?.slug),o=s.page?.skill??(e.split("/")[2]||"record"),l=typeof i.summary=="string"&&i.summary.trim()?i.summary.trim():void 0,a=(s.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:e,title:r,skill:o,...l?{summary:l}:{},body:a}}catch(s){this.previewError=s instanceof Error?s.message:String(s)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return u;let e=this.previewPage,s=this.selectedEvent,i=!!(s&&!s.instance_page_id&&e?.pageId&&!this.previewLoading&&!this.previewError);return d`
+    `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0,window.addEventListener("keydown",this.onWindowKeydown)}disconnectedCallback(){this.isConnectedLive=!1,window.removeEventListener("keydown",this.onWindowKeydown),this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}updated(e){e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),e.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId)}selectEventById(e){let n=e.trim();n&&(this.tab="inbox",this.initialEventId=n,this.queueFilter="all",this.visibleInboxEvents.some(i=>i.event_id===n)?this.selectEvent(n):this.selectedEventId=n)}reportError(e){this.errorMessage=e}get visibleInboxEvents(){return this.inbox.events.filter(e=>!Ye(e))}get filteredQueueEvents(){let e=this.visibleInboxEvents;return this.queueFilter==="unassigned"?e.filter(n=>!n.instance_page_id):this.queueFilter==="assigned"?e.filter(n=>!!n.instance_page_id):e}get selectedEvent(){let e=this.filteredQueueEvents;if(e.length){if(this.selectedEventId){let n=e.find(i=>i.event_id===this.selectedEventId);if(n)return n}return e[0]}}get userSkills(){return this.skills.filter(e=>!_e(e.id))}get writableSkills(){return this.skills.filter(cs)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[e,n,i]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.transport.listTools?this.transport.listTools().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);this.runtimes=e.runtimes??[],this.skills=n??[],this.canDismiss=i.includes("dismiss_event"),this.syncSelection(),this.syncHarnessStatesFromInbox();let r=this.selectedEvent;r&&(this.syncCreateFormForEvent(r),r.instance_page_id?this.ensureTitleForPage(r.instance_page_id):this.ensureCandidates(r)),this.prefetchCandidates()}catch(e){this.errorMessage=e instanceof Error?e.message:String(e)}finally{this.loading=!1}}}syncSelection(){let e=this.visibleInboxEvents;if(this.initialEventId&&e.some(i=>i.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&e.some(i=>i.event_id===this.selectedEventId))return;let n=e.find(i=>!i.instance_page_id);this.selectedEventId=n?.event_id??e[0]?.event_id}syncHarnessStatesFromInbox(){let e=!1,n={...this.harnessTriageByEvent};for(let i of this.inbox.events){let r=Ye(i);if(r){if(!n[r]){let o=i.provenance?.manual;n[r]={helperEventId:i.event_id,...i.run_id?{runId:i.run_id}:{},mode:o?.mode==="run"?"run":"plan",...o?.harness?{harness:o.harness}:{},status:i.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(n[r].status==="queued"||n[r].status==="running")&&(e=!0,this.harnessPollStartedAt.has(r)||this.harnessPollStartedAt.set(r,Date.now()))}}this.harnessTriageByEvent=n,e&&(this.startHarnessPolling(),this.pollHarnessStates())}async loadRows(e,n,i){let r=await i(n?e.cursor:void 0),o=new Map((n?e.events:[]).map(l=>[l.event_id,l])),a=l=>(l.events??[]).forEach(u=>o.set(u.event_id,u));for(a(r);!n&&o.size<e.events.length&&r.has_more&&r.next_cursor;)r=await i(r.next_cursor),a(r);return{events:[...o.values()],...r.next_cursor?{cursor:r.next_cursor}:{},hasMore:!!(r.has_more&&r.next_cursor)}}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{inbox:this.visibleInboxEvents.length},bubbles:!0,composed:!0}))}async loadInbox(e){if(!this.transport?.listInbox)return;let n=e?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,e,async i=>{let r=await this.transport.listInbox({include_diagnostics:!0,limit:50,...i?{cursor:i}:{}});return r.diagnostics&&(n={...r.diagnostics,events:{...n?.events,...r.diagnostics.events}}),r}),this.diagnostics=n,this.emitCountsChanged()}async loadEventLog(e){if(!this.transport?.listEvents)return;let n=this.logLabelFilter.trim()||"escurel:run",i=n===this.logLabel?this.log:{events:[],hasMore:!1},r=await this.loadRows(i,e,o=>this.transport.listEvents({label_skill:n,newest_first:!0,include_system:!0,limit:50,...o?{cursor:o}:{}}));this.logLabel=n,this.log=r}async ensureTitleForPage(e){if(!(!e||this.resolvedTitlesByPage[e]||!this.transport?.expand))try{let n=await this.transport.expand(e),i=L(e,n.frontmatter,n.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[e]:{title:i,skill:n.page?.skill??e.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(e){let n=this.transport;if(!n)return[];let i=[],r=Ze(`${e.title??""}
+${e.body??""}`).slice(0,4);if(r.length&&n.resolve){let g=await Promise.all(r.map(async f=>{try{let y=await n.resolve(`[[${f}]]`);return!y.exists||!y.page?.page_id?null:{pageId:y.page.page_id,title:L(y.page.page_id,void 0,y.page.slug),skill:y.page.skill}}catch{return null}}));for(let f of g)f&&i.push(f)}let o,a=on(e);if(a){let g,f=e.label_skill||"document";if(n.expand)try{let y=await n.expand(a);g=L(a,y.frontmatter,y.page?.slug),f=y.page?.skill??f}catch{}g&&(o={pageId:a,title:g,skill:f},this.ingestDocByEvent={...this.ingestDocByEvent,[e.event_id]:o},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[a]:{title:g,skill:f}})}let l=[],u=rn(e);if(u&&n.search)try{l=(await n.search(u,{k:8,page_kind:"instance"}))?.hits??[]}catch{l=[]}let p=an(e,l,{wikilinkPages:i,...o?{ingestDoc:o}:{}}),c={};for(let g of p)this.resolvedTitlesByPage[g.pageId]||(c[g.pageId]={title:g.title,skill:g.skill});return Object.keys(c).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...c}),p}async ensureCandidates(e){if(!this.transport||e.instance_page_id||this.candidatesByEvent[e.event_id]!==void 0||this.candidatesLoadingByEvent[e.event_id])return;let n=(this.candidateReqSeq.get(e.event_id)??0)+1;this.candidateReqSeq.set(e.event_id,n),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!0};try{let i=await this.findCandidatesForEvent(e);if(this.candidateReqSeq.get(e.event_id)!==n)return;this.candidatesByEvent={...this.candidatesByEvent,[e.event_id]:i}}finally{this.candidateReqSeq.get(e.event_id)===n&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!1})}}async prefetchCandidates(){let e=this.visibleInboxEvents.filter(r=>!r.instance_page_id&&this.candidatesByEvent[r.event_id]===void 0).slice(0,ls),n=0,i=async()=>{for(;this.isConnectedLive&&n<e.length;){let r=e[n++];await this.ensureCandidates(r)}};await Promise.all(Array.from({length:Math.min(ds,e.length)},()=>i()))}selectEvent(e){if(this.selectedEventId===e)return;this.selectedEventId=e,this.confirmDismissId=void 0,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let n=this.visibleInboxEvents.find(i=>i.event_id===e);n&&(this.syncCreateFormForEvent(n),n.instance_page_id?this.ensureTitleForPage(n.instance_page_id):this.ensureCandidates(n))}onQueueKey(e){if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;let n=this.filteredQueueEvents;if(!n.length)return;let i=Math.max(0,n.findIndex(a=>a.event_id===this.selectedEvent?.event_id)),r=e.key==="ArrowDown"?Math.min(n.length-1,i+1):Math.max(0,i-1),o=n[r];o&&(e.preventDefault(),this.selectEvent(o.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(o.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(e){if(this.createInitEventId===e.event_id)return;this.createInitEventId=e.event_id;let n=this.writableSkills,i=n.find(o=>o.id===e.label_skill)??n.find(o=>o.id==="note")??n[0];this.createSkillId=i?.id??"",this.createTitle=e.title?.trim()??"",this.createNotes=K(e,400);let r={};for(let o of i?.fields??[])o.required&&o.kind==="enum"&&o.values?.length&&(r[o.name]=o.values[0]);this.createFields=r}onCreateSkillChange(e){this.createSkillId=e;let n=this.writableSkills.find(r=>r.id===e),i={};for(let r of n?.fields??[])r.required&&r.kind==="enum"&&r.values?.length&&(i[r.name]=this.createFields[r.name]||r.values[0]);this.createFields=i}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let e=++this.spotlightReqSeq,n=this.spotlightQuery.trim(),i=this.spotlightSkill;this.spotlightLoading=!0;try{let r=[];if(n&&this.transport.search?r=((await this.transport.search(n,{k:10,page_kind:"instance",...i?{skill:i}:{}}))?.hits??[]).filter(a=>a.page_kind!=="skill"&&!_e(a.skill)).reduce((a,l)=>(a.some(u=>u.pageId===l.page_id)||a.push({pageId:l.page_id,title:L(l.page_id,l.frontmatter_excerpt,l.slug),skill:l.skill,snippet:(l.snippet??"").replace(/\s+/g," ").trim()}),a),[]):i&&this.transport.listInstances&&(r=((await this.transport.listInstances(i))?.instances??[]).slice(0,20).map(a=>({pageId:a.page_id,title:L(a.page_id,a.frontmatter),skill:a.skill||i,snippet:typeof a.frontmatter?.summary=="string"?a.frontmatter.summary.trim():""}))),e!==this.spotlightReqSeq)return;this.spotlightResults=r}catch{if(e!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{e===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(e){this.errorMessage="";try{await e()}catch(n){this.errorMessage=_t(n)}}async switchTab(e){this.tab=e,e==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(e){let n=this.tab==="inbox"?"log":"inbox",i={ArrowRight:n,ArrowLeft:n,Home:"inbox",End:"log"}[e.key];i&&(e.preventDefault(),this.switchTab(i),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${i}`)?.focus()))}async assignTarget(e,n,i){let r=n.trim();if(!r){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=e,this.errorMessage="";try{await this.transport.assignEvent(e,r);let o=this.harnessTriageByEvent[e];o?.helperEventId&&this.transport.assignEvent(o.helperEventId,r).catch(()=>{}),this.lastCaptured=void 0;let a=i||this.resolveTargetLabel(r);this.statusMessage=`Assigned to ${a}.`,this.statusOpenPageId=r,this.assignDrafts={...this.assignDrafts,[e]:""},await this.loadInbox(!1);let l=this.visibleInboxEvents.find(u=>!u.instance_page_id&&u.event_id!==e);this.selectedEventId=l?.event_id??this.visibleInboxEvents[0]?.event_id,l&&(this.syncCreateFormForEvent(l),this.ensureCandidates(l))}catch(o){this.errorMessage=o instanceof Error?o.message:String(o)}finally{this.assigningId=void 0}}async dismissInboxEvent(e){if(!this.transport?.dismissEvent){this.errorMessage="This transport does not support dismiss_event.";return}this.dismissingId=e.event_id,this.errorMessage="";try{await this.transport.dismissEvent(e.event_id);let n=this.harnessTriageByEvent[e.event_id];n?.helperEventId&&this.transport.dismissEvent(n.helperEventId).catch(()=>{}),this.confirmDismissId=void 0,this.statusMessage=`Dismissed "${e.title||e.event_id}".`,this.statusOpenPageId=void 0,this.lastCaptured=void 0,await this.loadInbox(!1);let i=this.visibleInboxEvents.find(r=>!r.instance_page_id&&r.event_id!==e.event_id);this.selectedEventId=i?.event_id??this.visibleInboxEvents[0]?.event_id,i&&(this.syncCreateFormForEvent(i),this.ensureCandidates(i))}catch(n){this.errorMessage=n instanceof Error?n.message:String(n),this.confirmDismissId=void 0}finally{this.dismissingId=void 0}}async createAndAssign(e){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let n=this.writableSkills.find(r=>r.id===this.createSkillId);if(!n){this.errorMessage="Choose a writable skill first.";return}let i=this.createTitle.trim();if(!i){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let r=this.ingestDocByEvent[e.event_id]?.pageId,o=un(n,{title:i,summary:this.createNotes,fieldValues:this.createFields,event:e,...r?{linkedDocPageId:r}:{}});await this.transport.updatePage(o.pageId,o.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[o.pageId]:{title:i,skill:n.id}},this.candidatesByEvent={},await this.assignTarget(e.event_id,o.pageId,i)}catch(r){this.errorMessage=r instanceof Error?r.message:String(r)}finally{this.creating=!1}}async askHarnessToTriage(e){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let n=this.skills.find(i=>i.id===e.label_skill&&!_e(i.id))?.id||this.userSkills[0]?.id||e.label_skill;if(!n){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=e.event_id,this.errorMessage="";try{let i=this.ingestDocByEvent[e.event_id]?.pageId,r=dn(e,{skillId:n,mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},...i?{linkedDocPageId:i}:{}}),o=await this.transport.captureEvent(r),a={helperEventId:o.event_id,...o.run_id?{runId:o.run_id}:{},mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[e.event_id]:a},this.harnessPollStartedAt.set(e.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates()}catch(i){this.errorMessage=i instanceof Error?i.message:String(i)}finally{this.harnessStartingFor=void 0}}startHarnessPolling(){this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{this.pollHarnessStates()},as))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let e=Object.entries(this.harnessTriageByEvent).filter(([,a])=>a.status==="queued"||a.status==="running");if(!e.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let n=Date.now(),i={...this.harnessTriageByEvent},r=!1;for(let[a,l]of e){let u=this.harnessPollStartedAt.get(a)??n;if(!(n-u>pn))try{let p=await this.transport.listEvents({root_event_id:l.helperEventId,include_system:!0,limit:50}),c=ln(l.helperEventId,p.events??[],{mode:l.mode,...l.harness?{harness:l.harness}:{},...l.runId?{runId:l.runId}:{}});for(let g of c.suggestedCandidates)if(!g.pageId&&g.wikilink&&this.transport.resolve)try{let f=await this.transport.resolve(`[[${g.wikilink}]]`);f.exists&&f.page?.page_id&&(g.pageId=f.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[f.page.page_id]:{title:L(f.page.page_id,void 0,f.page.slug),skill:f.page.skill}})}catch{}i[a]=c,r=!0}catch{}}r&&(this.harnessTriageByEvent=i),!Object.values(i).some(a=>(a.status==="queued"||a.status==="running")&&n-(this.harnessPollStartedAt.get(a.helperEventId)??n)<=pn)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(e){let n=this.ingestDocByEvent[e.event_id]?.pageId,i=cn(e,n);try{await navigator.clipboard.writeText(i)}catch{}this.copiedForEvent=e.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===e.event_id&&(this.copiedForEvent=void 0)},2500)}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let e=this.captureSkill.trim();if(!e){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let n=St({skill:e,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),i=await this.transport.captureEvent(n);this.lastCaptured={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{}},this.statusMessage=`Captured event ${i.event_id}.`,this.statusOpenPageId=void 0,this.captureTitle="",this.captureBody="",await this.loadInbox(!1)}catch(n){this.errorMessage=n instanceof Error?n.message:String(n)}finally{this.capturing=!1}}emitOpenPage(e){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(e);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:e},bubbles:!0,composed:!0}))}async openInlinePreview(e){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:e,title:this.resolveTargetLabel(e),skill:e.split("/")[2]||"record",body:""};try{let n=await this.transport.expand(e),i=n.frontmatter??{},r=L(e,i,n.page?.slug),o=n.page?.skill??(e.split("/")[2]||"record"),a=typeof i.summary=="string"&&i.summary.trim()?i.summary.trim():void 0,l=(n.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:e,title:r,skill:o,...a?{summary:a}:{},body:l}}catch(n){this.previewError=n instanceof Error?n.message:String(n)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return h;let e=this.previewPage,n=this.selectedEvent,i=!!(n&&!n.instance_page_id&&e?.pageId&&!this.previewLoading&&!this.previewError);return d`
       <div
         class="inline-preview-backdrop"
         role="dialog"
@@ -1334,18 +1630,18 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
           <div class="inline-preview-head">
             <div class="candidate-title-group">
               <span class="candidate-title">${e?.title||"Loading\u2026"}</span>
-              ${e?.skill?d`<span class="skill-pill">${this.humanizeSkillLabel(e.skill)}</span>`:u}
+              ${e?.skill?d`<span class="skill-pill">${this.humanizeSkillLabel(e.skill)}</span>`:h}
             </div>
             <div class="candidate-actions">
               ${i?d`<button
                     type="button"
                     class="primary"
                     data-action="assign-inline-preview"
-                    ?disabled=${this.assigningId===s.event_id}
-                    @click=${()=>{let r=e.pageId,o=e.title;this.previewOpen=!1,this.assignTarget(s.event_id,r,o)}}
+                    ?disabled=${this.assigningId===n.event_id}
+                    @click=${()=>{let r=e.pageId,o=e.title;this.previewOpen=!1,this.assignTarget(n.event_id,r,o)}}
                   >
                     Assign
-                  </button>`:u}
+                  </button>`:h}
               <button
                 type="button"
                 data-action="close-inline-preview"
@@ -1357,14 +1653,14 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
           </div>
           <div class="inline-preview-body">
             ${this.previewLoading?d`<div class="loading-card">Loading record…</div>`:this.previewError?d`<div class="banner error">${this.previewError}</div>`:d`
-                    ${e?.summary?d`<p class="event-body"><strong>${e.summary}</strong></p>`:u}
+                    ${e?.summary?d`<p class="event-body"><strong>${e.summary}</strong></p>`:h}
                     ${e?.body?d`<pre class="inline-preview-pre">${e.body.slice(0,4e3)}</pre>`:d`<p class="helper-note">No body text on this record.</p>`}
                     <span class="row-meta">${e?.pageId}</span>
                   `}
           </div>
         </div>
       </div>
-    `}emitOpenRun(e){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:e,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(e){return e==="eligible"||e==="ready"||e==="processed"?"ok":e==="claimed"?"accent":e==="incomplete"||e==="unavailable"||e==="awaiting_assignment"||e==="queued"?"warn":e==="requirements_unmet"||e==="rejected"||e==="error"||e==="dead_letter"?"bad":"accent"}humanizeSkillLabel(e){return e.replace(/[_-]+/g," ").replace(/\b\w/g,s=>s.toUpperCase())}async triggerAssignedEvent(e,s){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support triggering runs.";return}let i=(e.label_skill??"").trim();if(!i||i.startsWith("escurel:")){this.errorMessage="This event does not have a runnable skill.";return}let r=`${e.event_id}:${s}`;if(!this.triggeringEventKey){this.triggeringEventKey=r,this.errorMessage="";try{let l=z(this.runtimes).harnesses[0]?.name,a=await this.transport.captureEvent({label_skill:i,...e.instance_page_id?{instance_page_id:e.instance_page_id}:{},source:"workbench",mime:"text/plain",title:e.title?.trim()||`${this.humanizeSkillLabel(i)}`,body:e.body?.trim()||`Triggered from inbox event ${e.event_id}.`,provenance:{manual:{mode:s,...l?{harness:l}:{}},triggered_from_event_id:e.event_id}});this.triggeredRunByEvent={...this.triggeredRunByEvent,[e.event_id]:{eventId:a.event_id,...a.run_id?{runId:a.run_id}:{},mode:s}},this.lastCaptured={eventId:a.event_id,...a.run_id?{runId:a.run_id}:{}},this.statusMessage=`${s==="plan"?"Plan":"Run"} queued (${a.event_id}).`,this.statusOpenPageId=e.instance_page_id??void 0,this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),await this.loadInbox(!1)}catch(o){this.errorMessage=o instanceof Error?o.message:String(o)}finally{this.triggeringEventKey=""}}}humanizeStatus(e,s,i){let r=s?.state??"";return e.status==="processed"||r==="processed"?{label:"Processed",tone:"ok"}:r==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:r==="recovering"?{label:"Recovering",tone:"warn",hint:s?.reason||"Server recently restarted; waiting for the claim recovery window before picking up pre-restart events."}:r==="dead_letter"||r==="error"||r==="rejected"?{label:"Failed",tone:"bad",...s?.reason?{hint:s.reason}:{}}:!e.instance_page_id&&!e.run_id?i?.hasSuggestedCandidate?{label:"Match suggested",tone:"teal"}:{label:"Needs assignment",tone:"warn"}:r==="eligible"||r==="ready"?{label:"Ready",tone:"ok"}:r==="incomplete"?{label:"Incomplete",tone:"warn",hint:"Waiting for an eligible runner."}:r==="requirements_unmet"||r==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:{label:e.status==="inbox"?"Waiting":e.status,tone:this.diagTone(r||e.status)}}resolveTargetLabel(e){let s=this.resolvedTitlesByPage[e];return s?s.title:P(e)}renderCaptureDrawer(){if(!this.captureOpen)return u;let e=z(this.runtimes);return d`
+    `}emitOpenRun(e){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:e,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(e){return e==="eligible"||e==="ready"||e==="processed"?"ok":e==="claimed"?"accent":e==="incomplete"||e==="unavailable"||e==="awaiting_assignment"||e==="queued"?"warn":e==="requirements_unmet"||e==="rejected"||e==="error"||e==="dead_letter"?"bad":"accent"}humanizeSkillLabel(e){return e.replace(/[_-]+/g," ").replace(/\b\w/g,n=>n.toUpperCase())}async triggerAssignedEvent(e,n){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support triggering runs.";return}let i=(e.label_skill??"").trim();if(!i||i.startsWith("escurel:")){this.errorMessage="This event does not have a runnable skill.";return}let r=`${e.event_id}:${n}`;if(!this.triggeringEventKey){this.triggeringEventKey=r,this.errorMessage="";try{let a=V(this.runtimes).harnesses[0]?.name,l=await this.transport.captureEvent({label_skill:i,...e.instance_page_id?{instance_page_id:e.instance_page_id}:{},source:"workbench",mime:"text/plain",title:e.title?.trim()||`${this.humanizeSkillLabel(i)}`,body:e.body?.trim()||`Triggered from inbox event ${e.event_id}.`,provenance:{manual:{mode:n,...a?{harness:a}:{}},triggered_from_event_id:e.event_id}});this.triggeredRunByEvent={...this.triggeredRunByEvent,[e.event_id]:{eventId:l.event_id,...l.run_id?{runId:l.run_id}:{},mode:n}},this.lastCaptured={eventId:l.event_id,...l.run_id?{runId:l.run_id}:{}},this.statusMessage=`${n==="plan"?"Plan":"Run"} queued (${l.event_id}).`,this.statusOpenPageId=e.instance_page_id??void 0,this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),await this.loadInbox(!1)}catch(o){this.errorMessage=o instanceof Error?o.message:String(o)}finally{this.triggeringEventKey=""}}}humanizeStatus(e,n,i){let r=n?.state??"";return e.status==="processed"||r==="processed"?{label:"Processed",tone:"ok"}:r==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:r==="recovering"?{label:"Recovering",tone:"warn",hint:n?.reason||"Server recently restarted; waiting for the claim recovery window before picking up pre-restart events."}:r==="dead_letter"||r==="error"||r==="rejected"?{label:"Failed",tone:"bad",...n?.reason?{hint:n.reason}:{}}:!e.instance_page_id&&!e.run_id?i?.hasSuggestedCandidate?{label:"Match suggested",tone:"teal"}:{label:"Needs assignment",tone:"warn"}:r==="eligible"||r==="ready"?{label:"Ready",tone:"ok"}:r==="incomplete"?{label:"Incomplete",tone:"warn",hint:"Waiting for an eligible runner."}:r==="requirements_unmet"||r==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:{label:e.status==="inbox"?"Waiting":e.status,tone:this.diagTone(r||e.status)}}resolveTargetLabel(e){let n=this.resolvedTitlesByPage[e];return n?n.title:L(e)}renderCaptureDrawer(){if(!this.captureOpen)return h;let e=V(this.runtimes);return d`
       <section class="capture-drawer" aria-label="Capture event or quick trigger">
         <div class="field">
           <label for="capture-skill">Skill (label_skill)</label>
@@ -1374,7 +1670,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             type="text"
             placeholder="vendor"
             .value=${this.captureSkill}
-            @input=${s=>{this.captureSkill=s.target.value}}
+            @input=${n=>{this.captureSkill=n.target.value}}
           />
         </div>
         <div class="field">
@@ -1385,7 +1681,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             type="text"
             placeholder="instances/vendor/nordic-freight"
             .value=${this.capturePageId}
-            @input=${s=>{this.capturePageId=s.target.value}}
+            @input=${n=>{this.capturePageId=n.target.value}}
           />
         </div>
         <div class="field">
@@ -1394,7 +1690,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             id="capture-mode"
             name="capture-mode"
             .value=${this.captureMode}
-            @change=${s=>{this.captureMode=s.target.value}}
+            @change=${n=>{this.captureMode=n.target.value}}
           >
             <option value="run">Run now</option>
             <option value="plan">Plan first</option>
@@ -1406,10 +1702,10 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             id="capture-harness"
             name="capture-harness"
             .value=${this.captureHarness}
-            @change=${s=>{this.captureHarness=s.target.value}}
+            @change=${n=>{this.captureHarness=n.target.value}}
           >
             <option value="">Auto</option>
-            ${e.harnesses.map(s=>d`<option value=${s.name}>${s.name}</option>`)}
+            ${e.harnesses.map(n=>d`<option value=${n.name}>${n.name}</option>`)}
           </select>
         </div>
         <div class="field full-row">
@@ -1420,7 +1716,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             type="text"
             placeholder="Manual SLA check"
             .value=${this.captureTitle}
-            @input=${s=>{this.captureTitle=s.target.value}}
+            @input=${n=>{this.captureTitle=n.target.value}}
           />
         </div>
         <div class="field full-row">
@@ -1430,7 +1726,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
             name="capture-body"
             placeholder="Started from the workbench."
             .value=${this.captureBody}
-            @input=${s=>{this.captureBody=s.target.value}}
+            @input=${n=>{this.captureBody=n.target.value}}
           ></textarea>
         </div>
         <div class="drawer-actions full-row">
@@ -1451,61 +1747,74 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
           </button>
         </div>
       </section>
-    `}renderHarnessCard(e){let s=this.harnessTriageByEvent[e.event_id];if(!s)return u;let i=s.status==="queued"||s.status==="running";return d`
-      <section class="harness-card" data-harness-triage=${e.event_id}>
+    `}async openWikilink(e){if(this.transport?.resolve)try{let i=(await this.transport.resolve(e))?.page?.page_id;if(i){this.emitOpenPage(i);return}}catch{}this.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:e,bubbles:!0,composed:!0}))}renderHarnessCard(e){let n=this.harnessTriageByEvent[e.event_id];if(!n)return h;let i=n.status==="queued"||n.status==="running",r=n.status==="failed",o=r&&/not logged in|\/login/i.test(n.summary??"");return d`
+      <section
+        class=${`harness-card ${r?"failed":""}`}
+        data-harness-triage=${e.event_id}
+      >
         <div class="candidate-head">
           <span class="section-label">
-            ${i?"Harness triaging\u2026":s.status==="failed"?"Harness triage failed":"Harness recommendation"}
+            ${i?"Harness triaging\u2026":r?"Harness triage failed":"Harness recommendation"}
           </span>
           <div class="candidate-actions">
-            ${s.harness?d`<span class="skill-pill">${s.harness}</span>`:u}
+            ${n.harness?d`<span class="skill-pill">${n.harness}</span>`:h}
             <button
               type="button"
               class="ghost"
-              data-open-run=${s.runId??s.helperEventId}
-              @click=${()=>this.emitOpenRun({eventId:s.helperEventId,...s.runId?{runId:s.runId}:{}})}
+              data-open-run=${n.runId??n.helperEventId}
+              @click=${()=>this.emitOpenRun({eventId:n.helperEventId,...n.runId?{runId:n.runId}:{}})}
             >
               Open run →
             </button>
           </div>
         </div>
-        ${s.summary?d`<p class="event-body">${s.summary}</p>`:u}
-        ${s.steps.length?d`<ul class="harness-steps">
-              ${s.steps.map(r=>d`<li>${r}</li>`)}
-            </ul>`:i?d`<p class="helper-note">Searching your knowledge base and preparing suggestions…</p>`:u}
-        ${s.suggestedCandidates.some(r=>r.pageId)?d`<div class="other-matches">
-              ${s.suggestedCandidates.filter(r=>!!r.pageId).map(r=>d`
+        ${r?d`
+              ${n.summary?d`<p class="harness-error-msg">${n.summary}</p>`:h}
+              ${o?d`<p class="helper-note">
+                    Authenticate this harness CLI (for example, run <code>claude /login</code> in your terminal) or choose another harness below.
+                  </p>`:h}
+            `:n.summary?d`<div
+                class="harness-summary markdown-body"
+                @escurel-wikilink=${a=>void this.openWikilink(a.detail)}
+              >
+                ${Zt(n.summary)}
+              </div>`:h}
+        ${n.steps.length?d`<ul class="harness-steps">
+              ${n.steps.map(a=>d`<li>${a}</li>`)}
+            </ul>`:i?d`<p class="helper-note">Searching your knowledge base and preparing suggestions…</p>`:h}
+        ${n.suggestedCandidates.some(a=>a.pageId)?d`<div class="other-matches">
+              ${n.suggestedCandidates.filter(a=>!!a.pageId).map(a=>d`
                     <div class="match-row">
                       <div class="match-row-main">
                         <div class="match-row-title">
-                          <span class="match-row-name">${this.resolveTargetLabel(r.pageId)}</span>
-                          <span class="skill-pill">${this.humanizeSkillLabel(r.pageId.split("/")[2]||"record")}</span>
+                          <span class="match-row-name">${this.resolveTargetLabel(a.pageId)}</span>
+                          <span class="skill-pill">${this.humanizeSkillLabel(a.pageId.split("/")[2]||"record")}</span>
                         </div>
-                        ${r.rationale?d`<span class="match-row-snippet">${r.rationale}</span>`:u}
+                        ${a.rationale?d`<span class="match-row-snippet">${a.rationale}</span>`:h}
                       </div>
                       <div class="match-row-actions">
                         <button
                           type="button"
                           class="ghost"
-                          @click=${()=>this.emitOpenPage(r.pageId)}
+                          @click=${()=>this.emitOpenPage(a.pageId)}
                         >
                           Preview
                         </button>
                         <button
                           type="button"
                           class="primary"
-                          data-assign-harness-btn=${r.pageId}
+                          data-assign-harness-btn=${a.pageId}
                           ?disabled=${this.assigningId===e.event_id}
-                          @click=${()=>void this.assignTarget(e.event_id,r.pageId)}
+                          @click=${()=>void this.assignTarget(e.event_id,a.pageId)}
                         >
                           Assign
                         </button>
                       </div>
                     </div>
                   `)}
-            </div>`:u}
+            </div>`:h}
       </section>
-    `}renderAssignmentAssistant(e,s){let i=z(this.runtimes),r=i.onlineCount>0,o=this.assistExpandedByEvent[e.event_id]??!s,l=this.spotlightQuery.trim(),a=l.startsWith("markdown/")||l.startsWith("instances/");if(!o)return d`
+    `}renderAssignmentAssistant(e,n){let i=V(this.runtimes),r=i.onlineCount>0,o=this.assistExpandedByEvent[e.event_id]??!n,a=this.spotlightQuery.trim(),l=a.startsWith("markdown/")||a.startsWith("instances/");if(!o)return d`
         <button
           type="button"
           class="assist-toggle"
@@ -1514,9 +1823,9 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
         >
           Find another record, ask a harness, or create new
         </button>
-      `;let f=(this.writableSkills.find(c=>c.id===this.createSkillId)?.fields??[]).filter(c=>c.required&&c.name!=="title"&&c.name!=="name"&&c.name!=="at");return d`
+      `;let p=(this.writableSkills.find(c=>c.id===this.createSkillId)?.fields??[]).filter(c=>c.required&&c.name!=="title"&&c.name!=="name"&&c.name!=="at");return d`
       <section class="assist-box" data-assist-panel=${e.event_id}>
-        ${s?d`<div class="candidate-head">
+        ${n?d`<div class="candidate-head">
               <span class="section-label">Assignment assistant</span>
               <button
                 type="button"
@@ -1588,13 +1897,13 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                           ${c.title||this.humanizeSkillLabel(c.id)}
                         </button>
                       `)}
-                  </div>`:u}
-              ${this.spotlightLoading?d`<div class="loading-card">Searching records…</div>`:this.spotlightResults.length||a?d`<div class="other-matches">
-                      ${a?d`
+                  </div>`:h}
+              ${this.spotlightLoading?d`<div class="loading-card">Searching records…</div>`:this.spotlightResults.length||l?d`<div class="other-matches">
+                      ${l?d`
                             <div class="match-row">
                               <div class="match-row-main">
                                 <div class="match-row-title">
-                                  <span class="match-row-name">${l}</span>
+                                  <span class="match-row-name">${a}</span>
                                   <span class="skill-pill">Direct path</span>
                                 </div>
                               </div>
@@ -1604,13 +1913,13 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                                   class="primary"
                                   data-assign-direct-btn=${e.event_id}
                                   ?disabled=${this.assigningId===e.event_id}
-                                  @click=${()=>void this.assignTarget(e.event_id,l)}
+                                  @click=${()=>void this.assignTarget(e.event_id,a)}
                                 >
                                   Assign
                                 </button>
                               </div>
                             </div>
-                          `:u}
+                          `:h}
                       ${this.spotlightResults.map(c=>d`
                           <div class="match-row" data-search-hit=${c.pageId}>
                             <div class="match-row-main">
@@ -1618,7 +1927,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                                 <span class="match-row-name" title=${c.title}>${c.title}</span>
                                 <span class="skill-pill">${this.humanizeSkillLabel(c.skill)}</span>
                               </div>
-                              ${c.snippet?d`<span class="match-row-snippet">${c.snippet}</span>`:u}
+                              ${c.snippet?d`<span class="match-row-snippet">${c.snippet}</span>`:h}
                             </div>
                             <div class="match-row-actions">
                               <button
@@ -1640,7 +1949,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                           </div>
                         `)}
                     </div>`:this.spotlightTouched?d`<p class="helper-note">No matching records found. Try another term, pick a skill above, or switch to Create New.</p>`:d`<p class="helper-note">Type a topic or click a skill pill to browse existing records.</p>`}
-            `:u}
+            `:h}
 
         ${this.assistMode==="harness"?r?d`
                 <p class="helper-note">
@@ -1729,7 +2038,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                     ${this.copiedForEvent===e.event_id?"Copied":"Copy Triage Prompt"}
                   </button>
                 </div>
-              `:u}
+              `:h}
 
         ${this.assistMode==="create"?this.writableSkills.length?d`
                 <div class="create-grid">
@@ -1753,7 +2062,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                       @input=${c=>{this.createTitle=c.target.value}}
                     />
                   </div>
-                  ${f.map(c=>c.kind==="enum"&&c.values?.length?d`
+                  ${p.map(c=>c.kind==="enum"&&c.values?.length?d`
                           <div class="field">
                             <label for=${`create-field-${c.name}`}>${c.label||this.humanizeSkillLabel(c.name)}</label>
                             <select
@@ -1795,16 +2104,16 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                     ${this.creating?d`<span class="escurel-spinner" aria-hidden="true"></span>Creating…`:"Create & Assign"}
                   </button>
                 </div>
-              `:d`<p class="helper-note">No writable markdown skills are available in this knowledge base.</p>`:u}
+              `:d`<p class="helper-note">No writable markdown skills are available in this knowledge base.</p>`:h}
       </section>
-    `}renderDetailPane(e){let s=this.diagnostics?.events?.[e.event_id],i=this.candidatesByEvent[e.event_id],r=!!this.candidatesLoadingByEvent[e.event_id],o=!!(!e.instance_page_id&&i?.some(g=>g.confidence==="high"||g.confidence==="medium")),l=this.humanizeStatus(e,s,{hasSuggestedCandidate:o}),a=Be(e)||U(e,420),p=this.ingestDocByEvent[e.event_id],f=i?.[0],c=i?.slice(1)??[];return d`
+    `}renderDetailPane(e){let n=this.diagnostics?.events?.[e.event_id],i=this.candidatesByEvent[e.event_id],r=!!this.candidatesLoadingByEvent[e.event_id],o=!!(!e.instance_page_id&&i?.some(g=>g.confidence==="high"||g.confidence==="medium")),a=this.humanizeStatus(e,n,{hasSuggestedCandidate:o}),l=Ne(e)||K(e,420),u=this.ingestDocByEvent[e.event_id],p=i?.[0],c=i?.slice(1)??[];return d`
       <div class="detail-inner" data-detail-event-id=${e.event_id}>
         <div class="detail-header">
           <div class="detail-title-row">
             <h2 class="detail-title">${e.title||e.event_id}</h2>
             <div class="detail-header-actions">
-              <span class=${`badge ${l.tone}`} data-diag-state=${s?.state??""}>
-                <span class="event-status-dot" aria-hidden="true"></span>${l.label}
+              <span class=${`badge ${a.tone}`} data-diag-state=${n?.state??""}>
+                <span class="event-status-dot" aria-hidden="true"></span>${a.label}
               </span>
               ${this.canDismiss&&this.transport?.dismissEvent&&e.status==="inbox"?d`<button
                     type="button"
@@ -1815,69 +2124,69 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                     @click=${()=>{this.confirmDismissId=this.confirmDismissId===e.event_id?void 0:e.event_id}}
                   >
                     Dismiss
-                  </button>`:u}
+                  </button>`:h}
             </div>
           </div>
-          ${this.confirmDismissId===e.event_id?At({message:`Dismiss "${e.title||e.event_id}" from Inbox?`,button:"Dismiss",detail:"Removes this item from your Inbox without assigning it to a record."},()=>void this.dismissInboxEvent(e),()=>{this.confirmDismissId=void 0},{busy:this.dismissingId===e.event_id,busyLabel:"Dismissing\u2026"}):u}
+          ${this.confirmDismissId===e.event_id?Ht({message:`Dismiss "${e.title||e.event_id}" from Inbox?`,button:"Dismiss",detail:"Removes this item from your Inbox without assigning it to a record."},()=>void this.dismissInboxEvent(e),()=>{this.confirmDismissId=void 0},{busy:this.dismissingId===e.event_id,busyLabel:"Dismissing\u2026"}):h}
           <div class="event-meta">
             <span>${this.humanizeSkillLabel(e.label_skill)}</span>
-            ${e.source?d`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:u}
-            ${e.at?d`<span title=${ge(e.at)}>· ${Oe(e.at)}</span>`:u}
+            ${e.source?d`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:h}
+            ${e.at?d`<span title=${ve(e.at)}>· ${je(e.at)}</span>`:h}
           </div>
         </div>
 
-        ${a||p&&f?.pageId!==p.pageId?d`
+        ${l||u&&p?.pageId!==u.pageId?d`
               <div class="preview-block">
-                ${a?d`<p class="event-body">${a}</p>`:u}
-                ${p&&f?.pageId!==p.pageId?d`<div class="linked-doc-row">
-                      <span>Uploaded file: <strong>${p.title}</strong></span>
+                ${l?d`<p class="event-body">${l}</p>`:h}
+                ${u&&p?.pageId!==u.pageId?d`<div class="linked-doc-row">
+                      <span>Uploaded file: <strong>${u.title}</strong></span>
                       <button
                         type="button"
                         class="link"
-                        @click=${()=>this.emitOpenPage(p.pageId)}
+                        @click=${()=>this.emitOpenPage(u.pageId)}
                       >
                         Open
                       </button>
-                    </div>`:u}
+                    </div>`:h}
               </div>
-            `:u}
+            `:h}
 
-        ${l.hint?d`<div class="diag-line">${l.hint}</div>`:u}
+        ${a.hint?d`<div class="diag-line">${a.hint}</div>`:h}
 
-        ${e.instance_page_id?(()=>{let h=z(this.runtimes).onlineCount>0,x=this.humanizeSkillLabel(e.label_skill||"Skill"),$=!!this.transport?.captureEvent&&e.status!=="processed"&&!e.run_id&&!!e.label_skill&&!e.label_skill.startsWith("escurel:"),_=this.triggeredRunByEvent[e.event_id],y=this.triggeringEventKey===`${e.event_id}:run`,k=this.triggeringEventKey===`${e.event_id}:plan`,w=!!this.triggeringEventKey;return d`
+        ${e.instance_page_id?(()=>{let f=V(this.runtimes).onlineCount>0,y=this.humanizeSkillLabel(e.label_skill||"Skill"),w=!!this.transport?.captureEvent&&e.status!=="processed"&&!e.run_id&&!!e.label_skill&&!e.label_skill.startsWith("escurel:"),_=this.triggeredRunByEvent[e.event_id],x=this.triggeringEventKey===`${e.event_id}:run`,$=this.triggeringEventKey===`${e.event_id}:plan`,k=!!this.triggeringEventKey;return d`
                 <section class="assigned-card">
                   <div class="assigned-info">
                     <span class="section-label">Assigned record</span>
                     <span class="assigned-title">${this.resolveTargetLabel(e.instance_page_id)}</span>
                   </div>
                   <div class="candidate-actions">
-                    ${$&&h?d`<button
+                    ${w&&f?d`<button
                             type="button"
                             class="primary"
                             data-run-assigned=${e.event_id}
-                            ?disabled=${w}
+                            ?disabled=${k}
                             @click=${()=>void this.triggerAssignedEvent(e,"run")}
                           >
-                            ${y?d`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`:`Run ${x}`}
+                            ${x?d`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`:`Run ${y}`}
                           </button>
                           <button
                             type="button"
                             data-plan-assigned=${e.event_id}
-                            ?disabled=${w}
+                            ?disabled=${k}
                             @click=${()=>void this.triggerAssignedEvent(e,"plan")}
                           >
-                            ${k?d`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`:`Plan ${x}`}
-                          </button>`:$&&!h?d`<button
+                            ${$?d`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`:`Plan ${y}`}
+                          </button>`:w&&!f?d`<button
                             type="button"
                             class="primary"
                             data-action="start-runner"
                             @click=${()=>this.emitStartRunner()}
                           >
                             Start Local Runner
-                          </button>`:u}
+                          </button>`:h}
                     <button
                       type="button"
-                      class=${$?"":"primary"}
+                      class=${w?"":"primary"}
                       data-open-page=${e.instance_page_id}
                       @click=${()=>this.emitOpenPage(e.instance_page_id)}
                     >
@@ -1895,34 +2204,34 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                             @click=${()=>this.emitOpenRun({..._.runId?{runId:_.runId}:{},eventId:_.eventId,skill:e.label_skill,pageId:e.instance_page_id})}
                           >
                             View run →
-                          </button>`:u}
+                          </button>`:h}
                   </div>
                 </section>
               `})():d`
-              ${r&&!i?d`<div class="loading-card">Searching your knowledge base for matching records…</div>`:f?d`
-                      <section class="candidate-primary" data-top-candidate=${f.pageId}>
+              ${r&&!i?d`<div class="loading-card">Searching your knowledge base for matching records…</div>`:p?d`
+                      <section class="candidate-primary" data-top-candidate=${p.pageId}>
                         <div class="candidate-head">
                           <span class="section-label">Suggested match</span>
-                          <span class="badge teal">${f.reason}</span>
+                          <span class="badge teal">${p.reason}</span>
                         </div>
                         <div class="candidate-title-group">
-                          <span class="candidate-title">${f.title}</span>
-                          <span class="skill-pill">${this.humanizeSkillLabel(f.skill)}</span>
+                          <span class="candidate-title">${p.title}</span>
+                          <span class="skill-pill">${this.humanizeSkillLabel(p.skill)}</span>
                         </div>
-                        ${f.snippet?d`<p class="candidate-snippet">${f.snippet}</p>`:u}
+                        ${p.snippet?d`<p class="candidate-snippet">${p.snippet}</p>`:h}
                         <div class="candidate-actions">
                           <button
                             type="button"
                             class="primary"
-                            data-assign-candidate-btn=${f.pageId}
+                            data-assign-candidate-btn=${p.pageId}
                             ?disabled=${this.assigningId===e.event_id}
-                            @click=${()=>void this.assignTarget(e.event_id,f.pageId,f.title)}
+                            @click=${()=>void this.assignTarget(e.event_id,p.pageId,p.title)}
                           >
-                            ${this.assigningId===e.event_id?d`<span class="escurel-spinner" aria-hidden="true"></span>Assigning…`:`Assign to "${f.title}"`}
+                            ${this.assigningId===e.event_id?d`<span class="escurel-spinner" aria-hidden="true"></span>Assigning…`:`Assign to "${p.title}"`}
                           </button>
                           <button
                             type="button"
-                            @click=${()=>this.emitOpenPage(f.pageId)}
+                            @click=${()=>this.emitOpenPage(p.pageId)}
                           >
                             Preview
                           </button>
@@ -1960,27 +2269,27 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                                   </div>
                                 `)}
                             </div>
-                          `:u}
-                    `:u}
+                          `:h}
+                    `:h}
 
               ${this.renderHarnessCard(e)}
-              ${!r||i?this.renderAssignmentAssistant(e,!!f):u}
+              ${!r||i?this.renderAssignmentAssistant(e,!!p):h}
             `}
 
         <details class="event-details">
           <summary>Technical details</summary>
           <div class="details-grid">
             <span>Event ID: ${e.event_id}</span>
-            ${e.instance_page_id?d`<span>Target path: ${e.instance_page_id}</span>`:u}
-            ${s?.reason?d`<span>Diagnostic: ${s.reason}</span>`:u}
-            ${Fe(e)?d`<details class="event-raw">
+            ${e.instance_page_id?d`<span>Target path: ${e.instance_page_id}</span>`:h}
+            ${n?.reason?d`<span>Diagnostic: ${n.reason}</span>`:h}
+            ${Ue(e)?d`<details class="event-raw">
                   <summary>Raw event data</summary>
-                  <pre>${qe(e.body??void 0)}</pre>
-                </details>`:u}
+                  <pre>${We(e.body??void 0)}</pre>
+                </details>`:h}
           </div>
         </details>
       </div>
-    `}renderLogEventCard(e){let s=Be(e),i=this.humanizeStatus(e,void 0);return d`
+    `}renderLogEventCard(e){let n=Ne(e),i=this.humanizeStatus(e,void 0);return d`
       <article class="event-card" data-event-id=${e.event_id}>
         <div class="event-top">
           <span class="event-title">${e.title||e.event_id}</span>
@@ -1990,11 +2299,11 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
         </div>
         <div class="event-meta">
           <span>${this.humanizeSkillLabel(e.label_skill)}</span>
-          ${e.source?d`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:u}
-          ${e.at?d`<span>· ${ge(e.at)}</span>`:u}
+          ${e.source?d`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:h}
+          ${e.at?d`<span>· ${ve(e.at)}</span>`:h}
           ${e.instance_page_id?d`<span>· ${this.resolveTargetLabel(e.instance_page_id)}</span>`:d`<span>· Unassigned</span>`}
         </div>
-        ${s?d`<p class="event-body">${s}</p>`:u}
+        ${n?d`<p class="event-body">${n}</p>`:h}
         <div class="event-actions">
           ${e.instance_page_id?d`<button
                 type="button"
@@ -2002,24 +2311,24 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                 @click=${()=>this.emitOpenPage(e.instance_page_id)}
               >
                 Open record
-              </button>`:u}
+              </button>`:h}
           ${e.run_id?d`<button
                 type="button"
                 data-open-run=${e.run_id}
                 @click=${()=>this.emitOpenRun({runId:e.run_id,eventId:e.event_id,skill:e.label_skill,...e.instance_page_id?{pageId:e.instance_page_id}:{}})}
               >
                 View run →
-              </button>`:u}
+              </button>`:h}
         </div>
         <details class="event-details">
           <summary>Details</summary>
           <div class="details-grid">
             <span>Event ID: ${e.event_id}</span>
-            ${e.instance_page_id?d`<span>Target path: ${e.instance_page_id}</span>`:u}
-            ${Fe(e)?d`<details class="event-raw">
+            ${e.instance_page_id?d`<span>Target path: ${e.instance_page_id}</span>`:h}
+            ${Ue(e)?d`<details class="event-raw">
                   <summary>Raw event data</summary>
-                  <pre>${qe(e.body??void 0)}</pre>
-                </details>`:u}
+                  <pre>${We(e.body??void 0)}</pre>
+                </details>`:h}
           </div>
         </details>
       </article>
@@ -2027,7 +2336,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
         <div class="empty-state empty-state-margin" role="status">
           ${this.loading?"Loading inbox\u2026":"Inbox is clear. Capture an event to trigger a run."}
         </div>
-      `;let s=e.filter(a=>!a.instance_page_id).length,i=e.length-s,r=s>0&&i>0,o=this.filteredQueueEvents,l=this.selectedEvent;return d`
+      `;let n=e.filter(l=>!l.instance_page_id).length,i=e.length-n,r=n>0&&i>0,o=this.filteredQueueEvents,a=this.selectedEvent;return d`
       <div class="triage-split">
         <aside class="queue-pane" aria-label="Inbox queue">
           ${r?d`
@@ -2048,7 +2357,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                     aria-pressed=${this.queueFilter==="unassigned"?"true":"false"}
                     @click=${()=>{this.queueFilter="unassigned"}}
                   >
-                    Needs assignment (${s})
+                    Needs assignment (${n})
                   </button>
                   <button
                     type="button"
@@ -2060,29 +2369,29 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                     Assigned (${i})
                   </button>
                 </div>
-              `:u}
+              `:h}
           <div class="queue-list" @keydown=${this.onQueueKey}>
-            ${o.map(a=>{let p=this.diagnostics?.events?.[a.event_id],f=this.candidatesByEvent[a.event_id],c=!!(!a.instance_page_id&&f?.some($=>$.confidence==="high"||$.confidence==="medium")),g=this.humanizeStatus(a,p,{hasSuggestedCandidate:c}),h=g.label==="Match suggested"?"Suggested":g.label,x=l?.event_id===a.event_id;return d`
+            ${o.map(l=>{let u=this.diagnostics?.events?.[l.event_id],p=this.candidatesByEvent[l.event_id],c=!!(!l.instance_page_id&&p?.some(w=>w.confidence==="high"||w.confidence==="medium")),g=this.humanizeStatus(l,u,{hasSuggestedCandidate:c}),f=g.label==="Match suggested"?"Suggested":g.label,y=a?.event_id===l.event_id;return d`
                 <button
                   type="button"
                   class="inbox-row"
-                  data-event-id=${a.event_id}
-                  data-diag-state=${p?.state??""}
-                  aria-current=${x?"true":"false"}
-                  @click=${()=>this.selectEvent(a.event_id)}
+                  data-event-id=${l.event_id}
+                  data-diag-state=${u?.state??""}
+                  aria-current=${y?"true":"false"}
+                  @click=${()=>this.selectEvent(l.event_id)}
                 >
                   <div class="row-top">
-                    <span class="row-title" title=${a.title||a.event_id}>
-                      ${a.title||a.event_id}
+                    <span class="row-title" title=${l.title||l.event_id}>
+                      ${l.title||l.event_id}
                     </span>
-                    ${a.at?d`<span class="row-date" title=${ge(a.at)}>${Oe(a.at)}</span>`:u}
+                    ${l.at?d`<span class="row-date" title=${ve(l.at)}>${je(l.at)}</span>`:h}
                   </div>
                   <div class="row-bottom">
                     <span class="row-meta">
-                      ${this.humanizeSkillLabel(a.label_skill)}${a.source?` \xB7 ${this.humanizeSkillLabel(a.source)}`:""}
+                      ${this.humanizeSkillLabel(l.label_skill)}${l.source?` \xB7 ${this.humanizeSkillLabel(l.source)}`:""}
                     </span>
                     <span class=${`row-state ${g.tone}`}>
-                      <span class="event-status-dot" aria-hidden="true"></span>${h}
+                      <span class="event-status-dot" aria-hidden="true"></span>${f}
                     </span>
                   </div>
                 </button>
@@ -2093,18 +2402,18 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                   @click=${()=>void this.guard(()=>this.loadInbox(!0))}
                 >
                   Load more
-                </button>`:u}
+                </button>`:h}
           </div>
         </aside>
         <section class="detail-pane" aria-label="Selected inbox item">
-          ${l?this.renderDetailPane(l):d`<div class="empty-state">Select an inbox item to triage it.</div>`}
+          ${a?this.renderDetailPane(a):d`<div class="empty-state">Select an inbox item to triage it.</div>`}
         </section>
       </div>
-    `}render(){let e=z(this.runtimes),s=e.onlineCount>0,i=this.visibleInboxEvents.length,r=d`
-      <span class=${`runner-pill ${s?"online":"offline"}`}>
-        ${s?`${e.onlineCount} runner${e.onlineCount===1?"":"s"} online`:"No runner online"}
+    `}render(){let e=V(this.runtimes),n=e.onlineCount>0,i=this.visibleInboxEvents.length,r=d`
+      <span class=${`runner-pill ${n?"online":"offline"}`}>
+        ${n?`${e.onlineCount} runner${e.onlineCount===1?"":"s"} online`:"No runner online"}
       </span>
-      ${s?u:d`<button
+      ${n?h:d`<button
             type="button"
             data-action="start-runner"
             @click=${()=>this.emitStartRunner()}
@@ -2119,10 +2428,10 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
       >
         ${this.captureOpen?"Close Drawer":"+ Run Skill"}
       </button>
-      ${this.hideHeader?u:d`<button type="button" @click=${()=>void this.refresh()}>Refresh</button>`}
-    `,o=!!(this.loading||this.assigningId||this.dismissingId||this.creating||this.harnessStartingFor||this.capturing||this.triggeringEventKey),l=this.dismissingId?"Dismissing inbox item\u2026":this.assigningId?"Assigning inbox item\u2026":this.creating?"Creating record\u2026":this.harnessStartingFor?"Starting harness\u2026":this.triggeringEventKey?"Starting skill run\u2026":this.capturing?"Capturing event\u2026":"Loading inbox\u2026";return d`
-      ${o?d`<div class="escurel-progress-bar" role="progressbar" aria-label=${l}></div>`:u}
-      ${this.hideHeader?u:d`<header class="panel-header">
+      ${this.hideHeader?h:d`<button type="button" @click=${()=>void this.refresh()}>Refresh</button>`}
+    `,o=!!(this.loading||this.assigningId||this.dismissingId||this.creating||this.harnessStartingFor||this.capturing||this.triggeringEventKey),a=this.dismissingId?"Dismissing inbox item\u2026":this.assigningId?"Assigning inbox item\u2026":this.creating?"Creating record\u2026":this.harnessStartingFor?"Starting harness\u2026":this.triggeringEventKey?"Starting skill run\u2026":this.capturing?"Capturing event\u2026":"Loading inbox\u2026";return d`
+      ${o?d`<div class="escurel-progress-bar" role="progressbar" aria-label=${a}></div>`:h}
+      ${this.hideHeader?h:d`<header class="panel-header">
             <span class="title">Inbox &amp; Events</span>
             ${r}
           </header>`}
@@ -2154,14 +2463,14 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
         >
           Event Log
         </button>
-        ${this.hideHeader?d`<span class="tabs-spacer"></span><div class="tabs-actions">${r}</div>`:u}
+        ${this.hideHeader?d`<span class="tabs-spacer"></span><div class="tabs-actions">${r}</div>`:h}
       </nav>
 
       ${this.renderCaptureDrawer()}
 
       <main class=${this.tab==="log"?"body log-view":"body"}>
         ${this.errorMessage||this.statusMessage?d`<div class="banner-wrap">
-              ${this.errorMessage?d`<div class="banner error" role="alert">${this.errorMessage}</div>`:u}
+              ${this.errorMessage?d`<div class="banner error" role="alert">${this.errorMessage}</div>`:h}
               ${this.statusMessage?d`<div class="banner ok" role="status">
                     <span>${this.statusMessage}</span>
                     <span class="banner-actions">
@@ -2171,14 +2480,14 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                             @click=${()=>this.emitOpenPage(this.statusOpenPageId)}
                           >
                             Open record →
-                          </button>`:u}
+                          </button>`:h}
                       ${this.lastCaptured?d`<button
                             type="button"
                             class="link"
                             @click=${()=>this.emitOpenRun({eventId:this.lastCaptured.eventId,...this.lastCaptured.runId?{runId:this.lastCaptured.runId}:{}})}
                           >
                             Open run →
-                          </button>`:u}
+                          </button>`:h}
                       <button
                         type="button"
                         class="link"
@@ -2188,8 +2497,8 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                         ×
                       </button>
                     </span>
-                  </div>`:u}
-            </div>`:u}
+                  </div>`:h}
+            </div>`:h}
 
         ${this.tab==="inbox"?d`<div
               id="events-panel"
@@ -2212,7 +2521,7 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                   name="log-label-filter"
                   placeholder="escurel:run"
                   .value=${this.logLabelFilter}
-                  @input=${a=>{this.logLabelFilter=a.target.value}}
+                  @input=${l=>{this.logLabelFilter=l.target.value}}
                 />
                 <button
                   type="button"
@@ -2223,17 +2532,17 @@ ${e.body??""}`).slice(0,4);if(r.length&&s.resolve){let g=await Promise.all(r.map
                 </button>
               </div>
               ${this.log.events.length?d`
-                    ${this.log.events.map(a=>this.renderLogEventCard(a))}
+                    ${this.log.events.map(l=>this.renderLogEventCard(l))}
                     ${this.log.hasMore?d`<button type="button" @click=${()=>void this.guard(()=>this.loadEventLog(!0))}>
                           Load more
-                        </button>`:u}
+                        </button>`:h}
                   `:d`<div class="empty-state" role="status">
                     No events found for <code>${this.logLabelFilter||"escurel:run"}</code>.
                   </div>`}
             </div>`}
       </main>
       ${this.renderInlinePreview()}
-    `}};v([B({attribute:!1})],m.prototype,"transport",2),v([B({type:Boolean})],m.prototype,"hideHeader",2),v([B({type:String})],m.prototype,"initialEventId",2),v([B({type:Boolean})],m.prototype,"inlinePreview",2),v([b()],m.prototype,"tab",2),v([b()],m.prototype,"inbox",2),v([b()],m.prototype,"diagnostics",2),v([b()],m.prototype,"queueFilter",2),v([b()],m.prototype,"selectedEventId",2),v([b()],m.prototype,"log",2),v([b()],m.prototype,"logLabelFilter",2),v([b()],m.prototype,"skills",2),v([b()],m.prototype,"runtimes",2),v([b()],m.prototype,"loading",2),v([b()],m.prototype,"errorMessage",2),v([b()],m.prototype,"statusMessage",2),v([b()],m.prototype,"statusOpenPageId",2),v([b()],m.prototype,"candidatesByEvent",2),v([b()],m.prototype,"candidatesLoadingByEvent",2),v([b()],m.prototype,"ingestDocByEvent",2),v([b()],m.prototype,"resolvedTitlesByPage",2),v([b()],m.prototype,"assignDrafts",2),v([b()],m.prototype,"assigningId",2),v([b()],m.prototype,"canDismiss",2),v([b()],m.prototype,"confirmDismissId",2),v([b()],m.prototype,"dismissingId",2),v([b()],m.prototype,"assistExpandedByEvent",2),v([b()],m.prototype,"assistMode",2),v([b()],m.prototype,"spotlightQuery",2),v([b()],m.prototype,"spotlightSkill",2),v([b()],m.prototype,"spotlightResults",2),v([b()],m.prototype,"spotlightLoading",2),v([b()],m.prototype,"spotlightTouched",2),v([b()],m.prototype,"harnessChoice",2),v([b()],m.prototype,"harnessMode",2),v([b()],m.prototype,"harnessStartingFor",2),v([b()],m.prototype,"harnessTriageByEvent",2),v([b()],m.prototype,"copiedForEvent",2),v([b()],m.prototype,"createSkillId",2),v([b()],m.prototype,"createTitle",2),v([b()],m.prototype,"createNotes",2),v([b()],m.prototype,"createFields",2),v([b()],m.prototype,"creating",2),v([b()],m.prototype,"previewOpen",2),v([b()],m.prototype,"previewLoading",2),v([b()],m.prototype,"previewError",2),v([b()],m.prototype,"previewPage",2),v([b()],m.prototype,"captureOpen",2),v([b()],m.prototype,"captureSkill",2),v([b()],m.prototype,"capturePageId",2),v([b()],m.prototype,"captureTitle",2),v([b()],m.prototype,"captureBody",2),v([b()],m.prototype,"captureMode",2),v([b()],m.prototype,"captureHarness",2),v([b()],m.prototype,"capturing",2),v([b()],m.prototype,"lastCaptured",2),v([b()],m.prototype,"triggeringEventKey",2),v([b()],m.prototype,"triggeredRunByEvent",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",m);function Ss(n){try{return{data:De(n)}}catch(t){return{error:ee(t)}}}var be=class{constructor(t={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=t=>{if(t.source!==this.win.parent)return;let e=t.data;if(!e||typeof e!="object")return;let s=e;if(s.jsonrpc==="2.0"){if(s.method==="ui/resource-teardown"&&s.id!==void 0){this.win.parent.postMessage({jsonrpc:"2.0",id:s.id,result:{}},this.targetOrigin);return}if(s.method===void 0&&s.id!==void 0&&this.pending.has(s.id)){let i=this.pending.get(s.id);this.pending.delete(s.id),s.error?i.reject(ee(s.error,"MCP App RPC error")):i.resolve(s.result);return}if(s.method==="ui/notifications/tool-input"&&s.params)for(let i of this.toolInputListeners)i(s.params);else if(s.method==="ui/notifications/tool-result"&&s.params){let i=Ss(s.params);for(let r of this.toolResultListeners)r(i)}}};this.win=t.targetWindow??window,this.targetOrigin=t.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,t]of this.pending)t.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(t,e={}){let s=this.nextId++;return new Promise((i,r)=>{this.pending.set(s,{resolve:o=>i(o),reject:r}),this.win.parent.postMessage({jsonrpc:"2.0",id:s,method:t,params:e},this.targetOrigin)})}rpcNotify(t,e={}){this.win.parent.postMessage({jsonrpc:"2.0",method:t,params:e},this.targetOrigin)}async initialize(t){let e=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:t,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),e}onToolInput(t){return this.toolInputListeners.add(t),()=>this.toolInputListeners.delete(t)}onToolResult(t){return this.toolResultListeners.add(t),()=>this.toolResultListeners.delete(t)}notifySizeChange(t,e){this.rpcNotify("ui/notifications/size-changed",{width:t,height:e})}async callTool(t,e={}){let s=await this.rpcRequest("tools/call",{name:t,arguments:e});return De(s)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(t=>t.name)}async listToolDescriptors(){let t=await this.rpcRequest("tools/list");return Le(t)}async getCapabilities(){let[t,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return wt(t,e)}async listSkills(){let t=await this.callTool("list_skills");return Array.isArray(t)?t:t?.skills??[]}listInstances(t,e,s){return this.callTool("list_instances",kt(t,e,s))}expand(t,e,s,i){let r={page_id:t};return e!==void 0&&(r.full=e),s!==void 0&&(r.raw=s),i&&(r.render_viz=!0),this.callTool("expand",r)}search(t,e){return this.callTool("search",_t(t,e))}resolve(t){return this.callTool("resolve",{wikilink:t})}async neighbours(t,e="both"){let s=await this.callTool("neighbours",{page_id:t,direction:$t(e)});return Rt(t,s)}updatePage(t,e,s,i){return this.callTool("update_page",{page_id:t,content:e,base_sha256:s})}deletePage(t){return this.callTool("delete_page",{page_id:t})}async listDrafts(){let t=await this.callTool("list_drafts");return Array.isArray(t)?t:t?.drafts??[]}async getDraft(t){let e=await this.callTool("get_draft",{draft_id:t});return"draft"in e?e.draft:e}diffDraft(t){return this.callTool("diff_draft",{draft_id:t})}promoteDraft(t){return this.callTool("promote_draft",{draft_id:t})}discardDraft(t){return this.callTool("discard_draft",{draft_id:t})}async listAgents(){return(await this.callTool("list_instances",{skill_id:xt,limit:100}))?.instances??[]}usageReport(t){return this.callTool("usage_report",{...t})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(t){return this.callTool("list_events",{...t})}listInbox(t={}){return this.callTool("list_inbox",{...t})}captureEvent(t){return this.callTool("capture_event",{...t})}assignEvent(t,e){return this.callTool("assign_event",{event_id:t,instance_page_id:e})}dismissEvent(t){return this.callTool("dismiss_event",{event_id:t})}sendRunControl(t,e){return yt(this,t,e)}listLineage(t){return this.callTool("list_lineage",{...t})}getRunToolCalls(t){return this.callTool("get_run_tool_calls",{...t})}fetchRunTranscript(t){return this.callTool("fetch_blob",{run_id:t})}listMessages(t){return this.callTool("list_messages",{...t})}appendMessage(t){return this.callTool("append_message",{...t})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(t){return this.callTool("query_instance",{...t})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(t){return this.callTool("admin_webhook_deliveries",t!==void 0?{limit:t}:{})}};var xe=document.getElementById("app")??document.body,ie=new be,C,ne,ye;function Cs(n){let t=n.arguments??n;if(typeof t.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();C?C.selectEventById(e):ne=e}}function Is(n){if(n.error){C?C.reportError(n.error.message):ye=n.error.message;return}let t=n.data;if(typeof t?.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();C?C.selectEventById(e):ne=e}C&&C.refresh()}ie.onToolInput(Cs);ie.onToolResult(Is);var As=new ResizeObserver(()=>{ie.notifySizeChange(xe.scrollWidth,xe.scrollHeight)});As.observe(xe);(async()=>{await ie.initialize({name:"escurel-inbox",version:"0.1.0"}).catch(()=>{});let n=document.createElement("escurel-inbox-panel");n.inlinePreview=!0,ne&&(n.initialEventId=ne,ne=void 0),n.transport=ie,C=n,xe.replaceChildren(n),ye&&(n.reportError(ye),ye=void 0)})();})();
+    `}};v([F({attribute:!1})],m.prototype,"transport",2),v([F({type:Boolean})],m.prototype,"hideHeader",2),v([F({type:String})],m.prototype,"initialEventId",2),v([F({type:Boolean})],m.prototype,"inlinePreview",2),v([b()],m.prototype,"tab",2),v([b()],m.prototype,"inbox",2),v([b()],m.prototype,"diagnostics",2),v([b()],m.prototype,"queueFilter",2),v([b()],m.prototype,"selectedEventId",2),v([b()],m.prototype,"log",2),v([b()],m.prototype,"logLabelFilter",2),v([b()],m.prototype,"skills",2),v([b()],m.prototype,"runtimes",2),v([b()],m.prototype,"loading",2),v([b()],m.prototype,"errorMessage",2),v([b()],m.prototype,"statusMessage",2),v([b()],m.prototype,"statusOpenPageId",2),v([b()],m.prototype,"candidatesByEvent",2),v([b()],m.prototype,"candidatesLoadingByEvent",2),v([b()],m.prototype,"ingestDocByEvent",2),v([b()],m.prototype,"resolvedTitlesByPage",2),v([b()],m.prototype,"assignDrafts",2),v([b()],m.prototype,"assigningId",2),v([b()],m.prototype,"canDismiss",2),v([b()],m.prototype,"confirmDismissId",2),v([b()],m.prototype,"dismissingId",2),v([b()],m.prototype,"assistExpandedByEvent",2),v([b()],m.prototype,"assistMode",2),v([b()],m.prototype,"spotlightQuery",2),v([b()],m.prototype,"spotlightSkill",2),v([b()],m.prototype,"spotlightResults",2),v([b()],m.prototype,"spotlightLoading",2),v([b()],m.prototype,"spotlightTouched",2),v([b()],m.prototype,"harnessChoice",2),v([b()],m.prototype,"harnessMode",2),v([b()],m.prototype,"harnessStartingFor",2),v([b()],m.prototype,"harnessTriageByEvent",2),v([b()],m.prototype,"copiedForEvent",2),v([b()],m.prototype,"createSkillId",2),v([b()],m.prototype,"createTitle",2),v([b()],m.prototype,"createNotes",2),v([b()],m.prototype,"createFields",2),v([b()],m.prototype,"creating",2),v([b()],m.prototype,"previewOpen",2),v([b()],m.prototype,"previewLoading",2),v([b()],m.prototype,"previewError",2),v([b()],m.prototype,"previewPage",2),v([b()],m.prototype,"captureOpen",2),v([b()],m.prototype,"captureSkill",2),v([b()],m.prototype,"capturePageId",2),v([b()],m.prototype,"captureTitle",2),v([b()],m.prototype,"captureBody",2),v([b()],m.prototype,"captureMode",2),v([b()],m.prototype,"captureHarness",2),v([b()],m.prototype,"capturing",2),v([b()],m.prototype,"lastCaptured",2),v([b()],m.prototype,"triggeringEventKey",2),v([b()],m.prototype,"triggeredRunByEvent",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",m);function us(s){try{return{data:He(s)}}catch(t){return{error:se(t)}}}var $e=class{constructor(t={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=t=>{if(t.source!==this.win.parent)return;let e=t.data;if(!e||typeof e!="object")return;let n=e;if(n.jsonrpc==="2.0"){if(n.method==="ui/resource-teardown"&&n.id!==void 0){this.win.parent.postMessage({jsonrpc:"2.0",id:n.id,result:{}},this.targetOrigin);return}if(n.method===void 0&&n.id!==void 0&&this.pending.has(n.id)){let i=this.pending.get(n.id);this.pending.delete(n.id),n.error?i.reject(se(n.error,"MCP App RPC error")):i.resolve(n.result);return}if(n.method==="ui/notifications/tool-input"&&n.params)for(let i of this.toolInputListeners)i(n.params);else if(n.method==="ui/notifications/tool-result"&&n.params){let i=us(n.params);for(let r of this.toolResultListeners)r(i)}}};this.win=t.targetWindow??window,this.targetOrigin=t.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,t]of this.pending)t.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(t,e={}){let n=this.nextId++;return new Promise((i,r)=>{this.pending.set(n,{resolve:o=>i(o),reject:r}),this.win.parent.postMessage({jsonrpc:"2.0",id:n,method:t,params:e},this.targetOrigin)})}rpcNotify(t,e={}){this.win.parent.postMessage({jsonrpc:"2.0",method:t,params:e},this.targetOrigin)}async initialize(t){let e=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:t,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),e}onToolInput(t){return this.toolInputListeners.add(t),()=>this.toolInputListeners.delete(t)}onToolResult(t){return this.toolResultListeners.add(t),()=>this.toolResultListeners.delete(t)}notifySizeChange(t,e){this.rpcNotify("ui/notifications/size-changed",{width:t,height:e})}async callTool(t,e={}){let n=await this.rpcRequest("tools/call",{name:t,arguments:e});return He(n)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(t=>t.name)}async listToolDescriptors(){let t=await this.rpcRequest("tools/list");return ze(t)}async getCapabilities(){let[t,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return At(t,e)}async listSkills(){let t=await this.callTool("list_skills");return Array.isArray(t)?t:t?.skills??[]}listInstances(t,e,n){return this.callTool("list_instances",Mt(t,e,n))}expand(t,e,n,i){let r={page_id:t};return e!==void 0&&(r.full=e),n!==void 0&&(r.raw=n),i&&(r.render_viz=!0),this.callTool("expand",r)}search(t,e){return this.callTool("search",Pt(t,e))}resolve(t){return this.callTool("resolve",{wikilink:t})}async neighbours(t,e="both"){let n=await this.callTool("neighbours",{page_id:t,direction:Lt(e)});return Ot(t,n)}updatePage(t,e,n,i){return this.callTool("update_page",{page_id:t,content:e,base_sha256:n})}deletePage(t){return this.callTool("delete_page",{page_id:t})}async listDrafts(){let t=await this.callTool("list_drafts");return Array.isArray(t)?t:t?.drafts??[]}async getDraft(t){let e=await this.callTool("get_draft",{draft_id:t});return"draft"in e?e.draft:e}diffDraft(t){return this.callTool("diff_draft",{draft_id:t})}promoteDraft(t){return this.callTool("promote_draft",{draft_id:t})}discardDraft(t){return this.callTool("discard_draft",{draft_id:t})}async listAgents(){return(await this.callTool("list_instances",{skill_id:Ct,limit:100}))?.instances??[]}usageReport(t){return this.callTool("usage_report",{...t})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(t){return this.callTool("list_events",{...t})}listInbox(t={}){return this.callTool("list_inbox",{...t})}captureEvent(t){return this.callTool("capture_event",{...t})}assignEvent(t,e){return this.callTool("assign_event",{event_id:t,instance_page_id:e})}dismissEvent(t){return this.callTool("dismiss_event",{event_id:t})}sendRunControl(t,e){return It(this,t,e)}listLineage(t){return this.callTool("list_lineage",{...t})}getRunToolCalls(t){return this.callTool("get_run_tool_calls",{...t})}fetchRunTranscript(t){return this.callTool("fetch_blob",{run_id:t})}listMessages(t){return this.callTool("list_messages",{...t})}appendMessage(t){return this.callTool("append_message",{...t})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(t){return this.callTool("query_instance",{...t})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(t){return this.callTool("admin_webhook_deliveries",t!==void 0?{limit:t}:{})}};var Ee=document.getElementById("app")??document.body,le=new $e,C,ae,Re;function ps(s){let t=s.arguments??s;if(typeof t.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();C?C.selectEventById(e):ae=e}}function gs(s){if(s.error){C?C.reportError(s.error.message):Re=s.error.message;return}let t=s.data;if(typeof t?.event_id=="string"&&t.event_id.trim()){let e=t.event_id.trim();C?C.selectEventById(e):ae=e}C&&C.refresh()}le.onToolInput(ps);le.onToolResult(gs);var hs=new ResizeObserver(()=>{le.notifySizeChange(Ee.scrollWidth,Ee.scrollHeight)});hs.observe(Ee);(async()=>{await le.initialize({name:"escurel-inbox",version:"0.1.0"}).catch(()=>{});let s=document.createElement("escurel-inbox-panel");s.inlinePreview=!0,ae&&(s.initialEventId=ae,ae=void 0),s.transport=le,C=s,Ee.replaceChildren(s),Re&&(s.reportError(Re),Re=void 0)})();})();
 /*! Bundled license information:
 
 @lit/reactive-element/css-tag.js:

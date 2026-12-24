@@ -277,26 +277,42 @@ impl LineLog {
         self.tx.clone()
     }
 
-    /// Normalise every line read so far with the adapter's `entries` and
-    /// record them on the task's transcript. An entry without its own
-    /// time is stamped with when its line was read.
-    pub(crate) fn transcribe(
+    /// Drain every line read so far, record them on the task's transcript (if
+    /// enabled), and return the parsed entries so callers can surface stdout
+    /// diagnostics when a harness exits non-zero with empty stderr.
+    pub(crate) fn transcribe_and_collect(
         mut self,
         task: &TaskContext,
         entries: fn(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
-    ) {
-        if task.transcript.is_none() {
-            return;
-        }
+    ) -> Vec<escurel_runner_core::TranscriptEntry> {
+        let mut collected = Vec::new();
         while let Ok((at, line)) = self.rx.try_recv() {
             for entry in entries(&line) {
                 let entry = match entry.at {
                     Some(_) => entry,
                     None => entry.at(at),
                 };
-                task.transcribe(entry);
+                if task.transcript.is_some() {
+                    task.transcribe(entry.clone());
+                }
+                collected.push(entry);
             }
         }
+        collected
+    }
+
+    /// Normalise every line read so far with the adapter's `entries` and
+    /// record them on the task's transcript. An entry without its own
+    /// time is stamped with when its line was read.
+    pub(crate) fn transcribe(
+        self,
+        task: &TaskContext,
+        entries: fn(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
+    ) {
+        if task.transcript.is_none() {
+            return;
+        }
+        let _ = self.transcribe_and_collect(task, entries);
     }
 }
 

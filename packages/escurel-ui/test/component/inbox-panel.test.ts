@@ -723,4 +723,126 @@ describe('<escurel-inbox-panel>', () => {
     expect((payload.provenance as { manual: { mode: string } }).manual.mode).to.equal('plan');
     expect(elOn.shadowRoot?.querySelector('.assigned-card button[data-open-run]')).to.exist;
   });
+
+  it('renders failed dead_letter triage as clean error with login hint and Markdown triage summaries with clickable wikilinks', async () => {
+    const evErr: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-h-err',
+      title: 'Triage auth fail',
+      instance_page_id: null,
+    };
+    const evOk: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'evt-h-ok',
+      title: 'Triage markdown ok',
+      instance_page_id: null,
+    };
+    const helperErr: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'helper-err',
+      title: 'Triage helper',
+      instance_page_id: null,
+      provenance: { triage_for_event_id: 'evt-h-err', manual: { mode: 'plan', harness: 'claude' } },
+    };
+    const helperOk: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'helper-ok',
+      title: 'Triage helper ok',
+      instance_page_id: null,
+      provenance: { triage_for_event_id: 'evt-h-ok', manual: { mode: 'plan', harness: 'claude' } },
+    };
+
+    const transport = createInboxTransport(true);
+    transport.listInbox = async () => ({ events: [evErr, evOk, helperErr, helperOk], has_more: false });
+    transport.listEvents = async (req) => {
+      if (req.root_event_id === 'helper-err') {
+        return {
+          events: [
+            {
+              ...evErr,
+              event_id: 'sys-err',
+              kind: 'system',
+              label_skill: 'escurel:run',
+              title: 'run-finished',
+              root_event_id: 'helper-err',
+              run_id: 'run-err',
+              body: JSON.stringify({
+                status: 'dead_letter',
+                attempts: 1,
+                summary: '',
+                reason: 'permanent',
+                error: 'harness "claude" exited with status Some(1): Not logged in · Please run /login',
+              }),
+            },
+          ],
+          has_more: false,
+        };
+      }
+      if (req.root_event_id === 'helper-ok') {
+        return {
+          events: [
+            {
+              ...evOk,
+              event_id: 'sys-ok',
+              kind: 'system',
+              label_skill: 'escurel:run',
+              title: 'run-finished',
+              root_event_id: 'helper-ok',
+              run_id: 'run-ok',
+              body: JSON.stringify({
+                status: 'planned',
+                summary: '### Recommended Target\n\n- **Castings** [[supplier::SUP-04]]',
+              }),
+            },
+          ],
+          has_more: false,
+        };
+      }
+      return { events: [], has_more: false };
+    };
+    const openedPages: string[] = [];
+    transport.resolve = async () => ({
+      parsed: { skill: 'supplier', id: 'SUP-04', anchor: null, version: null, alias: null },
+      page: {
+        page_id: 'markdown/instances/supplier/SUP-04.md',
+        slug: 'SUP-04',
+        skill: 'supplier',
+        page_kind: 'instance',
+      },
+      exists: true,
+    });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    el.addEventListener('escurel-open-page', (e) => {
+      openedPages.push((e as CustomEvent<{ pageId: string }>).detail.pageId);
+    });
+    await el.refresh();
+    await wait(120);
+    await el.updateComplete;
+    el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row[data-event-id="evt-h-err"]')?.click();
+    await wait(40);
+    await el.updateComplete;
+
+    const errCard = el.shadowRoot?.querySelector('section.harness-card.failed[data-harness-triage="evt-h-err"]');
+    expect(errCard, 'failed harness card should have .failed class').to.exist;
+    expect(errCard!.textContent).to.include('Harness triage failed');
+    expect(errCard!.textContent).to.include('Not logged in · Please run /login');
+    expect(errCard!.textContent).to.include('claude /login');
+    expect(errCard!.textContent).to.not.include('{"status":');
+
+    // Select second event and verify Markdown summary + clickable wikilink.
+    el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row[data-event-id="evt-h-ok"]')?.click();
+    await wait(60);
+    await el.updateComplete;
+    const okCard = el.shadowRoot?.querySelector('section.harness-card[data-harness-triage="evt-h-ok"]');
+    expect(okCard).to.exist;
+    expect(okCard!.classList.contains('failed')).to.equal(false);
+    expect(okCard!.querySelector('.harness-summary h3')?.textContent).to.equal('Recommended Target');
+    expect(okCard!.querySelector('.harness-summary strong')?.textContent).to.equal('Castings');
+    expect(okCard!.textContent).to.not.include('###');
+    okCard!.querySelector<HTMLButtonElement>('button.wikilink')?.click();
+    await wait(40);
+    expect(openedPages).to.include('markdown/instances/supplier/SUP-04.md');
+  });
 });

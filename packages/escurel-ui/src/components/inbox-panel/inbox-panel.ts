@@ -20,6 +20,7 @@ import { readableSummary } from '../../shared/trace';
 import { errorText } from '../../transport/errors';
 import { pageFile, pageSlug } from '../../shared/pageId';
 import { confirmRow, confirmStyles } from '../shared/confirm';
+import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
 import {
   buildEventPreviewExcerpt,
   buildEventSearchQuery,
@@ -181,6 +182,7 @@ export class EscurelInboxPanel extends LitElement {
   static override styles = [
     theme,
     confirmStyles,
+    markdownStyles,
     css`
       :host {
         display: flex;
@@ -829,6 +831,36 @@ export class EscurelInboxPanel extends LitElement {
         gap: 8px;
       }
 
+      .harness-card.failed {
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 38%, var(--escurel-border));
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 5%, var(--vscode-editor-background, #ffffff));
+      }
+
+      .harness-card.failed .section-label {
+        color: var(--vscode-errorForeground, #b91c1c);
+      }
+
+      .harness-error-msg {
+        margin: 0;
+        font-size: 0.9em;
+        line-height: 1.45;
+        color: var(--vscode-errorForeground, #b91c1c);
+        overflow-wrap: anywhere;
+      }
+
+      .harness-summary {
+        font-size: 0.92em;
+        line-height: 1.5;
+      }
+
+      .harness-summary :first-child {
+        margin-top: 0;
+      }
+
+      .harness-summary :last-child {
+        margin-bottom: 0;
+      }
+
       .harness-steps {
         margin: 0;
         padding-left: 18px;
@@ -1343,6 +1375,7 @@ export class EscurelInboxPanel extends LitElement {
     this.harnessTriageByEvent = next;
     if (anyActive) {
       this.startHarnessPolling();
+      void this.pollHarnessStates();
     }
   }
 
@@ -2361,17 +2394,44 @@ export class EscurelInboxPanel extends LitElement {
     `;
   }
 
+  private async openWikilink(raw: string): Promise<void> {
+    if (this.transport?.resolve) {
+      try {
+        const res = await this.transport.resolve(raw);
+        const pageId = res?.page?.page_id;
+        if (pageId) {
+          this.emitOpenPage(pageId);
+          return;
+        }
+      } catch {
+        // Fall through to host event.
+      }
+    }
+    this.dispatchEvent(
+      new CustomEvent<string>('escurel-wikilink', {
+        detail: raw,
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
   private renderHarnessCard(ev: EscurelEvent) {
     const st = this.harnessTriageByEvent[ev.event_id];
     if (!st) return nothing;
     const isBusy = st.status === 'queued' || st.status === 'running';
+    const isFailed = st.status === 'failed';
+    const needsAuth = isFailed && /not logged in|\/login/i.test(st.summary ?? '');
     return html`
-      <section class="harness-card" data-harness-triage=${ev.event_id}>
+      <section
+        class=${`harness-card ${isFailed ? 'failed' : ''}`}
+        data-harness-triage=${ev.event_id}
+      >
         <div class="candidate-head">
           <span class="section-label">
             ${isBusy
               ? 'Harness triaging…'
-              : st.status === 'failed'
+              : isFailed
                 ? 'Harness triage failed'
                 : 'Harness recommendation'}
           </span>
@@ -2391,7 +2451,23 @@ export class EscurelInboxPanel extends LitElement {
             </button>
           </div>
         </div>
-        ${st.summary ? html`<p class="event-body">${st.summary}</p>` : nothing}
+        ${isFailed
+          ? html`
+              ${st.summary ? html`<p class="harness-error-msg">${st.summary}</p>` : nothing}
+              ${needsAuth
+                ? html`<p class="helper-note">
+                    Authenticate this harness CLI (for example, run <code>claude /login</code> in your terminal) or choose another harness below.
+                  </p>`
+                : nothing}
+            `
+          : st.summary
+            ? html`<div
+                class="harness-summary markdown-body"
+                @escurel-wikilink=${(e: CustomEvent<string>) => void this.openWikilink(e.detail)}
+              >
+                ${renderMarkdown(st.summary)}
+              </div>`
+            : nothing}
         ${st.steps.length
           ? html`<ul class="harness-steps">
               ${st.steps.map((step) => html`<li>${step}</li>`)}

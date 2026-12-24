@@ -326,6 +326,59 @@ describe('inboxCandidates helpers', () => {
     ]);
   });
 
+  it('marks dead_letter/failed run-finished as failed and never dumps raw JSON', () => {
+    const failedEvents: EscurelEvent[] = [
+      makeEvent({
+        event_id: 'sys-f1',
+        kind: 'system',
+        label_skill: 'escurel:run',
+        title: 'run-finished',
+        root_event_id: 'helper-err',
+        run_id: 'run-err',
+        body: JSON.stringify({
+          status: 'dead_letter',
+          attempts: 1,
+          summary: '',
+          reason: 'permanent',
+          error: 'harness "claude" exited with status Some(1): Not logged in · Please run /login',
+        }),
+      }),
+    ];
+    const failed = parseHarnessTriageEvents('helper-err', failedEvents, {
+      mode: 'plan',
+      harness: 'claude',
+    });
+    expect(failed.status).toBe('failed');
+    expect(failed.summary).toBe(
+      'harness "claude" exited with status Some(1): Not logged in · Please run /login',
+    );
+    expect(failed.summary).not.toContain('{"status":');
+
+    const emptyPlanned: EscurelEvent[] = [
+      makeEvent({
+        event_id: 'sys-p1',
+        kind: 'system',
+        label_skill: 'escurel:run',
+        title: 'run-finished',
+        root_event_id: 'helper-p',
+        run_id: 'run-p',
+        body: JSON.stringify({
+          status: 'planned',
+          summary: '',
+          plan: [{ step: 'Assign to [[supplier::SUP-04]]' }],
+        }),
+      }),
+    ];
+    const planned = parseHarnessTriageEvents('helper-p', emptyPlanned, {
+      mode: 'plan',
+      harness: 'claude',
+    });
+    expect(planned.status).toBe('completed');
+    expect(planned.summary).toBeUndefined();
+    expect(planned.steps).toEqual(['Assign to [[supplier::SUP-04]]']);
+    expect(planned.suggestedCandidates.map((c) => c.wikilink)).toEqual(['supplier::SUP-04']);
+  });
+
   it('builds a valid new record draft with German transliteration and required frontmatter', () => {
     const skill: Skill = {
       id: 'decision',

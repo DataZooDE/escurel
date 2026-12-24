@@ -305,13 +305,15 @@ export function extractTriageParentId(ev: EscurelEvent): string | undefined {
 
 function scanCandidateRefs(text: string): Array<{ pageId?: string; wikilink?: string; rationale: string }> {
   const refs: Array<{ pageId?: string; wikilink?: string; rationale: string }> = [];
+  const cleaned = stripMarkdownNoise(text);
+  const rationale = cleaned.length > 240 ? `${cleaned.slice(0, 237).trimEnd()}…` : cleaned;
   const pathRe = /markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g;
   let m: RegExpExecArray | null;
   while ((m = pathRe.exec(text)) !== null) {
-    refs.push({ pageId: m[0], rationale: text.trim() });
+    refs.push({ pageId: m[0], rationale });
   }
   for (const wl of extractWikilinks(text)) {
-    refs.push({ wikilink: wl, rationale: text.trim() });
+    refs.push({ wikilink: wl, rationale });
   }
   return refs;
 }
@@ -381,14 +383,61 @@ export function parseHarnessTriageEvents(
         if (nextSteps.length) state.steps = nextSteps;
       }
     } else if (ev.title === 'run-finished') {
-      state.status = 'completed';
-      const summary =
-        typeof bodyObj?.summary === 'string' && bodyObj.summary.trim()
-          ? bodyObj.summary.trim()
-          : ev.body?.trim() || undefined;
-      if (summary) {
-        state.summary = summary;
-        pushRefsFrom(summary);
+      const runStatus =
+        typeof bodyObj?.status === 'string' ? bodyObj.status.trim().toLowerCase() : '';
+      const isFailure = ['failed', 'dead_letter', 'cancelled', 'error'].includes(runStatus);
+      const extractPlanSteps = (plan: unknown) => {
+        if (!Array.isArray(plan) || state.steps.length > 0) return;
+        const nextSteps: string[] = [];
+        for (const item of plan) {
+          const stepText =
+            typeof item === 'string'
+              ? item.trim()
+              : item && typeof item === 'object' && typeof (item as { step?: unknown }).step === 'string'
+                ? ((item as { step: string }).step).trim()
+                : '';
+          if (stepText) {
+            nextSteps.push(stepText);
+            pushRefsFrom(stepText);
+          }
+        }
+        if (nextSteps.length) state.steps = nextSteps;
+      };
+      if (isFailure) {
+        state.status = 'failed';
+        const rawErr =
+          typeof bodyObj?.error === 'string' && bodyObj.error.trim()
+            ? bodyObj.error.trim()
+            : typeof bodyObj?.summary === 'string' && bodyObj.summary.trim()
+              ? bodyObj.summary.trim()
+              : '';
+        const reason =
+          typeof bodyObj?.reason === 'string' && bodyObj.reason.trim()
+            ? bodyObj.reason.trim()
+            : '';
+        state.summary =
+          rawErr ||
+          (reason && reason !== 'permanent'
+            ? reason
+            : 'Harness run failed. Open run to inspect the transcript.');
+      } else {
+        state.status = 'completed';
+        if (bodyObj) {
+          extractPlanSteps(bodyObj.plan);
+          const summary =
+            typeof bodyObj.summary === 'string' && bodyObj.summary.trim()
+              ? bodyObj.summary.trim()
+              : typeof bodyObj.note === 'string' && bodyObj.note.trim()
+                ? bodyObj.note.trim()
+                : undefined;
+          if (summary) {
+            state.summary = summary;
+            pushRefsFrom(summary);
+          }
+        } else if (ev.body?.trim()) {
+          state.summary = ev.body.trim();
+          pushRefsFrom(state.summary);
+        }
       }
     } else if (ev.title === 'run-failed') {
       state.status = 'failed';

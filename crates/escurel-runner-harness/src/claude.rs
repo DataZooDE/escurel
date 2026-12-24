@@ -221,9 +221,43 @@ impl Harness for ClaudeHarness {
             cancel: task.cancel.as_ref(),
         })
         .await;
-        lines.transcribe(task, transcript_entries);
+        let entries = lines.transcribe_and_collect(task, transcript_entries);
 
-        parse_outcome(&output?.stdout)
+        let output = match output {
+            Ok(out) => out,
+            Err(HarnessError::NonZeroExit {
+                harness,
+                code,
+                stderr,
+            }) if stderr.trim().is_empty() => {
+                // Claude Code writes auth/runtime failures (e.g. "Not logged in · Please run /login")
+                // to stdout as stream-json and leaves stderr empty.
+                let fallback = entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == TranscriptKind::Error && !e.text.trim().is_empty())
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .rev()
+                            .find(|e| e.kind == TranscriptKind::Message && !e.text.trim().is_empty())
+                    })
+                    .map(|e| {
+                        escurel_types::redact::scrub(e.text.trim(), &[task.token_str()])
+                            .chars()
+                            .take(500)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                return Err(HarnessError::NonZeroExit {
+                    harness,
+                    code,
+                    stderr: fallback,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        parse_outcome(&output.stdout)
     }
 }
 
