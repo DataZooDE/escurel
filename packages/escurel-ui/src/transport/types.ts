@@ -202,6 +202,8 @@ export function buildApprovalEvent(req: {
   pageId?: string;
   planRunId: string;
   harness?: string;
+  title?: string;
+  body?: string;
 }): CaptureEventRequest {
   const skill = req.skill.trim();
   const planRunId = req.planRunId.trim();
@@ -209,13 +211,15 @@ export function buildApprovalEvent(req: {
   if (!planRunId) throw new Error('Approving a plan needs the plan run id.');
   const target = req.pageId?.trim();
   const harness = req.harness?.trim();
+  const title = req.title?.trim() || (target ? pageSlug(target) : 'Started from the workbench');
+  const body = req.body?.trim() || 'Started from the workbench.';
   return {
     label_skill: skill,
     ...(target ? { instance_page_id: target } : {}),
     source: 'workbench',
     mime: 'text/plain',
-    title: target ? pageSlug(target) : 'Started from the workbench',
-    body: 'Started from the workbench.',
+    title,
+    body,
     provenance: {
       manual: {
         mode: 'run',

@@ -103,6 +103,12 @@ impl EventClaims {
         self.grace.is_some_and(|g| now < g.until_ms)
     }
 
+    /// Whether a pre-boot event with no live lease row would currently be withheld by boot grace.
+    pub(crate) fn would_withhold_in_grace(&self, now: i64, seq: Option<i64>) -> bool {
+        self.grace
+            .is_some_and(|g| now < g.until_ms && seq.is_none_or(|s| s <= g.watermark_seq))
+    }
+
     /// Take `event_id` for `holder` unless someone else holds a live lease.
     /// A holder re-claiming its own lease extends it. `seq` is the event's
     /// capture position: during the boot grace an event captured before the
@@ -310,6 +316,9 @@ mod tests {
             watermark_seq: 5,
         };
         let c = EventClaims::open(Some(grace)).unwrap();
+        assert!(c.would_withhold_in_grace(100, Some(5)));
+        assert!(!c.would_withhold_in_grace(100, Some(6)));
+        assert!(!c.would_withhold_in_grace(10_000, Some(1)));
         let held = c.claim("old", "b", 1_000, 100, Some(5)).unwrap();
         assert!(!held.won, "a pre-boot event with no row is withheld");
         assert_eq!(held.lease.holder, RECOVERING);

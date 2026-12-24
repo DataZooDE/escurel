@@ -974,7 +974,7 @@ export class EscurelRunDetail extends LitElement {
     `;
   }
 
-  private outputsSection(run: RunView): TemplateResult {
+  private outputsSection(run: RunView): TemplateResult | typeof nothing {
     const drafts = new Set<string>();
     // A later decision supersedes the proposal for the same draft. Keep each
     // unconfirmed call independently: it does not establish a final state.
@@ -992,6 +992,9 @@ export class EscurelRunDetail extends LitElement {
     ).length;
     const discarded = outputs.filter((call) => call.output?.disposition === 'discarded').length;
     const unconfirmed = outputs.filter((call) => call.output?.disposition === 'unconfirmed').length;
+    if (run.status.trim().toLowerCase() === 'planned' && outputs.length === 0) {
+      return nothing;
+    }
     return html`<section class="outputs" aria-label="Outputs">
       <h2>Outputs</h2>
       <p>

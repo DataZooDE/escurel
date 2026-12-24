@@ -2766,6 +2766,113 @@ pub(super) async fn stamp_run_lineage(
     Ok(Some(root.to_owned()))
 }
 
+/// Resolve and verify the plan run's lineage for a human plan approval
+/// (`provenance.manual.approved_plan_run_id`). Returns `Ok(Some(plan_root))`
+/// when `run:<plan_run_id>:started` exists, belongs to a plan run, and the
+/// caller may read its root event — stamping gateway-owned keys on both
+/// `provenance.manual` and `provenance.runner`. Returns `Ok(None)` otherwise
+/// (fail closed: caller-supplied verification keys are already stripped).
+async fn resolve_approved_plan_lineage(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    event_acl: crate::server::EventAclMode,
+    plan_run_id: &str,
+    provenance: &mut Option<Value>,
+) -> Result<Option<String>, JsonRpcError> {
+    let Some(started) = indexer
+        .get_event(&format!("run:{plan_run_id}:started"))
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("capture_event plan lineage: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let finished = indexer
+        .get_event(&format!("run:{plan_run_id}:finished"))
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("capture_event plan finished: {e}")))?;
+    let started_runner = &started.provenance["runner"];
+    let is_plan_started = started_runner["manual"]["mode"].as_str() == Some("plan");
+    let is_plan_finished = finished.as_ref().is_some_and(|f| {
+        serde_json::from_str::<Value>(&f.body)
+            .ok()
+            .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+            .as_deref()
+            == Some("planned")
+    });
+    if !is_plan_started && !is_plan_finished {
+        return Ok(None);
+    }
+    let Some(plan_root) = started
+        .root_event_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            started_runner["root_event_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let Some(root_ev) = indexer
+        .get_event(&plan_root)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("capture_event plan root: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let private = indexer
+        .requires_private_event_acl(&root_ev)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("capture_event plan root acl: {e}")))?;
+    let readable = if event_acl == crate::server::EventAclMode::Off && !private {
+        true
+    } else {
+        indexer
+            .may_read_event(caller, &root_ev)
+            .await
+            .map_err(|e| JsonRpcError::internal(format!("capture_event plan root read: {e}")))?
+    };
+    if !readable {
+        return Ok(None);
+    }
+    let parent_event_id = started_runner["event_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let trace_id = started_runner["trace_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(p) = provenance.as_mut().and_then(Value::as_object_mut) {
+        if let Some(m) = p.get_mut("manual").and_then(Value::as_object_mut) {
+            m.insert("approved_plan_root_event_id".to_owned(), json!(plan_root));
+            if let Some(pe) = &parent_event_id {
+                m.insert("approved_plan_parent_event_id".to_owned(), json!(pe));
+            }
+            m.insert("approved_plan_lineage_verified".to_owned(), json!(true));
+        }
+        let mut runner = match p.remove("runner") {
+            Some(Value::Object(b)) => b,
+            _ => serde_json::Map::new(),
+        };
+        runner.insert("root_event_id".to_owned(), json!(plan_root));
+        runner.insert("parent_run_id".to_owned(), json!(plan_run_id));
+        if let Some(pe) = parent_event_id {
+            runner.insert("parent_event_id".to_owned(), json!(pe));
+        }
+        runner.insert("depth".to_owned(), json!(0));
+        runner.insert("instance_path".to_owned(), json!([]));
+        runner.remove("run_id");
+        if let Some(t) = trace_id {
+            runner.insert("trace_id".to_owned(), json!(t));
+        }
+        p.insert("runner".to_owned(), Value::Object(runner));
+    }
+    Ok(Some(plan_root))
+}
+
 /// The lineage columns, promoted from provenance at capture: the runner's
 /// `runner` block (cascade hops, run events) first, then the gateway's
 /// `review` block (draft transitions). Server-side only — the wire has no
@@ -3148,6 +3255,9 @@ pub(super) async fn tool_capture_event(
                 "capture_event: `provenance.manual.harness` is a harness name".to_owned(),
             ));
         }
+        obj.remove("approved_plan_root_event_id");
+        obj.remove("approved_plan_parent_event_id");
+        obj.remove("approved_plan_lineage_verified");
         obj.insert("mode".to_owned(), json!(mode));
         obj.insert("requested_by".to_owned(), json!(caller.subject));
     }
@@ -3422,7 +3532,28 @@ pub(super) async fn tool_capture_event(
                         .or_else(|| lineage_from_provenance(a.provenance.as_ref()).1),
                 )
             }
-            None => lineage_from_provenance(a.provenance.as_ref()),
+            None => {
+                let approved_plan_id = a
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.get("manual"))
+                    .and_then(|m| m.get("approved_plan_run_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(plan_run_id) = approved_plan_id {
+                    let _ = resolve_approved_plan_lineage(
+                        indexer,
+                        &caller,
+                        event_acl,
+                        &plan_run_id,
+                        &mut a.provenance,
+                    )
+                    .await?;
+                }
+                lineage_from_provenance(a.provenance.as_ref())
+            }
         },
     };
     let mut provenance =

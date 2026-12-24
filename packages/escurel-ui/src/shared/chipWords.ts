@@ -14,6 +14,8 @@ export function chipWords(state: string): ChipWords {
       return { text: 'done', icon: 'check' };
     case 'promoted':
       return { text: 'applied', icon: 'check' };
+    case 'approved':
+      return { text: 'approved', icon: 'check' };
     case 'inbox':
       return { text: 'waiting', icon: 'clock' };
     case 'open':
@@ -43,6 +45,7 @@ export function chipTone(state: string): ChipTone {
   switch (state) {
     case 'processed':
     case 'promoted':
+    case 'approved':
       return 'ok';
     case 'failed':
     case 'dead_letter':

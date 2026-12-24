@@ -314,11 +314,23 @@ pub(super) async fn inbox_diagnostics(
         let skill = skills
             .as_ref()
             .and_then(|ss| ss.iter().find(|s| s.id == event.label_skill));
-        let claim = claims.live(&event.event_id, now_ms());
+        let now = now_ms();
+        let claim = claims.live(&event.event_id, now);
+        let recovering = if claims.in_grace(now) && claim.as_ref().is_ok_and(Option::is_none) {
+            let seq = indexer.event_seq(&event.event_id).await.ok().flatten();
+            claims.would_withhold_in_grace(now, seq)
+        } else {
+            false
+        };
         let (state, reason) = if claim.as_ref().is_ok_and(Option::is_some) {
             (
                 "claimed",
                 "A runner holds a live claim; awaiting its result".to_owned(),
+            )
+        } else if recovering {
+            (
+                "recovering",
+                "Server recently restarted; waiting for the claim recovery window before picking up pre-restart events".to_owned(),
             )
         } else if claim.is_err() || runtimes.is_none() || skills.is_none() {
             (

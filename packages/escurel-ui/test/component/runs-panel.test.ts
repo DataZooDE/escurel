@@ -194,4 +194,210 @@ describe('<escurel-runs-panel> controls (UI-12)', () => {
     summaryCard.querySelector<HTMLButtonElement>('button.wikilink')!.click();
     expect(clickedLink).to.equal('[[supplier::SUP-04]]');
   });
+
+  it('approves a plan using the original event title, body and target page, then marks the plan approved', async () => {
+    const captured: Array<Record<string, unknown>> = [];
+    const PLAN_RUN = '01PLANRUN00001';
+    const EXEC_RUN = '01EXECRUN00002';
+    const ROOT_EV = '01ROOTEV000001';
+    const APPR_EV = '01APPREV000002';
+    const DOC_PATH = 'markdown/instances/document/doc-f89c7fcf1540.md';
+    let approved = false;
+
+    const transport = {
+      listRuntimes: async () => ({ runtimes: [] }),
+      listSkills: async () => [],
+      listEvents: async (req: { run_id?: string; event_id?: string }) => {
+        if (req.event_id === ROOT_EV) {
+          return {
+            events: [
+              {
+                event_id: ROOT_EV,
+                label_skill: 'document',
+                title: 'Prüfbericht Ofen-Neuzustellung & Übermaß',
+                body: 'Original inspection report details for SUP-04.',
+                instance_page_id: DOC_PATH,
+                status: 'inbox',
+                kind: 'user',
+                provenance: { manual: { mode: 'plan' } },
+              },
+            ],
+            has_more: false,
+          };
+        }
+        return {
+          events: [
+            runEvent(PLAN_RUN, 'run-started', {}, {
+              root_event_id: ROOT_EV,
+              provenance: { runner: { skill: 'document', harness: 'claude', event_id: ROOT_EV, manual: { mode: 'plan' } } },
+            }),
+            runEvent(PLAN_RUN, 'run-finished', { status: 'planned', summary: 'Update SUP-04 link' }, {
+              root_event_id: ROOT_EV,
+              provenance: { runner: { skill: 'document', harness: 'claude', event_id: ROOT_EV } },
+            }),
+          ],
+          has_more: false,
+        };
+      },
+      listLineage: async (req: { root_event_id: string; cursor?: string }) => {
+        if (!req.cursor && approved) {
+          return {
+            root_event_id: req.root_event_id,
+            nodes: [
+              { id: ROOT_EV, type: 'event', parent: null, state: 'processed', title: 'Prüfbericht Ofen-Neuzustellung & Übermaß', instance_page_id: DOC_PATH },
+              { id: PLAN_RUN, type: 'run', parent: ROOT_EV, state: 'planned', skill: 'document', manual_mode: 'plan' },
+            ],
+            next_cursor: 'page2',
+          };
+        }
+        if (req.cursor === 'page2' && approved) {
+          return {
+            root_event_id: req.root_event_id,
+            nodes: [
+              { id: APPR_EV, type: 'event', parent: PLAN_RUN, state: 'processed', title: 'Approve: Prüfbericht Ofen-Neuzustellung & Übermaß', approved_plan_run_id: PLAN_RUN, instance_page_id: DOC_PATH },
+              { id: EXEC_RUN, type: 'run', parent: APPR_EV, state: 'processed', skill: 'document', approved_plan_run_id: PLAN_RUN, produced_instance: DOC_PATH },
+            ],
+          };
+        }
+        return {
+          root_event_id: req.root_event_id,
+          nodes: [
+            { id: ROOT_EV, type: 'event', parent: null, state: 'inbox', title: 'Prüfbericht Ofen-Neuzustellung & Übermaß', instance_page_id: DOC_PATH },
+            { id: PLAN_RUN, type: 'run', parent: ROOT_EV, state: 'planned', skill: 'document', manual_mode: 'plan' },
+          ],
+        };
+      },
+      captureEvent: async (req: Record<string, unknown>) => {
+        captured.push(req);
+        approved = true;
+        return { event_id: APPR_EV, root_event_id: ROOT_EV };
+      },
+      getRunToolCalls: async () => ({ run_id: PLAN_RUN, calls: [], next_after: null }),
+      fetchRunTranscript: async () => {
+        throw new EscurelRpcError('nothing stored', 'transcript_absent');
+      },
+    } as unknown as EscurelTransport;
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport} .initialRunId=${PLAN_RUN}></escurel-runs-panel>`,
+    );
+    await settle(el);
+
+    const detailRoot = () => el.shadowRoot!.querySelector('escurel-run-detail')!.shadowRoot!;
+    const approveBtn = Array.from(detailRoot().querySelectorAll<HTMLButtonElement>('button.run-control')).find((b) =>
+      b.textContent?.includes('Approve plan'),
+    );
+    expect(approveBtn, 'Approve plan button should be visible before approval').to.exist;
+    approveBtn!.click();
+    await settle(el);
+
+    expect(captured).to.have.length(1);
+    expect(captured[0]!.title).to.equal('Approve: Prüfbericht Ofen-Neuzustellung & Übermaß');
+    expect(captured[0]!.body).to.equal('Original inspection report details for SUP-04.');
+    expect(captured[0]!.instance_page_id).to.equal(DOC_PATH);
+
+    // After approval + paginated lineage reload, Approve button is gone and banner links to executing run.
+    const bannersText = Array.from(el.shadowRoot!.querySelectorAll('.control-banner.ok'))
+      .map((b) => b.textContent)
+      .join(' ');
+    expect(bannersText).to.include('This plan was approved');
+    expect(
+      Array.from(detailRoot().querySelectorAll<HTMLButtonElement>('button.run-control')).some((b) =>
+        b.textContent?.includes('Approve plan'),
+      ),
+    ).to.equal(false);
+    // Verify Outputs boilerplate is suppressed for planned runs with no outputs.
+    expect(detailRoot().textContent).to.not.include('outcome unknown');
+
+    // Thread Graph shows approved plan, approval event, executing run, and synthesized applied document node.
+    el.shadowRoot!.querySelector<HTMLButtonElement>('[data-subtab="thread"]')!.click();
+    await settle(el);
+    const canvas = el.shadowRoot!.querySelector('escurel-thread-canvas')!;
+    const cards = Array.from(canvas.shadowRoot!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+    expect(cards.length).to.equal(5);
+
+    const planCard = cards.find((c) => c.dataset.nodeId === PLAN_RUN)!;
+    expect(planCard.querySelector('.chip')?.textContent?.trim()).to.equal('approved');
+    expect(planCard.querySelector('.chip')?.classList.contains('state-ok')).to.equal(true);
+    expect(planCard.classList.contains('needs-you')).to.equal(false);
+
+    const rootCard = cards.find((c) => c.dataset.nodeId === ROOT_EV)!;
+    expect(rootCard.querySelector('.chip')?.textContent?.trim()).to.equal('done');
+    expect(rootCard.querySelector('.chip')?.classList.contains('state-ok')).to.equal(true);
+
+    const pageCard = cards.find((c) => c.dataset.nodeId?.startsWith(`page:${EXEC_RUN}:`))!;
+    expect(pageCard, 'synthesized applied document node should exist').to.exist;
+    expect(pageCard.querySelector('.chip')?.textContent?.trim()).to.equal('applied');
+    expect(pageCard.querySelector('.chip')?.classList.contains('state-ok')).to.equal(true);
+
+    // Selecting the page node shows the action bar with Open Document.
+    pageCard.click();
+    await settle(el);
+    const actionBar = el.shadowRoot!.querySelector('.thread-action-bar')!;
+    expect(actionBar).to.exist;
+    const opened: string[] = [];
+    el.addEventListener('escurel-open-page', (e) => {
+      e.preventDefault();
+      opened.push((e as CustomEvent<{ pageId: string }>).detail.pageId);
+    });
+    const openDocBtn = Array.from(actionBar.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Open Document'),
+    );
+    expect(openDocBtn).to.exist;
+    openDocBtn!.click();
+    expect(opened).to.deep.equal([DOC_PATH]);
+
+    // Double-clicking also opens the document directly.
+    pageCard.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    await settle(el);
+    expect(opened).to.deep.equal([DOC_PATH, DOC_PATH]);
+  });
+
+  it('opens a promoted draft page directly instead of review', async () => {
+    const DOC_PATH = 'markdown/instances/supplier/sup-04.md';
+    const transport = {
+      listRuntimes: async () => ({ runtimes: [] }),
+      listSkills: async () => [],
+      listEvents: async () => ({ events: finishedRun(RUN_A), has_more: false }),
+      listLineage: async (req: { root_event_id: string }) => ({
+        root_event_id: req.root_event_id,
+        nodes: [
+          { id: req.root_event_id, type: 'event', parent: null, state: 'processed', title: 'Update SUP-04' },
+          { id: RUN_A, type: 'run', parent: req.root_event_id, state: 'processed', skill: 'supplier', produced_instance: DOC_PATH },
+          { id: 'draft-1', type: 'draft', parent: RUN_A, state: 'promoted', target_page_id: DOC_PATH },
+        ],
+      }),
+      getRunToolCalls: async () => ({ run_id: RUN_A, calls: [], next_after: null }),
+      fetchRunTranscript: async () => {
+        throw new EscurelRpcError('nothing stored', 'transcript_absent');
+      },
+    } as unknown as EscurelTransport;
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport} .initialRunId=${RUN_A}></escurel-runs-panel>`,
+    );
+    await settle(el);
+    el.shadowRoot!.querySelector<HTMLButtonElement>('[data-subtab="thread"]')!.click();
+    await settle(el);
+
+    const canvas = el.shadowRoot!.querySelector('escurel-thread-canvas')!;
+    const cards = Array.from(canvas.shadowRoot!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+    // Should NOT synthesize a duplicate page node because draft-1 already targets DOC_PATH.
+    expect(cards.length).to.equal(3);
+
+    const openedPages: string[] = [];
+    const reviewedDrafts: string[] = [];
+    el.addEventListener('escurel-open-page', (e) => {
+      e.preventDefault();
+      openedPages.push((e as CustomEvent<{ pageId: string }>).detail.pageId);
+    });
+    el.addEventListener('escurel-review-draft', (e) => {
+      e.preventDefault();
+      reviewedDrafts.push((e as CustomEvent<{ draftId: string }>).detail.draftId);
+    });
+    cards.find((c) => c.dataset.nodeId === 'draft-1')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    await settle(el);
+    expect(openedPages).to.deep.equal([DOC_PATH]);
+    expect(reviewedDrafts).to.deep.equal([]);
+  });
 });

@@ -15,7 +15,9 @@ import type { Event as EscurelEvent, LineageNode, Runtime, Skill } from '../../s
 import { buildRunView, mergeToolCallPage, runStatusOf } from '../../shared/runModel';
 import { statusWord } from '../../shared/runWording';
 import { formatDateTime, formatShortDate, toIsoUtc } from '../../shared/time';
-import { pageSlug } from '../../shared/pageId';
+import { pageSkill, pageSlug } from '../../shared/pageId';
+import { emphasisOf, needsYouOf } from '../../shared/nodeStyle';
+import { chipWords } from '../../shared/chipWords';
 import { EscurelRpcError, errorText } from '../../transport/errors';
 import { describeOutcome } from '../../shared/controlResult';
 import { steerOffer, steerReply, type SteerReply } from '../../shared/steer';
@@ -240,6 +242,44 @@ function skillFromEventsAndNode(
   return undefined;
 }
 
+function findApprovedPlans(
+  rawNodes: readonly LineageNode[],
+): Map<string, { approvalEventId: string; executingRunId?: string }> {
+  const byId = new Map<string, LineageNode>();
+  for (const n of rawNodes) byId.set(n.id, n);
+  const out = new Map<string, { approvalEventId: string; executingRunId?: string }>();
+  for (const n of rawNodes) {
+    if (n.type !== 'event') continue;
+    const planId =
+      typeof n.approved_plan_run_id === 'string' && n.approved_plan_run_id.trim()
+        ? n.approved_plan_run_id.trim()
+        : undefined;
+    if (!planId) continue;
+    const execRun = rawNodes.find(
+      (r) => r.type === 'run' && (r.parent === n.id || r.approved_plan_run_id === planId),
+    );
+    out.set(planId, {
+      approvalEventId: n.id,
+      ...(execRun ? { executingRunId: execRun.id } : {}),
+    });
+  }
+  for (const n of rawNodes) {
+    if (n.type !== 'run') continue;
+    const planId =
+      typeof n.approved_plan_run_id === 'string' && n.approved_plan_run_id.trim()
+        ? n.approved_plan_run_id.trim()
+        : undefined;
+    if (!planId) continue;
+    const existing = out.get(planId);
+    if (!existing) {
+      out.set(planId, { approvalEventId: n.parent ?? '', executingRunId: n.id });
+    } else if (!existing.executingRunId) {
+      existing.executingRunId = n.id;
+    }
+  }
+  return out;
+}
+
 /** The shared run projection, plus what only this panel knows: its controls and who can be steered. */
 function toRunView(
   runId: string,
@@ -249,6 +289,8 @@ function toRunView(
 ): RunView {
   const node = nodes.find((n) => n.id === runId && n.type === 'run');
   const base = buildRunView(node, events);
+  const approvedPlans = findApprovedPlans(nodes);
+  const isApproved = base.status.trim().toLowerCase() === 'planned' && approvedPlans.has(runId);
   const skill = skillFromEventsAndNode(node, events);
   const harness = base.harness ?? manualHarness(events);
   const online = summarizeOnlineRuntimes(runtimes);
@@ -271,7 +313,7 @@ function toRunView(
     ...(harness ? { harness } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(finishedAt ? { finishedAt } : {}),
-    controls: controlsForStatus(base.status),
+    controls: isApproved ? [] : controlsForStatus(base.status),
     ...(steer ? { steer } : {}),
   };
 }
@@ -314,11 +356,65 @@ export function buildThreadGraph(
   rawNodes: readonly LineageNode[],
   collapsed: ReadonlySet<string> = new Set(),
 ): { view: ThreadView; layout: ThreadLayout; focus: FocusGraph } {
+  const approvedPlans = findApprovedPlans(rawNodes);
+  const baseById = new Map<string, LineageNode>();
+  for (const n of rawNodes) baseById.set(n.id, n);
+
+  // Collect draft target_page_ids per owning run (direct or via changeset) so we only synthesize
+  // a direct-applied page node when the run produced a page with no draft node representing it.
+  const draftTargetsByRun = new Map<string, Set<string>>();
+  for (const n of rawNodes) {
+    if (n.type !== 'draft') continue;
+    const target = [n.target_page_id, n.produced_instance].find(
+      (p): p is string => typeof p === 'string' && p.trim() !== '',
+    );
+    if (!target) continue;
+    let ownerRun: string | undefined;
+    if (typeof n.run_id === 'string' && n.run_id.trim()) {
+      ownerRun = n.run_id.trim();
+    } else if (n.parent) {
+      const p = baseById.get(n.parent);
+      if (p?.type === 'run') ownerRun = p.id;
+      else if (p?.type === 'changeset') {
+        if (typeof p.run_id === 'string' && p.run_id.trim()) ownerRun = p.run_id.trim();
+        else if (p.parent && baseById.get(p.parent)?.type === 'run') ownerRun = p.parent;
+      }
+    }
+    if (ownerRun) {
+      const set = draftTargetsByRun.get(ownerRun) ?? new Set<string>();
+      set.add(target);
+      draftTargetsByRun.set(ownerRun, set);
+    }
+  }
+
+  const allNodes: LineageNode[] = [...rawNodes];
+  for (const n of rawNodes) {
+    if (n.type !== 'run') continue;
+    if ((n.state ?? '').toLowerCase() !== 'processed') continue;
+    const produced =
+      typeof n.produced_instance === 'string' && n.produced_instance.trim()
+        ? n.produced_instance.trim()
+        : undefined;
+    if (!produced) continue;
+    if (draftTargetsByRun.get(n.id)?.has(produced)) continue;
+    allNodes.push({
+      id: `page:${n.id}:${produced}`,
+      type: 'draft',
+      parent: n.id,
+      state: 'promoted',
+      title: pageSlug(produced),
+      skill: pageSkill(produced),
+      target_page_id: produced,
+      produced_instance: produced,
+      _synthetic_page: true,
+    });
+  }
+
   const byId = new Map<string, LineageNode>();
-  for (const n of rawNodes) byId.set(n.id, n);
+  for (const n of allNodes) byId.set(n.id, n);
 
   const childrenMap = new Map<string, string[]>();
-  for (const n of rawNodes) {
+  for (const n of allNodes) {
     const parentId = n.parent && byId.has(n.parent) ? n.parent : null;
     if (parentId) {
       const list = childrenMap.get(parentId) ?? [];
@@ -351,34 +447,118 @@ export function buildThreadGraph(
 
   const isActiveOrTerminalRun = (id: string): string | undefined => {
     const child = byId.get(id);
-    if (!child || nodeKindOf(child.type) !== 'run') return undefined;
-    const st = (child.state ?? '').toLowerCase();
-    if (st === 'running') return 'claimed';
-    if (['processed', 'done', 'succeeded', 'failed', 'dead_letter', 'cancelled'].includes(st)) {
-      return 'processed';
+    if (!child) return undefined;
+    if (nodeKindOf(child.type) === 'run') {
+      const st = (child.state ?? '').toLowerCase();
+      if (st === 'running') return 'claimed';
+      if (
+        approvedPlans.has(id) ||
+        ['processed', 'done', 'succeeded', 'failed', 'dead_letter', 'cancelled', 'approved'].includes(st)
+      ) {
+        return 'processed';
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+  const descendantRunState = (eventId: string, seen = new Set<string>()): string | undefined => {
+    if (seen.has(eventId)) return undefined;
+    seen.add(eventId);
+    const kids = childrenMap.get(eventId) ?? [];
+    for (const kid of kids) {
+      const direct = isActiveOrTerminalRun(kid);
+      if (direct === 'processed') return 'processed';
+      const nested = descendantRunState(kid, seen);
+      if (nested === 'processed') return 'processed';
+      if (direct === 'claimed' || nested === 'claimed') return 'claimed';
     }
     return undefined;
   };
 
-  const threadNodes: ThreadNode[] = rawNodes.map((n) => {
+  const threadNodes: ThreadNode[] = allNodes.map((n) => {
     const kind = nodeKindOf(n.type);
     const parent = n.parent && byId.has(n.parent) ? n.parent : null;
     const children = childrenMap.get(n.id) ?? [];
-    const skill = typeof n.skill === 'string' ? n.skill : undefined;
+    const syntheticPage = n._synthetic_page === true;
     const pageId = [n.produced_instance, n.instance_page_id, n.target_page_id].find(
       (p): p is string => typeof p === 'string' && p.trim() !== '',
     );
+    const skill =
+      typeof n.skill === 'string' && n.skill.trim()
+        ? n.skill.trim()
+        : typeof n.label_skill === 'string' && n.label_skill.trim()
+          ? n.label_skill.trim()
+          : pageId && kind === 'draft'
+            ? pageSkill(pageId)
+            : undefined;
     const title = nodeTitle(kind, n, skill, pageId);
     const meta: string[] = [];
-    if (skill && !title.startsWith(skill)) meta.push(skill);
-    const at = formatDateTime(n.at ?? n.started_at ?? n.created_at);
-    if (at) meta.push(at);
-    let effectiveState = n.state ?? null;
-    if (kind === 'event' && (!effectiveState || ['inbox', 'waiting', 'queued'].includes(effectiveState.toLowerCase()))) {
-      const childStates = children.map(isActiveOrTerminalRun).filter((s): s is string => Boolean(s));
-      if (childStates.includes('processed')) effectiveState = 'processed';
-      else if (childStates.includes('claimed')) effectiveState = 'claimed';
+    if (syntheticPage) {
+      meta.push('Applied directly');
+    } else {
+      if (skill && !title.startsWith(skill)) meta.push(skill);
+      const at = formatDateTime(n.at ?? n.started_at ?? n.created_at);
+      if (at) meta.push(at);
     }
+    let effectiveState = n.state ?? null;
+    if (kind === 'run' && (effectiveState ?? '').toLowerCase() === 'planned' && approvedPlans.has(n.id)) {
+      effectiveState = 'approved';
+    } else if (
+      kind === 'event' &&
+      (!effectiveState || ['inbox', 'waiting', 'queued'].includes(effectiveState.toLowerCase()))
+    ) {
+      const settled = descendantRunState(n.id);
+      if (settled === 'processed') effectiveState = 'processed';
+      else if (settled === 'claimed') effectiveState = 'claimed';
+    }
+    const inChangeset = parent !== null && byId.get(parent)?.type === 'changeset';
+    const needs = needsYouOf(kind, effectiveState, inChangeset);
+    const emphasis = needs
+      ? 'needs-you'
+      : syntheticPage
+        ? 'normal'
+        : emphasisOf(kind, effectiveState);
+
+    const draftChildren = children
+      .map((id) => byId.get(id))
+      .filter((c): c is LineageNode => c?.type === 'draft');
+    const changesetDraftCount =
+      typeof n.drafts === 'number' ? n.drafts : draftChildren.length;
+    const changeset =
+      kind === 'changeset'
+        ? {
+            ...(typeof n.author === 'string' && n.author.trim() ? { author: n.author.trim() } : {}),
+            ...(draftChildren[0]?.created_at && typeof draftChildren[0].created_at === 'string'
+              ? { at: draftChildren[0].created_at }
+              : {}),
+            drafts: draftChildren.map((d) => ({
+              id: d.id,
+              title:
+                pageSlug(typeof d.target_page_id === 'string' ? d.target_page_id : '') ||
+                shortRunId(d.id),
+            })),
+          }
+        : undefined;
+    const gate =
+      kind === 'changeset' && effectiveState === 'open'
+        ? { drafts: changesetDraftCount, changesetId: n.id }
+        : kind === 'draft' && effectiveState === 'open' && !inChangeset && !n.changeset_id
+          ? { drafts: 1, draftId: n.id }
+          : undefined;
+    const target: NodeTarget =
+      kind === 'draft' && effectiveState === 'promoted' && pageId
+        ? { open: 'page', pageId }
+        : nodeTargetOf(kind, n, rootEventId);
+    const subtitle = syntheticPage
+      ? 'applied'
+      : kind === 'run'
+        ? n.manual_mode === 'plan'
+          ? 'plan run'
+          : 'run'
+        : kind === 'event' && n.approved_plan_run_id
+          ? 'approval'
+          : undefined;
+
     return {
       id: n.id,
       kind,
@@ -387,12 +567,19 @@ export function buildThreadGraph(
       state: effectiveState,
       tone: toneForStatus(kind, effectiveState),
       title,
+      ...(subtitle ? { subtitle } : {}),
       meta,
       ...(skill ? { skill } : {}),
       ...(pageId ? { pageId } : {}),
       ...(kind === 'run' ? { runId: n.id } : {}),
-      chips: effectiveState ? [{ text: statusWord(effectiveState), tone: toneForStatus(kind, effectiveState) }] : [],
-      target: nodeTargetOf(kind, n, rootEventId),
+      ...(needs ? { needsYou: needs } : {}),
+      emphasis,
+      ...(changeset ? { changeset } : {}),
+      ...(gate ? { gate } : {}),
+      chips: effectiveState
+        ? [{ text: effectiveState, tone: toneForStatus(kind, effectiveState) }]
+        : [],
+      target,
       collapsible: children.length > 0,
     };
   });
@@ -406,40 +593,52 @@ export function buildThreadGraph(
   }
 
   const sortedCols = [...colBuckets.keys()].sort((a, b) => a - b);
-  const colWidth = 220;
+  const colWidth = 240;
   const colGap = 48;
-  const rowHeight = 96;
-  const rowGap = 24;
+  const rowGap = 22;
   const padX = 32;
   const padY = 48;
+  const heightFor = (node: ThreadNode): number => {
+    if (node.needsYou) return 172;
+    if (node.emphasis === 'compact') return 64;
+    return 132;
+  };
 
   const laidOutNodes: LaidOutNode[] = [];
   const laidOutById = new Map<string, LaidOutNode>();
   const columnHeaders: { label: string; x: number }[] = [];
-  let maxBottom = padY + rowHeight;
+  let maxBottom = padY + 132;
 
   for (const colIdx of sortedCols) {
     const bucket = colBuckets.get(colIdx) ?? [];
     const x = padX + colIdx * (colWidth + colGap);
-    const label = [...new Set(bucket.map((n) => KIND_WORDS[n.kind]))].join(' / ');
+    const label = [
+      ...new Set(
+        bucket.map((n) => {
+          if (n.kind !== 'draft') return KIND_WORDS[n.kind];
+          return byId.get(n.id)?._synthetic_page === true ? 'Page' : 'Draft';
+        }),
+      ),
+    ].join(' / ');
     if (bucket.some((n) => !isHidden(n.id))) columnHeaders.push({ label, x });
-    let rowIdx = 0;
+    let cursorY = padY;
     bucket.forEach((node) => {
       const hidden = isHidden(node.id);
-      const y = padY + rowIdx * (rowHeight + rowGap);
-      if (!hidden) rowIdx += 1;
+      const height = heightFor(node);
+      const y = cursorY;
+      if (!hidden) cursorY += height + rowGap;
       const laid: LaidOutNode = {
         id: node.id,
         column: colIdx,
         x,
         y,
         width: colWidth,
-        height: rowHeight,
+        height,
         hidden,
       };
       laidOutNodes.push(laid);
       laidOutById.set(node.id, laid);
-      if (!hidden && y + rowHeight > maxBottom) maxBottom = y + rowHeight;
+      if (!hidden && y + height > maxBottom) maxBottom = y + height;
     });
   }
 
@@ -491,9 +690,9 @@ export function buildThreadGraph(
   const layout: ThreadLayout = {
     nodes: laidOutNodes,
     wires,
-    bounds: { width: boundsWidth, height: Math.max(220, maxBottom + 32) },
+    bounds: { width: boundsWidth, height: Math.max(240, maxBottom + 32) },
     columnHeaders,
-    lanes: [{ index: 0, y: padY, height: Math.max(rowHeight, maxBottom - padY) }],
+    lanes: [{ index: 0, y: padY, height: Math.max(96, maxBottom - padY) }],
   };
 
   return { view, layout, focus: { first, steps } };
@@ -530,12 +729,18 @@ export class EscurelRunsPanel extends LitElement {
   @state() private steerReplyState?: SteerReply;
   @state() private triggerOpen = false;
   @state() private runnerActionPending = false;
+  @state() private selectedThreadNodeId = '';
+  @state() private approving = false;
+  @state() private approvedPlanInfo?: { approvalEventId: string; executingRunId?: string };
 
   private cachedTranscript: TranscriptState | undefined;
   private loadGeneration = 0;
   private refreshing = false;
   private lineage?: { rootEventId: string; nodes: LineageNode[] };
   private collapsed = new Set<string>();
+  private livePollTimer?: ReturnType<typeof setInterval>;
+  private livePollStartedAt = 0;
+  private lastLiveSignature = '';
 
   static override styles = [
     theme,
@@ -829,6 +1034,14 @@ export class EscurelRunsPanel extends LitElement {
         border-radius: 999px;
         border: 1px solid var(--escurel-border);
         background: var(--vscode-editor-background);
+        color: inherit;
+        font: inherit;
+        font-size: 0.94em;
+        cursor: pointer;
+      }
+
+      .lineage-node:hover {
+        border-color: var(--vscode-focusBorder);
       }
 
       .lineage-node strong {
@@ -836,13 +1049,47 @@ export class EscurelRunsPanel extends LitElement {
       }
 
       .lineage-node.done,
-      .lineage-node.processed {
+      .lineage-node.processed,
+      .lineage-node.approved,
+      .lineage-node.promoted {
         border-color: color-mix(in srgb, var(--vscode-charts-green) 45%, transparent);
       }
 
       .lineage-node.failed,
       .lineage-node.dead_letter {
         border-color: color-mix(in srgb, var(--vscode-errorForeground) 45%, transparent);
+      }
+
+      .thread-pane {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .thread-action-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        margin-top: 8px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+        font-size: 0.88em;
+      }
+
+      .thread-action-bar .spacer {
+        margin-right: auto;
+      }
+
+      .thread-action-kind {
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        font-size: 0.78em;
+        font-weight: 600;
+        color: var(--escurel-muted);
       }
 
       @container (max-width: 760px) {
@@ -946,6 +1193,82 @@ export class EscurelRunsPanel extends LitElement {
       }
     `,
   ];
+
+  override disconnectedCallback(): void {
+    this.stopLivePolling();
+    super.disconnectedCallback();
+  }
+
+  private stopLivePolling(): void {
+    if (this.livePollTimer !== undefined) {
+      clearInterval(this.livePollTimer);
+      this.livePollTimer = undefined;
+    }
+    this.livePollStartedAt = 0;
+  }
+
+  private ensureLivePolling(shouldPoll: boolean): void {
+    if (!shouldPoll) {
+      this.stopLivePolling();
+      return;
+    }
+    if (this.livePollTimer !== undefined) return;
+    this.livePollStartedAt = Date.now();
+    this.livePollTimer = setInterval(() => {
+      if (Date.now() - this.livePollStartedAt > 120_000) {
+        this.stopLivePolling();
+        return;
+      }
+      void this.refreshLive();
+    }, 2500);
+  }
+
+  private async fetchFullLineage(
+    rootEventId: string,
+  ): Promise<{ root_event_id: string; nodes: LineageNode[] }> {
+    if (!this.transport?.listLineage) {
+      return { root_event_id: rootEventId, nodes: [] };
+    }
+    const merged = new Map<string, LineageNode>();
+    let cursor: string | undefined;
+    for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+      const page = await this.transport
+        .listLineage({ root_event_id: rootEventId, ...(cursor ? { cursor } : {}) })
+        .catch(() => null);
+      if (!page) break;
+      for (const node of page.nodes ?? []) {
+        const prev = merged.get(node.id);
+        if (!prev) {
+          merged.set(node.id, { ...node });
+        } else {
+          const defined = Object.fromEntries(
+            Object.entries(node).filter(([, v]) => v !== null && v !== undefined),
+          );
+          merged.set(node.id, { ...prev, ...defined });
+        }
+      }
+      if (!page.next_cursor || page.next_cursor === cursor) break;
+      cursor = page.next_cursor;
+    }
+    return { root_event_id: rootEventId, nodes: [...merged.values()] };
+  }
+
+  private emitCountsChangedIfSettled(nodes: readonly LineageNode[]): void {
+    const sig = nodes
+      .map((n) => `${n.id}:${n.state ?? ''}`)
+      .sort()
+      .join('|');
+    if (this.lastLiveSignature && sig !== this.lastLiveSignature) {
+      this.dispatchEvent(
+        new CustomEvent('escurel-counts-changed', {
+          detail: {},
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    }
+    this.lastLiveSignature = sig;
+  }
 
   protected override willUpdate(changed: PropertyValues): void {
     if (changed.has('initialRunId') && this.initialRunId && this.runIdInput !== this.initialRunId) {
@@ -1087,6 +1410,8 @@ export class EscurelRunsPanel extends LitElement {
       this.lineage = undefined;
       this.collapsed = new Set();
       this.steerReplyState = undefined;
+      this.selectedThreadNodeId = '';
+      this.approvedPlanInfo = undefined;
     }
     try {
       const [eventsPage, rtRes] = await Promise.all([
@@ -1107,12 +1432,9 @@ export class EscurelRunsPanel extends LitElement {
         startedEv?.instance_page_id ??
         eventsPage.events.find((e) => e.instance_page_id)?.instance_page_id ??
         undefined;
-      const lineage =
-        rootEventId && this.transport.listLineage
-          ? await this.transport
-              .listLineage({ root_event_id: rootEventId })
-              .catch(() => ({ root_event_id: rootEventId, nodes: [] }))
-          : { root_event_id: rootEventId ?? trimmed, nodes: [] };
+      const lineage = rootEventId
+        ? await this.fetchFullLineage(rootEventId)
+        : { root_event_id: trimmed, nodes: [] };
       if (gen !== this.loadGeneration) return;
 
       const callsRes = this.transport.getRunToolCalls
@@ -1129,15 +1451,35 @@ export class EscurelRunsPanel extends LitElement {
         callsRes,
       );
       this.runView = nextRunView;
+      const lineageNodes = lineage.nodes ?? [];
+      this.approvedPlanInfo = findApprovedPlans(lineageNodes).get(trimmed);
       this.lineage =
-        rootEventId && lineage.nodes?.length ? { rootEventId, nodes: lineage.nodes } : undefined;
+        rootEventId && lineageNodes.length ? { rootEventId, nodes: lineageNodes } : undefined;
       this.layoutThread();
+      this.emitCountsChangedIfSettled(lineageNodes);
+      const hasInFlight =
+        nextRunView.status === 'running' ||
+        lineageNodes.some((n) => n.type === 'run' && n.state === 'running');
+      if (hasInFlight) {
+        this.ensureLivePolling(true);
+      } else if (
+        this.approvedPlanInfo &&
+        (!this.approvedPlanInfo.executingRunId ||
+          lineageNodes.some((n) => n.id === this.approvedPlanInfo?.executingRunId && n.state === 'running'))
+      ) {
+        this.ensureLivePolling(true);
+      } else if (inPlace) {
+        this.ensureLivePolling(false);
+      }
 
       // Enrich matching Recent pill with resolved skill/root title and real run status.
       const resolvedTitle = pickRunTitle(eventsPage.events, trimmed);
       const pillTitle =
         resolvedTitle !== 'Run' ? resolvedTitle : (nextRunView.skill ?? resolvedTitle);
-      const pillStatus = statusWord(nextRunView.status);
+      const pillStatus =
+        this.approvedPlanInfo && nextRunView.status.trim().toLowerCase() === 'planned'
+          ? 'approved'
+          : statusWord(nextRunView.status);
       this.recentRuns = this.recentRuns.map((r) =>
         r.runId === trimmed
           ? { ...r, title: pillTitle, status: pillStatus }
@@ -1221,8 +1563,12 @@ export class EscurelRunsPanel extends LitElement {
       case 'open-node':
         if (!node) return;
         if (node.target.open === 'run') await this.showRun(node.target.runId);
+        else if (node.target.open === 'page' && node.target.pageId) this.openPage(node.target.pageId);
         else if (node.target.open === 'review' && node.target.draftId) this.openDraft(node.target.draftId);
         else this.openPage(node.pageId);
+        return;
+      case 'select-node':
+        this.selectedThreadNodeId = msg.nodeId;
         return;
       case 'open-link':
         if (msg.link === 'skill') this.viewSkill(node?.skill);
@@ -1252,7 +1598,6 @@ export class EscurelRunsPanel extends LitElement {
         await this.refreshLive();
         return;
       case 'ready':
-      case 'select-node':
         return;
       default:
         msg satisfies never;
@@ -1367,6 +1712,7 @@ export class EscurelRunsPanel extends LitElement {
       case 'run-control': {
         const runId = msg.runId || this.runView?.runId || this.runIdInput.trim();
         if (msg.action === 'approve') {
+          if (this.approving) return;
           if (!this.transport?.captureEvent) {
             this.controlBanner = {
               tone: 'error',
@@ -1389,12 +1735,48 @@ export class EscurelRunsPanel extends LitElement {
             };
             return;
           }
+          this.approving = true;
           try {
+            const rootNode = this.lineage?.nodes.find((n) => n.id === this.rootEventId);
+            const planRunNode = this.lineage?.nodes.find((n) => n.id === runId);
+            const triggerEventId =
+              (typeof planRunNode?.parent === 'string' && planRunNode.parent.trim()
+                ? planRunNode.parent.trim()
+                : undefined) ?? this.rootEventId;
+            let origTitle =
+              typeof rootNode?.title === 'string' && rootNode.title.trim()
+                ? rootNode.title.trim()
+                : '';
+            let origBody = '';
+            let origPageId: string | undefined;
+            if (triggerEventId && this.transport.listEvents) {
+              const origRes = await this.transport
+                .listEvents({ event_id: triggerEventId })
+                .catch(() => ({ events: [] as EscurelEvent[], has_more: false }));
+              const origEv = origRes.events[0];
+              if (origEv) {
+                if (origEv.title?.trim()) origTitle = origEv.title.trim();
+                if (origEv.body?.trim()) origBody = origEv.body.trim();
+                if (origEv.instance_page_id?.trim()) origPageId = origEv.instance_page_id.trim();
+              }
+            }
+            const targetPageId =
+              this.runView?.targetPageId ||
+              this.runPageId ||
+              origPageId ||
+              (typeof rootNode?.instance_page_id === 'string' ? rootNode.instance_page_id : undefined);
+            const approvalTitle = origTitle
+              ? origTitle.startsWith('Approve:')
+                ? origTitle
+                : `Approve: ${origTitle}`
+              : undefined;
             const payload = buildApprovalEvent({
               skill,
-              ...(this.runPageId ? { pageId: this.runPageId } : {}),
+              ...(targetPageId ? { pageId: targetPageId } : {}),
               planRunId: runId,
               ...(this.runView?.harness ? { harness: this.runView.harness } : {}),
+              ...(approvalTitle ? { title: approvalTitle } : {}),
+              ...(origBody ? { body: origBody } : {}),
             });
             const res = await this.transport.captureEvent(payload);
             this.controlBanner = {
@@ -1402,12 +1784,24 @@ export class EscurelRunsPanel extends LitElement {
               text: `Plan approved; queued event ${res.event_id}.`,
               ...(res.run_id ? { newRunId: res.run_id } : {}),
             };
-            if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
+            const recentEvents = await this.fetchRecentEvents();
+            if (recentEvents.length) this.recentRuns = collectRecentRuns(recentEvents);
+            if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim(), { inPlace: true });
+            this.ensureLivePolling(true);
+            this.dispatchEvent(
+              new CustomEvent('escurel-counts-changed', {
+                detail: {},
+                bubbles: true,
+                composed: true,
+              }),
+            );
           } catch (err) {
             this.controlBanner = {
               tone: 'error',
               text: err instanceof Error ? err.message : String(err),
             };
+          } finally {
+            this.approving = false;
           }
           return;
         }
@@ -1453,6 +1847,97 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
+  private renderThreadSelectionBar() {
+    const node = this.threadView?.nodes.find((n) => n.id === this.selectedThreadNodeId);
+    if (!node) return nothing;
+    const chip = node.chips[0] ? chipWords(node.chips[0].text).text : '';
+    return html`<div class="thread-action-bar" role="region" aria-label="Selected node actions">
+      <span class="thread-action-kind">${node.subtitle || node.kind}</span>
+      <strong>${node.title}</strong>
+      ${chip ? html`<span class="badge">${chip}</span>` : nothing}
+      <span class="spacer"></span>
+      ${node.target.open === 'run'
+        ? html`<button
+            type="button"
+            class="primary"
+            @click=${() => void this.showRun(node.target.open === 'run' ? node.target.runId : node.id)}
+          >
+            Open Run
+          </button>`
+        : nothing}
+      ${node.pageId
+        ? html`<button
+            type="button"
+            class=${node.target.open === 'page' ? 'primary' : ''}
+            @click=${() => this.openPage(node.pageId)}
+          >
+            Open Document
+          </button>`
+        : nothing}
+      ${node.target.open === 'review' && node.target.draftId
+        ? html`<button
+            type="button"
+            class="primary"
+            @click=${() =>
+              node.target.open === 'review' && node.target.draftId
+                ? this.openDraft(node.target.draftId)
+                : undefined}
+          >
+            Review Draft
+          </button>`
+        : nothing}
+      ${node.needsYou?.reason === 'approve-plan'
+        ? html`<button
+            type="button"
+            class="primary"
+            @click=${() =>
+              void this.handleRunMessage({ type: 'run-control', action: 'approve', runId: node.id })}
+          >
+            Approve Plan
+          </button>`
+        : nothing}
+      ${node.skill
+        ? html`<button type="button" @click=${() => this.viewSkill(node.skill)}>View Skill</button>`
+        : nothing}
+    </div>`;
+  }
+
+  private renderInlineLineageStrip() {
+    const all = this.threadView?.nodes ?? [];
+    if (!all.length) return nothing;
+    const tooMany = all.length > 5;
+    const shown = tooMany
+      ? [all[0]!, ...all.filter((n) => n.id === this.runView?.runId && n.id !== all[0]!.id && n.id !== all.at(-1)!.id), all.at(-1)!]
+      : all;
+    return html`<div class="lineage-strip" aria-label="Lineage">
+      <span class="lineage-strip-label">Lineage:</span>
+      ${shown.map(
+        (n, idx) => html`
+          ${idx > 0 ? html`<span class="muted" aria-hidden="true">→</span>` : nothing}
+          <button
+            type="button"
+            class=${`lineage-node ${n.state ?? ''}`}
+            @click=${() => void this.handleThreadMessage({ type: 'open-node', nodeId: n.id })}
+          >
+            <strong>${n.title}</strong>
+            ${n.chips[0] ? html`<span class="muted">${chipWords(n.chips[0].text).text}</span>` : nothing}
+          </button>
+        `,
+      )}
+      ${tooMany
+        ? html`<button
+            type="button"
+            class="link-btn"
+            @click=${() => {
+              this.subTab = 'thread';
+            }}
+          >
+            View full graph (${all.length} nodes) →
+          </button>`
+        : nothing}
+    </div>`;
+  }
+
   override render() {
     const showEmpty = !this.loading && !this.runView && this.discovered;
     const hasThread = Boolean(this.threadView && this.threadLayout && this.threadFocus);
@@ -1467,16 +1952,14 @@ export class EscurelRunsPanel extends LitElement {
             r.status.toLowerCase().includes(q),
         )
       : this.recentRuns;
-    const inlineLineageNodes =
-      this.threadView && this.threadView.nodes.length > 0 && this.threadView.nodes.length <= 4
-        ? this.threadView.nodes
-        : [];
-    const runsBusy = this.loading || this.runnerActionPending;
-    const runsBusyLabel = this.runnerActionPending
-      ? this.runnerPaused
-        ? 'Resuming runner…'
-        : 'Pausing runner…'
-      : `Loading run ${this.runIdInput || ''}…`.trim();
+    const runsBusy = this.loading || this.runnerActionPending || this.approving;
+    const runsBusyLabel = this.approving
+      ? 'Approving plan…'
+      : this.runnerActionPending
+        ? this.runnerPaused
+          ? 'Resuming runner…'
+          : 'Pausing runner…'
+        : `Loading run ${this.runIdInput || ''}…`.trim();
     return html`
       ${runsBusy
         ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${runsBusyLabel}></div>`
@@ -1629,6 +2112,16 @@ export class EscurelRunsPanel extends LitElement {
                             Open ${this.controlBanner.newRunId} →
                           </button>`
                         : nothing}
+                      <button
+                        type="button"
+                        class="link-btn"
+                        aria-label="Dismiss message"
+                        @click=${() => {
+                          this.controlBanner = undefined;
+                        }}
+                      >
+                        ×
+                      </button>
                     </div>`
                   : nothing}
                 ${this.error ? html`<div class="error-box">${this.error}</div>` : nothing}
@@ -1644,20 +2137,29 @@ export class EscurelRunsPanel extends LitElement {
             : this.subTab === 'detail'
               ? this.runView
                 ? html`<div class="runs-detail-measure">
-                    ${inlineLineageNodes.length
-                      ? html`<div class="lineage-strip" aria-label="Lineage">
-                          <span class="lineage-strip-label">Lineage:</span>
-                          ${inlineLineageNodes.map(
-                            (n, idx) => html`
-                              ${idx > 0 ? html`<span class="muted" aria-hidden="true">→</span>` : nothing}
-                              <span class=${`lineage-node ${n.state ?? ''}`}>
-                                <strong>${n.title}</strong>
-                                ${n.chips[0] ? html`<span class="muted">${n.chips[0].text}</span>` : nothing}
-                              </span>
-                            `,
-                          )}
+                    ${this.approvedPlanInfo && this.runView.status.trim().toLowerCase() === 'planned'
+                      ? html`<div class="control-banner ok" role="status">
+                          <span>This plan was approved.</span>
+                          ${this.approvedPlanInfo.executingRunId
+                            ? html`<button
+                                type="button"
+                                class="link-btn"
+                                @click=${() => void this.showRun(this.approvedPlanInfo!.executingRunId!)}
+                              >
+                                Open executing run →
+                              </button>`
+                            : html`<button
+                                type="button"
+                                class="link-btn"
+                                @click=${() => {
+                                  this.subTab = 'thread';
+                                }}
+                              >
+                                View thread graph →
+                              </button>`}
                         </div>`
                       : nothing}
+                    ${this.renderInlineLineageStrip()}
                     <escurel-run-detail
                       .view=${this.runView}
                       .transcript=${this.transcript}
@@ -1668,13 +2170,16 @@ export class EscurelRunsPanel extends LitElement {
                   </div>`
                 : nothing
               : hasThread
-                ? html`<escurel-thread-canvas
-                    .view=${this.threadView}
-                    .layout=${this.threadLayout}
-                    .focus=${this.threadFocus}
-                    @escurel-message=${(e: CustomEvent<ThreadWebviewToHost>) =>
-                      void this.handleThreadMessage(e.detail)}
-                  ></escurel-thread-canvas>`
+                ? html`<div class="thread-pane">
+                    <escurel-thread-canvas
+                      .view=${this.threadView}
+                      .layout=${this.threadLayout}
+                      .focus=${this.threadFocus}
+                      @escurel-message=${(e: CustomEvent<ThreadWebviewToHost>) =>
+                        void this.handleThreadMessage(e.detail)}
+                    ></escurel-thread-canvas>
+                    ${this.renderThreadSelectionBar()}
+                  </div>`
                 : html`<div class="runs-detail-measure">
                     <div class="empty-state" role="status">
                       No lineage graph available for this run yet.

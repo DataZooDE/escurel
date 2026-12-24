@@ -4964,7 +4964,20 @@ impl EscurelConfig {
                 run_transcript_retention: None,
                 fts_refresh: self.fts_refresh,
                 shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
-                event_claim_boot_grace: crate::server::DEFAULT_EVENT_CLAIM_BOOT_GRACE,
+                event_claim_boot_grace: match std::env::var("ESCUREL_EVENT_CLAIM_BOOT_GRACE_SECS") {
+                    Ok(raw) if !raw.trim().is_empty() => {
+                        std::time::Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
+                            ConfigError::InvalidValue {
+                                var: "ESCUREL_EVENT_CLAIM_BOOT_GRACE_SECS",
+                                value: raw,
+                                reason: "expected a whole number of seconds (0 = off)",
+                            }
+                        })?)
+                    }
+                    // Solo local mode runs a single local daemon with a durable ledger;
+                    // withholding pre-restart inbox events for an hour freezes the user's inbox.
+                    _ => std::time::Duration::ZERO,
+                },
                 demo_dir: self.demo_dir.clone(),
                 mcp_max_body_bytes: self.mcp_max_body_bytes,
                 mcp_tool_profile: self.mcp_tool_profile,

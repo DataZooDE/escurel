@@ -166,6 +166,8 @@ export class EscurelInboxPanel extends LitElement {
   @state() private captureHarness = '';
   @state() private capturing = false;
   @state() private lastCaptured?: { eventId: string; runId?: string };
+  @state() private triggeringEventKey = '';
+  @state() private triggeredRunByEvent: Record<string, { eventId: string; runId?: string; mode: 'run' | 'plan' }> = {};
 
   private lastTransport?: EscurelTransport;
   private candidateReqSeq = new Map<string, number>();
@@ -2136,6 +2138,64 @@ export class EscurelInboxPanel extends LitElement {
     return raw.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
+  private async triggerAssignedEvent(ev: EscurelEvent, mode: 'run' | 'plan'): Promise<void> {
+    if (!this.transport?.captureEvent) {
+      this.errorMessage = 'This transport does not support triggering runs.';
+      return;
+    }
+    const skill = (ev.label_skill ?? '').trim();
+    if (!skill || skill.startsWith('escurel:')) {
+      this.errorMessage = 'This event does not have a runnable skill.';
+      return;
+    }
+    const key = `${ev.event_id}:${mode}`;
+    if (this.triggeringEventKey) return;
+    this.triggeringEventKey = key;
+    this.errorMessage = '';
+    try {
+      const summary = summarizeOnlineRuntimes(this.runtimes);
+      const harness = summary.harnesses[0]?.name;
+      const res = await this.transport.captureEvent({
+        label_skill: skill,
+        ...(ev.instance_page_id ? { instance_page_id: ev.instance_page_id } : {}),
+        source: 'workbench',
+        mime: 'text/plain',
+        title: ev.title?.trim() || `${this.humanizeSkillLabel(skill)}`,
+        body: ev.body?.trim() || `Triggered from inbox event ${ev.event_id}.`,
+        provenance: {
+          manual: {
+            mode,
+            ...(harness ? { harness } : {}),
+          },
+          triggered_from_event_id: ev.event_id,
+        },
+      });
+      this.triggeredRunByEvent = {
+        ...this.triggeredRunByEvent,
+        [ev.event_id]: {
+          eventId: res.event_id,
+          ...(res.run_id ? { runId: res.run_id } : {}),
+          mode,
+        },
+      };
+      this.lastCaptured = { eventId: res.event_id, ...(res.run_id ? { runId: res.run_id } : {}) };
+      this.statusMessage = `${mode === 'plan' ? 'Plan' : 'Run'} queued (${res.event_id}).`;
+      this.statusOpenPageId = ev.instance_page_id ?? undefined;
+      this.dispatchEvent(
+        new CustomEvent('escurel-counts-changed', {
+          detail: {},
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      await this.loadInbox(false);
+    } catch (err) {
+      this.errorMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.triggeringEventKey = '';
+    }
+  }
+
   private humanizeStatus(
     ev: EscurelEvent,
     diag: { state: string; reason?: string } | undefined,
@@ -2147,6 +2207,15 @@ export class EscurelInboxPanel extends LitElement {
     }
     if (state === 'claimed') {
       return { label: 'Agent working', tone: 'accent', hint: 'Agent working on this now…' };
+    }
+    if (state === 'recovering') {
+      return {
+        label: 'Recovering',
+        tone: 'warn',
+        hint:
+          diag?.reason ||
+          'Server recently restarted; waiting for the claim recovery window before picking up pre-restart events.',
+      };
     }
     if (state === 'dead_letter' || state === 'error' || state === 'rejected') {
       return { label: 'Failed', tone: 'bad', ...(diag?.reason ? { hint: diag.reason } : {}) };
@@ -2854,39 +2923,100 @@ export class EscurelInboxPanel extends LitElement {
         ${status.hint ? html`<div class="diag-line">${status.hint}</div>` : nothing}
 
         ${ev.instance_page_id
-          ? html`
-              <section class="assigned-card">
-                <div class="assigned-info">
-                  <span class="section-label">Assigned record</span>
-                  <span class="assigned-title">${this.resolveTargetLabel(ev.instance_page_id)}</span>
-                </div>
-                <div class="candidate-actions">
-                  <button
-                    type="button"
-                    class="primary"
-                    data-open-page=${ev.instance_page_id}
-                    @click=${() => this.emitOpenPage(ev.instance_page_id!)}
-                  >
-                    Open record
-                  </button>
-                  ${ev.run_id
-                    ? html`<button
-                        type="button"
-                        data-open-run=${ev.run_id}
-                        @click=${() =>
-                          this.emitOpenRun({
-                            runId: ev.run_id!,
-                            eventId: ev.event_id,
-                            skill: ev.label_skill,
-                            pageId: ev.instance_page_id!,
-                          })}
-                      >
-                        View run →
-                      </button>`
-                    : nothing}
-                </div>
-              </section>
-            `
+          ? (() => {
+              const summary = summarizeOnlineRuntimes(this.runtimes);
+              const hasOnline = summary.onlineCount > 0;
+              const skillLabel = this.humanizeSkillLabel(ev.label_skill || 'Skill');
+              const canTrigger =
+                Boolean(this.transport?.captureEvent) &&
+                ev.status !== 'processed' &&
+                !ev.run_id &&
+                Boolean(ev.label_skill) &&
+                !ev.label_skill.startsWith('escurel:');
+              const triggered = this.triggeredRunByEvent[ev.event_id];
+              const runBusy = this.triggeringEventKey === `${ev.event_id}:run`;
+              const planBusy = this.triggeringEventKey === `${ev.event_id}:plan`;
+              const anyBusy = Boolean(this.triggeringEventKey);
+              return html`
+                <section class="assigned-card">
+                  <div class="assigned-info">
+                    <span class="section-label">Assigned record</span>
+                    <span class="assigned-title">${this.resolveTargetLabel(ev.instance_page_id)}</span>
+                  </div>
+                  <div class="candidate-actions">
+                    ${canTrigger && hasOnline
+                      ? html`<button
+                            type="button"
+                            class="primary"
+                            data-run-assigned=${ev.event_id}
+                            ?disabled=${anyBusy}
+                            @click=${() => void this.triggerAssignedEvent(ev, 'run')}
+                          >
+                            ${runBusy
+                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`
+                              : `Run ${skillLabel}`}
+                          </button>
+                          <button
+                            type="button"
+                            data-plan-assigned=${ev.event_id}
+                            ?disabled=${anyBusy}
+                            @click=${() => void this.triggerAssignedEvent(ev, 'plan')}
+                          >
+                            ${planBusy
+                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`
+                              : `Plan ${skillLabel}`}
+                          </button>`
+                      : canTrigger && !hasOnline
+                        ? html`<button
+                            type="button"
+                            class="primary"
+                            data-action="start-runner"
+                            @click=${() => this.emitStartRunner()}
+                          >
+                            Start Local Runner
+                          </button>`
+                        : nothing}
+                    <button
+                      type="button"
+                      class=${canTrigger ? '' : 'primary'}
+                      data-open-page=${ev.instance_page_id}
+                      @click=${() => this.emitOpenPage(ev.instance_page_id!)}
+                    >
+                      Open record
+                    </button>
+                    ${ev.run_id
+                      ? html`<button
+                          type="button"
+                          data-open-run=${ev.run_id}
+                          @click=${() =>
+                            this.emitOpenRun({
+                              runId: ev.run_id!,
+                              eventId: ev.event_id,
+                              skill: ev.label_skill,
+                              pageId: ev.instance_page_id!,
+                            })}
+                        >
+                          View run →
+                        </button>`
+                      : triggered
+                        ? html`<button
+                            type="button"
+                            data-open-run=${triggered.runId ?? triggered.eventId}
+                            @click=${() =>
+                              this.emitOpenRun({
+                                ...(triggered.runId ? { runId: triggered.runId } : {}),
+                                eventId: triggered.eventId,
+                                skill: ev.label_skill,
+                                pageId: ev.instance_page_id!,
+                              })}
+                          >
+                            View run →
+                          </button>`
+                        : nothing}
+                  </div>
+                </section>
+              `;
+            })()
           : html`
               ${loadingCandidates && !candidates
                 ? html`<div class="loading-card">Searching your knowledge base for matching records…</div>`
@@ -3211,7 +3341,8 @@ export class EscurelInboxPanel extends LitElement {
         this.dismissingId ||
         this.creating ||
         this.harnessStartingFor ||
-        this.capturing,
+        this.capturing ||
+        this.triggeringEventKey,
     );
     const inboxBusyLabel = this.dismissingId
       ? 'Dismissing inbox item…'
@@ -3221,9 +3352,11 @@ export class EscurelInboxPanel extends LitElement {
           ? 'Creating record…'
           : this.harnessStartingFor
             ? 'Starting harness…'
-            : this.capturing
-              ? 'Capturing event…'
-              : 'Loading inbox…';
+            : this.triggeringEventKey
+              ? 'Starting skill run…'
+              : this.capturing
+                ? 'Capturing event…'
+                : 'Loading inbox…';
 
     return html`
       ${inboxBusy
@@ -3302,6 +3435,18 @@ export class EscurelInboxPanel extends LitElement {
                             Open run →
                           </button>`
                         : nothing}
+                      <button
+                        type="button"
+                        class="link"
+                        aria-label="Dismiss message"
+                        @click=${() => {
+                          this.statusMessage = '';
+                          this.statusOpenPageId = undefined;
+                          this.lastCaptured = undefined;
+                        }}
+                      >
+                        ×
+                      </button>
                     </span>
                   </div>`
                 : nothing}

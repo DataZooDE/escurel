@@ -462,6 +462,8 @@ export interface LineageNode {
   type: 'event' | 'run' | 'changeset' | 'draft' | string;
   parent: string | null;
   state: string;
+  approved_plan_run_id?: string | null;
+  manual_mode?: string | null;
   [attr: string]: unknown;
 }
 

@@ -654,4 +654,73 @@ describe('<escurel-inbox-panel>', () => {
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
   });
+
+  it('offers Run and Plan controls for an assigned inbox event when a runner is online, and Start Local Runner when offline', async () => {
+    const alarm: EscurelEvent = {
+      ...DATAZOO_INBOX_PAGE.events[2]!,
+      event_id: 'mac-slt-cusum-alarm-1',
+      label_skill: 'triage_drift_alarm',
+      title: 'CUSUM alarm: Castings (SUP-04) crossed 5.0 threshold',
+      body: 'PO-26412 took 21.4 days against 14.6 days planned.',
+      instance_page_id: 'markdown/instances/supplier/SUP-04.md',
+      status: 'inbox',
+      run_id: null,
+    };
+
+    // Offline runner: offers Start Local Runner + Open record.
+    const offline = createInboxTransport(false);
+    offline.listInbox = async () => ({ events: [alarm], has_more: false });
+    const elOff = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    elOff.transport = offline;
+    await elOff.refresh();
+    await wait(40);
+    await elOff.updateComplete;
+    let startEvents = 0;
+    elOff.addEventListener('escurel-start-runner', () => {
+      startEvents += 1;
+    });
+    const startBtn = elOff.shadowRoot?.querySelector<HTMLButtonElement>('.assigned-card button[data-action="start-runner"]');
+    expect(startBtn, 'Start Local Runner should appear when offline').to.exist;
+    startBtn!.click();
+    expect(startEvents).to.equal(1);
+
+    // Online runner: offers Run Triage Drift Alarm, Plan Triage Drift Alarm, Open record.
+    const online = createInboxTransport(true);
+    online.listInbox = async () => ({
+      events: [alarm],
+      has_more: false,
+      diagnostics: {
+        checked_at: '2026-12-24T10:57:00Z',
+        complete: true,
+        events: {
+          'mac-slt-cusum-alarm-1': {
+            state: 'recovering',
+            reason: 'Server recently restarted',
+          },
+        },
+      },
+    });
+    const elOn = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    elOn.transport = online;
+    await elOn.refresh();
+    await wait(40);
+    await elOn.updateComplete;
+
+    expect(elOn.shadowRoot?.textContent).to.include('Recovering');
+    const runBtn = elOn.shadowRoot?.querySelector<HTMLButtonElement>('button[data-run-assigned="mac-slt-cusum-alarm-1"]');
+    const planBtn = elOn.shadowRoot?.querySelector<HTMLButtonElement>('button[data-plan-assigned="mac-slt-cusum-alarm-1"]');
+    expect(runBtn?.textContent).to.include('Run Triage Drift Alarm');
+    expect(planBtn?.textContent).to.include('Plan Triage Drift Alarm');
+
+    planBtn!.click();
+    await wait(60);
+    await elOn.updateComplete;
+    const cap = online.calls.find((c) => c.method === 'captureEvent');
+    expect(cap).to.exist;
+    const payload = cap!.args[0] as Record<string, unknown>;
+    expect(payload.label_skill).to.equal('triage_drift_alarm');
+    expect(payload.instance_page_id).to.equal('markdown/instances/supplier/SUP-04.md');
+    expect((payload.provenance as { manual: { mode: string } }).manual.mode).to.equal('plan');
+    expect(elOn.shadowRoot?.querySelector('.assigned-card button[data-open-run]')).to.exist;
+  });
 });
