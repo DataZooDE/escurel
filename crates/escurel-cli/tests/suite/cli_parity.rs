@@ -70,6 +70,10 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("list_op_authors", Agent(&["page", "op-authors"])),
     ("list_op_authors", Agent(&["page", "op-authors"])),
     ("assign_event", Agent(&["event", "assign"])),
+    (
+        "dismiss_event",
+        Excluded("interactive inbox triage action used from the Desktop, VS Code, and MCP Apps UI"),
+    ),
     ("report_progress", Agent(&["run", "progress"])),
     (
         "report_runner_status",
