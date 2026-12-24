@@ -1844,7 +1844,7 @@ async fn dispatch_tools_call(
                 && params.arguments["label_skill"].as_str() == Some("escurel:run")
                 && params.arguments["title"].as_str() == Some("run-finished"))
             .then(|| {
-                params.arguments["provenance"]["runner"]["event_id"]
+                let trigger_id = params.arguments["provenance"]["runner"]["event_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
@@ -1852,7 +1852,12 @@ async fn dispatch_tools_call(
                             .as_str()
                             .filter(|s| !s.is_empty())
                     })
-                    .map(str::to_owned)
+                    .map(str::to_owned)?;
+                let finished_status = params.arguments["body"]
+                    .as_str()
+                    .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                    .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned));
+                Some((trigger_id, finished_status))
             })
             .flatten();
             let captured = tool_capture_event(
@@ -1866,17 +1871,25 @@ async fn dispatch_tools_call(
                 params.arguments,
             )
             .await?;
-            // A finished run (processed no-op, planned, dead-lettered, or cancelled)
-            // releases its live claim lease so `list_inbox` diagnostics stop reporting
-            // `claimed` while preserving any `assign_event` tombstone.
-            if let Some(trigger_event_id) = release_trigger
-                && let Err(e) = state.event_claims.unclaim(&trigger_event_id)
-            {
-                tracing::warn!(
-                    event_id = %trigger_event_id,
-                    error = %e,
-                    "run-finished: claim not released"
-                );
+            // A finished run stops `list_inbox` diagnostics from reporting `claimed`.
+            // Converged no-ops / completed / planned runs record a `(processed)` tombstone
+            // so a second runner cannot re-claim and double-fire an unassigned trigger
+            // (e.g. a scheduled tick); failed / cancelled runs call `unclaim` so operator
+            // retry / requeue continues working.
+            if let Some((trigger_event_id, finished_status)) = release_trigger {
+                let res = match finished_status.as_deref() {
+                    Some("processed" | "completed" | "planned") => state
+                        .event_claims
+                        .release(&trigger_event_id, chrono::Utc::now().timestamp_millis()),
+                    _ => state.event_claims.unclaim(&trigger_event_id),
+                };
+                if let Err(e) = res {
+                    tracing::warn!(
+                        event_id = %trigger_event_id,
+                        error = %e,
+                        "run-finished: claim not released"
+                    );
+                }
             }
             Ok(captured)
         }
