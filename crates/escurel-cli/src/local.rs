@@ -821,6 +821,186 @@ fn harness_auto_selectable(name: &str, has_gemini_key: bool) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+const RUNNER_LAUNCHD_LABEL: &str = "io.escurel.runner";
+
+#[cfg(target_os = "macos")]
+fn runner_plist_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(format!("{RUNNER_LAUNCHD_LABEL}.plist"))
+}
+
+fn escape_xml(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn enriched_runner_path_for(current: Option<&str>, home: Option<&str>, is_macos: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(cur) = current {
+        for entry in cur.split(':') {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+                parts.push(trimmed.to_owned());
+            }
+        }
+    }
+    let mut extras: Vec<String> = Vec::new();
+    if is_macos {
+        extras.push("/opt/homebrew/bin".to_owned());
+    }
+    extras.push("/usr/local/bin".to_owned());
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = h.trim_end_matches('/');
+        extras.push(format!("{base}/.local/bin"));
+        extras.push(format!("{base}/.npm-global/bin"));
+        extras.push(format!("{base}/.cargo/bin"));
+    }
+    for extra in extras {
+        if !parts.iter().any(|p| p == &extra) {
+            parts.push(extra);
+        }
+    }
+    parts.join(":")
+}
+
+#[cfg(unix)]
+fn enriched_runner_path() -> String {
+    let cur = std::env::var("PATH").ok();
+    let home = std::env::var("HOME").ok();
+    enriched_runner_path_for(cur.as_deref(), home.as_deref(), cfg!(target_os = "macos"))
+}
+
+fn render_runner_launchd_plist(
+    label: &str,
+    runner_bin: &Path,
+    log_path: &Path,
+    env_vars: &[(String, String)],
+) -> String {
+    let mut env_xml = String::new();
+    for (k, v) in env_vars {
+        env_xml.push_str(&format!(
+            "        <key>{}</key>\n        <string>{}</string>\n",
+            escape_xml(k),
+            escape_xml(v)
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bin}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+{env_xml}    </dict>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#,
+        label = escape_xml(label),
+        bin = escape_xml(&runner_bin.to_string_lossy()),
+        log = escape_xml(&log_path.to_string_lossy()),
+        env_xml = env_xml,
+    )
+}
+
+fn parse_launchctl_service_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pid =") {
+            let digits = rest.trim().split_whitespace().next()?;
+            if let Ok(pid) = digits.parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_session_name() -> Option<String> {
+    let out = Command::new("launchctl")
+        .arg("managername")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_session_name() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_uid() -> Option<String> {
+    let out = Command::new("id")
+        .arg("-u")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_gui_domain_available(uid: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootout(uid: &str, label: &str) {
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_service_pid(uid: &str, label: &str) -> Option<u32> {
+    let out = Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_launchctl_service_pid(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
 fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
     let detected = detect_runner_harnesses(None);
     let lock = inspect_runner_lock(data_dir);
@@ -830,7 +1010,14 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
             let ledger = runner_ledger_path(data_dir, &info.workspace)
                 .display()
                 .to_string();
-            json!({
+            let session_warning = info
+                .macos_session
+                .as_deref()
+                .filter(|s| *s != "Aqua")
+                .map(|_| {
+                    "Runner was started in a background/SSH session; macOS Keychain credentials (such as Claude Code login) may be unavailable. Restart the runner from Escurel.app or a local GUI Terminal."
+                });
+            let mut out = json!({
                 "running": true,
                 "stale_lock": false,
                 "pid": info.pid,
@@ -843,7 +1030,14 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
                 "log_file": log_file,
                 "ledger_path": ledger,
                 "detected_harnesses": detected,
-            })
+            });
+            if let Some(session) = info.macos_session {
+                out["macos_session"] = json!(session);
+            }
+            if let Some(warn) = session_warning {
+                out["session_warning"] = json!(warn);
+            }
+            out
         }
         RunnerLockState::Stale(info) => {
             let ws = info
@@ -951,6 +1145,20 @@ async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Result<Value> {
     }
 
     let _ = std::fs::remove_file(&lock_path);
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = runner_plist_path(data_dir);
+        if info.launchd_label.is_some() || plist_path.exists() {
+            let label = info
+                .launchd_label
+                .as_deref()
+                .unwrap_or(RUNNER_LAUNCHD_LABEL);
+            if let Some(uid) = macos_uid() {
+                launchctl_bootout(&uid, label);
+            }
+            let _ = std::fs::remove_file(&plist_path);
+        }
+    }
     Ok(json!({
         "status": "stopped",
         "was_running": true,
@@ -1142,99 +1350,210 @@ async fn cmd_runner_up(
         .with_context(|| format!("open {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    let mut cmd = Command::new(&runner_bin);
-    // Never pass raw bearer tokens in env or CLI argv; authenticate strictly via token file.
-    cmd.env_remove("ESCUREL_RUNNER_TOKEN")
-        .env("NO_COLOR", "1")
-        .env("ESCUREL_RUNNER_LISTEN", &listen)
-        .env("ESCUREL_RUNNER_GATEWAY_URL", &gateway_url)
-        .env("ESCUREL_RUNNER_TENANT", &workspace)
-        .env("ESCUREL_RUNNER_TOKEN_FILE", &token_path)
-        .env("ESCUREL_RUNNER_LEDGER_PATH", &ledger_path)
-        .env("ESCUREL_RUNNER_HARNESS", &default_harness)
-        .env("ESCUREL_RUNNER_HARNESS_ALLOW", allowed_harnesses.join(","))
-        .env("ESCUREL_RUNNER_POLL_INTERVAL", format!("{poll_secs}s"))
-        .env("ESCUREL_RUNNER_STATUS_INTERVAL", "30s")
-        .env("ESCUREL_RUNNER_ID", &runner_id);
-
+    // Build strictly non-secret environment variables for both direct spawns and macOS launchd Aqua plists.
+    let mut runner_env: Vec<(String, String)> = vec![
+        ("NO_COLOR".to_owned(), "1".to_owned()),
+        ("ESCUREL_RUNNER_LISTEN".to_owned(), listen.clone()),
+        ("ESCUREL_RUNNER_GATEWAY_URL".to_owned(), gateway_url.clone()),
+        ("ESCUREL_RUNNER_TENANT".to_owned(), workspace.clone()),
+        (
+            "ESCUREL_RUNNER_TOKEN_FILE".to_owned(),
+            token_path.to_string_lossy().into_owned(),
+        ),
+        (
+            "ESCUREL_RUNNER_LEDGER_PATH".to_owned(),
+            ledger_path.to_string_lossy().into_owned(),
+        ),
+        ("ESCUREL_RUNNER_HARNESS".to_owned(), default_harness.clone()),
+        (
+            "ESCUREL_RUNNER_HARNESS_ALLOW".to_owned(),
+            allowed_harnesses.join(","),
+        ),
+        (
+            "ESCUREL_RUNNER_POLL_INTERVAL".to_owned(),
+            format!("{poll_secs}s"),
+        ),
+        ("ESCUREL_RUNNER_STATUS_INTERVAL".to_owned(), "30s".to_owned()),
+        ("ESCUREL_RUNNER_ID".to_owned(), runner_id.clone()),
+    ];
+    #[cfg(unix)]
+    runner_env.push(("PATH".to_owned(), enriched_runner_path()));
     for h in &detected {
-        match h.name.as_str() {
-            "claude" => {
-                cmd.env("ESCUREL_RUNNER_CLAUDE_BIN", &h.path);
-            }
-            "codex" => {
-                cmd.env("ESCUREL_RUNNER_CODEX_BIN", &h.path);
-            }
-            "agy" => {
-                cmd.env("ESCUREL_RUNNER_AGY_BIN", &h.path);
-            }
-            _ => {}
+        let key = match h.name.as_str() {
+            "claude" => Some("ESCUREL_RUNNER_CLAUDE_BIN"),
+            "codex" => Some("ESCUREL_RUNNER_CODEX_BIN"),
+            "agy" => Some("ESCUREL_RUNNER_AGY_BIN"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            runner_env.push((k.to_owned(), h.path.to_string_lossy().into_owned()));
         }
     }
 
-    configure_detached_daemon(&mut cmd);
-
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .with_context(|| format!("spawn {}", runner_bin.display()))?;
-
+    let current_session = macos_session_name();
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs.max(1));
     let http = loopback_http_client(Duration::from_secs(2))?;
     let health_url = format!("{runner_url}/healthz");
 
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let tail = read_log_tail(&log_path);
-            bail!("escurel-runner exited prematurely ({status}):\n{tail}");
-        }
-        if let Ok(resp) = http.get(&health_url).send().await
-            && resp.status().is_success()
-        {
-            let info = RunnerLockInfo {
-                pid: child.id(),
-                url: runner_url.clone(),
-                workspace: workspace.clone(),
-                default_harness: default_harness.clone(),
-                allowed_harnesses: allowed_harnesses.clone(),
-                runner_id: runner_id.clone(),
-                started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            };
-            let lock_path = runner_lock_path(&data_dir);
-            let body = serde_json::to_string_pretty(&info)? + "\n";
-            if let Err(err) = write_secret_0600(&lock_path, &body) {
-                let _ = stop_pid(child.id(), true);
-                return Err(err).with_context(|| format!("write {}", lock_path.display()));
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut launched_via_launchd: Option<(String, String)> = None;
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("ESCUREL_RUNNER_NO_LAUNCHCTL").is_none()
+        && current_session.as_deref() != Some("Aqua")
+        && let Some(uid) = macos_uid()
+        && macos_gui_domain_available(&uid)
+    {
+        let mut plist_env = runner_env.clone();
+        for key in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ] {
+            if let Some(val) = non_empty_env(key) {
+                plist_env.push((key.to_owned(), val));
             }
-            let mut out = json!({
-                "status": "running",
-                "pid": info.pid,
-                "url": info.url,
-                "workspace": info.workspace,
-                "default_harness": info.default_harness,
-                "allowed_harnesses": info.allowed_harnesses,
-                "runner_id": info.runner_id,
-                "ledger_path": ledger_path.display().to_string(),
-                "log_file": log_path.display().to_string(),
-                "gateway_url": gateway_url,
-            });
-            if let Some(from) = port_fallback_from {
-                out["port_fallback_from"] = json!(from);
+        }
+        let plist_path = runner_plist_path(&data_dir);
+        let plist_xml =
+            render_runner_launchd_plist(RUNNER_LAUNCHD_LABEL, &runner_bin, &log_path, &plist_env);
+        if write_secret_0600(&plist_path, &plist_xml).is_ok() {
+            launchctl_bootout(&uid, RUNNER_LAUNCHD_LABEL);
+            let boot = Command::new("launchctl")
+                .args([
+                    "bootstrap",
+                    &format!("gui/{uid}"),
+                    &plist_path.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if boot.is_ok_and(|s| s.success()) {
+                launched_via_launchd = Some((uid, RUNNER_LAUNCHD_LABEL.to_owned()));
+            } else {
+                let _ = std::fs::remove_file(&plist_path);
             }
-            return Ok(out);
         }
-        if Instant::now() >= deadline {
-            let _ = stop_pid(child.id(), true);
-            let tail = read_log_tail(&log_path);
-            bail!(
-                "timed out waiting {}s for escurel-runner /healthz:\n{tail}",
-                args.timeout_secs
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    let (pid, macos_session, launchd_label) = if let Some((uid, label)) = launched_via_launchd {
+        #[cfg(target_os = "macos")]
+        {
+            loop {
+                if let Ok(resp) = http.get(&health_url).send().await
+                    && resp.status().is_success()
+                {
+                    let resolved_pid = launchctl_service_pid(&uid, &label).unwrap_or(0);
+                    break (resolved_pid, Some("Aqua".to_owned()), Some(label));
+                }
+                if Instant::now() >= deadline {
+                    launchctl_bootout(&uid, &label);
+                    let _ = std::fs::remove_file(runner_plist_path(&data_dir));
+                    let tail = read_log_tail(&log_path);
+                    bail!(
+                        "timed out waiting {}s for Aqua launchd escurel-runner /healthz:\n{tail}",
+                        args.timeout_secs
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (uid, label);
+            unreachable!()
+        }
+    } else {
+        let mut cmd = Command::new(&runner_bin);
+        // Never pass raw bearer tokens in env or CLI argv; authenticate strictly via token file.
+        cmd.env_remove("ESCUREL_RUNNER_TOKEN")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY");
+        for (k, v) in &runner_env {
+            cmd.env(k, v);
+        }
+        configure_detached_daemon(&mut cmd);
+
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .with_context(|| format!("spawn {}", runner_bin.display()))?;
+
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let tail = read_log_tail(&log_path);
+                bail!("escurel-runner exited prematurely ({status}):\n{tail}");
+            }
+            if let Ok(resp) = http.get(&health_url).send().await
+                && resp.status().is_success()
+            {
+                break (child.id(), current_session.clone(), None);
+            }
+            if Instant::now() >= deadline {
+                let _ = stop_pid(child.id(), true);
+                let tail = read_log_tail(&log_path);
+                bail!(
+                    "timed out waiting {}s for escurel-runner /healthz:\n{tail}",
+                    args.timeout_secs
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    let info = RunnerLockInfo {
+        pid,
+        url: runner_url.clone(),
+        workspace: workspace.clone(),
+        default_harness: default_harness.clone(),
+        allowed_harnesses: allowed_harnesses.clone(),
+        runner_id: runner_id.clone(),
+        started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        macos_session: macos_session.clone(),
+        launchd_label: launchd_label.clone(),
+    };
+    let lock_path = runner_lock_path(&data_dir);
+    let body = serde_json::to_string_pretty(&info)? + "\n";
+    if let Err(err) = write_secret_0600(&lock_path, &body) {
+        #[cfg(target_os = "macos")]
+        if let Some(label) = launchd_label.as_deref()
+            && let Some(uid) = macos_uid()
+        {
+            launchctl_bootout(&uid, label);
+            let _ = std::fs::remove_file(runner_plist_path(&data_dir));
+        }
+        if info.pid > 0 {
+            let _ = stop_pid(info.pid, true);
+        }
+        return Err(err).with_context(|| format!("write {}", lock_path.display()));
+    }
+    let mut out = json!({
+        "status": "running",
+        "pid": info.pid,
+        "url": info.url,
+        "workspace": info.workspace,
+        "default_harness": info.default_harness,
+        "allowed_harnesses": info.allowed_harnesses,
+        "runner_id": info.runner_id,
+        "ledger_path": ledger_path.display().to_string(),
+        "log_file": log_path.display().to_string(),
+        "gateway_url": gateway_url,
+    });
+    if let Some(session) = macos_session {
+        out["macos_session"] = json!(session);
+    }
+    if let Some(from) = port_fallback_from {
+        out["port_fallback_from"] = json!(from);
+    }
+    Ok(out)
 }
 
 /// Resolve the endpoint URL and bearer token for CLI RPC commands.
@@ -3965,5 +4284,57 @@ path = {}
 
         let after = cmd_status(Some(&config_path)).await.unwrap();
         assert_eq!(after["config_exists"], true);
+    }
+
+    #[test]
+    fn render_runner_launchd_plist_targets_aqua_and_escapes_xml() {
+        let envs = vec![
+            ("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned()),
+            (
+                "ESCUREL_RUNNER_TOKEN_FILE".to_owned(),
+                "/Users/a&b/Library/Application Support/escurel/token".to_owned(),
+            ),
+            ("HOME".to_owned(), "/Users/a&b".to_owned()),
+        ];
+        let plist = render_runner_launchd_plist(
+            "io.escurel.runner",
+            Path::new("/Applications/Escurel.app/Contents/Helpers/escurel-runner"),
+            Path::new("/Users/a&b/Library/Application Support/escurel/runner.log"),
+            &envs,
+        );
+        assert!(plist.contains("<key>LimitLoadToSessionType</key>\n    <string>Aqua</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"));
+        assert!(plist.contains("/Users/a&amp;b/Library/Application Support/escurel/token"));
+        assert!(plist.contains("/Users/a&amp;b/Library/Application Support/escurel/runner.log"));
+        assert!(!plist.contains("ANTHROPIC_API_KEY"));
+        assert!(!plist.contains("ESCUREL_RUNNER_TOKEN<"));
+    }
+
+    #[test]
+    fn parse_launchctl_service_pid_extracts_pid() {
+        let sample = r#"
+gui/501/io.escurel.runner = {
+    active count = 1
+    state = running
+    pid = 18421
+    last exit code = (never exited)
+}
+"#;
+        assert_eq!(parse_launchctl_service_pid(sample), Some(18421));
+        assert_eq!(parse_launchctl_service_pid("state = waiting\n"), None);
+    }
+
+    #[test]
+    fn enriched_runner_path_appends_well_known_dirs_without_duplicates() {
+        let p = enriched_runner_path_for(
+            Some("/usr/bin:/bin:/opt/homebrew/bin"),
+            Some("/Users/jr"),
+            true,
+        );
+        assert_eq!(
+            p,
+            "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/jr/.local/bin:/Users/jr/.npm-global/bin:/Users/jr/.cargo/bin"
+        );
     }
 }

@@ -2338,8 +2338,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
         @escurel-close=${() => {
           this.triggerOpen = false;
         }}
-        @escurel-triggered=${(e: CustomEvent<{ eventId: string }>) => {
+        @escurel-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
           this.statusMessage = `Queued manual run event ${e.detail.eventId}.`;
+          this.dispatchEvent(
+            new CustomEvent('escurel-run-triggered', {
+              bubbles: true,
+              composed: true,
+              detail: { source: 'explorer-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
+            }),
+          );
         }}
       ></escurel-trigger-dialog>
     `;

@@ -1789,6 +1789,13 @@ export class EscurelRunsPanel extends LitElement {
             if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim(), { inPlace: true });
             this.ensureLivePolling(true);
             this.dispatchEvent(
+              new CustomEvent('escurel-run-triggered', {
+                bubbles: true,
+                composed: true,
+                detail: { source: 'runs-approve', eventId: res.event_id, runId: res.run_id },
+              }),
+            );
+            this.dispatchEvent(
               new CustomEvent('escurel-counts-changed', {
                 detail: {},
                 bubbles: true,
@@ -1831,6 +1838,15 @@ export class EscurelRunsPanel extends LitElement {
             text: describeOutcome(outcome.result),
             ...(outcome.result.newRunId ? { newRunId: outcome.result.newRunId } : {}),
           };
+          if (outcome.result.outcome !== 'refused' && (req.action === 'retry' || req.action === 'requeue')) {
+            this.dispatchEvent(
+              new CustomEvent('escurel-run-triggered', {
+                bubbles: true,
+                composed: true,
+                detail: { source: `runs-${req.action}`, runId: outcome.result.newRunId },
+              }),
+            );
+          }
           if (this.runIdInput.trim()) await this.loadRun(this.runIdInput.trim());
         } else if (outcome.kind === 'timeout') {
           this.controlBanner = {
@@ -2202,6 +2218,13 @@ export class EscurelRunsPanel extends LitElement {
             text: `Queued event ${e.detail.eventId}.`,
             ...(e.detail.runId ? { newRunId: e.detail.runId } : {}),
           };
+          this.dispatchEvent(
+            new CustomEvent('escurel-run-triggered', {
+              bubbles: true,
+              composed: true,
+              detail: { source: 'runs-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
+            }),
+          );
         }}
       ></escurel-trigger-dialog>
     `;

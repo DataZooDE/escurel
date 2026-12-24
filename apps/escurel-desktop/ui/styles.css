@@ -3623,3 +3623,163 @@ code {
     padding-right: 16px;
   }
 }
+
+/* =========================================================
+   Background Run Indicators, Notifications & Runner Warnings
+   ========================================================= */
+.nav-count-badge.is-danger {
+  background: #FEE2E2;
+  color: #991B1B;
+  border-color: #FCA5A5;
+}
+
+.nav-count-badge.is-running {
+  background: #CCFBF1;
+  color: #0F766E;
+  border-color: #5EEAD4;
+}
+
+.pill-run-live {
+  cursor: pointer;
+  background: #F0FDFA;
+  color: #0F766E;
+  border: 1px solid #99F6E4;
+  gap: 6px;
+}
+
+.pill-run-live:hover {
+  background: #CCFBF1;
+}
+
+.pill-run-live.is-failed {
+  background: #FEF2F2;
+  color: #991B1B;
+  border-color: #FECACA;
+}
+
+.pill-run-live.is-failed:hover {
+  background: #FEE2E2;
+}
+
+.pill-run-live.is-failed .pill-dot {
+  background: #DC2626;
+}
+
+.run-toast-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.run-toast-slot:empty {
+  display: none;
+  margin-bottom: 0;
+}
+
+.view-body.view-body-fullbleed .run-toast-slot {
+  padding: 10px 16px 0;
+  margin-bottom: 0;
+  flex-shrink: 0;
+}
+
+.view-body.view-body-fullbleed .run-toast-slot:empty {
+  display: none;
+  padding: 0;
+}
+
+.run-toast {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: #FFFFFF;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.run-toast-danger {
+  background: #FEF2F2;
+  border-color: #FECACA;
+  color: #7F1D1D;
+}
+
+.run-toast-success {
+  background: #F0FDF4;
+  border-color: #BBF7D0;
+  color: #14532D;
+}
+
+.run-toast-info {
+  background: #F8FAFC;
+  border-color: #CBD5E1;
+  color: #0F172A;
+}
+
+.run-toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.run-toast-title {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.run-toast-detail {
+  font-size: 12px;
+  line-height: 1.4;
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.run-toast-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.runner-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid #FDE68A;
+  border-bottom: 1px solid #FDE68A;
+  background: #FFFBEB;
+  color: #92400E;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.runner-warning-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.runner-warning-banner-text ul {
+  margin: 2px 0 0 18px;
+  padding: 0;
+}
+
+.runner-harness-chip.is-warn {
+  background: #FFFBEB;
+  border-color: #FCD34D;
+  color: #92400E;
+}
+
+.runner-harness-chip.is-warn .runner-harness-state {
+  color: #B45309;
+  font-weight: 650;
+}

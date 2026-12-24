@@ -280,6 +280,7 @@
                   <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
                 </svg>
                 <span class="nav-label">Runs &amp; Harnesses</span>
+                <span id="nav-runs-badge" class="nav-count-badge hidden" aria-label="Background runs">0</span>
                 <span id="nav-runs-dot" class="nav-runner-dot" title="Runner status"></span>
               </button>
 
@@ -396,6 +397,17 @@
             </div>
             <button
               type="button"
+              id="topbar-run-pill"
+              class="pill pill-run-live hidden"
+              title="View background runs"
+              aria-live="polite"
+            >
+              <span id="topbar-run-pill-spinner" class="inline-spinner hidden" aria-hidden="true"></span>
+              <span id="topbar-run-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+              <span id="topbar-run-pill-text"></span>
+            </button>
+            <button
+              type="button"
               id="status-badge"
               class="pill pill-stopped pill-interactive"
               title="Inspect running processes, databases, MCP tools, and logs"
@@ -433,6 +445,7 @@
 
         <div id="view-body" class="view-body">
           <div id="toast-slot" class="toast-slot"></div>
+          <div id="run-toast-slot" class="run-toast-slot" aria-live="polite"></div>
 
           <!-- View 1: Overview -->
           <section id="view-overview" class="view-panel">
@@ -1087,6 +1100,8 @@
                     </button>
                   </div>
                 </div>
+
+                <div id="runner-health-warning" class="runner-warning-banner hidden" role="alert"></div>
 
                 <div class="runner-controls-body">
                   <div class="field">

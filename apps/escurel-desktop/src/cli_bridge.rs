@@ -212,6 +212,10 @@ pub struct RunnerStatus {
     pub ledger_path: Option<String>,
     #[serde(default)]
     pub detected_harnesses: Vec<DetectedHarness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_warning: Option<String>,
 }
 
 /// Parsed output of `escurel status`.
@@ -838,6 +842,8 @@ fn parse_runner_status_value(v: &Value) -> Option<RunnerStatus> {
         log_file: str_field("log_file"),
         ledger_path: str_field("ledger_path"),
         detected_harnesses,
+        macos_session: str_field("macos_session"),
+        session_warning: str_field("session_warning"),
     })
 }
 
@@ -1977,6 +1983,142 @@ pub fn sanitize_cli_failure(raw: &str) -> String {
     capped
 }
 
+fn cli_capture_timeout(args: &[String]) -> Duration {
+    match args.first().map(String::as_str) {
+        Some("ingest" | "backup" | "restore") => Duration::from_secs(300),
+        _ => Duration::from_secs(120),
+    }
+}
+
+fn ensure_cli_capture_dir() -> Result<PathBuf, CliError> {
+    let dir = std::env::temp_dir().join("escurel-desktop-cli");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| CliError::new(format!("failed to create temp capture dir {}: {e}", dir.display())))?;
+    // Opportunistically clean up stale capture files older than 1 hour.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(3600));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
+                continue;
+            }
+            if let (Some(cutoff), Ok(meta)) = (cutoff, entry.metadata())
+                && let Ok(modified) = meta.modified()
+                && modified < cutoff
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(dir)
+}
+
+fn create_capture_file(path: &Path) -> Result<std::fs::File, CliError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| CliError::new(format!("failed to create temp capture file {}: {e}", path.display())))
+}
+
+/// Execute `cmd` while capturing stdout/stderr via private temp files instead of OS pipes.
+///
+/// On Windows, `std::process::Command::spawn` inherits handles across child processes, so a
+/// detached grandchild daemon (`escurel-server.exe`, `escurel-runner.exe`) would keep pipe write
+/// ends open and block `Command::output()` forever. Polling `try_wait()` against temp files
+/// returns as soon as the direct CLI process exits.
+fn run_command_capture_via_tempfiles(
+    cmd: &mut Command,
+    bin: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CliError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let dir = ensure_cli_capture_dir()?;
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_path = dir.join(format!("{pid}-{seq}-out.tmp"));
+    let err_path = dir.join(format!("{pid}-{seq}-err.tmp"));
+
+    let out_file = create_capture_file(&out_path)?;
+    let err_file = match create_capture_file(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
+
+    let mut child = match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::from(err_file))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return Err(CliError::new(format!(
+                "failed to execute {}: {e}",
+                bin.display()
+            )));
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let mut poll_ms = 10u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_path);
+                    let _ = std::fs::remove_file(&err_path);
+                    return Err(CliError::new(format!(
+                        "timed out waiting for `escurel {}`",
+                        args.join(" ")
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms + 10).min(50);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&out_path);
+                let _ = std::fs::remove_file(&err_path);
+                return Err(CliError::new(format!(
+                    "failed waiting for {}: {e}",
+                    bin.display()
+                )));
+            }
+        }
+    };
+
+    let stdout = std::fs::read(&out_path).unwrap_or_default();
+    let stderr = std::fs::read(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Ok((status, stdout, stderr))
+}
+
 /// Invoke `escurel` with the given arguments and extra environment variables.
 pub fn run_cli_with_env(
     bin: &Path,
@@ -1989,19 +2131,19 @@ pub fn run_cli_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| CliError::new(format!("failed to execute {}: {e}", bin.display())))?;
+    let timeout = cli_capture_timeout(args);
+    let (status, stdout_bytes, stderr_bytes) =
+        run_command_capture_via_tempfiles(&mut cmd, bin, args, timeout)?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if !status.success() {
         let detail = if !stderr.trim().is_empty() {
             stderr.trim().to_owned()
         } else if !stdout.trim().is_empty() {
             stdout.trim().to_owned()
         } else {
-            format!("exit status {}", output.status)
+            format!("exit status {status}")
         };
         return Err(CliError::new(sanitize_cli_failure(&detail)));
     }
@@ -6848,6 +6990,8 @@ echo "{\"args\":\"$*\"}"
                 log_file: Some(runner_log_path.to_string_lossy().into_owned()),
                 ledger_path: Some(ledger_path.to_string_lossy().into_owned()),
                 detected_harnesses: Vec::new(),
+                macos_session: None,
+                session_warning: None,
             }),
         };
 
@@ -7289,5 +7433,27 @@ echo "{\"args\":\"$*\"}"
         assert!(resolve_openable_folder(&root.join("logs"), &roots).is_ok());
         assert!(resolve_openable_folder(&log, &roots).is_err());
         assert!(resolve_openable_folder(&root.join("logs/gone"), &roots).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_returns_promptly_when_grandchild_keeps_stdio_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("fake-escurel.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 15 &\necho ok\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let out = run_cli(&script, &[]).unwrap();
+        assert_eq!(out, "ok\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "run_cli blocked on grandchild holding stdio open ({:?})",
+            started.elapsed()
+        );
     }
 }

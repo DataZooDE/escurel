@@ -83,13 +83,31 @@ pub async fn probe_harnesses(harnesses: &[HarnessSpec]) -> Vec<RuntimeHarness> {
             Some(bin) => probe_version(bin).await,
             None => Ok(None),
         };
-        out.push(match probed {
-            Ok(version) => RuntimeHarness {
-                name: spec.name.clone(),
-                version,
-                supports_inject: Some(spec.supports_inject),
-                ..RuntimeHarness::default()
-            },
+        let entry = match probed {
+            Ok(version) => {
+                if spec.name == "claude"
+                    && let Some(bin) = spec.cli.as_deref()
+                    && std::env::var_os("ANTHROPIC_API_KEY")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
+                    && let Err(why) = probe_claude_auth(bin).await
+                {
+                    RuntimeHarness {
+                        name: spec.name.clone(),
+                        version,
+                        available: false,
+                        probe_error: Some(why),
+                        supports_inject: Some(spec.supports_inject),
+                    }
+                } else {
+                    RuntimeHarness {
+                        name: spec.name.clone(),
+                        version,
+                        supports_inject: Some(spec.supports_inject),
+                        ..RuntimeHarness::default()
+                    }
+                }
+            }
             Err(why) => RuntimeHarness {
                 name: spec.name.clone(),
                 version: None,
@@ -97,9 +115,51 @@ pub async fn probe_harnesses(harnesses: &[HarnessSpec]) -> Vec<RuntimeHarness> {
                 probe_error: Some(why),
                 supports_inject: Some(spec.supports_inject),
             },
-        });
+        };
+        out.push(entry);
     }
     out
+}
+
+/// Check `claude auth status` without false negatives for stub binaries or older CLIs.
+///
+/// Only flags `claude` unavailable when stdout parses as JSON with `loggedIn: false`.
+async fn probe_claude_auth(bin: &str) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let output = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        _ => return Ok(()),
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return Ok(());
+    };
+    if val.get("loggedIn").and_then(serde_json::Value::as_bool) == Some(false) {
+        #[cfg(target_os = "macos")]
+        {
+            let session = tokio::process::Command::new("launchctl")
+                .arg("managername")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+            if let Some(s) = session.as_deref()
+                && s != "Aqua"
+            {
+                return Err(format!(
+                    "Not logged in (runner is in macOS '{s}' session where Keychain credentials are unavailable). Restart the runner from Escurel.app or a local GUI Terminal, or run `claude /login`."
+                ));
+            }
+        }
+        return Err("Not logged in — run `claude /login` in your terminal".to_owned());
+    }
+    Ok(())
 }
 
 async fn probe_version(bin: &str) -> Result<Option<String>, String> {
@@ -1200,5 +1260,72 @@ mod tests {
             invalid: true,
             ..Requires::default()
         }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_auth_probe_flags_logged_out_and_keeps_logged_in_or_stub() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+
+        let logged_out = write_stub(
+            "claude-out",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.332 (Claude Code)"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi
+exit 0"#,
+        );
+        let logged_in = write_stub(
+            "claude-in",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.332 (Claude Code)"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+exit 0"#,
+        );
+        let stub_plain = write_stub(
+            "claude-stub",
+            r#"if [ "$1" = "--version" ]; then echo "stub-1.0"; exit 0; fi
+echo "unknown command"
+exit 2"#,
+        );
+
+        let spec = |cli: String| HarnessSpec {
+            name: "claude".to_owned(),
+            cli: Some(cli),
+            supports_inject: true,
+        };
+
+        // Ensure ANTHROPIC_API_KEY doesn't bypass the probe in this test process.
+        // Only run the assertion when ANTHROPIC_API_KEY is unset.
+        if std::env::var_os("ANTHROPIC_API_KEY")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            let p_out = probe_harnesses(&[spec(logged_out)]).await;
+            assert!(!p_out[0].available, "{p_out:?}");
+            assert_eq!(p_out[0].version.as_deref(), Some("2.1.332 (Claude Code)"));
+            assert!(
+                p_out[0]
+                    .probe_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("/login")),
+                "{p_out:?}"
+            );
+        }
+
+        let p_in = probe_harnesses(&[spec(logged_in)]).await;
+        assert!(p_in[0].available, "{p_in:?}");
+        assert_eq!(p_in[0].probe_error, None);
+
+        let p_stub = probe_harnesses(&[spec(stub_plain)]).await;
+        assert!(p_stub[0].available, "{p_stub:?}");
+        assert_eq!(p_stub[0].probe_error, None);
     }
 }

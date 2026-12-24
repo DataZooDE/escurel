@@ -1883,6 +1883,13 @@ export class EscurelInboxPanel extends LitElement {
       this.harnessPollStartedAt.set(ev.event_id, Date.now());
       this.startHarnessPolling();
       void this.pollHarnessStates();
+      this.dispatchEvent(
+        new CustomEvent('escurel-run-triggered', {
+          bubbles: true,
+          composed: true,
+          detail: { source: 'inbox-triage', eventId: res.event_id, runId: res.run_id },
+        }),
+      );
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
@@ -2014,6 +2021,13 @@ export class EscurelInboxPanel extends LitElement {
       this.statusOpenPageId = undefined;
       this.captureTitle = '';
       this.captureBody = '';
+      this.dispatchEvent(
+        new CustomEvent('escurel-run-triggered', {
+          bubbles: true,
+          composed: true,
+          detail: { source: 'inbox-capture', eventId: res.event_id, runId: res.run_id },
+        }),
+      );
       await this.loadInbox(false);
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -2213,6 +2227,13 @@ export class EscurelInboxPanel extends LitElement {
       };
       this.lastCaptured = { eventId: res.event_id, ...(res.run_id ? { runId: res.run_id } : {}) };
       this.statusMessage = `${mode === 'plan' ? 'Plan' : 'Run'} queued (${res.event_id}).`;
+      this.dispatchEvent(
+        new CustomEvent('escurel-run-triggered', {
+          bubbles: true,
+          composed: true,
+          detail: { source: 'inbox-assigned', eventId: res.event_id, runId: res.run_id },
+        }),
+      );
       this.statusOpenPageId = ev.instance_page_id ?? undefined;
       this.dispatchEvent(
         new CustomEvent('escurel-counts-changed', {

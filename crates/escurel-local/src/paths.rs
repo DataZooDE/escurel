@@ -492,6 +492,10 @@ pub struct RunnerLockInfo {
     pub allowed_harnesses: Vec<String>,
     pub runner_id: String,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchd_label: Option<String>,
 }
 
 /// Result of probing `<data_dir>/runner.lock`.
@@ -955,5 +959,22 @@ mod tests {
             detect_local_harnesses_for(TargetOs::Windows, &win_env, &[], |p| win_files.contains(p));
         let win_names: Vec<&str> = win_found.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(win_names, vec!["claude", "codex"]);
+    }
+
+    #[test]
+    fn runner_lock_info_deserializes_legacy_json_without_macos_fields() {
+        let raw = r#"{
+            "pid": 1234,
+            "url": "http://127.0.0.1:18520",
+            "workspace": "personal",
+            "default_harness": "claude",
+            "allowed_harnesses": ["claude"],
+            "runner_id": "solo:dev",
+            "started_at": "2026-12-24T10:00:00Z"
+        }"#;
+        let info: RunnerLockInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(info.pid, 1234);
+        assert_eq!(info.macos_session, None);
+        assert_eq!(info.launchd_label, None);
     }
 }

@@ -578,4 +578,215 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     await expect.poll(() => page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
     await expect.poll(() => page.locator('#nav-inbox-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
   });
+
+  it('tracks background runs, notifies on failure/plan-ready without stale alerts, and clears on View run', async () => {
+    await open({
+      on: `(cmd, args) => {
+        const w = window;
+        if (!w.__notifs) w.__notifs = [];
+        if (!w.__runEvents) {
+          w.__runEvents = [
+            {
+              event_id: 'old-start',
+              run_id: 'run-old',
+              label_skill: 'escurel:run',
+              title: 'run-started',
+              at: '2026-12-24T09:00:00Z',
+              provenance: { runner: { harness: 'claude', skill: 'old_task' } },
+              body: '{}',
+            },
+            {
+              event_id: 'old-end',
+              run_id: 'run-old',
+              label_skill: 'escurel:run',
+              title: 'run-finished',
+              at: '2026-12-24T09:01:00Z',
+              body: JSON.stringify({ status: 'dead_letter', error: 'harness "claude" exited with status Some(1): old failure' }),
+            },
+          ];
+        }
+        if (cmd === 'notify_desktop_cmd') {
+          w.__notifs.push(args);
+          return null;
+        }
+        if (cmd === 'mcp_call_cmd' && args?.params?.name === 'list_events' && args?.params?.arguments?.label_skill === 'escurel:run') {
+          return { structuredContent: { events: w.__runEvents, has_more: false } };
+        }
+        return undefined;
+      }`,
+    });
+
+    // Wait for initial seed poll to complete — zero stale alerts for run-old!
+    await page.waitForTimeout(250);
+    expect(await page.locator('#run-toast-slot .run-toast').count()).toBe(0);
+    expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    expect(await page.locator('#topbar-run-pill').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+
+    // 1. A new background run starts -> running pill + badge appear.
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        {
+          event_id: 's1',
+          run_id: 'run-fail-1',
+          label_skill: 'escurel:run',
+          title: 'run-started',
+          at: '2026-12-24T12:00:00Z',
+          provenance: { runner: { harness: 'claude', skill: 'triage_drift_alarm' } },
+          body: '{}',
+        },
+        {
+          event_id: 'p1',
+          run_id: 'run-fail-1',
+          label_skill: 'escurel:run',
+          title: 'run-progress',
+          at: '2026-12-24T12:00:05Z',
+          body: JSON.stringify({ note: 'Checking Castings drift' }),
+        },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.locator('#topbar-run-pill').textContent()).toContain('Checking Castings drift');
+    await expect.poll(() => page.locator('#nav-runs-badge').textContent()).toBe('1');
+    expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('is-running'))).toBe(true);
+
+    // 2. Run fails with Claude login error -> sticky danger run-toast + danger badge + OS notification.
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        {
+          event_id: 'f1',
+          run_id: 'run-fail-1',
+          label_skill: 'escurel:run',
+          title: 'run-finished',
+          at: '2026-12-24T12:00:09Z',
+          body: JSON.stringify({
+            status: 'dead_letter',
+            error: 'harness "claude" exited with status Some(1): Not logged in · Please run /login',
+          }),
+        },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    const failToast = page.locator('#run-toast-slot .run-toast-danger');
+    await failToast.waitFor();
+    const failText = await failToast.textContent();
+    expect(failText).toContain('claude: Not logged in · Please run /login');
+    expect(failText).toContain('claude /login');
+    expect(await failToast.getByRole('button', { name: 'Runner log' }).isVisible()).toBe(true);
+    expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('is-danger'))).toBe(true);
+    await expect.poll(() => page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(1);
+
+    // Clicking "View run" opens Runs view and clears the failure badge.
+    await failToast.getByRole('button', { name: 'View run' }).click();
+    await expect.poll(() => page.locator('#topbar-title').textContent()).toBe('Runs & Harnesses');
+    expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    expect(await page.locator('#run-toast-slot .run-toast-danger').count()).toBe(0);
+
+    // 3. A second run transitions running -> planned -> success "Plan ready" toast.
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        {
+          event_id: 's2',
+          run_id: 'run-plan-2',
+          label_skill: 'escurel:run',
+          title: 'run-started',
+          at: '2026-12-24T12:05:00Z',
+          provenance: { runner: { harness: 'codex', skill: 'recalibrate_lead_time' } },
+          body: '{}',
+        },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.locator('#topbar-run-pill').evaluate((el) => el.classList.contains('hidden'))).toBe(false);
+
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        {
+          event_id: 'f2',
+          run_id: 'run-plan-2',
+          label_skill: 'escurel:run',
+          title: 'run-finished',
+          at: '2026-12-24T12:05:10Z',
+          body: JSON.stringify({ status: 'planned', summary: 'Proposed +2.1 days buffer.' }),
+        },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    const okToast = page.locator('#run-toast-slot .run-toast-success');
+    await okToast.waitFor();
+    expect(await okToast.textContent()).toContain('Plan ready');
+    expect(await okToast.textContent()).toContain('Proposed +2.1 days buffer.');
+  });
+
+  it('renders runner session warning and harness login-required probe errors in Settings', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        if (cmd === 'get_snapshot') {
+          return {
+            platform_os: 'macos',
+            binary_path: '/Applications/Escurel.app/Contents/Helpers/escurel',
+            clients: [],
+            detected_env_keys: [],
+            status: {
+              state: 'running',
+              running: true,
+              initialized: true,
+              active_workspace: 'supplier-lead-times',
+              embedding_provider: 'zero',
+              data_dir: '/tmp/escurel-data',
+              sync_conflict_paths: [],
+              workspaces: [{ name: 'supplier-lead-times', is_default: true, sync_path: '/Users/jr/Escurel/supplier-lead-times' }],
+              runner: {
+                running: true,
+                pid: 4242,
+                workspace: 'supplier-lead-times',
+                default_harness: 'claude',
+                allowed_harnesses: ['claude', 'codex'],
+                detected_harnesses: [
+                  { name: 'claude', path: '/opt/homebrew/bin/claude' },
+                  { name: 'codex', path: '/opt/homebrew/bin/codex' },
+                ],
+                session_warning:
+                  'Runner was started in a background/SSH session; macOS Keychain credentials may be unavailable.',
+              },
+            },
+          };
+        }
+        if (cmd === 'mcp_call_cmd' && args?.params?.name === 'list_runtimes') {
+          return {
+            structuredContent: {
+              runtimes: [
+                {
+                  runner_id: 'solo:mac',
+                  status: 'online',
+                  harnesses: [
+                    {
+                      name: 'claude',
+                      available: false,
+                      probe_error: 'Not logged in — run \`claude /login\` in your terminal',
+                    },
+                    { name: 'codex', available: true },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        return undefined;
+      }`,
+    });
+
+    await nav('settings');
+    const banner = page.locator('#runner-health-warning');
+    await expect.poll(() => banner.evaluate((el) => el.classList.contains('hidden'))).toBe(false);
+    const text = await banner.textContent();
+    expect(text).toContain('background/SSH session');
+    expect(text).toContain('Not logged in');
+    expect(await banner.getByRole('button', { name: 'Restart Runner' }).isVisible()).toBe(true);
+    expect(await page.locator('.runner-harness-chip.is-warn').textContent()).toContain('Login required');
+  });
 });

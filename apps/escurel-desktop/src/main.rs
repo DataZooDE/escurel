@@ -439,7 +439,7 @@ fn spawn_live_poller(app: AppHandle) {
         let mut last_digest: Option<String> = None;
         let mut last_target = String::new();
         loop {
-            tokio_sleep_fallback(Duration::from_secs(5)).await;
+            tokio_sleep_fallback(Duration::from_secs(3)).await;
             let state = handle.state::<LivePollState>();
             if !state.running.load(Ordering::SeqCst)
                 || state.generation.load(Ordering::SeqCst) != poll_gen
@@ -554,6 +554,66 @@ async fn run_down_cmd() -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
+}
+
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c == '\r' || c == '\n' || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+#[tauri::command]
+async fn notify_desktop_cmd(title: String, body: String) -> Result<(), String> {
+    if std::env::var_os("ESCUREL_DISABLE_OS_NOTIFICATIONS").is_some() {
+        return Ok(());
+    }
+    let clean_title = sanitize_notification_text(&title, 120);
+    let clean_body = sanitize_notification_text(&body, 240);
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return Ok(());
+    }
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &clean_title,
+                    &clean_body,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=Escurel", "--", &clean_title, &clean_body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (&clean_title, &clean_body);
+        }
+    })
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1224,6 +1284,7 @@ fn main() {
             set_active_target_cmd,
             start_live_poll_cmd,
             stop_live_poll_cmd,
+            notify_desktop_cmd,
             run_init_cmd,
             run_up_cmd,
             run_down_cmd,
