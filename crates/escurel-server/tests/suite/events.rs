@@ -153,18 +153,24 @@ async fn dismiss_event_removes_from_inbox_is_idempotent_and_refuses_system() {
         .await
         .expect("capture user event");
 
-    let dismissed = call_mcp("dismiss_event", serde_json::json!({ "event_id": e.event_id })).await;
+    let dismissed = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": e.event_id }),
+    )
+    .await;
     assert_eq!(
-        dismissed["result"]["structuredContent"]["status"],
-        "dismissed",
+        dismissed["result"]["structuredContent"]["status"], "dismissed",
         "dismiss_event response: {dismissed}"
     );
 
     // Idempotent on repeat call.
-    let retry = call_mcp("dismiss_event", serde_json::json!({ "event_id": e.event_id })).await;
+    let retry = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": e.event_id }),
+    )
+    .await;
     assert_eq!(
-        retry["result"]["structuredContent"]["status"],
-        "dismissed",
+        retry["result"]["structuredContent"]["status"], "dismissed",
         "retry response: {retry}"
     );
 
@@ -191,7 +197,11 @@ async fn dismiss_event_removes_from_inbox_is_idempotent_and_refuses_system() {
         })
         .await
         .expect("capture system event");
-    let refused = call_mcp("dismiss_event", serde_json::json!({ "event_id": sys.event_id })).await;
+    let refused = call_mcp(
+        "dismiss_event",
+        serde_json::json!({ "event_id": sys.event_id }),
+    )
+    .await;
     assert!(
         refused.get("error").is_some() || refused["result"]["isError"] == true,
         "system event must not be dismissable: {refused}"

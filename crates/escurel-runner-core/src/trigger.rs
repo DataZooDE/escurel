@@ -291,13 +291,16 @@ impl Trigger {
                     || captured_via(&event.provenance) == Some(subj)
             }
         };
-        let trust_plan_approval = event.provenance["manual"]["approved_plan_lineage_verified"]
-            .as_bool()
-            == Some(true)
-            && event.provenance["manual"]["approved_plan_root_event_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .is_some_and(|r| r == event.provenance["runner"]["root_event_id"].as_str().unwrap_or(""));
+        let trust_plan_approval =
+            event.provenance["manual"]["approved_plan_lineage_verified"].as_bool() == Some(true)
+                && event.provenance["manual"]["approved_plan_root_event_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|r| {
+                        r == event.provenance["runner"]["root_event_id"]
+                            .as_str()
+                            .unwrap_or("")
+                    });
         let lineage = if trust_lineage {
             lineage_from_provenance(&event.provenance, &event.event_id)
                 .unwrap_or_else(|| Lineage::root(event.event_id.clone()))

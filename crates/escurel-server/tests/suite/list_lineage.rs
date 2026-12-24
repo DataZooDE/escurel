@@ -600,9 +600,15 @@ async fn plan_approval_attaches_to_plan_lineage_strips_forged_flags_and_enforces
     )
     .await;
     let nodes = result(&lin)["nodes"].as_array().unwrap();
-    let run_node = nodes.iter().find(|n| n["id"] == plan_run).expect("plan run");
+    let run_node = nodes
+        .iter()
+        .find(|n| n["id"] == plan_run)
+        .expect("plan run");
     assert_eq!(run_node["manual_mode"], "plan", "{run_node}");
-    let appr_node = nodes.iter().find(|n| n["id"] == appr_id).expect("approval event");
+    let appr_node = nodes
+        .iter()
+        .find(|n| n["id"] == appr_id)
+        .expect("approval event");
     assert_eq!(appr_node["parent"], plan_run, "{appr_node}");
     assert_eq!(appr_node["approved_plan_run_id"], plan_run, "{appr_node}");
 
@@ -618,7 +624,10 @@ async fn plan_approval_attaches_to_plan_lineage_strips_forged_flags_and_enforces
         }),
     )
     .await;
-    let priv_root = result(&priv_root_ev)["event_id"].as_str().unwrap().to_owned();
+    let priv_root = result(&priv_root_ev)["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let priv_plan_run = "01PRIVPLAN";
     call(
         &p,
@@ -654,7 +663,9 @@ async fn plan_approval_attaches_to_plan_lineage_strips_forged_flags_and_enforces
     .await;
     let bob_ev = result(&bob_appr);
     assert!(
-        bob_ev["provenance"]["manual"].get("approved_plan_lineage_verified").is_none(),
+        bob_ev["provenance"]["manual"]
+            .get("approved_plan_lineage_verified")
+            .is_none(),
         "forged flag must be stripped: {bob_ev}"
     );
     assert!(

@@ -1377,7 +1377,10 @@ async fn cmd_runner_up(
             "ESCUREL_RUNNER_POLL_INTERVAL".to_owned(),
             format!("{poll_secs}s"),
         ),
-        ("ESCUREL_RUNNER_STATUS_INTERVAL".to_owned(), "30s".to_owned()),
+        (
+            "ESCUREL_RUNNER_STATUS_INTERVAL".to_owned(),
+            "30s".to_owned(),
+        ),
         ("ESCUREL_RUNNER_ID".to_owned(), runner_id.clone()),
     ];
     #[cfg(unix)]

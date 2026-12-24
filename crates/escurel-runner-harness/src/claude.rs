@@ -237,10 +237,9 @@ impl Harness for ClaudeHarness {
                     .rev()
                     .find(|e| e.kind == TranscriptKind::Error && !e.text.trim().is_empty())
                     .or_else(|| {
-                        entries
-                            .iter()
-                            .rev()
-                            .find(|e| e.kind == TranscriptKind::Message && !e.text.trim().is_empty())
+                        entries.iter().rev().find(|e| {
+                            e.kind == TranscriptKind::Message && !e.text.trim().is_empty()
+                        })
                     })
                     .map(|e| {
                         escurel_types::redact::scrub(e.text.trim(), &[task.token_str()])
@@ -666,7 +665,10 @@ mod tests {
             "mcp__escurel__assign_event",
             "mcp__escurel__delete_page",
         ] {
-            assert!(!args.iter().any(|a| a == forbidden), "unexpected {forbidden}");
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "unexpected {forbidden}"
+            );
         }
     }
 
