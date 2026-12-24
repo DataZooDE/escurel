@@ -97,6 +97,47 @@ describe('<escurel-trigger-dialog> focus (UI-40)', () => {
     expect(el.open).to.equal(false);
     expect(document.activeElement === opener).to.equal(true);
   });
+
+  it('synchronously closes the modal dialog when clicking Start Local Runner', async () => {
+    const wrap = await fixture<HTMLElement>(
+      html`<div><button id="opener">Open</button><escurel-trigger-dialog></escurel-trigger-dialog></div>`,
+    );
+    const el = wrap.querySelector<EscurelTriggerDialog>('escurel-trigger-dialog')!;
+    el.open = true;
+    await wait();
+    const dialog = el.shadowRoot!.querySelector<HTMLDialogElement>('dialog')!;
+    expect(dialog.matches(':modal')).to.equal(true);
+
+    let dialogOpenDuringStartRunner: boolean | undefined;
+    let closeFired = false;
+    el.addEventListener('escurel-start-runner', () => {
+      dialogOpenDuringStartRunner = dialog.open;
+    });
+    el.addEventListener('escurel-close', () => {
+      closeFired = true;
+    });
+
+    const startBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="start-runner"]')!;
+    startBtn.click();
+    expect(dialogOpenDuringStartRunner).to.equal(false);
+    expect(closeFired).to.equal(true);
+    expect(el.open).to.equal(false);
+    await wait();
+    expect(dialog.open).to.equal(false);
+  });
+
+  it('closes the modal dialog when disconnected from the DOM', async () => {
+    const wrap = await fixture<HTMLElement>(
+      html`<div><escurel-trigger-dialog></escurel-trigger-dialog></div>`,
+    );
+    const el = wrap.querySelector<EscurelTriggerDialog>('escurel-trigger-dialog')!;
+    el.open = true;
+    await wait();
+    const dialog = el.shadowRoot!.querySelector<HTMLDialogElement>('dialog')!;
+    expect(dialog.open).to.equal(true);
+    el.remove();
+    expect(dialog.open).to.equal(false);
+  });
 });
 
 describe('<escurel-inspector-shell> defaults (UI-38)', () => {

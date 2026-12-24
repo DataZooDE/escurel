@@ -289,6 +289,12 @@ export class EscurelTriggerDialog extends LitElement {
 
   private opener: HTMLElement | undefined;
 
+  override disconnectedCallback(): void {
+    const dialog = this.renderRoot.querySelector('dialog');
+    if (dialog?.open) dialog.close();
+    super.disconnectedCallback();
+  }
+
   protected override updated(changed: PropertyValues<this>): void {
     if (!changed.has('open')) return;
     if (this.open) {
@@ -300,11 +306,13 @@ export class EscurelTriggerDialog extends LitElement {
     } else if (this.opener) {
       const opener = this.opener;
       this.opener = undefined;
-      if (opener.isConnected) opener.focus();
+      if (opener.isConnected && opener.getClientRects().length > 0) opener.focus();
     }
   }
 
-  private close(): void {
+  close(): void {
+    const dialog = this.renderRoot.querySelector('dialog');
+    if (dialog?.open) dialog.close();
     if (!this.open) return;
     this.open = false;
     this.dispatchEvent(new CustomEvent('escurel-close', { bubbles: true, composed: true }));
@@ -320,24 +328,30 @@ export class EscurelTriggerDialog extends LitElement {
   }
 
   private emitStartRunner(): void {
+    // Release focus restoration and exit the modal top layer synchronously before
+    // the host switches views (which can hide this dialog with `display: none`).
+    this.opener = undefined;
+    this.close();
     this.dispatchEvent(new CustomEvent('escurel-start-runner', { bubbles: true, composed: true }));
   }
 
   private emitJumpToRun(): void {
-    if (!this.confirmation) return;
+    const confirmation = this.confirmation;
+    if (!confirmation) return;
+    this.opener = undefined;
+    this.close();
     this.dispatchEvent(
       new CustomEvent<OpenRunEventDetail>('escurel-open-run', {
         detail: {
-          eventId: this.confirmation.eventId,
-          ...(this.confirmation.runId ? { runId: this.confirmation.runId } : {}),
-          skill: this.confirmation.skill,
-          ...(this.confirmation.pageId ? { pageId: this.confirmation.pageId } : {}),
+          eventId: confirmation.eventId,
+          ...(confirmation.runId ? { runId: confirmation.runId } : {}),
+          skill: confirmation.skill,
+          ...(confirmation.pageId ? { pageId: confirmation.pageId } : {}),
         },
         bubbles: true,
         composed: true,
       }),
     );
-    this.close();
   }
 
   private async submit(): Promise<void> {

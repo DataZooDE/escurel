@@ -324,4 +324,101 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(await page.locator('#view-inbox').isVisible()).toBe(true);
     expect(await backBtn.isVisible()).toBe(false);
   });
+
+  it('keeps Settings interactive after clicking Start Local Runner inside a modal trigger dialog', async () => {
+    await open();
+    await nav('explore');
+    await page.waitForSelector('#explore-mount escurel-knowledge-explorer');
+
+    // Open the real <escurel-trigger-dialog> inside the mounted explorer with no online runner.
+    const opened = await page.evaluate(async () => {
+      const explorer = document.querySelector('#explore-mount escurel-knowledge-explorer') as any;
+      explorer.runtimes = [];
+      explorer.triggerOpen = true;
+      await explorer.updateComplete;
+      const trig = explorer.shadowRoot?.querySelector('escurel-trigger-dialog');
+      if (trig?.updateComplete) await trig.updateComplete;
+      const dlg = trig?.shadowRoot?.querySelector('dialog');
+      return Boolean(dlg && dlg.open && dlg.matches(':modal'));
+    });
+    expect(opened).toBe(true);
+
+    // Click the modal dialog's "Start Local Runner" button using a real pointer click.
+    await page.locator('#explore-mount escurel-knowledge-explorer escurel-trigger-dialog button[data-action="start-runner"]').click();
+    await page.locator('#view-settings').waitFor({ state: 'visible' });
+
+    // Confirm the modal dialog is no longer open and the document is NOT inert/frozen:
+    // clicking a real button in Settings and in the sidebar must succeed.
+    const anyModalOpen = await page.evaluate(() => {
+      const dialogs: HTMLDialogElement[] = [];
+      const walk = (root: ParentNode) => {
+        for (const d of Array.from(root.querySelectorAll('dialog'))) dialogs.push(d as HTMLDialogElement);
+        for (const el of Array.from(root.querySelectorAll('*'))) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      };
+      walk(document);
+      return dialogs.some((d) => d.open);
+    });
+    expect(anyModalOpen).toBe(false);
+
+    await page.locator('#runner-toggle-btn').click({ timeout: 3_000 });
+    const started = await page.evaluate(() =>
+      (window as any).calls.some((c: any) => c.cmd === 'start_runner_cmd'),
+    );
+    expect(started).toBe(true);
+
+    await nav('overview');
+    expect(await page.locator('#view-overview').isVisible()).toBe(true);
+  });
+
+  it('shows attached KB and lets user switch runner workspace when active KB differs', async () => {
+    await open({
+      on: `(cmd) => cmd === 'get_snapshot' ? {
+        platform_os: 'linux',
+        binary_path: '/usr/bin/escurel',
+        clients: [],
+        detected_env_keys: [],
+        status: {
+          state: 'running',
+          running: true,
+          initialized: true,
+          active_workspace: 'supplier-lead-times',
+          embedding_provider: 'zero',
+          data_dir: '${DATA}',
+          sync_conflict_paths: [],
+          workspaces: [
+            { name: 'personal', is_default: false, sync_path: '/home/someone/Escurel/personal' },
+            { name: 'supplier-lead-times', is_default: true, sync_path: '/home/someone/Escurel/supplier-lead-times' },
+          ],
+          runner: {
+            running: true,
+            workspace: 'personal',
+            default_harness: 'claude',
+            allowed_harnesses: ['claude'],
+            detected_harnesses: [{ name: 'claude', path: '/usr/bin/claude' }],
+          },
+        },
+      } : undefined`,
+    });
+    await nav('settings');
+    expect(await page.locator('#runner-status-desc').innerText()).toContain('personal');
+    const switchBtn = page.locator('#runner-switch-ws-btn');
+    expect(await switchBtn.isVisible()).toBe(true);
+    expect((await switchBtn.innerText()).trim()).toBe('Switch to supplier-lead-times');
+    await switchBtn.click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const cmds = (window as any).calls
+            .filter((c: any) => c.cmd === 'stop_runner_cmd' || c.cmd === 'start_runner_cmd')
+            .map((c: any) => ({ cmd: c.cmd, ws: c.args?.workspace }));
+          return cmds;
+        }),
+      )
+      .toEqual([
+        { cmd: 'stop_runner_cmd', ws: undefined },
+        { cmd: 'start_runner_cmd', ws: 'supplier-lead-times' },
+      ]);
+  });
 });

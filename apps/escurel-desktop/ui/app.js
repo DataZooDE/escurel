@@ -626,8 +626,37 @@
   // =========================================================
   // Navigation & Actions
   // =========================================================
+  function closeOpenWorkbenchDialogs() {
+    const walk = (root) => {
+      if (!root || typeof root.querySelectorAll !== "function") return;
+      for (const trig of root.querySelectorAll("escurel-trigger-dialog")) {
+        if (typeof trig.close === "function") {
+          trig.close();
+        } else if (trig.open) {
+          trig.open = false;
+        }
+      }
+      for (const dlg of root.querySelectorAll("dialog[open]")) {
+        if (typeof dlg.close === "function") dlg.close();
+      }
+      for (const node of root.querySelectorAll("*")) {
+        if ("triggerOpen" in node && node.triggerOpen) {
+          node.triggerOpen = false;
+        }
+        if (node.shadowRoot) {
+          walk(node.shadowRoot);
+        }
+      }
+    };
+    for (const id of ["explore-mount", "inbox-mount", "runs-mount", "chat-mount", "inspector-mount"]) {
+      const mount = $(id);
+      if (mount) walk(mount);
+    }
+  }
+
   function setView(viewId) {
     if (!VIEW_META[viewId]) return;
+    closeOpenWorkbenchDialogs();
     if (viewId !== "runtime") {
       stopRuntimeLogPolling();
     }
@@ -1050,9 +1079,21 @@
     }
   }
 
+  function isRunnerAttachedToOtherWorkspace(snap) {
+    if (isRemoteTargetActive(snap)) return false;
+    const runner = snap?.status?.runner;
+    if (!runner?.running || !runner.workspace) return false;
+    const activeWs = getEffectiveWorkspaceName(snap);
+    return Boolean(activeWs && runner.workspace !== activeWs);
+  }
+
   function isSoloRunnerRunning(snap) {
     if (isRemoteTargetActive(snap)) return false;
-    return Boolean(snap?.status?.runner?.running === true || state.liveOnlineRunnerCount > 0);
+    if (state.liveOnlineRunnerCount > 0) return true;
+    const runner = snap?.status?.runner;
+    if (runner?.running !== true) return false;
+    const activeWs = getEffectiveWorkspaceName(snap);
+    return !runner.workspace || !activeWs || runner.workspace === activeWs;
   }
 
   function computeWorkbenchVisibility(snap) {
@@ -1411,17 +1452,29 @@
   }
 
   function handleStartRunnerEvent() {
+    closeOpenWorkbenchDialogs();
+    const snap = state.snapshot;
+    const otherWs = isRunnerAttachedToOtherWorkspace(snap);
+    const runnerWs = snap?.status?.runner?.workspace;
+    const activeWs = getEffectiveWorkspaceName(snap);
     setView("settings");
-    setToast(
-      "warning",
-      "Local Runner is opt-in. Choose your default and allowed harnesses below, then click Start Local Runner."
-    );
+    if (otherWs) {
+      setToast(
+        "warning",
+        `Local Runner is running on "${runnerWs}". Click Switch to ${activeWs} below to attach it here.`
+      );
+    } else {
+      setToast(
+        "warning",
+        "Local Runner is opt-in. Choose your default and allowed harnesses below, then click Start Local Runner."
+      );
+    }
     setTimeout(() => {
       const card = $("settings-runner-card");
       if (card && typeof card.scrollIntoView === "function") {
         card.scrollIntoView({ behavior: "smooth", block: "center" });
       }
-      $("runner-toggle-btn")?.focus();
+      $(otherWs ? "runner-switch-ws-btn" : "runner-toggle-btn")?.focus();
     }, 30);
   }
 
@@ -1521,6 +1574,38 @@
         text: `Local runner started (${harness || "default"}). Inbox & Events and Runs & Harnesses unlocked.`,
       };
       setToast("success", "Local runner started. Workbench views unlocked.");
+      render();
+    }
+  }
+
+  async function switchRunnerToActiveWorkspace() {
+    const snap = state.snapshot;
+    if (snap?.status?.state !== "running") {
+      setToast("warning", "Start the local daemon before switching the Local Runner.");
+      return;
+    }
+    syncRunnerConfigFromSnapshot(snap);
+    const workspace = getEffectiveWorkspaceName(snap) || null;
+    if (!workspace) return;
+    const harness = state.runnerDefaultHarness || null;
+    const allowedSet = new Set(state.runnerAllowedHarnesses);
+    if (harness) allowedSet.add(harness);
+    const allowed = Array.from(allowedSet);
+
+    const res = await runAction("Switch local runner", async () => {
+      await tauriInvoke("stop_runner_cmd", { force: false });
+      return tauriInvoke("start_runner_cmd", {
+        workspace,
+        harness,
+        allowed,
+      });
+    });
+    if (res) {
+      state.runnerFeedback = {
+        kind: "ok",
+        text: `Local runner switched to "${workspace}" (${harness || "default"}).`,
+      };
+      setToast("success", `Local runner switched to "${workspace}".`);
       render();
     }
   }
@@ -2281,11 +2366,20 @@
       if (!remoteActive) {
         const runner = st?.runner;
         const daemonRunning = st?.state === "running";
+        const activeWsName = getEffectiveWorkspaceName(snap);
+        const onOtherWs = isRunnerAttachedToOtherWorkspace(snap);
         const pill = $("overview-runner-pill");
         const pillText = $("overview-runner-pill-text");
         const detail = $("overview-runner-detail");
         const toggleBtn = $("overview-runner-toggle-btn");
-        if (runner?.running) {
+        if (onOtherWs) {
+          pill.className = "pill pill-warning";
+          pillText.textContent = `Runner on ${runner.workspace}`;
+          detail.textContent = `Attached to ${runner.workspace} — switch to ${activeWsName}`;
+          toggleBtn.textContent = `Switch to ${activeWsName}`;
+          toggleBtn.className = "btn btn-sm btn-primary";
+          toggleBtn.disabled = state.busy || !daemonRunning;
+        } else if (runner?.running) {
           pill.className = "pill pill-running";
           pillText.textContent = "Runner On";
           detail.textContent = runner.default_harness
@@ -2977,13 +3071,35 @@
     // Local Runner Control Card
     const runner = snap?.status?.runner;
     const daemonRunning = snap?.status?.state === "running";
+    const activeWsName = getEffectiveWorkspaceName(snap);
+    const onOtherWs = isRunnerAttachedToOtherWorkspace(snap);
     const availMap = getHarnessAvailabilityMap(snap);
     const runnerPill = $("runner-status-pill");
     const runnerPillText = $("runner-status-pill-text");
     const runnerDesc = $("runner-status-desc");
     const runnerToggle = $("runner-toggle-btn");
+    const runnerSwitchBtn = $("runner-switch-ws-btn");
+    if (runnerSwitchBtn) {
+      runnerSwitchBtn.classList.toggle("hidden", !onOtherWs);
+      if (onOtherWs) {
+        runnerSwitchBtn.textContent = `Switch to ${activeWsName}`;
+        runnerSwitchBtn.disabled = state.busy || !daemonRunning;
+      }
+    }
     if (runnerPill && runnerPillText && runnerToggle) {
-      if (runner?.running) {
+      if (onOtherWs) {
+        runnerPill.className = "pill pill-warning";
+        runnerPillText.textContent = `On ${runner.workspace}`;
+        runnerToggle.textContent = "Stop Local Runner";
+        runnerToggle.className = "btn btn-sm btn-danger";
+        runnerToggle.disabled = state.busy;
+        if (runnerDesc) {
+          const parts = [`Currently attached to ${runner.workspace}. Switch it to ${activeWsName} to run skills here.`];
+          if (runner.default_harness) parts.push(`Default: ${runner.default_harness}`);
+          if (runner.pid) parts.push(`PID ${runner.pid}`);
+          runnerDesc.textContent = parts.join(" · ");
+        }
+      } else if (runner?.running) {
         runnerPill.className = "pill pill-running";
         runnerPillText.textContent = "Running";
         runnerToggle.textContent = "Stop Local Runner";
@@ -2991,6 +3107,7 @@
         runnerToggle.disabled = state.busy;
         if (runnerDesc) {
           const parts = [];
+          if (runner.workspace) parts.push(`Knowledge Base: ${runner.workspace}`);
           if (runner.default_harness) parts.push(`Default: ${runner.default_harness}`);
           if (runner.pid) parts.push(`PID ${runner.pid}`);
           if (runner.url) parts.push(runner.url);
@@ -4140,10 +4257,17 @@
     }
 
     $("overview-runner-toggle-btn")?.addEventListener("click", () => {
-      void toggleLocalRunner();
+      if (isRunnerAttachedToOtherWorkspace(state.snapshot)) {
+        void switchRunnerToActiveWorkspace();
+      } else {
+        void toggleLocalRunner();
+      }
     });
     $("overview-runner-configure-btn")?.addEventListener("click", () => {
       handleStartRunnerEvent();
+    });
+    $("runner-switch-ws-btn")?.addEventListener("click", () => {
+      void switchRunnerToActiveWorkspace();
     });
     $("runner-toggle-btn")?.addEventListener("click", () => {
       void toggleLocalRunner();
