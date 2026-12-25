@@ -384,13 +384,35 @@ fn canonical_claim(state: &crate::server::AppState, ids: &[String]) -> Option<Ve
     }
 }
 
+/// Routine read-only polling tools invoked repeatedly by runners and desktop UIs
+/// on safety-net fallback timers. Logged at `DEBUG` on start and on successful
+/// completion (`status == "ok"`) so idle `server.log` files stay quiet; errors,
+/// rejections, and all other tools remain at `INFO`.
+fn is_routine_poll_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "list_inbox" | "list_events" | "list_drafts" | "list_runtimes"
+    )
+}
+
 async fn mcp_inner(
     state: crate::server::AppState,
     mut req: JsonRpcRequest,
     auth: Result<Option<escurel_auth::AuthContext>, axum::response::Response>,
     profile_res: Result<ToolProfile, JsonRpcError>,
 ) -> axum::response::Response {
-    tracing::info!(msg = "mcp.request.start", "mcp.request.start");
+    let is_routine_poll = req.method == "tools/call"
+        && req
+            .params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|n| schema::canonical_tool_name(n).unwrap_or(n))
+            .is_some_and(is_routine_poll_tool);
+    if is_routine_poll {
+        tracing::debug!(msg = "mcp.request.start", "mcp.request.start");
+    } else {
+        tracing::info!(msg = "mcp.request.start", "mcp.request.start");
+    }
 
     if req.jsonrpc != "2.0" {
         return error_response(req.id, -32600, "invalid jsonrpc version");
@@ -715,16 +737,29 @@ async fn mcp_inner(
             // are hoisted from the span; tenant/subject/tool/duration are
             // on the event (the obs layer captures span fields at
             // creation, so auth-derived values must ride the event).
-            tracing::info!(
-                tenant = %tenant_id,
-                subject = %subject,
-                tool = %tool,
-                status,
-                duration_ms,
-                error_detail = error_detail.as_deref().unwrap_or(""),
-                msg = "tool.completed",
-                "tool.completed"
-            );
+            if status == "ok" && is_routine_poll_tool(&tool) {
+                tracing::debug!(
+                    tenant = %tenant_id,
+                    subject = %subject,
+                    tool = %tool,
+                    status,
+                    duration_ms,
+                    error_detail = error_detail.as_deref().unwrap_or(""),
+                    msg = "tool.completed",
+                    "tool.completed"
+                );
+            } else {
+                tracing::info!(
+                    tenant = %tenant_id,
+                    subject = %subject,
+                    tool = %tool,
+                    status,
+                    duration_ms,
+                    error_detail = error_detail.as_deref().unwrap_or(""),
+                    msg = "tool.completed",
+                    "tool.completed"
+                );
+            }
             // The span's sizes (P3-3), for a run's call only.
             if run.is_some() {
                 let span = tracing::Span::current();

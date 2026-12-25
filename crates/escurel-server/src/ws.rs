@@ -48,7 +48,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use escurel_auth::Role;
+use escurel_auth::{Role, ServiceRole};
 use escurel_crdt::Op;
 use escurel_index::{AclCaller, IndexerHandle};
 use escurel_md::PageKind;
@@ -133,9 +133,10 @@ pub async fn ws_upgrade(
         .unwrap_or_else(|| "default".to_owned());
 
     // The verified principal, carried into the socket task so the session
-    // attach can be ACL-gated (#352). Previously only `tenant_id` survived
-    // the upgrade, which is why `ws.rs` had no way to make an ACL decision
-    // even in principle.
+    // attach and event-bus pushes can be ACL-gated (#352, #333). Previously
+    // only `tenant_id` survived the upgrade, and `service` was dropped — which
+    // hid other users' inbox/review/control events from `escurel:runner`
+    // credentials under `ESCUREL_EVENT_ACL=enforce`.
     let caller = WsCaller {
         subject: auth_ctx
             .as_ref()
@@ -147,6 +148,17 @@ pub async fn ws_upgrade(
         is_admin: auth_ctx
             .as_ref()
             .is_none_or(|c| matches!(c.role, Role::Admin)),
+        service: auth_ctx.as_ref().and_then(|c| c.service),
+        actor: auth_ctx.as_ref().and_then(|c| c.actor.clone()),
+        run_id: auth_ctx
+            .as_ref()
+            .and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
+        root_event_id: auth_ctx
+            .as_ref()
+            .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone())),
+        agent_skill: auth_ctx.as_ref().and_then(|c| c.agent_skill.clone()),
+        same_person: auth_ctx.as_ref().and_then(|c| c.same_person.clone()),
+        unauthenticated: auth_ctx.is_none(),
         tenant_id,
     };
 
@@ -159,6 +171,13 @@ pub(crate) struct WsCaller {
     subject: String,
     groups: Vec<String>,
     is_admin: bool,
+    service: Option<ServiceRole>,
+    actor: Option<String>,
+    run_id: Option<String>,
+    root_event_id: Option<String>,
+    agent_skill: Option<String>,
+    same_person: Option<Vec<String>>,
+    unauthenticated: bool,
 }
 
 impl WsCaller {
@@ -173,18 +192,16 @@ impl WsCaller {
             subject: &self.subject,
             is_admin: self.is_admin,
             token_groups: &self.groups,
-            // The WS surface carries no delegated run (#510): a session is
-            // opened by whoever presented the bearer.
-            actor: None,
-            run_id: None,
-            root_event_id: None,
-            agent_skill: None,
-            // Agent tokens never reach `/ws` (`role_gate::surface_refusal`).
+            actor: self.actor.as_deref(),
+            run_id: self.run_id.as_deref(),
+            root_event_id: self.root_event_id.as_deref(),
+            agent_skill: self.agent_skill.as_deref(),
+            // Agent-profile tokens never reach `/ws` (`role_gate::surface_refusal`).
             agent: None,
-            service: None,
-            same_person: None,
+            service: self.service,
+            same_person: self.same_person.as_deref(),
             verified_identities: None,
-            unauthenticated: false,
+            unauthenticated: self.unauthenticated,
         }
     }
 }
@@ -480,7 +497,7 @@ async fn handle_socket(
                 // Filters (workbench backend P1): the fan-out predicate runs
                 // server-side, before the per-event ACL. A malformed one
                 // refuses the subscription outright and subscribes nothing.
-                let filter = match EventSubFilter::parse(frame.get("filters")) {
+                let filter = match EventSubFilter::parse(&frame) {
                     Ok(f) => f,
                     Err(message) => {
                         // "Subscribes nothing" includes what was subscribed
@@ -588,7 +605,7 @@ async fn handle_socket(
                                 &escurel_index::EventListFilter {
                                     root_event_id: event_filter.root_event_id.clone(),
                                     run_id: event_filter.run_id.clone(),
-                                    include_system: true,
+                                    include_system: event_filter.include_system.unwrap_or(true),
                                     ..Default::default()
                                 },
                                 true,
@@ -759,6 +776,10 @@ struct EventSubFilter {
     label_skill: Option<String>,
     kind: Option<escurel_index::EventKind>,
     instance_page_id: Option<String>,
+    /// Whether `kind: system` events (`escurel:run`, `escurel:review`,
+    /// `escurel:run-control`, …) are included. `None` defaults to `true`
+    /// (preserving backwards compatibility with unfiltered subscriptions).
+    include_system: Option<bool>,
     /// A chat subscription (FR-G1): pushes this group's appended messages
     /// as `chat_message` frames. Exclusive — it cannot be combined with the
     /// event filters above.
@@ -766,39 +787,70 @@ struct EventSubFilter {
 }
 
 impl EventSubFilter {
-    /// Parse `frame.filters`. A malformed filter is refused rather than
-    /// ignored: a subscriber that silently got everything would be worse
-    /// than one told no.
-    fn parse(filters: Option<&Value>) -> Result<Self, String> {
-        let Some(v) = filters else {
-            return Ok(Self::default());
-        };
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "filters must be an object".to_owned())?;
+    /// Parse `frame.include_system` and `frame.filters`. A malformed filter is
+    /// refused rather than ignored: a subscriber that silently got everything
+    /// would be worse than one told no.
+    fn parse(frame: &Value) -> Result<Self, String> {
         let mut out = Self::default();
-        for (key, value) in obj {
-            let text = match value {
-                Value::Null => None,
-                Value::String(s) if s.is_empty() => None,
-                Value::String(s) => Some(s.clone()),
-                other => return Err(format!("filters.{key} must be a string, got {other}")),
-            };
-            match key.as_str() {
-                "root_event_id" => out.root_event_id = text,
-                "run_id" => out.run_id = text,
-                "label_skill" => out.label_skill = text,
-                "instance_page_id" => out.instance_page_id = text,
-                "chat_group_id" => out.chat_group_id = text,
-                "kind" => {
-                    out.kind = match text {
-                        None => None,
-                        Some(k) => Some(escurel_index::EventKind::parse(&k).ok_or_else(|| {
-                            format!("filters.kind must be user | system, got `{k}`")
-                        })?),
+        if let Some(top_inc) = frame.get("include_system") {
+            match top_inc {
+                Value::Null => {}
+                Value::Bool(b) => out.include_system = Some(*b),
+                other => return Err(format!("include_system must be a boolean, got {other}")),
+            }
+        }
+        if let Some(v) = frame.get("filters")
+            && !v.is_null()
+        {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| "filters must be an object".to_owned())?;
+            for (key, value) in obj {
+                if key == "include_system" {
+                    match value {
+                        Value::Null => {}
+                        Value::Bool(b) => {
+                            if let Some(prev) = out.include_system
+                                && prev != *b
+                            {
+                                return Err(
+                                    "include_system and filters.include_system disagree".to_owned()
+                                );
+                            }
+                            out.include_system = Some(*b);
+                        }
+                        other => {
+                            return Err(format!(
+                                "filters.include_system must be a boolean, got {other}"
+                            ));
+                        }
                     }
+                    continue;
                 }
-                other => return Err(format!("unknown filter `{other}`")),
+                let text = match value {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) => Some(s.clone()),
+                    other => return Err(format!("filters.{key} must be a string, got {other}")),
+                };
+                match key.as_str() {
+                    "root_event_id" => out.root_event_id = text,
+                    "run_id" => out.run_id = text,
+                    "label_skill" => out.label_skill = text,
+                    "instance_page_id" => out.instance_page_id = text,
+                    "chat_group_id" => out.chat_group_id = text,
+                    "kind" => {
+                        out.kind = match text {
+                            None => None,
+                            Some(k) => {
+                                Some(escurel_index::EventKind::parse(&k).ok_or_else(|| {
+                                    format!("filters.kind must be user | system, got `{k}`")
+                                })?)
+                            }
+                        }
+                    }
+                    other => return Err(format!("unknown filter `{other}`")),
+                }
             }
         }
         if out.chat_group_id.is_some()
@@ -806,9 +858,13 @@ impl EventSubFilter {
                 || out.run_id.is_some()
                 || out.label_skill.is_some()
                 || out.kind.is_some()
-                || out.instance_page_id.is_some())
+                || out.instance_page_id.is_some()
+                || out.include_system.is_some())
         {
             return Err("filters.chat_group_id cannot be combined with event filters".to_owned());
+        }
+        if out.include_system == Some(false) && out.kind == Some(escurel_index::EventKind::System) {
+            return Err("include_system: false conflicts with filters.kind: system".to_owned());
         }
         Ok(out)
     }
@@ -820,9 +876,11 @@ impl EventSubFilter {
     }
 
     fn matches(&self, e: &escurel_index::EventInfo) -> bool {
-        self.root_event_id
-            .as_deref()
-            .is_none_or(|r| e.event_id == r || e.root_event_id.as_deref() == Some(r))
+        (self.include_system.unwrap_or(true) || e.kind != escurel_index::EventKind::System)
+            && self
+                .root_event_id
+                .as_deref()
+                .is_none_or(|r| e.event_id == r || e.root_event_id.as_deref() == Some(r))
             && self
                 .run_id
                 .as_deref()

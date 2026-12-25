@@ -456,3 +456,173 @@ async fn log_mode_logs_the_skill_authority_refusal_it_allows() {
     assert!(warned, "log mode must say what it let through: {all:?}");
     p.shutdown().await;
 }
+
+/// Routine read-only polling tools (`list_inbox`, `list_events`, `list_drafts`,
+/// `list_runtimes`) must log at `debug` when they succeed so idle Solo/team
+/// gateways do not flood `server.log`, while errors on those tools and all
+/// mutating tool calls stay at `info`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routine_read_only_poll_tools_log_at_debug_while_errors_and_writes_stay_at_info() {
+    let buf = shared_buf();
+    let start_offset = buf.lock().unwrap().len();
+
+    let p = EscurelProcess::spawn(Opts {
+        auth: AuthMode::Disabled,
+        fixtures: Some(
+            FixtureBuilder::new()
+                .tenant("acme")
+                .skill("customer", CUSTOMER_SKILL)
+                .done(),
+        ),
+        config_overrides: ConfigOverrides {
+            gateway_version: Some("test-logs".to_owned()),
+            ..Default::default()
+        },
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    let poll_calls: [(&str, Value); 4] = [
+        ("list_inbox", json!({})),
+        (
+            "list_events",
+            json!({ "label_skill": "escurel:run", "include_system": true }),
+        ),
+        ("list_drafts", json!({})),
+        ("list_runtimes", json!({})),
+    ];
+    for (tool, args) in &poll_calls {
+        let req_id = format!("poll-ok-{tool}");
+        let resp = http
+            .post(p.mcp_url())
+            .header("X-Request-Id", &req_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // A failing (`error`) AND a rejected (`rejected`) call to a routine poll tool
+    // must STILL emit `tool.completed` at `info`.
+    let err_resp = http
+        .post(p.mcp_url())
+        .header("X-Request-Id", "poll-err-list_events")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_events", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), 200);
+
+    let rej_resp = http
+        .post(p.mcp_url())
+        .header("X-Request-Id", "poll-rej-list_events")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "list_events", "arguments": { "limit": "not-a-number" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej_resp.status(), 200);
+
+    // A mutating tool call must stay at `info` for both start and completion.
+    let write_resp = http
+        .post(p.mcp_url())
+        .header("X-Request-Id", "write-ok-capture_event")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_event",
+                "arguments": {
+                    "event_id": "EVT-LOG-LEVEL-1",
+                    "label_skill": "customer",
+                    "title": "hello",
+                    "body": "world"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_resp.status(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let all = {
+        let raw = String::from_utf8(buf.lock().unwrap()[start_offset..].to_vec()).unwrap();
+        raw.lines()
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect::<Vec<_>>()
+    };
+
+    for tool in ["list_inbox", "list_events", "list_drafts", "list_runtimes"] {
+        let req_id = format!("poll-ok-{tool}");
+        let start = all
+            .iter()
+            .find(|v| v["request_id"] == req_id && v["msg"] == "mcp.request.start")
+            .unwrap_or_else(|| panic!("missing mcp.request.start for {tool}: {all:?}"));
+        assert_eq!(
+            start["level"], "debug",
+            "successful routine poll {tool} start must be debug: {start}"
+        );
+        let done = all
+            .iter()
+            .find(|v| v["request_id"] == req_id && v["msg"] == "tool.completed")
+            .unwrap_or_else(|| panic!("missing tool.completed for {tool}: {all:?}"));
+        assert_eq!(done["status"], "ok", "{done}");
+        assert_eq!(
+            done["level"], "debug",
+            "successful routine poll {tool} completion must be debug: {done}"
+        );
+    }
+
+    let err_done = all
+        .iter()
+        .find(|v| v["request_id"] == "poll-err-list_events" && v["msg"] == "tool.completed")
+        .unwrap_or_else(|| panic!("missing error tool.completed for list_events: {all:?}"));
+    assert_eq!(err_done["status"], "error", "{err_done}");
+    assert_eq!(
+        err_done["level"], "info",
+        "failed routine poll tool must remain at info: {err_done}"
+    );
+
+    let rej_done = all
+        .iter()
+        .find(|v| v["request_id"] == "poll-rej-list_events" && v["msg"] == "tool.completed")
+        .unwrap_or_else(|| panic!("missing rejected tool.completed for list_events: {all:?}"));
+    assert_eq!(rej_done["status"], "rejected", "{rej_done}");
+    assert_eq!(
+        rej_done["level"], "info",
+        "rejected routine poll tool must remain at info: {rej_done}"
+    );
+
+    let write_start = all
+        .iter()
+        .find(|v| v["request_id"] == "write-ok-capture_event" && v["msg"] == "mcp.request.start")
+        .unwrap_or_else(|| panic!("missing mcp.request.start for capture_event: {all:?}"));
+    assert_eq!(write_start["level"], "info", "{write_start}");
+    let write_done = all
+        .iter()
+        .find(|v| v["request_id"] == "write-ok-capture_event" && v["msg"] == "tool.completed")
+        .unwrap_or_else(|| panic!("missing tool.completed for capture_event: {all:?}"));
+    assert_eq!(write_done["status"], "ok", "{write_done}");
+    assert_eq!(write_done["level"], "info", "{write_done}");
+
+    p.shutdown().await;
+}
