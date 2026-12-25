@@ -708,6 +708,9 @@ export class EscurelRunsPanel extends LitElement {
   @property({ type: Boolean })
   hideHeader = false;
 
+  @property({ type: Boolean })
+  pushActive = false;
+
   @state() private recentRuns: RecentRunEntry[] = [];
   @state() private runFilter = '';
   @state() private runnerPaused = false;
@@ -736,6 +739,7 @@ export class EscurelRunsPanel extends LitElement {
   private cachedTranscript: TranscriptState | undefined;
   private loadGeneration = 0;
   private refreshing = false;
+  private pendingPushRefresh = false;
   private lineage?: { rootEventId: string; nodes: LineageNode[] };
   private collapsed = new Set<string>();
   private livePollTimer?: ReturnType<typeof setInterval>;
@@ -1207,15 +1211,30 @@ export class EscurelRunsPanel extends LitElement {
     this.livePollStartedAt = 0;
   }
 
+  private shouldPollLive(): boolean {
+    const nodes = this.lineage?.nodes ?? [];
+    const hasInFlight =
+      this.runView?.status === 'running' ||
+      nodes.some((n) => n.type === 'run' && n.state === 'running');
+    if (hasInFlight) return true;
+    return Boolean(
+      this.approvedPlanInfo &&
+        (!this.approvedPlanInfo.executingRunId ||
+          nodes.some(
+            (n) => n.id === this.approvedPlanInfo?.executingRunId && n.state === 'running',
+          )),
+    );
+  }
+
   private ensureLivePolling(shouldPoll: boolean): void {
-    if (!shouldPoll) {
+    if (!shouldPoll || this.pushActive) {
       this.stopLivePolling();
       return;
     }
     if (this.livePollTimer !== undefined) return;
     this.livePollStartedAt = Date.now();
     this.livePollTimer = setInterval(() => {
-      if (Date.now() - this.livePollStartedAt > 120_000) {
+      if (this.pushActive || Date.now() - this.livePollStartedAt > 120_000) {
         this.stopLivePolling();
         return;
       }
@@ -1277,6 +1296,13 @@ export class EscurelRunsPanel extends LitElement {
   }
 
   protected override updated(changed: PropertyValues): void {
+    if (changed.has('pushActive')) {
+      if (this.pushActive) {
+        this.stopLivePolling();
+      } else {
+        this.ensureLivePolling(this.shouldPollLive());
+      }
+    }
     if (!this.transport) return;
     if (changed.has('transport') || changed.has('initialRunId')) {
       if (this.initialRunId) {
@@ -1285,6 +1311,23 @@ export class EscurelRunsPanel extends LitElement {
         queueMicrotask(() => void this.discoverRuns());
       }
     }
+  }
+
+  /** Host push hook: refresh immediately when the server pushes a run/lineage event. */
+  notifyPushEvent(_event?: {
+    kind?: string;
+    event_id?: string;
+    label_skill?: string;
+    instance_page_id?: string | null;
+    run_id?: string | null;
+    workspace?: string | null;
+  }): void {
+    if (!this.transport) return;
+    if (this.loading || this.refreshing) {
+      this.pendingPushRefresh = true;
+      return;
+    }
+    void this.refreshLive();
   }
 
   /** Shows an error the host reported (an MCP tool result with `isError`). */
@@ -1322,6 +1365,10 @@ export class EscurelRunsPanel extends LitElement {
       await this.loadRun(current, { inPlace: true });
     } finally {
       this.refreshing = false;
+      if (this.pendingPushRefresh) {
+        this.pendingPushRefresh = false;
+        queueMicrotask(() => void this.refreshLive());
+      }
     }
   }
 
@@ -1497,7 +1544,13 @@ export class EscurelRunsPanel extends LitElement {
       if (gen !== this.loadGeneration || inPlace) return;
       this.error = errorText(e);
     } finally {
-      if (gen === this.loadGeneration) this.loading = false;
+      if (gen === this.loadGeneration) {
+        this.loading = false;
+        if (!inPlace && this.pendingPushRefresh && !this.refreshing) {
+          this.pendingPushRefresh = false;
+          queueMicrotask(() => void this.refreshLive());
+        }
+      }
     }
   }
 

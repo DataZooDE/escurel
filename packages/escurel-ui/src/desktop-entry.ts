@@ -67,10 +67,11 @@ export function mountEscurelInspector(
 
 export function mountEscurelRuns(
   container: HTMLElement,
-  options: { workspace: string; initialRunId?: string },
+  options: { workspace: string; initialRunId?: string; pushActive?: boolean },
 ): EscurelRunsPanel {
   const el = document.createElement('escurel-runs-panel') as EscurelRunsPanel;
   if (options.initialRunId) el.initialRunId = options.initialRunId;
+  if (options.pushActive !== undefined) el.pushActive = options.pushActive;
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;
@@ -90,9 +91,10 @@ export function mountEscurelChat(
 
 export function mountEscurelInbox(
   container: HTMLElement,
-  options: { workspace: string },
+  options: { workspace: string; pushActive?: boolean },
 ): EscurelInboxPanel {
   const el = document.createElement('escurel-inbox-panel') as EscurelInboxPanel;
+  if (options.pushActive !== undefined) el.pushActive = options.pushActive;
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

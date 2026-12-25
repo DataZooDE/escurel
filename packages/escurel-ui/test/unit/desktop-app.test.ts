@@ -63,6 +63,23 @@ async function open({ running = true, runner = false, on = '() => undefined' }: 
       w.calls = [];
       w.running = running;
       w.lineage = [];
+      w.__tauriListeners = new Map<string, Array<(ev: { event: string; payload: unknown }) => void>>();
+      w.__emitTauriEvent = (event: string, payload: unknown) => {
+        const list = w.__tauriListeners.get(event) ?? [];
+        for (const cb of list) cb({ event, payload });
+      };
+      w.__activeIntervals = new Map<number, number>();
+      const origSetInterval = window.setInterval.bind(window);
+      const origClearInterval = window.clearInterval.bind(window);
+      window.setInterval = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
+        const id = origSetInterval(fn, ms, ...rest);
+        w.__activeIntervals.set(id, Number(ms ?? 0));
+        return id;
+      }) as typeof window.setInterval;
+      window.clearInterval = ((id?: number) => {
+        if (typeof id === 'number') w.__activeIntervals.delete(id);
+        return origClearInterval(id);
+      }) as typeof window.clearInterval;
       const log = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n');
       const invoke = async (cmd: string, args: any) => {
         w.calls.push({ cmd, args });
@@ -118,7 +135,21 @@ async function open({ running = true, runner = false, on = '() => undefined' }: 
             return {};
         }
       };
-      w.__ESCUREL_MOCK_TAURI__ = { invoke, listen: async () => () => undefined };
+      w.__ESCUREL_MOCK_TAURI__ = {
+        invoke,
+        listen: async (event: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+          const list = w.__tauriListeners.get(event) ?? [];
+          list.push(cb);
+          w.__tauriListeners.set(event, list);
+          return () => {
+            const cur = w.__tauriListeners.get(event) ?? [];
+            w.__tauriListeners.set(
+              event,
+              cur.filter((fn: unknown) => fn !== cb),
+            );
+          };
+        },
+      };
       try {
         localStorage.setItem('escurel.onboarding.dismissed', '1');
       } catch {
@@ -788,5 +819,187 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(text).toContain('Not logged in');
     expect(await banner.getByRole('button', { name: 'Restart Runner' }).isVisible()).toBe(true);
     expect(await page.locator('.runner-harness-chip.is-warn').textContent()).toContain('Login required');
+  });
+
+  it('updates badges, run monitor, and mounted panels via debounced push events with 60s fallback and no 2.5s fastPollTimer', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (!w.__drafts) w.__drafts = [];
+        if (!w.__inbox) w.__inbox = [];
+        if (!w.__runEvents) w.__runEvents = [];
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: w.__drafts } };
+          if (name === 'list_inbox') return { structuredContent: { events: w.__inbox, has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+          if (name === 'list_runtimes') return { structuredContent: { runtimes: [{ runner_id: 'solo:1', status: 'online', harnesses: [{ name: 'claude', available: true }] }] } };
+          if (name === 'list_events') {
+            return { structuredContent: { events: w.__runEvents, has_more: false } };
+          }
+          if (name === 'get_run_tool_calls') return { structuredContent: { run_id: args?.params?.arguments?.run_id ?? '', calls: [], next_after: null } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await page.waitForTimeout(150);
+
+    // Connect push stream -> background poll slows to 60s, no 2.5s fast poll timer.
+    await page.evaluate(() => {
+      (window as any).__emitTauriEvent('escurel://push-state', { connected: true, workspace: 'personal' });
+    });
+    await expect
+      .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
+      .toContain(60_000);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(10_000);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
+
+    // Push a burst of escurel:run events -> debounced into a single run-monitor refresh, pill updates immediately, STILL no 2.5s fastPollTimer!
+    const runCallsBefore = await page.evaluate(
+      () =>
+        (window as any).calls.filter(
+          (c: any) => c.cmd === 'mcp_call_cmd' && c.args?.params?.name === 'list_events',
+        ).length,
+    );
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        {
+          event_id: 'rs-1',
+          run_id: 'run-push-1',
+          label_skill: 'escurel:run',
+          title: 'run-started',
+          at: '2026-12-24T12:00:00Z',
+          provenance: { runner: { harness: 'claude', skill: 'triage_alert' } },
+          body: '{}',
+        },
+        {
+          event_id: 'rp-1',
+          run_id: 'run-push-1',
+          label_skill: 'escurel:run',
+          title: 'run-progress',
+          at: '2026-12-24T12:00:02Z',
+          body: JSON.stringify({ note: 'Scanning via push' }),
+        },
+      ];
+      (window as any).__emitTauriEvent('escurel://push-event', {
+        kind: 'event',
+        event_kind: 'system',
+        event_id: 'rs-1',
+        label_skill: 'escurel:run',
+        title: 'run-started',
+        run_id: 'run-push-1',
+        workspace: 'personal',
+      });
+      (window as any).__emitTauriEvent('escurel://push-event', {
+        kind: 'event',
+        event_kind: 'system',
+        event_id: 'rp-1',
+        label_skill: 'escurel:run',
+        title: 'run-progress',
+        run_id: 'run-push-1',
+        workspace: 'personal',
+      });
+    });
+
+    await expect.poll(() => page.locator('#topbar-run-pill').textContent()).toContain('Scanning via push');
+    await expect.poll(() => page.locator('#nav-runs-badge').textContent()).toBe('1');
+    const runCallsAfter = await page.evaluate(
+      () =>
+        (window as any).calls.filter(
+          (c: any) => c.cmd === 'mcp_call_cmd' && c.args?.params?.name === 'list_events',
+        ).length,
+    );
+    expect(runCallsAfter - runCallsBefore).toBe(1);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
+
+    // Push a review (draft-created) + inbox event -> sidebar badges update immediately without polling.
+    await page.evaluate(() => {
+      (window as any).__drafts = [{ draft_id: 'd-push-1' }];
+      (window as any).__inbox = [{ event_id: 'in-1', label_skill: 'document' }, { event_id: 'in-2', label_skill: 'document' }];
+      (window as any).__emitTauriEvent('escurel://push-event', {
+        kind: 'event',
+        event_kind: 'system',
+        event_id: 'rev-1',
+        label_skill: 'escurel:review',
+        title: 'draft-created',
+        workspace: 'personal',
+      });
+    });
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('1');
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('2');
+
+    // Mount Runs panel while push is connected -> pushActive=true and zero 2.5s timers.
+    await nav('runs');
+    await page.waitForSelector('#runs-mount escurel-runs-panel');
+    await page.waitForTimeout(150);
+    expect(await page.evaluate(() => (document.querySelector('#runs-mount escurel-runs-panel') as any)?.pushActive)).toBe(true);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
+  });
+
+  it('resumes 2.5s fastPollTimer and 10s fallback polling when push disconnects during an active run and catches up on reconnect', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (!w.__drafts) w.__drafts = [];
+        if (!w.__inbox) w.__inbox = [];
+        if (!w.__runEvents) {
+          w.__runEvents = [
+            {
+              event_id: 'live-s1',
+              run_id: 'run-live-9',
+              label_skill: 'escurel:run',
+              title: 'run-started',
+              at: '2026-12-24T12:10:00Z',
+              provenance: { runner: { harness: 'claude', skill: 'triage' } },
+              body: '{}',
+            },
+          ];
+        }
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: w.__drafts } };
+          if (name === 'list_inbox') return { structuredContent: { events: w.__inbox, has_more: false } };
+          if (name === 'list_events') return { structuredContent: { events: w.__runEvents, has_more: false } };
+          if (name === 'list_runtimes') return { structuredContent: { runtimes: [{ runner_id: 'solo:1', status: 'online', harnesses: [{ name: 'claude', available: true }] }] } };
+          if (name === 'list_skills') return { structuredContent: { skills: [] } };
+          if (name === 'get_run_tool_calls') return { structuredContent: { run_id: 'run-live-9', calls: [], next_after: null } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await expect.poll(() => page.locator('#nav-runs-badge').textContent()).toBe('1');
+    // Connect push -> fastPollTimer stops and poll slows to 60s.
+    await page.evaluate(() => {
+      (window as any).__emitTauriEvent('escurel://push-state', { connected: true, workspace: 'personal' });
+    });
+    await expect
+      .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
+      .toContain(60_000);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
+
+    // Drop push while run-live-9 is active -> 2.5s fastPollTimer + 10s poll resume seamlessly!
+    await page.evaluate(() => {
+      (window as any).__emitTauriEvent('escurel://push-state', { connected: false, workspace: 'personal' });
+    });
+    await expect
+      .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
+      .toContain(2500);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).toContain(10_000);
+
+    // While disconnected, a draft arrives on the server; reconnecting push triggers catch-up refresh & clears 2.5s timer.
+    await page.evaluate(() => {
+      (window as any).__drafts = [{ draft_id: 'd-missed-1' }, { draft_id: 'd-missed-2' }];
+      (window as any).__emitTauriEvent('escurel://push-state', { connected: true, workspace: 'personal' });
+    });
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
+    await expect
+      .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
+      .toContain(60_000);
+    expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
   });
 });

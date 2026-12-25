@@ -6,6 +6,7 @@ mod tray;
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -14,6 +15,9 @@ use escurel_desktop_lib::cli_bridge::{
     DetectedSyncFolder, EmbeddingChange, EnvLookup as _, FileSnapshot, GatewayTarget,
     LogTailResponse, McpCallError, ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile,
     RuntimeDetails, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
+};
+use escurel_desktop_lib::ws_push::{
+    self, BackoffConfig, PushEventPayload, PushSink, PushStatePayload,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -56,6 +60,180 @@ impl Default for ActiveTargetState {
 struct LivePollState {
     running: AtomicBool,
     generation: AtomicU64,
+}
+
+struct WsPushEntry {
+    target_id: String,
+    workspace: Option<String>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    connected: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct WsPushManager(std::sync::Mutex<Option<WsPushEntry>>);
+
+#[derive(Debug, Clone, Serialize)]
+struct PushSubscriptionStatus {
+    subscribed: bool,
+    connected: bool,
+    workspace: Option<String>,
+}
+
+struct TauriPushSink {
+    app: AppHandle,
+    connected: Arc<AtomicBool>,
+}
+
+impl PushSink for TauriPushSink {
+    fn on_state(&self, state: PushStatePayload) {
+        self.connected.store(state.connected, Ordering::SeqCst);
+        let _ = self.app.emit("escurel://push-state", &state);
+    }
+
+    fn on_event(&self, event: PushEventPayload) {
+        let _ = self.app.emit("escurel://push-event", &event);
+    }
+}
+
+fn is_ws_push_connected(app: &AppHandle) -> bool {
+    app.state::<WsPushManager>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.connected.load(Ordering::SeqCst)))
+        .unwrap_or(false)
+}
+
+fn start_ws_push_subscription(
+    app: &AppHandle,
+    workspace: Option<String>,
+    force_restart: bool,
+) -> Result<PushSubscriptionStatus, String> {
+    let normalized_ws = ws_push::normalize_workspace_name(workspace.as_deref())?;
+    let target_id = app
+        .state::<ActiveTargetState>()
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+
+    let mgr = app.state::<WsPushManager>();
+    let mut guard = mgr
+        .0
+        .lock()
+        .map_err(|_| "push subscription state lock poisoned".to_owned())?;
+
+    if !force_restart
+        && let Some(existing) = guard.as_ref()
+        && existing.target_id == target_id
+        && existing.workspace == normalized_ws
+    {
+        return Ok(PushSubscriptionStatus {
+            subscribed: true,
+            connected: existing.connected.load(Ordering::SeqCst),
+            workspace: existing.workspace.clone(),
+        });
+    }
+
+    if let Some(prev) = guard.take() {
+        let _ = prev.shutdown_tx.send(true);
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let connected = Arc::new(AtomicBool::new(false));
+    *guard = Some(WsPushEntry {
+        target_id: target_id.clone(),
+        workspace: normalized_ws.clone(),
+        shutdown_tx,
+        connected: Arc::clone(&connected),
+    });
+    drop(guard);
+
+    let handle = app.clone();
+    let resolve_handle = app.clone();
+    let resolve_ws = normalized_ws.clone();
+    let sink = Arc::new(TauriPushSink {
+        app: handle,
+        connected,
+    });
+
+    tauri::async_runtime::spawn(ws_push::run_push_loop(
+        move || {
+            let cached_dir = resolve_handle
+                .state::<LocalDataDirCache>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+            let profiles = cli_bridge::load_remote_gateways(&data_dir).unwrap_or_default();
+            let target = cli_bridge::resolve_gateway_target(&target_id, &profiles)?;
+            let token_override = local_token_override_path();
+            ws_push::resolve_ws_connection(
+                &data_dir,
+                token_override.as_deref(),
+                &target,
+                resolve_ws.as_deref(),
+            )
+        },
+        sink,
+        BackoffConfig::default(),
+        shutdown_rx,
+    ));
+
+    Ok(PushSubscriptionStatus {
+        subscribed: true,
+        connected: false,
+        workspace: normalized_ws,
+    })
+}
+
+fn stop_ws_push_subscription(app: &AppHandle) -> bool {
+    let mgr = app.state::<WsPushManager>();
+    let Ok(mut guard) = mgr.0.lock() else {
+        return false;
+    };
+    if let Some(prev) = guard.take() {
+        let _ = prev.shutdown_tx.send(true);
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+fn subscribe_push_cmd(
+    app: AppHandle,
+    workspace: Option<String>,
+) -> Result<PushSubscriptionStatus, String> {
+    start_ws_push_subscription(&app, workspace, false)
+}
+
+#[tauri::command]
+fn unsubscribe_push_cmd(app: AppHandle) -> Result<bool, String> {
+    Ok(stop_ws_push_subscription(&app))
+}
+
+#[tauri::command]
+fn get_push_state_cmd(
+    push_mgr: tauri::State<'_, WsPushManager>,
+) -> Result<PushSubscriptionStatus, String> {
+    let guard = push_mgr
+        .0
+        .lock()
+        .map_err(|_| "push subscription state lock poisoned".to_owned())?;
+    Ok(match guard.as_ref() {
+        Some(entry) => PushSubscriptionStatus {
+            subscribed: true,
+            connected: entry.connected.load(Ordering::SeqCst),
+            workspace: entry.workspace.clone(),
+        },
+        None => PushSubscriptionStatus {
+            subscribed: false,
+            connected: false,
+            workspace: None,
+        },
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,6 +497,7 @@ async fn mcp_call_cmd(
 
 #[tauri::command]
 async fn set_remote_gateway_cmd(
+    app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
     name: String,
@@ -327,6 +506,7 @@ async fn set_remote_gateway_cmd(
     token_file: Option<String>,
 ) -> Result<Value, String> {
     let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let workspace_for_push = workspace.clone();
     let profile = RemoteGatewayProfile {
         name: name.trim().to_owned(),
         url,
@@ -353,6 +533,7 @@ async fn set_remote_gateway_cmd(
     if let Ok(mut guard) = target_state.0.lock() {
         *guard = active_id.clone();
     }
+    let _ = start_ws_push_subscription(&app, workspace_for_push, true);
     Ok(serde_json::json!({
         "active_target": active_id,
         "remote_gateways": meta,
@@ -361,6 +542,7 @@ async fn set_remote_gateway_cmd(
 
 #[tauri::command]
 async fn clear_remote_gateway_cmd(
+    app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
     name: Option<String>,
@@ -398,6 +580,7 @@ async fn clear_remote_gateway_cmd(
     if let Ok(mut guard) = target_state.0.lock() {
         *guard = next_target.clone();
     }
+    stop_ws_push_subscription(&app);
     Ok(serde_json::json!({
         "active_target": next_target,
         "remote_gateways": meta,
@@ -406,6 +589,7 @@ async fn clear_remote_gateway_cmd(
 
 #[tauri::command]
 async fn set_active_target_cmd(
+    app: AppHandle,
     data_dir_cache: tauri::State<'_, LocalDataDirCache>,
     target_state: tauri::State<'_, ActiveTargetState>,
     target_id: String,
@@ -427,6 +611,7 @@ async fn set_active_target_cmd(
     if let Ok(mut guard) = target_state.0.lock() {
         *guard = canonical.clone();
     }
+    stop_ws_push_subscription(&app);
     Ok(serde_json::json!({ "active_target": canonical }))
 }
 
@@ -445,6 +630,9 @@ fn spawn_live_poller(app: AppHandle) {
                 || state.generation.load(Ordering::SeqCst) != poll_gen
             {
                 break;
+            }
+            if is_ws_push_connected(&handle) {
+                continue;
             }
             let cached_dir = handle
                 .state::<LocalDataDirCache>()
@@ -547,7 +735,8 @@ async fn run_up_cmd() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn run_down_cmd() -> Result<Value, String> {
+async fn run_down_cmd(app: AppHandle) -> Result<Value, String> {
+    stop_ws_push_subscription(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
         cli_bridge::run_down(&bin).map_err(|e| e.message)
@@ -558,7 +747,13 @@ async fn run_down_cmd() -> Result<Value, String> {
 
 fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
-        .map(|c| if c == '\r' || c == '\n' || c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c == '\r' || c == '\n' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1253,6 +1448,7 @@ fn main() {
         .manage(UserPickedPaths::default())
         .manage(ActiveTargetState::default())
         .manage(LivePollState::default())
+        .manage(WsPushManager::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
         }))
@@ -1267,7 +1463,6 @@ fn main() {
                 let _ = window.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
             }
             tray::setup_tray(app.handle())?;
-            spawn_live_poller(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
@@ -1307,6 +1502,9 @@ fn main() {
             set_active_target_cmd,
             start_live_poll_cmd,
             stop_live_poll_cmd,
+            subscribe_push_cmd,
+            unsubscribe_push_cmd,
+            get_push_state_cmd,
             notify_desktop_cmd,
             run_init_cmd,
             run_up_cmd,
@@ -1351,9 +1549,6 @@ mod tests {
             sanitize_notification_text("  Run\r\nfailed:\t  claude\u{0007}login  ", 120),
             "Run failed: claude login"
         );
-        assert_eq!(
-            sanitize_notification_text("abcdefghij", 5),
-            "abcde"
-        );
+        assert_eq!(sanitize_notification_text("abcdefghij", 5), "abcde");
     }
 }

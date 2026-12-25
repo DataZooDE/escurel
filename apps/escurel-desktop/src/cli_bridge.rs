@@ -1012,7 +1012,8 @@ pub fn parse_status_json(raw: &str) -> Result<DaemonStatus, CliError> {
         .get("config_exists")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let initialized = !workspaces.is_empty() || resolved_active.is_some() || running || config_exists;
+    let initialized =
+        !workspaces.is_empty() || resolved_active.is_some() || running || config_exists;
 
     Ok(DaemonStatus {
         state,
@@ -1999,13 +2000,15 @@ fn ensure_cli_capture_dir() -> Result<PathBuf, CliError> {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    builder
-        .create(&dir)
-        .map_err(|e| CliError::new(format!("failed to create temp capture dir {}: {e}", dir.display())))?;
+    builder.create(&dir).map_err(|e| {
+        CliError::new(format!(
+            "failed to create temp capture dir {}: {e}",
+            dir.display()
+        ))
+    })?;
     // Opportunistically clean up stale capture files older than 1 hour.
     if let Ok(entries) = std::fs::read_dir(&dir) {
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(Duration::from_secs(3600));
+        let cutoff = std::time::SystemTime::now().checked_sub(Duration::from_secs(3600));
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
@@ -2030,8 +2033,12 @@ fn create_capture_file(path: &Path) -> Result<std::fs::File, CliError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path)
-        .map_err(|e| CliError::new(format!("failed to create temp capture file {}: {e}", path.display())))
+    opts.open(path).map_err(|e| {
+        CliError::new(format!(
+            "failed to create temp capture file {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Execute `cmd` while capturing stdout/stderr via private temp files instead of OS pipes.
@@ -2597,6 +2604,30 @@ fn redact_token(text: &str, token: &str) -> String {
         return text.to_owned();
     }
     text.replace(token, "[REDACTED]")
+}
+
+pub(crate) fn redact_secret(text: &str, token: &str) -> String {
+    redact_token(text, token)
+}
+
+/// Resolve the local loopback daemon URL (`server.lock`) and local bearer token strictly in Rust.
+pub(crate) fn read_local_gateway_url_and_token(
+    data_dir: &Path,
+    token_path_override: Option<&Path>,
+) -> Result<(String, String), String> {
+    let base_url = read_server_lock_url(data_dir)?;
+    let _ = parse_loopback_http_host_port(&base_url)
+        .ok_or_else(|| format!("refusing non-loopback or non-HTTP daemon URL: {base_url}"))?;
+    let token_path = token_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.join("token"));
+    let raw_token = std::fs::read_to_string(&token_path)
+        .map_err(|_| "local daemon bearer token is missing or unreadable".to_owned())?;
+    let token = raw_token.trim().to_owned();
+    if token.is_empty() {
+        return Err("local daemon bearer token is empty".to_owned());
+    }
+    Ok((base_url, token))
 }
 
 fn read_server_lock_url(data_dir: &Path) -> Result<String, String> {

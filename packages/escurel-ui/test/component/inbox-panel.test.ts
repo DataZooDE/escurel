@@ -845,4 +845,105 @@ describe('<escurel-inbox-panel>', () => {
     await wait(40);
     expect(openedPages).to.include('markdown/instances/supplier/SUP-04.md');
   });
+
+  it('suppresses 2.5s harnessPollTimer when pushActive is true, updates on notifyPushEvent, and resumes fallback polling on disconnect', async () => {
+    const origSetInterval = window.setInterval;
+    const origClearInterval = window.clearInterval;
+    const activeIntervals = new Map<number, number>();
+    let nextId = 8000;
+    window.setInterval = ((_fn: TimerHandler, ms?: number) => {
+      const id = ++nextId;
+      activeIntervals.set(id, Number(ms ?? 0));
+      return id;
+    }) as typeof window.setInterval;
+    window.clearInterval = ((id?: number) => {
+      if (typeof id === 'number') activeIntervals.delete(id);
+    }) as typeof window.clearInterval;
+
+    try {
+      const evParent: EscurelEvent = {
+        ...DATAZOO_INBOX_PAGE.events[2]!,
+        event_id: 'evt-push-parent',
+        title: 'Push triage item',
+        instance_page_id: null,
+      };
+      const evHelper: EscurelEvent = {
+        ...DATAZOO_INBOX_PAGE.events[2]!,
+        event_id: 'helper-push-1',
+        title: 'Triage helper',
+        instance_page_id: null,
+        provenance: { triage_for_event_id: 'evt-push-parent', manual: { mode: 'plan', harness: 'claude' } },
+      };
+      let finished = false;
+      const transport = createInboxTransport(true);
+      transport.listInbox = async () => ({ events: [evParent, evHelper], has_more: false });
+      transport.listEvents = async (req) => {
+        if (req.root_event_id === 'helper-push-1') {
+          return {
+            events: finished
+              ? [
+                  {
+                    ...evParent,
+                    event_id: 'sys-push-ok',
+                    kind: 'system',
+                    label_skill: 'escurel:run',
+                    title: 'run-finished',
+                    root_event_id: 'helper-push-1',
+                    run_id: 'run-push-1',
+                    body: JSON.stringify({ status: 'planned', summary: 'Matched via push' }),
+                  },
+                ]
+              : [
+                  {
+                    ...evParent,
+                    event_id: 'sys-push-start',
+                    kind: 'system',
+                    label_skill: 'escurel:run',
+                    title: 'run-started',
+                    root_event_id: 'helper-push-1',
+                    run_id: 'run-push-1',
+                    body: '{}',
+                  },
+                ],
+            has_more: false,
+          };
+        }
+        return { events: [], has_more: false };
+      };
+
+      const el = await fixture<EscurelInboxPanel>(
+        html`<escurel-inbox-panel .pushActive=${true}></escurel-inbox-panel>`,
+      );
+      el.transport = transport;
+      await el.refresh();
+      await wait(80);
+      await el.updateComplete;
+
+      expect(activeIntervals.size, 'no 2.5s harnessPollTimer while pushActive is true').to.equal(0);
+
+      // Dropping pushActive resumes 2.5s fallback polling while harness triage is still running.
+      el.pushActive = false;
+      await wait(40);
+      await el.updateComplete;
+      expect(Array.from(activeIntervals.values())).to.include(2500);
+
+      // Reconnecting push stops the fallback timer.
+      el.pushActive = true;
+      await wait(40);
+      await el.updateComplete;
+      expect(activeIntervals.size).to.equal(0);
+
+      // Push event arrives with finished run -> immediate update without polling timer.
+      finished = true;
+      el.notifyPushEvent({ kind: 'event', label_skill: 'escurel:run' });
+      await wait(80);
+      await el.updateComplete;
+      const card = el.shadowRoot?.querySelector('section.harness-card[data-harness-triage="evt-push-parent"]');
+      expect(card).to.exist;
+      expect(card!.textContent).to.include('Matched via push');
+    } finally {
+      window.setInterval = origSetInterval;
+      window.clearInterval = origClearInterval;
+    }
+  });
 });

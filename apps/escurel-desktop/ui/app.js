@@ -5,6 +5,8 @@
   const TRAY_HINT_STORAGE_KEY = "escurel_tray_hint_shown";
   const DEV_INSPECTOR_STORAGE_KEY = "escurel_dev_inspector";
   const POLL_INTERVAL_MS = 10000;
+  const POLL_INTERVAL_CONNECTED_MS = 60000;
+  const PUSH_DEBOUNCE_MS = 250;
   const MAX_ACTIVITY_ITEMS = 15;
 
   const VIEW_META = {
@@ -195,6 +197,20 @@
     uninstallPreview: null,
     updateStatus: null,
     pollTimer: null,
+    pollIntervalMs: POLL_INTERVAL_MS,
+    pushConnected: false,
+    pushWorkspace: null,
+    pushSubscriptionKey: null,
+    pushDebounceTimer: null,
+    pushPending: {
+      runs: false,
+      counts: false,
+      inbox: false,
+      explore: false,
+      chat: false,
+      lastRunEvent: null,
+      lastInboxEvent: null,
+    },
     exploreMountedWorkspace: null,
     exploreMountedTargetKey: null,
     exploreInitialPageId: "",
@@ -1007,7 +1023,7 @@
     const mon = state.runMonitor;
     const needFast =
       mon.activeRuns.length > 0 || Date.now() < mon.fastPollUntil;
-    if (!needFast || document.hidden || !isTargetReachable(state.snapshot)) {
+    if (state.pushConnected || !needFast || document.hidden || !isTargetReachable(state.snapshot)) {
       if (mon.fastPollTimer) {
         clearInterval(mon.fastPollTimer);
         mon.fastPollTimer = null;
@@ -1016,7 +1032,7 @@
     }
     if (!mon.fastPollTimer) {
       mon.fastPollTimer = setInterval(() => {
-        if (document.hidden || !isTargetReachable(state.snapshot)) {
+        if (state.pushConnected || document.hidden || !isTargetReachable(state.snapshot)) {
           syncRunMonitorPolling();
           return;
         }
@@ -2247,6 +2263,7 @@
         void probeRunMonitor(state.snapshot);
       }
       void probeCapabilitiesIfNeeded(state.snapshot);
+      syncPushSubscription(state.snapshot);
     } catch (err) {
       setToast("danger", `Failed to inspect Escurel status: ${errorText(err)}`);
     } finally {
@@ -3236,32 +3253,41 @@
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
         if (viewId === "inbox") {
           if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
-            el = mod.mountEscurelInbox(mountEl, { workspace: wsName });
+            el = mod.mountEscurelInbox(mountEl, { workspace: wsName, pushActive: state.pushConnected });
           } else {
             el = document.createElement("escurel-inbox-panel");
+            el.pushActive = state.pushConnected;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
           }
-          if (el) el.hideHeader = true;
+          if (el) {
+            el.hideHeader = true;
+            el.pushActive = state.pushConnected;
+          }
         } else if (viewId === "runs") {
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
             el = mod.mountEscurelRuns(mountEl, {
               workspace: wsName,
+              pushActive: state.pushConnected,
               ...(runId ? { initialRunId: runId } : {}),
             });
           } else {
             el = document.createElement("escurel-runs-panel");
             if (runId) el.initialRunId = runId;
+            el.pushActive = state.pushConnected;
             el.transport = new mod.TauriTransport({
               workspace: wsName,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
             });
             mountEl.replaceChildren(el);
           }
-          if (el) el.hideHeader = true;
+          if (el) {
+            el.hideHeader = true;
+            el.pushActive = state.pushConnected;
+          }
           if (state.runsOpenThreadTab) {
             switchRunsToThreadTab(el);
             state.runsOpenThreadTab = false;
@@ -5678,8 +5704,199 @@
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && !state.busy && !isWizardActive()) {
         refresh();
+        refreshActiveLiveViews();
       }
+      syncRunMonitorPolling();
     });
+  }
+
+  function syncMountedPanelsPushState() {
+    const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+    if (runsEl && "pushActive" in runsEl) {
+      runsEl.pushActive = state.pushConnected;
+    }
+    const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+    if (inboxEl && "pushActive" in inboxEl) {
+      inboxEl.pushActive = state.pushConnected;
+    }
+  }
+
+  function syncPushSubscription(snap) {
+    if (!hasIpc()) return;
+    const reachable = isTargetReachable(snap);
+    const remote = reachable ? getActiveRemoteGateway(snap) : null;
+    const ws = reachable
+      ? remote
+        ? remote.workspace || null
+        : getEffectiveWorkspaceName(snap)
+      : null;
+    const key = reachable
+      ? remote
+        ? `${getActiveTargetId(snap)}::${remote.url || ""}::${ws || ""}::${remote.has_token_file ? 1 : 0}`
+        : `${getActiveTargetId(snap)}::${ws || ""}`
+      : null;
+    if (key === state.pushSubscriptionKey) return;
+    state.pushSubscriptionKey = key;
+    if (key) {
+      if (state.pushConnected) {
+        state.pushConnected = false;
+        rescheduleBackgroundPolling();
+        syncRunMonitorPolling();
+        syncMountedPanelsPushState();
+      }
+      void tauriInvoke("subscribe_push_cmd", { workspace: ws })
+        .then((res) => {
+          if (res && typeof res.connected === "boolean") {
+            handlePushState({ connected: res.connected, workspace: res.workspace ?? ws });
+          }
+        })
+        .catch(() => {});
+    } else {
+      handlePushState({ connected: false, workspace: null });
+      void tauriInvoke("unsubscribe_push_cmd").catch(() => {});
+    }
+  }
+
+  function handlePushState(payload) {
+    const connected = Boolean(payload?.connected);
+    const workspace = typeof payload?.workspace === "string" ? payload.workspace : null;
+    const currentWs = state.snapshot ? getEffectiveWorkspaceName(state.snapshot) : null;
+    if (workspace && currentWs && workspace !== currentWs) {
+      return;
+    }
+    const wasConnected = state.pushConnected;
+    state.pushConnected = connected;
+    state.pushWorkspace = workspace;
+    rescheduleBackgroundPolling();
+    syncRunMonitorPolling();
+    syncMountedPanelsPushState();
+    if (!wasConnected && connected && !document.hidden && !state.busy && !isWizardActive()) {
+      refreshActiveLiveViews();
+    }
+  }
+
+  function flushPendingPushEvents() {
+    state.pushDebounceTimer = null;
+    const pending = { ...state.pushPending };
+    state.pushPending = {
+      runs: false,
+      counts: false,
+      inbox: false,
+      explore: false,
+      chat: false,
+      lastRunEvent: null,
+      lastInboxEvent: null,
+    };
+    if (!state.snapshot || !isTargetReachable(state.snapshot)) return;
+
+    if (pending.runs) {
+      void probeRunMonitor(state.snapshot, { force: true });
+      const runsEl = $("runs-mount")?.querySelector("escurel-runs-panel");
+      if (runsEl) {
+        if (typeof runsEl.notifyPushEvent === "function") {
+          runsEl.notifyPushEvent(pending.lastRunEvent || undefined);
+        } else if (typeof runsEl.refreshLive === "function") {
+          runsEl.refreshLive();
+        }
+      }
+      if (!pending.inbox && state.activeView === "inbox") {
+        const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+        if (inboxEl && typeof inboxEl.notifyPushEvent === "function") {
+          inboxEl.notifyPushEvent(pending.lastRunEvent || undefined);
+        }
+      }
+    }
+
+    if (pending.counts) {
+      void probeLiveCounts(state.snapshot, { force: true });
+    }
+
+    if (pending.inbox && state.activeView === "inbox") {
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl) {
+        if (typeof inboxEl.notifyPushEvent === "function") {
+          inboxEl.notifyPushEvent(pending.lastInboxEvent || undefined);
+        } else if (typeof inboxEl.refresh === "function") {
+          inboxEl.refresh();
+        }
+      }
+    }
+
+    if (pending.explore && state.activeView === "explore") {
+      const explorer = $("explore-mount")?.querySelector("escurel-knowledge-explorer");
+      if (explorer && typeof explorer.refreshLive === "function") {
+        explorer.refreshLive();
+      }
+    }
+
+    if (pending.chat && state.activeView === "chat") {
+      const chatEl = $("chat-mount")?.querySelector("escurel-chat-panel");
+      if (chatEl && typeof chatEl.loadMessages === "function") {
+        chatEl.loadMessages();
+      }
+    }
+  }
+
+  function handlePushEvent(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const workspace = typeof payload.workspace === "string" ? payload.workspace : null;
+    const currentWs = state.snapshot ? getEffectiveWorkspaceName(state.snapshot) : null;
+    if (workspace && currentWs && workspace !== currentWs) {
+      return;
+    }
+
+    const kind = String(payload.kind || "");
+    const eventKind = String(payload.event_kind || "");
+    const skill = String(payload.label_skill || "");
+    const title = String(payload.title || "");
+
+    if (kind === "event_lagged") {
+      state.pushPending.runs = true;
+      state.pushPending.counts = true;
+      state.pushPending.inbox = true;
+      state.pushPending.explore = true;
+      state.pushPending.chat = true;
+      state.pushPending.lastRunEvent = payload;
+      state.pushPending.lastInboxEvent = payload;
+    } else if (
+      skill === "escurel:run" ||
+      skill === "escurel:run-control" ||
+      skill === "escurel:run-control-result" ||
+      skill === "escurel:triage-helper"
+    ) {
+      state.pushPending.runs = true;
+      state.pushPending.lastRunEvent = payload;
+      if (title === "run-finished") {
+        state.pushPending.counts = true;
+        state.pushPending.explore = true;
+      }
+    } else if (
+      kind === "event_assigned" ||
+      skill === "escurel:review" ||
+      eventKind === "user" ||
+      title.startsWith("draft-") ||
+      title.startsWith("changeset-") ||
+      (skill && !skill.startsWith("escurel:"))
+    ) {
+      state.pushPending.counts = true;
+      state.pushPending.inbox = true;
+      state.pushPending.explore = true;
+      state.pushPending.lastInboxEvent = payload;
+      if (skill === "escurel:review" && state.activeView === "runs") {
+        state.pushPending.runs = true;
+        state.pushPending.lastRunEvent = payload;
+      }
+    } else {
+      state.pushPending.runs = true;
+      state.pushPending.counts = true;
+      state.pushPending.lastRunEvent = payload;
+      state.pushPending.lastInboxEvent = payload;
+    }
+
+    if (state.pushDebounceTimer) {
+      clearTimeout(state.pushDebounceTimer);
+    }
+    state.pushDebounceTimer = setTimeout(flushPendingPushEvents, PUSH_DEBOUNCE_MS);
   }
 
   function bindDragDrop() {
@@ -5716,6 +5933,8 @@
   function bindTrayEvents() {
     tauriListen("escurel://status-updated", () => refresh());
     tauriListen("escurel://live-update", () => refreshActiveLiveViews());
+    tauriListen("escurel://push-state", (event) => handlePushState(event?.payload));
+    tauriListen("escurel://push-event", (event) => handlePushEvent(event?.payload));
     tauriListen("escurel://navigate", (event) => {
       const target =
         typeof event?.payload === "string"
@@ -5763,12 +5982,24 @@
     });
   }
 
-  function startBackgroundPolling() {
-    if (state.pollTimer) return;
+  function rescheduleBackgroundPolling() {
+    const desiredMs = state.pushConnected
+      ? POLL_INTERVAL_CONNECTED_MS
+      : POLL_INTERVAL_MS;
+    if (state.pollTimer && state.pollIntervalMs === desiredMs) return;
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.pollIntervalMs = desiredMs;
     state.pollTimer = setInterval(() => {
       if (document.hidden || state.busy || isWizardActive()) return;
       refresh();
-    }, POLL_INTERVAL_MS);
+    }, desiredMs);
+  }
+
+  function startBackgroundPolling() {
+    rescheduleBackgroundPolling();
   }
 
   document.addEventListener("DOMContentLoaded", async () => {

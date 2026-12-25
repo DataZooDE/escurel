@@ -103,6 +103,7 @@ export class EscurelInboxPanel extends LitElement {
   @property({ type: Boolean }) hideHeader = false;
   @property({ type: String }) initialEventId?: string;
   @property({ type: Boolean }) inlinePreview = false;
+  @property({ type: Boolean }) pushActive = false;
 
   @state() private tab: 'inbox' | 'log' = 'inbox';
   @state() private inbox: PagedRows = { events: [], hasMore: false };
@@ -178,6 +179,7 @@ export class EscurelInboxPanel extends LitElement {
   private harnessPollStartedAt = new Map<string, number>();
   private copiedTimer?: ReturnType<typeof setTimeout>;
   private isConnectedLive = false;
+  private pendingPushRefresh = false;
 
   static override styles = [
     theme,
@@ -1229,6 +1231,13 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   protected override updated(changed: PropertyValues<this>): void {
+    if (changed.has('pushActive')) {
+      if (this.pushActive) {
+        this.stopHarnessPolling();
+      } else if (this.hasActiveHarnessTriage()) {
+        this.startHarnessPolling();
+      }
+    }
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
       queueMicrotask(() => void this.refresh());
@@ -1236,6 +1245,32 @@ export class EscurelInboxPanel extends LitElement {
     if (changed.has('initialEventId') && this.initialEventId) {
       this.selectEventById(this.initialEventId);
     }
+  }
+
+  /** Host push hook: refresh inbox/triage state immediately on server push events. */
+  notifyPushEvent(event?: {
+    kind?: string;
+    event_id?: string;
+    label_skill?: string;
+    instance_page_id?: string | null;
+    workspace?: string | null;
+  }): void {
+    if (!this.transport) return;
+    const skill = event?.label_skill ?? '';
+    if (skill === 'escurel:run' || skill === 'escurel:triage-helper') {
+      if (this.hasActiveHarnessTriage()) {
+        void this.pollHarnessStates();
+      }
+      if (this.tab === 'log') {
+        void this.loadEventLog(false);
+      }
+      return;
+    }
+    if (this.loading) {
+      this.pendingPushRefresh = true;
+      return;
+    }
+    void this.refresh();
   }
 
   /** Programmatically focus a specific inbox event (used by VSIX sidebar and MCP Apps). */
@@ -1331,6 +1366,10 @@ export class EscurelInboxPanel extends LitElement {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.loading = false;
+      if (this.pendingPushRefresh) {
+        this.pendingPushRefresh = false;
+        queueMicrotask(() => void this.refresh());
+      }
     }
   }
 
@@ -1897,9 +1936,30 @@ export class EscurelInboxPanel extends LitElement {
     }
   }
 
+  private stopHarnessPolling(): void {
+    if (this.harnessPollTimer) {
+      clearInterval(this.harnessPollTimer);
+      this.harnessPollTimer = undefined;
+    }
+  }
+
+  private hasActiveHarnessTriage(): boolean {
+    return Object.values(this.harnessTriageByEvent).some(
+      (st) => st.status === 'queued' || st.status === 'running',
+    );
+  }
+
   private startHarnessPolling(): void {
+    if (this.pushActive) {
+      this.stopHarnessPolling();
+      return;
+    }
     if (this.harnessPollTimer || !this.isConnectedLive) return;
     this.harnessPollTimer = setInterval(() => {
+      if (this.pushActive) {
+        this.stopHarnessPolling();
+        return;
+      }
       void this.pollHarnessStates();
     }, HARNESS_POLL_MS);
   }

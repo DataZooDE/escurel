@@ -401,3 +401,62 @@ describe('<escurel-runs-panel> controls (UI-12)', () => {
     expect(reviewedDrafts).to.deep.equal([]);
   });
 });
+
+describe('<escurel-runs-panel> push-first mode', () => {
+  it('suppresses 2.5s livePollTimer when pushActive is true, refreshes on notifyPushEvent, and resumes fallback polling on disconnect', async () => {
+    const origSetInterval = window.setInterval;
+    const origClearInterval = window.clearInterval;
+    const activeIntervals = new Map<number, number>();
+    let nextId = 9000;
+    window.setInterval = ((_fn: TimerHandler, ms?: number) => {
+      const id = ++nextId;
+      activeIntervals.set(id, Number(ms ?? 0));
+      return id;
+    }) as typeof window.setInterval;
+    window.clearInterval = ((id?: number) => {
+      if (typeof id === 'number') activeIntervals.delete(id);
+    }) as typeof window.clearInterval;
+
+    try {
+      const { transport, state } = makeTransport({
+        events: [
+          runEvent(RUN_A, 'run-started', {}, { provenance: { runner: { skill: 'intervention', harness: 'claude' } } }),
+        ],
+      });
+      const el = await fixture<EscurelRunsPanel>(
+        html`<escurel-runs-panel .transport=${transport} .pushActive=${true}></escurel-runs-panel>`,
+      );
+      await settle(el);
+
+      expect(activeIntervals.size, 'no 2.5s livePollTimer while pushActive is true').to.equal(0);
+
+      // Push event arrives with finished run -> immediate refresh without waiting on a timer.
+      state.events = finishedRun(RUN_A);
+      el.notifyPushEvent({ kind: 'event', label_skill: 'escurel:run' });
+      await settle(el);
+
+      const detailRoot = el.shadowRoot!.querySelector('escurel-run-detail')!.shadowRoot!;
+      expect(detailRoot.textContent).to.include('Open current page');
+
+      // Reset to a running run and drop pushActive -> fallback 2500ms interval must start.
+      state.events = [
+        runEvent(RUN_A, 'run-started', {}, { provenance: { runner: { skill: 'intervention', harness: 'claude' } } }),
+      ];
+      el.notifyPushEvent({ kind: 'event', label_skill: 'escurel:run' });
+      await settle(el);
+      expect(activeIntervals.size).to.equal(0);
+
+      el.pushActive = false;
+      await settle(el);
+      expect(Array.from(activeIntervals.values())).to.include(2500);
+
+      // Reconnecting push clears the fallback polling timer.
+      el.pushActive = true;
+      await settle(el);
+      expect(activeIntervals.size).to.equal(0);
+    } finally {
+      window.setInterval = origSetInterval;
+      window.clearInterval = origClearInterval;
+    }
+  });
+});
