@@ -1002,4 +1002,77 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       .toContain(60_000);
     expect(await page.evaluate(() => Array.from((window as any).__activeIntervals.values()))).not.toContain(2500);
   });
+
+  it('queues and drains a push-triggered probeLiveCounts when an earlier probe is still in flight', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (!w.__drafts) w.__drafts = [];
+        if (!w.__inbox) w.__inbox = [];
+        if (w.__draftCalls === undefined) w.__draftCalls = 0;
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') {
+            w.__draftCalls += 1;
+            if (w.__holdNextDraftProbe) {
+              w.__holdNextDraftProbe = false;
+              const snapshot = [...w.__drafts];
+              return new Promise((resolve) => {
+                w.__releaseDraftProbe = () => resolve({ structuredContent: { drafts: snapshot } });
+              });
+            }
+            return { structuredContent: { drafts: w.__drafts } };
+          }
+          if (name === 'list_inbox') return { structuredContent: { events: w.__inbox, has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+          if (name === 'list_events') return { structuredContent: { events: [], has_more: false } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      (window as any).__emitTauriEvent('escurel://push-state', { connected: true, workspace: 'personal' });
+    });
+    await expect
+      .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
+      .toContain(60_000);
+
+    // Start a push-triggered probeLiveCounts and hold it in flight with 0 drafts.
+    await page.evaluate(() => {
+      (window as any).__holdNextDraftProbe = true;
+      (window as any).__emitTauriEvent('escurel://push-event', {
+        kind: 'event',
+        event_kind: 'system',
+        event_id: 'rev-in-flight-1',
+        label_skill: 'escurel:review',
+        title: 'draft-created',
+        workspace: 'personal',
+      });
+    });
+    await page.waitForFunction(() => typeof (window as any).__releaseDraftProbe === 'function');
+
+    // While the first probe is still in flight, a draft is created and pushed!
+    await page.evaluate(() => {
+      (window as any).__drafts = [{ draft_id: 'd-raced-1' }, { draft_id: 'd-raced-2' }];
+      (window as any).__emitTauriEvent('escurel://push-event', {
+        kind: 'event',
+        event_kind: 'system',
+        event_id: 'rev-in-flight-2',
+        label_skill: 'escurel:review',
+        title: 'draft-created',
+        workspace: 'personal',
+      });
+    });
+
+    // Wait past the 250ms debounce so flushPendingPushEvents calls probeLiveCounts({ force: true }) while probing is still true.
+    await page.waitForTimeout(350);
+
+    // Release the first (stale empty) probe; the queued follow-up probe must drain immediately and show badge "2".
+    await page.evaluate(() => (window as any).__releaseDraftProbe());
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
+  });
 });

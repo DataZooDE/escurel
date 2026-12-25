@@ -459,4 +459,43 @@ describe('<escurel-runs-panel> push-first mode', () => {
       window.clearInterval = origClearInterval;
     }
   });
+
+  it('drains a push event that arrives while discoverRuns() is in flight with zero runs', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let listCalls = 0;
+    const state = { events: [] as EscurelEvent[] };
+    const base = makeTransport({ events: [] });
+    base.transport.listEvents = async (req: { run_id?: string }) => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        await firstGate;
+        return { events: [], has_more: false };
+      }
+      return {
+        events: req.run_id ? state.events.filter((e) => e.run_id === req.run_id) : state.events,
+        has_more: false,
+      };
+    };
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${base.transport} .pushActive=${true}></escurel-runs-panel>`,
+    );
+    // Wait a tick so discoverRuns() enters listEvents and holds loading = true.
+    await new Promise((r) => setTimeout(r, 20));
+
+    // A new run arrives via push while the initial empty discoverRuns() is still in flight.
+    state.events = finishedRun(RUN_A);
+    el.notifyPushEvent({ kind: 'event', label_skill: 'escurel:run', run_id: RUN_A });
+
+    // Release the initial empty response; discoverRuns() must drain pendingPushRefresh and load RUN_A.
+    releaseFirst();
+    await settle(el);
+    await settle(el);
+
+    expect(el.shadowRoot!.querySelectorAll('.run-list button')).to.have.length(1);
+    expect(el.shadowRoot!.querySelector('escurel-run-detail')).to.exist;
+  });
 });

@@ -1404,6 +1404,10 @@ export class EscurelRunsPanel extends LitElement {
       this.discovered = true;
     } finally {
       this.loading = false;
+      if (this.pendingPushRefresh && !this.refreshing) {
+        this.pendingPushRefresh = false;
+        queueMicrotask(() => void this.refreshLive());
+      }
     }
   }
 

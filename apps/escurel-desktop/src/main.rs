@@ -17,7 +17,7 @@ use escurel_desktop_lib::cli_bridge::{
     RuntimeDetails, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
 };
 use escurel_desktop_lib::ws_push::{
-    self, BackoffConfig, PushEventPayload, PushSink, PushStatePayload,
+    self, BackoffConfig, GenerationPushSink, PushEventPayload, PushSink, PushStatePayload,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -70,7 +70,10 @@ struct WsPushEntry {
 }
 
 #[derive(Default)]
-struct WsPushManager(std::sync::Mutex<Option<WsPushEntry>>);
+struct WsPushManager {
+    active_generation: Arc<AtomicU64>,
+    current: std::sync::Mutex<Option<WsPushEntry>>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct PushSubscriptionStatus {
@@ -81,12 +84,10 @@ struct PushSubscriptionStatus {
 
 struct TauriPushSink {
     app: AppHandle,
-    connected: Arc<AtomicBool>,
 }
 
 impl PushSink for TauriPushSink {
     fn on_state(&self, state: PushStatePayload) {
-        self.connected.store(state.connected, Ordering::SeqCst);
         let _ = self.app.emit("escurel://push-state", &state);
     }
 
@@ -97,7 +98,7 @@ impl PushSink for TauriPushSink {
 
 fn is_ws_push_connected(app: &AppHandle) -> bool {
     app.state::<WsPushManager>()
-        .0
+        .current
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|e| e.connected.load(Ordering::SeqCst)))
@@ -120,7 +121,7 @@ fn start_ws_push_subscription(
 
     let mgr = app.state::<WsPushManager>();
     let mut guard = mgr
-        .0
+        .current
         .lock()
         .map_err(|_| "push subscription state lock poisoned".to_owned())?;
 
@@ -136,7 +137,11 @@ fn start_ws_push_subscription(
         });
     }
 
+    let next_gen = mgr.active_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let active_generation = Arc::clone(&mgr.active_generation);
+
     if let Some(prev) = guard.take() {
+        prev.connected.store(false, Ordering::SeqCst);
         let _ = prev.shutdown_tx.send(true);
     }
 
@@ -153,10 +158,12 @@ fn start_ws_push_subscription(
     let handle = app.clone();
     let resolve_handle = app.clone();
     let resolve_ws = normalized_ws.clone();
-    let sink = Arc::new(TauriPushSink {
-        app: handle,
+    let sink = Arc::new(GenerationPushSink::new(
+        TauriPushSink { app: handle },
+        next_gen,
+        active_generation,
         connected,
-    });
+    ));
 
     tauri::async_runtime::spawn(ws_push::run_push_loop(
         move || {
@@ -191,11 +198,28 @@ fn start_ws_push_subscription(
 
 fn stop_ws_push_subscription(app: &AppHandle) -> bool {
     let mgr = app.state::<WsPushManager>();
-    let Ok(mut guard) = mgr.0.lock() else {
-        return false;
+    let prev = {
+        let Ok(mut guard) = mgr.current.lock() else {
+            return false;
+        };
+        let entry = guard.take();
+        if entry.is_some() {
+            mgr.active_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        entry
     };
-    if let Some(prev) = guard.take() {
+    if let Some(prev) = prev {
+        let was_connected = prev.connected.swap(false, Ordering::SeqCst);
         let _ = prev.shutdown_tx.send(true);
+        if was_connected {
+            let _ = app.emit(
+                "escurel://push-state",
+                PushStatePayload {
+                    connected: false,
+                    workspace: prev.workspace,
+                },
+            );
+        }
         return true;
     }
     false
@@ -219,7 +243,7 @@ fn get_push_state_cmd(
     push_mgr: tauri::State<'_, WsPushManager>,
 ) -> Result<PushSubscriptionStatus, String> {
     let guard = push_mgr
-        .0
+        .current
         .lock()
         .map_err(|_| "push subscription state lock poisoned".to_owned())?;
     Ok(match guard.as_ref() {

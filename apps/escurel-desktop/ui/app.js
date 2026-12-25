@@ -267,6 +267,7 @@
     liveCounts: null,
     liveCountsKey: "",
     liveCountsProbing: false,
+    liveCountsPending: false,
     persistedDocs: null,
     persistedDocsKey: "",
     sidebarCollapsed: (() => {
@@ -2908,8 +2909,13 @@
     if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
     const ws = getEffectiveWorkspaceName(snap);
     const key = `${getTargetKey(snap)}::${ws}`;
-    if (state.liveCountsProbing || (!force && state.liveCountsKey === key)) return;
+    if (state.liveCountsProbing) {
+      if (force) state.liveCountsPending = true;
+      return;
+    }
+    if (!force && state.liveCountsKey === key) return;
     state.liveCountsProbing = true;
+    state.liveCountsPending = false;
     try {
       const call = (name, args = {}) =>
         tauriInvoke("mcp_call_cmd", {
@@ -2947,6 +2953,12 @@
       // Best-effort live count probe; keep filesystem counts.
     } finally {
       state.liveCountsProbing = false;
+      if (state.liveCountsPending) {
+        state.liveCountsPending = false;
+        if (state.snapshot && isTargetReachable(state.snapshot)) {
+          void probeLiveCounts(state.snapshot, { force: true });
+        }
+      }
     }
   }
 

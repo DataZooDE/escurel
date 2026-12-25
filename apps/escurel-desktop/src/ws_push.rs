@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -103,6 +104,52 @@ pub enum ParsedServerFrame {
 pub trait PushSink: Send + Sync + 'static {
     fn on_state(&self, state: PushStatePayload);
     fn on_event(&self, event: PushEventPayload);
+}
+
+/// Wraps a [`PushSink`] so emissions from superseded subscriber generations are ignored.
+pub struct GenerationPushSink<S> {
+    inner: S,
+    generation: u64,
+    active_generation: Arc<AtomicU64>,
+    connected: Arc<AtomicBool>,
+}
+
+impl<S> GenerationPushSink<S> {
+    #[must_use]
+    pub fn new(
+        inner: S,
+        generation: u64,
+        active_generation: Arc<AtomicU64>,
+        connected: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            generation,
+            active_generation,
+            connected,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.active_generation.load(Ordering::SeqCst) == self.generation
+    }
+}
+
+impl<S: PushSink> PushSink for GenerationPushSink<S> {
+    fn on_state(&self, state: PushStatePayload) {
+        if !self.is_current() {
+            return;
+        }
+        self.connected.store(state.connected, Ordering::SeqCst);
+        self.inner.on_state(state);
+    }
+
+    fn on_event(&self, event: PushEventPayload) {
+        if !self.is_current() {
+            return;
+        }
+        self.inner.on_event(event);
+    }
 }
 
 fn ensure_rustls_crypto_provider() {
@@ -872,5 +919,88 @@ mod tests {
         assert!(states[0].connected);
         assert!(!states[1].connected);
         assert!(states[2].connected);
+    }
+
+    #[test]
+    fn generation_push_sink_drops_superseded_state_and_event_emissions() {
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let conn1 = Arc::new(AtomicBool::new(false));
+        let conn2 = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RecordingSink::default());
+
+        struct ArcSink(Arc<RecordingSink>);
+        impl PushSink for ArcSink {
+            fn on_state(&self, state: PushStatePayload) {
+                self.0.on_state(state);
+            }
+            fn on_event(&self, event: PushEventPayload) {
+                self.0.on_event(event);
+            }
+        }
+
+        let sink1 = GenerationPushSink::new(
+            ArcSink(Arc::clone(&shared)),
+            1,
+            Arc::clone(&active_gen),
+            Arc::clone(&conn1),
+        );
+        let sink2 = GenerationPushSink::new(
+            ArcSink(Arc::clone(&shared)),
+            2,
+            Arc::clone(&active_gen),
+            Arc::clone(&conn2),
+        );
+
+        sink1.on_state(PushStatePayload {
+            connected: true,
+            workspace: None,
+        });
+        assert!(conn1.load(Ordering::SeqCst));
+        assert_eq!(shared.states().len(), 1);
+
+        // Supersede generation 1 with generation 2 (e.g. target switch or force_restart).
+        active_gen.store(2, Ordering::SeqCst);
+        sink2.on_state(PushStatePayload {
+            connected: true,
+            workspace: None,
+        });
+
+        // Stale disconnect and event from generation 1 must be dropped so gen 2 stays connected.
+        sink1.on_state(PushStatePayload {
+            connected: false,
+            workspace: None,
+        });
+        sink1.on_event(PushEventPayload {
+            kind: "event".to_owned(),
+            event_kind: Some("system".to_owned()),
+            event_id: Some("stale-ev".to_owned()),
+            label_skill: Some("escurel:run".to_owned()),
+            title: None,
+            status: None,
+            run_id: None,
+            root_event_id: None,
+            instance_page_id: None,
+            workspace: None,
+        });
+        sink2.on_event(PushEventPayload {
+            kind: "event".to_owned(),
+            event_kind: Some("system".to_owned()),
+            event_id: Some("live-ev".to_owned()),
+            label_skill: Some("escurel:run".to_owned()),
+            title: None,
+            status: None,
+            run_id: None,
+            root_event_id: None,
+            instance_page_id: None,
+            workspace: None,
+        });
+
+        assert!(conn2.load(Ordering::SeqCst));
+        let states = shared.states();
+        assert_eq!(states.len(), 2, "stale gen 1 disconnect must be dropped");
+        assert!(states.iter().all(|s| s.connected));
+        let events = shared.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id.as_deref(), Some("live-ev"));
     }
 }
