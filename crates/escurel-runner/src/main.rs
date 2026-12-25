@@ -28,6 +28,7 @@
 //! later work-item, so for now a drain task empties the queue.
 
 mod skill_improvement;
+mod ws_wake;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -268,9 +269,12 @@ async fn serve() -> anyhow::Result<()> {
     let metrics = Arc::new(Metrics::new());
     metrics.set_up(true);
 
-    // Drain flag: shutdown sets it so ingress stops admitting new triggers
-    // while in-flight runs finish.
+    // Drain flag + instant shutdown broadcast: shutdown sets `draining` and wakes
+    // all push-driven loops immediately so ingress stops admitting new triggers
+    // and `poll_loop` drops its queue handle without waiting for a 30s fallback sleep.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(Notify::new());
+    let wakes = ws_wake::WakeSignals::new();
     // Which built-in role the runner credential holds (`admin` | `runner`), once the boot
     // preflight has asked the gateway; reported on the status record.
     let credential_role: Arc<std::sync::OnceLock<&'static str>> = Arc::default();
@@ -494,6 +498,19 @@ async fn serve() -> anyhow::Result<()> {
         }
     }
 
+    // Push-first WebSocket wake subscriber: receives gateway `event` frames
+    // over `/ws` (or `/w/<workspace>/ws`) and wakes the matching loop instantly
+    // instead of waiting for the fallback poll interval.
+    if let (Some(_), Some(source)) = (config.tenant.as_ref(), tokens.clone()) {
+        tokio::spawn(ws_wake::ws_wake_loop(
+            config.gateway_url.clone(),
+            source,
+            wakes.clone(),
+            Arc::clone(&draining),
+            Arc::clone(&shutdown),
+        ));
+    }
+
     // The promotion tail (workbench backend P2-1): a human landing a held
     // write is the cascade the run could not emit itself. Same enablement
     // as the poller.
@@ -506,11 +523,14 @@ async fn serve() -> anyhow::Result<()> {
             Arc::clone(&ledger),
             config.tail_max_age,
             Arc::clone(&draining),
+            Arc::clone(&wakes.review),
+            Arc::clone(&shutdown),
         ));
     }
 
-    // The inbox poller: the self-healing fallback for missed webhooks.
-    // Enabled only when both a tenant and a token are configured.
+    // The inbox poller: woken immediately by WebSocket push and backed up by
+    // the fallback poll interval for self-healing. Enabled only when both a
+    // tenant and a token are configured.
     match (config.tenant.clone(), tokens.clone()) {
         (Some(tenant), Some(source)) => {
             tokio::spawn(poll_loop(
@@ -528,6 +548,8 @@ async fn serve() -> anyhow::Result<()> {
                 Arc::clone(&last_poll_ms),
                 gate.clone(),
                 config.admit_concurrency,
+                Arc::clone(&wakes.inbox),
+                Arc::clone(&shutdown),
             ));
         }
         _ => {
@@ -617,6 +639,8 @@ async fn serve() -> anyhow::Result<()> {
             source.clone(),
             config.poll_interval,
             config.tail_max_age,
+            Arc::clone(&wakes.control),
+            Arc::clone(&shutdown),
         ));
         tokio::spawn(status_loop(
             state.clone(),
@@ -683,7 +707,10 @@ async fn serve() -> anyhow::Result<()> {
     // `drained` — bounded by the configured drain timeout.
     let drain_timeout = config.drain_timeout;
     axum::serve(listener, app)
-        .with_graceful_shutdown(wait_for_shutdown(Arc::clone(&draining)))
+        .with_graceful_shutdown(wait_for_shutdown(
+            Arc::clone(&draining),
+            Arc::clone(&shutdown),
+        ))
         .await?;
 
     tracing::info!(
@@ -4016,6 +4043,8 @@ async fn poll_loop(
     last_poll_ms: Arc<std::sync::atomic::AtomicU64>,
     gate: Option<Arc<RuntimeGate>>,
     admit_concurrency: usize,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
 ) {
     // A boot probe only — the per-tick client is built inside the loop.
     // A hoisted one carries a 30-minute minted bearer for the life of the
@@ -4042,66 +4071,71 @@ async fn poll_loop(
     // (runner-lineage-forge fix). `None` (a static token with no readable `sub`)
     // falls back to trust-all — the pre-fix behaviour.
     let self_subject = tokens.subject();
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
         // Stop pulling new work once shutdown drain begins so the dispatch
         // loop's queue can close and in-flight runs finish. Dropping the
         // poller's queue clone here lets the channel reach `None`.
-        if draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if draining.load(std::sync::atomic::Ordering::Acquire) {
             tracing::info!(
                 target: "escurel_runner",
                 "inbox poller stopping (drain); releasing queue handle"
             );
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            // Already logged. The next tick is the retry; the poller's whole
-            // job is to be the self-healing fallback.
-            continue;
-        };
-        last_poll_ms.store(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if let Some(gate) = &gate {
-            gate.prune();
-        }
-        match client.list_inbox(ListInboxRequest::default()).await {
-            Ok(resp) => {
-                // Route and claim BEFORE the ledger sees it (#818): an event this runner cannot
-                // satisfy, or another holds, stays in the inbox untouched by this runner. Up to
-                // `admit_concurrency` claims are in flight at once (#828), and `buffered` hands
-                // the answers back in inbox order, so what is enqueued keeps that order.
-                let admitted = match &gate {
-                    Some(gate) => admit_all(gate, &client, &resp.events, admit_concurrency).await,
-                    None => vec![true; resp.events.len()],
-                };
-                for (event, take) in resp.events.iter().zip(admitted) {
-                    if !take {
-                        continue;
-                    }
-                    let trigger = match self_subject.as_deref() {
-                        Some(subj) => Trigger::from_event_gated(event, tenant.clone(), subj),
-                        None => Trigger::from_event(event, tenant.clone()),
-                    };
-                    // Route through the same loop-control + quota gate the
-                    // webhook uses: the durable ledger decides create-vs-drop,
-                    // the depth/cycle/budget controls admit-or-dead-letter, and
-                    // the quota gate throttles (holds) an over-quota trigger.
-                    gate_and_enqueue(
-                        &ledger, &queue, &limits, &governor, &metrics, &inflight, trigger, "poll",
-                    );
-                }
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            last_poll_ms.store(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if let Some(gate) = &gate {
+                gate.prune();
             }
-            Err(e) => tracing::warn!(
+            match client.list_inbox(ListInboxRequest::default()).await {
+                Ok(resp) => {
+                    // Route and claim BEFORE the ledger sees it (#818): an event this runner cannot
+                    // satisfy, or another holds, stays in the inbox untouched by this runner. Up to
+                    // `admit_concurrency` claims are in flight at once (#828), and `buffered` hands
+                    // the answers back in inbox order, so what is enqueued keeps that order.
+                    let admitted = match &gate {
+                        Some(gate) => {
+                            admit_all(gate, &client, &resp.events, admit_concurrency).await
+                        }
+                        None => vec![true; resp.events.len()],
+                    };
+                    for (event, take) in resp.events.iter().zip(admitted) {
+                        if !take {
+                            continue;
+                        }
+                        let trigger = match self_subject.as_deref() {
+                            Some(subj) => Trigger::from_event_gated(event, tenant.clone(), subj),
+                            None => Trigger::from_event(event, tenant.clone()),
+                        };
+                        // Route through the same loop-control + quota gate the
+                        // webhook uses: the durable ledger decides create-vs-drop,
+                        // the depth/cycle/budget controls admit-or-dead-letter, and
+                        // the quota gate throttles (holds) an over-quota trigger.
+                        gate_and_enqueue(
+                            &ledger, &queue, &limits, &governor, &metrics, &inflight, trigger,
+                            "poll",
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    target: "escurel_runner",
+                    error = %e,
+                    "inbox poll failed; will retry next tick"
+                ),
+            }
+        }
+        if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
+            tracing::info!(
                 target: "escurel_runner",
-                error = %e,
-                "inbox poll failed; will retry next tick"
-            ),
+                "inbox poller stopping (drain); releasing queue handle"
+            );
+            return;
         }
     }
 }
@@ -4374,6 +4408,7 @@ impl LabelTail {
 /// retried decision, a changeset's paired event or a restart cascades once.
 /// Best-effort and non-panicking, like the poller: the gateway stays the
 /// record; this only notifies.
+#[allow(clippy::too_many_arguments)]
 async fn promotion_tail_loop(
     gateway_url: String,
     tenant: String,
@@ -4382,6 +4417,8 @@ async fn promotion_tail_loop(
     ledger: Arc<Ledger>,
     tail_max_age: std::time::Duration,
     draining: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
 ) {
     use escurel_runner_core::{
         REVIEW_LABEL, cascade_event_id, emit_cascade_with_id, promoted_draft,
@@ -4399,109 +4436,109 @@ async fn promotion_tail_loop(
     tail.catch_up(&client).await;
     tracing::info!(target: "escurel_runner", tenant = %tenant, "promotion tail started");
 
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
-        if draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            continue;
-        };
-        for event in tail.poll(&client).await {
-            let Some(promoted) = promoted_draft(&event) else {
-                continue;
-            };
-            // The run that proposed the draft, by its trigger event.
-            let run = match ledger.get_run(&tenant, &promoted.trigger_event_id) {
-                Ok(Some(rec)) => rec,
-                Ok(None) => {
-                    tracing::debug!(
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            for event in tail.poll(&client).await {
+                let Some(promoted) = promoted_draft(&event) else {
+                    continue;
+                };
+                // The run that proposed the draft, by its trigger event.
+                let run = match ledger.get_run(&tenant, &promoted.trigger_event_id) {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        tracing::debug!(
+                            target: "escurel_runner",
+                            draft_id = %promoted.draft_id,
+                            trigger = %promoted.trigger_event_id,
+                            "promotion tail: no run of ours behind this draft; not cascading"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: ledger lookup failed");
+                        continue;
+                    }
+                };
+                // The trigger event itself is the cascade's parent — re-read by
+                // id so its lineage rides through the same trust gate the
+                // poller applies.
+                let trigger_event = match client
+                    .list_events(ListEventsRequest {
+                        event_id: Some(promoted.trigger_event_id.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(page) => page.events.into_iter().next(),
+                    Err(e) => {
+                        tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: trigger read failed");
+                        continue;
+                    }
+                };
+                let Some(trigger_event) = trigger_event else {
+                    continue;
+                };
+                let trigger = match self_subject.as_deref() {
+                    Some(subj) => Trigger::from_event_gated(&trigger_event, tenant.clone(), subj),
+                    None => Trigger::from_event(&trigger_event, tenant.clone()),
+                };
+                let effect = escurel_runner_core::ConfirmedEffect {
+                    instance_page_id: promoted.target_page_id.clone(),
+                    version: "promoted".to_owned(),
+                    held: false,
+                    result_ref: None,
+                };
+                match emit_cascade_with_id(
+                    &client,
+                    &trigger,
+                    &run.run_id,
+                    &effect,
+                    Some(cascade_event_id(&promoted.draft_id)),
+                )
+                .await
+                {
+                    Ok(CascadeOutcome::Emitted {
+                        event_id,
+                        label_skill,
+                    }) => tracing::info!(
                         target: "escurel_runner",
                         draft_id = %promoted.draft_id,
-                        trigger = %promoted.trigger_event_id,
-                        "promotion tail: no run of ours behind this draft; not cascading"
-                    );
-                    continue;
+                        parent_run_id = %run.run_id,
+                        cascaded_event_id = %event_id,
+                        label_skill = %label_skill,
+                        "promotion tail: a promoted draft cascaded under its run's lineage"
+                    ),
+                    Ok(CascadeOutcome::NotAllowed { produced_skill }) => tracing::info!(
+                        target: "escurel_runner",
+                        event_id = %trigger.event_id,
+                        produced_skill = %produced_skill,
+                        "cascade: the skill's `actions` do not include the produced skill; no follow-on"
+                    ),
+                    Ok(CascadeOutcome::DepthCapped { max_depth }) => tracing::info!(
+                        target: "escurel_runner",
+                        event_id = %trigger.event_id,
+                        max_depth,
+                        "cascade: the skill's `cascade.max_depth` is reached; no follow-on"
+                    ),
+                    Ok(CascadeOutcome::NotCrossSkill) => tracing::debug!(
+                        target: "escurel_runner",
+                        draft_id = %promoted.draft_id,
+                        "promotion tail: promoted page is not a cross-skill change; no follow-on"
+                    ),
+                    Err(e) => tracing::warn!(
+                        target: "escurel_runner",
+                        draft_id = %promoted.draft_id,
+                        error = %e,
+                        "promotion tail: cascade emit failed (will not retry)"
+                    ),
                 }
-                Err(e) => {
-                    tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: ledger lookup failed");
-                    continue;
-                }
-            };
-            // The trigger event itself is the cascade's parent — re-read by
-            // id so its lineage rides through the same trust gate the
-            // poller applies.
-            let trigger_event = match client
-                .list_events(ListEventsRequest {
-                    event_id: Some(promoted.trigger_event_id.clone()),
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok(page) => page.events.into_iter().next(),
-                Err(e) => {
-                    tracing::warn!(target: "escurel_runner", error = %e, "promotion tail: trigger read failed");
-                    continue;
-                }
-            };
-            let Some(trigger_event) = trigger_event else {
-                continue;
-            };
-            let trigger = match self_subject.as_deref() {
-                Some(subj) => Trigger::from_event_gated(&trigger_event, tenant.clone(), subj),
-                None => Trigger::from_event(&trigger_event, tenant.clone()),
-            };
-            let effect = escurel_runner_core::ConfirmedEffect {
-                instance_page_id: promoted.target_page_id.clone(),
-                version: "promoted".to_owned(),
-                held: false,
-                result_ref: None,
-            };
-            match emit_cascade_with_id(
-                &client,
-                &trigger,
-                &run.run_id,
-                &effect,
-                Some(cascade_event_id(&promoted.draft_id)),
-            )
-            .await
-            {
-                Ok(CascadeOutcome::Emitted {
-                    event_id,
-                    label_skill,
-                }) => tracing::info!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    parent_run_id = %run.run_id,
-                    cascaded_event_id = %event_id,
-                    label_skill = %label_skill,
-                    "promotion tail: a promoted draft cascaded under its run's lineage"
-                ),
-                Ok(CascadeOutcome::NotAllowed { produced_skill }) => tracing::info!(
-                    target: "escurel_runner",
-                    event_id = %trigger.event_id,
-                    produced_skill = %produced_skill,
-                    "cascade: the skill's `actions` do not include the produced skill; no follow-on"
-                ),
-                Ok(CascadeOutcome::DepthCapped { max_depth }) => tracing::info!(
-                    target: "escurel_runner",
-                    event_id = %trigger.event_id,
-                    max_depth,
-                    "cascade: the skill's `cascade.max_depth` is reached; no follow-on"
-                ),
-                Ok(CascadeOutcome::NotCrossSkill) => tracing::debug!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    "promotion tail: promoted page is not a cross-skill change; no follow-on"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "escurel_runner",
-                    draft_id = %promoted.draft_id,
-                    error = %e,
-                    "promotion tail: cascade emit failed (will not retry)"
-                ),
             }
+        }
+        if !ws_wake::wait_for_wake_or_shutdown(interval, &wake, &draining, &shutdown).await {
+            return;
         }
     }
 }
@@ -4713,6 +4750,7 @@ fn knows_run(state: &AppState, run_id: &str) -> bool {
 /// then: the runner that owns the run answers first, and a lone runner still
 /// says `not_live`. While another runner holds the claim lease on the run's
 /// trigger event (#818), the stranger keeps waiting: the holder answers.
+#[allow(clippy::too_many_arguments)]
 async fn control_tail_loop(
     state: AppState,
     gateway_url: String,
@@ -4720,6 +4758,8 @@ async fn control_tail_loop(
     tokens: Arc<escurel_runner_core::TokenSource>,
     interval: std::time::Duration,
     tail_max_age: std::time::Duration,
+    wake: Arc<Notify>,
+    shutdown: Arc<Notify>,
 ) {
     let Some(client) = connect_now(&gateway_url, &tokens).await else {
         tracing::error!(
@@ -4734,55 +4774,61 @@ async fn control_tail_loop(
 
     let grace = interval.saturating_mul(3).max(CONTROL_STRANGER_GRACE_FLOOR);
     let mut deferred: Vec<(Instant, escurel_types::Event)> = Vec::new();
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
-        if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if state.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            continue;
-        };
-        let now = Instant::now();
-        let (due, waiting): (Vec<_>, Vec<_>) = deferred.drain(..).partition(|(at, _)| *at <= now);
-        deferred = waiting;
-        for (_, event) in due {
-            if control_answered(&client, &event.event_id).await {
-                state
-                    .control_decisions
-                    .note(&event.event_id, "already_answered");
-                continue;
+        if let Some(client) = connect_now(&gateway_url, &tokens).await {
+            let now = Instant::now();
+            let (due, waiting): (Vec<_>, Vec<_>) =
+                deferred.drain(..).partition(|(at, _)| *at <= now);
+            deferred = waiting;
+            for (_, event) in due {
+                if control_answered(&client, &event.event_id).await {
+                    state
+                        .control_decisions
+                        .note(&event.event_id, "already_answered");
+                    continue;
+                }
+                // The runner holding the run's claim answers it (#818); look
+                // again later while it does. A run nobody holds falls through
+                // to this runner's `not_live`.
+                if let (Some(run_id), Some(gate)) =
+                    (run_scoped(&event.provenance["control"]), &state.gate)
+                    && let Some(holder) =
+                        escurel_runner_core::runtime::run_claim_holder(&client, run_id).await
+                    && Some(holder.as_str()) != gate.holder()
+                {
+                    state
+                        .control_decisions
+                        .note(&event.event_id, "left_to_holder");
+                    deferred.push((now + grace, event));
+                    continue;
+                }
+                answer_control(&state, &client, &tenant, &event).await;
             }
-            // The runner holding the run's claim answers it (#818); look
-            // again later while it does. A run nobody holds falls through
-            // to this runner's `not_live`.
-            if let (Some(run_id), Some(gate)) =
-                (run_scoped(&event.provenance["control"]), &state.gate)
-                && let Some(holder) =
-                    escurel_runner_core::runtime::run_claim_holder(&client, run_id).await
-                && Some(holder.as_str()) != gate.holder()
-            {
-                state
-                    .control_decisions
-                    .note(&event.event_id, "left_to_holder");
-                deferred.push((now + grace, event));
-                continue;
+            for event in tail.poll(&client).await {
+                let control = &event.provenance["control"];
+                if !control.is_object() {
+                    continue;
+                }
+                if let Some(run_id) = run_scoped(control)
+                    && !knows_run(&state, run_id)
+                {
+                    state.control_decisions.note(&event.event_id, "deferred");
+                    deferred.push((now + grace, event));
+                    continue;
+                }
+                answer_control(&state, &client, &tenant, &event).await;
             }
-            answer_control(&state, &client, &tenant, &event).await;
         }
-        for event in tail.poll(&client).await {
-            let control = &event.provenance["control"];
-            if !control.is_object() {
-                continue;
-            }
-            if let Some(run_id) = run_scoped(control)
-                && !knows_run(&state, run_id)
-            {
-                state.control_decisions.note(&event.event_id, "deferred");
-                deferred.push((now + grace, event));
-                continue;
-            }
-            answer_control(&state, &client, &tenant, &event).await;
+        let sleep_dur = deferred
+            .iter()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            .min()
+            .map_or(interval, |next_due| next_due.min(interval));
+        if !ws_wake::wait_for_wake_or_shutdown(sleep_dur, &wake, &state.draining, &shutdown).await {
+            return;
         }
     }
 }
@@ -5311,7 +5357,7 @@ async fn runtime_loop(
 /// admitting new triggers and the poller releases its queue handle (#158). On
 /// non-unix targets, only Ctrl-C.
 #[cfg(unix)]
-async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
+async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>, shutdown: Arc<Notify>) {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
@@ -5320,13 +5366,15 @@ async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
         _ = sigterm.recv() => {}
         _ = sigint.recv() => {}
     }
-    draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    draining.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.notify_waiters();
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>) {
+async fn wait_for_shutdown(draining: Arc<std::sync::atomic::AtomicBool>, shutdown: Arc<Notify>) {
     let _ = tokio::signal::ctrl_c().await;
-    draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    draining.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.notify_waiters();
 }
 
 #[cfg(test)]

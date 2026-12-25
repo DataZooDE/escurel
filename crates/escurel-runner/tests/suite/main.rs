@@ -84,6 +84,7 @@ mod token_file_rotation;
 mod trigger;
 mod usage_on_run_finished;
 mod workflow_end_to_end;
+mod ws_push_wake;
 
 /// A successful local Gemini turn has provider usage, as the real adapter requires.
 fn gemini_response(parts: serde_json::Value) -> axum::Json<serde_json::Value> {

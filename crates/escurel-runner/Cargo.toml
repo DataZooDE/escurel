@@ -30,16 +30,18 @@ escurel-runner-core = { path = "../escurel-runner-core" }
 escurel-runner-harness = { path = "../escurel-runner-harness" }
 escurel-types = { path = "../escurel-types", features = ["redact"] }
 # `buffered` inbox admission (#828): claims in flight together, answers in inbox order.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
 # Page frontmatter keeps the order it was written in, however this crate is built.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 ulid = "1"
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 escurel-runner-workflow = { path = "../escurel-runner-workflow" }
 escurel-test-support = { path = "../escurel-test-support" }
 escurel-embed = { path = "../escurel-embed" }

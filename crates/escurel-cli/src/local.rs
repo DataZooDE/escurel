@@ -225,7 +225,7 @@ pub struct RunnerUpArgs {
     /// Path to the `escurel-runner` binary.
     #[arg(long, env = "ESCUREL_RUNNER_BIN")]
     pub runner_bin: Option<PathBuf>,
-    /// Poll interval in seconds (default: 2).
+    /// Poll interval in seconds (default: 30).
     #[arg(long)]
     pub poll_interval_secs: Option<u64>,
     /// Seconds to wait for `/healthz` to return 200 OK.
@@ -1216,6 +1216,15 @@ fn listen_port(listen: &str) -> Option<u16> {
     listen.trim().rsplit_once(':')?.1.parse().ok()
 }
 
+const DEFAULT_SOLO_RUNNER_POLL_SECS: u64 = 30;
+
+fn resolve_solo_runner_poll_secs(cli_override: Option<u64>, config_override: Option<u64>) -> u64 {
+    cli_override
+        .or(config_override)
+        .unwrap_or(DEFAULT_SOLO_RUNNER_POLL_SECS)
+        .max(1)
+}
+
 async fn cmd_runner_up(
     args: RunnerUpArgs,
     cli_workspace: Option<&str>,
@@ -1331,11 +1340,8 @@ async fn cmd_runner_up(
             listen_port(pref).is_some_and(|port| port != 0 && listen_port(&listen) != Some(port))
         })
         .map(str::to_owned);
-    let poll_secs = args
-        .poll_interval_secs
-        .or(cfg.runner.poll_interval_secs)
-        .unwrap_or(2)
-        .max(1);
+    let poll_secs =
+        resolve_solo_runner_poll_secs(args.poll_interval_secs, cfg.runner.poll_interval_secs);
     let runner_id = format!("solo:{}", solo_runner_hostname());
     let gateway_url = format!("{}/w/{workspace}", server_info.url.trim_end_matches('/'));
     let runner_url = format!("http://{listen}");
@@ -4343,5 +4349,17 @@ gui/501/io.escurel.runner = {
             p,
             "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/jr/.local/bin:/Users/jr/.npm-global/bin:/Users/jr/.cargo/bin"
         );
+    }
+
+    #[test]
+    fn solo_runner_poll_interval_defaults_to_30s_and_honors_overrides() {
+        assert_eq!(resolve_solo_runner_poll_secs(None, None), 30);
+        assert_eq!(
+            format!("{}s", resolve_solo_runner_poll_secs(None, None)),
+            "30s"
+        );
+        assert_eq!(resolve_solo_runner_poll_secs(None, Some(12)), 12);
+        assert_eq!(resolve_solo_runner_poll_secs(Some(5), Some(12)), 5);
+        assert_eq!(resolve_solo_runner_poll_secs(Some(0), None), 1);
     }
 }
