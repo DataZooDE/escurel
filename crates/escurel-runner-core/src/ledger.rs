@@ -53,6 +53,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use duckdb::Connection;
 
@@ -292,6 +293,18 @@ pub struct RunRecord {
     pub reason: Option<String>,
 }
 
+/// Aggregate run counts grouped by [`RunStatus`], obtained in a single ledger query.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RunStatusCounts {
+    pub pending: u64,
+    pub processed: u64,
+    pub failed: u64,
+    pub dead_letter: u64,
+    pub cancelled: u64,
+    pub planned: u64,
+    pub total: u64,
+}
+
 /// The runner-local durable run ledger.
 ///
 /// Backed by a single SQLite file (its own — never the tenant store). The
@@ -304,6 +317,7 @@ pub struct Ledger {
     #[cfg_attr(not(unix), allow(dead_code))]
     parent: Option<std::path::PathBuf>,
     conn: Mutex<Connection>,
+    status_queries: AtomicU64,
 }
 
 impl Ledger {
@@ -347,6 +361,7 @@ impl Ledger {
         Ok(Self {
             parent: Some(parent.to_owned()),
             conn: Mutex::new(conn),
+            status_queries: AtomicU64::new(0),
         })
     }
 
@@ -359,6 +374,7 @@ impl Ledger {
         Ok(Self {
             parent: None,
             conn: Mutex::new(conn),
+            status_queries: AtomicU64::new(0),
         })
     }
 
@@ -1018,9 +1034,46 @@ impl Ledger {
         Ok(n as u64)
     }
 
+    /// Number of status-count queries executed against this ledger.
+    pub fn status_query_count(&self) -> u64 {
+        self.status_queries.load(Ordering::Relaxed)
+    }
+
+    /// Aggregate counts for every [`RunStatus`] plus `total` in a single
+    /// `GROUP BY status` ledger query.
+    pub fn count_all_statuses(&self) -> Result<RunStatusCounts, LedgerError> {
+        self.status_queries.fetch_add(1, Ordering::Relaxed);
+        let conn = self.conn.lock().expect("run ledger mutex");
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM runs GROUP BY status")?;
+        let mut counts = RunStatusCounts::default();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (status_str, raw_n) = row?;
+            let n = u64::try_from(raw_n).unwrap_or(0);
+            counts.total = counts.total.saturating_add(n);
+            match RunStatus::from_str(&status_str) {
+                Some(RunStatus::Pending) => counts.pending = counts.pending.saturating_add(n),
+                Some(RunStatus::Processed) => {
+                    counts.processed = counts.processed.saturating_add(n);
+                }
+                Some(RunStatus::Failed) => counts.failed = counts.failed.saturating_add(n),
+                Some(RunStatus::DeadLetter) => {
+                    counts.dead_letter = counts.dead_letter.saturating_add(n);
+                }
+                Some(RunStatus::Cancelled) => {
+                    counts.cancelled = counts.cancelled.saturating_add(n);
+                }
+                Some(RunStatus::Planned) => counts.planned = counts.planned.saturating_add(n),
+                None => {}
+            }
+        }
+        Ok(counts)
+    }
+
     /// Total run rows across all tenants (any status). The single-tenant
     /// runner uses this for its tenant-agnostic `/debug/ledger` surface.
     pub fn count_all_runs(&self) -> Result<u64, LedgerError> {
+        self.status_queries.fetch_add(1, Ordering::Relaxed);
         let conn = self.conn.lock().expect("run ledger mutex");
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?;
         Ok(n as u64)
@@ -1029,6 +1082,7 @@ impl Ledger {
     /// Run rows across all tenants in a given status. Pairs with
     /// [`Self::count_all_runs`] for the `/debug/ledger` surface.
     pub fn count_all_by_status(&self, status: RunStatus) -> Result<u64, LedgerError> {
+        self.status_queries.fetch_add(1, Ordering::Relaxed);
         let conn = self.conn.lock().expect("run ledger mutex");
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM runs WHERE status = $1",
@@ -2046,5 +2100,50 @@ mod tests {
         assert_eq!(rec.instance_page_id, Some("inst-9".to_owned()));
         assert_eq!(rec.status, RunStatus::Pending);
         assert_eq!(rec.root_event_id, "C");
+    }
+
+    #[test]
+    fn count_all_statuses_returns_all_buckets_in_one_query() {
+        let ledger = Ledger::open_in_memory().expect("open");
+        let mk = |id: &str| match ledger.begin_run(&trigger(id)).expect("begin") {
+            LedgerDecision::Created(r) => r,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let _pending = mk("S-PEND");
+        let proc1 = mk("S-PROC-1");
+        let proc2 = mk("S-PROC-2");
+        let fail = mk("S-FAIL");
+        let dlq = mk("S-DLQ");
+        let canc = mk("S-CANC");
+        let plan = mk("S-PLAN");
+        ledger.complete(&proc1, RunStatus::Processed, None).unwrap();
+        ledger.complete(&proc2, RunStatus::Processed, None).unwrap();
+        ledger.mark(&fail, RunStatus::Failed).unwrap();
+        ledger
+            .dead_letter(&dlq, DeadLetterReason::Permanent)
+            .unwrap();
+        ledger.complete(&canc, RunStatus::Cancelled, None).unwrap();
+        ledger.complete(&plan, RunStatus::Planned, None).unwrap();
+
+        let before = ledger.status_query_count();
+        let counts = ledger.count_all_statuses().expect("count_all_statuses");
+        let queries_used = ledger.status_query_count() - before;
+
+        assert_eq!(
+            queries_used, 1,
+            "count_all_statuses must use a single GROUP BY query"
+        );
+        assert_eq!(
+            counts,
+            RunStatusCounts {
+                pending: 1,
+                processed: 2,
+                failed: 1,
+                dead_letter: 1,
+                cancelled: 1,
+                planned: 1,
+                total: 7,
+            }
+        );
     }
 }

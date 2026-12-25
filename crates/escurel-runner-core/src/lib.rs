@@ -51,6 +51,7 @@ pub use dispatch::{DispatchConsumer, DispatchQueue, EnqueueOutcome};
 pub use escurel_runner_workflow::OperationStatus;
 pub use ledger::{
     DeadLetterReason, Ledger, LedgerDecision, LedgerError, RunId, RunRecord, RunStatus,
+    RunStatusCounts,
 };
 pub use live_runs::{
     Cancel, DEFAULT_CANCEL_GRACE, InjectInbox, InjectSender, InjectSession, Injection, RunRegistry,

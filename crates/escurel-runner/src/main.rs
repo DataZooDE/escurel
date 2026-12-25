@@ -116,6 +116,9 @@ struct AppState {
     /// Set once shutdown begins: the ingress paths stop admitting new triggers
     /// while in-flight runs drain.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes `status_loop` immediately when runner state (live runs, ledger
+    /// counts, pause/throttle state, credential role, or drain) changes.
+    status_notify: Arc<Notify>,
     /// The runner's own tenant (async-ops Phase 1, `/trigger` binding). This
     /// runner process is single-tenant by deployment (one runner per customer
     /// stack), so the authoritative tenant of an inbound webhook is THIS, never
@@ -274,6 +277,7 @@ async fn serve() -> anyhow::Result<()> {
     // and `poll_loop` drops its queue handle without waiting for a 30s fallback sleep.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown = Arc::new(Notify::new());
+    let status_notify = Arc::new(Notify::new());
     let wakes = ws_wake::WakeSignals::new();
     // Which built-in role the runner credential holds (`admin` | `runner`), once the boot
     // preflight has asked the gateway; reported on the status record.
@@ -371,6 +375,7 @@ async fn serve() -> anyhow::Result<()> {
             config.gateway_url.clone(),
             Arc::clone(source),
             Arc::clone(&credential_role),
+            Arc::clone(&status_notify),
         ));
         tokio::spawn(lease_renewal_loop(
             config.gateway_url.clone(),
@@ -467,6 +472,7 @@ async fn serve() -> anyhow::Result<()> {
                     runs.clone(),
                     gate.clone(),
                     Arc::new(Notify::new()),
+                    Arc::clone(&status_notify),
                 )));
             }
             tokio::spawn(dispatch_loop(
@@ -481,6 +487,7 @@ async fn serve() -> anyhow::Result<()> {
                 runs.clone(),
                 gate.clone(),
                 Arc::clone(&drained),
+                Arc::clone(&status_notify),
             ));
         }
         _ => {
@@ -550,6 +557,7 @@ async fn serve() -> anyhow::Result<()> {
                 config.admit_concurrency,
                 Arc::clone(&wakes.inbox),
                 Arc::clone(&shutdown),
+                Arc::clone(&status_notify),
             ));
         }
         _ => {
@@ -623,6 +631,7 @@ async fn serve() -> anyhow::Result<()> {
         tokens: tokens.clone(),
         last_poll_ms: Arc::clone(&last_poll_ms),
         draining: Arc::clone(&draining),
+        status_notify: Arc::clone(&status_notify),
         tenant: config.tenant.clone().map(Arc::from),
         lineage_trust_subject: tokens.as_ref().and_then(|t| t.subject()).map(Arc::from),
         gate: gate.clone(),
@@ -654,6 +663,7 @@ async fn serve() -> anyhow::Result<()> {
                 harness_allow: config.harness_allow.clone(),
             },
             config.status_interval,
+            Arc::clone(&shutdown),
         ));
     }
     if let (Some(source), Some(gate)) = (tokens.clone(), gate.as_ref()) {
@@ -941,6 +951,7 @@ async fn trigger(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
                     trigger,
                     "webhook",
                 );
+                state.status_notify.notify_one();
             }
             // Noted only once any enqueue is on the ledger, so a reader that
             // sees the outcome also sees the run it did (or did not) start.
@@ -969,6 +980,7 @@ async fn trigger(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         trigger,
         "webhook",
     );
+    state.status_notify.notify_one();
     StatusCode::ACCEPTED
 }
 
@@ -1789,14 +1801,17 @@ async fn enqueue_requeued(state: &AppState, tenant: &str, event_id: &str) -> Req
                     .expect("inflight slots mutex")
                     .remove(event_id);
                 park("queue full");
+                state.status_notify.notify_one();
                 return Requeued::Parked;
             }
         }
         _ => {
             park("over quota");
+            state.status_notify.notify_one();
             return Requeued::Parked;
         }
     }
+    state.status_notify.notify_one();
     tracing::info!(
         target: "escurel_runner",
         tenant = %tenant,
@@ -1869,38 +1884,19 @@ async fn debug_seen(State(state): State<AppState>) -> impl IntoResponse {
 /// gateway-facing contract. The single-tenant runner reports tenant-agnostic
 /// totals (`terminal` = all rows that are not `pending`).
 async fn debug_ledger(State(state): State<AppState>) -> impl IntoResponse {
-    let total = state.ledger.count_all_runs().unwrap_or(0);
-    let terminal = total.saturating_sub(
-        state
-            .ledger
-            .count_all_by_status(RunStatus::Pending)
-            .unwrap_or(0),
-    );
+    let counts = state.ledger.count_all_statuses().unwrap_or_default();
+    let total = counts.total;
+    let terminal = total.saturating_sub(counts.pending);
     // `succeeded` = runs recorded `processed` (the confirmed-effect terminal
     // status #155 records). The #155 integration test reads this to assert a
     // run converged to success after the transient failure cleared.
-    let succeeded = state
-        .ledger
-        .count_all_by_status(RunStatus::Processed)
-        .unwrap_or(0);
-    let failed = state
-        .ledger
-        .count_all_by_status(RunStatus::Failed)
-        .unwrap_or(0);
+    let succeeded = counts.processed;
+    let failed = counts.failed;
     // `dead_letter` = runs blocked by a loop control (#157). The no-mock
     // integration test reads this to assert the cascade was stopped.
-    let dead_letter = state
-        .ledger
-        .count_all_by_status(RunStatus::DeadLetter)
-        .unwrap_or(0);
-    let cancelled = state
-        .ledger
-        .count_all_by_status(RunStatus::Cancelled)
-        .unwrap_or(0);
-    let planned = state
-        .ledger
-        .count_all_by_status(RunStatus::Planned)
-        .unwrap_or(0);
+    let dead_letter = counts.dead_letter;
+    let cancelled = counts.cancelled;
+    let planned = counts.planned;
     axum::Json(serde_json::json!({
         "total": total,
         "terminal": terminal,
@@ -1949,6 +1945,7 @@ async fn debug_cancel(
     };
     match run_id {
         Some(run_id) if state.runs.cancel(&run_id, reason) => {
+            state.status_notify.notify_one();
             tracing::info!(target: "escurel_runner", run_id = %run_id, reason = ?reason, "run cancel requested");
             (
                 StatusCode::OK,
@@ -2645,6 +2642,7 @@ async fn dispatch_loop(
     runs: escurel_runner_core::RunRegistry,
     gate: Option<Arc<RuntimeGate>>,
     drained: Arc<Notify>,
+    status_notify: Arc<Notify>,
 ) {
     // A PROBE, not the client this loop will use.
     //
@@ -2766,7 +2764,15 @@ async fn dispatch_loop(
         // from it and authorises `report_progress` by it, so it is a claim the
         // runner signs, never a header the harness could set.
         // Cancellable from here to the terminal (workbench backend P2-3a).
+        struct NotifyOnDrop(Arc<Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _notify_end = NotifyOnDrop(Arc::clone(&status_notify));
         let cancel = runs.register(run_id.as_str(), config.cancel_grace);
+        status_notify.notify_one();
         let run_claims = escurel_runner_core::RunClaims {
             run_id: run_id.0.clone(),
             root_event_id: trigger.lineage.root_event_id.clone(),
@@ -3019,6 +3025,7 @@ async fn dispatch_loop(
         let _run_permits = governor
             .acquire_run(profile.map(|p| (p.id.as_str(), p.max_concurrent)))
             .await;
+        status_notify.notify_one();
         // The run's lifecycle as `escurel:run` events (workbench backend
         // P1): a projection of the ledger for the humans watching the run,
         // best-effort — a refusal is logged and counted, never acted on.
@@ -4045,6 +4052,7 @@ async fn poll_loop(
     admit_concurrency: usize,
     wake: Arc<Notify>,
     shutdown: Arc<Notify>,
+    status_notify: Arc<Notify>,
 ) {
     // A boot probe only — the per-tick client is built inside the loop.
     // A hoisted one carries a 30-minute minted bearer for the life of the
@@ -4105,6 +4113,7 @@ async fn poll_loop(
                         }
                         None => vec![true; resp.events.len()],
                     };
+                    let mut gated_any = false;
                     for (event, take) in resp.events.iter().zip(admitted) {
                         if !take {
                             continue;
@@ -4121,6 +4130,10 @@ async fn poll_loop(
                             &ledger, &queue, &limits, &governor, &metrics, &inflight, trigger,
                             "poll",
                         );
+                        gated_any = true;
+                    }
+                    if gated_any {
+                        status_notify.notify_one();
                     }
                 }
                 Err(e) => tracing::warn!(
@@ -4609,6 +4622,7 @@ async fn act_on_control(
                 return ControlOutcome::refused("cancel names a run_id");
             };
             if state.runs.cancel(&run_id, text("reason").as_deref()) {
+                state.status_notify.notify_one();
                 return ControlOutcome::done("cancelled");
             }
             ControlOutcome::not_live(state, &run_id)
@@ -4678,10 +4692,12 @@ async fn act_on_control(
         }
         "pause" => {
             state.governor.pause(tenant);
+            state.status_notify.notify_one();
             ControlOutcome::done("paused")
         }
         "resume" => {
             state.governor.resume(tenant);
+            state.status_notify.notify_one();
             ControlOutcome::done("resumed")
         }
         "requeue" => {
@@ -4935,7 +4951,7 @@ fn status_snapshot(
     who: &StatusIdentity,
     started: Instant,
 ) -> (serde_json::Value, serde_json::Value) {
-    let count = |s: RunStatus| state.ledger.count_all_by_status(s).unwrap_or(0);
+    let counts = state.ledger.count_all_statuses().unwrap_or_default();
     let mut live: Vec<serde_json::Value> = state
         .runs
         .live()
@@ -4964,13 +4980,13 @@ fn status_snapshot(
         "live_runs": live,
         "paused_tenants": state.governor.paused_tenants(),
         "runs": {
-            "pending": count(RunStatus::Pending),
-            "processed": count(RunStatus::Processed),
-            "failed": count(RunStatus::Failed),
-            "dead_letter": count(RunStatus::DeadLetter),
-            "cancelled": count(RunStatus::Cancelled),
-            "planned": count(RunStatus::Planned),
-            "total": state.ledger.count_all_runs().unwrap_or(0),
+            "pending": counts.pending,
+            "processed": counts.processed,
+            "failed": counts.failed,
+            "dead_letter": counts.dead_letter,
+            "cancelled": counts.cancelled,
+            "planned": counts.planned,
+            "total": counts.total,
         },
         "throttled": {
             "runs_per_min": state.governor.throttled(escurel_runner_core::ThrottleReason::RunsPerMin),
@@ -5001,18 +5017,18 @@ fn status_snapshot(
 /// The status reporter (workbench backend P2-4). Writes this runner's
 /// health as ONE overwritten record, `runner-status:<runner_id>`, through the
 /// gateway's `report_runner_status` tool: `started` once, `changed` as soon
-/// as the stable part of the snapshot differs (checked every 250 ms),
-/// `heartbeat` every `interval` while nothing does, `stopping` on drain. The
-/// state is the record's title and travels in its body with the interval, so
-/// the table does not grow and a reader needs only the label's newest row
-/// (`list_events { label_skill, newest_first: true, limit: 1 }`).
+/// as a state transition notifies `state.status_notify` and the stable part
+/// of the snapshot differs, `heartbeat` every `interval` while idle,
+/// `stopping` on drain. Sleeps silently between heartbeats so an idle runner
+/// executes zero DuckDB queries.
 ///
 /// A gateway that does not know the tool (an image older than it) answers
 /// JSON-RPC `-32601`; the runner then logs it once and, for the rest of its
 /// life, files the same status as `escurel:runner-status` system events
 /// through `capture_event` (the gateway keeps a tenant's newest 50). Either
 /// way a successful write is what readiness means. Best-effort: a refused
-/// write is the next tick's problem.
+/// write is retried after a bounded delay.
+#[allow(clippy::too_many_arguments)]
 async fn status_loop(
     state: AppState,
     gateway_url: String,
@@ -5020,8 +5036,9 @@ async fn status_loop(
     tokens: Arc<escurel_runner_core::TokenSource>,
     who: StatusIdentity,
     interval: std::time::Duration,
+    shutdown: Arc<Notify>,
 ) {
-    const CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
     let started = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut last_change_at = started_at.clone();
@@ -5029,111 +5046,153 @@ async fn status_loop(
     let mut record_supported = true;
     let mut last_stable: Option<serde_json::Value> = None;
     let mut last_sent = Instant::now();
-    let mut ticker = tokio::time::interval(CHECK.min(interval));
+    let mut last_write_failed = false;
+
     loop {
-        ticker.tick().await;
-        let draining = state.draining.load(std::sync::atomic::Ordering::Relaxed);
+        // Register the wake future BEFORE reading `status_snapshot()` so a
+        // transition occurring concurrently with the snapshot or HTTP write
+        // is never missed.
+        let notified = state.status_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let draining = state.draining.load(std::sync::atomic::Ordering::Acquire);
         let (stable, body) = status_snapshot(&state, &tenant, &who, started);
         let title = if draining {
-            "stopping"
+            Some("stopping")
         } else if last_stable.is_none() {
-            "started"
+            Some("started")
         } else if last_stable.as_ref() != Some(&stable) {
-            "changed"
+            Some("changed")
         } else if last_sent.elapsed() >= interval {
-            "heartbeat"
+            Some("heartbeat")
         } else {
-            continue;
+            None
         };
-        let Some(client) = connect_now(&gateway_url, &tokens).await else {
-            state
-                .control_plane_write
-                .store(4, std::sync::atomic::Ordering::Relaxed);
-            continue;
-        };
-        if title != "heartbeat" {
-            last_change_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        }
-        let mut written = if record_supported {
-            client
-                .report_runner_status(escurel_client::ReportRunnerStatusRequest {
-                    runner_id: who.runner_id.clone(),
-                    state: title.to_owned(),
-                    status_interval_s: interval.as_secs().max(1),
-                    started_at: started_at.clone(),
-                    last_change_at: last_change_at.clone(),
-                    body: body.to_string(),
-                })
-                .await
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        if matches!(
-            &written,
-            Err(escurel_client::Error::JsonRpc { code: -32601, .. })
-        ) {
-            tracing::warn!(
-                target: "escurel_runner",
-                "runner-status: the gateway has no `report_runner_status` (an older image); \
-                 falling back to heartbeat events for the rest of this run"
-            );
-            record_supported = false;
-        }
-        if !record_supported {
-            written = client
-                .capture_event(escurel_client::CaptureEventRequest {
-                    source: "escurel-runner".to_owned(),
-                    mime: "application/json".to_owned(),
-                    label_skill: "escurel:runner-status".to_owned(),
-                    title: title.to_owned(),
-                    body: body.to_string(),
-                    provenance: json!({ "runner_status": { "runner_id": who.runner_id, "tenant": tenant } }),
-                    kind: "system".to_owned(),
-                    ..Default::default()
-                })
-                .await
-                .map(|_| ());
-        }
-        match written {
-            Ok(_) => {
-                *state
-                    .control_plane_written_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+        if let Some(title) = title {
+            let Some(client) = connect_now(&gateway_url, &tokens).await else {
                 state
                     .control_plane_write
-                    .store(2, std::sync::atomic::Ordering::Relaxed);
-                last_stable = Some(stable);
-                last_sent = Instant::now();
+                    .store(4, std::sync::atomic::Ordering::Relaxed);
+                last_write_failed = true;
+                if draining {
+                    return;
+                }
+                let retry_wait = RETRY_DELAY
+                    .min(interval)
+                    .max(std::time::Duration::from_millis(50));
+                tokio::select! {
+                    _ = ws_wake::wait_shutdown(&state.draining, &shutdown) => {}
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(retry_wait) => {}
+                }
+                continue;
+            };
+            if title != "heartbeat" {
+                last_change_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             }
-            Err(e) => {
-                let refused = matches!(
-                    &e,
-                    escurel_client::Error::Refused(_)
-                        | escurel_client::Error::JsonRpc {
-                            code: -32602 | -32001,
-                            ..
-                        }
-                        | escurel_client::Error::Http {
-                            status: 401 | 403,
-                            ..
-                        }
-                );
-                state.control_plane_write.store(
-                    if refused { 3 } else { 4 },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            let mut written = if record_supported {
+                client
+                    .report_runner_status(escurel_client::ReportRunnerStatusRequest {
+                        runner_id: who.runner_id.clone(),
+                        state: title.to_owned(),
+                        status_interval_s: interval.as_secs().max(1),
+                        started_at: started_at.clone(),
+                        last_change_at: last_change_at.clone(),
+                        body: body.to_string(),
+                    })
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if matches!(
+                &written,
+                Err(escurel_client::Error::JsonRpc { code: -32601, .. })
+            ) {
                 tracing::warn!(
                     target: "escurel_runner",
-                    error = %e,
-                    title,
-                    "runner-status: system-event write failed (readiness degraded; will retry)"
+                    "runner-status: the gateway has no `report_runner_status` (an older image); \
+                     falling back to heartbeat events for the rest of this run"
                 );
+                record_supported = false;
+            }
+            if !record_supported {
+                written = client
+                    .capture_event(escurel_client::CaptureEventRequest {
+                        source: "escurel-runner".to_owned(),
+                        mime: "application/json".to_owned(),
+                        label_skill: "escurel:runner-status".to_owned(),
+                        title: title.to_owned(),
+                        body: body.to_string(),
+                        provenance: json!({ "runner_status": { "runner_id": who.runner_id, "tenant": tenant } }),
+                        kind: "system".to_owned(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| ());
+            }
+            match written {
+                Ok(_) => {
+                    *state
+                        .control_plane_written_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    state
+                        .control_plane_write
+                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                    last_stable = Some(stable);
+                    last_sent = Instant::now();
+                    last_write_failed = false;
+                }
+                Err(e) => {
+                    let refused = matches!(
+                        &e,
+                        escurel_client::Error::Refused(_)
+                            | escurel_client::Error::JsonRpc {
+                                code: -32602 | -32001,
+                                ..
+                            }
+                            | escurel_client::Error::Http {
+                                status: 401 | 403,
+                                ..
+                            }
+                    );
+                    state.control_plane_write.store(
+                        if refused { 3 } else { 4 },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    last_write_failed = true;
+                    tracing::warn!(
+                        target: "escurel_runner",
+                        error = %e,
+                        title,
+                        "runner-status: system-event write failed (readiness degraded; will retry)"
+                    );
+                }
+            }
+            if draining {
+                return;
             }
         }
-        if draining {
-            return;
+
+        if state.draining.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+
+        let wait_dur = if last_write_failed {
+            RETRY_DELAY
+                .min(interval)
+                .max(std::time::Duration::from_millis(50))
+        } else {
+            interval.saturating_sub(last_sent.elapsed())
+        };
+        tokio::select! {
+            _ = ws_wake::wait_shutdown(&state.draining, &shutdown) => {}
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(wait_dur) => {}
         }
     }
 }
@@ -5215,6 +5274,7 @@ async fn claim_preflight(
     gateway_url: String,
     tokens: Arc<escurel_runner_core::TokenSource>,
     role: Arc<std::sync::OnceLock<&'static str>>,
+    status_notify: Arc<Notify>,
 ) {
     let Some(client) = connect_now(&gateway_url, &tokens).await else {
         return;
@@ -5222,9 +5282,11 @@ async fn claim_preflight(
     match client.whoami().await {
         Ok(me) if me.is_admin => {
             let _ = role.set("admin");
+            status_notify.notify_one();
         }
         Ok(me) if me.service.as_deref() == Some("runner") => {
             let _ = role.set("runner");
+            status_notify.notify_one();
         }
         Ok(me) => tracing::error!(
             target: "escurel_runner",
@@ -5816,5 +5878,157 @@ mod tests {
             "an un-queueable trigger must be reset to retriable `failed` so \
              the poller re-drives it; left `pending` it is wedged for ever"
         );
+    }
+
+    #[tokio::test]
+    async fn status_loop_executes_zero_idle_ledger_queries_and_wakes_immediately_on_change() {
+        use axum::extract::State as AxumState;
+
+        #[derive(Clone)]
+        struct MockStatusGw {
+            reports: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+            notify: Arc<Notify>,
+        }
+
+        async fn mcp_handler(
+            AxumState(gw): AxumState<MockStatusGw>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let id = body.get("id").cloned().unwrap_or(json!(1));
+            let tool = body["params"]["name"].as_str().unwrap_or("");
+            if tool == "report_runner_status" {
+                let args = &body["params"]["arguments"];
+                let state = args["state"].as_str().unwrap_or("").to_owned();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(args["body"].as_str().unwrap_or("{}"))
+                        .unwrap_or(json!({}));
+                gw.reports.lock().unwrap().push((state, parsed));
+                gw.notify.notify_waiters();
+            }
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "{\"ok\":true}" }],
+                    "structuredContent": { "ok": true }
+                }
+            }))
+        }
+
+        let gw = MockStatusGw {
+            reports: Arc::new(std::sync::Mutex::new(Vec::new())),
+            notify: Arc::new(Notify::new()),
+        };
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(gw.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (ledger, queue, limits, governor, metrics, inflight, _consumer) = gate_deps();
+        let ledger = Arc::new(ledger);
+        let metrics = Arc::new(metrics);
+        let status_notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+        let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = AppState {
+            control_plane_write: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+            control_plane_written_at: Arc::new(std::sync::Mutex::new(None)),
+            control_plane_max_age: Duration::from_secs(65),
+            webhook_secret: None,
+            queue,
+            ledger: Arc::clone(&ledger),
+            limits,
+            governor: governor.clone(),
+            metrics,
+            inflight,
+            runs: escurel_runner_core::RunRegistry::new(),
+            gateway_url: format!("http://{addr}"),
+            tokens: None,
+            last_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            draining: Arc::clone(&draining),
+            status_notify: Arc::clone(&status_notify),
+            tenant: Some(Arc::from("acme")),
+            lineage_trust_subject: None,
+            gate: None,
+            control_decisions: ControlDecisions::default(),
+            credential_role: Arc::default(),
+        };
+        let tokens = Arc::new(escurel_runner_core::TokenSource::Static(
+            "unit-test-token".to_owned(),
+        ));
+        let who = StatusIdentity {
+            runner_id: "runner-idle-test".to_owned(),
+            version: "1.0.0".to_owned(),
+            harness: "echo".to_owned(),
+            harness_allow: vec!["echo".to_owned()],
+        };
+
+        let loop_task = tokio::spawn(status_loop(
+            state.clone(),
+            format!("http://{addr}"),
+            "acme".to_owned(),
+            tokens,
+            who,
+            Duration::from_secs(30),
+            Arc::clone(&shutdown),
+        ));
+
+        // Wait for initial `started` report.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !gw.reports.lock().unwrap().is_empty() {
+                    break;
+                }
+                gw.notify.notified().await;
+            }
+        })
+        .await
+        .expect("initial status publish timed out");
+        assert_eq!(gw.reports.lock().unwrap()[0].0, "started");
+
+        // Let the loop settle and verify ZERO ledger status queries occur over 2s idle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queries_after_boot = ledger.status_query_count();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let queries_after_idle = ledger.status_query_count();
+        assert_eq!(
+            queries_after_idle - queries_after_boot,
+            0,
+            "idle status_loop must execute 0 ledger queries over 2s window"
+        );
+
+        // A real state transition must wake status_loop immediately (< 500ms) and publish `changed`.
+        let t0 = Instant::now();
+        governor.pause("acme");
+        status_notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if gw
+                    .reports
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(st, body)| st == "changed" && body["paused_tenants"] == json!(["acme"]))
+                {
+                    break;
+                }
+                gw.notify.notified().await;
+            }
+        })
+        .await
+        .expect("status_loop did not publish `changed` within 500ms of state transition");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Draining must wake status_loop immediately (< 500ms) via shutdown, publish `stopping`, and exit.
+        draining.store(true, std::sync::atomic::Ordering::Release);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), loop_task)
+            .await
+            .expect("status_loop did not exit promptly on draining")
+            .unwrap();
+        assert_eq!(gw.reports.lock().unwrap().last().unwrap().0, "stopping");
+        server.abort();
     }
 }
