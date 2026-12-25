@@ -6,6 +6,7 @@
 //! `poll_loop`, `promotion_tail_loop`, and `control_tail_loop` immediately on
 //! incoming frames.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STABLE_SESSION_THRESHOLD: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
@@ -288,14 +290,23 @@ async fn run_one_ws_session(
 
     let (stream, _resp) = tokio::select! {
         _ = wait_shutdown(draining, shutdown) => return None,
-        res = tokio_tungstenite::connect_async(request) => match res {
-            Ok(pair) => pair,
-            Err(e) => {
+        res = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)) => match res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
                 tracing::warn!(
                     target: "escurel_runner",
                     ws_url = %ws_url,
                     error = %e,
                     "ws wake connect failed; will retry"
+                );
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "escurel_runner",
+                    ws_url = %ws_url,
+                    timeout_ms = CONNECT_TIMEOUT.as_millis() as u64,
+                    "ws wake connect timed out; will retry"
                 );
                 return None;
             }
@@ -343,7 +354,12 @@ async fn run_one_ws_session(
         match next {
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<Value>(&text) {
                 Ok(frame) => {
-                    handle_json_frame(&frame, ws_url, sub_id, wakes, &mut acked_at);
+                    if handle_json_frame(&frame, ws_url, sub_id, wakes, &mut acked_at).is_break() {
+                        let _ =
+                            tokio::time::timeout(CLOSE_TIMEOUT, writer.send(Message::Close(None)))
+                                .await;
+                        break;
+                    }
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -354,8 +370,12 @@ async fn run_one_ws_session(
                 }
             },
             Some(Ok(Message::Binary(bytes))) => {
-                if let Ok(frame) = serde_json::from_slice::<Value>(&bytes) {
-                    handle_json_frame(&frame, ws_url, sub_id, wakes, &mut acked_at);
+                if let Ok(frame) = serde_json::from_slice::<Value>(&bytes)
+                    && handle_json_frame(&frame, ws_url, sub_id, wakes, &mut acked_at).is_break()
+                {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.send(Message::Close(None)))
+                        .await;
+                    break;
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
@@ -397,7 +417,7 @@ fn handle_json_frame(
     sub_id: &str,
     wakes: &WakeSignals,
     acked_at: &mut Option<Instant>,
-) {
+) -> ControlFlow<()> {
     match frame.get("type").and_then(Value::as_str) {
         Some("event_subscribe_ack") => {
             *acked_at = Some(Instant::now());
@@ -420,17 +440,30 @@ fn handle_json_frame(
         Some("error") => {
             let code = frame.get("code").and_then(Value::as_str).unwrap_or("");
             let message = frame.get("message").and_then(Value::as_str).unwrap_or("");
+            let should_reconnect = acked_at.is_none()
+                || matches!(
+                    code,
+                    "invalid_subscription" | "forbidden" | "invalid_hello" | "protocol_error"
+                );
             tracing::warn!(
                 target: "escurel_runner",
                 ws_url = %ws_url,
                 code,
                 message,
+                reconnecting = should_reconnect,
                 "ws wake received server error frame"
             );
+            if should_reconnect {
+                // Force exponential backoff rather than treating a fatally rejected
+                // session as stable.
+                *acked_at = None;
+                return ControlFlow::Break(());
+            }
         }
         _ => {}
     }
     wakes.dispatch(classify_ws_frame(frame));
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -779,5 +812,175 @@ mod tests {
             "shutdown during backoff took too long: {:?}",
             stop_at.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn ws_wake_loop_reconnects_after_server_error_frame_without_close() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct MockState {
+            connects: Arc<AtomicUsize>,
+        }
+
+        async fn ws_handler(
+            State(st): State<MockState>,
+            ws: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            ws.on_upgrade(move |mut socket: WebSocket| async move {
+                let n = st.connects.fetch_add(1, Ordering::SeqCst) + 1;
+                let _hello = socket.next().await;
+                let sub = match socket.next().await {
+                    Some(Ok(AxumMessage::Text(t))) => serde_json::from_str::<Value>(&t).unwrap(),
+                    other => panic!("expected event_subscribe frame, got {other:?}"),
+                };
+                let sub_id = sub["subscription_id"].clone();
+
+                if n == 1 {
+                    // Server rejects event_subscribe with an error frame and intentionally
+                    // keeps the socket open (matching escurel-server/src/ws.rs behavior).
+                    socket
+                        .send(AxumMessage::Text(
+                            json!({
+                                "type": "error",
+                                "code": "forbidden",
+                                "subscription_id": sub_id,
+                                "message": "subscription refused",
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    // Keep reading until the client drops/closes the socket.
+                    while let Some(Ok(msg)) = socket.next().await {
+                        if matches!(msg, AxumMessage::Close(_)) {
+                            break;
+                        }
+                    }
+                    return;
+                }
+
+                socket
+                    .send(AxumMessage::Text(
+                        json!({
+                            "type": "event_subscribe_ack",
+                            "subscription_id": sub_id,
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(msg)) = socket.next().await {
+                    if matches!(msg, AxumMessage::Close(_)) {
+                        break;
+                    }
+                }
+            })
+        }
+
+        let state = MockState {
+            connects: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route("/w/personal/ws", get(ws_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wakes = WakeSignals::new();
+        let draining = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        let tokens = Arc::new(escurel_runner_core::TokenSource::Static(
+            "unit-test-token".to_owned(),
+        ));
+
+        let started = Instant::now();
+        let task = tokio::spawn(ws_wake_loop(
+            format!("http://{addr}/w/personal"),
+            tokens,
+            wakes.clone(),
+            Arc::clone(&draining),
+            Arc::clone(&shutdown),
+        ));
+
+        // Must detect the server error frame, break out of the open unsubscribed socket,
+        // back off, reconnect (#2), and wake all 3 loops on event_subscribe_ack.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            wakes.inbox.notified().await;
+            wakes.review.notified().await;
+            wakes.control.notified().await;
+        })
+        .await
+        .expect("ws_wake_loop must reconnect and re-subscribe after server error frame");
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "reconnect after server error must back off, elapsed={:?}",
+            started.elapsed()
+        );
+
+        draining.store(true, Ordering::Release);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("ws_wake_loop must exit promptly")
+            .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn handle_json_frame_breaks_on_pre_ack_or_fatal_server_error() {
+        let wakes = WakeSignals::new();
+
+        // Any error before subscribe ack forces reconnect.
+        let mut acked = None;
+        let flow = handle_json_frame(
+            &json!({"type": "error", "code": "temporary", "message": "try again"}),
+            "ws://127.0.0.1/ws",
+            "sub-1",
+            &wakes,
+            &mut acked,
+        );
+        assert!(flow.is_break());
+        assert!(acked.is_none());
+
+        // Fatal codes force reconnect even after subscribe ack and clear acked_at.
+        for code in [
+            "invalid_subscription",
+            "forbidden",
+            "invalid_hello",
+            "protocol_error",
+        ] {
+            let mut acked = Some(Instant::now());
+            let flow = handle_json_frame(
+                &json!({"type": "error", "code": code, "message": "fatal"}),
+                "ws://127.0.0.1/ws",
+                "sub-1",
+                &wakes,
+                &mut acked,
+            );
+            assert!(flow.is_break(), "expected Break for fatal code `{code}`");
+            assert!(acked.is_none(), "expected acked_at cleared for `{code}`");
+        }
+
+        // Non-fatal error after subscribe ack keeps the live subscription open.
+        let mut acked = Some(Instant::now());
+        let flow = handle_json_frame(
+            &json!({"type": "error", "code": "replay_failed", "message": "transient"}),
+            "ws://127.0.0.1/ws",
+            "sub-1",
+            &wakes,
+            &mut acked,
+        );
+        assert!(flow.is_continue());
+        assert!(acked.is_some());
     }
 }
