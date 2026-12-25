@@ -1075,4 +1075,92 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     await page.evaluate(() => (window as any).__releaseDraftProbe());
     await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
   });
+
+  it('does not let a stale subscribe_push_cmd response clobber an earlier live push-state event', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (cmd === 'subscribe_push_cmd') {
+          const ws = args?.workspace ?? 'personal';
+          // Simulate fast localhost WS connect emitting connected:true BEFORE the IPC reply { connected: false } settles.
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              w.__emitTauriEvent('escurel://push-state', { connected: true, workspace: ws });
+            }, 10);
+            setTimeout(() => {
+              resolve({ subscribed: true, connected: false, workspace: ws });
+            }, 60);
+          });
+        }
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: [] } };
+          if (name === 'list_inbox') return { structuredContent: { events: [], has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+          if (name === 'list_events') return { structuredContent: { events: [], has_more: false } };
+          if (name === 'list_runtimes') return { structuredContent: { runtimes: [{ runner_id: 'solo:1', status: 'online', harnesses: [{ name: 'claude', available: true }] }] } };
+        }
+        return undefined;
+      }`,
+    });
+
+    // Wait well past the 60ms delayed `{ connected: false }` IPC resolution.
+    await page.waitForTimeout(250);
+
+    const intervals = await page.evaluate(() =>
+      Array.from((window as any).__activeIntervals.values()),
+    );
+    expect(intervals).toContain(60_000);
+    expect(intervals).not.toContain(10_000);
+    expect(intervals).not.toContain(2500);
+
+    // Mounted Runs panel must also receive pushActive=true.
+    await nav('runs');
+    await page.waitForSelector('#runs-mount escurel-runs-panel');
+    await page.waitForTimeout(100);
+    expect(
+      await page.evaluate(
+        () => (document.querySelector('#runs-mount escurel-runs-panel') as any)?.pushActive,
+      ),
+    ).toBe(true);
+  });
+
+  it('does not let a stale connected:true subscribe_push_cmd response clobber an intervening disconnect event', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (cmd === 'subscribe_push_cmd') {
+          const ws = args?.workspace ?? 'personal';
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              w.__emitTauriEvent('escurel://push-state', { connected: true, workspace: ws });
+              w.__emitTauriEvent('escurel://push-state', { connected: false, workspace: ws });
+            }, 10);
+            setTimeout(() => {
+              resolve({ subscribed: true, connected: true, workspace: ws });
+            }, 60);
+          });
+        }
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: [] } };
+          if (name === 'list_inbox') return { structuredContent: { events: [], has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+          if (name === 'list_events') return { structuredContent: { events: [], has_more: false } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await page.waitForTimeout(250);
+    const intervals = await page.evaluate(() =>
+      Array.from((window as any).__activeIntervals.values()),
+    );
+    expect(intervals).toContain(10_000);
+    expect(intervals).not.toContain(60_000);
+  });
 });

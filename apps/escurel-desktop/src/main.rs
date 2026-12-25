@@ -147,6 +147,7 @@ fn start_ws_push_subscription(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let connected = Arc::new(AtomicBool::new(false));
+    let connected_for_status = Arc::clone(&connected);
     *guard = Some(WsPushEntry {
         target_id: target_id.clone(),
         workspace: normalized_ws.clone(),
@@ -191,7 +192,7 @@ fn start_ws_push_subscription(
 
     Ok(PushSubscriptionStatus {
         subscribed: true,
-        connected: false,
+        connected: connected_for_status.load(Ordering::SeqCst),
         workspace: normalized_ws,
     })
 }

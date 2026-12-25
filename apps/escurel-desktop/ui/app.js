@@ -201,6 +201,7 @@
     pushConnected: false,
     pushWorkspace: null,
     pushSubscriptionKey: null,
+    pushStateSeq: 0,
     pushDebounceTimer: null,
     pushPending: {
       runs: false,
@@ -5756,10 +5757,18 @@
         syncRunMonitorPolling();
         syncMountedPanelsPushState();
       }
+      const seqAtInvoke = state.pushStateSeq;
       void tauriInvoke("subscribe_push_cmd", { workspace: ws })
         .then((res) => {
-          if (res && typeof res.connected === "boolean") {
-            handlePushState({ connected: res.connected, workspace: res.workspace ?? ws });
+          // Ignore stale IPC replies if the subscription key changed or if an
+          // authoritative `escurel://push-state` event arrived while IPC was in
+          // flight (e.g. fast localhost WS connect emitting `connected: true`
+          // before `subscribe_push_cmd` resolves with `{ connected: false }`).
+          if (state.pushSubscriptionKey !== key || state.pushStateSeq !== seqAtInvoke) {
+            return;
+          }
+          if (res && res.connected === true) {
+            handlePushState({ connected: true, workspace: res.workspace ?? ws });
           }
         })
         .catch(() => {});
@@ -5776,6 +5785,7 @@
     if (workspace && currentWs && workspace !== currentWs) {
       return;
     }
+    state.pushStateSeq += 1;
     const wasConnected = state.pushConnected;
     state.pushConnected = connected;
     state.pushWorkspace = workspace;
