@@ -4852,14 +4852,13 @@ impl crate::outbox::CaptureSender for HttpCaptureSender {
         {
             arguments.insert("title".to_owned(), Value::String(title.to_owned()));
         }
-        if let Some(skill) = item
+        let label_skill = item
             .label_skill
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            arguments.insert("label_skill".to_owned(), Value::String(skill.to_owned()));
-        }
+            .unwrap_or("note");
+        arguments.insert("label_skill".to_owned(), Value::String(label_skill.to_owned()));
         if let Some(conv) = item
             .conversation
             .as_deref()
@@ -8590,6 +8589,38 @@ echo "{\"args\":\"$*\"}"
         assert!(req.contains("captured body"));
         assert!(req.contains("conv-9"));
         assert!(req.to_ascii_lowercase().contains("bearer local_secret_tok"));
+
+        // When label_skill is omitted/blank, default to "note" so capture_event never rejects with -32602.
+        let default_resp_body = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "event_id": "evt-text-default" }
+        }))
+        .unwrap();
+        let (default_url, rx_default, h_default) = spawn_mock_mcp_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                default_resp_body.len(),
+                default_resp_body
+            )
+            .into_bytes(),
+        );
+        std::fs::write(
+            data_dir.join("server.lock"),
+            format!("{{\"url\":\"{default_url}\"}}\n"),
+        )
+        .unwrap();
+        let blank_skill_item = OutboxItem {
+            event_id: "evt-text-default".to_owned(),
+            label_skill: None,
+            ..text_item.clone()
+        };
+        sender
+            .send_text(&blank_skill_item)
+            .expect("blank label_skill defaults to note");
+        h_default.join().unwrap();
+        let default_req = rx_default.recv().unwrap();
+        assert!(default_req.contains("\"label_skill\":\"note\""));
 
         // Remote blob upload routes to POST /w/<ws>/ingest/upload JSON contract.
         let blob_resp_body = serde_json::to_string(&serde_json::json!({

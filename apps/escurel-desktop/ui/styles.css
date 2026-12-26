@@ -5547,7 +5547,15 @@ html[data-platform="android"] .modal-sheet {
   max-width: 100%;
   max-height: 92vh;
   border-radius: 16px 16px 0 0;
-  padding-bottom: env(safe-area-inset-bottom);
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+html[data-platform="android"] .modal-footer .btn {
+  min-height: 44px;
+}
+
+html[data-platform="android"] .mobile-bottom-nav {
+  min-height: 60px;
 }
 
 @media (max-width: 767px) {
