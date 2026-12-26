@@ -13,7 +13,7 @@ use std::time::Duration;
 use duckdb::Connection;
 use escurel_embed::{Embedder, ZeroEmbedder};
 use escurel_index::snapshot::{LakeConfig, ObjectStoreSecret, adopt_lake, publish_lake};
-use escurel_index::{Indexer, IndexerHandle, Migrator};
+use escurel_index::{EventKind, Indexer, IndexerHandle, Migrator, NewEvent};
 use escurel_server::EscurelConfig;
 use escurel_server::snapshot_publish::PublishTask;
 use escurel_storage::{FsStore, LaneStore};
@@ -389,4 +389,76 @@ async fn periodic_publish_fires_when_dirty_and_skips_when_clean() {
     );
 
     publish_handle.shutdown().await;
+}
+
+/// The lab's dz-escurel (2026-12): the runner's status heartbeat on a lake-backed events table is one
+/// capture plus one prune per tick, so the table never holds enough live files to compact and the
+/// corpus never changes. GC must still run: before this, it ran only after a corpus publish or a
+/// compaction, the catalog kept every snapshot and dead file for 35 days, and each DuckLake read
+/// pulled the statistics of ~9,400 retired files from Cloud SQL (~500 GB a day of egress).
+#[tokio::test]
+async fn periodic_publish_collects_garbage_without_publish_or_compaction() {
+    let store_dir = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let dirs = fresh_lake_dirs();
+    let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+    let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::new(768));
+    let conn = Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+    Migrator::up(&conn).unwrap();
+    let indexer = Arc::new(Indexer::new(Arc::clone(&store), embedder, conn, TENANT).unwrap());
+    let lake = lake_config(&dirs);
+    indexer
+        .attach_events_lake(&lake)
+        .await
+        .expect("attach events lake");
+
+    // Heartbeat churn before the task starts: each capture adds a file, each prune retires the
+    // previous one, so at most two files are ever live (well below the compaction threshold).
+    let heartbeat = |n: usize| NewEvent {
+        source: "escurel-runner".to_owned(),
+        mime: "application/json".to_owned(),
+        label_skill: "escurel:runner-status".to_owned(),
+        title: "heartbeat".to_owned(),
+        body: format!("{{\"n\":{n}}}"),
+        kind: EventKind::System,
+        ..Default::default()
+    };
+    for n in 0..40 {
+        indexer.capture_event(heartbeat(n)).await.expect("capture");
+        indexer
+            .prune_label_events("escurel:runner-status", 1)
+            .await
+            .expect("prune");
+    }
+    let before = lake_snapshot_count(&lake);
+    assert!(
+        before > 60,
+        "40 captures + prunes leave many snapshots; got {before}"
+    );
+
+    const KEEP: u32 = 5;
+    let task = PublishTask::new(
+        IndexerHandle::fixed(Arc::clone(&indexer)),
+        lake.clone(),
+        Duration::from_millis(30),
+        KEEP,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    let publish_handle = task.spawn();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut after = before;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        after = lake_snapshot_count(&lake);
+        if after <= i64::from(KEEP) {
+            break;
+        }
+    }
+    publish_handle.shutdown().await;
+    assert!(
+        after <= i64::from(KEEP),
+        "a clean tick with nothing to compact must still expire snapshots down to KEEP={KEEP}: \
+         {before} -> {after}"
+    );
 }
