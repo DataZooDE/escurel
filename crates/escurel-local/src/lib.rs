@@ -7,12 +7,14 @@ pub mod config;
 pub mod fs;
 pub mod lock;
 pub mod paths;
+pub mod sync_migration;
 pub mod token;
 
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,
-    EmbeddingSection, LocalConfig, RunnerSection, ServerSection, SyncSection,
-    ValidatedWorkspaceSync, WorkspaceSection, WorkspaceSyncKind, default_device_name,
+    ENV_GDRIVE_CLIENT_ID, ENV_ONEDRIVE_CLIENT_ID, EmbeddingSection, LocalConfig, RunnerSection,
+    ServerSection, SyncSection, ValidatedWorkspaceSync, WorkspaceSection, WorkspaceSyncKind,
+    default_device_name, default_oauth_client_id, default_oauth_client_id_with_env,
     validate_sync_section, validate_sync_section_with_env,
 };
 pub use fs::{
@@ -20,16 +22,27 @@ pub use fs::{
     replace_file_with_backup_fallback, write_file_atomic, write_secret_0600,
     write_secret_0600_if_absent,
 };
-pub use lock::{LocalInstanceLock, LockError, LockState, ServerLockInfo, inspect_lock};
+pub use lock::{
+    LocalInstanceLock, LockError, LockState, MaintenanceLockStatus, ServerLockInfo, inspect_lock,
+    inspect_maintenance,
+};
 pub use paths::{
     DetectedHarness, EnvLookup, FALLBACK_LOCAL_PORT_RANGE, FALLBACK_RUNNER_PORT_RANGE, ProcessEnv,
-    REBUILD_CORPUS_MARKER, RunnerLockInfo, RunnerLockState, TargetOs, WorkspaceLayout, backups_dir,
-    default_config_path, default_config_path_for, default_data_dir, default_data_dir_for,
-    default_escurel_root, default_escurel_root_for, default_token_path, default_workspace_sync_dir,
-    default_workspace_sync_dir_for, detect_local_harnesses, detect_local_harnesses_for,
-    expand_tilde, inspect_runner_lock, is_loopback_host, is_loopback_listen, non_empty_env,
-    paths_overlap, pick_free_local_listen, pick_free_runner_listen, process_non_empty_env,
-    rebuild_corpus_marker_path, runner_ledger_path, runner_lock_path, runner_log_path,
-    server_lock_path, server_log_path, validate_workspace_name, workspace_dir,
+    REBUILD_CORPUS_MARKER, RunnerLockInfo, RunnerLockState, SYNC_MIGRATION_JOURNAL_FILE, TargetOs,
+    WorkspaceLayout, backups_dir, default_config_path, default_config_path_for, default_data_dir,
+    default_data_dir_for, default_escurel_root, default_escurel_root_for, default_token_path,
+    default_workspace_sync_dir, default_workspace_sync_dir_for, detect_local_harnesses,
+    detect_local_harnesses_for, expand_tilde, inspect_runner_lock, is_loopback_host,
+    is_loopback_listen, non_empty_env, paths_overlap, pick_free_local_listen,
+    pick_free_runner_listen, process_non_empty_env, rebuild_corpus_marker_path, runner_ledger_path,
+    runner_lock_path, runner_log_path, server_lock_path, server_log_path,
+    sync_migration_journal_path, validate_workspace_name, workspace_dir,
+};
+pub use sync_migration::{
+    ConflictPolicy, MigrationPhase, OAuthTokenState, SYNC_MIGRATION_JOURNAL_VERSION, SourcePolicy,
+    SyncConflictItem, SyncEndpointSpec, SyncErrorItem, SyncHealthState, SyncMigrationError,
+    SyncMigrationJournal, SyncPreflightPlan, WorkspaceSyncHealth, clear_migration_journal,
+    inspect_oauth_token_file, inspect_oauth_token_file_at, preflight_sync_plan,
+    preflight_sync_plan_with_env, read_migration_journal, write_migration_journal,
 };
 pub use token::{LocalBearerToken, TokenError, generate_hex_token, verify_token_permissions};

@@ -188,6 +188,8 @@ async fn watcher_init_failure_degrades_readyz_and_sets_watch_degraded() {
             message: "inotify watch limit reached".to_owned(),
             at: "2026-12-19T12:00:00Z".to_owned(),
         }],
+        syncing: false,
+        auth_state: None,
     };
     let (ready, body) = workspace_readyz_status_for_test(Some(status), None).await;
     assert!(

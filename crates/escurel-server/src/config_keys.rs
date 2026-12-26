@@ -2166,6 +2166,18 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "set to `0` to skip configuring the default visible sync folder (`~/Escurel/<workspace>`, or `$ESCUREL_WORKSPACE_ROOT/<workspace>`) when no explicit sync dir is given",
     },
     ConfigKey {
+        name: "ESCUREL_ONEDRIVE_CLIENT_ID",
+        component: "Cli",
+        default: "—",
+        doc: "optional default Microsoft Entra OAuth client ID used for local OneDrive peer sync (`escurel sync login onedrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset",
+    },
+    ConfigKey {
+        name: "ESCUREL_GDRIVE_CLIENT_ID",
+        component: "Cli",
+        default: "—",
+        doc: "optional default Google OAuth client ID used for local Google Drive peer sync (`escurel sync login gdrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset",
+    },
+    ConfigKey {
         name: "ESCUREL_DESKTOP_BIN",
         component: "Cli",
         default: "—",

@@ -18,8 +18,10 @@ use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Path as AxumPath, RawQuery, State, WebSocketUpgrade,
@@ -38,14 +40,18 @@ use escurel_obs::{Metrics, TelemetryGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::config::{ConfigError, EmbeddingProvider, EnvSource, EscurelConfig, RebuildIndexOnBoot};
-use crate::health::{PeerSyncStatus, ReadinessProbe, ReadinessReport, WatchError, WatchStatus};
+use crate::health::{
+    PeerSyncStatus, ReadinessProbe, ReadinessReport, WatchError, WatchStatus,
+    assemble_sync_health_report, classify_auth_state_from_error,
+};
+pub use crate::health::{SyncHealthReport, SyncHealthState};
 use crate::mcp::{IngestRequest, IngestUploadRequest, JsonRpcRequest};
 use crate::server::{
     AppState, EVICT_SWEEP_INTERVAL, ServerConfig, ServerError, ServerHandle, build_app_state,
@@ -547,6 +553,38 @@ pub fn preflight_local_workspaces(
         let db_path = layout.db_path();
         let wal_path = layout.wal_path();
 
+        // Boot guard: fail closed if an unfinished sync migration journal exists
+        // so the server never serves or mutates a half-migrated workspace.
+        match escurel_local::read_migration_journal(&ws_dir) {
+            Ok(Some(journal)) if journal.is_unfinished() => {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_SERVER_DATA_DIR",
+                    value: format!(
+                        "workspace `{}` has an unfinished sync migration at {} (phase `{}`, `{}` -> `{}`); run `escurel sync recover --workspace {} --rollback` or `escurel sync recover --workspace {} --resume`",
+                        ws.name,
+                        layout.sync_migration_journal_path().display(),
+                        journal.phase,
+                        journal.from_sync.kind,
+                        journal.to_sync.kind,
+                        ws.name,
+                        ws.name,
+                    ),
+                    reason: "unfinished sync migration journal blocks server boot; recover or roll back before starting",
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_SERVER_DATA_DIR",
+                    value: format!(
+                        "workspace `{}` has an unreadable sync migration journal ({err}); run `escurel sync recover --workspace {} --rollback` or `escurel sync recover --workspace {} --resume`",
+                        ws.name, ws.name, ws.name,
+                    ),
+                    reason: "unreadable sync migration journal blocks server boot; recover or roll back before starting",
+                });
+            }
+        }
+
         if !db_path.exists() {
             if config.rebuild_index_on_boot == RebuildIndexOnBoot::IfMissing && wal_path.exists() {
                 let unix_ts = SystemTime::now()
@@ -746,6 +784,95 @@ pub struct WorkspaceConfig {
 /// Shared live status for a workspace's cloud [`escurel_mirror::PeerMirror`].
 pub type SharedPeerSyncStatus = Arc<RwLock<PeerSyncStatus>>;
 
+/// Shared trigger handle used by `POST /w/{workspace}/sync/trigger` to wake
+/// either `local_watch` or `PeerMirror` immediately and await a fresh pass.
+#[derive(Clone)]
+pub(crate) struct SyncTriggerHandle {
+    notify: Arc<Notify>,
+    request_seq: Arc<AtomicU64>,
+    completed_seq: watch::Receiver<u64>,
+}
+
+impl SyncTriggerHandle {
+    pub(crate) fn new(notify: Arc<Notify>) -> (Self, Arc<AtomicU64>, watch::Sender<u64>) {
+        let request_seq = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = watch::channel(0u64);
+        let handle = Self {
+            notify,
+            request_seq: Arc::clone(&request_seq),
+            completed_seq: rx,
+        };
+        (handle, request_seq, tx)
+    }
+
+    pub(crate) async fn trigger_and_wait(&self, timeout: Duration) -> bool {
+        let target = self.request_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.notify.notify_one();
+        let mut rx = self.completed_seq.clone();
+        if *rx.borrow_and_update() >= target {
+            return true;
+        }
+        tokio::time::timeout(timeout, rx.wait_for(|&done| done >= target))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+}
+
+/// Deduplicated `escurel:sync` push notification emitter on a workspace's `events_tx`.
+pub(crate) struct SyncEventEmitter {
+    workspace: String,
+    events_tx: broadcast::Sender<Arc<escurel_index::EventInfo>>,
+    last_emitted: Option<(SyncHealthState, usize, usize)>,
+}
+
+impl SyncEventEmitter {
+    pub(crate) fn new(
+        workspace: String,
+        events_tx: broadcast::Sender<Arc<escurel_index::EventInfo>>,
+    ) -> Self {
+        Self {
+            workspace,
+            events_tx,
+            last_emitted: None,
+        }
+    }
+
+    /// Emit a lightweight `escurel:sync` system event whenever `state`,
+    /// `conflict_count`, or `error_count` changes.
+    pub(crate) fn maybe_emit(&mut self, health: &SyncHealthReport) -> bool {
+        let key = (health.state, health.conflict_count, health.error_count);
+        if self.last_emitted == Some(key) {
+            return false;
+        }
+        self.last_emitted = Some(key);
+        let ev = escurel_index::EventInfo {
+            event_id: format!("sync:{}:{}", self.workspace, ulid::Ulid::new()),
+            at: Some(chrono::Utc::now().to_rfc3339()),
+            source: "escurel:sync".to_owned(),
+            mime: "application/json".to_owned(),
+            label_skill: "escurel:sync".to_owned(),
+            instance_page_id: None,
+            status: health.state.as_str().to_owned(),
+            title: format!("Sync {}", health.state.as_str()),
+            body: serde_json::to_string(health).unwrap_or_default(),
+            provenance: json!({
+                "workspace": self.workspace,
+                "kind": health.kind,
+                "state": health.state.as_str(),
+                "conflict_count": health.conflict_count,
+                "error_count": health.error_count,
+                "synced_count": health.synced_count,
+                "syncing": health.syncing,
+            }),
+            kind: escurel_index::EventKind::System,
+            root_event_id: None,
+            run_id: None,
+        };
+        let _ = self.events_tx.send(Arc::new(ev));
+        true
+    }
+}
+
 /// Runtime inputs for spawning a workspace's background [`PeerMirror`] pull loop.
 pub(crate) struct PeerSyncWorkerConfig {
     pub workspace: String,
@@ -791,6 +918,9 @@ fn apply_peer_snapshot(
     guard.last_sync_at = format_epoch_ms_rfc3339(st.last_sync_at);
     guard.errors.retain(|e| e.path != err_key);
     if let Some(message) = err_msg {
+        if let Some(auth_err) = classify_auth_state_from_error(&message) {
+            guard.auth_state = Some(auth_err.to_owned());
+        }
         guard.errors.push(WatchError {
             path: err_key.to_owned(),
             message,
@@ -800,6 +930,15 @@ fn apply_peer_snapshot(
             let drop_n = guard.errors.len() - MAX_PEER_SYNC_ERRORS;
             guard.errors.drain(0..drop_n);
         }
+    } else if let Some(remaining_auth) = guard
+        .errors
+        .iter()
+        .rev()
+        .find_map(|e| classify_auth_state_from_error(&e.message))
+    {
+        guard.auth_state = Some(remaining_auth.to_owned());
+    } else {
+        guard.auth_state = Some("ok".to_owned());
     }
 }
 
@@ -831,37 +970,53 @@ pub(crate) fn initial_peer_sync_status(
         conflicts: st.conflicts,
         last_sync_at: format_epoch_ms_rfc3339(st.last_sync_at),
         errors: Vec::new(),
+        syncing: false,
+        auth_state: None,
     }))
 }
 
 fn spawn_peer_sync_worker(
     cfg: PeerSyncWorkerConfig,
     indexer: escurel_index::IndexerHandle,
-) -> PeerSyncHandle {
+    sync_emitter: Arc<Mutex<SyncEventEmitter>>,
+) -> (SyncTriggerHandle, PeerSyncHandle) {
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let sync_notify = Arc::new(Notify::new());
+    let (trigger_handle, trigger_request_seq, completed_seq_tx) =
+        SyncTriggerHandle::new(Arc::clone(&sync_notify));
     let interval_dur = Duration::from_secs(cfg.sync_secs.max(1));
     let join = tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval_dur);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let seq_at_start = trigger_request_seq.load(Ordering::SeqCst);
+            {
+                let snapshot = {
+                    let mut guard = cfg.status.write().await;
+                    guard.syncing = true;
+                    guard.clone()
+                };
+                let health = assemble_sync_health_report(
+                    &cfg.workspace,
+                    None,
+                    Some(&snapshot),
+                    Some(cfg.sync_secs),
+                    false,
+                    chrono::Utc::now(),
+                );
+                sync_emitter.lock().await.maybe_emit(&health);
+            }
+
             let cur_indexer = indexer.current();
             let wc = crate::mirror_write::IndexerWorkingCopy::new(&cur_indexer, None)
                 .with_retract_on_archived(true);
-            match cfg.peer_mirror.pull_changes(&wc).await {
+            let err_msg = match cfg.peer_mirror.pull_changes(&wc).await {
                 Ok(report) => {
                     if !report.pulled.is_empty() || !report.removed.is_empty() {
                         let _ = cur_indexer.refresh_fts_if_stale().await;
                     }
-                    let problem_msg =
-                        (!report.problems.is_empty()).then(|| report.problems.join("; "));
-                    refresh_peer_sync_status(
-                        Some(&cfg.status),
-                        &cfg.peer_mirror,
-                        "pull",
-                        problem_msg,
-                    )
-                    .await;
+                    (!report.problems.is_empty()).then(|| report.problems.join("; "))
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -870,27 +1025,46 @@ fn spawn_peer_sync_worker(
                         error = %e,
                         "peer mirror pull_changes failed; next tick retries"
                     );
-                    refresh_peer_sync_status(
-                        Some(&cfg.status),
-                        &cfg.peer_mirror,
-                        "pull",
-                        Some(e.to_string()),
-                    )
-                    .await;
+                    Some(e.to_string())
                 }
-            }
+            };
+
+            let post_snapshot = {
+                let mut guard = cfg.status.write().await;
+                guard.syncing = false;
+                apply_peer_snapshot(&mut guard, &cfg.peer_mirror, "pull", err_msg);
+                guard.clone()
+            };
+            let post_health = assemble_sync_health_report(
+                &cfg.workspace,
+                None,
+                Some(&post_snapshot),
+                Some(cfg.sync_secs),
+                false,
+                chrono::Utc::now(),
+            );
+            sync_emitter.lock().await.maybe_emit(&post_health);
+            completed_seq_tx.send_modify(|cur| {
+                if seq_at_start > *cur {
+                    *cur = seq_at_start;
+                }
+            });
 
             tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => break,
+                _ = sync_notify.notified() => {}
                 _ = tick.tick() => {}
             }
         }
     });
-    PeerSyncHandle {
-        shutdown_tx: Some(shutdown_tx),
-        join: Some(join),
-    }
+    (
+        trigger_handle,
+        PeerSyncHandle {
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        },
+    )
 }
 
 /// Multi-workspace runtime configuration passed to [`serve_local`].
@@ -918,6 +1092,9 @@ struct LocalRouterState {
     workspaces: Arc<BTreeMap<String, AppState>>,
     watch_statuses: Arc<BTreeMap<String, crate::local_watch::SharedWatchStatus>>,
     peer_sync_statuses: Arc<BTreeMap<String, SharedPeerSyncStatus>>,
+    peer_sync_secs: Arc<BTreeMap<String, u64>>,
+    sync_triggers: Arc<BTreeMap<String, SyncTriggerHandle>>,
+    sync_emitters: Arc<BTreeMap<String, Arc<Mutex<SyncEventEmitter>>>>,
     recovery_notices: Arc<BTreeMap<String, CorruptionRecoveryNotice>>,
     default_workspace: String,
     version: String,
@@ -994,34 +1171,62 @@ pub(crate) async fn serve_local(
         built_states.insert(name.clone(), state);
     }
 
+    let mut sync_emitters = BTreeMap::new();
+    for (ws_name, st) in &built_states {
+        sync_emitters.insert(
+            ws_name.clone(),
+            Arc::new(Mutex::new(SyncEventEmitter::new(
+                ws_name.clone(),
+                st.events_tx.clone(),
+            ))),
+        );
+    }
+
     let mut watch_statuses = BTreeMap::new();
     let mut watch_handles = Vec::new();
+    let mut sync_triggers = BTreeMap::new();
     for watch_cfg in config.watch_configs {
         if let Some(st) = built_states.get(&watch_cfg.workspace)
             && let Some(indexer) = st.indexer.clone()
         {
             let ws_name = watch_cfg.workspace.clone();
-            let (status, handle) = crate::local_watch::spawn_workspace_watcher(
+            let emitter = Arc::clone(
+                sync_emitters
+                    .get(&ws_name)
+                    .expect("sync emitter built for every workspace"),
+            );
+            let (status, trigger, handle) = crate::local_watch::spawn_workspace_watcher(
                 watch_cfg,
                 indexer,
                 st.events_tx.clone(),
                 st.crdt_backend.clone(),
                 Arc::clone(&st.update_page_gate),
+                emitter,
             );
-            watch_statuses.insert(ws_name, status);
+            watch_statuses.insert(ws_name.clone(), status);
+            sync_triggers.insert(ws_name, trigger);
             watch_handles.push(handle);
         }
     }
 
     let mut peer_sync_statuses = BTreeMap::new();
+    let mut peer_sync_secs = BTreeMap::new();
     let mut peer_sync_handles = Vec::new();
     for (ws_name, peer_cfg) in peer_sync_map {
         if let Some(st) = built_states.get(&ws_name)
             && let Some(indexer) = st.indexer.clone()
         {
             let status = Arc::clone(&peer_cfg.status);
-            let handle = spawn_peer_sync_worker(peer_cfg, indexer);
-            peer_sync_statuses.insert(ws_name, status);
+            let secs = peer_cfg.sync_secs;
+            let emitter = Arc::clone(
+                sync_emitters
+                    .get(&ws_name)
+                    .expect("sync emitter built for every workspace"),
+            );
+            let (trigger, handle) = spawn_peer_sync_worker(peer_cfg, indexer, emitter);
+            peer_sync_statuses.insert(ws_name.clone(), status);
+            peer_sync_secs.insert(ws_name.clone(), secs);
+            sync_triggers.insert(ws_name, trigger);
             peer_sync_handles.push(handle);
         }
     }
@@ -1069,6 +1274,9 @@ pub(crate) async fn serve_local(
         workspaces: Arc::new(built_states),
         watch_statuses: Arc::new(watch_statuses),
         peer_sync_statuses: Arc::new(peer_sync_statuses),
+        peer_sync_secs: Arc::new(peer_sync_secs),
+        sync_triggers: Arc::new(sync_triggers),
+        sync_emitters: Arc::new(sync_emitters),
         recovery_notices: Arc::new(config.recovery_notices),
         default_workspace: config.default_workspace.clone(),
         version: config.version.clone(),
@@ -1081,6 +1289,7 @@ pub(crate) async fn serve_local(
         .route("/version", get(local_version))
         .route("/openapi.json", get(local_openapi_json))
         .route("/shutdown", post(local_shutdown))
+        .route("/sync/trigger", post(default_sync_trigger))
         .route(
             "/mcp",
             post(default_mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
@@ -1095,6 +1304,7 @@ pub(crate) async fn serve_local(
         // Multi-workspace routes (mounted ONLY in ESCUREL_MODE=local).
         .route("/w/{workspace}/healthz", get(workspace_healthz))
         .route("/w/{workspace}/readyz", get(workspace_readyz))
+        .route("/w/{workspace}/sync/trigger", post(workspace_sync_trigger))
         .route(
             "/w/{workspace}/mcp",
             post(workspace_mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
@@ -1258,10 +1468,131 @@ async fn local_openapi_json(State(local): State<LocalRouterState>) -> impl IntoR
     openapi_json(State(local.default_state())).await
 }
 
+const DEFAULT_SYNC_TRIGGER_TIMEOUT_MS: u64 = 15_000;
+const MIN_SYNC_TRIGGER_TIMEOUT_MS: u64 = 100;
+const MAX_SYNC_TRIGGER_TIMEOUT_MS: u64 = 60_000;
+
+#[derive(Debug, Default, Deserialize)]
+struct SyncTriggerRequest {
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn default_sync_trigger(
+    State(local): State<LocalRouterState>,
+    peer: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_sync_trigger(State(local), AxumPath(ws), peer, headers, body).await
+}
+
+async fn workspace_sync_trigger(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    if !peer.ip().is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "POST /sync/trigger is only permitted from loopback",
+            })),
+        )
+            .into_response();
+    }
+    let Some(st) = local.workspaces.get(&workspace) else {
+        return workspace_not_found(&workspace);
+    };
+    if let Err(resp) = crate::auth_gate::authenticate(st, &headers).await {
+        return resp;
+    }
+
+    let req: SyncTriggerRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        SyncTriggerRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_request",
+                        "message": format!("invalid sync trigger JSON body: {err}"),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_SYNC_TRIGGER_TIMEOUT_MS)
+        .clamp(MIN_SYNC_TRIGGER_TIMEOUT_MS, MAX_SYNC_TRIGGER_TIMEOUT_MS);
+
+    let started = Instant::now();
+    let (triggered, completed) = match local.sync_triggers.get(&workspace) {
+        Some(handle) => {
+            let done = handle
+                .trigger_and_wait(Duration::from_millis(timeout_ms))
+                .await;
+            (true, done)
+        }
+        None => (false, true),
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let timed_out = triggered && !completed;
+
+    let watch = match local.watch_statuses.get(&workspace) {
+        Some(w) => Some(w.read().await.clone()),
+        None => None,
+    };
+    let peer_sync = match local.peer_sync_statuses.get(&workspace) {
+        Some(ps) => Some(ps.read().await.clone()),
+        None => None,
+    };
+    let peer_sync_secs = local.peer_sync_secs.get(&workspace).copied();
+    let sync_health = assemble_sync_health_report(
+        &workspace,
+        watch.as_ref(),
+        peer_sync.as_ref(),
+        peer_sync_secs,
+        false,
+        chrono::Utc::now(),
+    );
+    if let Some(emitter) = local.sync_emitters.get(&workspace) {
+        emitter.lock().await.maybe_emit(&sync_health);
+    }
+
+    let status = if timed_out {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "workspace": workspace,
+            "triggered": triggered,
+            "completed": completed,
+            "timed_out": timed_out,
+            "duration_ms": duration_ms,
+            "sync_health": sync_health,
+        })),
+    )
+        .into_response()
+}
+
 fn assemble_readyz_entry(
+    workspace: &str,
     report: ReadinessReport,
     watch: Option<WatchStatus>,
     peer_sync: Option<PeerSyncStatus>,
+    peer_sync_secs: Option<u64>,
     recovery: Option<&CorruptionRecoveryNotice>,
 ) -> (bool, serde_json::Map<String, Value>) {
     // Without its embedder a local workspace still reads, writes and searches
@@ -1272,27 +1603,24 @@ fn assemble_readyz_entry(
         ..report.clone()
     }
     .all_up();
-    let mut notices = report.notices();
-    let mut watch_degraded = false;
-    if let Some(ref snapshot) = watch {
-        if !snapshot.conflicts.is_empty() {
-            notices.push("watch_conflicts");
-        }
-        if !snapshot.errors.is_empty() {
-            notices.push("watch_errors");
-        }
-        if snapshot.errors.iter().any(|e| e.path == "watcher") {
-            watch_degraded = true;
-            notices.push("watch_degraded");
-            up = false;
-        }
+    let mut notices: Vec<String> = report.notices().into_iter().map(str::to_owned).collect();
+    let sync_health = assemble_sync_health_report(
+        workspace,
+        watch.as_ref(),
+        peer_sync.as_ref(),
+        peer_sync_secs,
+        false,
+        chrono::Utc::now(),
+    );
+    let watch_degraded = watch
+        .as_ref()
+        .is_some_and(|w| w.errors.iter().any(|e| e.path == "watcher"));
+    if watch_degraded {
+        up = false;
     }
-    if let Some(ref ps) = peer_sync {
-        if !ps.conflicts.is_empty() {
-            notices.push("peer_conflicts");
-        }
-        if !ps.errors.is_empty() {
-            notices.push("peer_sync_errors");
+    for notice in &sync_health.notices {
+        if !notices.iter().any(|existing| existing == notice) {
+            notices.push(notice.clone());
         }
     }
 
@@ -1302,11 +1630,12 @@ fn assemble_readyz_entry(
         body.insert("watch_degraded".to_owned(), json!(true));
     }
     if let Some(recovery) = recovery {
-        notices.push("rebuilt_from_corruption");
+        notices.push("rebuilt_from_corruption".to_owned());
         body.insert("recovery".to_owned(), json!(recovery));
     }
     body.insert("notices".to_owned(), json!(notices));
     body.insert("components".to_owned(), json!(report));
+    body.insert("sync_health".to_owned(), json!(sync_health));
     if let Some(w) = watch {
         body.insert("watch".to_owned(), json!(w));
     }
@@ -1322,7 +1651,7 @@ pub async fn workspace_readyz_status_for_test(
     peer_sync: Option<PeerSyncStatus>,
 ) -> (bool, Value) {
     let report = crate::health::AlwaysReady.probe().await;
-    let (up, body) = assemble_readyz_entry(report, watch, peer_sync, None);
+    let (up, body) = assemble_readyz_entry("test", report, watch, peer_sync, None, None);
     (up, Value::Object(body))
 }
 
@@ -1340,7 +1669,15 @@ async fn build_workspace_readyz_entry(
         Some(ps) => Some(ps.read().await.clone()),
         None => None,
     };
-    assemble_readyz_entry(report, watch, peer_sync, local.recovery_notices.get(name))
+    let peer_sync_secs = local.peer_sync_secs.get(name).copied();
+    assemble_readyz_entry(
+        name,
+        report,
+        watch,
+        peer_sync,
+        peer_sync_secs,
+        local.recovery_notices.get(name),
+    )
 }
 
 async fn local_aggregate_readyz(State(local): State<LocalRouterState>) -> impl IntoResponse {
@@ -1623,5 +1960,141 @@ mod tests {
             inspect_workspace_duckdb(&bad_db).unwrap(),
             DuckdbInspection::Corrupt(_)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_sync_worker_wakes_on_trigger_and_emits_sync_events() {
+        use escurel_embed::{Embedder, ZeroEmbedder};
+        use escurel_index::{Indexer, IndexerHandle, Migrator};
+        use escurel_mirror::MirrorScope;
+        use escurel_mirror::peer::{PeerMirror, PeerOptions};
+        use escurel_storage::remote::fake::FakeRemoteStore;
+        use escurel_storage::{FsStore, Key, LaneStore, RemoteStore};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let remote = Arc::new(FakeRemoteStore::new());
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(dir.path().join("lane")));
+        let conn = duckdb::Connection::open(dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let indexer = Arc::new(Indexer::new(store, embedder, conn, "acme").unwrap());
+        indexer
+            .update_page(
+                "markdown/skills/note.md",
+                "---\nkind: skill\nid: note\ndescription: Note.\n---\n# note\n",
+            )
+            .await
+            .unwrap();
+        let handle_idx = IndexerHandle::fixed(Arc::clone(&indexer));
+
+        let peer = Arc::new(
+            PeerMirror::open(
+                &dir.path().join("peer-state"),
+                "acme",
+                "macbook",
+                MirrorScope::new(["note"]),
+                Arc::clone(&remote) as Arc<dyn RemoteStore>,
+                PeerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let peer_cfg = WorkspacePeerConfig {
+            provider: "onedrive".to_owned(),
+            folder: "Escurel/acme".to_owned(),
+            folder_id: None,
+            client_id: "cid".to_owned(),
+            device_name: "macbook".to_owned(),
+            // Very long interval so ONLY manual trigger wakes the worker!
+            sync_secs: 3600,
+            kinds: vec!["note".to_owned()],
+            device_code_url: None,
+            token_url: None,
+            api_base: None,
+        };
+        let status = initial_peer_sync_status(&peer_cfg, &peer);
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let emitter = Arc::new(Mutex::new(SyncEventEmitter::new(
+            "acme".to_owned(),
+            events_tx,
+        )));
+
+        let (trigger, worker_handle) = spawn_peer_sync_worker(
+            PeerSyncWorkerConfig {
+                workspace: "acme".to_owned(),
+                provider: "onedrive".to_owned(),
+                sync_secs: 3600,
+                peer_mirror: Arc::clone(&peer),
+                status: Arc::clone(&status),
+            },
+            handle_idx,
+            Arc::clone(&emitter),
+        );
+
+        // Wait for initial boot pull pass via a trigger, then push a new remote page.
+        assert!(trigger.trigger_and_wait(Duration::from_secs(5)).await);
+
+        let remote_md = "---\nkind: instance\nskill: note\nid: remote-note\ntitle: Remote\n---\n# Remote\n\nFrom cloud.\n";
+        remote
+            .create(
+                &Key::new("acme", "note/remote-note.md").unwrap(),
+                bytes::Bytes::from_static(remote_md.as_bytes()),
+            )
+            .await
+            .unwrap();
+
+        // Trigger immediately wakes PeerMirror without waiting 3600s!
+        assert!(trigger.trigger_and_wait(Duration::from_secs(5)).await);
+
+        let pulled = indexer
+            .read_page_markdown("markdown/instances/note/remote-note.md")
+            .await
+            .unwrap();
+        assert!(
+            pulled.as_deref().is_some_and(|s| s.contains("From cloud.")),
+            "expected remote page pulled on manual trigger, got {pulled:?}"
+        );
+        let snap = status.read().await.clone();
+        assert!(!snap.syncing);
+        assert_eq!(snap.auth_state.as_deref(), Some("ok"));
+        assert_eq!(snap.synced_pages, 1);
+
+        // Auth error in apply_peer_snapshot transitions auth_state -> "expired" and SyncHealthState -> AuthRequired.
+        {
+            let mut guard = status.write().await;
+            apply_peer_snapshot(
+                &mut guard,
+                &peer,
+                "pull",
+                Some("HTTP 401 Unauthorized: token expired".to_owned()),
+            );
+            assert_eq!(guard.auth_state.as_deref(), Some("expired"));
+            let health = assemble_sync_health_report(
+                "acme",
+                None,
+                Some(&guard),
+                Some(3600),
+                false,
+                chrono::Utc::now(),
+            );
+            assert_eq!(health.state, SyncHealthState::AuthRequired);
+            assert!(emitter.lock().await.maybe_emit(&health));
+            // Duplicate state/counts must NOT re-emit.
+            assert!(!emitter.lock().await.maybe_emit(&health));
+        }
+
+        // Verify escurel:sync events were broadcast on events_tx including auth_required.
+        let mut saw_auth_required = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            assert_eq!(ev.label_skill, "escurel:sync");
+            if ev.status == "auth_required" {
+                saw_auth_required = true;
+            }
+        }
+        assert!(
+            saw_auth_required,
+            "expected escurel:sync push event with status=auth_required"
+        );
+
+        worker_handle.shutdown().await;
     }
 }

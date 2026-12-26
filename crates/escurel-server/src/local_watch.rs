@@ -16,6 +16,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 use escurel_crdt::CrdtBackend;
@@ -23,14 +24,15 @@ use escurel_index::{EventInfo, IndexerHandle};
 use escurel_md::PageKind;
 use escurel_mirror::conflict::classify_conflict;
 use notify::RecursiveMode;
-use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use walkdir::WalkDir;
 
-use crate::health::{WatchConflict, WatchError, WatchStatus};
+use crate::health::{WatchConflict, WatchError, WatchStatus, assemble_sync_health_report};
+use crate::local_mode::{SyncEventEmitter, SyncTriggerHandle};
 
 /// Default debounce window for local folder events (milliseconds).
 pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
@@ -42,6 +44,8 @@ pub use escurel_types::ignore::{DEFAULT_IGNORE_PATTERNS, IgnoreRules};
 const MAX_WATCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 const MAX_WATCH_ERRORS: usize = 32;
+
+const MISSING_FOLDER_ERROR_PREFIX: &str = "watched folder does not exist or is not a directory:";
 
 /// Configuration for one workspace's local folder watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,6 +462,7 @@ struct WatchWorker {
     update_page_gate: Arc<Mutex<()>>,
     state: PersistedWatchState,
     status: SharedWatchStatus,
+    sync_emitter: Arc<Mutex<SyncEventEmitter>>,
     errors: Vec<WatchError>,
 }
 
@@ -479,6 +484,46 @@ impl WatchWorker {
             let drain = self.errors.len() - MAX_WATCH_ERRORS;
             self.errors.drain(..drain);
         }
+    }
+
+    fn record_missing_folder_error(&mut self) {
+        self.errors.retain(|e| {
+            !(e.path == "watcher" && e.message.starts_with(MISSING_FOLDER_ERROR_PREFIX))
+        });
+        self.record_error(
+            "watcher",
+            format!("{MISSING_FOLDER_ERROR_PREFIX} {}", self.sync_path.display()),
+        );
+    }
+
+    fn clear_missing_folder_error(&mut self) {
+        self.errors.retain(|e| {
+            !(e.path == "watcher" && e.message.starts_with(MISSING_FOLDER_ERROR_PREFIX))
+        });
+    }
+
+    async fn emit_sync_health_snapshot(&self, snapshot: &WatchStatus) {
+        let health = assemble_sync_health_report(
+            &self.workspace,
+            Some(snapshot),
+            None,
+            None,
+            false,
+            chrono::Utc::now(),
+        );
+        self.sync_emitter.lock().await.maybe_emit(&health);
+    }
+
+    async fn set_syncing(&self, syncing: bool) {
+        let snapshot = {
+            let mut guard = self.status.write().await;
+            if guard.syncing == syncing {
+                return;
+            }
+            guard.syncing = syncing;
+            guard.clone()
+        };
+        self.emit_sync_health_snapshot(&snapshot).await;
     }
 
     fn clear_error_for(&mut self, rel_path: &str) {
@@ -744,11 +789,19 @@ impl WatchWorker {
         };
         let conflicts = compute_conflicts(&self.state.files, &prev_conflicts);
         let indexed_files = count_indexed_files(&self.state.files);
-        let mut guard = self.status.write().await;
-        guard.indexed_files = indexed_files;
-        guard.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
-        guard.conflicts = conflicts;
-        guard.errors = self.errors.clone();
+        let has_watcher_error = self.errors.iter().any(|e| e.path == "watcher");
+        let snapshot = {
+            let mut guard = self.status.write().await;
+            guard.indexed_files = indexed_files;
+            if !has_watcher_error {
+                guard.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+            guard.conflicts = conflicts;
+            guard.errors = self.errors.clone();
+            guard.syncing = false;
+            guard.clone()
+        };
+        self.emit_sync_health_snapshot(&snapshot).await;
     }
 
     fn collect_non_ignored_files_blocking(
@@ -820,21 +873,43 @@ impl WatchWorker {
         }
     }
 
-    async fn run_startup_scan(&mut self) {
+    async fn run_startup_scan(
+        &mut self,
+        debouncer: &mut Option<Debouncer<notify::RecommendedWatcher>>,
+        watched: &mut bool,
+    ) {
+        self.set_syncing(true).await;
+
         let sync_path = self.sync_path.clone();
         let is_dir = tokio::task::spawn_blocking(move || sync_path.is_dir())
             .await
             .unwrap_or(false);
         if !is_dir {
-            self.record_error(
-                "watcher",
-                format!(
-                    "watched folder does not exist or is not a directory: {}",
-                    self.sync_path.display()
-                ),
-            );
+            *watched = false;
+            self.record_missing_folder_error();
             self.commit_batch(false).await;
             return;
+        }
+
+        self.clear_missing_folder_error();
+        self.canonical_sync = resolve_abs_sync_path(&self.sync_path);
+        if !*watched && let Some(deb) = debouncer.as_mut() {
+            match deb
+                .watcher()
+                .watch(&self.sync_path, RecursiveMode::Recursive)
+            {
+                Ok(()) => {
+                    *watched = true;
+                    self.errors
+                        .retain(|e| !(e.path == "watcher" && e.message.starts_with("watch `")));
+                }
+                Err(e) => {
+                    self.record_error(
+                        "watcher",
+                        format!("watch `{}`: {e}", self.sync_path.display()),
+                    );
+                }
+            }
         }
 
         self.errors
@@ -912,11 +987,16 @@ impl WatchWorker {
         self.commit_batch(mutated).await;
     }
 
-    async fn handle_debounced_events(&mut self, res: DebounceEventResult) {
+    async fn handle_debounced_events(
+        &mut self,
+        res: DebounceEventResult,
+        debouncer: &mut Option<Debouncer<notify::RecommendedWatcher>>,
+        watched: &mut bool,
+    ) {
         let events = match res {
             Ok(DebouncedEventBatch::Events(events)) => events,
             Ok(DebouncedEventBatch::Rescan) => {
-                self.run_startup_scan().await;
+                self.run_startup_scan(debouncer, watched).await;
                 return;
             }
             Ok(_) => return,
@@ -926,6 +1006,19 @@ impl WatchWorker {
                 return;
             }
         };
+
+        let sync_path_check = self.sync_path.clone();
+        let is_dir = tokio::task::spawn_blocking(move || sync_path_check.is_dir())
+            .await
+            .unwrap_or(false);
+        if !is_dir {
+            *watched = false;
+            self.record_missing_folder_error();
+            self.commit_batch(false).await;
+            return;
+        }
+
+        self.set_syncing(true).await;
 
         let mut unique_paths = BTreeSet::new();
         for ev in events {
@@ -1144,15 +1237,17 @@ fn seed_sync_dir_skills_once(sync_path: &Path, ws_dir: &Path, seed_dir: Option<&
 /// Spawn the debounced local folder watcher for a workspace in `ESCUREL_MODE=local`.
 ///
 /// Never writes any database or state files inside `cfg.sync_path`. Returns the
-/// live [`SharedWatchStatus`] for `/w/<ws>/readyz` and a [`WatcherHandle`] that
-/// stops the watcher cleanly on server shutdown.
+/// live [`SharedWatchStatus`] for `/w/<ws>/readyz`, a [`SyncTriggerHandle`] for
+/// immediate manual rescans (`POST /w/<ws>/sync/trigger`), and a [`WatcherHandle`]
+/// that stops the watcher cleanly on server shutdown.
 pub(crate) fn spawn_workspace_watcher(
     cfg: LocalWatchConfig,
     indexer: IndexerHandle,
     events_tx: broadcast::Sender<Arc<EventInfo>>,
     crdt_backend: Option<Arc<dyn CrdtBackend>>,
     update_page_gate: Arc<Mutex<()>>,
-) -> (SharedWatchStatus, WatcherHandle) {
+    sync_emitter: Arc<Mutex<SyncEventEmitter>>,
+) -> (SharedWatchStatus, SyncTriggerHandle, WatcherHandle) {
     // Seed starter-pack skills synchronously BEFORE arming the OS watcher so
     // files are present immediately when `escurel up` reports ready and no
     // spurious startup FS events fire.
@@ -1162,6 +1257,9 @@ pub(crate) fn spawn_workspace_watcher(
     let persisted = load_watch_state(&state_path);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<DebounceEventResult>();
+    let rescan_notify = Arc::new(Notify::new());
+    let (trigger_handle, trigger_request_seq, completed_seq_tx) =
+        SyncTriggerHandle::new(Arc::clone(&rescan_notify));
 
     let mut init_errors = Vec::new();
     let debounce_dur = Duration::from_millis(cfg.debounce_ms.max(10));
@@ -1188,17 +1286,25 @@ pub(crate) fn spawn_workspace_watcher(
         }
     };
 
+    let mut watched = false;
     if cfg.sync_path.is_dir()
         && let Some(deb) = debouncer.as_mut()
-        && let Err(e) = deb
+    {
+        match deb
             .watcher()
             .watch(&cfg.sync_path, RecursiveMode::Recursive)
-    {
-        init_errors.push(WatchError {
-            path: "watcher".to_owned(),
-            message: format!("watch `{}`: {e}", cfg.sync_path.display()),
-            at: chrono::Utc::now().to_rfc3339(),
-        });
+        {
+            Ok(()) => {
+                watched = true;
+            }
+            Err(e) => {
+                init_errors.push(WatchError {
+                    path: "watcher".to_owned(),
+                    message: format!("watch `{}`: {e}", cfg.sync_path.display()),
+                    at: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+        }
     }
 
     let abs_sync_path = resolve_abs_sync_path(&cfg.sync_path);
@@ -1209,6 +1315,8 @@ pub(crate) fn spawn_workspace_watcher(
         last_sync_at: None,
         conflicts: compute_conflicts(&persisted.files, &[]),
         errors: init_errors.clone(),
+        syncing: false,
+        auth_state: None,
     };
     let status = Arc::new(RwLock::new(initial_status));
 
@@ -1229,24 +1337,42 @@ pub(crate) fn spawn_workspace_watcher(
         update_page_gate,
         state: persisted,
         status: Arc::clone(&status),
+        sync_emitter,
         errors: init_errors,
     };
 
     let join = tokio::spawn(async move {
         // Keep `debouncer` owned by this task so dropping it on shutdown
         // stops the OS filesystem watcher thread cleanly.
-        let _debouncer = debouncer;
-        worker.run_startup_scan().await;
+        let mut debouncer = debouncer;
+        let mut watched = watched;
+
+        let seq_at_start = trigger_request_seq.load(Ordering::SeqCst);
+        worker.run_startup_scan(&mut debouncer, &mut watched).await;
+        completed_seq_tx.send_modify(|cur| {
+            if seq_at_start > *cur {
+                *cur = seq_at_start;
+            }
+        });
 
         loop {
             tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => break,
+                _ = rescan_notify.notified() => {
+                    let seq_at_start = trigger_request_seq.load(Ordering::SeqCst);
+                    worker.run_startup_scan(&mut debouncer, &mut watched).await;
+                    completed_seq_tx.send_modify(|cur| {
+                        if seq_at_start > *cur {
+                            *cur = seq_at_start;
+                        }
+                    });
+                }
                 maybe_res = fs_rx.recv() => {
                     let Some(res) = maybe_res else {
                         break;
                     };
-                    worker.handle_debounced_events(res).await;
+                    worker.handle_debounced_events(res, &mut debouncer, &mut watched).await;
                 }
             }
         }
@@ -1257,7 +1383,7 @@ pub(crate) fn spawn_workspace_watcher(
         shutdown_tx: Some(shutdown_tx),
         join: Some(join),
     };
-    (status, handle)
+    (status, trigger_handle, handle)
 }
 
 #[cfg(test)]

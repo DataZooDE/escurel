@@ -403,6 +403,21 @@ impl WorkspaceLayout {
             .join("oauth")
             .join(format!("{}-{provider}.json", self.workspace))
     }
+
+    /// `<data_dir>/workspaces/<workspace>/sync-migration.journal.json`
+    #[must_use]
+    pub fn sync_migration_journal_path(&self) -> PathBuf {
+        sync_migration_journal_path(&self.data_dir, &self.workspace)
+    }
+}
+
+/// Filename for the crash-recoverable per-workspace sync migration journal.
+pub const SYNC_MIGRATION_JOURNAL_FILE: &str = "sync-migration.journal.json";
+
+/// `<data_dir>/workspaces/<workspace>/sync-migration.journal.json`
+#[must_use]
+pub fn sync_migration_journal_path(data_dir: &Path, workspace: &str) -> PathBuf {
+    workspace_dir(data_dir, workspace).join(SYNC_MIGRATION_JOURNAL_FILE)
 }
 
 /// `<data_dir>/workspaces/<workspace>`
@@ -1014,5 +1029,18 @@ mod tests {
         let encoded = serde_json::to_string(&info).unwrap();
         let decoded: RunnerLockInfo = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, info);
+    }
+
+    #[test]
+    fn sync_migration_journal_path_lives_under_workspace_dir() {
+        let layout = WorkspaceLayout::new("/tmp/escurel-data", "personal");
+        assert_eq!(
+            layout.sync_migration_journal_path(),
+            PathBuf::from("/tmp/escurel-data/workspaces/personal/sync-migration.journal.json")
+        );
+        assert_eq!(
+            sync_migration_journal_path(Path::new("/tmp/escurel-data"), "work"),
+            PathBuf::from("/tmp/escurel-data/workspaces/work/sync-migration.journal.json")
+        );
     }
 }

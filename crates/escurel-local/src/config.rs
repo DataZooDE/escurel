@@ -6,7 +6,34 @@ use std::path::Path;
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::paths::{EnvLookup, ProcessEnv, expand_tilde, paths_overlap, workspace_dir};
+use crate::paths::{
+    EnvLookup, ProcessEnv, expand_tilde, non_empty_env, paths_overlap, workspace_dir,
+};
+
+/// Optional environment variable providing a default OneDrive OAuth Client ID.
+pub const ENV_ONEDRIVE_CLIENT_ID: &str = "ESCUREL_ONEDRIVE_CLIENT_ID";
+
+/// Optional environment variable providing a default Google Drive OAuth Client ID.
+pub const ENV_GDRIVE_CLIENT_ID: &str = "ESCUREL_GDRIVE_CLIENT_ID";
+
+/// Resolve the optional default OAuth Client ID from the process environment.
+#[must_use]
+pub fn default_oauth_client_id(kind: WorkspaceSyncKind) -> Option<String> {
+    default_oauth_client_id_with_env(kind, &ProcessEnv)
+}
+
+/// Resolve the optional default OAuth Client ID from an explicit [`EnvLookup`].
+#[must_use]
+pub fn default_oauth_client_id_with_env(
+    kind: WorkspaceSyncKind,
+    env: &dyn EnvLookup,
+) -> Option<String> {
+    match kind {
+        WorkspaceSyncKind::OneDrive => non_empty_env(env, ENV_ONEDRIVE_CLIENT_ID),
+        WorkspaceSyncKind::GoogleDrive => non_empty_env(env, ENV_GDRIVE_CLIENT_ID),
+        WorkspaceSyncKind::LocalFolder => None,
+    }
+}
 
 /// Default HTTP bind address when `ESCUREL_MODE=local`.
 pub const DEFAULT_LOCAL_LISTEN_HTTP: &str = "127.0.0.1:8080";
@@ -459,7 +486,8 @@ pub fn validate_sync_section_with_env(
     let folder_opt = non_empty_trimmed(sync.folder.as_deref());
     let folder_id = non_empty_trimmed(sync.folder_id.as_deref());
     let mode = non_empty_trimmed(sync.mode.as_deref());
-    let client_id = non_empty_trimmed(sync.client_id.as_deref());
+    let client_id = non_empty_trimmed(sync.client_id.as_deref())
+        .or_else(|| default_oauth_client_id_with_env(kind, env));
     let device_name =
         non_empty_trimmed(sync.device_name.as_deref()).unwrap_or_else(default_device_name);
     let device_code_url = validate_opt_url("device_code_url", sync.device_code_url.as_deref())?;
@@ -1227,5 +1255,58 @@ pack = "personal-kb"
         assert!(validate_runner_section(&bad_section).is_err());
         bad_section.labels = Some(vec!["host:mac".to_owned()]);
         assert!(validate_runner_section(&bad_section).is_ok());
+    }
+
+    #[test]
+    fn env_default_oauth_client_id_fallback_and_explicit_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env = |k: &str| match k {
+            "ESCUREL_ONEDRIVE_CLIENT_ID" => Some("env-od-client".to_owned()),
+            "ESCUREL_GDRIVE_CLIENT_ID" => Some("env-gd-client".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            default_oauth_client_id_with_env(WorkspaceSyncKind::OneDrive, &env).as_deref(),
+            Some("env-od-client")
+        );
+        assert_eq!(
+            default_oauth_client_id_with_env(WorkspaceSyncKind::GoogleDrive, &env).as_deref(),
+            Some("env-gd-client")
+        );
+        assert_eq!(
+            default_oauth_client_id_with_env(WorkspaceSyncKind::LocalFolder, &env),
+            None
+        );
+
+        // Fallback applies when sync.client_id is absent.
+        let od_sync = SyncSection {
+            kind: Some("onedrive".to_owned()),
+            ..Default::default()
+        };
+        let validated_od =
+            validate_sync_section_with_env("personal", &od_sync, dir.path(), true, &env)
+                .expect("env default client_id should satisfy require_cloud_ready");
+        assert_eq!(validated_od.client_id.as_deref(), Some("env-od-client"));
+
+        // Explicit sync.client_id overrides env default.
+        let gd_sync = SyncSection {
+            kind: Some("gdrive".to_owned()),
+            folder_id: Some("folder-123".to_owned()),
+            client_id: Some("explicit-gd-client".to_owned()),
+            ..Default::default()
+        };
+        let validated_gd = validate_sync_section_with_env("work", &gd_sync, dir.path(), true, &env)
+            .expect("explicit client_id should succeed");
+        assert_eq!(
+            validated_gd.client_id.as_deref(),
+            Some("explicit-gd-client")
+        );
+
+        // When neither config nor env supplies client_id, require_cloud_ready fails closed.
+        let empty_env = |_: &str| None;
+        let err =
+            validate_sync_section_with_env("personal", &od_sync, dir.path(), true, &empty_env)
+                .unwrap_err();
+        assert!(err.contains("client_id"), "unexpected error: {err}");
     }
 }

@@ -24,6 +24,50 @@ pub struct ServerLockInfo {
     pub started_at: String,
 }
 
+impl ServerLockInfo {
+    /// Return the maintenance purpose when this lock represents a maintenance
+    /// operation (`url = "maintenance://<purpose>"`), or `None` for normal server locks.
+    #[must_use]
+    pub fn maintenance_purpose(&self) -> Option<&str> {
+        self.url
+            .strip_prefix("maintenance://")
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Wire status reported when `<data_dir>/server.lock` is held by an offline
+/// maintenance operation (such as `maintenance://sync-migrate`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceLockStatus {
+    pub active: bool,
+    pub purpose: String,
+    pub pid: u32,
+    pub url: String,
+    pub workspaces: Vec<String>,
+    pub started_at: String,
+}
+
+/// Probe `<data_dir>/server.lock` and return active maintenance lock metadata
+/// when a live maintenance lock (`maintenance://<purpose>`) is held.
+pub fn inspect_maintenance(data_dir: &Path) -> Result<Option<MaintenanceLockStatus>, LockError> {
+    match inspect_lock(data_dir)? {
+        LockState::Running(info) => {
+            let Some(purpose) = info.maintenance_purpose().map(str::to_owned) else {
+                return Ok(None);
+            };
+            Ok(Some(MaintenanceLockStatus {
+                active: true,
+                purpose,
+                pid: info.pid,
+                url: info.url,
+                workspaces: info.workspaces,
+                started_at: info.started_at,
+            }))
+        }
+        LockState::NotRunning | LockState::Stale => Ok(None),
+    }
+}
+
 /// Result of probing `<data_dir>/server.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockState {
@@ -481,7 +525,7 @@ fn is_stopped_sentinel(raw: &str) -> bool {
 }
 
 /// Format current UTC time as `YYYY-MM-DDTHH:MM:SSZ` without requiring `chrono`.
-fn utc_rfc3339_now() -> String {
+pub(crate) fn utc_rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -732,5 +776,62 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         let reads = reader.join().unwrap();
         assert!(reads > 0, "reader thread should have probed lock");
+    }
+
+    #[test]
+    fn maintenance_purpose_and_inspect_maintenance_detect_active_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(inspect_maintenance(dir.path()).unwrap(), None);
+
+        let server_info = ServerLockInfo {
+            pid: 1,
+            url: "http://127.0.0.1:8080".to_owned(),
+            workspaces: vec!["personal".to_owned()],
+            started_at: utc_rfc3339_now(),
+        };
+        assert_eq!(server_info.maintenance_purpose(), None);
+
+        let empty_maint = ServerLockInfo {
+            url: "maintenance://".to_owned(),
+            ..server_info.clone()
+        };
+        assert_eq!(empty_maint.maintenance_purpose(), None);
+
+        let maint_info = ServerLockInfo {
+            url: "maintenance://sync-migrate".to_owned(),
+            ..server_info
+        };
+        assert_eq!(maint_info.maintenance_purpose(), Some("sync-migrate"));
+
+        // Normal server lock does not report maintenance.
+        let lock_path = server_lock_path(dir.path());
+        let server_lock =
+            LocalInstanceLock::acquire(&lock_path, "http://127.0.0.1:18420", &["personal".into()])
+                .unwrap();
+        assert_eq!(inspect_maintenance(dir.path()).unwrap(), None);
+        drop(server_lock);
+
+        // Maintenance lock reports active MaintenanceLockStatus with exact wire JSON.
+        let maint_lock = LocalInstanceLock::acquire_maintenance(
+            dir.path(),
+            "sync-migrate",
+            &["personal".to_owned()],
+        )
+        .unwrap();
+        let status = inspect_maintenance(dir.path())
+            .unwrap()
+            .expect("expected active maintenance lock");
+        assert!(status.active);
+        assert_eq!(status.purpose, "sync-migrate");
+        assert_eq!(status.pid, std::process::id());
+        assert_eq!(status.url, "maintenance://sync-migrate");
+        assert_eq!(status.workspaces, vec!["personal"]);
+        let raw = serde_json::to_value(&status).unwrap();
+        assert_eq!(raw["active"], serde_json::json!(true));
+        assert_eq!(raw["purpose"], serde_json::json!("sync-migrate"));
+        assert_eq!(raw["url"], serde_json::json!("maintenance://sync-migrate"));
+        drop(maint_lock);
+
+        assert_eq!(inspect_maintenance(dir.path()).unwrap(), None);
     }
 }
