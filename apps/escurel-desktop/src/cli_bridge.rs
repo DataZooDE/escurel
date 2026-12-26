@@ -146,6 +146,15 @@ impl From<String> for McpCallError {
     }
 }
 
+impl From<crate::http_client::HttpMcpError> for McpCallError {
+    fn from(err: crate::http_client::HttpMcpError) -> Self {
+        Self {
+            message: err.message,
+            code: err.code,
+        }
+    }
+}
+
 impl fmt::Display for McpCallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -3366,6 +3375,86 @@ pub fn run_doctor(bin: &Path) -> Result<Value, CliError> {
     run_cli_json_value(bin, &["doctor".to_owned()])
 }
 
+/// Build CLI arguments for `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>]`.
+pub fn build_mobile_pair_args(
+    workspace: &str,
+    url: Option<&str>,
+    label: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let ws = workspace.trim();
+    validate_workspace_name(ws)?;
+    let mut args = vec![
+        "--workspace".to_owned(),
+        ws.to_owned(),
+        "mobile".to_owned(),
+        "pair".to_owned(),
+    ];
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        let validated = crate::http_client::validate_gateway_url(u)?;
+        args.push("--url".to_owned());
+        args.push(validated);
+    }
+    if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        if l.chars().any(char::is_control) {
+            return Err("device label must not contain control characters".to_owned());
+        }
+        args.push("--label".to_owned());
+        args.push(l.to_owned());
+    }
+    Ok(args)
+}
+
+/// Build CLI arguments for `escurel mobile unpair (<id> | --all)`.
+pub fn build_mobile_unpair_args(id: Option<&str>, all: bool) -> Result<Vec<String>, String> {
+    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_id, all) {
+        (Some(_), true) => Err("specify either a device id or --all, not both".to_owned()),
+        (None, false) => Err("specify a device id or --all".to_owned()),
+        (None, true) => Ok(vec![
+            "mobile".to_owned(),
+            "unpair".to_owned(),
+            "--all".to_owned(),
+        ]),
+        (Some(tok_id), false) => {
+            if tok_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(
+                    "device id must not contain whitespace or control characters".to_owned(),
+                );
+            }
+            if tok_id.starts_with('-') {
+                return Err("device id must not start with '-'".to_owned());
+            }
+            Ok(vec![
+                "mobile".to_owned(),
+                "unpair".to_owned(),
+                tok_id.to_owned(),
+            ])
+        }
+    }
+}
+
+/// Invoke `escurel mobile status --json`.
+pub fn run_mobile_status(bin: &Path) -> Result<Value, CliError> {
+    run_cli_json_value(bin, &["mobile".to_owned(), "status".to_owned()])
+}
+
+/// Invoke `escurel [--workspace <ws>] mobile pair [--url <url>] [--label <label>] --json`.
+pub fn run_mobile_pair(
+    bin: &Path,
+    workspace: &str,
+    url: Option<&str>,
+    label: Option<&str>,
+) -> Result<Value, CliError> {
+    let args = build_mobile_pair_args(workspace, url, label).map_err(CliError::new)?;
+    run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel mobile unpair (<id> | --all) --json`.
+pub fn run_mobile_unpair(bin: &Path, id: Option<&str>, all: bool) -> Result<Value, CliError> {
+    let args = build_mobile_unpair_args(id, all).map_err(CliError::new)?;
+    run_cli_json_value(bin, &args)
+}
+
 /// Invoke `escurel workspace use <name>`.
 pub fn run_workspace_use(bin: &Path, name: &str) -> Result<Value, CliError> {
     run_cli_json_value(
@@ -4279,110 +4368,412 @@ fn parse_mcp_http_response(
         .ok_or_else(|| "MCP response missing JSON-RPC result".to_owned().into())
 }
 
-fn curl_escape_config_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' | '\r' => {}
-            other => out.push(other),
-        }
-    }
-    out
+fn run_http_client_blocking<F, Fut, T>(op: F) -> Result<T, McpCallError>
+where
+    F: FnOnce(crate::http_client::EscurelHttpClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::http_client::HttpMcpError>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| McpCallError::from(format!("failed to initialize HTTP runtime: {e}")))?;
+    let client = crate::http_client::EscurelHttpClient::new()?;
+    rt.block_on(op(client)).map_err(McpCallError::from)
 }
 
-fn build_curl_mcp_config(full_url: &str, token: Option<&str>, req_body: &str) -> String {
-    let mut cfg = format!("url = \"{}\"\n", curl_escape_config_value(full_url));
-    if let Some(t) = token
-        && !t.is_empty()
-    {
-        cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            curl_escape_config_value(t)
+fn send_http_mcp_post(
+    base_url: &str,
+    workspace: Option<&str>,
+    token: Option<&str>,
+    req_body: &Value,
+) -> Result<Value, McpCallError> {
+    run_http_client_blocking(|client| async move {
+        client.mcp_post(base_url, workspace, token, req_body).await
+    })
+}
+
+/// Decode standard padded RFC 4648 base64 with a strict upper bound on output bytes.
+pub fn decode_base64_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let input: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !input.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let pad = if input.ends_with(b"==") {
+        2
+    } else if input.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let estimated = (input.len() / 4)
+        .checked_mul(3)
+        .and_then(|n| n.checked_sub(pad))
+        .ok_or_else(|| "base64 size overflow".to_owned())?;
+    if estimated > max_bytes {
+        return Err(format!(
+            "decoded file size ({estimated} bytes) exceeds limit ({max_bytes} bytes)"
         ));
     }
-    cfg.push_str(&format!(
-        "data-raw = \"{}\"\n",
-        curl_escape_config_value(req_body)
-    ));
-    cfg
-}
 
-fn send_https_mcp_post(
-    full_url: &str,
-    token: Option<&str>,
-    req_body: &str,
-) -> Result<Value, McpCallError> {
-    use std::process::Stdio;
-    let redact = |s: &str| match token {
-        Some(t) => redact_token(s, t),
-        None => s.to_owned(),
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".to_owned()),
+        }
     };
 
-    // Pass URL, Authorization header, and JSON body through stdin (--config -)
-    // so neither bearer tokens nor user page/chat content appear in process argv.
-    let cfg = build_curl_mcp_config(full_url, token, req_body);
-
-    let mut curl_cmd = Command::new("curl");
-    curl_cmd
-        .args([
-            "-sS",
-            "--proto",
-            "=https",
-            "--max-time",
-            "30",
-            "--max-redirs",
-            "0",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            "Accept: application/json, text/event-stream",
-            "-w",
-            "\n__ESCUREL_META__%{http_code}\t%{content_type}",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_no_window(&mut curl_cmd);
-    let mut child = curl_cmd
-        .spawn()
-        .map_err(|e| redact(&format!("HTTPS MCP request unavailable (curl error: {e})")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
+    let mut out = Vec::with_capacity(estimated);
+    let chunks = input.chunks_exact(4);
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let c0 = val(chunk[0])?;
+        let c1 = val(chunk[1])?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                if !is_last {
+                    return Err("unexpected base64 padding before end".to_owned());
+                }
+                let n = (u32::from(c0) << 18) | (u32::from(c1) << 12);
+                out.push(((n >> 16) & 0xff) as u8);
+            }
+            (b'=', _) => {
+                return Err("invalid base64 padding".to_owned());
+            }
+            (b2, b'=') => {
+                if !is_last {
+                    return Err("unexpected base64 padding before end".to_owned());
+                }
+                let c2 = val(b2)?;
+                let n = (u32::from(c0) << 18) | (u32::from(c1) << 12) | (u32::from(c2) << 6);
+                out.push(((n >> 16) & 0xff) as u8);
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            (b2, b3) => {
+                let c2 = val(b2)?;
+                let c3 = val(b3)?;
+                let n = (u32::from(c0) << 18)
+                    | (u32::from(c1) << 12)
+                    | (u32::from(c2) << 6)
+                    | u32::from(c3);
+                out.push(((n >> 16) & 0xff) as u8);
+                out.push(((n >> 8) & 0xff) as u8);
+                out.push((n & 0xff) as u8);
+            }
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| redact(&format!("HTTPS MCP request failed: {e}")))?;
+    Ok(out)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let msg = if detail.is_empty() {
-            "remote gateway unreachable".to_owned()
+/// Sanitize a human label into a valid gateway profile name (`[a-zA-Z0-9_-]+`).
+#[must_use]
+pub fn sanitize_profile_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "mobile".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+/// Persist a parsed `escurel://pair?...` URI into `<data_dir>/tokens/<name>.token` (`0600`)
+/// and `<data_dir>/remote_gateways.json` (`0600`). Returns `(active_target, workspace, metadata)`
+/// with zero bearer tokens.
+pub fn save_paired_gateway_profile(
+    data_dir: &Path,
+    pair: &crate::profiles::PairUri,
+) -> Result<(String, String, Vec<RemoteGatewayMetadata>), String> {
+    let profile_name = sanitize_profile_name(&pair.label);
+    let token_path = data_dir
+        .join("tokens")
+        .join(format!("{profile_name}.token"));
+    crate::outbox::write_atomic_0600(&token_path, pair.token.as_bytes())?;
+
+    let profile = RemoteGatewayProfile {
+        name: profile_name.clone(),
+        url: pair.url.clone(),
+        workspace: Some(pair.workspace.clone()),
+        token_file: Some(token_path.to_string_lossy().into_owned()),
+    };
+    let saved = upsert_remote_gateway(data_dir, profile)?;
+    let meta = saved
+        .iter()
+        .map(RemoteGatewayProfile::to_metadata)
+        .collect();
+    Ok((
+        format!("remote:{profile_name}"),
+        pair.workspace.clone(),
+        meta,
+    ))
+}
+
+/// Redacted outbox item returned to the WebView (never exposes `blob_path`, `body`, or tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutboxSummary {
+    pub event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub kind: crate::outbox::OutboxKind,
+    pub title: String,
+    pub mime: String,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub created_at_ms: u64,
+}
+
+impl OutboxSummary {
+    #[must_use]
+    pub fn from_item(item: &crate::outbox::OutboxItem) -> Self {
+        let title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                item.body
+                    .as_deref()
+                    .and_then(|b| b.lines().next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Capture")
+            .chars()
+            .take(120)
+            .collect();
+        let mime = item
+            .mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match item.kind {
+                crate::outbox::OutboxKind::Text => "text/plain",
+                crate::outbox::OutboxKind::Blob => "application/octet-stream",
+            })
+            .to_owned();
+        let status = if item.last_error.is_some() {
+            "failed"
         } else {
-            format!("remote gateway request failed: {detail}")
+            "queued"
         };
-        return Err(redact(&msg).into());
+        Self {
+            event_id: item.event_id.clone(),
+            workspace: item.workspace.clone(),
+            kind: item.kind,
+            title,
+            mime,
+            status,
+            error: item.last_error.clone(),
+            attempts: item.attempts,
+            created_at_ms: item.created_at_ms,
+        }
+    }
+}
+
+/// Pure-Rust `CaptureSender` backed by `EscurelHttpClient` (local daemon or remote profile).
+pub struct HttpCaptureSender {
+    data_dir: PathBuf,
+    local_token_override: Option<PathBuf>,
+    default_target_id: String,
+    source: &'static str,
+}
+
+impl HttpCaptureSender {
+    #[must_use]
+    pub fn new(
+        data_dir: PathBuf,
+        local_token_override: Option<PathBuf>,
+        default_target_id: String,
+    ) -> Self {
+        Self {
+            data_dir,
+            local_token_override,
+            default_target_id,
+            source: if cfg!(mobile) { "mobile" } else { "desktop" },
+        }
     }
 
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|_| "MCP response body was not valid UTF-8".to_owned())?;
-    let (body_text, meta) = stdout
-        .rsplit_once("\n__ESCUREL_META__")
-        .ok_or_else(|| "malformed HTTPS MCP response metadata".to_owned())?;
-    let (code_str, content_type) = meta.split_once('\t').unwrap_or((meta, ""));
-    let status_code: u16 = code_str
-        .trim()
-        .parse()
-        .map_err(|_| "invalid HTTP status code from remote gateway".to_owned())?;
+    fn resolve_endpoint(
+        &self,
+        item: &crate::outbox::OutboxItem,
+    ) -> Result<(String, Option<String>, Option<String>), String> {
+        let profiles = load_remote_gateways(&self.data_dir).unwrap_or_default();
+        let desired_target = item
+            .target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_target_id.as_str());
+        let target = resolve_gateway_target(desired_target, &profiles)?;
+        match target {
+            GatewayTarget::Local => {
+                let base_url = read_server_lock_url(&self.data_dir)?;
+                let _ = parse_loopback_http_host_port(&base_url).ok_or_else(|| {
+                    format!("refusing non-loopback or non-HTTP daemon URL: {base_url}")
+                })?;
+                let token_path = self
+                    .local_token_override
+                    .clone()
+                    .unwrap_or_else(|| self.data_dir.join("token"));
+                let raw = std::fs::read_to_string(&token_path)
+                    .map_err(|_| "local daemon bearer token is missing or unreadable".to_owned())?;
+                let tok = raw.trim().to_owned();
+                if tok.is_empty() {
+                    return Err("local daemon bearer token is empty".to_owned());
+                }
+                let ws = item
+                    .workspace
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Ok((base_url, ws, Some(tok)))
+            }
+            GatewayTarget::Remote(profile) => {
+                let validated = validate_remote_gateway_url(&profile.url)?;
+                let stripped = validated
+                    .trim_end_matches('/')
+                    .strip_suffix("/mcp")
+                    .unwrap_or_else(|| validated.trim_end_matches('/'))
+                    .to_owned();
+                let ws = item
+                    .workspace
+                    .as_deref()
+                    .or(profile.workspace.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let token = if let Some(tf) = profile
+                    .token_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let raw = std::fs::read_to_string(tf).map_err(|_| {
+                        "remote gateway bearer token file is missing or unreadable".to_owned()
+                    })?;
+                    let tok = raw.trim().to_owned();
+                    if tok.is_empty() {
+                        return Err("remote gateway bearer token file is empty".to_owned());
+                    }
+                    Some(tok)
+                } else {
+                    None
+                };
+                Ok((stripped, ws, token))
+            }
+        }
+    }
+}
 
-    parse_mcp_http_response(status_code, content_type.trim(), body_text, token)
+impl crate::outbox::CaptureSender for HttpCaptureSender {
+    fn send_text(&self, item: &crate::outbox::OutboxItem) -> Result<Value, String> {
+        let (base_url, ws, token) = self.resolve_endpoint(item)?;
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("event_id".to_owned(), Value::String(item.event_id.clone()));
+        arguments.insert("source".to_owned(), Value::String(self.source.to_owned()));
+        arguments.insert(
+            "mime".to_owned(),
+            Value::String(item.mime.as_deref().unwrap_or("text/plain").to_owned()),
+        );
+        arguments.insert(
+            "body".to_owned(),
+            Value::String(item.body.as_deref().unwrap_or("").to_owned()),
+        );
+        if let Some(title) = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arguments.insert("title".to_owned(), Value::String(title.to_owned()));
+        }
+        if let Some(skill) = item
+            .label_skill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arguments.insert("label_skill".to_owned(), Value::String(skill.to_owned()));
+        }
+        if let Some(conv) = item
+            .conversation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            arguments.insert(
+                "provenance".to_owned(),
+                serde_json::json!({ "conversation": conv }),
+            );
+        }
+        let rpc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_event",
+                "arguments": Value::Object(arguments),
+            },
+        });
+        send_http_mcp_post(&base_url, ws.as_deref(), token.as_deref(), &rpc_req)
+            .map_err(|e| e.message)
+    }
+
+    fn send_blob(&self, item: &crate::outbox::OutboxItem, bytes: Vec<u8>) -> Result<Value, String> {
+        let (base_url, ws, token) = self.resolve_endpoint(item)?;
+        let filename =
+            crate::http_client::sanitize_filename(item.filename.as_deref().unwrap_or("upload.bin"));
+        let mime = item
+            .mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let payload = crate::http_client::IngestUploadPayload {
+            bytes,
+            filename,
+            mime,
+            event_id: item.event_id.clone(),
+            title: item.title.clone(),
+            label_skill: item.label_skill.clone(),
+        };
+        run_http_client_blocking(|client| async move {
+            client
+                .ingest_upload(&base_url, ws.as_deref(), token.as_deref(), payload)
+                .await
+        })
+        .map_err(|e| e.message)
+    }
 }
 
 /// Send a JSON-RPC 2.0 MCP call strictly to the local loopback daemon using
@@ -4498,8 +4889,6 @@ pub fn call_remote_mcp(
         "method": trimmed_method,
         "params": params.unwrap_or_else(|| serde_json::json!({})),
     });
-    let req_body = serde_json::to_string(&rpc_req)
-        .map_err(|e| format!("failed to serialize MCP request: {e}"))?;
 
     if let Some(rest) = base_url.strip_prefix("http://") {
         let (authority, path_prefix) = split_url_authority_and_path(rest);
@@ -4507,11 +4896,13 @@ pub fn call_remote_mcp(
             .ok_or_else(|| {
                 "refusing plain http:// remote gateway on non-loopback host".to_owned()
             })?;
+        let req_body = serde_json::to_string(&rpc_req)
+            .map_err(|e| format!("failed to serialize MCP request: {e}"))?;
         let full_path = format!("{}{mcp_suffix}", path_prefix.trim_end_matches('/'));
         send_loopback_mcp_post(&host, port, &full_path, token_owned.as_deref(), &req_body)
     } else {
-        let full_url = format!("{base_url}{mcp_suffix}");
-        send_https_mcp_post(&full_url, token_owned.as_deref(), &req_body)
+        let _ = &mcp_suffix;
+        send_http_mcp_post(&base_url, effective_ws, token_owned.as_deref(), &rpc_req)
     }
 }
 
@@ -7754,7 +8145,7 @@ echo "{\"args\":\"$*\"}"
     }
 
     #[test]
-    fn normalize_remote_mcp_url_avoids_double_mcp_suffix_and_curl_config_hides_body() {
+    fn normalize_remote_mcp_url_avoids_double_mcp_suffix_and_uses_pure_rust_http_client() {
         let (base1, suf1) =
             normalize_remote_base_and_suffix("https://team.example/mcp", None).unwrap();
         assert_eq!(format!("{base1}{suf1}"), "https://team.example/mcp");
@@ -7770,14 +8161,7 @@ echo "{\"args\":\"$*\"}"
             "https://team.example/api/w/ops/mcp"
         );
 
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"text":"a\"b\\c"}}"#;
-        let cfg = build_curl_mcp_config("https://team.example/mcp", Some("tok_abc"), body);
-        assert!(cfg.contains("url = \"https://team.example/mcp\""));
-        assert!(cfg.contains("header = \"Authorization: Bearer tok_abc\""));
-        assert!(cfg.contains("data-raw = \""));
-        assert!(cfg.contains(r#"\\\"b\\\\c"#));
-
-        // Loopback round-trip with trailing /mcp on profile URL must NOT send /mcp/mcp.
+        // Loopback round-trip through pure-Rust EscurelHttpClient preserves bearer and code.
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("app-data");
         let rpc_resp = serde_json::json!({
@@ -7792,20 +8176,257 @@ echo "{\"args\":\"$*\"}"
             resp_body
         );
         let (url, rx, handle) = spawn_mock_mcp_server(raw_resp.into_bytes());
+        send_http_mcp_post(
+            &url,
+            Some("ops"),
+            Some("tok_pure_rust"),
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .expect("pure-Rust HTTP MCP call succeeds");
+        handle.join().unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /w/ops/mcp HTTP/1.1\r\n"),
+            "got: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer tok_pure_rust")
+        );
+
+        // Trailing /mcp on profile URL must NOT send /mcp/mcp.
+        let resp_body2 = serde_json::to_string(&rpc_resp).unwrap();
+        let raw_resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body2.len(),
+            resp_body2
+        );
+        let (url2, rx2, handle2) = spawn_mock_mcp_server(raw_resp2.into_bytes());
         let target = GatewayTarget::Remote(RemoteGatewayProfile {
             name: "trailing-mcp".to_owned(),
-            url: format!("{url}/mcp"),
+            url: format!("{url2}/mcp"),
             workspace: None,
             token_file: None,
         });
         call_mcp_for_target(&data_dir, None, &target, None, "tools/list", None)
             .expect("trailing /mcp roundtrip succeeds");
-        handle.join().unwrap();
-        let req = rx.recv().unwrap();
+        handle2.join().unwrap();
+        let req2 = rx2.recv().unwrap();
         assert!(
-            req.starts_with("POST /mcp HTTP/1.1\r\n"),
-            "double /mcp appended: {req}"
+            req2.starts_with("POST /mcp HTTP/1.1\r\n"),
+            "double /mcp appended: {req2}"
         );
+
+        // Error code and token redaction survive HttpMcpError -> McpCallError conversion.
+        let err_rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32001,
+                "message": "bad secret tok_redact_me",
+                "data": { "code": "transcript_absent" }
+            }
+        });
+        let err_body = serde_json::to_string(&err_rpc).unwrap();
+        let raw_err = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let (url3, _rx3, handle3) = spawn_mock_mcp_server(raw_err.into_bytes());
+        let err = send_http_mcp_post(
+            &url3,
+            None,
+            Some("tok_redact_me"),
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .expect_err("expected RPC error");
+        handle3.join().unwrap();
+        assert_eq!(err.code.as_deref(), Some("transcript_absent"));
+        assert!(!err.message.contains("tok_redact_me"));
+        assert!(err.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn http_capture_sender_routes_text_and_blob_for_local_and_remote() {
+        use crate::outbox::{CaptureSender, OutboxItem, OutboxKind};
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let token_path = data_dir.join("token");
+        std::fs::write(&token_path, "local_secret_tok\n").unwrap();
+
+        let text_resp_body = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "event_id": "evt-text-1" }
+        }))
+        .unwrap();
+        let (local_url, rx_local, h_local) = spawn_mock_mcp_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                text_resp_body.len(),
+                text_resp_body
+            )
+            .into_bytes(),
+        );
+        std::fs::write(
+            data_dir.join("server.lock"),
+            format!("{{\"url\":\"{local_url}\"}}\n"),
+        )
+        .unwrap();
+
+        let sender = HttpCaptureSender::new(data_dir.clone(), None, "local".to_owned());
+        let text_item = OutboxItem {
+            event_id: "evt-text-1".to_owned(),
+            workspace: Some("personal".to_owned()),
+            target_id: None,
+            kind: OutboxKind::Text,
+            mime: Some("text/markdown".to_owned()),
+            title: Some("Quick Note".to_owned()),
+            body: Some("captured body".to_owned()),
+            filename: None,
+            blob_path: None,
+            label_skill: Some("notes".to_owned()),
+            conversation: Some("conv-9".to_owned()),
+            created_at_ms: 1_700_000_000_000,
+            attempts: 0,
+            last_error: None,
+        };
+        sender.send_text(&text_item).expect("local text capture");
+        h_local.join().unwrap();
+        let req = rx_local.recv().unwrap();
+        assert!(req.starts_with("POST /w/personal/mcp HTTP/1.1\r\n"));
+        assert!(req.contains("capture_event"));
+        assert!(req.contains("evt-text-1"));
+        assert!(req.contains("captured body"));
+        assert!(req.contains("conv-9"));
+        assert!(req.to_ascii_lowercase().contains("bearer local_secret_tok"));
+
+        // Remote blob upload routes to POST /w/<ws>/ingest/upload JSON contract.
+        let blob_resp_body = serde_json::to_string(&serde_json::json!({
+            "event_id": "evt-blob-1",
+            "ok": true
+        }))
+        .unwrap();
+        let (remote_url, rx_remote, h_remote) = spawn_mock_mcp_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                blob_resp_body.len(),
+                blob_resp_body
+            )
+            .into_bytes(),
+        );
+        let pair = crate::profiles::PairUri {
+            url: remote_url.clone(),
+            workspace: "team".to_owned(),
+            token: "rem_tok_secret".to_owned(),
+            label: "Phone Profile".to_owned(),
+            token_id: Some("t1".to_owned()),
+        };
+        let (active_id, ws, meta) =
+            save_paired_gateway_profile(&data_dir, &pair).expect("save paired profile");
+        assert_eq!(active_id, "remote:phone-profile");
+        assert_eq!(ws, "team");
+        assert_eq!(meta.len(), 1);
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        assert!(!meta_json.contains("rem_tok_secret"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(data_dir.join("tokens/phone-profile.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let remote_sender = HttpCaptureSender::new(data_dir, None, active_id);
+        let blob_item = OutboxItem {
+            event_id: "evt-blob-1".to_owned(),
+            workspace: Some("team".to_owned()),
+            target_id: None,
+            kind: OutboxKind::Blob,
+            mime: Some("image/png".to_owned()),
+            title: Some("Whiteboard".to_owned()),
+            body: None,
+            filename: Some("../evil/shot.png".to_owned()),
+            blob_path: Some("/secret/local/path.bin".to_owned()),
+            label_skill: Some("photos".to_owned()),
+            conversation: None,
+            created_at_ms: 1_700_000_000_001,
+            attempts: 1,
+            last_error: Some("offline".to_owned()),
+        };
+        let summary = OutboxSummary::from_item(&blob_item);
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains("/secret/local/path.bin"));
+        assert_eq!(summary.status, "failed");
+        assert_eq!(summary.title, "Whiteboard");
+
+        remote_sender
+            .send_blob(&blob_item, b"PNGDATA".to_vec())
+            .expect("remote blob upload");
+        h_remote.join().unwrap();
+        let req2 = rx_remote.recv().unwrap();
+        assert!(req2.starts_with("POST /w/team/ingest/upload HTTP/1.1\r\n"));
+        assert!(req2.to_ascii_lowercase().contains("bearer rem_tok_secret"));
+        assert!(req2.contains("\"content_type\":\"image/png\""));
+        assert!(req2.contains("\"bytes_b64\":\"UE5HREFUQQ==\""));
+        assert!(req2.contains("\"event_id\":\"evt-blob-1\""));
+        assert!(req2.contains("\"skill\":\"photos\""));
+    }
+
+    #[test]
+    fn decode_base64_and_mobile_cli_args_validate_strictly() {
+        assert_eq!(decode_base64_bounded("", 10).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            decode_base64_bounded("UE5HREFUQQ==", 10).unwrap(),
+            b"PNGDATA".to_vec()
+        );
+        assert_eq!(
+            decode_base64_bounded("a GVs\nbG8=", 10).unwrap(),
+            b"hello".to_vec()
+        );
+        assert!(decode_base64_bounded("UE5HREFUQQ==", 3).is_err());
+        assert!(decode_base64_bounded("not*valid", 10).is_err());
+        assert!(decode_base64_bounded("abc", 10).is_err());
+        assert!(decode_base64_bounded("AA==AAAA", 10).is_err());
+
+        let pair_args =
+            build_mobile_pair_args("personal", Some("https://box.ts.net/"), Some("iPhone 16"))
+                .unwrap();
+        assert_eq!(
+            pair_args,
+            vec![
+                "--workspace",
+                "personal",
+                "mobile",
+                "pair",
+                "--url",
+                "https://box.ts.net",
+                "--label",
+                "iPhone 16"
+            ]
+        );
+        assert!(build_mobile_pair_args("../bad", None, None).is_err());
+        assert!(build_mobile_pair_args("personal", Some("http://evil.com"), None).is_err());
+        assert!(build_mobile_pair_args("personal", None, Some("bad\nlabel")).is_err());
+
+        assert_eq!(
+            build_mobile_unpair_args(Some("tok_123"), false).unwrap(),
+            vec!["mobile", "unpair", "tok_123"]
+        );
+        assert_eq!(
+            build_mobile_unpair_args(None, true).unwrap(),
+            vec!["mobile", "unpair", "--all"]
+        );
+        assert!(build_mobile_unpair_args(Some("tok_123"), true).is_err());
+        assert!(build_mobile_unpair_args(None, false).is_err());
+        assert!(build_mobile_unpair_args(Some("--all"), false).is_err());
     }
 
     #[test]

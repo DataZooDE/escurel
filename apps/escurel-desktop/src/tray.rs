@@ -186,7 +186,9 @@ fn build_menu<R: Runtime>(
     builder = builder.separator();
 
     let open_item = MenuItemBuilder::with_id("open", "Open Escurel").build(app)?;
-    builder = builder.item(&open_item);
+    let quick_capture_item =
+        MenuItemBuilder::with_id("quick_capture", "Quick Capture…").build(app)?;
+    builder = builder.item(&open_item).item(&quick_capture_item);
 
     // Knowledge Base switcher submenu
     let mut ws_sub = SubmenuBuilder::new(app, "Knowledge Bases");
@@ -262,6 +264,10 @@ fn current_exe_dir() -> Option<PathBuf> {
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
         "open" => show_main_window(app),
+        "quick_capture" => {
+            show_main_window(app);
+            let _ = app.emit("escurel://open-quick-capture", ());
+        }
         "conflicts" => {
             show_main_window(app);
             let _ = app.emit("escurel://navigate", "overview");

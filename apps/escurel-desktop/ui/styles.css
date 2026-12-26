@@ -5002,3 +5002,539 @@ code {
     border-bottom: none;
   }
 }
+
+/* =========================================================
+ * Mobile Companion Pairing Card (Settings)
+ * ========================================================= */
+.mobile-ts-hint {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+}
+
+.mobile-ts-hint-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warning-ink);
+  margin-bottom: 6px;
+}
+
+.mobile-ts-hint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mobile-ts-hint-cmd {
+  flex: 1;
+  min-width: 180px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: #FFFFFF;
+  border: 1px solid var(--warning-border);
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  overflow-x: auto;
+}
+
+.mobile-pair-form {
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mobile-qr-panel {
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--inset-bg);
+}
+
+.mobile-qr-card {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.mobile-qr-svg-host {
+  width: 188px;
+  height: 188px;
+  padding: 8px;
+  background: #FFFFFF;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.mobile-qr-svg-host svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.mobile-qr-meta {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-qr-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mobile-qr-uri-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mobile-qr-uri-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.mobile-devices-section {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.mobile-devices-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-subtle);
+  margin-bottom: 8px;
+}
+
+.input-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* =========================================================
+ * Quick Capture Modal & Mobile Capture Sheet
+ * ========================================================= */
+.modal-sheet-qc {
+  max-width: 540px;
+}
+
+.qc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.qc-media-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qc-file-label {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qc-hidden-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.qc-mobile-only {
+  display: none;
+}
+
+.qc-file-drop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--inset-bg);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.qc-file-drop.is-dragover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.qc-file-drop.has-file {
+  border-style: solid;
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--ink);
+}
+
+.qc-textarea {
+  resize: vertical;
+  min-height: 92px;
+  font-family: inherit;
+}
+
+.qc-receipt {
+  text-align: center;
+  padding: 28px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.qc-receipt-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid var(--success-border);
+}
+
+.qc-receipt-badge.is-offline {
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border-color: var(--warning-border);
+}
+
+.qc-receipt-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.qc-receipt-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  max-width: 380px;
+}
+
+#qc-record-btn.is-recording {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+/* =========================================================
+ * Mobile Shell (data-platform="android" or viewport <=767px)
+ * ========================================================= */
+.mobile-topbar,
+.mobile-bottom-nav {
+  display: none;
+}
+
+.mobile-skills-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.mobile-skills-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mobile-skills-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mobile-skill-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas-bg);
+}
+
+.mobile-skill-card-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.mobile-skill-card-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mobile-skill-card-desc {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.mobile-nav-tab {
+  position: relative;
+  flex: 1;
+  min-width: 56px;
+  min-height: 44px;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+
+.mobile-nav-tab.active {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.mobile-tab-badge {
+  position: absolute;
+  top: 3px;
+  right: calc(50% - 20px);
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #FFFFFF;
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-capture-pill {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+}
+
+.mobile-capture-pill:active {
+  background: var(--primary-hover);
+}
+
+.mobile-brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--primary);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.mobile-target-select {
+  min-height: 36px;
+  max-width: 55vw;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--inset-bg);
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+}
+
+html[data-platform="android"] .app-shell,
+html[data-platform="android"] .app-shell.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+html[data-platform="android"] .sidebar,
+html[data-platform="android"] .topbar,
+html[data-platform="android"] .qc-shortcut-chip {
+  display: none !important;
+}
+
+html[data-platform="android"] .mobile-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 52px;
+  padding: 6px 12px;
+  padding-top: max(6px, env(safe-area-inset-top));
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas-bg);
+  flex-shrink: 0;
+}
+
+html[data-platform="android"] .mobile-topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+html[data-platform="android"] .mobile-bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
+  background: var(--canvas-bg);
+  border-top: 1px solid var(--line);
+}
+
+html[data-platform="android"] .detail-pane {
+  padding-bottom: calc(64px + env(safe-area-inset-bottom));
+}
+
+html[data-platform="android"] .mobile-touch-btn {
+  min-height: 44px;
+  padding-left: 14px;
+  padding-right: 14px;
+}
+
+html[data-platform="android"] .qc-mobile-only {
+  display: inline-flex;
+}
+
+html[data-platform="android"] .modal-backdrop {
+  align-items: flex-end;
+  padding: 0;
+}
+
+html[data-platform="android"] .modal-sheet {
+  width: 100%;
+  max-width: 100%;
+  max-height: 92vh;
+  border-radius: 16px 16px 0 0;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+@media (max-width: 767px) {
+  .app-shell,
+  .app-shell.sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sidebar,
+  .topbar,
+  .qc-shortcut-chip {
+    display: none !important;
+  }
+
+  .mobile-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 52px;
+    padding: 6px 12px;
+    padding-top: max(6px, env(safe-area-inset-top));
+    border-bottom: 1px solid var(--line);
+    background: var(--canvas-bg);
+    flex-shrink: 0;
+  }
+
+  .mobile-topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .mobile-bottom-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
+    background: var(--canvas-bg);
+    border-top: 1px solid var(--line);
+  }
+
+  .detail-pane {
+    padding-bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-touch-btn {
+    min-height: 44px;
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .qc-mobile-only {
+    display: inline-flex;
+  }
+
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .modal-sheet {
+    width: 100%;
+    max-width: 100%;
+    max-height: 92vh;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .mobile-qr-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

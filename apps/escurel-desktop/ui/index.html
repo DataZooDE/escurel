@@ -360,6 +360,19 @@
 
       <!-- Right Detail Pane -->
       <main class="detail-pane">
+        <!-- Mobile Compact Top Bar (shown on Android / <=767px) -->
+        <header id="mobile-topbar" class="mobile-topbar">
+          <div class="mobile-topbar-brand">
+            <span class="mobile-brand-mark" aria-hidden="true">E</span>
+            <select id="mobile-target-select" class="mobile-target-select" aria-label="Knowledge Base and Target"></select>
+          </div>
+          <div class="mobile-topbar-actions">
+            <button id="mobile-pair-open-btn" type="button" class="btn btn-sm mobile-touch-btn">
+              Pair &amp; Settings
+            </button>
+          </div>
+        </header>
+
         <header class="topbar" data-tauri-drag-region>
           <div class="topbar-left" data-tauri-drag-region>
             <button
@@ -708,6 +721,17 @@
               </div>
             </div>
             <div id="inbox-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Skills (Mobile-first skill list & manual trigger) -->
+          <section id="view-skills" class="view-panel hidden">
+            <div class="mobile-skills-header">
+              <h2 class="mobile-skills-title">Skills</h2>
+              <button id="mobile-skills-refresh-btn" type="button" class="btn btn-sm mobile-touch-btn">
+                Refresh
+              </button>
+            </div>
+            <div id="mobile-skills-list" class="mobile-skills-list"></div>
           </section>
 
           <!-- View: Runs & Harnesses (Full-bleed shared <escurel-runs-panel>) -->
@@ -1382,6 +1406,97 @@
               </div>
             </div>
 
+            <div id="settings-mobile-companion-card" class="pref-group">
+              <div class="pref-group-label">Mobile Companion</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title-row">
+                      <span class="pref-row-title">Phone &amp; Tablet Pairing</span>
+                      <span id="mobile-ts-pill" class="pill pill-stopped">
+                        <span class="pill-dot"></span>
+                        <span id="mobile-ts-pill-text">Checking…</span>
+                      </span>
+                    </div>
+                    <div id="mobile-companion-desc" class="pref-row-desc">
+                      Pair Escurel Mobile over Tailscale HTTPS with revocable, hashed companion tokens.
+                    </div>
+                  </div>
+                  <button id="mobile-status-refresh-btn" type="button" class="btn btn-sm">
+                    Refresh
+                  </button>
+                </div>
+
+                <div id="mobile-ts-hint-box" class="mobile-ts-hint hidden">
+                  <div class="mobile-ts-hint-title">Tailscale Serve is not active</div>
+                  <div class="mobile-ts-hint-row">
+                    <code id="mobile-ts-hint-cmd" class="mobile-ts-hint-cmd"></code>
+                    <button id="mobile-ts-copy-hint-btn" type="button" class="btn btn-sm">
+                      Copy
+                    </button>
+                  </div>
+                </div>
+
+                <div class="mobile-pair-form">
+                  <div class="gw-form-grid">
+                    <div class="field">
+                      <label for="mobile-pair-workspace">Knowledge base</label>
+                      <select id="mobile-pair-workspace" class="input"></select>
+                    </div>
+                    <div class="field">
+                      <label for="mobile-pair-label">Device label</label>
+                      <input
+                        id="mobile-pair-label"
+                        type="text"
+                        class="input"
+                        placeholder="Pixel 9 / iPhone"
+                        autocomplete="off"
+                      />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="mobile-pair-url">Tailscale / Remote HTTPS URL (optional override)</label>
+                    <input
+                      id="mobile-pair-url"
+                      type="text"
+                      class="input"
+                      placeholder="https://my-mac.tail1234.ts.net"
+                      spellcheck="false"
+                      autocomplete="off"
+                    />
+                  </div>
+                  <div class="gw-form-actions">
+                    <span id="mobile-pair-feedback" class="inline-feedback-text"></span>
+                    <button id="mobile-generate-qr-btn" type="button" class="btn btn-sm btn-primary">
+                      Generate Pairing QR
+                    </button>
+                  </div>
+                </div>
+
+                <div id="mobile-qr-panel" class="mobile-qr-panel hidden">
+                  <div class="mobile-qr-card">
+                    <div id="mobile-qr-svg-host" class="mobile-qr-svg-host" role="img" aria-label="Mobile pairing QR code"></div>
+                    <div class="mobile-qr-meta">
+                      <div class="mobile-qr-title">Scan with Escurel Mobile</div>
+                      <p class="field-hint">
+                        This link grants revocable access for this device. Do not share screenshots.
+                      </p>
+                      <div class="mobile-qr-uri-row">
+                        <input id="mobile-pair-uri-input" type="text" class="input input-mono" readonly aria-label="Pairing URI" />
+                        <button id="mobile-copy-uri-btn" type="button" class="btn btn-sm">Copy</button>
+                        <button id="mobile-hide-qr-btn" type="button" class="btn btn-sm btn-ghost">Hide</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="mobile-devices-section">
+                  <div class="mobile-devices-label">Paired Devices</div>
+                  <div id="mobile-devices-list" class="gw-list"></div>
+                </div>
+              </div>
+            </div>
+
             <div class="pref-group">
               <div class="pref-group-label">Maintenance</div>
               <div class="pref-card">
@@ -1644,6 +1759,37 @@
           </section>
         </div>
       </main>
+
+      <!-- Mobile Bottom Navigation Bar (shown on Android / <=767px) -->
+      <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile navigation">
+        <button type="button" class="mobile-nav-tab" data-mobile-view="inbox" aria-label="Inbox">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+            <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+          </svg>
+          <span>Inbox</span>
+          <span id="mobile-inbox-badge" class="mobile-tab-badge hidden">0</span>
+        </button>
+        <button type="button" class="mobile-nav-tab" data-mobile-view="explore" aria-label="Explore">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m21 21-4.35-4.35" />
+          </svg>
+          <span>Explore</span>
+        </button>
+        <button type="button" class="mobile-nav-tab" data-mobile-view="skills" aria-label="Skills">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2 2 7l10 5 10-5-10-5z" />
+            <path d="m2 17 10 5 10-5" />
+            <path d="m2 12 10 5 10-5" />
+          </svg>
+          <span>Skills</span>
+        </button>
+        <button type="button" id="mobile-capture-pill" class="mobile-capture-pill" aria-label="Quick Capture">
+          <span aria-hidden="true">+</span>
+          <span>Capture</span>
+        </button>
+      </nav>
       <div id="toast-slot" class="toast-stack" aria-live="polite" aria-label="Notifications"></div>
     </div>
 
@@ -1988,6 +2134,133 @@
         </div>
         <div id="sync-migration-footer" class="modal-footer hidden">
           <button id="sync-migration-close-btn" type="button" class="btn btn-primary">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick Capture Modal / Mobile Capture Sheet -->
+    <div
+      id="modal-quick-capture"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="qc-modal-title"
+    >
+      <div class="modal-sheet modal-sheet-qc">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <h2 id="qc-modal-title" class="modal-title">Quick Capture</h2>
+            <span class="chip chip-muted qc-shortcut-chip">⌘/Ctrl+⇧+N</span>
+          </div>
+          <button id="qc-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+        </div>
+
+        <div id="qc-form-body" class="modal-body qc-body">
+          <div class="qc-media-actions">
+            <label class="btn btn-sm mobile-touch-btn qc-file-label">
+              <span>File</span>
+              <input id="qc-file-input" type="file" class="qc-hidden-input" />
+            </label>
+            <label class="btn btn-sm mobile-touch-btn qc-file-label qc-mobile-only">
+              <span>Photo</span>
+              <input id="qc-photo-input" type="file" accept="image/*" capture="environment" class="qc-hidden-input" />
+            </label>
+            <button id="qc-record-btn" type="button" class="btn btn-sm mobile-touch-btn hidden">
+              Record Audio
+            </button>
+          </div>
+
+          <div id="qc-file-drop" class="qc-file-drop">
+            <span id="qc-file-summary">Drop a file here, or paste text / URL below</span>
+            <button id="qc-clear-file-btn" type="button" class="btn btn-sm btn-ghost hidden">Clear</button>
+          </div>
+
+          <div class="field">
+            <label for="qc-title">Title (optional)</label>
+            <input id="qc-title" type="text" class="input" placeholder="Short headline" autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="qc-body">Note or URL</label>
+            <textarea
+              id="qc-body"
+              class="input qc-textarea"
+              rows="4"
+              placeholder="Paste text, a link, or jot down a quick note…"
+            ></textarea>
+          </div>
+
+          <div class="gw-form-grid">
+            <div class="field">
+              <label for="qc-workspace">Knowledge base</label>
+              <select id="qc-workspace" class="input"></select>
+            </div>
+            <div class="field">
+              <label for="qc-skill">Skill (optional)</label>
+              <input id="qc-skill" type="text" class="input" list="qc-skill-options" placeholder="auto / inbox" autocomplete="off" />
+              <datalist id="qc-skill-options"></datalist>
+            </div>
+          </div>
+
+          <div id="qc-error" class="field-error hidden" role="alert"></div>
+        </div>
+
+        <div id="qc-receipt-body" class="modal-body qc-receipt hidden" role="status" aria-live="polite">
+          <div id="qc-receipt-badge" class="qc-receipt-badge">Captured</div>
+          <div id="qc-receipt-title" class="qc-receipt-title"></div>
+          <p id="qc-receipt-desc" class="qc-receipt-desc"></p>
+        </div>
+
+        <div class="modal-footer modal-footer-split">
+          <span id="qc-footer-hint" class="sync-footer-note">Saved durably before sending</span>
+          <div class="header-btn-group">
+            <button id="qc-cancel-btn" type="button" class="btn">Cancel</button>
+            <button id="qc-open-inbox-btn" type="button" class="btn btn-primary hidden">Open in Inbox</button>
+            <button id="qc-submit-btn" type="button" class="btn btn-primary">Capture</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mobile Pair & Target Settings Sheet -->
+    <div
+      id="modal-mobile-pair"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mobile-pair-sheet-title"
+    >
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="mobile-pair-sheet-title" class="modal-title">Pair with Desktop</h2>
+          <button id="mobile-pair-sheet-close-btn" type="button" class="icon-btn" aria-label="Close">×</button>
+        </div>
+        <div class="modal-body qc-body">
+          <p class="sync-panel-note">
+            Scan the QR code in Escurel Desktop → Settings → Mobile Companion, or paste the pairing link.
+          </p>
+          <button id="mobile-scan-qr-btn" type="button" class="btn btn-primary mobile-touch-btn">
+            Scan QR Code
+          </button>
+          <div class="field">
+            <label for="mobile-pair-uri-paste">Pairing link (<code>escurel://pair?...</code>)</label>
+            <input
+              id="mobile-pair-uri-paste"
+              type="text"
+              class="input input-mono"
+              placeholder="escurel://pair?url=https%3A%2F%2F..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div id="mobile-pair-sheet-error" class="field-error hidden" role="alert"></div>
+          <div id="mobile-pair-sheet-list" class="gw-list"></div>
+        </div>
+        <div class="modal-footer modal-footer-split">
+          <button id="mobile-pair-sheet-cancel-btn" type="button" class="btn">Close</button>
+          <button id="mobile-pair-uri-submit-btn" type="button" class="btn btn-primary">
+            Connect Device
+          </button>
         </div>
       </div>
     </div>
