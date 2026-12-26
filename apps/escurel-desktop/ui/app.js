@@ -5247,10 +5247,12 @@
         if (window.__TAURI__?.core?.invoke && typeof mod.mountEscurelExplorer === "function") {
           el = mod.mountEscurelExplorer(mountEl, {
             workspace: wsName,
+            compactMobile: Boolean(state.platformMobile),
             ...(initialPageId ? { initialPageId } : {}),
           });
         } else {
           el = document.createElement("escurel-knowledge-explorer");
+          el.compactMobile = Boolean(state.platformMobile);
           if (initialPageId) el.initialPageId = initialPageId;
           el.transport = new mod.TauriTransport({
             workspace: wsName,
@@ -5350,10 +5352,15 @@
         const hasRealTauri = Boolean(window.__TAURI__?.core?.invoke);
         if (viewId === "inbox") {
           if (hasRealTauri && typeof mod.mountEscurelInbox === "function") {
-            el = mod.mountEscurelInbox(mountEl, { workspace: wsName, pushActive: state.pushConnected });
+            el = mod.mountEscurelInbox(mountEl, {
+              workspace: wsName,
+              pushActive: state.pushConnected,
+              compactMobile: Boolean(state.platformMobile),
+            });
           } else {
             el = document.createElement("escurel-inbox-panel");
             el.pushActive = state.pushConnected;
+            el.compactMobile = Boolean(state.platformMobile);
             el.transport = new mod.TauriTransport({
               workspace: wsName,
               invoke: (cmd, args) => tauriInvoke(cmd, args),
@@ -5363,6 +5370,7 @@
           if (el) {
             el.hideHeader = true;
             el.pushActive = state.pushConnected;
+            el.compactMobile = Boolean(state.platformMobile);
             el.outboxItems = state.outboxItems;
             if (state.inboxInitialDraftId) {
               el.initialDraftId = state.inboxInitialDraftId;

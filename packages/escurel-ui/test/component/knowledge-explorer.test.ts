@@ -570,4 +570,128 @@ describe('<escurel-knowledge-explorer>', () => {
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.not.exist;
   });
+
+  it('uses single-column master-detail layout at 390×844 with Back button and zero horizontal clipping', async () => {
+    const transport = createFakeTransport({ includeDrafts: true });
+    const wrapper = await fixture<HTMLDivElement>(
+      html`<div style="width: 390px; height: 844px; overflow: hidden;">
+        <escurel-knowledge-explorer
+          .transport=${transport}
+          .showDraftsInSidebar=${true}
+        ></escurel-knowledge-explorer>
+      </div>`,
+    );
+    const el = wrapper.querySelector('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    const shell = () => el.shadowRoot!.querySelector('.shell') as HTMLElement;
+    const catalogue = () => el.shadowRoot!.querySelector('.pane-catalogue') as HTMLElement;
+    const docPane = () => el.shadowRoot!.querySelector('.pane-document') as HTMLElement;
+    const contextPane = () => el.shadowRoot!.querySelector('.pane-context') as HTMLElement;
+
+    // Default narrow view shows catalogue list full-width, hides document & context rail.
+    expect(getComputedStyle(catalogue()).display).to.not.equal('none');
+    expect(getComputedStyle(docPane()).display).to.equal('none');
+    expect(getComputedStyle(contextPane()).display).to.equal('none');
+    expect(catalogue().getBoundingClientRect().width).to.be.closeTo(390, 2);
+    expect(shell().scrollWidth).to.be.at.most(390);
+
+    // Expand a skill and tap a record -> switches to full-width document pane with Back button.
+    const skillBtn = Array.from(catalogue().querySelectorAll<HTMLButtonElement>('button.skill-row')).find((b) =>
+      b.textContent?.includes('Supplier Risk & Vendor SLA'),
+    );
+    expect(skillBtn).to.exist;
+    skillBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await el.updateComplete;
+
+    // Clicking skill opens skill detail pane with Back button; go back and open an instance record.
+    expect(getComputedStyle(docPane()).display).to.not.equal('none');
+    expect(getComputedStyle(catalogue()).display).to.equal('none');
+    expect(docPane().getBoundingClientRect().width).to.be.closeTo(390, 2);
+    expect(getComputedStyle(contextPane()).display).to.equal('none');
+
+    const skillBack = docPane().querySelector<HTMLButtonElement>('button[data-action="mobile-back"]');
+    expect(skillBack).to.exist;
+    expect(skillBack!.textContent).to.include('Back');
+    expect(getComputedStyle(skillBack!).display).to.not.equal('none');
+    skillBack!.click();
+    await el.updateComplete;
+
+    expect(getComputedStyle(catalogue()).display).to.not.equal('none');
+    expect(getComputedStyle(docPane()).display).to.equal('none');
+
+    const instBtn = Array.from(catalogue().querySelectorAll<HTMLButtonElement>('button.instance-row'))[0];
+    expect(instBtn).to.exist;
+    instBtn!.click();
+    await new Promise((r) => setTimeout(r, 50));
+    await el.updateComplete;
+
+    expect(getComputedStyle(catalogue()).display).to.equal('none');
+    expect(getComputedStyle(docPane()).display).to.not.equal('none');
+    expect(docPane().getBoundingClientRect().width).to.be.closeTo(390, 2);
+    expect(shell().scrollWidth).to.be.at.most(390);
+    expect(docPane().scrollWidth).to.be.at.most(390);
+
+    const toolbar = docPane().querySelector('.doc-toolbar') as HTMLElement;
+    expect(toolbar).to.exist;
+    expect(toolbar.scrollWidth).to.be.at.most(toolbar.clientWidth + 1);
+
+    // Toggling context rail opens it as an overlay sheet, not a squeezed column.
+    docPane().querySelector<HTMLButtonElement>('button[data-action="toggle-context"]')?.click();
+    await el.updateComplete;
+    expect(getComputedStyle(contextPane()).display).to.not.equal('none');
+    expect(getComputedStyle(contextPane()).position).to.equal('absolute');
+
+    // Back returns to catalogue and closes overlay rail.
+    const pageBack = docPane().querySelector<HTMLButtonElement>('button[data-action="mobile-back"]');
+    expect(pageBack).to.exist;
+    pageBack!.click();
+    await el.updateComplete;
+    expect(getComputedStyle(catalogue()).display).to.not.equal('none');
+    expect(getComputedStyle(docPane()).display).to.equal('none');
+    expect(getComputedStyle(contextPane()).display).to.equal('none');
+  });
+
+  it('supports compactMobile property in wide containers including draft view', async () => {
+    const transport = createFakeTransport({ includeDrafts: true });
+    const wrapper = await fixture<HTMLDivElement>(
+      html`<div style="width: 1120px; height: 844px;">
+        <escurel-knowledge-explorer
+          .transport=${transport}
+          .showDraftsInSidebar=${true}
+          .compactMobile=${true}
+        ></escurel-knowledge-explorer>
+      </div>`,
+    );
+    const el = wrapper.querySelector('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    const catalogue = () => el.shadowRoot!.querySelector('.pane-catalogue') as HTMLElement;
+    const docPane = () => el.shadowRoot!.querySelector('.pane-document') as HTMLElement;
+    const contextPane = () => el.shadowRoot!.querySelector('.pane-context') as HTMLElement;
+
+    expect(getComputedStyle(catalogue()).display).to.not.equal('none');
+    expect(getComputedStyle(docPane()).display).to.equal('none');
+    expect(getComputedStyle(contextPane()).display).to.equal('none');
+
+    await el.openDraft('draft-nordic-sla-01');
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    expect(getComputedStyle(catalogue()).display).to.equal('none');
+    expect(getComputedStyle(docPane()).display).to.not.equal('none');
+    expect(getComputedStyle(contextPane()).display).to.equal('none');
+
+    const backBtn = docPane().querySelector<HTMLButtonElement>('button[data-action="mobile-back"]');
+    expect(backBtn).to.exist;
+    expect(getComputedStyle(backBtn!).display).to.not.equal('none');
+    backBtn!.click();
+    await el.updateComplete;
+
+    expect(getComputedStyle(catalogue()).display).to.not.equal('none');
+    expect(getComputedStyle(docPane()).display).to.equal('none');
+  });
 });

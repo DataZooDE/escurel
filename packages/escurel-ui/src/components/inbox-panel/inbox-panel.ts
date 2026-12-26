@@ -141,6 +141,7 @@ export class EscurelInboxPanel extends LitElement {
   @property({ type: Number }) holdMs = 8000;
   @property({ type: Boolean }) inlinePreview = false;
   @property({ type: Boolean }) pushActive = false;
+  @property({ type: Boolean, attribute: 'compact-mobile', reflect: true }) compactMobile = false;
 
   @state() private tab: 'inbox' | 'log' = 'inbox';
   @state() private inbox: PagedRows = { events: [], hasMore: false };
@@ -3069,7 +3070,9 @@ export class EscurelInboxPanel extends LitElement {
       return {
         label: 'Paused',
         tone: 'warn',
-        hint: 'Paused — start the local runner to process this item.',
+        hint: this.compactMobile
+          ? 'Paused — waiting for runner.'
+          : 'Paused — start the local runner to process this item.',
       };
     }
     return {
@@ -4336,7 +4339,7 @@ export class EscurelInboxPanel extends LitElement {
     ).length;
     const inboxCount = this.visibleDrafts.length + groupedUnassignedCount;
     const statusAndActions = html`
-      ${hasOnline
+      ${hasOnline || this.compactMobile
         ? nothing
         : html`<button
             type="button"
@@ -4346,16 +4349,18 @@ export class EscurelInboxPanel extends LitElement {
           >
             Runner offline · Start
           </button>`}
-      <button
-        type="button"
-        data-action="quick-capture"
-        @click=${() =>
-          this.dispatchEvent(
-            new CustomEvent('escurel-quick-capture', { bubbles: true, composed: true }),
-          )}
-      >
-        + Capture
-      </button>
+      ${this.compactMobile
+        ? nothing
+        : html`<button
+            type="button"
+            data-action="quick-capture"
+            @click=${() =>
+              this.dispatchEvent(
+                new CustomEvent('escurel-quick-capture', { bubbles: true, composed: true }),
+              )}
+          >
+            + Capture
+          </button>`}
       <button
         type="button"
         class="primary"

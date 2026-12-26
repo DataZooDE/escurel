@@ -40,10 +40,11 @@ export function createTauriTransport(workspace: string): TauriTransport {
 
 export function mountEscurelExplorer(
   container: HTMLElement,
-  options: { workspace: string; initialPageId?: string },
+  options: { workspace: string; initialPageId?: string; compactMobile?: boolean },
 ): EscurelKnowledgeExplorer {
   const el = document.createElement('escurel-knowledge-explorer') as EscurelKnowledgeExplorer;
   if (options.initialPageId) el.initialPageId = options.initialPageId;
+  if (options.compactMobile !== undefined) el.compactMobile = Boolean(options.compactMobile);
   el.hostCapabilities = ['show-runs', 'open-run', 'open-thread'];
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
@@ -94,10 +95,11 @@ export function mountEscurelChat(
 
 export function mountEscurelInbox(
   container: HTMLElement,
-  options: { workspace: string; pushActive?: boolean },
+  options: { workspace: string; pushActive?: boolean; compactMobile?: boolean },
 ): EscurelInboxPanel {
   const el = document.createElement('escurel-inbox-panel') as EscurelInboxPanel;
   if (options.pushActive !== undefined) el.pushActive = options.pushActive;
+  if (options.compactMobile !== undefined) el.compactMobile = Boolean(options.compactMobile);
   el.transport = new TauriTransport({ workspace: options.workspace });
   container.replaceChildren(el);
   return el;

@@ -60,6 +60,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     initialDraftId: { type: String },
     hostCapabilities: { attribute: false },
     showDraftsInSidebar: { type: Boolean },
+    compactMobile: { type: Boolean, attribute: 'compact-mobile', reflect: true },
   };
 
   /**
@@ -68,6 +69,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
    */
   @property({ attribute: false }) hostCapabilities: HostCapabilities = [];
   @property({ type: Boolean }) showDraftsInSidebar = false;
+  @property({ type: Boolean, attribute: 'compact-mobile', reflect: true }) compactMobile = false;
 
   @property({ attribute: false }) transport: EscurelTransport | undefined;
   @property({ type: String }) initialPageId: string | undefined;
@@ -98,6 +100,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private recentRuns: RecentRunEntry[] = [];
   @state() private contextOpen = false;
   @state() private isWideViewport = false;
+  @state() private mobileDetailOpen = false;
 
   @state() private rawMode = false;
   @state() private rawContent = '';
@@ -317,6 +320,25 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border-color: #FCD34D;
         font-weight: 700;
       }
+      .mobile-back-btn {
+        display: none;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #F8FAFC);
+        color: var(--vscode-foreground, #0F172A);
+        font-size: 12.5px;
+        font-weight: 500;
+        white-space: nowrap;
+        flex-shrink: 0;
+        cursor: pointer;
+      }
+      .mobile-back-btn:hover {
+        background: var(--vscode-list-hoverBackground, #F1F5F9);
+      }
       @container (max-width: 1039px) {
         .shell,
         .shell.context-open {
@@ -331,6 +353,142 @@ export class EscurelKnowledgeExplorer extends LitElement {
           z-index: 20;
           box-shadow: -8px 0 24px rgba(15, 23, 42, 0.14);
         }
+      }
+      @container (max-width: 780px) {
+        .shell,
+        .shell.context-open {
+          grid-template-columns: minmax(0, 1fr);
+          overflow-x: hidden;
+        }
+        .shell .pane-catalogue {
+          display: flex;
+          border-right: none;
+          min-width: 0;
+        }
+        .shell .pane-document {
+          display: none;
+          min-width: 0;
+          max-width: 100%;
+          overflow-x: hidden;
+        }
+        .shell.detail-open .pane-catalogue {
+          display: none;
+        }
+        .shell.detail-open .pane-document {
+          display: flex;
+        }
+        .shell .mobile-back-btn {
+          display: inline-flex;
+        }
+        .shell .doc-toolbar {
+          padding: 0 8px;
+          gap: 6px;
+          min-width: 0;
+          max-width: 100%;
+        }
+        .shell .doc-path {
+          flex: 1 1 0;
+          min-width: 0;
+        }
+        .shell .doc-measure {
+          min-width: 0;
+          max-width: 100%;
+          overflow-x: hidden;
+        }
+        .shell .draft-toolbar-row {
+          padding: 8px 12px 0;
+          justify-content: space-between;
+          align-items: center;
+          gap: 8px;
+        }
+        .shell .draft-review-wrap {
+          padding: 12px 12px 10px;
+        }
+        .shell .draft-diff {
+          padding: 0 12px 16px;
+        }
+        .shell .connections-section {
+          margin: 12px 12px 20px;
+        }
+        .shell .raw-wrap {
+          padding: 10px;
+        }
+        .shell.context-open .pane-context {
+          position: absolute;
+          top: 0;
+          right: 0;
+          bottom: 0;
+          width: min(320px, 92%);
+          z-index: 25;
+          box-shadow: -8px 0 24px rgba(15, 23, 42, 0.18);
+        }
+      }
+      .shell.compact-mobile,
+      .shell.compact-mobile.context-open {
+        grid-template-columns: minmax(0, 1fr);
+        overflow-x: hidden;
+      }
+      .shell.compact-mobile .pane-catalogue {
+        display: flex;
+        border-right: none;
+        min-width: 0;
+      }
+      .shell.compact-mobile .pane-document {
+        display: none;
+        min-width: 0;
+        max-width: 100%;
+        overflow-x: hidden;
+      }
+      .shell.compact-mobile.detail-open .pane-catalogue {
+        display: none;
+      }
+      .shell.compact-mobile.detail-open .pane-document {
+        display: flex;
+      }
+      .shell.compact-mobile .mobile-back-btn {
+        display: inline-flex;
+      }
+      .shell.compact-mobile .doc-toolbar {
+        padding: 0 8px;
+        gap: 6px;
+        min-width: 0;
+        max-width: 100%;
+      }
+      .shell.compact-mobile .doc-path {
+        flex: 1 1 0;
+        min-width: 0;
+      }
+      .shell.compact-mobile .doc-measure {
+        min-width: 0;
+        max-width: 100%;
+        overflow-x: hidden;
+      }
+      .shell.compact-mobile .draft-toolbar-row {
+        padding: 8px 12px 0;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      .shell.compact-mobile .draft-review-wrap {
+        padding: 12px 12px 10px;
+      }
+      .shell.compact-mobile .draft-diff {
+        padding: 0 12px 16px;
+      }
+      .shell.compact-mobile .connections-section {
+        margin: 12px 12px 20px;
+      }
+      .shell.compact-mobile .raw-wrap {
+        padding: 10px;
+      }
+      .shell.compact-mobile.context-open .pane-context {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: min(320px, 92%);
+        z-index: 25;
+        box-shadow: -8px 0 24px rgba(15, 23, 42, 0.18);
       }
       .brand-row {
         display: flex;
@@ -601,6 +759,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
         justify-content: flex-end;
         padding: 8px 20px 0;
       }
+      .draft-toolbar-row .context-toggle {
+        margin-left: auto;
+      }
       .raw-draft-details > summary {
         cursor: pointer;
         font-size: 0.82em;
@@ -765,7 +926,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   private readonly onWindowKeydown = (e: KeyboardEvent): void => {
     if (e.key !== 'Escape') return;
     this.closeOverflowMenus();
-    if (!this.isWideViewport && this.contextOpen) {
+    if ((!this.isWideViewport || this.compactMobile) && this.contextOpen) {
       this.contextOpen = false;
     }
   };
@@ -818,7 +979,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   private syncRailForView(view: ActiveView): void {
-    if (this.isWideViewport) {
+    if (this.isWideViewport && !this.compactMobile) {
       if (view.kind === 'page' || view.kind === 'skill') {
         this.contextOpen = this.readRailPref() ?? true;
       } else {
@@ -832,16 +993,32 @@ export class EscurelKnowledgeExplorer extends LitElement {
   private toggleContextRail(): void {
     const next = !this.contextOpen;
     this.contextOpen = next;
-    if (this.isWideViewport && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
+    if (this.isWideViewport && !this.compactMobile && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
       this.writeRailPref(next);
     }
   }
 
   private closeContextRail(): void {
     this.contextOpen = false;
-    if (this.isWideViewport && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
+    if (this.isWideViewport && !this.compactMobile && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
       this.writeRailPref(false);
     }
+  }
+
+  private backToCatalogue(): void {
+    this.mobileDetailOpen = false;
+    this.contextOpen = false;
+    this.closeOverflowMenus();
+  }
+
+  private renderMobileBackButton() {
+    return html`<button
+      type="button"
+      class="mobile-back-btn"
+      data-action="mobile-back"
+      aria-label="Back to list"
+      @click=${() => this.backToCatalogue()}
+    >← Back</button>`;
   }
 
   private closeOverflowMenus(): void {
@@ -857,7 +1034,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     );
     if (!inOverflow) this.closeOverflowMenus();
 
-    if (!this.isWideViewport && this.contextOpen) {
+    if ((!this.isWideViewport || this.compactMobile) && this.contextOpen) {
       const inRail = path.some(
         (n) =>
           n instanceof HTMLElement &&
@@ -874,6 +1051,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   /** Leaves whatever is on screen: nothing of the old view may show, or be saved, under the new one. */
   private navigate(view: ActiveView): number {
     this.activeView = view;
+    this.mobileDetailOpen = view.kind !== 'home';
     this.confirmDeletePageId = undefined;
     this.rawMode = false;
     this.rawContent = '';
@@ -919,6 +1097,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   override updated(changed: Map<string | number | symbol, unknown>): void {
+    if (changed.has('compactMobile') && (this.compactMobile || changed.get('compactMobile') === true)) {
+      this.syncRailForView(this.activeView);
+    }
     if (changed.has('transport') && this.transport && this.transport !== this.lastTransport) {
       this.lastTransport = this.transport;
       void this.bootstrap();
@@ -1085,7 +1266,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   /** The gateway names an outbound target by its slug, which only `resolve` turns into a page. */
   private async openEdge(edge: NeighbourEdge): Promise<void> {
-    if (!this.isWideViewport) this.contextOpen = false;
+    if (!this.isWideViewport || this.compactMobile) this.contextOpen = false;
     if (edge.skill && !edge.page_id.includes('/'))
       await this.openWikilink(`[[${edge.skill}::${edge.page_id}]]`);
     else await this.openPage(edge.page_id);
@@ -1653,6 +1834,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       return html`
         <main class="pane-document">
           <div class="doc-toolbar">
+            ${this.renderMobileBackButton()}
             <span class="muted doc-path" title=${skillPageId}>Skills / ${skill?.title ?? view.skillId}</span>
             <div class="toolbar-actions">
               <details class="doc-overflow">
@@ -1758,6 +1940,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ${draft && brief
             ? html`
                 <div class="draft-toolbar-row">
+                  ${this.renderMobileBackButton()}
                   <button
                     type="button"
                     class="context-toggle"
@@ -1879,6 +2062,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${pageBusyLabel}></div>`
           : nothing}
         <div class="doc-toolbar">
+          ${this.renderMobileBackButton()}
           <span class="muted doc-path" title=${view.pageId}>${breadcrumb}</span>
           <div class="toolbar-actions">
             ${this.activePage
@@ -2396,9 +2580,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   override render() {
+    const classes = [
+      'shell',
+      this.contextOpen ? 'context-open' : '',
+      this.compactMobile ? 'compact-mobile' : '',
+      this.mobileDetailOpen ? 'detail-open' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     return html`
       <div
-        class=${`shell${this.contextOpen ? ' context-open' : ''}`}
+        class=${classes}
         @click=${this.onShellClick}
       >
         ${this.renderCatalogue()} ${this.renderDocument()} ${this.renderContextRail()}

@@ -961,4 +961,118 @@ describe('<escurel-inbox-panel>', () => {
       window.clearInterval = origClearInterval;
     }
   });
+
+  it('compactMobile hides duplicate + Capture and Runner offline chrome while keeping triage & draft review functional', async () => {
+    const transport = createInboxTransport(false);
+    transport.listTools = async () => [
+      ...DATAZOO_TEAM_TOOLS,
+      'list_drafts',
+      'get_draft',
+      'promote_draft',
+      'discard_draft',
+    ];
+    const promoted: string[] = [];
+    const draft = {
+      draft_id: 'draft-mobile-1',
+      target_page_id: 'instances/vendor/nordic-freight',
+      content: '---\ntitle: Nordic Freight SLA\n---\n\nUpdated SLA terms for mobile review.\n',
+      content_sha256: 'abc123',
+      base_sha256: null,
+      author: 'agent',
+      event_id: null,
+      status: 'open',
+      reason: 'Updated SLA terms',
+      decided_by: null,
+      created_at: '2026-12-26T10:00:00Z',
+      changeset_id: null,
+      base_version: null,
+      run_id: null,
+      root_event_id: null,
+    };
+    transport.listDrafts = async () => [draft];
+    transport.getDraft = async () => draft;
+    transport.promoteDraft = async (draftId) => {
+      promoted.push(draftId);
+      return { ok: true };
+    };
+    const evPaused: EscurelEvent = {
+      event_id: 'evt-mobile-paused',
+      at: '2026-12-26T09:00:00Z',
+      source: 'email',
+      mime: 'text/plain',
+      label_skill: 'vendor',
+      instance_page_id: 'instances/vendor/nordic-freight',
+      status: 'inbox',
+      title: 'Freight delay notice',
+      body: 'Carrier reported a port delay.',
+      provenance: {},
+      kind: 'user',
+      root_event_id: 'evt-mobile-paused',
+      run_id: null,
+    };
+    transport.listInbox = async () => ({
+      events: [evPaused],
+      has_more: false,
+      diagnostics: {
+        checked_at: '2026-12-26T09:05:00Z',
+        complete: true,
+        events: {
+          'evt-mobile-paused': { state: 'requirements_unmet', reason: 'no_runner' },
+        },
+      },
+    });
+
+    const wrapper = await fixture<HTMLDivElement>(
+      html`<div style="width: 390px; height: 844px; overflow: hidden;">
+        <escurel-inbox-panel
+          .transport=${transport}
+          .hideHeader=${true}
+          .compactMobile=${true}
+          .holdMs=${20}
+        ></escurel-inbox-panel>
+      </div>`,
+    );
+    const el = wrapper.querySelector('escurel-inbox-panel') as EscurelInboxPanel;
+    await wait(80);
+    await el.updateComplete;
+
+    // Duplicate + Capture and Runner offline chrome must be hidden on compactMobile.
+    expect(el.shadowRoot?.querySelector('button[data-action="quick-capture"]')).to.not.exist;
+    expect(el.shadowRoot?.querySelector('button[data-action="start-runner"]')).to.not.exist;
+    expect(el.shadowRoot?.textContent).to.not.include('Runner offline');
+    expect(el.shadowRoot?.textContent).to.not.include('start the local runner');
+
+    // Triage event status hint must not instruct user to start local runner.
+    const eventRow = el.shadowRoot?.querySelector<HTMLButtonElement>('.inbox-row[data-event-id="evt-mobile-paused"]');
+    expect(eventRow).to.exist;
+    eventRow!.click();
+    await wait(40);
+    await el.updateComplete;
+    expect(el.shadowRoot?.textContent).to.not.include('start the local runner');
+
+    // Draft review remains fully functional on mobile.
+    const approvalsBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]');
+    expect(approvalsBtn).to.exist;
+    approvalsBtn!.click();
+    await wait(40);
+    await el.updateComplete;
+
+    const draftReview = el.shadowRoot?.querySelector('escurel-draft-review');
+    expect(draftReview).to.exist;
+    const approveBtn = draftReview?.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
+    expect(approveBtn).to.exist;
+    approveBtn!.click();
+    await wait(80);
+    await el.updateComplete;
+    expect(promoted).to.deep.equal(['draft-mobile-1']);
+
+    // Default desktop mode (compactMobile = false) still shows + Capture and Runner offline · Start.
+    const desktopEl = await fixture<EscurelInboxPanel>(
+      html`<escurel-inbox-panel .transport=${transport} .hideHeader=${true}></escurel-inbox-panel>`,
+    );
+    await wait(60);
+    await desktopEl.updateComplete;
+    expect(desktopEl.shadowRoot?.querySelector('button[data-action="quick-capture"]')).to.exist;
+    expect(desktopEl.shadowRoot?.querySelector('button[data-action="start-runner"]')).to.exist;
+  });
 });
