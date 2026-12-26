@@ -612,6 +612,7 @@ impl EscurelProcess {
             // `overrides.indexer`.
             lake: overrides.lake.clone(),
             snapshot_keep: 5,
+            lake_file_retention: std::time::Duration::from_secs(7 * 24 * 3600),
             last_published_epoch: Arc::new(std::sync::Mutex::new(None)),
         };
         // This harness bypasses `EscurelConfig::build` (constructs

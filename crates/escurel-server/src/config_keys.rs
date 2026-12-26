@@ -873,7 +873,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_SNAPSHOT_KEEP",
         component: "Server",
         default: "5",
-        doc: "how many DuckLake snapshots to retain after a successful publish; the GC pass never touches the current snapshot",
+        doc: "how many DuckLake snapshots the periodic GC keeps (it runs on every publish tick); the GC pass never touches the current snapshot. Every expired snapshot leaves the catalog at once, so a small value keeps each DuckLake read cheap; the files are kept by `ESCUREL_LAKE_FILE_RETENTION_SECS`",
+    },
+    ConfigKey {
+        name: "ESCUREL_LAKE_FILE_RETENTION_SECS",
+        component: "Server",
+        default: "604800",
+        doc: "how long a retired Parquet file stays on the object store after its last snapshot expired (seconds; default a week, the catalog's PITR window, so a restored catalog finds its files); `0` deletes it with its last snapshot",
     },
     ConfigKey {
         name: "ESCUREL_WRITER_LEASE",

@@ -417,6 +417,8 @@ pub struct ServerConfig {
     /// `publish_snapshot` (manual or periodic) runs afterwards
     /// (`ESCUREL_SNAPSHOT_KEEP`, default `5`). `0` disables GC.
     pub snapshot_keep: u32,
+    /// See [`crate::EscurelConfig::lake_file_retention`].
+    pub lake_file_retention: std::time::Duration,
     /// The mutation epoch the last successful publish captured,
     /// shared between the `publish_snapshot` admin tool and the
     /// optional periodic [`crate::snapshot_publish::PublishTask`] so
@@ -633,6 +635,8 @@ pub(crate) struct AppState {
     pub(crate) lake: Option<LakeConfig>,
     /// See [`ServerConfig::snapshot_keep`].
     pub(crate) snapshot_keep: u32,
+    /// See [`ServerConfig::lake_file_retention`].
+    pub(crate) lake_file_retention: std::time::Duration,
     /// See [`ServerConfig::last_published_epoch`].
     pub(crate) last_published_epoch: Arc<std::sync::Mutex<Option<u64>>>,
     /// In-process fan-out of freshly captured events to WS
@@ -814,6 +818,7 @@ pub async fn serve(
         reader_mode: config.reader_mode,
         lake: config.lake.clone(),
         snapshot_keep: config.snapshot_keep,
+        lake_file_retention: config.lake_file_retention,
         last_published_epoch: Arc::clone(&config.last_published_epoch),
         // 256 in-flight events per lagging subscriber before it is told
         // to resync — same order as the session dispatcher's buffer.

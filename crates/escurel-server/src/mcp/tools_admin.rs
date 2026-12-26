@@ -2560,7 +2560,17 @@ async fn publish_now(
             .last_published_epoch
             .lock()
             .expect("last_published_epoch lock") = Some(report.epoch);
-        match gc_lake_snapshots(&indexer, lake_cfg, state.snapshot_keep).await {
+        match escurel_index::snapshot::gc_lake_snapshots_with(
+            &indexer,
+            lake_cfg,
+            state.snapshot_keep,
+            escurel_index::snapshot::GcOptions {
+                file_retention: Some(state.lake_file_retention),
+                ..Default::default()
+            },
+        )
+        .await
+        {
             Ok(n) => pruned_snapshots = n,
             Err(e) => {
                 tracing::warn!(

@@ -380,6 +380,20 @@ staying disabled. An **explicit `0` still disables it** — the operator's
 retention math (`ESCUREL_SNAPSHOT_KEEP × interval`) is never overridden
 silently; the server logs a warning that appends will not be compacted.
 
+**GC runs on every tick, and the catalog is what it protects.** Snapshots
+come from every append, prune and status overwrite on a lake-backed
+surface, not only from publishes and compactions, so the GC pass runs on
+every tick whatever else happened (a snapshot listing when there is nothing
+to expire). DuckLake reads `ducklake_file_column_stats` and
+`ducklake_data_file` for every file the catalog still knows, retired ones
+included, on each scan: with a remote Postgres catalog the catalog size is
+paid in egress on every read. `ESCUREL_SNAPSHOT_KEEP` therefore stays small,
+and the *files* are kept separately for `ESCUREL_LAKE_FILE_RETENTION_SECS`
+(default a week, the catalog's PITR window): expiry drops a retired file
+from the catalog at once, `ducklake_cleanup_old_files(older_than => …)`
+deletes the object only once it is older than that
+(docs/notes/discovered/2026-12-26-lake-gc-starved-by-heartbeat.md).
+
 **Volume ceiling.** Object count between compactions is
 *(compaction interval × append rate)*; at the documented 120 writes/min
 per-tenant quota and the 300s default, that is ≤ ~600 objects. Compaction

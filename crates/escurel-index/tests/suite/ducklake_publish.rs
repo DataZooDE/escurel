@@ -347,6 +347,7 @@ async fn a_read_and_a_write_get_through_while_gc_works_through_a_backlog() {
     };
     let opts = GcOptions {
         chunk: 1,
+        file_retention: None,
         between_chunks: Some(Arc::new(between_chunks)),
     };
     let pruned = gc_lake_snapshots_with(&h.indexer, &cfg, 2, opts)

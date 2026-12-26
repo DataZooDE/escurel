@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use escurel_index::IndexerHandle;
-use escurel_index::snapshot::{LakeConfig, gc_lake_snapshots, publish_lake};
+use escurel_index::snapshot::{GcOptions, LakeConfig, gc_lake_snapshots_with, publish_lake};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -44,6 +44,7 @@ pub struct PublishTask {
     keep: u32,
     last_published_epoch: Arc<Mutex<Option<u64>>>,
     compact_min_files: u32,
+    file_retention: Duration,
 }
 
 impl PublishTask {
@@ -65,6 +66,7 @@ impl PublishTask {
             keep,
             last_published_epoch,
             compact_min_files: escurel_index::snapshot::DEFAULT_APPEND_COMPACT_MIN_FILES,
+            file_retention: crate::config::DEFAULT_LAKE_FILE_RETENTION,
         }
     }
 
@@ -73,6 +75,14 @@ impl PublishTask {
     #[must_use]
     pub fn with_compact_min_files(mut self, min_files: u32) -> Self {
         self.compact_min_files = min_files;
+        self
+    }
+
+    /// Keep a retired Parquet file this long after its last snapshot expired (default
+    /// [`crate::config::DEFAULT_LAKE_FILE_RETENTION`], `ESCUREL_LAKE_FILE_RETENTION_SECS`).
+    #[must_use]
+    pub fn with_file_retention(mut self, retention: Duration) -> Self {
+        self.file_retention = retention;
         self
     }
 
@@ -87,6 +97,7 @@ impl PublishTask {
             keep,
             last_published_epoch,
             compact_min_files,
+            file_retention,
         } = self;
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
@@ -95,7 +106,8 @@ impl PublishTask {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        publish_and_gc(&handle, &lake_cfg, keep, compact_min_files, &last_published_epoch)
+                        let gc = GcPolicy { keep, file_retention };
+                        publish_and_gc(&handle, &lake_cfg, gc, compact_min_files, &last_published_epoch)
                             .await;
                     }
                     _ = &mut shutdown_rx => break,
@@ -115,7 +127,7 @@ impl PublishTask {
 async fn publish_and_gc(
     handle: &IndexerHandle,
     lake_cfg: &LakeConfig,
-    keep: u32,
+    gc: GcPolicy,
     compact_min_files: u32,
     last_published_epoch: &Arc<Mutex<Option<u64>>>,
 ) {
@@ -183,12 +195,23 @@ async fn publish_and_gc(
     // DuckLake read then pulled all their statistics from the catalog
     // (docs/notes/discovered/2026-12-26-lake-gc-starved-by-heartbeat.md).
     // With nothing to expire, GC is one snapshot listing.
-    collect_garbage(&indexer, lake_cfg, keep).await;
+    collect_garbage(&indexer, lake_cfg, gc).await;
+}
+
+/// What a GC pass keeps: the newest `keep` snapshots, and retired files for `file_retention`.
+#[derive(Clone, Copy)]
+struct GcPolicy {
+    keep: u32,
+    file_retention: Duration,
 }
 
 /// Expire snapshots beyond `keep` and clean up the files only they referenced.
-async fn collect_garbage(indexer: &escurel_index::Indexer, lake_cfg: &LakeConfig, keep: u32) {
-    match gc_lake_snapshots(indexer, lake_cfg, keep).await {
+async fn collect_garbage(indexer: &escurel_index::Indexer, lake_cfg: &LakeConfig, gc: GcPolicy) {
+    let opts = GcOptions {
+        file_retention: Some(gc.file_retention),
+        ..GcOptions::default()
+    };
+    match gc_lake_snapshots_with(indexer, lake_cfg, gc.keep, opts).await {
         Ok(pruned) => {
             if pruned > 0 {
                 tracing::info!(target: "escurel", pruned, "periodic publish: pruned old snapshots");

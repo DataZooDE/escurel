@@ -58,6 +58,11 @@ const DEFAULT_DIM: usize = 768;
 /// sql_view search projections the post-boot warm-up captures at once (#855).
 const SQL_VIEW_WARMUP_CONCURRENCY: usize = 3;
 
+/// Default `ESCUREL_LAKE_FILE_RETENTION_SECS`: the catalog's PITR window (Cloud SQL keeps 7 days of
+/// WAL), so a restored catalog still finds every file it references.
+pub const DEFAULT_LAKE_FILE_RETENTION: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3600);
+
 /// Compaction interval used when an append surface is lake-backed and the
 /// operator set no explicit `ESCUREL_SNAPSHOT_PUBLISH_SECS`.
 ///
@@ -881,6 +886,11 @@ pub struct EscurelConfig {
     /// default `5`). `0` disables the GC pass a successful publish runs
     /// afterwards.
     pub snapshot_keep: u32,
+    /// `ESCUREL_LAKE_FILE_RETENTION_SECS` (default a week): how long a retired Parquet file stays on
+    /// the object store after its last snapshot expired. Snapshot expiry shrinks the catalog at once;
+    /// the files survive for a catalog restored to an earlier point in time (Cloud SQL PITR). `0`
+    /// deletes them with their last snapshot.
+    pub lake_file_retention: std::time::Duration,
     /// `ESCUREL_APPEND_COMPACT_MIN_FILES`: the publish task rewrites a lake-backed append table (events, drafts,
     /// chat) only once it holds this many data files, so an idle tick uploads nothing. Default
     /// [`escurel_index::snapshot::DEFAULT_APPEND_COMPACT_MIN_FILES`].
@@ -1819,6 +1829,16 @@ impl EscurelConfig {
             })?,
             None => 5,
         };
+        let lake_file_retention = match env.get("ESCUREL_LAKE_FILE_RETENTION_SECS") {
+            Some(raw) => std::time::Duration::from_secs(raw.parse::<u64>().map_err(|_| {
+                ConfigError::InvalidValue {
+                    var: "ESCUREL_LAKE_FILE_RETENTION_SECS",
+                    value: raw,
+                    reason: "expected a non-negative integer (seconds); 0 deletes retired files at once",
+                }
+            })?),
+            None => DEFAULT_LAKE_FILE_RETENTION,
+        };
         let append_compact_min_files = match env.get("ESCUREL_APPEND_COMPACT_MIN_FILES") {
             Some(raw) => raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
                 var: "ESCUREL_APPEND_COMPACT_MIN_FILES",
@@ -1895,6 +1915,7 @@ impl EscurelConfig {
             snapshot_refresh_secs,
             snapshot_publish_secs,
             snapshot_keep,
+            lake_file_retention,
             append_compact_min_files,
             writer_lease,
         })
@@ -2640,6 +2661,7 @@ impl EscurelConfig {
                                     Arc::clone(&last_published_epoch),
                                 )
                                 .with_compact_min_files(self.append_compact_min_files)
+                                .with_file_retention(self.lake_file_retention)
                                 .spawn(),
                             );
                         }
@@ -2760,6 +2782,7 @@ impl EscurelConfig {
             // backend that never publishes.
             lake: self.lake.clone(),
             snapshot_keep: self.snapshot_keep,
+            lake_file_retention: self.lake_file_retention,
             last_published_epoch: Arc::clone(&last_published_epoch),
             // Hot-reload seam: the live embedder plus a factory that
             // rebuilds it from this config on demand. The
@@ -3533,8 +3556,11 @@ mod tests {
             cfg_from(&[("ESCUREL_LAKE_FILE_RETENTION_SECS", "0")]).lake_file_retention,
             std::time::Duration::ZERO
         );
-        let map: HashMap<String, String> =
-            [("ESCUREL_LAKE_FILE_RETENTION_SECS".to_owned(), "a week".to_owned())].into();
+        let map: HashMap<String, String> = [(
+            "ESCUREL_LAKE_FILE_RETENTION_SECS".to_owned(),
+            "a week".to_owned(),
+        )]
+        .into();
         assert!(EscurelConfig::from_source(&|k: &str| map.get(k).cloned()).is_err());
     }
 
