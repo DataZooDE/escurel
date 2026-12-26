@@ -228,8 +228,11 @@ export class VsCodeTransport implements EscurelTransport {
     return this.request<DiffDraftResponse>('diff_draft', { draft_id: draftId });
   }
 
-  promoteDraft(draftId: string): Promise<PromoteDraftResponse> {
-    return this.request<PromoteDraftResponse>('promote_draft', { draft_id: draftId });
+  promoteDraft(draftId: string, opts?: { content?: string }): Promise<PromoteDraftResponse> {
+    return this.request<PromoteDraftResponse>('promote_draft', {
+      draft_id: draftId,
+      ...(opts?.content ? { content: opts.content } : {}),
+    });
   }
 
   discardDraft(draftId: string): Promise<DiscardDraftResponse> {
