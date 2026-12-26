@@ -1218,6 +1218,42 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "request-body limit of `POST /ingest/upload` in bytes; the body is base64 JSON, so the file limit is about three quarters of it. The per-tenant `max_blob_bytes` quota still applies after decoding",
     },
     ConfigKey {
+        name: "ESCUREL_INGEST_VFS_ALLOWED_PREFIXES",
+        component: "Server",
+        default: "— (inherits `ESCUREL_SQL_OBJECT_PREFIXES`)",
+        doc: "comma-separated URI prefixes allowed for VFS artifact/document ingestion (e.g. `s3://bucket/docs/,gs://other/inbox/`); matched on clean path boundaries",
+    },
+    ConfigKey {
+        name: "ESCUREL_INGEST_VFS_ALLOW_UNSIGNED",
+        component: "Server",
+        default: "false",
+        doc: "`1`/`true`: permit DuckDB to load unsigned local VFS extensions during ingestion (off by default)",
+    },
+    ConfigKey {
+        name: "ESCUREL_INGEST_VFS_EXTENSION_REPO",
+        component: "Server",
+        default: "— (inherits `ESCUREL_STORAGE_DUCKVFS_EXTENSION_REPO`)",
+        doc: "DuckDB extension repository (`community` or URL) used to install VFS extensions for ingestion",
+    },
+    ConfigKey {
+        name: "ESCUREL_INGEST_VFS_GDRIVE_EXTENSION_PATH",
+        component: "Server",
+        default: "— (inherits DuckVFS / DuckLake `gdrive` extension path)",
+        doc: "filesystem path to a built `gdrive.duckdb_extension` loaded for `gdrive://` ingestion",
+    },
+    ConfigKey {
+        name: "ESCUREL_INGEST_VFS_SHAREPOINT_EXTENSION_PATH",
+        component: "Server",
+        default: "— (inherits DuckVFS `sharepoint` extension path)",
+        doc: "filesystem path to a built `sharepoint.duckdb_extension` loaded for `sharepoint://` / `onedrive://` ingestion",
+    },
+    ConfigKey {
+        name: "ESCUREL_INGEST_VFS_EXTENSIONS",
+        component: "Server",
+        default: "—",
+        doc: "JSON array of custom DuckDB VFS extension specs `[{\"scheme\",\"extension\",\"repo\"?,\"path\"?}]` for ingestion of additional URI schemes",
+    },
+    ConfigKey {
         name: "ESCUREL_EVENT_ACL",
         component: "Server",
         default: "off",

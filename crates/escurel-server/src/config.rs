@@ -1098,6 +1098,9 @@ pub struct EscurelConfig {
     /// is installed on the indexer before anything is rebuilt (a stored binding is re-judged when the
     /// writer starts, not only when it was written).
     pub egress: crate::egress::EgressPolicy,
+    /// DuckDB VFS artifact/document ingestion policy (`ESCUREL_INGEST_VFS_*`,
+    /// inheriting `sql_file_dirs`, `sql_object_prefixes`, `duckvfs`, `s3`, and `lake` secrets).
+    pub vfs_ingest: crate::vfs_ingest::VfsIngestConfig,
     /// How long one `instances: rows` source query may run (`ESCUREL_ROWS_QUERY_TIMEOUT_SECS`,
     /// default 30): interrupted past it, and enforced by a Postgres server itself.
     pub rows_query_timeout: std::time::Duration,
@@ -1233,6 +1236,7 @@ impl std::fmt::Debug for EscurelConfig {
             write_acl,
             skill_write_policy,
             egress,
+            vfs_ingest,
             rows_query_timeout,
             sql_connect_timeout,
             sql_view_capture_timeout,
@@ -1316,6 +1320,7 @@ impl std::fmt::Debug for EscurelConfig {
             .field("write_acl", write_acl)
             .field("skill_write_policy", skill_write_policy)
             .field("egress", egress)
+            .field("vfs_ingest", vfs_ingest)
             .field("rows_query_timeout", rows_query_timeout)
             .field("sql_connect_timeout", sql_connect_timeout)
             .field("sql_view_capture_timeout", sql_view_capture_timeout)
@@ -2482,6 +2487,14 @@ impl EscurelConfig {
             IndexBackend::DuckLake => Some(build_lake_config(env)?),
             IndexBackend::SingleFile => None,
         };
+        let vfs_ingest = build_vfs_ingest_config(
+            env,
+            mode,
+            &egress,
+            s3.as_ref(),
+            duckvfs.as_ref(),
+            lake.as_ref(),
+        )?;
         let mirror = mirror_config(
             env,
             MirrorPreconditions {
@@ -2630,6 +2643,7 @@ impl EscurelConfig {
             write_acl,
             skill_write_policy,
             egress,
+            vfs_ingest,
             rows_query_timeout,
             sql_connect_timeout,
             sql_view_capture_timeout,
@@ -3585,6 +3599,188 @@ fn require_lake(env: &dyn EnvSource, var: &'static str) -> Result<String, Config
     env.get(var)
         .filter(|v| !v.is_empty())
         .ok_or(ConfigError::MissingLakeField { var })
+}
+
+/// Build a [`crate::vfs_ingest::VfsIngestConfig`] from `ESCUREL_INGEST_VFS_*`
+/// env keys, inheriting file dirs, object prefixes, DuckVFS extension/drive/sharepoint
+/// credentials, and S3/GCS/GDrive secrets from the already-parsed config sections.
+fn build_vfs_ingest_config(
+    env: &dyn EnvSource,
+    mode: crate::local_mode::ServerMode,
+    egress: &crate::egress::EgressPolicy,
+    s3: Option<&S3Config>,
+    duckvfs: Option<&DuckVfsConfig>,
+    lake: Option<&LakeConfig>,
+) -> Result<crate::vfs_ingest::VfsIngestConfig, ConfigError> {
+    let mut cfg = crate::vfs_ingest::VfsIngestConfig {
+        allowed_file_dirs: egress.sql_file_dirs.clone(),
+        allowed_prefixes: egress.sql_object_prefixes.clone(),
+        allow_http_in_local_mode: mode == crate::local_mode::ServerMode::Local,
+        allow_cloud_vfs_in_local_mode: mode == crate::local_mode::ServerMode::Local,
+        ..crate::vfs_ingest::VfsIngestConfig::default()
+    };
+
+    if let Some(raw) = env.get("ESCUREL_INGEST_VFS_ALLOWED_PREFIXES") {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if entry.chars().any(char::is_control)
+                || !entry
+                    .split_once("://")
+                    .is_some_and(|(s, r)| !s.is_empty() && !r.is_empty())
+            {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_INGEST_VFS_ALLOWED_PREFIXES",
+                    value: "<invalid prefix>".to_owned(),
+                    reason: "expected comma-separated `scheme://...` prefixes without control characters",
+                });
+            }
+            if !cfg.allowed_prefixes.iter().any(|p| p == entry) {
+                cfg.allowed_prefixes.push(entry.to_owned());
+            }
+        }
+    }
+
+    if let Some(raw) = env.get("ESCUREL_INGEST_VFS_ALLOW_UNSIGNED") {
+        cfg.allow_unsigned_extensions = match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_INGEST_VFS_ALLOW_UNSIGNED",
+                    value: raw,
+                    reason: "expected 1, true, yes, on, 0, false, no, or off",
+                });
+            }
+        };
+    }
+
+    // Inherit from DuckVFS first, then let explicit ESCUREL_INGEST_VFS_* override.
+    if let Some(dv) = duckvfs {
+        cfg.extension_repo.clone_from(&dv.extension_repo);
+        cfg.gdrive_drive_id.clone_from(&dv.drive_id);
+        cfg.sharepoint.clone_from(&dv.sharepoint);
+        if dv.root.starts_with("gdrive://") {
+            cfg.gdrive_extension_path.clone_from(&dv.extension_path);
+        } else if dv.root.starts_with("sharepoint://") {
+            cfg.sharepoint_extension_path.clone_from(&dv.extension_path);
+        }
+    }
+
+    // Inherit from S3 storage backend when configured.
+    if let Some(s3_cfg) = s3 {
+        let (use_ssl, endpoint_host) =
+            if let Some(rest) = s3_cfg.endpoint.strip_prefix("https://") {
+                (true, rest)
+            } else if let Some(rest) = s3_cfg.endpoint.strip_prefix("http://") {
+                (false, rest)
+            } else {
+                (true, s3_cfg.endpoint.as_str())
+            };
+        let endpoint_host = endpoint_host.trim_end_matches('/');
+        if !endpoint_host.is_empty() {
+            cfg.s3_endpoint = Some(endpoint_host.to_owned());
+        }
+        cfg.s3_region = Some(s3_cfg.region.clone());
+        cfg.s3_access_key_id = Some(s3_cfg.access_key_id.clone());
+        cfg.s3_secret_access_key = Some(escurel_storage::SecretString::new(
+            s3_cfg.secret_access_key.clone(),
+        ));
+        cfg.s3_use_ssl = Some(use_ssl);
+        cfg.s3_url_style = Some("path".to_owned());
+    }
+
+    // Inherit from DuckLake object-store secrets when not already provided by S3/DuckVFS.
+    if let Some(lake_cfg) = lake {
+        match &lake_cfg.object_store {
+            ObjectStoreSecret::S3 {
+                endpoint,
+                access_key_id,
+                secret_access_key,
+                region,
+                use_ssl,
+            } if cfg.s3_secret_access_key.is_none() => {
+                cfg.s3_endpoint = Some(endpoint.clone());
+                cfg.s3_region = Some(region.clone());
+                cfg.s3_access_key_id = Some(access_key_id.clone());
+                cfg.s3_secret_access_key = Some(escurel_storage::SecretString::new(
+                    secret_access_key.clone(),
+                ));
+                cfg.s3_use_ssl = Some(*use_ssl);
+                cfg.s3_url_style = Some("path".to_owned());
+            }
+            ObjectStoreSecret::Gcs { key_id, secret } if cfg.s3_secret_access_key.is_none() => {
+                cfg.s3_access_key_id = Some(key_id.clone());
+                cfg.s3_secret_access_key =
+                    Some(escurel_storage::SecretString::new(secret.clone()));
+            }
+            ObjectStoreSecret::Gdrive {
+                drive_id,
+                extension_path,
+                ..
+            } => {
+                if cfg.gdrive_drive_id.is_none() {
+                    cfg.gdrive_drive_id = Some(drive_id.clone());
+                }
+                if cfg.gdrive_extension_path.is_none() {
+                    cfg.gdrive_extension_path.clone_from(extension_path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(repo) = env
+        .get("ESCUREL_INGEST_VFS_EXTENSION_REPO")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.extension_repo = Some(repo);
+    }
+    if let Some(path) = env
+        .get("ESCUREL_INGEST_VFS_GDRIVE_EXTENSION_PATH")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.gdrive_extension_path = Some(path);
+    }
+    if let Some(path) = env
+        .get("ESCUREL_INGEST_VFS_SHAREPOINT_EXTENSION_PATH")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.sharepoint_extension_path = Some(path);
+    }
+    if let Some(raw) = env
+        .get("ESCUREL_INGEST_VFS_EXTENSIONS")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let specs: Vec<crate::vfs_ingest::VfsExtensionSpec> = serde_json::from_str(&raw)
+            .map_err(|_| ConfigError::InvalidValue {
+                var: "ESCUREL_INGEST_VFS_EXTENSIONS",
+                value: "<invalid JSON>".to_owned(),
+                reason: "expected a JSON array of {scheme, extension, repo?, path?}",
+            })?;
+        for spec in &specs {
+            if spec.scheme.trim().is_empty()
+                || spec.extension.trim().is_empty()
+                || spec.scheme.chars().any(char::is_control)
+                || spec.extension.chars().any(char::is_control)
+                || !spec
+                    .extension
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_INGEST_VFS_EXTENSIONS",
+                    value: "<invalid extension spec>".to_owned(),
+                    reason: "each spec needs non-empty scheme and ASCII alphanumeric/underscore extension",
+                });
+            }
+        }
+        cfg.custom_extensions = specs;
+    }
+
+    Ok(cfg)
 }
 
 /// Build a [`LakeConfig`] from the `ESCUREL_DUCKLAKE_*` vars. The catalog
@@ -7976,6 +8172,91 @@ mod mirror_config_tests {
                 load_or_generate_local_signing_key(&link).is_err(),
                 "symlink signing key must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn vfs_ingest_config_parses_env_and_inherits_storage_settings() {
+        let cfg = cfg_from(&[
+            ("ESCUREL_MODE", "local"),
+            ("ESCUREL_SQL_FILE_DIRS", "/tmp/a:/tmp/b"),
+            ("ESCUREL_SQL_OBJECT_PREFIXES", "s3://bucket/base"),
+            (
+                "ESCUREL_INGEST_VFS_ALLOWED_PREFIXES",
+                "s3://bucket/base/,gs://other/docs/",
+            ),
+            ("ESCUREL_INGEST_VFS_ALLOW_UNSIGNED", "true"),
+            ("ESCUREL_INGEST_VFS_EXTENSION_REPO", "community"),
+            (
+                "ESCUREL_INGEST_VFS_GDRIVE_EXTENSION_PATH",
+                "/opt/gdrive.duckdb_extension",
+            ),
+            (
+                "ESCUREL_INGEST_VFS_SHAREPOINT_EXTENSION_PATH",
+                "/opt/sharepoint.duckdb_extension",
+            ),
+            (
+                "ESCUREL_INGEST_VFS_EXTENSIONS",
+                r#"[{"scheme":"box","extension":"boxfs","repo":"community"}]"#,
+            ),
+            ("ESCUREL_STORAGE_BACKEND", "s3"),
+            ("ESCUREL_STORAGE_S3_BUCKET", "b"),
+            ("ESCUREL_STORAGE_S3_ENDPOINT", "http://127.0.0.1:9000/"),
+            ("ESCUREL_STORAGE_S3_REGION", "eu-central-1"),
+            ("ESCUREL_STORAGE_S3_ACCESS_KEY_ID", "ak"),
+            ("ESCUREL_STORAGE_S3_SECRET_ACCESS_KEY", "sk-secret"),
+        ])
+        .unwrap();
+        let vfs = &cfg.vfs_ingest;
+        assert_eq!(
+            vfs.allowed_file_dirs,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert!(vfs.allowed_prefixes.contains(&"s3://bucket/base/".to_owned()));
+        assert!(vfs.allowed_prefixes.contains(&"gs://other/docs/".to_owned()));
+        assert_eq!(
+            vfs.allowed_prefixes
+                .iter()
+                .filter(|p| p.as_str() == "s3://bucket/base/")
+                .count(),
+            1
+        );
+        assert!(vfs.allow_http_in_local_mode);
+        assert!(vfs.allow_cloud_vfs_in_local_mode);
+        assert!(vfs.allow_unsigned_extensions);
+        assert_eq!(vfs.extension_repo.as_deref(), Some("community"));
+        assert_eq!(
+            vfs.gdrive_extension_path.as_deref(),
+            Some("/opt/gdrive.duckdb_extension")
+        );
+        assert_eq!(
+            vfs.sharepoint_extension_path.as_deref(),
+            Some("/opt/sharepoint.duckdb_extension")
+        );
+        assert_eq!(vfs.custom_extensions.len(), 1);
+        assert_eq!(vfs.custom_extensions[0].scheme, "box");
+        assert_eq!(vfs.s3_endpoint.as_deref(), Some("127.0.0.1:9000"));
+        assert_eq!(vfs.s3_use_ssl, Some(false));
+        assert_eq!(vfs.s3_region.as_deref(), Some("eu-central-1"));
+        assert!(!format!("{vfs:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn vfs_ingest_config_rejects_invalid_env_values() {
+        for (k, v) in [
+            ("ESCUREL_INGEST_VFS_ALLOWED_PREFIXES", "not-a-prefix"),
+            ("ESCUREL_INGEST_VFS_ALLOW_UNSIGNED", "maybe"),
+            ("ESCUREL_INGEST_VFS_EXTENSIONS", "{bad json"),
+            (
+                "ESCUREL_INGEST_VFS_EXTENSIONS",
+                r#"[{"scheme":"x","extension":"bad;sql"}]"#,
+            ),
+        ] {
+            let err = cfg_from(&[(k, v)]).unwrap_err();
+            match err {
+                ConfigError::InvalidValue { var, .. } => assert_eq!(var, k),
+                other => panic!("expected InvalidValue for {k}, got {other:?}"),
+            }
         }
     }
 }

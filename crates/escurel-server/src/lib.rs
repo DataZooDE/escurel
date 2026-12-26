@@ -71,6 +71,7 @@ pub mod store_check;
 pub mod store_directory;
 pub mod teams_verify;
 mod tenant_archive;
+pub mod vfs_ingest;
 mod webhook;
 mod write_back;
 mod write_back_sql;
