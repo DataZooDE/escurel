@@ -1,14 +1,23 @@
-import { css, html, type TemplateResult } from 'lit';
+import { css, html, nothing, type TemplateResult } from 'lit';
 import { hostOf, labelClaimsOtherSite } from '../../shared/links';
 import {
   chartKey,
   isVizLang,
   parseMarkdown,
   parseVizFence,
+  type AlertVariant,
   type Block,
   type Inline,
 } from '../../shared/markdown';
 import type { RenderedVizBlock } from '../../shared/types';
+
+const ALERT_LABELS: Record<AlertVariant, string> = {
+  note: 'Note',
+  tip: 'Tip',
+  important: 'Important',
+  warning: 'Warning',
+  caution: 'Caution',
+};
 
 /** A chart the host has fetched and checked: a `data:` image and its text description. */
 export interface ChartImage {
@@ -80,6 +89,8 @@ function inline(nodes: Inline[]): TemplateResult[] {
         return html`<strong>${inline(n.c)}</strong>`;
       case 'em':
         return html`<em>${inline(n.c)}</em>`;
+      case 'del':
+        return html`<del>${inline(n.c)}</del>`;
       case 'code':
         return html`<code>${n.v}</code>`;
       case 'link':
@@ -121,6 +132,36 @@ function inline(nodes: Inline[]): TemplateResult[] {
   });
 }
 
+function listItem(
+  item: Inline[],
+  checked: boolean | undefined,
+  sub: Block[] | undefined,
+): TemplateResult {
+  const children = sub?.length ? sub.map(block) : nothing;
+  if (checked !== undefined) {
+    const labelText = plainText(item).trim();
+    const ariaLabel = labelText
+      ? `${checked ? 'Completed' : 'Incomplete'}: ${labelText}`
+      : checked
+        ? 'Completed task'
+        : 'Incomplete task';
+    return html`<li class="task-item">
+      <div class="task-row">
+        <input
+          type="checkbox"
+          class="task-checkbox"
+          disabled
+          ?checked=${checked}
+          aria-label=${ariaLabel}
+        />
+        <span class="task-label">${inline(item)}</span>
+      </div>
+      ${children}
+    </li>`;
+  }
+  return html`<li>${inline(item)}${children}</li>`;
+}
+
 function block(b: Block): TemplateResult {
   switch (b.t) {
     case 'h':
@@ -128,12 +169,12 @@ function block(b: Block): TemplateResult {
     case 'p':
       return html`<p>${inline(b.c)}</p>`;
     case 'ul':
-      return html`<ul>
-        ${b.items.map((i) => html`<li>${inline(i)}</li>`)}
+      return html`<ul class=${b.checked ? 'has-tasks' : ''}>
+        ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ul>`;
     case 'ol':
-      return html`<ol>
-        ${b.items.map((i) => html`<li>${inline(i)}</li>`)}
+      return html`<ol class=${b.checked ? 'has-tasks' : ''}>
+        ${b.items.map((item, idx) => listItem(item, b.checked?.[idx], b.sub?.[idx]))}
       </ol>`;
     case 'code': {
       if (isVizLang(b.lang)) {
@@ -184,14 +225,22 @@ function block(b: Block): TemplateResult {
           </details>
         </figure>`;
       }
-      return html`<pre><code>${b.v}</code></pre>`;
+      const lang = b.lang?.trim();
+      return lang
+        ? html`<pre class="has-lang" data-lang=${lang}><span class="code-lang">${lang}</span><code>${b.v}</code></pre>`
+        : html`<pre><code>${b.v}</code></pre>`;
     }
     case 'quote':
       return html`<blockquote>${b.c.map(block)}</blockquote>`;
+    case 'alert':
+      return html`<div class=${`md-alert md-alert-${b.variant}`} role="note">
+        <div class="md-alert-title">${ALERT_LABELS[b.variant]}</div>
+        <div class="md-alert-body">${b.c.map(block)}</div>
+      </div>`;
     case 'hr':
       return html`<hr />`;
     case 'table':
-      return html`<div class="table-wrap">
+      return html`<div class="md-table-wrap table-wrap">
         <table>
           <thead>
             <tr>
@@ -275,6 +324,33 @@ export const markdownStyles = css`
   .md ol {
     padding-left: 1.6em;
   }
+  .md li > ul,
+  .md li > ol {
+    margin: 0.25em 0;
+  }
+  .md ul.has-tasks,
+  .md ol.has-tasks {
+    list-style: none;
+    padding-left: 0.4em;
+  }
+  .md li.task-item > .task-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .md li.task-item > .task-row > input.task-checkbox {
+    margin: 0.22em 0 0;
+    flex: none;
+    cursor: default;
+  }
+  .md li.task-item > ul,
+  .md li.task-item > ol {
+    margin-left: 1.4em;
+  }
+  .md del {
+    color: var(--escurel-muted);
+    text-decoration: line-through;
+  }
   .md code {
     font-family: var(--vscode-editor-font-family);
     font-size: 0.95em;
@@ -285,16 +361,80 @@ export const markdownStyles = css`
   .md pre {
     background: var(--vscode-textCodeBlock-background);
     padding: 8px 12px;
+    border-radius: 4px;
     overflow-x: auto;
+  }
+  .md pre.has-lang {
+    padding: 0;
+    border: 1px solid var(--escurel-border);
+    overflow: hidden;
+  }
+  .md pre.has-lang .code-lang {
+    display: flex;
+    align-items: center;
+    font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+    font-size: 0.72em;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--escurel-muted);
+    padding: 3px 10px;
+    border-bottom: 1px solid var(--escurel-border);
+    background: color-mix(in srgb, var(--vscode-editorWidget-background, #F8FAFC) 75%, transparent);
+    user-select: none;
   }
   .md pre code {
     background: none;
     padding: 0;
   }
+  .md pre.has-lang code {
+    display: block;
+    padding: 8px 12px;
+    overflow-x: auto;
+  }
   .md blockquote {
     border-left: 3px solid var(--escurel-border);
     padding-left: 12px;
     color: var(--escurel-muted);
+  }
+  .md .md-alert {
+    --md-alert-color: var(--vscode-editorInfo-foreground, #2563EB);
+    margin: 0.75em 0;
+    padding: 8px 12px;
+    border: 1px solid color-mix(in srgb, var(--md-alert-color) 28%, var(--escurel-border));
+    border-left: 3px solid var(--md-alert-color);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--md-alert-color) 6%, transparent);
+    max-width: 72ch;
+  }
+  .md .md-alert-note {
+    --md-alert-color: var(--vscode-editorInfo-foreground, #2563EB);
+  }
+  .md .md-alert-tip {
+    --md-alert-color: var(--vscode-charts-green, #047857);
+  }
+  .md .md-alert-important {
+    --md-alert-color: var(--vscode-charts-purple, #6D28D9);
+  }
+  .md .md-alert-warning {
+    --md-alert-color: var(--vscode-editorWarning-foreground, #B45309);
+  }
+  .md .md-alert-caution {
+    --md-alert-color: var(--vscode-errorForeground, #B91C1C);
+  }
+  .md .md-alert-title {
+    font-size: 0.78em;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: color-mix(in srgb, var(--md-alert-color) 80%, var(--vscode-foreground, #0F172A));
+    margin-bottom: 4px;
+  }
+  .md .md-alert-body > :first-child {
+    margin-top: 0;
+  }
+  .md .md-alert-body > :last-child {
+    margin-bottom: 0;
   }
   .md hr {
     border: 0;
@@ -407,24 +547,47 @@ export const markdownStyles = css`
     color: var(--escurel-muted);
     font-size: 0.9em;
   }
+  .md .md-table-wrap,
   .md .table-wrap {
     overflow-x: auto;
-    margin: 0.6em 0;
+    margin: 0.75em 0;
+    border: 1px solid var(--escurel-border);
+    border-radius: 6px;
   }
   .md table {
     border-collapse: collapse;
+    width: 100%;
     min-width: 40%;
+    font-size: 0.94em;
   }
   .md th,
   .md td {
-    border: 1px solid var(--escurel-border);
-    padding: 4px 10px;
+    border-bottom: 1px solid var(--escurel-border);
+    border-right: 1px solid color-mix(in srgb, var(--escurel-border) 55%, transparent);
+    padding: 7px 12px;
     text-align: left;
     vertical-align: top;
   }
+  .md th:last-child,
+  .md td:last-child {
+    border-right: 0;
+  }
+  .md tbody tr:last-child td {
+    border-bottom: 0;
+  }
   .md th {
     font-weight: 600;
-    background: var(--vscode-editorWidget-background);
+    color: var(--vscode-foreground, #0F172A);
+    background: var(--vscode-editorWidget-background, #F8FAFC);
+    white-space: nowrap;
+  }
+  .md tbody tr:nth-child(even) td {
+    background: color-mix(in srgb, var(--vscode-editorWidget-background, #F8FAFC) 45%, transparent);
+  }
+  .md th strong,
+  .md td strong {
+    font-weight: 600;
+    color: var(--vscode-foreground, #0F172A);
   }
   .md .align-right {
     text-align: right;

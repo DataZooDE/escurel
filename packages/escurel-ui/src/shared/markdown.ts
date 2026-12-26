@@ -16,6 +16,7 @@ export type Inline =
   | { t: 'text'; v: string }
   | { t: 'strong'; c: Inline[] }
   | { t: 'em'; c: Inline[] }
+  | { t: 'del'; c: Inline[] }
   | { t: 'code'; v: string }
   | { t: 'link'; href: string; c: Inline[] }
   | { t: 'wikilink'; target: string; label?: string }
@@ -23,16 +24,27 @@ export type Inline =
 
 export type Align = 'left' | 'right' | 'center' | null;
 
+export type AlertVariant = 'note' | 'tip' | 'important' | 'warning' | 'caution';
+
 export type Block =
   | { t: 'h'; level: 1 | 2 | 3 | 4 | 5 | 6; c: Inline[] }
   | { t: 'p'; c: Inline[] }
-  | { t: 'ul' | 'ol'; items: Inline[][] }
+  | {
+      t: 'ul' | 'ol';
+      items: Inline[][];
+      /** Per-item task-list checkbox state (`true` checked, `false` unchecked, `undefined` normal item). */
+      checked?: (boolean | undefined)[];
+      /** Per-item nested blocks (indented sub-lists). */
+      sub?: (Block[] | undefined)[];
+    }
   | { t: 'code'; lang?: string; v: string }
   | { t: 'quote'; c: Block[] }
+  | { t: 'alert'; variant: AlertVariant; c: Block[] }
   | { t: 'hr' }
   | { t: 'table'; align: Align[]; head: Inline[][]; rows: Inline[][][] };
 
 const MAX_QUOTE_DEPTH = 6;
+const MAX_LIST_DEPTH = 6;
 
 /**
  * The only image target the parser keeps: `evolve-chart:<comparison>/<chart>`. It names a chart
@@ -72,8 +84,12 @@ export function chartRefs(src: string): { comparison: string; chart: string }[] 
         case 'ul':
         case 'ol':
           b.items.forEach(walkInline);
+          b.sub?.forEach((children) => {
+            if (children) walk(children);
+          });
           break;
         case 'quote':
+        case 'alert':
           walk(b.c);
           break;
         case 'table':
@@ -176,8 +192,50 @@ const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
 const HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/;
 const LIST_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
+const ANY_LIST_ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
+const TASK_MARKER = /^\[([ xX])\][ \t]+(.*)$/;
+const ALERT_MARKER = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(.*)$/i;
 const QUOTE = /^ {0,3}>[ \t]?(.*)$/;
 const TABLE_SEPARATOR = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+
+function indentWidth(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+function dedentLines(lines: string[]): string[] {
+  let min = Infinity;
+  for (const line of lines) {
+    if (line.trim() === '') continue;
+    const w = indentWidth(line);
+    if (w < min) min = w;
+  }
+  if (!Number.isFinite(min) || min === 0) return lines;
+  return lines.map((line) => {
+    let removed = 0;
+    let idx = 0;
+    while (idx < line.length && removed < min) {
+      const ch = line[idx];
+      if (ch === ' ') {
+        removed += 1;
+        idx += 1;
+      } else if (ch === '\t') {
+        const step = 4 - (removed % 4);
+        removed += step;
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    return line.slice(idx);
+  });
+}
 
 function startsBlock(line: string): boolean {
   return (
@@ -257,31 +315,79 @@ function parseBlocks(lines: string[], depth: number): Block[] {
         i += 1;
       }
       // Hostile nesting ("> > > > ...") is read as text past a depth, not recursed into for ever.
-      out.push(
-        depth >= MAX_QUOTE_DEPTH
-          ? { t: 'p', c: [{ t: 'text', v: inner.join(' ') }] }
-          : { t: 'quote', c: parseBlocks(inner, depth + 1) },
-      );
+      if (depth >= MAX_QUOTE_DEPTH) {
+        out.push({ t: 'p', c: [{ t: 'text', v: inner.join(' ') }] });
+        continue;
+      }
+      const alertMatch = inner.length > 0 ? ALERT_MARKER.exec(inner[0]!.trim()) : null;
+      if (alertMatch) {
+        const variant = alertMatch[1]!.toLowerCase() as AlertVariant;
+        const tail = alertMatch[2]!.trim();
+        const rest = tail ? [tail, ...inner.slice(1)] : inner.slice(1);
+        out.push({ t: 'alert', variant, c: parseBlocks(rest, depth + 1) });
+        continue;
+      }
+      out.push({ t: 'quote', c: parseBlocks(inner, depth + 1) });
       continue;
     }
 
     const item = LIST_ITEM.exec(line);
     if (item) {
       const ordered = /\d/.test(item[2]!);
-      const items: string[] = [];
+      const baseIndent = indentWidth(item[1]!);
+      const rawItems: { text: string; checked?: boolean; childLines: string[] }[] = [];
       while (i < lines.length) {
-        const m = LIST_ITEM.exec(lines[i]!);
-        if (m && /\d/.test(m[2]!) === ordered) {
-          items.push(m[3]!);
-          i += 1;
-        } else if (m || lines[i]!.trim() === '' || !/^\s+\S/.test(lines[i]!)) {
+        const cur = lines[i]!;
+        if (cur.trim() === '') break;
+        const curIndent = indentWidth(cur);
+        const m = ANY_LIST_ITEM.exec(cur);
+        if (m && curIndent <= baseIndent) {
+          if (curIndent === baseIndent && /\d/.test(m[2]!) === ordered) {
+            const task = TASK_MARKER.exec(m[3]!);
+            if (task) {
+              rawItems.push({
+                text: task[2]!,
+                checked: task[1]!.toLowerCase() === 'x',
+                childLines: [],
+              });
+            } else {
+              rawItems.push({ text: m[3]!, childLines: [] });
+            }
+            i += 1;
+            continue;
+          }
           break;
-        } else {
-          items[items.length - 1] += ' ' + lines[i]!.trim(); // an indented continuation line
-          i += 1;
         }
+        if (curIndent > baseIndent && rawItems.length > 0) {
+          const target = rawItems[rawItems.length - 1]!;
+          if (m || target.childLines.length > 0) {
+            target.childLines.push(cur);
+            i += 1;
+            continue;
+          }
+          target.text += ' ' + cur.trim(); // an indented continuation line
+          i += 1;
+          continue;
+        }
+        break;
       }
-      out.push({ t: ordered ? 'ol' : 'ul', items: items.map(parseInline) });
+      const items = rawItems.map((it) => parseInline(it.text));
+      const hasTask = rawItems.some((it) => it.checked !== undefined);
+      const hasSub = depth < MAX_LIST_DEPTH && rawItems.some((it) => it.childLines.length > 0);
+      out.push({
+        t: ordered ? 'ol' : 'ul',
+        items,
+        ...(hasTask ? { checked: rawItems.map((it) => it.checked) } : {}),
+        ...(hasSub
+          ? {
+              sub: rawItems.map((it) =>
+                it.childLines.length > 0
+                  ? parseBlocks(dedentLines(it.childLines), depth + 1)
+                  : undefined,
+              ),
+            }
+          : {}),
+      });
       continue;
     }
 
@@ -426,6 +532,15 @@ export function parseInline(src: string): Inline[] {
             continue;
           }
         }
+      }
+    }
+
+    if (ch === '~' && src[i + 1] === '~') {
+      const end = src.indexOf('~~', i + 2);
+      if (end > i + 2) {
+        push(out, { t: 'del', c: parseInline(src.slice(i + 2, end)) });
+        i = end + 2;
+        continue;
       }
     }
 

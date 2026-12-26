@@ -32,6 +32,8 @@ export type PreviewModel =
       /** How many chunks the document has in all. */
       total: number;
       truncated: boolean;
+      contentType?: string;
+      title?: string;
     }
   | { kind: 'issue'; readOnly: true; source: string; code: string; message: string };
 
@@ -57,6 +59,16 @@ function issueOf(raw: unknown): { code: string; message: string } {
   return { code: 'source_unavailable', message: cell(raw) };
 }
 
+function firstNonEmpty(...values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (t !== '') return t;
+    }
+  }
+  return undefined;
+}
+
 /** The preview for a page, or `undefined` for a plain markdown page (nothing to preview). */
 export function buildPreview(e: ExpandResponse, backendKind: string): PreviewModel | undefined {
   if (backendKind === 'document') {
@@ -66,12 +78,19 @@ export function buildPreview(e: ExpandResponse, backendKind: string): PreviewMod
       text: cleanBlock(String(b.content), MAX_CHUNK),
     }));
     const total = typeof e.chunks_total === 'number' ? e.chunks_total : all.length;
+    const fm = asRecord(e.frontmatter) ?? {};
+    const rawContentType = firstNonEmpty(fm.content_type, fm.mime, fm.mime_type);
+    const rawTitle = firstNonEmpty(fm.title, fm.filename, fm.original_filename, e.page?.page_id);
+    const contentType = rawContentType ? cleanText(rawContentType, 200) : undefined;
+    const title = rawTitle ? cleanText(rawTitle, 300) : undefined;
     return {
       kind: 'document',
       readOnly: true,
       chunks,
       total,
       truncated: e.chunks_truncated === true || total > chunks.length,
+      ...(contentType ? { contentType } : {}),
+      ...(title ? { title } : {}),
     };
   }
   const proj = asRecord(e.backend_projection);
