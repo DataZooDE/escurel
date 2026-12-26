@@ -479,3 +479,133 @@ pack = "personal-kb"
 
     booted.handle.shutdown().await;
 }
+
+/// Regression: a canonical `markdown/instances/.../*.conflict-*.md` copy (as written
+/// by `keep-both` migration or cloud sync) is mapped to a distinct conflict mirror
+/// `page_id`; `local_watch` must treat that mirror as owned so rescans never
+/// double-track/amplify conflicts and deleting the conflict restores `healthy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_conflict_copy_does_not_amplify_and_clears_on_removal() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let sync_dir = root.path().join("SyncedKB");
+    let notes_dir = sync_dir.join("markdown/instances/note");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    std::fs::write(
+        notes_dir.join("budget.md"),
+        "---\nkind: instance\nskill: note\nid: budget\ntitle: Budget\n---\n# Budget\n\nBaseline.\n",
+    )
+    .unwrap();
+
+    let token_path = root.path().join("local.token");
+    let token = "test-canonical-conflict-token-1234";
+    write_0600_token(&token_path, token);
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+mode = "local"
+data_dir = "{data}"
+listen = "127.0.0.1:0"
+default_workspace = "synced"
+
+[embedding]
+provider = "zero"
+
+[workspaces.synced]
+pack = "personal-kb"
+sync = {{ kind = "local_folder", path = "{sync}", debounce_ms = 5000 }}
+"#,
+            data = data_dir.display(),
+            sync = sync_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let env = env_map(&[
+        ("ESCUREL_MODE", "local"),
+        ("ESCUREL_CONFIG", cfg_path.to_str().unwrap()),
+        ("ESCUREL_LOCAL_TOKEN_FILE", token_path.to_str().unwrap()),
+    ]);
+    let cfg = EscurelConfig::from_source(&source(env)).unwrap();
+    let booted = cfg.build().await.expect("local server boots");
+    let base = format!("http://{}", booted.handle.local_addr);
+    let http = reqwest::Client::new();
+
+    // Baseline healthy.
+    let trig0: Value = http
+        .post(format!("{base}/w/synced/sync/trigger"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trig0["sync_health"]["state"], json!("healthy"));
+    assert_eq!(trig0["sync_health"]["conflict_count"], json!(0));
+
+    // Drop a canonical conflict copy beside `markdown/instances/note/budget.md`.
+    let conflict_path = notes_dir.join("budget.conflict-macbook-20261226.md");
+    std::fs::write(
+        &conflict_path,
+        "---\nkind: instance\nskill: note\nid: budget\ntitle: Budget\n---\n# Budget\n\nRemote edit.\n",
+    )
+    .unwrap();
+
+    // Two consecutive sync triggers must report exactly 1 conflict (`escurel_conflict`), never amplifying.
+    for pass in 1..=2 {
+        let trig: Value = http
+            .post(format!("{base}/w/synced/sync/trigger"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            trig["sync_health"]["state"],
+            json!("degraded"),
+            "pass {pass}: {trig}"
+        );
+        assert_eq!(
+            trig["sync_health"]["conflict_count"],
+            json!(1),
+            "pass {pass}: conflict mirror must not be double-tracked: {trig}"
+        );
+        assert_eq!(
+            trig["sync_health"]["conflicts"][0]["path"],
+            json!("markdown/instances/note/budget.conflict-macbook-20261226.md"),
+            "pass {pass}: {trig}"
+        );
+    }
+
+    // Removing the conflict copy must cleanly restore `healthy` with 0 conflicts.
+    std::fs::remove_file(&conflict_path).unwrap();
+    let trig_clean: Value = http
+        .post(format!("{base}/w/synced/sync/trigger"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        trig_clean["sync_health"]["state"],
+        json!("healthy"),
+        "expected healthy after removing canonical conflict copy: {trig_clean}"
+    );
+    assert_eq!(
+        trig_clean["sync_health"]["conflict_count"],
+        json!(0),
+        "expected 0 conflicts after removal: {trig_clean}"
+    );
+
+    booted.handle.shutdown().await;
+}

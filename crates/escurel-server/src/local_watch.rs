@@ -160,11 +160,20 @@ fn is_archived_markdown(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn external_owned_page_ids(files: &BTreeMap<String, TrackedFileState>) -> BTreeSet<String> {
+/// Canonical `markdown/...` mirror paths owned by a different tracked source file
+/// (either an external user file outside `markdown/`, or a canonical conflict copy
+/// such as `markdown/instances/note/foo.conflict-mac-123.md` whose conflict-safe
+/// `page_id` differs from its source path). Skipping owned mirrors prevents
+/// double-tracking and recursive conflict amplification across rescans.
+fn owned_mirror_page_ids(files: &BTreeMap<String, TrackedFileState>) -> BTreeSet<String> {
     files
         .iter()
-        .filter(|(rel, _)| !is_canonical_markdown_path(rel))
-        .filter_map(|(_, st)| st.page_id.clone())
+        .filter_map(|(rel, st)| {
+            st.page_id
+                .as_deref()
+                .filter(|pid| *pid != rel.as_str())
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -929,7 +938,7 @@ impl WatchWorker {
         // Classify conflicts BEFORE indexing any file so conflict copies carrying
         // explicit frontmatter `id: foo` receive a path-derived conflict page_id
         // regardless of traversal order.
-        let mut owned_page_ids = external_owned_page_ids(&self.state.files);
+        let mut owned_page_ids = owned_mirror_page_ids(&self.state.files);
         let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
         for (_, rel) in &files {
             if !owned_page_ids.contains(rel) {
@@ -943,8 +952,8 @@ impl WatchWorker {
         for (abs, rel) in files {
             if is_canonical_markdown_path(&rel) && owned_page_ids.contains(&rel) {
                 // Canonical output written by `FsStore::new_direct_with_internal`
-                // for a tracked external user file — skip so we never double-track
-                // it or block soft-archiving when the external source is deleted.
+                // for a tracked external user file or conflict copy — skip so we
+                // never double-track it or block soft-archiving when the source is deleted.
                 if self.state.files.remove(&rel).is_some() {
                     mutated = true;
                 }
@@ -958,12 +967,12 @@ impl WatchWorker {
             {
                 mutated = true;
             }
-            if !is_canonical_markdown_path(&rel)
-                && let Some(pid) = self
-                    .state
-                    .files
-                    .get(&rel)
-                    .and_then(|st| st.page_id.as_deref())
+            if let Some(pid) = self
+                .state
+                .files
+                .get(&rel)
+                .and_then(|st| st.page_id.as_deref())
+                && pid != rel.as_str()
             {
                 owned_page_ids.insert(pid.to_owned());
             }
@@ -1077,7 +1086,7 @@ impl WatchWorker {
         // store self-writes in the same debounce batch are recognized as owned
         // mirrors and never double-tracked.
         to_index.sort_by_key(|(_, rel)| (is_canonical_markdown_path(rel), rel.clone()));
-        let mut owned_page_ids = external_owned_page_ids(&self.state.files);
+        let mut owned_page_ids = owned_mirror_page_ids(&self.state.files);
         let mut known_paths: BTreeSet<String> = self.state.files.keys().cloned().collect();
         for (_, rel) in &to_index {
             if !owned_page_ids.contains(rel) {
@@ -1100,12 +1109,12 @@ impl WatchWorker {
             {
                 mutated = true;
             }
-            if !is_canonical_markdown_path(&rel)
-                && let Some(pid) = self
-                    .state
-                    .files
-                    .get(&rel)
-                    .and_then(|st| st.page_id.as_deref())
+            if let Some(pid) = self
+                .state
+                .files
+                .get(&rel)
+                .and_then(|st| st.page_id.as_deref())
+                && pid != rel.as_str()
             {
                 owned_page_ids.insert(pid.to_owned());
             }
