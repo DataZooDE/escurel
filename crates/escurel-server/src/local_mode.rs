@@ -1148,6 +1148,8 @@ pub(crate) async fn serve_local(
     for (name, ws_cfg) in &config.workspaces {
         let mut state = build_app_state(ws_cfg, Arc::clone(&metrics_registry)).await?;
         state.local_mode = true;
+        state.vfs_ingest.allow_http_in_local_mode = true;
+        state.vfs_ingest.allow_cloud_vfs_in_local_mode = true;
         state.local_token = config.local_token.clone();
         state.companion_tokens = config.companion_tokens.clone();
         if state.verifier.is_none()
@@ -1905,6 +1907,7 @@ pub(crate) fn test_server_config(workspace: &str) -> ServerConfig {
         mcp_max_body_bytes: 1024 * 1024,
         mcp_tool_profile: crate::ToolProfile::default(),
         ingest_max_body_bytes: 4 * 1024 * 1024,
+        vfs_ingest: crate::vfs_ingest::VfsIngestConfig::default(),
         webhook_url: None,
         webhook_secret: None,
         schedule_webhook_secret: None,

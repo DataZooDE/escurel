@@ -4756,6 +4756,7 @@ impl EscurelConfig {
             mcp_max_body_bytes: self.mcp_max_body_bytes,
             mcp_tool_profile: self.mcp_tool_profile,
             ingest_max_body_bytes: self.ingest_max_body_bytes,
+            vfs_ingest: self.vfs_ingest.clone(),
             webhook_url: self.webhook_url.clone(),
             webhook_secret: self.webhook_secret.clone(),
             schedule_webhook_secret: self.schedule_webhook_secret.clone(),
@@ -5109,6 +5110,22 @@ impl EscurelConfig {
                     .with_unauthenticated_exposed(false),
             );
 
+            let mut ws_vfs_ingest = self.vfs_ingest.clone();
+            ws_vfs_ingest.allow_http_in_local_mode = true;
+            ws_vfs_ingest.allow_cloud_vfs_in_local_mode = true;
+            if let Some(sync_path) = ws.sync_path.as_ref()
+                && !ws_vfs_ingest.allowed_file_dirs.iter().any(|p| p == sync_path)
+            {
+                ws_vfs_ingest.allowed_file_dirs.push(sync_path.clone());
+            }
+            if ws_vfs_ingest.onedrive_oauth_token_path.is_none() {
+                let tok_path = escurel_local::WorkspaceLayout::new(&self.data_dir, &ws.name)
+                    .oauth_provider_token_path("onedrive");
+                if tok_path.exists() {
+                    ws_vfs_ingest.onedrive_oauth_token_path = Some(tok_path);
+                }
+            }
+
             let ws_server_cfg = ServerConfig {
                 write_acl: self.write_acl,
                 skill_write_policy: self.skill_write_policy.clone(),
@@ -5189,6 +5206,7 @@ impl EscurelConfig {
                 mcp_max_body_bytes: self.mcp_max_body_bytes,
                 mcp_tool_profile: self.mcp_tool_profile,
                 ingest_max_body_bytes: self.ingest_max_body_bytes,
+                vfs_ingest: ws_vfs_ingest,
                 webhook_url: self.webhook_url.clone(),
                 webhook_secret: self.webhook_secret.clone(),
                 schedule_webhook_secret: self.schedule_webhook_secret.clone(),

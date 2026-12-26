@@ -206,6 +206,12 @@ escurel-server.
 | `ESCUREL_MCP_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /mcp` in bytes; a larger body is refused with 413 |
 | `ESCUREL_MCP_TOOL_PROFILE` | full | default MCP tool profile served on `POST /mcp`: `full` \\| `agent` \\| `knowledge` \\| `personal`. Per-request `?profile=` or `X-Escurel-Profile` may narrow this profile further, never widen it |
 | `ESCUREL_INGEST_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /ingest/upload` in bytes; the body is base64 JSON, so the file limit is about three quarters of it. The per-tenant `max_blob_bytes` quota still applies after decoding |
+| `ESCUREL_INGEST_VFS_ALLOWED_PREFIXES` | — (inherits `ESCUREL_SQL_OBJECT_PREFIXES`) | comma-separated URI prefixes allowed for VFS artifact/document ingestion (e.g. `s3://bucket/docs/,gs://other/inbox/`); matched on clean path boundaries |
+| `ESCUREL_INGEST_VFS_ALLOW_UNSIGNED` | false | `1`/`true`: permit DuckDB to load unsigned local VFS extensions during ingestion (off by default) |
+| `ESCUREL_INGEST_VFS_EXTENSION_REPO` | — (inherits `ESCUREL_STORAGE_DUCKVFS_EXTENSION_REPO`) | DuckDB extension repository (`community` or URL) used to install VFS extensions for ingestion |
+| `ESCUREL_INGEST_VFS_GDRIVE_EXTENSION_PATH` | — (inherits DuckVFS / DuckLake `gdrive` extension path) | filesystem path to a built `gdrive.duckdb_extension` loaded for `gdrive://` ingestion |
+| `ESCUREL_INGEST_VFS_SHAREPOINT_EXTENSION_PATH` | — (inherits DuckVFS `sharepoint` extension path) | filesystem path to a built `sharepoint.duckdb_extension` loaded for `sharepoint://` / `onedrive://` ingestion |
+| `ESCUREL_INGEST_VFS_EXTENSIONS` | — | JSON array of custom DuckDB VFS extension specs `[{"scheme","extension","repo"?,"path"?}]` for ingestion of additional URI schemes |
 | `ESCUREL_EVENT_ACL` | off | per-event ACL on the event bus: `off` \\| `log` \\| `enforce` |
 | `ESCUREL_TOOLCALL_DETAIL` | summary | what a run's recorded tool calls keep beyond sizes: `summary` (a bounded, redacted summary of each call's arguments and result, readable only by whoever may read the run) \\| `off` (sizes and timing only). An unrecognised value means `off` |
 | `ESCUREL_AUTONOMY_LINT` | off | write-time lint of a skill page's `autonomy:` value: `off` \\| `log` \\| `enforce` |
@@ -411,6 +417,7 @@ the `escurel` CLI.
 
 | var | default | meaning |
 |---|---|---|
+| `ESCUREL_MCP_MAX_FILE_BYTES` | 33554432 (32 MiB) | maximum local file size in bytes accepted by client-side `ingest_upload.file_path` in `escurel mcp` stdio bridge |
 | `ESCUREL_SERVER` | http://127.0.0.1:8080 | HTTP endpoint the `escurel` CLI talks to (`--server`) |
 | `ESCUREL_TOKEN` | — | bearer token the `escurel` CLI presents (`--token`); unset against an unauthenticated server |
 | `ESCUREL_WORKSPACE` | — | target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`) |

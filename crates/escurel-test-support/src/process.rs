@@ -223,6 +223,8 @@ pub struct ConfigOverrides {
     /// since `state.lake` is a separate field the ingest/write-tool
     /// handlers read directly, not derived from the indexer.
     pub lake: Option<escurel_index::snapshot::LakeConfig>,
+    /// Optional DuckDB VFS / URI artifact-ingestion policy override.
+    pub vfs_ingest: Option<escurel_server::vfs_ingest::VfsIngestConfig>,
     /// Baked DuckDB extensions to `LOAD` on the default indexer connection —
     /// absolute `.duckdb_extension` paths, the harness equivalent of production
     /// `ESCUREL_INDEX_EXTENSIONS`. When non-empty the default connection is
@@ -610,6 +612,7 @@ impl EscurelProcess {
             ingest_max_body_bytes: overrides
                 .ingest_max_body_bytes
                 .unwrap_or(escurel_server::DEFAULT_MAX_BODY_BYTES),
+            vfs_ingest: overrides.vfs_ingest.clone().unwrap_or_default(),
             webhook_url: overrides.webhook_url.clone(),
             webhook_secret: overrides.webhook_secret.clone(),
             schedule_webhook_secret: overrides.schedule_webhook_secret.clone(),

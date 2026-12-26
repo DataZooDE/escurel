@@ -229,15 +229,27 @@ async fn ingest_inner(
     .await
 }
 
-/// `POST /ingest/upload` — browser-friendly intake: deposit inline base64
-/// bytes into the inbox (content-addressed), then run the same ingest path.
-/// The SPA can't deposit a content-addressed blob itself; the BFF proxies this
-/// with JWT minting.
+/// `POST /ingest/upload` — browser- and agent-friendly intake: accept inline
+/// base64 bytes, plain UTF-8 text (`content`), or a VFS/HTTP/file URI
+/// (`source_uri`), deposit into the inbox (content-addressed), and either run
+/// the document ingest pipeline or park as an unassigned inbox event
+/// (`park_in_inbox: true`).
 #[derive(Deserialize)]
 pub(crate) struct IngestUploadRequest {
-    content_type: String,
+    #[serde(default)]
+    content_type: Option<String>,
     /// base64-encoded file bytes.
-    bytes_b64: String,
+    #[serde(default)]
+    bytes_b64: Option<String>,
+    /// Inline UTF-8 text/artifact content (no base64).
+    #[serde(default)]
+    content: Option<String>,
+    /// VFS URI (`file://`, `http://`, `https://`, `s3://`, `gs://`, `gdrive://`, `sharepoint://`, `onedrive://`, ...).
+    #[serde(default)]
+    source_uri: Option<String>,
+    /// Optional original filename for MIME inference and default title.
+    #[serde(default)]
+    filename: Option<String>,
     #[serde(default)]
     title: Option<String>,
     /// Optional explicit target document skill (see [`IngestRequest::skill`]).
@@ -246,6 +258,10 @@ pub(crate) struct IngestUploadRequest {
     /// Optional idempotency key (see [`IngestRequest::event_id`]).
     #[serde(default)]
     event_id: Option<String>,
+    /// When true, deposit the blob and park an unassigned inbox event instead of
+    /// materialising a document page.
+    #[serde(default)]
+    park_in_inbox: bool,
 }
 
 pub(crate) async fn ingest_upload(
@@ -444,41 +460,156 @@ async fn deposit_and_ingest(
     caller: &IngestCaller,
     req: IngestUploadRequest,
 ) -> axum::response::Response {
-    let bytes = match B64.decode(req.bytes_b64.as_bytes()) {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("bytes_b64 is not base64: {e}") })),
-            )
-                .into_response();
-        }
+    let has_b64 = req.bytes_b64.is_some();
+    let has_content = req.content.is_some();
+    let has_uri = req.source_uri.is_some();
+    if (has_b64 as u8) + (has_content as u8) + (has_uri as u8) != 1 {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "invalid_upload_source",
+                "message": "provide exactly one of `bytes_b64`, `content`, or `source_uri`",
+            })),
+        )
+            .into_response();
+    }
+
+    let quota_cap = state
+        .quota
+        .as_ref()
+        .map(|q| q.max_blob_bytes(indexer.tenant()))
+        .unwrap_or(0);
+    let vfs_max_bytes = if quota_cap > 0 {
+        quota_cap
+    } else {
+        state.ingest_max_body_bytes as u64
     };
+
+    let (bytes, content_type_hint) = if let Some(b64) = req.bytes_b64.as_deref() {
+        match B64.decode(b64.as_bytes()) {
+            Ok(b) => (b, None),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("bytes_b64 is not base64: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    } else if let Some(text) = req.content {
+        (text.into_bytes(), None)
+    } else if let Some(uri) = req.source_uri.as_deref() {
+        match crate::vfs_ingest::fetch_uri(&state.vfs_ingest, &state.egress, uri, vfs_max_bytes)
+            .await
+        {
+            Ok(fetched) => (fetched.bytes, fetched.content_type_hint),
+            Err(err) => {
+                return (
+                    err.status,
+                    Json(json!({
+                        "error": err.code,
+                        "message": err.message,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        unreachable!("validated exactly one source")
+    };
+
     // Per-upload blob-size quota: reject an oversize payload *before* it is
     // deposited, so an upload can never fill the host volume. `0` = unbounded.
-    if let Some(quota) = state.quota.as_ref() {
-        let cap = quota.max_blob_bytes(indexer.tenant());
-        if cap > 0 && bytes.len() as u64 > cap {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({
-                    "error": "payload_too_large",
-                    "message": format!(
-                        "upload is {} bytes; the per-upload limit is {cap} bytes",
-                        bytes.len()
-                    ),
-                    "max_bytes": cap,
-                })),
-            )
-                .into_response();
-        }
+    if quota_cap > 0 && bytes.len() as u64 > quota_cap {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "payload_too_large",
+                "message": format!(
+                    "upload is {} bytes; the per-upload limit is {quota_cap} bytes",
+                    bytes.len()
+                ),
+                "max_bytes": quota_cap,
+            })),
+        )
+            .into_response();
     }
+
+    let explicit_ct = req
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filename_clean = req
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_uri_clean = req
+        .source_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filename_mime = filename_clean
+        .and_then(|f| escurel_types::mime::infer_artifact_mime_from_path(std::path::Path::new(f)));
+    let uri_mime = source_uri_clean.and_then(escurel_types::mime::infer_artifact_mime_from_uri);
+    let hint_mime = content_type_hint
+        .as_deref()
+        .and_then(|h| h.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sniffed_mime = escurel_types::mime::sniff_mime_from_bytes(&bytes);
+    let content_type = if let Some(ct) = explicit_ct
+        .or(filename_mime)
+        .or(uri_mime)
+        .or(hint_mime)
+        .or(sniffed_mime)
+    {
+        ct.to_owned()
+    } else if has_content {
+        escurel_types::mime::MIME_TEXT.to_owned()
+    } else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "missing_content_type",
+                "message": "could not infer content_type; provide `content_type` or a recognized `filename`/`source_uri`",
+            })),
+        )
+            .into_response();
+    };
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| filename_clean.and_then(escurel_types::mime::default_title_from_filename))
+        .or_else(|| source_uri_clean.and_then(escurel_types::mime::default_title_from_filename));
+
+    if req.park_in_inbox {
+        return park_in_inbox_upload(
+            state,
+            indexer,
+            caller,
+            bytes,
+            &content_type,
+            title,
+            req.skill.as_deref(),
+            req.event_id,
+            filename_clean,
+            source_uri_clean,
+        )
+        .await;
+    }
+
     let size = bytes.len() as u64;
     // An original the remote store would refuse (unreachable, not writable, above its size limit)
     // is refused before anything is deposited.
     if let Some(originals) = Originals::of(state) {
         // A handler that cannot be resolved is answered by the ingest itself.
-        let handler = resolve_handler(indexer, req.skill.as_deref(), &req.content_type)
+        let handler = resolve_handler(indexer, req.skill.as_deref(), &content_type)
             .await
             .ok()
             .flatten();
@@ -519,13 +650,239 @@ async fn deposit_and_ingest(
             caller_event_id: req.event_id,
             size: Some(size),
             blob_id: blob.as_str(),
-            content_type: &req.content_type,
-            title: req.title,
+            content_type: &content_type,
+            title,
             target_skill: req.skill.as_deref(),
         },
         caller,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn park_in_inbox_upload(
+    state: &crate::server::AppState,
+    indexer: &std::sync::Arc<Indexer>,
+    caller: &IngestCaller,
+    bytes: Vec<u8>,
+    content_type: &str,
+    title: Option<String>,
+    target_skill: Option<&str>,
+    caller_event_id: Option<String>,
+    filename: Option<&str>,
+    source_uri: Option<&str>,
+) -> axum::response::Response {
+    if caller_event_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "invalid_event_id",
+                "message": "event_id must be non-empty when supplied — it is the idempotency key (omit it to mint a server id)",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(reason) = caller_event_id
+        .as_deref()
+        .and_then(|id| super::tools_write::reserved_event_id_refusal(id, &caller.acl()))
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "invalid_event_id", "message": reason })),
+        )
+            .into_response();
+    }
+
+    let blob_id = escurel_storage::BlobId::of(&bytes);
+    let label_skill = target_skill
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document")
+        .to_owned();
+    let requested_title = title.unwrap_or_else(|| blob_id.as_str().to_owned());
+
+    if let Some(id) = caller_event_id.as_deref() {
+        match indexer.get_event(id).await {
+            Ok(Some(existing)) => {
+                return existing_parked_response(
+                    &existing,
+                    blob_id.as_str(),
+                    content_type,
+                    &requested_title,
+                    &caller.subject,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("event lookup: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let blob = match indexer
+        .lane_store()
+        .put_inbox_blob(indexer.tenant(), bytes::Bytes::from(bytes), None)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("deposit: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let attempt_id = ulid::Ulid::new().to_string();
+    let acl = caller.acl();
+    let mut ingest_event_id = caller_event_id;
+    let mut upload_meta = json!({
+        "blob_id": blob.as_str(),
+        "content_type": content_type,
+        "by": caller.subject,
+        "parked_in_inbox": true,
+        "ingest_attempt_id": attempt_id,
+    });
+    if let Some(f) = filename {
+        upload_meta["filename"] = json!(f);
+    }
+    if let Some(u) = source_uri {
+        upload_meta["source_uri"] = json!(u);
+    }
+    let mut upload = Some(upload_meta);
+    let run_root = match super::tools_write::stamp_run_lineage(
+        indexer,
+        &acl,
+        &mut ingest_event_id,
+        &mut upload,
+    )
+    .await
+    {
+        Ok(root) => root,
+        Err(e) => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e.message }))).into_response();
+        }
+    };
+    let mut provenance = super::tools_write::stamp_captured_by(
+        upload,
+        &caller.subject,
+        run_root.as_ref().and(caller.actor.as_deref()),
+    )
+    .unwrap_or_else(|| json!({}));
+    if let Err(e) =
+        super::tools_drafts::stamp_run_requester(indexer, &acl, "ingest", &mut provenance).await
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": e.message }))).into_response();
+    }
+
+    let event = match indexer
+        .capture_event(NewEvent {
+            event_id: ingest_event_id,
+            at: None,
+            source: "ingest".to_owned(),
+            mime: content_type.to_owned(),
+            label_skill,
+            kind: escurel_index::EventKind::User,
+            instance_page_id: None,
+            title: requested_title.clone(),
+            body: String::new(),
+            provenance: Some(provenance),
+            root_event_id: run_root,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("record parked inbox event: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if event
+        .provenance
+        .get("ingest_attempt_id")
+        .and_then(Value::as_str)
+        != Some(attempt_id.as_str())
+    {
+        return existing_parked_response(
+            &event,
+            blob.as_str(),
+            content_type,
+            &requested_title,
+            &caller.subject,
+        );
+    }
+
+    let _ = state.events_tx.send(std::sync::Arc::new(event.clone()));
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "status": "inbox",
+            "event_id": event.event_id,
+            "blob_id": blob.as_str(),
+            "content_type": content_type,
+            "title": event.title,
+        })),
+    )
+        .into_response()
+}
+
+fn existing_parked_response(
+    existing: &escurel_index::EventInfo,
+    blob_id: &str,
+    content_type: &str,
+    requested_title: &str,
+    subject: &str,
+) -> axum::response::Response {
+    let same = existing.source == "ingest"
+        && existing.provenance.get("blob_id").and_then(Value::as_str) == Some(blob_id)
+        && existing.mime == content_type
+        && existing.title == requested_title
+        && existing
+            .provenance
+            .get(escurel_index::CAPTURED_BY_FIELD)
+            .and_then(Value::as_str)
+            == Some(subject)
+        && existing
+            .provenance
+            .get("parked_in_inbox")
+            .and_then(Value::as_bool)
+            == Some(true);
+    if !same {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "event_id_conflict",
+                "message": "event_id already belongs to a different upload",
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "status": "inbox",
+            "event_id": existing.event_id,
+            "blob_id": blob_id,
+            "content_type": content_type,
+            "title": existing.title,
+        })),
+    )
+        .into_response()
 }
 
 /// The handler skill of an upload: an explicit `target_skill` (validated to be a document-backend
@@ -1420,6 +1777,8 @@ async fn run_document_ingest(
             || matches!(media_type, "application/xml" | "application/json")
         {
             std::sync::Arc::new(PlainTextExtractor)
+        } else if media_type == "image/svg+xml" {
+            std::sync::Arc::new(RetainedExtractor)
         } else if media_type.starts_with("audio/") {
             // CR-4 (GH #356): audio is RETAINED, not extracted. Escurel does not
             // transcribe — the consumer files the transcript as its own content —

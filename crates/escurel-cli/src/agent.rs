@@ -174,10 +174,13 @@ pub struct SessionApplyArgs {
 #[derive(Args, Debug)]
 pub struct IngestArgs {
     /// One or more file or directory paths to ingest.
-    #[arg(required = true)]
+    #[arg(required_unless_present = "uri", conflicts_with = "uri")]
     pub paths: Vec<std::path::PathBuf>,
+    /// Fetch and ingest from a VFS/HTTP/file URI (`source_uri`) instead of local paths.
+    #[arg(long, conflicts_with = "paths")]
+    pub uri: Option<String>,
     /// MIME type override (e.g. `text/plain` or `application/pdf`). When
-    /// omitted, inferred from each file's extension.
+    /// omitted, inferred from each file's extension (or URI/header server-side).
     #[arg(long)]
     pub content_type: Option<String>,
     /// Recursively walk directories passed as input paths.
@@ -191,6 +194,10 @@ pub struct IngestArgs {
     /// from the MIME.
     #[arg(long)]
     pub skill: Option<String>,
+    /// Park uploaded artifacts in the inbox queue instead of immediately
+    /// materialising document pages.
+    #[arg(long)]
+    pub park_in_inbox: bool,
     /// Exit non-zero if any file fails during batch ingest (summary is still emitted).
     #[arg(long)]
     pub fail_on_error: bool,
@@ -287,6 +294,24 @@ pub enum EventCmd {
         /// Also list `kind: system` rows (run bookkeeping; hidden by default).
         #[arg(long)]
         include_system: bool,
+        /// RFC 3339 lower bound (`at_ts >= since`, UTC).
+        #[arg(long)]
+        since: Option<String>,
+        /// Filter by exact `label_skill`.
+        #[arg(long)]
+        label: Option<String>,
+        /// Filter by exact `source`.
+        #[arg(long)]
+        source: Option<String>,
+        /// Drain oldest events first (FIFO).
+        #[arg(long)]
+        oldest_first: bool,
+        /// Also include ACL-filtered open drafts and summary counts.
+        #[arg(long)]
+        include_drafts: bool,
+        /// Include pending summary counts (`inbox_count`, `draft_count`, `total_pending`, `checked_at`).
+        #[arg(long)]
+        include_summary: bool,
     },
     /// List an instance's processed event history, a lineage
     /// (`--root-event`), or one run's own events (`--run`). Exactly one.
@@ -1309,6 +1334,18 @@ fn markdown_title(path: &std::path::Path, mime: &str, bytes: &[u8]) -> Option<St
 }
 
 async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
+    if let Some(uri) = a.uri.as_deref() {
+        return Ok(client
+            .ingest_upload_uri(
+                uri,
+                a.content_type.as_deref(),
+                a.title,
+                a.skill,
+                a.park_in_inbox,
+            )
+            .await?);
+    }
+
     let batch_mode =
         a.recursive || a.paths.len() > 1 || a.paths.first().is_some_and(|p| p.is_dir());
 
@@ -1317,7 +1354,10 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
         let mime = resolve_mime(file, a.content_type.as_deref())?;
         let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
         let title = a.title.or_else(|| markdown_title(file, mime, &bytes));
-        return Ok(client.ingest_upload(mime, &bytes, title, a.skill).await?);
+        let filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
+        return Ok(client
+            .ingest_upload_with_options(mime, &bytes, title, a.skill, filename, a.park_in_inbox)
+            .await?);
     }
 
     let entries = collect_ingest_entries(&a.paths, a.recursive)?;
@@ -1394,10 +1434,28 @@ async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
             .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
 
         match client
-            .ingest_upload(mime, &bytes, title, a.skill.clone())
+            .ingest_upload_with_options(
+                mime,
+                &bytes,
+                title,
+                a.skill.clone(),
+                path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                a.park_in_inbox,
+            )
             .await
         {
             Ok(resp) => match resp.get("status").and_then(Value::as_str) {
+                Some("inbox") => {
+                    indexed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "inbox",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "event_id": resp.get("event_id").cloned().unwrap_or(Value::Null),
+                        "blob_id": resp.get("blob_id").cloned().unwrap_or(Value::Null),
+                    }));
+                }
                 Some("existing_document" | "duplicate") => {
                     skipped += 1;
                     files.push(json!({
@@ -1676,15 +1734,37 @@ async fn event_cmd(client: &Client, cmd: EventCmd) -> Result<Value> {
         EventCmd::Inbox {
             limit,
             include_system,
+            since,
+            label,
+            source,
+            oldest_first,
+            include_drafts,
+            include_summary,
         } => {
             let resp = client
                 .list_inbox(ListInboxRequest {
                     limit,
                     include_system,
+                    since: since.unwrap_or_default(),
+                    label_skill: label.unwrap_or_default(),
+                    source: source.unwrap_or_default(),
+                    oldest_first,
+                    include_drafts,
+                    include_summary,
                     ..Default::default()
                 })
                 .await?;
-            Ok(json!({ "events": resp.events.into_iter().map(event).collect::<Vec<_>>() }))
+            let mut out = json!({ "events": resp.events.into_iter().map(event).collect::<Vec<_>>() });
+            if let Some(checked_at) = resp.checked_at {
+                out["checked_at"] = json!(checked_at);
+            }
+            if let Some(drafts) = resp.drafts {
+                out["drafts"] = Value::Array(drafts);
+            }
+            if let Some(summary) = resp.summary {
+                out["summary"] = summary;
+            }
+            Ok(out)
         }
         EventCmd::List {
             instance,

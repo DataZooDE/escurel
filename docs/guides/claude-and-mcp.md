@@ -2,7 +2,8 @@
 
 Escurel is designed to keep your AI assistant's context window lean: instead of stuffing dozens of
 files or up to 110 tool schemas (76 in Solo local mode) into every prompt, you expose a compact
-**10-tool (`< 8 KB`)** MCP surface and retrieve only the exact blocks and pages needed. Online docs:
+**18-tool (`< 16 KB`)** MCP surface covering knowledge CRUD, search, inbox triage, and draft review,
+and retrieve only the exact blocks and pages needed. Online docs:
 [escurel.io/guides/claude-code-plugin/](https://escurel.io/guides/claude-code-plugin/).
 
 ---
@@ -11,8 +12,8 @@ files or up to 110 tool schemas (76 in Solo local mode) into every prompt, you e
 
 | Profile | Tools | Schema size | Included tools |
 |---|---|---|---|
-| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **10** | **`< 8 KB`** (`< 8,192` bytes) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` |
-| `knowledge` | **22** | Compact | `personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `dismiss_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` |
+| `personal` *(default for `escurel mcp`, `.mcpb`, plugins, and `connect`)* | **18** | **`< 16 KB`** (`< 16,384` bytes) | `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry`, `capture_event`, `list_inbox`, `assign_event`, `dismiss_event`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft` |
+| `knowledge` | **22** | Compact | `personal` + `fetch_blob`, `validate`, `list_events`, `query_instance` |
 | `agent` | **49** (Solo) / **52** (server) | Medium | Adds drafts (`create_draft`), sessions, chat, and run tools |
 | `full` | **76** (Solo) / **110** (server) | Reduced / Full | In `ESCUREL_MODE=local`, excludes 34 cloud/multi-tenant tools (`tenant_*`, `mint_user_token`, `mint_agent_token`, `issue_agent_token`, `revoke_agent_tokens`, RBAC group tools, `admin_quota`, `admin_audit`, `admin_webhook_deliveries`, `admin_index_query`, `admin_delete_chat_history`, `admin_purge_events`, `admin_list_lanes`, `admin_lane_keys`, `admin_lane_blob`, `publish_snapshot`, and owned remote store-mirror tools) on both `tools/list` and `tools/call` (`-32001` / `local_mode_restricted`). |
 
@@ -30,15 +31,53 @@ directly editable. `list_skills` returns `open_draft_count` whenever it is `> 0`
 
 ### MCP Apps (`ui://`, SEP-1865)
 
-`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 10 tools (`< 8 KB`). The same views run in Escurel Desktop — see [Escurel Desktop UI](desktop-ui.md).
+`escurel-server` embeds **7 offline single-file HTML MCP App views** (`ui://escurel/{explorer,page,skill,review,inspector,run,inbox}.html`, built from `packages/escurel-ui/dist/mcp-apps/`) served via `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`, empty CSP arrays `connectDomains: []` and `resourceDomains: []`). Adding these resources does not enlarge `tools/list`: `?profile=personal` remains 18 tools (`< 16 KB`). The same views run in Escurel Desktop — see [Escurel Desktop UI](desktop-ui.md).
 
 - `explorer.html`: `search`, `list_skills`, `list_instances`
 - `page.html`: `expand`
 - `skill.html`: skill schema & instances view
-- `review.html`: `update_page`, `get_draft`, `list_drafts`
+- `review.html`: `update_page`, `get_draft`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`
 - `inspector.html`: `list_runtimes`, `validate_bindings`, `validate_endpoints`, `list_credentials`, `list_endpoints`, `admin_webhook_deliveries`
 - `run.html`: `get_run_tool_calls`, `list_lineage`, `list_events`
-- `inbox.html`: `list_inbox`, `capture_event`, `assign_event`, `dismiss_event`
+- `inbox.html`: `list_inbox`, `capture_event`, `assign_event`, `dismiss_event`, `ingest_upload`
+
+### Artifact & VFS Ingestion (`ingest_upload` & `escurel ingest`)
+
+`ingest_upload` (and `POST /ingest/upload`) accepts **exactly one** source per call:
+
+1. **Plain UTF-8 artifact forwarding (`content` + `filename`):** Send `.md`, `.html`, `.csv`, `.json`, `.svg`, or plain text directly in `content` with no base64 encoding. MIME type is inferred from `filename`, magic bytes, or defaults to `text/plain`.
+2. **Client-local file upload (`file_path` — stdio bridge only):** `escurel mcp` injects `file_path` into `ingest_upload`'s schema client-side, reads the regular file asynchronously up to `ESCUREL_MCP_MAX_FILE_BYTES` (default `32 MiB`), base64-encodes it into `bytes_b64`, sets `filename` from the basename when omitted, and forwards it to the gateway. Remote servers never accept `file_path`.
+3. **DuckDB VFS / remote URIs (`source_uri`):** Server-side fetch via `escurel-server`'s `vfs_ingest` module supporting `file://`, `http://`, `https://`, `s3://`, `gs://`, `r2://`, `hf://`, `az://`, `gdrive://`, `sharepoint://`, `onedrive://`, and custom extensions. Configure via:
+   - `ESCUREL_INGEST_VFS_ALLOWED_PREFIXES` (comma-separated `scheme://...` allowlist)
+   - `ESCUREL_INGEST_VFS_ALLOW_UNSIGNED` (`true`/`false` for unsigned extensions)
+   - `ESCUREL_INGEST_VFS_EXTENSION_REPO` (extension install repository)
+   - `ESCUREL_INGEST_VFS_GDRIVE_EXTENSION_PATH`, `ESCUREL_INGEST_VFS_SHAREPOINT_EXTENSION_PATH`
+   - `ESCUREL_INGEST_VFS_EXTENSIONS` (JSON array of `{ scheme, extension, repo?, path? }`)
+   - In `ESCUREL_MODE=local`, the workspace sync directory is added to `allowed_file_dirs` and any existing workspace OneDrive OAuth token is wired automatically.
+4. **Legacy base64 (`bytes_b64`):** Fully supported; if `content_type` is omitted it is inferred from `filename` or sniffed from magic bytes (returns `422 missing_content_type` when uninferrable).
+
+Pass `park_in_inbox: true` (or `escurel ingest --park-in-inbox` / `escurel ingest --uri <URI>`) to retain the blob and park an unassigned inbox event (`status: "inbox"`) for triage instead of immediately materialising a document page.
+
+### Real-time Resource Subscriptions & Scheduled Triage
+
+Subscribable resources (`escurel://inbox/pending`, `escurel://inbox/drafts`) push ACL-filtered `notifications/resources/updated` frames over Streamable-HTTP `GET /mcp` SSE. The `escurel mcp` stdio bridge captures `Mcp-Session-Id` on `initialize`, opens a single background SSE stream on `resources/subscribe`, forwards `notifications/*` JSON-RPC lines to `stdout` with bounded reconnect backoff, and aborts cleanly when the last URI is unsubscribed.
+
+For scheduled polling (e.g. every 5 minutes in Claude Cowork or an external agent):
+
+```text
+Call `list_inbox` with `{ "include_drafts": true, "since": "<previous checked_at>" }`.
+If `summary.total_pending == 0`, stop silently.
+Otherwise:
+- Review each new inbox event (`events[]`), assign matching items with `assign_event` or dismiss noise with `dismiss_event`.
+- Inspect each pending draft (`drafts[]`) with `diff_draft`; promote clean updates via `promote_draft` or reject via `discard_draft` with a short reason.
+- Persist the returned `checked_at` timestamp for the next run.
+```
+
+From the CLI, pass the same filters directly:
+
+```sh
+escurel event inbox --since 2026-12-26T12:00:00Z --label note --source gmail --oldest-first --include-drafts --include-summary
+```
 
 ---
 

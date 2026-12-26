@@ -1206,6 +1206,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "request-body limit of `POST /mcp` in bytes; a larger body is refused with 413",
     },
     ConfigKey {
+        name: "ESCUREL_MCP_MAX_FILE_BYTES",
+        component: "Cli",
+        default: "33554432 (32 MiB)",
+        doc: "maximum local file size in bytes accepted by client-side `ingest_upload.file_path` in `escurel mcp` stdio bridge",
+    },
+    ConfigKey {
         name: "ESCUREL_MCP_TOOL_PROFILE",
         component: "Server",
         default: "full",

@@ -253,7 +253,7 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
     );
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 4. tools/list under `personal` profile: <= 10 tools & < 8 KB JSON
+    // 4. tools/list under `personal` profile: 18 tools & < 16 KB JSON
     let list_resp = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -268,15 +268,16 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
     let tools = list_resp["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("expected result.tools array: {list_resp}"));
-    assert!(
-        !tools.is_empty() && tools.len() <= 10,
-        "expected <= 10 tools under personal profile, got {}: {list_resp}",
+    assert_eq!(
+        tools.len(),
+        18,
+        "expected 18 tools under personal profile, got {}: {list_resp}",
         tools.len()
     );
     let tools_json_bytes = serde_json::to_vec(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_json_bytes < 8192,
-        "expected tools/list result < 8192 bytes, got {tools_json_bytes}"
+        tools_json_bytes < 16_384,
+        "expected tools/list result < 16384 bytes, got {tools_json_bytes}"
     );
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(
@@ -284,6 +285,16 @@ fn mcp_stdio_autostart_initialize_tools_list_and_german_english_search_roundtrip
         "missing update_page: {names:?}"
     );
     assert!(names.contains(&"search"), "missing search: {names:?}");
+    let ingest_tool = tools
+        .iter()
+        .find(|t| t["name"] == "ingest_upload")
+        .expect("missing ingest_upload");
+    assert!(
+        ingest_tool["inputSchema"]["properties"]
+            .get("file_path")
+            .is_some(),
+        "mcp_stdio must inject client-local `file_path` on ingest_upload: {ingest_tool}"
+    );
 
     // 5. tools/call -> update_page with realistic German+English text
     let page_id = "markdown/instances/note/dsgvo-aufbewahrung.md";
@@ -622,9 +633,14 @@ fn mcp_with_auto_init_bootstraps_workspace_token_daemon_and_answers_initialize()
         .expect("result.tools array");
     assert_eq!(
         tools.len(),
-        10,
-        "expected exactly 10 tools in personal profile, got {}: {list_resp}",
+        18,
+        "expected exactly 18 tools in personal profile, got {}: {list_resp}",
         tools.len()
+    );
+    let tools_json_bytes = serde_json::to_vec(&list_resp["result"]).unwrap().len();
+    assert!(
+        tools_json_bytes < 16_384,
+        "expected personal tools/list < 16384 bytes, got {tools_json_bytes}"
     );
 
     // Check ~/Escurel/personal layout (only blobs/ and markdown/, with seeded personal-kb skills).
@@ -1272,4 +1288,239 @@ fn mcp_startup_failure_answers_initialize_with_jsonrpc_error() {
     drop(stdin);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+}
+
+#[test]
+fn mcp_stdio_local_file_path_upload_and_fetch_blob_roundtrip() {
+    use base64::Engine as _;
+    let env = IsolatedEnv::new();
+    env.run_ok(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+
+    let sample_path = env.root.path().join("quarterly-brief.md");
+    let sample_content = "# Quarterly Brief\n\nUploaded directly from disk via mcp_stdio file_path without LLM base64.\n";
+    std::fs::write(&sample_path, sample_content).unwrap();
+
+    let (mut child, mut stdin, mut reader) = spawn_piped(env.base_cmd(&[
+        "mcp",
+        "--workspace",
+        "personal",
+        "--profile",
+        "knowledge",
+        "--autostart",
+    ]));
+
+    let init = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "file-path-e2e", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init["id"], 1);
+
+    // Combining file_path with content must be rejected client-side with -32602.
+    let bad = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ingest_upload",
+                "arguments": {
+                    "file_path": sample_path.to_str().unwrap(),
+                    "content": "duplicate source",
+                }
+            }
+        }),
+    );
+    assert_eq!(bad["error"]["code"], -32602, "expected -32602: {bad}");
+
+    // Valid local file_path uploads without bytes_b64 and materializes a document page.
+    let upload = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ingest_upload",
+                "arguments": {
+                    "file_path": sample_path.to_str().unwrap(),
+                }
+            }
+        }),
+    );
+    let sc = &upload["result"]["structuredContent"];
+    assert_eq!(sc["status"], "materialised", "file_path upload: {upload}");
+    let page_id = sc["page_id"].as_str().expect("page_id");
+
+    // Verify original bytes roundtrip via fetch_blob.
+    let blob_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch_blob",
+                "arguments": { "page_id": page_id }
+            }
+        }),
+    );
+    let blob = &blob_resp["result"]["structuredContent"]["blob"];
+    assert_eq!(blob["content_type"], "text/markdown", "{blob_resp}");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(blob["bytes_base64"].as_str().expect("bytes_base64"))
+        .unwrap();
+    assert_eq!(String::from_utf8(decoded).unwrap(), sample_content);
+
+    // Also verify search finds the uploaded file.
+    let search_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "q": "Quarterly Brief without LLM base64", "k": 5 }
+            }
+        }),
+    );
+    let search_text = serde_json::to_string(&search_resp["result"]).unwrap();
+    assert!(
+        search_text.contains(page_id),
+        "expected search to hit `{page_id}`: {search_resp}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_stdio_resources_subscribe_pushes_sse_inbox_notification() {
+    let env = IsolatedEnv::new();
+    env.run_ok(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    env.run_ok(&["up"]);
+
+    let (mut child, mut stdin, mut reader) = spawn_piped(env.base_cmd(&[
+        "mcp",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--autostart=false",
+    ]));
+
+    let init = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "sse-push-e2e", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init["id"], 1);
+
+    let sub = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/subscribe",
+            "params": { "uri": "escurel://inbox/pending" }
+        }),
+    );
+    assert_eq!(sub["id"], 2, "subscribe failed: {sub}");
+    assert!(sub.get("error").is_none(), "subscribe error: {sub}");
+
+    // Give the background SSE task a moment to establish GET /mcp.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Capture an inbox event out-of-band via CLI.
+    env.run_ok(&[
+        "event",
+        "capture",
+        "--title",
+        "SSE Push Trigger",
+        "--body",
+        "Trigger notifications/resources/updated over stdio.",
+    ]);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_notification = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match reader.rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["method"] == "notifications/resources/updated"
+                    && msg["params"]["uri"] == "escurel://inbox/pending"
+                {
+                    got_notification = true;
+                    break;
+                }
+            }
+            Ok(Err(e)) => panic!("stdout read error: {e}"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        got_notification,
+        "did not receive notifications/resources/updated for escurel://inbox/pending within 3s"
+    );
+
+    let unsub = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/unsubscribe",
+            "params": { "uri": "escurel://inbox/pending" }
+        }),
+    );
+    assert_eq!(unsub["id"], 3, "unsubscribe failed: {unsub}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }

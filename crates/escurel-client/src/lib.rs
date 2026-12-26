@@ -604,6 +604,24 @@ impl Client {
         if req.include_system {
             args["include_system"] = json!(true);
         }
+        if !req.since.is_empty() {
+            args["since"] = json!(req.since);
+        }
+        if !req.label_skill.is_empty() {
+            args["label_skill"] = json!(req.label_skill);
+        }
+        if !req.source.is_empty() {
+            args["source"] = json!(req.source);
+        }
+        if req.oldest_first {
+            args["oldest_first"] = json!(true);
+        }
+        if req.include_drafts {
+            args["include_drafts"] = json!(true);
+        }
+        if req.include_summary {
+            args["include_summary"] = json!(true);
+        }
         self.transport.call_typed("list_inbox", args).await
     }
 
@@ -1091,6 +1109,21 @@ impl Client {
         title: Option<String>,
         skill: Option<String>,
     ) -> Result<Value, Error> {
+        self.ingest_upload_with_options(content_type, bytes, title, skill, None, false)
+            .await
+    }
+
+    /// Upload raw bytes via `POST /ingest/upload` with optional `filename` and
+    /// `park_in_inbox` flag.
+    pub async fn ingest_upload_with_options(
+        &self,
+        content_type: &str,
+        bytes: &[u8],
+        title: Option<String>,
+        skill: Option<String>,
+        filename: Option<String>,
+        park_in_inbox: bool,
+    ) -> Result<Value, Error> {
         use base64::Engine as _;
         let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let mut body = json!({ "content_type": content_type, "bytes_b64": bytes_b64 });
@@ -1099,6 +1132,37 @@ impl Client {
         }
         if let Some(s) = skill {
             body["skill"] = json!(s);
+        }
+        if let Some(f) = filename {
+            body["filename"] = json!(f);
+        }
+        if park_in_inbox {
+            body["park_in_inbox"] = json!(true);
+        }
+        self.transport.post_json("/ingest/upload", body).await
+    }
+
+    /// Ingest a resource by VFS/HTTP/file URI (`source_uri`) via `POST /ingest/upload`.
+    pub async fn ingest_upload_uri(
+        &self,
+        source_uri: &str,
+        content_type: Option<&str>,
+        title: Option<String>,
+        skill: Option<String>,
+        park_in_inbox: bool,
+    ) -> Result<Value, Error> {
+        let mut body = json!({ "source_uri": source_uri });
+        if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+            body["content_type"] = json!(ct);
+        }
+        if let Some(t) = title {
+            body["title"] = json!(t);
+        }
+        if let Some(s) = skill {
+            body["skill"] = json!(s);
+        }
+        if park_in_inbox {
+            body["park_in_inbox"] = json!(true);
         }
         self.transport.post_json("/ingest/upload", body).await
     }

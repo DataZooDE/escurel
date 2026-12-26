@@ -10,12 +10,15 @@
 //! JSON-RPC 2.0 responses; notifications (`notifications/*` / requests without
 //! `id`) produce no `stdout` line, and any diagnostic notes go to `stderr`.
 
+use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use escurel_local::{EnvLookup, ProcessEnv, TargetOs, non_empty_env};
@@ -26,7 +29,7 @@ use tokio::io::{
     BufReader,
 };
 use tokio::sync::{Mutex, Semaphore, mpsc};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::local::{self, InitArgs, LockState, PackArg, ProviderArg, UpArgs};
 use crate::output::error_text;
@@ -39,6 +42,11 @@ const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 64;
 /// How long a failed startup waits for the client's first request.
 const STARTUP_FAILURE_WAIT: Duration = Duration::from_secs(2);
+/// Default max local file size for client-side `ingest_upload.file_path` (32 MiB).
+const DEFAULT_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Initial and maximum backoff for reconnecting the SSE subscription stream.
+const SSE_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const SSE_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// Clap value parser for [`ToolProfile`], keeping exact `possible_values` help/validation
 /// without duplicating the enum in `escurel-cli`.
@@ -355,12 +363,146 @@ struct BridgeState {
     failed: Option<(Instant, String)>,
 }
 
+/// HTTP client for Streamable-HTTP `GET <mcp_url>` SSE: short connect timeout,
+/// NO overall request timeout, and loopback proxy bypass.
+fn sse_http_client_for(url: &str) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+    if reqwest::Url::parse(url).is_ok_and(|u| escurel_local::is_loopback_host(u.host_str())) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn max_file_bytes() -> u64 {
+    std::env::var("ESCUREL_MCP_MAX_FILE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_FILE_BYTES)
+}
+
+/// Inject the strictly client-local `file_path` property onto `ingest_upload`
+/// in `tools/list` responses passing through the stdio bridge.
+fn inject_file_path_schema(resp: &mut Value) {
+    let Some(tools) = resp
+        .pointer_mut("/result/tools")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for tool in tools {
+        if tool.get("name").and_then(Value::as_str) == Some("ingest_upload")
+            && let Some(props) = tool
+                .pointer_mut("/inputSchema/properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.entry("file_path").or_insert_with(|| {
+                json!({
+                    "type": "string",
+                    "description": "Local file path on this machine (read directly by the local MCP bridge without base64)."
+                })
+            });
+        }
+    }
+}
+
+/// If `req` is `tools/call` for `ingest_upload` with a non-empty `arguments.file_path`,
+/// validate exclusivity, enforce size limits, read bytes from local disk, base64-encode
+/// into `bytes_b64`, populate `filename` if omitted, and strip `file_path` before forwarding.
+async fn rewrite_local_file_path(req: &mut Value) -> Result<(), (i64, String)> {
+    if req.get("method").and_then(Value::as_str) != Some("tools/call")
+        || req.pointer("/params/name").and_then(Value::as_str) != Some("ingest_upload")
+    {
+        return Ok(());
+    }
+    let Some(args) = req
+        .pointer_mut("/params/arguments")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(raw_path) = args.get("file_path") else {
+        return Ok(());
+    };
+    if raw_path.is_null() {
+        args.remove("file_path");
+        return Ok(());
+    }
+    let Some(path_str) = raw_path.as_str() else {
+        return Err((
+            -32602,
+            "ingest_upload: `file_path` must be a string".to_owned(),
+        ));
+    };
+    if path_str.is_empty() {
+        return Ok(());
+    }
+    for conflict in ["bytes_b64", "content", "source_uri"] {
+        if args.get(conflict).is_some_and(|v| !v.is_null()) {
+            return Err((
+                -32602,
+                format!("ingest_upload: `file_path` cannot be combined with `{conflict}`"),
+            ));
+        }
+    }
+
+    let path = PathBuf::from(path_str);
+    let cap = max_file_bytes();
+    let path_for_io = path.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let meta = std::fs::metadata(&path_for_io)
+            .map_err(|e| format!("cannot access `file_path` {}: {e}", path_for_io.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "`file_path` must point to a regular file: {}",
+                path_for_io.display()
+            ));
+        }
+        if meta.len() > cap {
+            return Err(format!(
+                "`file_path` size ({} bytes) exceeds ESCUREL_MCP_MAX_FILE_BYTES ({cap})",
+                meta.len()
+            ));
+        }
+        let file = std::fs::File::open(&path_for_io)
+            .map_err(|e| format!("cannot open `file_path` {}: {e}", path_for_io.display()))?;
+        let mut buf = Vec::with_capacity(meta.len().min(cap) as usize);
+        file.take(cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read `file_path` {}: {e}", path_for_io.display()))?;
+        if buf.len() as u64 > cap {
+            return Err(format!(
+                "`file_path` exceeds ESCUREL_MCP_MAX_FILE_BYTES ({cap})"
+            ));
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| (-32603, format!("local file read task failed: {e}")))?
+    .map_err(|msg| (-32602, msg))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    args.insert("bytes_b64".to_owned(), json!(b64));
+    let has_filename = args
+        .get("filename")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_filename && let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        args.insert("filename".to_owned(), json!(name));
+    }
+    args.remove("file_path");
+    Ok(())
+}
+
 /// The gateway connection shared by all in-flight requests.
 struct Bridge {
     state: Mutex<BridgeState>,
     /// How to find a restarted daemon again; `None` for a remote server.
     local_target: Option<Target>,
     permits: Semaphore,
+    session_id: Mutex<Option<String>>,
+    subscriptions: Mutex<HashSet<String>>,
+    sse_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Bridge {
@@ -373,12 +515,30 @@ impl Bridge {
             }),
             local_target,
             permits: Semaphore::new(MAX_IN_FLIGHT),
+            session_id: Mutex::new(None),
+            subscriptions: Mutex::new(HashSet::new()),
+            sse_task: Mutex::new(None),
         }
     }
 
     async fn endpoint(&self) -> (Endpoint, u64) {
         let state = self.state.lock().await;
         (state.endpoint.clone(), state.generation)
+    }
+
+    async fn ensure_sse_task(self: &Arc<Self>, tx: mpsc::Sender<Value>) {
+        let mut guard = self.sse_task.lock().await;
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let bridge = Arc::clone(self);
+        *guard = Some(tokio::spawn(run_sse_loop(bridge, tx)));
+    }
+
+    async fn stop_sse_task(&self) {
+        if let Some(handle) = self.sse_task.lock().await.take() {
+            handle.abort();
+        }
     }
 
     /// Find the local daemon again after a request on `seen` could not connect or was
@@ -423,7 +583,8 @@ impl Bridge {
     /// request was not executed, so no write can be applied twice.
     async fn send(&self, req: &Value) -> Result<(reqwest::Response, Endpoint), String> {
         let (endpoint, seen) = self.endpoint().await;
-        let first = post(&endpoint, req).await;
+        let session_id = self.session_id.lock().await.clone();
+        let first = post(&endpoint, req, session_id.as_deref()).await;
         let retryable = match &first {
             Ok(resp) => resp.status() == reqwest::StatusCode::UNAUTHORIZED,
             Err(e) => e.is_connect(),
@@ -432,7 +593,9 @@ impl Bridge {
             return transport_result(first, endpoint);
         }
         match self.refresh(seen).await {
-            Ok(Some(new)) => transport_result(post(&new, req).await, new),
+            Ok(Some(new)) => {
+                transport_result(post(&new, req, session_id.as_deref()).await, new)
+            }
             Ok(None) => transport_result(first, endpoint),
             Err(why) => match first {
                 Ok(resp) => Ok((resp, endpoint)),
@@ -442,12 +605,116 @@ impl Bridge {
     }
 }
 
-async fn post(endpoint: &Endpoint, req: &Value) -> reqwest::Result<reqwest::Response> {
+async fn post(
+    endpoint: &Endpoint,
+    req: &Value,
+    session_id: Option<&str>,
+) -> reqwest::Result<reqwest::Response> {
     let mut post = endpoint.http.post(&endpoint.mcp_url).json(req);
     if let Some(tok) = endpoint.token.as_deref().filter(|t| !t.is_empty()) {
         post = post.bearer_auth(tok);
     }
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        post = post.header("Mcp-Session-Id", sid);
+    }
     post.send().await
+}
+
+async fn run_sse_loop(bridge: Arc<Bridge>, tx: mpsc::Sender<Value>) {
+    let mut backoff = SSE_BACKOFF_INITIAL;
+    loop {
+        if bridge.subscriptions.lock().await.is_empty() {
+            break;
+        }
+        let (endpoint, seen) = bridge.endpoint().await;
+        let session_id = bridge.session_id.lock().await.clone();
+        let client = match sse_http_client_for(&endpoint.mcp_url) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("escurel mcp SSE client error: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+                continue;
+            }
+        };
+        let mut req = client
+            .get(&endpoint.mcp_url)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(tok) = endpoint.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_connect() {
+                    let _ = bridge.refresh(seen).await;
+                }
+                if bridge.subscriptions.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+                continue;
+            }
+        };
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let _ = bridge.refresh(seen).await;
+            if bridge.subscriptions.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+            continue;
+        }
+        if !resp.status().is_success() {
+            if bridge.subscriptions.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+            continue;
+        }
+
+        backoff = SSE_BACKOFF_INITIAL;
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            line_buf.extend_from_slice(&chunk);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let mut raw: Vec<u8> = line_buf.drain(..=pos).collect();
+                raw.pop(); // '\n'
+                if raw.last() == Some(&b'\r') {
+                    raw.pop();
+                }
+                let line = String::from_utf8_lossy(&raw);
+                if line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let payload = data_lines.join("\n");
+                        data_lines.clear();
+                        if let Ok(val) = serde_json::from_str::<Value>(&payload)
+                            && val
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .is_some_and(|m| m.starts_with("notifications/"))
+                            && tx.send(val).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                }
+            }
+        }
+        if bridge.subscriptions.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+    }
 }
 
 fn transport_result(
@@ -591,7 +858,11 @@ fn is_valid_jsonrpc_error_for_id(parsed: &Value, expected_id: &Value) -> bool {
         })
 }
 
-async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
+async fn forward_object(
+    bridge: &Arc<Bridge>,
+    mut req: Value,
+    sse_tx: Option<&mpsc::Sender<Value>>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     if req.get("method").is_some_and(|m| !m.is_string()) {
         return Some(jsonrpc_error(
@@ -600,7 +871,7 @@ async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
             "Invalid Request: `method` must be a string",
         ));
     }
-    let method = req.get("method").and_then(Value::as_str);
+    let method = req.get("method").and_then(Value::as_str).map(str::to_owned);
     let is_client_response = method.is_none()
         && id.is_some()
         && (req.get("result").is_some() || req.get("error").is_some());
@@ -612,9 +883,24 @@ async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
         ));
     }
 
-    let method_label = method.unwrap_or("<client-response>");
-    let is_notification = method.is_some_and(|m| m.starts_with("notifications/")) || id.is_none();
+    let method_label = method.as_deref().unwrap_or("<client-response>").to_owned();
+    let is_notification =
+        method.as_deref().is_some_and(|m| m.starts_with("notifications/")) || id.is_none();
     let suppress_reply = is_client_response || is_notification;
+
+    if let Err((code, msg)) = rewrite_local_file_path(&mut req).await {
+        if suppress_reply {
+            eprintln!("escurel mcp `{method_label}`: {msg}");
+            return None;
+        }
+        return Some(jsonrpc_error(id.unwrap_or(Value::Null), code, msg));
+    }
+
+    let sub_uri = req
+        .pointer("/params/uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     // Held until the response body is read; never closed, so this cannot fail.
     let _permit = bridge.permits.acquire().await;
@@ -630,6 +916,13 @@ async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
     };
 
     let status = resp.status();
+    let resp_session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let body_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
@@ -677,7 +970,38 @@ async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
     }
 
     match serde_json::from_slice::<Value>(&body_bytes) {
-        Ok(parsed) => Some(parsed),
+        Ok(mut parsed) => {
+            if method.as_deref() == Some("initialize")
+                && let Some(sid) = resp_session_id
+            {
+                *bridge.session_id.lock().await = Some(sid);
+            } else if method.as_deref() == Some("tools/list") {
+                inject_file_path_schema(&mut parsed);
+            } else if method.as_deref() == Some("resources/subscribe")
+                && parsed.get("error").is_none()
+                && parsed.get("result").is_some()
+                && let Some(uri) = sub_uri
+            {
+                bridge.subscriptions.lock().await.insert(uri);
+                if let Some(tx) = sse_tx {
+                    bridge.ensure_sse_task(tx.clone()).await;
+                }
+            } else if method.as_deref() == Some("resources/unsubscribe")
+                && parsed.get("error").is_none()
+                && parsed.get("result").is_some()
+                && let Some(uri) = sub_uri
+            {
+                let empty = {
+                    let mut subs = bridge.subscriptions.lock().await;
+                    subs.remove(&uri);
+                    subs.is_empty()
+                };
+                if empty {
+                    bridge.stop_sse_task().await;
+                }
+            }
+            Some(parsed)
+        }
         Err(e) => Some(jsonrpc_error(
             req_id,
             -32603,
@@ -686,7 +1010,11 @@ async fn forward_object(bridge: &Bridge, req: Value) -> Option<Value> {
     }
 }
 
-async fn forward_single_value(bridge: &Bridge, val: Value) -> Option<Value> {
+async fn forward_single_value(
+    bridge: &Arc<Bridge>,
+    val: Value,
+    sse_tx: Option<&mpsc::Sender<Value>>,
+) -> Option<Value> {
     if !val.is_object() {
         return Some(jsonrpc_error(
             Value::Null,
@@ -694,10 +1022,14 @@ async fn forward_single_value(bridge: &Bridge, val: Value) -> Option<Value> {
             "Invalid Request: expected JSON-RPC object",
         ));
     }
-    forward_object(bridge, val).await
+    forward_object(bridge, val, sse_tx).await
 }
 
-async fn forward_line(bridge: &Arc<Bridge>, line: &str) -> Option<Value> {
+async fn forward_line_with_sse(
+    bridge: &Arc<Bridge>,
+    line: &str,
+    sse_tx: Option<&mpsc::Sender<Value>>,
+) -> Option<Value> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -715,7 +1047,7 @@ async fn forward_line(bridge: &Arc<Bridge>, line: &str) -> Option<Value> {
     };
 
     match req {
-        Value::Object(_) => forward_object(bridge, req).await,
+        Value::Object(_) => forward_object(bridge, req, sse_tx).await,
         Value::Array(items) => {
             if items.is_empty() {
                 return Some(jsonrpc_error(
@@ -727,7 +1059,13 @@ async fn forward_line(bridge: &Arc<Bridge>, line: &str) -> Option<Value> {
             let mut set = JoinSet::new();
             for (idx, item) in items.into_iter().enumerate() {
                 let bridge = Arc::clone(bridge);
-                set.spawn(async move { (idx, forward_single_value(&bridge, item).await) });
+                let tx = sse_tx.cloned();
+                set.spawn(async move {
+                    (
+                        idx,
+                        forward_single_value(&bridge, item, tx.as_ref()).await,
+                    )
+                });
             }
             let mut indexed = Vec::new();
             while let Some(res) = set.join_next().await {
@@ -749,6 +1087,11 @@ async fn forward_line(bridge: &Arc<Bridge>, line: &str) -> Option<Value> {
             "Invalid Request: expected JSON-RPC object or array",
         )),
     }
+}
+
+#[cfg(test)]
+async fn forward_line(bridge: &Arc<Bridge>, line: &str) -> Option<Value> {
+    forward_line_with_sse(bridge, line, None).await
 }
 
 async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, val: &Value) -> Result<()> {
@@ -874,7 +1217,7 @@ where
         let tx = tx.clone();
         in_flight.spawn(async move {
             let resp = match frame {
-                Frame::Line(line) => forward_line(&bridge, &line).await,
+                Frame::Line(line) => forward_line_with_sse(&bridge, &line, Some(&tx)).await,
                 Frame::Invalid(why) => Some(jsonrpc_error(
                     Value::Null,
                     -32700,
@@ -888,6 +1231,7 @@ where
     };
 
     while in_flight.join_next().await.is_some() {}
+    bridge.stop_sse_task().await;
     drop(tx);
     writer_handle
         .await
@@ -1341,6 +1685,7 @@ mod tests {
         let resp = forward_object(
             &fixed(&format!("http://{addr}/w/personal/mcp"), Some("stale")),
             json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            None,
         )
         .await
         .expect("error response");

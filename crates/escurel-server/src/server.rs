@@ -379,6 +379,8 @@ pub struct ServerConfig {
     pub mcp_tool_profile: crate::ToolProfile,
     /// Request-body limit of `POST /ingest/upload`, in bytes (`ESCUREL_INGEST_MAX_BODY_BYTES`).
     pub ingest_max_body_bytes: usize,
+    /// DuckDB VFS / URI artifact-ingestion policy (`ESCUREL_INGEST_VFS_*`).
+    pub vfs_ingest: crate::vfs_ingest::VfsIngestConfig,
     /// Opt-in outbound capture webhook URL (`ESCUREL_WEBHOOK_URL`).
     /// `Some` → `capture_event` fires a fire-and-forget POST of the
     /// new event to this URL; `None` (default) disables it.
@@ -728,6 +730,10 @@ pub(crate) struct AppState {
     pub(crate) reader_mode: bool,
     /// Default MCP tool profile (`ESCUREL_MCP_TOOL_PROFILE`).
     pub(crate) mcp_tool_profile: crate::ToolProfile,
+    /// Request-body limit of `POST /ingest/upload`, in bytes (also fallback cap for VFS URI fetches when quota is unbounded).
+    pub(crate) ingest_max_body_bytes: usize,
+    /// DuckDB VFS / URI artifact-ingestion policy (`ESCUREL_INGEST_VFS_*`).
+    pub(crate) vfs_ingest: crate::vfs_ingest::VfsIngestConfig,
     /// See [`ServerConfig::lake`].
     pub(crate) lake: Option<LakeConfig>,
     /// See [`ServerConfig::snapshot_keep`].
@@ -910,6 +916,8 @@ pub(crate) async fn build_app_state(
         operation_slug_secret: config.operation_slug_secret.clone(),
         reader_mode: config.reader_mode,
         mcp_tool_profile: config.mcp_tool_profile,
+        ingest_max_body_bytes: config.ingest_max_body_bytes,
+        vfs_ingest: config.vfs_ingest.clone(),
         lake: config.lake.clone(),
         snapshot_keep: config.snapshot_keep,
         last_published_epoch: Arc::clone(&config.last_published_epoch),
