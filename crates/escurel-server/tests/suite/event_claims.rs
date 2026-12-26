@@ -1076,3 +1076,339 @@ async fn inbox_diagnostics_do_not_claim_complete_evidence_for_a_truncated_fleet(
     assert_eq!(page["diagnostics"]["events"][&id]["state"], "incomplete");
     assert!(page["diagnostics"].to_string().len() < 1000);
 }
+
+#[tokio::test]
+async fn list_skills_projects_model_and_thinking_and_capture_event_validates_manual_overrides() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let skill_md = "---\nkind: skill\nid: deep\ndescription: d\nharness: claude\nmodel: opus\nthinking: high\n---\n# deep\n";
+    let ok = call(&p, &token, "validate", json!({ "content": skill_md })).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    let bad = call(
+        &p,
+        &token,
+        "validate",
+        json!({ "content": skill_md.replace("thinking: high", "thinking: off") }),
+    )
+    .await;
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(
+        bad["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "thinking_invalid"),
+        "{bad}"
+    );
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": "markdown/skills/deep.md", "content": skill_md }),
+    )
+    .await;
+    let skills = call(&p, &token, "list_skills", json!({})).await;
+    let deep = skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "deep")
+        .cloned()
+        .unwrap();
+    assert_eq!(deep["model"], "opus", "{deep}");
+    assert_eq!(deep["thinking"], "high", "{deep}");
+
+    // Valid manual model & thinking succeed (normalising thinking case).
+    let captured = call(
+        &p,
+        &token,
+        "capture_event",
+        json!({
+            "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "go",
+            "provenance": { "manual": { "mode": "run", "model": "claude-opus-4-6", "thinking": "MAX" } }
+        }),
+    )
+    .await;
+    assert_eq!(captured["provenance"]["manual"]["model"], "claude-opus-4-6");
+    assert_eq!(captured["provenance"]["manual"]["thinking"], "max");
+
+    // Invalid manual.model (empty, spaces, >128 chars, non-string) is refused.
+    for bad_model in [
+        json!(""),
+        json!("bad model"),
+        json!("a".repeat(129)),
+        json!(42),
+    ] {
+        let refused = rpc(
+            &p,
+            &token,
+            "capture_event",
+            json!({
+                "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "go",
+                "provenance": { "manual": { "mode": "run", "model": bad_model } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["data"]["code"], "manual_model_invalid",
+            "{bad_model}: {refused}"
+        );
+    }
+
+    // Invalid manual.thinking is refused.
+    for bad_thinking in [json!("off"), json!("xhigh"), json!(""), json!(3)] {
+        let refused = rpc(
+            &p,
+            &token,
+            "capture_event",
+            json!({
+                "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "go",
+                "provenance": { "manual": { "mode": "run", "thinking": bad_thinking } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["data"]["code"], "manual_thinking_invalid",
+            "{bad_thinking}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_runtimes_surfaces_routing_metadata_to_non_admins_while_redacting_admin_fields() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let member = p.mint_token_with_sub(TENANT, Role::Agent, "member:alice");
+    let content = "---\nkind: instance\nskill: escurel-runtime\nid: macbook-air\n\
+        runner_id: \"macbook-air\"\n\
+        display_name: \"MacBook Air\"\n\
+        default_harness: \"claude\"\n\
+        default_thinking: \"high\"\n\
+        exclusive: true\n\
+        allowed_models: [\"*\"]\n\
+        harnesses: [{\"name\": \"claude\", \"version\": \"claude 2.1\", \"available\": true, \
+        \"default_model\": \"opus\", \"thinking_levels\": [\"low\", \"medium\", \"high\", \"max\"]}, \
+        {\"name\": \"echo\", \"version\": \"echo 1.0\", \"available\": true, \"thinking_levels\": []}]\n\
+        labels: [\"host:mac\", \"runner:macbook-air\"]\n\
+        max_concurrent: 4\n\
+        claim_holder: \"runner:air#01\"\n---\n# macbook-air\n";
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": "markdown/instances/escurel-runtime/macbook-air.md", "content": content }),
+    )
+    .await;
+    let rt = call(&p, &member, "list_runtimes", json!({})).await["runtimes"][0].clone();
+    assert_eq!(rt["display_name"], "MacBook Air", "{rt}");
+    assert_eq!(rt["default_harness"], "claude", "{rt}");
+    assert_eq!(rt["default_thinking"], "high", "{rt}");
+    assert_eq!(rt["exclusive"], true, "{rt}");
+    assert_eq!(rt["allowed_models"], json!(["*"]), "{rt}");
+    assert_eq!(rt["harnesses"][0]["default_model"], "opus", "{rt}");
+    assert_eq!(
+        rt["harnesses"][0]["thinking_levels"],
+        json!(["low", "medium", "high", "max"]),
+        "{rt}"
+    );
+    assert_eq!(rt["harnesses"][1]["thinking_levels"], json!([]), "{rt}");
+    // Admin-only fields remain redacted for non-admin callers.
+    assert_eq!(rt["harnesses"][0]["version"], Value::Null, "{rt}");
+    assert_eq!(rt["claim_holder"], Value::Null, "{rt}");
+}
+
+#[tokio::test]
+async fn inbox_diagnostics_explain_offline_missing_and_exclusive_pinned_runners() {
+    let p = gateway().await;
+    let token = admin(&p);
+    let member = p.mint_token_with_sub(TENANT, Role::Agent, "member:alice");
+
+    // 1. Pinned runner not registered -> human message naming the slug.
+    let missing_pin = call(
+        &p,
+        &token,
+        "capture_event",
+        json!({
+            "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "m1",
+            "provenance": {
+                "manual": { "mode": "run" },
+                "requires": { "labels": ["runner:ghost-box"] }
+            }
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&missing_pin]
+        .clone();
+    assert_eq!(diag["state"], "requirements_unmet", "{diag}");
+    assert_eq!(
+        diag["reason"], "Pinned runner ghost-box is not registered",
+        "{diag}"
+    );
+
+    // Register an exclusive runner `macbook-air` ("MacBook Air") that is initially stopped (offline).
+    let rt_page = "---\nkind: instance\nskill: escurel-runtime\nid: macbook-air\n\
+        runner_id: \"macbook-air\"\n\
+        display_name: \"MacBook Air\"\n\
+        default_harness: \"echo\"\n\
+        exclusive: true\n\
+        harnesses: [{\"name\": \"echo\", \"available\": true}]\n\
+        labels: [\"host:mac\", \"runner:macbook-air\"]\n---\n# macbook-air\n";
+    call(
+        &p,
+        &token,
+        "update_page",
+        json!({ "page_id": "markdown/instances/escurel-runtime/macbook-air.md", "content": rt_page }),
+    )
+    .await;
+    call(
+        &p,
+        &token,
+        "report_runner_status",
+        json!({ "runner_id": "macbook-air", "state": "stopping", "status_interval_s": 30, "body": "{}" }),
+    )
+    .await;
+
+    // 2. Direct human manual pin to offline runner -> "Waiting for MacBook Air (offline, last seen ...)".
+    let pinned_offline = call(
+        &p,
+        &member,
+        "capture_event",
+        json!({
+            "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "m2",
+            "provenance": {
+                "manual": { "mode": "run" },
+                "requires": { "labels": ["runner:macbook-air"] }
+            }
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&pinned_offline]
+        .clone();
+    assert_eq!(diag["state"], "requirements_unmet", "{diag}");
+    assert!(
+        diag["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Waiting for MacBook Air (offline"),
+        "{diag}"
+    );
+
+    // Bring MacBook Air online.
+    call(
+        &p,
+        &token,
+        "report_runner_status",
+        json!({ "runner_id": "macbook-air", "state": "started", "status_interval_s": 30, "body": "{}" }),
+    )
+    .await;
+
+    // 3. Now direct human manual pin is ELIGIBLE even though MacBook Air is exclusive!
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&pinned_offline]
+        .clone();
+    assert_eq!(diag["state"], "eligible", "{diag}");
+
+    // 4. Non-manual event carrying runner:macbook-air is STILL blocked by exclusive!
+    let non_manual_pin = call(
+        &p,
+        &token,
+        "capture_event",
+        json!({
+            "source": "webhook", "mime": "text/plain", "label_skill": "note", "body": "m3",
+            "provenance": { "requires": { "labels": ["runner:macbook-air"] } }
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&non_manual_pin]
+        .clone();
+    assert_eq!(diag["state"], "requirements_unmet", "{diag}");
+    assert_eq!(
+        diag["reason"],
+        "MacBook Air is exclusive and does not take non-manual events for this skill",
+        "{diag}"
+    );
+
+    // 5. Auto-routed manual event (no runner:<slug>) is NOT admitted by exclusive runner.
+    let auto_manual = call(
+        &p,
+        &member,
+        "capture_event",
+        json!({
+            "source": "ui", "mime": "text/plain", "label_skill": "note", "body": "m4",
+            "provenance": { "manual": { "mode": "run" } }
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&auto_manual]
+        .clone();
+    assert_eq!(diag["state"], "requirements_unmet", "{diag}");
+
+    // 6. Agent-captured manual pin (requested_by starts with "agent:") is NOT admitted by exclusive runner.
+    let agent_tok = p.mint_token_with_sub(TENANT, Role::Agent, "agent:bot");
+    let agent_pin = call(
+        &p,
+        &agent_tok,
+        "capture_event",
+        json!({
+            "source": "agent", "mime": "text/plain", "label_skill": "note", "body": "m5",
+            "provenance": {
+                "manual": { "mode": "run" },
+                "requires": { "labels": ["runner:macbook-air"] }
+            }
+        }),
+    )
+    .await["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let diag = call(
+        &p,
+        &token,
+        "list_inbox",
+        json!({ "include_diagnostics": true }),
+    )
+    .await["diagnostics"]["events"][&agent_pin]
+        .clone();
+    assert_eq!(diag["state"], "requirements_unmet", "{diag}");
+}

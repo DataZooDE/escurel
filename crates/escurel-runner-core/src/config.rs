@@ -532,6 +532,13 @@ pub struct RunnerConfig {
     /// This runner's name in its status reports. Source:
     /// `ESCUREL_RUNNER_ID` (default `<HOSTNAME>:<pid>`, or `runner:<pid>`).
     pub runner_id: String,
+    /// Optional human-friendly display name advertised on `escurel-runtime`
+    /// (`display_name`). Source: `ESCUREL_RUNNER_NAME` (default unset).
+    pub runner_name: Option<String>,
+    /// Optional default thinking level applied to thinking-capable harnesses
+    /// (`low` | `medium` | `high` | `max`). Ignored on non-thinking harnesses.
+    /// Source: `ESCUREL_RUNNER_THINKING` (default unset).
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// What this runner carries for `requires: {labels}` routing (#818), e.g.
     /// `site:muc`, `has:sap-gui`. Advertised on its `runtime` page. Source:
     /// `ESCUREL_RUNNER_LABELS` (comma-separated; default none).
@@ -811,6 +818,13 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    /// Whether `model` is permitted by `ESCUREL_RUNNER_MODEL_ALLOW`.
+    /// Supports wildcard `"*"` alongside exact model ids; an empty list fails closed.
+    #[must_use]
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.model_allow.iter().any(|a| a == "*" || a == model)
+    }
+
     /// The runner's gateway credential, however this deployment supplies it.
     ///
     /// A static `ESCUREL_RUNNER_TOKEN` wins when set, so an existing
@@ -937,6 +951,24 @@ impl RunnerConfig {
                     .filter(|h| !h.is_empty())
                     .unwrap_or_else(|| "runner".to_owned()),
                 std::process::id()
+            ),
+        };
+        let runner_name = lookup("ESCUREL_RUNNER_NAME")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let thinking = match lookup("ESCUREL_RUNNER_THINKING")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => Some(
+                escurel_types::runtime::ThinkingLevel::parse(&raw).ok_or_else(|| {
+                    ConfigError::InvalidRuntimeSetting {
+                        key: "ESCUREL_RUNNER_THINKING",
+                        value: raw,
+                        reason: "expected low, medium, high, or max".to_owned(),
+                    }
+                })?,
             ),
         };
         let cancel_grace = match lookup("ESCUREL_RUNNER_CANCEL_GRACE") {
@@ -1270,6 +1302,8 @@ impl RunnerConfig {
             chat_model,
             agent_narrow,
             runner_id,
+            runner_name,
+            thinking,
             labels,
             exclusive,
             dispatch,
@@ -1488,11 +1522,70 @@ mod tests {
             unset.model_allow.is_empty(),
             "no model is allowed by default"
         );
+        assert!(!unset.allows_model("opus"));
         let set = RunnerConfig::from_env_with(|k| {
             (k == "ESCUREL_RUNNER_MODEL_ALLOW").then(|| " a , ,b ".to_owned())
         })
         .expect("parses");
         assert_eq!(set.model_allow, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(set.allows_model("a"));
+        assert!(!set.allows_model("opus"));
+        let wildcard = RunnerConfig::from_env_with(|k| {
+            (k == "ESCUREL_RUNNER_MODEL_ALLOW").then(|| "*".to_owned())
+        })
+        .expect("wildcard parses");
+        assert_eq!(wildcard.model_allow, vec!["*".to_owned()]);
+        assert!(wildcard.allows_model("opus"));
+        assert!(wildcard.allows_model("anything"));
+    }
+
+    #[test]
+    fn runner_name_thinking_and_reserved_labels_parse_and_validate() {
+        use escurel_types::runtime::ThinkingLevel;
+        let default = RunnerConfig::from_env_with(|_| None).expect("defaults");
+        assert_eq!(default.runner_name, None);
+        assert_eq!(default.thinking, None);
+
+        let set = RunnerConfig::from_env_with(|k| match k {
+            "ESCUREL_RUNNER_NAME" => Some(" MacBook Air ".to_owned()),
+            "ESCUREL_RUNNER_THINKING" => Some(" High ".to_owned()),
+            _ => None,
+        })
+        .expect("parses");
+        assert_eq!(set.runner_name.as_deref(), Some("MacBook Air"));
+        assert_eq!(set.thinking, Some(ThinkingLevel::High));
+
+        let err = RunnerConfig::from_env_with(|k| {
+            (k == "ESCUREL_RUNNER_THINKING").then(|| "off".to_owned())
+        })
+        .expect_err("invalid thinking must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidRuntimeSetting {
+                    key: "ESCUREL_RUNNER_THINKING",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        for reserved in ["runner:other", "ledger:abc"] {
+            let err = RunnerConfig::from_env_with(|k| {
+                (k == "ESCUREL_RUNNER_LABELS").then(|| reserved.to_owned())
+            })
+            .expect_err("reserved prefix must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidRuntimeSetting {
+                        key: "ESCUREL_RUNNER_LABELS",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

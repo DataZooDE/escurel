@@ -337,6 +337,7 @@ mod tests {
     fn ctx(run_id: &str, harness: &str) -> RunEventCtx {
         RunEventCtx {
             runner_ledger_id: None,
+            runner_id: None,
             skill_revision: None,
             predecessor_run_id: None,
             run_id: run_id.to_owned(),
@@ -349,6 +350,7 @@ mod tests {
             trace_id: None,
             harness: harness.to_owned(),
             model: None,
+            thinking: None,
             max_attempts: 1,
             target_page_id: None,
             manual: None,

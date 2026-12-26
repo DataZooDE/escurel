@@ -3255,6 +3255,47 @@ pub(super) async fn tool_capture_event(
                 "capture_event: `provenance.manual.harness` is a harness name".to_owned(),
             ));
         }
+        let validated_model = match obj.get("model").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| escurel_types::runtime::is_valid_model_id(s))
+            {
+                Some(valid) => Some(valid.to_owned()),
+                None => {
+                    return Err(JsonRpcError::invalid_params(
+                        "capture_event: `provenance.manual.model` must be 1..=128 characters \
+                         of [A-Za-z0-9._:/@-]"
+                            .to_owned(),
+                    )
+                    .with_code("manual_model_invalid", false));
+                }
+            },
+        };
+        let validated_thinking = match obj.get("thinking").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v
+                .as_str()
+                .and_then(escurel_types::runtime::ThinkingLevel::parse)
+            {
+                Some(level) => Some(level),
+                None => {
+                    return Err(JsonRpcError::invalid_params(
+                        "capture_event: `provenance.manual.thinking` must be `low`, `medium`, \
+                         `high`, or `max`"
+                            .to_owned(),
+                    )
+                    .with_code("manual_thinking_invalid", false));
+                }
+            },
+        };
+        if let Some(m) = validated_model {
+            obj.insert("model".to_owned(), json!(m));
+        }
+        if let Some(t) = validated_thinking {
+            obj.insert("thinking".to_owned(), json!(t.as_str()));
+        }
         obj.remove("approved_plan_root_event_id");
         obj.remove("approved_plan_parent_event_id");
         obj.remove("approved_plan_lineage_verified");

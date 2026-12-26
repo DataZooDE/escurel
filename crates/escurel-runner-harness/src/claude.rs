@@ -55,6 +55,8 @@ pub struct ClaudeHarness {
     /// Optional model alias/name passed as `--model` (config
     /// `ESCUREL_RUNNER_CLAUDE_MODEL`); `None` lets `claude` pick its default.
     model: Option<String>,
+    /// Optional canonical thinking level passed as `--effort`.
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// Per-run timeout; the child is killed (kill-on-drop) if it overruns.
     timeout: Duration,
 }
@@ -65,6 +67,7 @@ impl ClaudeHarness {
         Self {
             bin_path: bin_path.into(),
             model: None,
+            thinking: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -73,6 +76,15 @@ impl ClaudeHarness {
     /// `ESCUREL_RUNNER_CLAUDE_MODEL`). An empty/absent value is ignored.
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model.filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Set the `--effort` passed to `claude` (`low` | `medium` | `high` | `max`).
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        self.thinking = thinking;
         self
     }
 
@@ -159,6 +171,10 @@ impl ClaudeHarness {
         if let Some(model) = &self.model {
             args.push("--model".to_owned());
             args.push(model.clone());
+        }
+        if let Some(thinking) = self.thinking {
+            args.push("--effort".to_owned());
+            args.push(thinking.as_str().to_owned());
         }
         args
     }
@@ -738,6 +754,28 @@ mod tests {
     fn model_is_omitted_when_unset() {
         let args = ClaudeHarness::new("claude").build_args(&task(), "/tmp/mcp.json");
         assert!(!args.iter().any(|a| a == "--model"));
+    }
+
+    #[test]
+    fn thinking_passes_effort_flag_and_omits_when_unset() {
+        use escurel_types::runtime::ThinkingLevel;
+        let default_args = ClaudeHarness::new("claude").build_args(&task(), "/tmp/mcp.json");
+        assert!(!default_args.iter().any(|a| a == "--effort"));
+        for (level, want) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            let args = ClaudeHarness::new("claude")
+                .with_thinking(Some(level))
+                .build_args(&task(), "/tmp/mcp.json");
+            let idx = args
+                .iter()
+                .position(|a| a == "--effort")
+                .expect("--effort present");
+            assert_eq!(args[idx + 1], want);
+        }
     }
 
     #[test]

@@ -120,6 +120,7 @@ pub async fn recover_pending(
                     let policy = ledger.policy(run_id.as_str()).ok().flatten();
                     let ctx = crate::RunEventCtx {
                         runner_ledger_id: ledger.identity().ok(),
+                        runner_id: None,
                         skill_revision: policy
                             .as_ref()
                             .and_then(|p| p.skill.instructions.as_ref())
@@ -141,6 +142,7 @@ pub async fn recover_pending(
                             .map(|p| p.harness.clone())
                             .unwrap_or_else(|| "recovery".to_owned()),
                         model: policy.as_ref().and_then(|p| p.model.clone()),
+                        thinking: policy.as_ref().and_then(|p| p.thinking),
                         max_attempts: 0,
                         target_page_id: Some(effect.instance_page_id.clone()),
                     };

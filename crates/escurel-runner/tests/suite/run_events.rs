@@ -359,6 +359,7 @@ async fn check_recovered_policy(captured: bool) {
                     skill,
                     harness: "echo".into(),
                     model: Some("captured-model".into()),
+                    thinking: None,
                     agent: None,
                 },
             )

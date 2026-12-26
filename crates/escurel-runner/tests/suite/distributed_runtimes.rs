@@ -267,18 +267,22 @@ async fn work_goes_only_to_the_runtime_that_can_take_it_and_a_dead_one_goes_stal
             .filter(|r| r["status"] == "online")
     })
     .await;
-    for (runtime, explicit) in [
-        (&rt_a, vec!["site:hq"]),
-        (&rt_b, vec!["site:muc", "has:sap-gui"]),
+    for (runtime, explicit, expected_slug) in [
+        (&rt_a, vec!["site:hq"], "hq"),
+        (&rt_b, vec!["site:muc", "has:sap-gui"], "muc"),
     ] {
         let labels = runtime["labels"].as_array().unwrap();
-        assert_eq!(labels.len(), explicit.len() + 2, "{runtime}");
+        assert_eq!(labels.len(), explicit.len() + 3, "{runtime}");
         for label in explicit {
             assert!(labels.contains(&json!(label)), "{runtime}");
         }
         assert!(
             labels.contains(&json!("escurel:skill-improvement-v1")),
             "{runtime}"
+        );
+        assert!(
+            labels.contains(&json!(format!("runner:{expected_slug}"))),
+            "runner auto-registers its reserved runner:<slug> identity label: {runtime}"
         );
         let identity = runtime["claim_holder"]
             .as_str()
@@ -825,5 +829,458 @@ async fn the_runtime_page_says_which_harness_takes_an_inject() {
             ("codex".to_owned(), json!(false))
         ],
         "{rt}"
+    );
+}
+
+/// Wave 3 runtime registration & boot validation:
+/// - Operator-supplied `runner:*` / `ledger:*` labels and invalid
+///   `ESCUREL_RUNNER_THINKING` values refuse to boot, naming the key.
+/// - Online runtime registration advertises `display_name`, `default_harness`,
+///   `default_thinking`, `exclusive`, `allowed_models`, `runner:<slug>`, and
+///   per-harness `default_model` + `thinking_levels` to both admins and
+///   non-admin callers (while keeping `version`/`probe_error`/`claim_holder`
+///   redacted for non-admins).
+#[tokio::test]
+async fn runtime_registration_advertises_profile_metadata_and_rejects_reserved_operator_labels() {
+    let gw = gateway().await;
+
+    for (key, value) in [
+        ("ESCUREL_RUNNER_LABELS", "runner:spoof"),
+        ("ESCUREL_RUNNER_LABELS", "ledger:spoof"),
+        ("ESCUREL_RUNNER_THINKING", "turbo"),
+    ] {
+        let out = std::process::Command::new(escurel_test_support::runner_bin())
+            .env_remove("ESCUREL_RUNNER_TOKEN")
+            .env("ESCUREL_RUNNER_GATEWAY_URL", gw.base_url())
+            .env("ESCUREL_RUNNER_TENANT", TENANT)
+            .env("ESCUREL_RUNNER_TOKEN", admin(&gw))
+            .env(
+                "ESCUREL_RUNNER_LISTEN",
+                format!("127.0.0.1:{}", escurel_test_support::free_port()),
+            )
+            .env("ESCUREL_RUNNER_HARNESS", "echo")
+            .env(key, value)
+            .output()
+            .expect("run escurel-runner");
+        assert!(
+            !out.status.success(),
+            "runner must refuse {key}={value} at boot"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(key),
+            "boot error for {key}={value} should name {key}: {stderr}"
+        );
+    }
+
+    let stub_dir = escurel_test_support::private_tempdir().unwrap();
+    let (codex, _) = codex_stub(stub_dir.path());
+    let _air = healthy(
+        RunnerProcess::echo(&gw, TENANT)
+            .static_bearer(gw.mint_token_with_sub(TENANT, Role::Admin, "runner:air-1"))
+            .env("ESCUREL_RUNNER_ID", "air-1")
+            .env("ESCUREL_RUNNER_NAME", "MacBook Air")
+            .env("ESCUREL_RUNNER_HARNESS", "codex")
+            .env("ESCUREL_RUNNER_HARNESS_ALLOW", "codex,echo")
+            .env("ESCUREL_RUNNER_CODEX_BIN", codex.display().to_string())
+            .env("ESCUREL_RUNNER_CODEX_MODEL", "gpt-5.4")
+            .env("ESCUREL_RUNNER_THINKING", "high")
+            .env("ESCUREL_RUNNER_MODEL_ALLOW", "*")
+            .env("ESCUREL_RUNNER_LABELS", "host:mac")
+            .env("ESCUREL_RUNNER_EXCLUSIVE", "true")
+            .env("ESCUREL_RUNNER_STATUS_INTERVAL", "1s")
+            .spawn(),
+    )
+    .await;
+
+    let rt_admin = eventually(Duration::from_secs(20), "air-1 runtime", || async {
+        runtime(&gw, "air-1")
+            .await
+            .filter(|r| r["status"] == "online")
+    })
+    .await;
+    assert_eq!(rt_admin["display_name"], "MacBook Air", "{rt_admin}");
+    assert_eq!(rt_admin["default_harness"], "codex", "{rt_admin}");
+    assert_eq!(rt_admin["default_thinking"], "high", "{rt_admin}");
+    assert_eq!(rt_admin["exclusive"], true, "{rt_admin}");
+    assert_eq!(rt_admin["allowed_models"], json!(["*"]), "{rt_admin}");
+    let labels = rt_admin["labels"].as_array().unwrap();
+    assert!(labels.contains(&json!("host:mac")), "{rt_admin}");
+    assert!(labels.contains(&json!("runner:air-1")), "{rt_admin}");
+    assert_eq!(rt_admin["harnesses"][0]["name"], "codex", "{rt_admin}");
+    assert_eq!(
+        rt_admin["harnesses"][0]["default_model"], "gpt-5.4",
+        "{rt_admin}"
+    );
+    assert_eq!(
+        rt_admin["harnesses"][0]["thinking_levels"],
+        json!(["low", "medium", "high", "max"]),
+        "{rt_admin}"
+    );
+    assert_eq!(rt_admin["harnesses"][1]["name"], "echo", "{rt_admin}");
+    assert!(
+        rt_admin["harnesses"][1].get("default_model").is_none(),
+        "{rt_admin}"
+    );
+    assert_eq!(
+        rt_admin["harnesses"][1]["thinking_levels"],
+        json!([]),
+        "{rt_admin}"
+    );
+
+    // Non-admin member caller sees the full routing metadata while admin-only
+    // operational fields remain redacted.
+    let member = gw.mint_token_with_groups(TENANT, "member-alice", &[], false);
+    let member_list = call(&gw, &member, "list_runtimes", json!({})).await;
+    let rt_member = member_list["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runner_id"] == "air-1")
+        .expect("member sees air-1");
+    assert_eq!(rt_member["display_name"], "MacBook Air", "{rt_member}");
+    assert_eq!(rt_member["default_harness"], "codex", "{rt_member}");
+    assert_eq!(rt_member["default_thinking"], "high", "{rt_member}");
+    assert_eq!(rt_member["exclusive"], true, "{rt_member}");
+    assert_eq!(rt_member["allowed_models"], json!(["*"]), "{rt_member}");
+    assert_eq!(
+        rt_member["harnesses"][0]["default_model"], "gpt-5.4",
+        "{rt_member}"
+    );
+    assert_eq!(
+        rt_member["harnesses"][0]["thinking_levels"],
+        json!(["low", "medium", "high", "max"]),
+        "{rt_member}"
+    );
+    assert!(rt_member["claim_holder"].is_null(), "{rt_member}");
+    assert!(
+        rt_member["harnesses"][0]["version"].is_null(),
+        "{rt_member}"
+    );
+}
+
+/// Hardened `exclusive: true` manual-pin guard (Wave 3):
+/// - Direct human manual pin with `requires.labels: ["runner:<own-slug>"]` IS
+///   admitted by an exclusive runner even on a skill whose own `requires` do
+///   not name this runner.
+/// - Non-manual `runner:<slug>`, Auto manual (no pin), agent-requested manual
+///   pin (`requested_by = "agent:*"`), and manual pin on a skill whose
+///   `skill.requires` this runner lacks are ALL rejected (`unroutable`).
+#[tokio::test]
+async fn exclusive_runner_admits_direct_human_manual_pin_and_rejects_spoofs_and_unmet_skill_requires()
+ {
+    let gw = gateway().await;
+    let hq_runner = healthy(
+        hq(&gw)
+            .env("ESCUREL_RUNNER_EXCLUSIVE", "true")
+            .env("ESCUREL_RUNNER_POLL_INTERVAL", "200ms")
+            .spawn(),
+    )
+    .await;
+    let muc_runner = healthy(
+        muc(&gw, "/nonexistent/codex")
+            .env("ESCUREL_RUNNER_EXCLUSIVE", "true")
+            .env("ESCUREL_RUNNER_POLL_INTERVAL", "200ms")
+            .spawn(),
+    )
+    .await;
+
+    let human = gw.mint_token_with_groups(TENANT, "alice", &[], true);
+    let agent_caller = gw.mint_token_with_groups(TENANT, "agent:bot", &[], true);
+
+    let capture_as = |token: String, skill: &'static str, provenance: Value| {
+        let gw = &gw;
+        async move {
+            call(
+                gw,
+                &token,
+                "capture_event",
+                json!({
+                    "source": "workbench",
+                    "mime": "text/plain",
+                    "label_skill": skill,
+                    "instance_page_id": page(skill),
+                    "title": "manual-pin",
+                    "body": "work",
+                    "provenance": provenance,
+                }),
+            )
+            .await["event_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    // 1. Direct human manual pin to muc on `note` -> admitted by muc, ignored by hq.
+    let direct_pin = capture_as(
+        human.clone(),
+        "note",
+        json!({
+            "manual": { "mode": "run" },
+            "requires": { "labels": ["runner:muc"] }
+        }),
+    )
+    .await;
+    // 2. Non-manual event with runner:muc -> rejected by both exclusive runners.
+    let non_manual_pin = capture_as(
+        human.clone(),
+        "note",
+        json!({ "requires": { "labels": ["runner:muc"] } }),
+    )
+    .await;
+    // 3. Auto manual event (no runner:<slug> pin) -> rejected by both exclusive runners.
+    let auto_manual = capture_as(
+        human.clone(),
+        "note",
+        json!({ "manual": { "mode": "run" } }),
+    )
+    .await;
+    // 4. Agent-requested manual pin (`agent:bot`) -> rejected by both.
+    let agent_pin = capture_as(
+        agent_caller,
+        "note",
+        json!({
+            "manual": { "mode": "run" },
+            "requires": { "labels": ["runner:muc"] }
+        }),
+    )
+    .await;
+    // 5. Direct human manual pin to hq on `field` (requires `has:sap-gui`, which hq lacks)
+    // -> hq still enforces `skill.requires.and(event.requires)` and leaves it unroutable.
+    let missing_skill_req = capture_as(
+        human,
+        "field",
+        json!({
+            "manual": { "mode": "run" },
+            "requires": { "labels": ["runner:hq"] }
+        }),
+    )
+    .await;
+
+    muc_runner
+        .wait_for_status(&direct_pin, &["processed"], Duration::from_secs(30))
+        .await;
+    assert!(
+        hq_runner.debug_run(&direct_pin).await.is_none(),
+        "hq must not claim muc's pinned manual run"
+    );
+
+    for rejected in [
+        &non_manual_pin,
+        &auto_manual,
+        &agent_pin,
+        &missing_skill_req,
+    ] {
+        for r in [&hq_runner, &muc_runner] {
+            eventually(Duration::from_secs(20), "unroutable decision", || async {
+                let d = admission(r, rejected).await?;
+                (d == "unroutable").then_some(())
+            })
+            .await;
+            assert!(
+                r.debug_run(rejected).await.is_none(),
+                "exclusive runner must not run {rejected}"
+            );
+        }
+        let looked = lookup(&gw, rejected).await;
+        assert_eq!(looked["events"][0]["status"], "inbox", "{looked}");
+        assert!(looked.get("claim").is_none(), "{looked}");
+    }
+}
+
+/// End-to-end manual model + thinking execution (Wave 3):
+/// - `ESCUREL_RUNNER_THINKING=medium` is ignored on `echo` (plain event succeeds,
+///   `run-started` carries `runner_id` and omits `thinking`).
+/// - Explicit `manual.thinking: "high"` on `echo` fails closed (`dead_letter`).
+/// - Manual `harness: "codex"`, `model: "gpt-5.4-mini"`, `thinking: "max"` with
+///   `ESCUREL_RUNNER_MODEL_ALLOW=*` invokes codex with `-m gpt-5.4-mini` and writes
+///   top-level `model_reasoning_effort = "xhigh"` into `$CODEX_HOME/config.toml`
+///   before `[mcp_servers.escurel]`, while `run-started` records `runner_id`,
+///   `harness`, `model`, and `thinking`.
+#[tokio::test]
+async fn manual_model_and_thinking_flow_to_codex_and_explicit_thinking_fails_closed_on_echo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gw = gateway().await;
+    let stub_dir = escurel_test_support::private_tempdir().unwrap();
+    let codex_bin = stub_dir.path().join("codex");
+    let args_log = stub_dir.path().join("args.txt");
+    let config_log = stub_dir.path().join("config.toml.captured");
+    std::fs::write(
+        &codex_bin,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 'codex-stub 0.180.0'; exit 0; fi\n\
+             printf '%s\\n' \"$@\" > '{}'\n\
+             cp \"$CODEX_HOME/config.toml\" '{}'\n\
+             cat > /dev/null\n\
+             echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'\n",
+            args_log.display(),
+            config_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = healthy(
+        muc(&gw, &codex_bin.display().to_string())
+            .env("ESCUREL_RUNNER_THINKING", "medium")
+            .env("ESCUREL_RUNNER_MODEL_ALLOW", "*")
+            .env("ESCUREL_RUNNER_POLL_INTERVAL", "200ms")
+            .spawn(),
+    )
+    .await;
+
+    // 1. Plain `note` on echo with ESCUREL_RUNNER_THINKING=medium succeeds and omits thinking.
+    let plain = capture_body(&gw, "note", json!({}), "plain work").await;
+    let plain_run = runner
+        .wait_for_status(&plain, &["processed"], Duration::from_secs(30))
+        .await;
+    let plain_run_id = plain_run["run_id"].as_str().unwrap();
+    wait_for_run_started(&gw, &admin(&gw), plain_run_id).await;
+    let plain_events = call(
+        &gw,
+        &admin(&gw),
+        "list_events",
+        json!({ "run_id": plain_run_id }),
+    )
+    .await;
+    let plain_started = plain_events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "run-started")
+        .expect("plain run-started");
+    assert_eq!(
+        plain_started["provenance"]["runner"]["runner_id"], "muc",
+        "{plain_started}"
+    );
+    assert_eq!(
+        plain_started["provenance"]["runner"]["harness"], "echo",
+        "{plain_started}"
+    );
+    assert!(
+        plain_started["provenance"]["runner"]
+            .get("thinking")
+            .is_none(),
+        "echo ignores ESCUREL_RUNNER_THINKING default: {plain_started}"
+    );
+
+    // 2. Explicit manual.thinking on echo fails closed via RefusingHarness::thinking_unsupported.
+    let bad_echo = capture_body(
+        &gw,
+        "note",
+        json!({ "manual": { "mode": "run", "thinking": "high" } }),
+        "echo thinking override work",
+    )
+    .await;
+    let bad_run = runner
+        .wait_for_status(&bad_echo, &["dead_letter"], Duration::from_secs(30))
+        .await;
+    assert_eq!(bad_run["reason"], "permanent", "{bad_run}");
+    let bad_run_id = bad_run["run_id"].as_str().unwrap();
+    let bad_finished = eventually(Duration::from_secs(10), "bad_echo run-finished", || async {
+        let evs = call(
+            &gw,
+            &admin(&gw),
+            "list_events",
+            json!({ "run_id": bad_run_id }),
+        )
+        .await;
+        evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["title"] == "run-finished")
+            .cloned()
+    })
+    .await;
+    let bad_body = bad_finished["body"].as_str().unwrap_or_default();
+    assert!(
+        bad_body.contains("thinking") && bad_body.contains("echo"),
+        "expected thinking_unsupported refusal in run-finished body, got: {bad_finished}"
+    );
+
+    // 3. Manual harness=codex, model=gpt-5.4-mini, thinking=max reaches codex CLI + config.toml.
+    let codex_evt = capture_body(
+        &gw,
+        "note",
+        json!({
+            "manual": {
+                "mode": "run",
+                "harness": "codex",
+                "model": "gpt-5.4-mini",
+                "thinking": "max"
+            },
+            "requires": { "harness": "codex" }
+        }),
+        "codex model and thinking work",
+    )
+    .await;
+    eventually(
+        Duration::from_secs(30),
+        "codex stub to capture argv and config.toml",
+        || async { (args_log.exists() && config_log.exists()).then_some(()) },
+    )
+    .await;
+    let captured_args = std::fs::read_to_string(&args_log).unwrap();
+    let arg_lines: Vec<&str> = captured_args.lines().collect();
+    let m_pos = arg_lines
+        .iter()
+        .position(|a| *a == "-m")
+        .expect("codex received -m");
+    assert_eq!(
+        arg_lines.get(m_pos + 1).copied(),
+        Some("gpt-5.4-mini"),
+        "codex args: {arg_lines:?}"
+    );
+
+    let captured_cfg = std::fs::read_to_string(&config_log).unwrap();
+    let effort_pos = captured_cfg
+        .find("model_reasoning_effort = \"xhigh\"")
+        .expect("codex config.toml sets model_reasoning_effort = \"xhigh\"");
+    let mcp_pos = captured_cfg
+        .find("[mcp_servers.escurel]")
+        .expect("codex config.toml has [mcp_servers.escurel]");
+    assert!(
+        effort_pos < mcp_pos,
+        "model_reasoning_effort must be a top-level key before [mcp_servers.escurel]:\n{captured_cfg}"
+    );
+
+    let codex_run = eventually(Duration::from_secs(20), "codex debug_run", || async {
+        runner.debug_run(&codex_evt).await
+    })
+    .await;
+    let codex_run_id = codex_run["run_id"].as_str().unwrap();
+    wait_for_run_started(&gw, &admin(&gw), codex_run_id).await;
+    let codex_events = call(
+        &gw,
+        &admin(&gw),
+        "list_events",
+        json!({ "run_id": codex_run_id }),
+    )
+    .await;
+    let codex_started = codex_events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "run-started")
+        .expect("codex run-started");
+    assert_eq!(
+        codex_started["provenance"]["runner"]["runner_id"], "muc",
+        "{codex_started}"
+    );
+    assert_eq!(
+        codex_started["provenance"]["runner"]["harness"], "codex",
+        "{codex_started}"
+    );
+    assert_eq!(
+        codex_started["provenance"]["runner"]["model"], "gpt-5.4-mini",
+        "{codex_started}"
+    );
+    assert_eq!(
+        codex_started["provenance"]["runner"]["thinking"], "max",
+        "{codex_started}"
     );
 }

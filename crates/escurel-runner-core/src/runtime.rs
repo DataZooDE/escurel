@@ -35,7 +35,10 @@ use escurel_client::{
     ClaimEventRequest, ClaimEventResponse, Client, Error, ListEventsRequest, ListSkillsRequest,
 };
 use escurel_types::Event;
-use escurel_types::runtime::{RUNTIME_SKILL, Requires, RuntimeHarness, runtime_slug};
+use escurel_types::runtime::{
+    LEDGER_LABEL_PREFIX, RUNNER_LABEL_PREFIX, RUNTIME_SKILL, Requires, RuntimeHarness,
+    ThinkingLevel, is_direct_manual_pin, runtime_slug,
+};
 use serde_json::{Value, json};
 
 /// How long the skill catalogue's `requires:` are trusted before re-reading.
@@ -70,6 +73,10 @@ pub struct HarnessSpec {
     /// What the harness declares (`Harness::supports_inject`), carried onto
     /// the runtime page so a client reads it instead of guessing.
     pub supports_inject: bool,
+    /// Per-harness configured default model, advertised to all callers.
+    pub default_model: Option<String>,
+    /// Thinking levels supported by this harness (`[]` = none).
+    pub thinking_levels: Vec<ThinkingLevel>,
 }
 
 /// Probe each harness: the first line of `<cli> --version`. An in-process
@@ -98,12 +105,16 @@ pub async fn probe_harnesses(harnesses: &[HarnessSpec]) -> Vec<RuntimeHarness> {
                         available: false,
                         probe_error: Some(why),
                         supports_inject: Some(spec.supports_inject),
+                        default_model: spec.default_model.clone(),
+                        thinking_levels: Some(spec.thinking_levels.clone()),
                     }
                 } else {
                     RuntimeHarness {
                         name: spec.name.clone(),
                         version,
                         supports_inject: Some(spec.supports_inject),
+                        default_model: spec.default_model.clone(),
+                        thinking_levels: Some(spec.thinking_levels.clone()),
                         ..RuntimeHarness::default()
                     }
                 }
@@ -114,6 +125,8 @@ pub async fn probe_harnesses(harnesses: &[HarnessSpec]) -> Vec<RuntimeHarness> {
                 available: false,
                 probe_error: Some(why),
                 supports_inject: Some(spec.supports_inject),
+                default_model: spec.default_model.clone(),
+                thinking_levels: Some(spec.thinking_levels.clone()),
             },
         };
         out.push(entry);
@@ -185,6 +198,16 @@ async fn probe_version(bin: &str) -> Result<Option<String>, String> {
         .map(|line| line.chars().take(MAX_VERSION_LEN).collect()))
 }
 
+/// Additional runner profile metadata advertised on the `escurel-runtime` page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeMeta {
+    pub display_name: Option<String>,
+    pub default_harness: Option<String>,
+    pub default_thinking: Option<ThinkingLevel>,
+    pub exclusive: bool,
+    pub allowed_models: Vec<String>,
+}
+
 /// The `runtime` instance page a runner registers as. JSON values are valid
 /// YAML flow scalars, so every field is written as JSON: no quoting rules to
 /// get wrong for a version string or a `site:muc` label.
@@ -195,10 +218,33 @@ pub fn runtime_page(
     harnesses: &[RuntimeHarness],
     labels: &[String],
     max_concurrent: u64,
+    meta: &RuntimeMeta,
 ) -> String {
     let slug = runtime_slug(runner_id);
+    let mut extra = String::new();
+    if let Some(name) = meta
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra.push_str(&format!("display_name: {}\n", json!(name)));
+    }
+    if let Some(h) = meta
+        .default_harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra.push_str(&format!("default_harness: {}\n", json!(h)));
+    }
+    if let Some(t) = meta.default_thinking {
+        extra.push_str(&format!("default_thinking: {}\n", json!(t.as_str())));
+    }
+    extra.push_str(&format!("exclusive: {}\n", json!(meta.exclusive)));
+    extra.push_str(&format!("allowed_models: {}\n", json!(meta.allowed_models)));
     format!(
-        "---\nkind: instance\nskill: {RUNTIME_SKILL}\nid: {slug}\nrunner_id: {}\nharnesses: {}\n\
+        "---\nkind: instance\nskill: {RUNTIME_SKILL}\nid: {slug}\nrunner_id: {}\n{extra}harnesses: {}\n\
          labels: {}\nmax_concurrent: {max_concurrent}\nclaim_holder: {}\n---\n# runtime {runner_id}\n\n\
          Registered by `escurel-runner`; liveness is its `runner-status:{runner_id}` record \
          (`list_runtimes`).\n",
@@ -407,7 +453,9 @@ impl RuntimeGate {
     pub fn is_lone(&self) -> bool {
         !self.exclusive
             && self.labels.iter().all(|label| {
-                label == "escurel:skill-improvement-v1" || label.starts_with("ledger:")
+                label == "escurel:skill-improvement-v1"
+                    || label.starts_with(LEDGER_LABEL_PREFIX)
+                    || label.starts_with(RUNNER_LABEL_PREFIX)
             })
     }
 
@@ -558,6 +606,14 @@ impl RuntimeGate {
         }
     }
 
+    /// This runner's own auto-pushed `runner:<slug>` identity label, if present.
+    fn own_identity_label(&self) -> Option<&str> {
+        self.labels
+            .iter()
+            .map(String::as_str)
+            .find(|l| l.starts_with(RUNNER_LABEL_PREFIX))
+    }
+
     /// Whether a skill's requirement asks for this runner in particular.
     fn asks_for_me(&self, skill: &Requires) -> bool {
         let offered = self.offered();
@@ -566,6 +622,24 @@ impl RuntimeGate {
                 .harness
                 .as_ref()
                 .is_some_and(|h| self.harnesses.first() != Some(h) && offered.contains(h))
+    }
+
+    /// Pure routing check (exclusive guard + combined `skill.requires.and(event.requires)`):
+    /// returns `true` iff this runner is eligible to claim `event` given `skill_requires`.
+    #[must_use]
+    pub fn can_route(&self, skill_requires: Option<&Requires>, provenance: &Value) -> bool {
+        let declared = Requires::declared(provenance.get("requires"));
+        let direct_manual_pin = self
+            .own_identity_label()
+            .is_some_and(|own| is_direct_manual_pin(provenance, own));
+        if self.exclusive
+            && !direct_manual_pin
+            && !skill_requires.is_some_and(|r| self.asks_for_me(r))
+        {
+            return false;
+        }
+        let effective = skill_requires.cloned().unwrap_or_default().and(declared);
+        self.routes(&effective)
     }
 
     /// The holder string the gateway writes for this runner's leases.
@@ -622,7 +696,13 @@ impl RuntimeGate {
             });
             return Admit::Retry;
         };
-        if self.exclusive && !skill.as_ref().is_some_and(|r| self.asks_for_me(r)) {
+        let direct_manual_pin = self
+            .own_identity_label()
+            .is_some_and(|own| is_direct_manual_pin(&event.provenance, own));
+        if self.exclusive
+            && !direct_manual_pin
+            && !skill.as_ref().is_some_and(|r| self.asks_for_me(r))
+        {
             self.tell_once(&event.event_id, || {
                 tracing::info!(
                     target: "escurel_runner",
@@ -998,8 +1078,22 @@ fn remaining(expires_at: Option<&str>) -> Duration {
 /// The `runtime` page's fields a re-registration compares, so a rewrite
 /// happens only when something a reader sees changed.
 #[must_use]
-pub fn registration(harnesses: &[RuntimeHarness], labels: &[String], max_concurrent: u64) -> Value {
-    json!({ "harnesses": harnesses, "labels": labels, "max_concurrent": max_concurrent })
+pub fn registration(
+    harnesses: &[RuntimeHarness],
+    labels: &[String],
+    max_concurrent: u64,
+    meta: &RuntimeMeta,
+) -> Value {
+    json!({
+        "harnesses": harnesses,
+        "labels": labels,
+        "max_concurrent": max_concurrent,
+        "display_name": meta.display_name,
+        "default_harness": meta.default_harness,
+        "default_thinking": meta.default_thinking,
+        "exclusive": meta.exclusive,
+        "allowed_models": meta.allowed_models,
+    })
 }
 
 #[cfg(test)]
@@ -1079,17 +1173,32 @@ mod tests {
             &[RuntimeHarness {
                 name: "echo".into(),
                 version: Some("echo 1.0: \"x\"".into()),
+                default_model: None,
+                thinking_levels: Some(vec![]),
                 ..RuntimeHarness::default()
             }],
-            &["site:muc".to_owned()],
+            &["site:muc".to_owned(), "runner:laptop-42".to_owned()],
             4,
+            &RuntimeMeta {
+                display_name: Some("MacBook Air".into()),
+                default_harness: Some("echo".into()),
+                default_thinking: Some(escurel_types::runtime::ThinkingLevel::High),
+                exclusive: true,
+                allowed_models: vec!["*".into()],
+            },
         );
         let parsed = escurel_md_free_yaml(&page);
         assert_eq!(parsed["skill"], "escurel-runtime");
         assert_eq!(parsed["id"], "laptop-42");
         assert_eq!(parsed["runner_id"], "laptop:42");
-        assert_eq!(parsed["labels"], json!(["site:muc"]));
+        assert_eq!(parsed["display_name"], "MacBook Air");
+        assert_eq!(parsed["default_harness"], "echo");
+        assert_eq!(parsed["default_thinking"], "high");
+        assert_eq!(parsed["exclusive"], true);
+        assert_eq!(parsed["allowed_models"], json!(["*"]));
+        assert_eq!(parsed["labels"], json!(["site:muc", "runner:laptop-42"]));
         assert_eq!(parsed["harnesses"][0]["version"], "echo 1.0: \"x\"");
+        assert_eq!(parsed["harnesses"][0]["thinking_levels"], json!([]));
         assert_eq!(parsed["max_concurrent"], 4);
         assert_eq!(parsed["claim_holder"], "svc#01abc");
     }
@@ -1120,6 +1229,7 @@ mod tests {
                 vec![
                     "escurel:skill-improvement-v1".into(),
                     "ledger:stable-id".into(),
+                    "runner:my-laptop".into(),
                 ],
                 Duration::from_secs(60),
             )
@@ -1206,6 +1316,8 @@ mod tests {
             name: name.to_owned(),
             cli: cli.map(str::to_owned),
             supports_inject: false,
+            default_model: None,
+            thinking_levels: Vec::new(),
         };
         let probed = probe_harnesses(&[
             spec("echo", None),
@@ -1262,6 +1374,66 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn exclusive_gate_admits_only_hardened_direct_manual_pin_and_keeps_skill_requires() {
+        let gate = RuntimeGate::new(
+            "b",
+            Some("svc"),
+            vec!["echo".into()],
+            vec!["site:muc".into(), "runner:macbook-air".into()],
+            Duration::from_secs(60),
+        )
+        .exclusive(true);
+
+        let direct_pin = json!({
+            "captured_by": "alice",
+            "manual": { "mode": "run", "requested_by": "alice" },
+            "requires": { "labels": ["runner:macbook-air"] }
+        });
+        // Direct human pin on an unconstrained skill -> ADMIT.
+        assert!(gate.can_route(None, &direct_pin));
+        // Direct human pin on a skill requiring a label this runner LACKS -> DENY.
+        let needs_sap = Requires {
+            labels: vec!["has:sap-gui".into()],
+            ..Requires::default()
+        };
+        assert!(!gate.can_route(Some(&needs_sap), &direct_pin));
+        // Direct human pin on a skill requiring a label this runner HAS -> ADMIT.
+        let needs_muc = Requires {
+            labels: vec!["site:muc".into()],
+            ..Requires::default()
+        };
+        assert!(gate.can_route(Some(&needs_muc), &direct_pin));
+        // Non-manual event carrying runner:<own-slug> -> DENY (crew F8).
+        assert!(!gate.can_route(
+            None,
+            &json!({ "captured_by": "alice", "requires": { "labels": ["runner:macbook-air"] } })
+        ));
+        // Auto-routed manual event (no runner:<own-slug>) -> DENY.
+        assert!(!gate.can_route(
+            None,
+            &json!({ "captured_by": "alice", "manual": { "mode": "run", "requested_by": "alice" } })
+        ));
+        // Agent-requested or delegated (`captured_via`) manual pin -> DENY.
+        assert!(!gate.can_route(
+            None,
+            &json!({
+                "captured_by": "agent:scribe",
+                "manual": { "mode": "run", "requested_by": "agent:scribe" },
+                "requires": { "labels": ["runner:macbook-air"] }
+            })
+        ));
+        assert!(!gate.can_route(
+            None,
+            &json!({
+                "captured_by": "alice",
+                "captured_via": "escurel-runner",
+                "manual": { "mode": "run", "requested_by": "alice" },
+                "requires": { "labels": ["runner:macbook-air"] }
+            })
+        ));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_auth_probe_flags_logged_out_and_keeps_logged_in_or_stub() {
@@ -1300,6 +1472,8 @@ exit 2"#,
             name: "claude".to_owned(),
             cli: Some(cli),
             supports_inject: true,
+            default_model: Some("opus".into()),
+            thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Max],
         };
 
         // Ensure ANTHROPIC_API_KEY doesn't bypass the probe in this test process.

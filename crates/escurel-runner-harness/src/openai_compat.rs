@@ -361,6 +361,33 @@ impl OpenAiCompatHarness {
         &self.model
     }
 
+    /// Map a canonical [`ThinkingLevel`] to OpenAI-compatible `reasoning_effort`
+    /// (`low` | `medium` | `high`; `max` caps at `"high"`).
+    #[must_use]
+    pub fn thinking_to_reasoning_effort(
+        level: escurel_types::runtime::ThinkingLevel,
+    ) -> &'static str {
+        match level {
+            escurel_types::runtime::ThinkingLevel::Low => "low",
+            escurel_types::runtime::ThinkingLevel::Medium => "medium",
+            escurel_types::runtime::ThinkingLevel::High
+            | escurel_types::runtime::ThinkingLevel::Max => "high",
+        }
+    }
+
+    /// Override `reasoning_effort` from a canonical [`ThinkingLevel`] (when
+    /// `Some`); `None` preserves any preset `…_REASONING_EFFORT`.
+    #[must_use]
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        if let Some(level) = thinking {
+            self.reasoning_effort = Some(Self::thinking_to_reasoning_effort(level).to_owned());
+        }
+        self
+    }
+
     fn name_static(&self) -> &'static str {
         self.preset.name()
     }
@@ -1310,5 +1337,37 @@ mod tests {
         );
         assert_eq!(error_message(""), "no message");
         assert_eq!(error_message(&"x".repeat(900)).len(), 500);
+    }
+
+    #[test]
+    fn thinking_maps_to_reasoning_effort_and_overrides_preset_default() {
+        use escurel_types::runtime::ThinkingLevel;
+        for (level, want) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "high"),
+        ] {
+            let h = OpenAiCompatHarness::new(
+                Preset::Alibaba,
+                ProviderSettings {
+                    reasoning_effort: Some("low".into()),
+                    ..settings("sk-test")
+                },
+            )
+            .unwrap()
+            .with_thinking(Some(level));
+            assert_eq!(h.reasoning_effort.as_deref(), Some(want), "{level}");
+        }
+        let preserved = OpenAiCompatHarness::new(
+            Preset::Alibaba,
+            ProviderSettings {
+                reasoning_effort: Some("medium".into()),
+                ..settings("sk-test")
+            },
+        )
+        .unwrap()
+        .with_thinking(None);
+        assert_eq!(preserved.reasoning_effort.as_deref(), Some("medium"));
     }
 }

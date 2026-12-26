@@ -80,6 +80,9 @@ pub struct SkillContract {
     /// `model:` — the model this skill's runs use instead of the runner's
     /// own, within `ESCUREL_RUNNER_MODEL_ALLOW`.
     pub model: Option<String>,
+    /// `thinking:` — the canonical thinking level this skill's runs ask for.
+    #[serde(default)]
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// Empty = undeclared = no restriction.
     pub actions: Vec<String>,
     /// `cascade.target`, or the older flat `cascade_target`.
@@ -177,6 +180,10 @@ pub async fn skill_contract(
         instructions: Some(crate::SkillInstructions::capture(&page.page_id, &expanded)),
         harness: text(fm.get("harness")),
         model: text(fm.get("model")),
+        thinking: fm
+            .get("thinking")
+            .and_then(|v| v.as_str())
+            .and_then(escurel_types::runtime::ThinkingLevel::parse),
         actions: event_skills(fm),
         cascade_target: text(cascade.and_then(|c| c.get("target")))
             .or_else(|| text(fm.get("cascade_target"))),

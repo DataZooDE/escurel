@@ -108,6 +108,7 @@ async fn scenario(mode: &str) {
                     },
                     harness: "openai-compatible".into(),
                     model: Some("fixture-model".into()),
+                    thinking: None,
                     agent: None,
                 },
             )

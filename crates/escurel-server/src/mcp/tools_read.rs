@@ -146,6 +146,8 @@ fn skill_to_wire(s: escurel_index::SkillInfo, is_admin: bool) -> TypesSkill {
         autonomy: s.autonomy.map(|a| a.as_str().to_owned()),
         summary: s.summary,
         harness: s.harness,
+        model: s.model,
+        thinking: s.thinking,
         schedule: s.schedule,
         schedule_invalid: s.schedule_invalid,
         schedule_budget: s.schedule_budget,

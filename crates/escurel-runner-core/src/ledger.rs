@@ -1385,6 +1385,7 @@ mod tests {
             skill: crate::SkillContract::default(),
             harness: "echo".into(),
             model: None,
+            thinking: None,
             agent: None,
         };
         let ledger = Ledger::open(&path).unwrap();
@@ -1442,6 +1443,7 @@ mod tests {
             skill: crate::SkillContract::default(),
             harness: "echo".into(),
             model: None,
+            thinking: None,
             agent: None,
         };
         ledger.capture_policy("run", &policy).unwrap();
@@ -1467,6 +1469,7 @@ mod tests {
             skill: crate::SkillContract::default(),
             harness: "echo".into(),
             model: None,
+            thinking: None,
             agent: None,
         };
         assert!(matches!(

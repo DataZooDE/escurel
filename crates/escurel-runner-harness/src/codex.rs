@@ -67,6 +67,9 @@ pub struct CodexHarness {
     /// Optional model id passed as `-m` (config `ESCUREL_RUNNER_CODEX_MODEL`);
     /// `None` lets `codex` pick its default.
     model: Option<String>,
+    /// Optional canonical thinking level written to `$CODEX_HOME/config.toml`
+    /// as top-level `model_reasoning_effort` (`max -> "xhigh"`).
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// Per-run timeout; the child is killed (kill-on-drop) if it overruns.
     timeout: Duration,
 }
@@ -77,6 +80,7 @@ impl CodexHarness {
         Self {
             bin_path: bin_path.into(),
             model: None,
+            thinking: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -85,6 +89,15 @@ impl CodexHarness {
     /// `ESCUREL_RUNNER_CODEX_MODEL`). An empty/absent value is ignored.
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model.filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Set `model_reasoning_effort` in the per-run `$CODEX_HOME/config.toml`.
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        self.thinking = thinking;
         self
     }
 
@@ -97,17 +110,28 @@ impl CodexHarness {
     /// Render the per-run `config.toml` that registers the escurel gateway as
     /// codex's only streamable-HTTP MCP server. The bearer is **not** written
     /// here — codex reads it from the [`BEARER_ENV_VAR`] env var at startup.
-    fn config_toml(task: &TaskContext) -> String {
+    fn config_toml(&self, task: &TaskContext) -> String {
         // NOTE: this is the exact schema `codex mcp add --url … \
         // --bearer-token-env-var …` emits in codex-cli 0.137.0. If a future
         // codex changes the streamable-HTTP key names, the deterministic stub
         // test (which asserts on these keys) is what flags the drift.
-        format!(
+        let mut out = String::new();
+        if let Some(thinking) = self.thinking {
+            let effort = match thinking {
+                escurel_types::runtime::ThinkingLevel::Low => "low",
+                escurel_types::runtime::ThinkingLevel::Medium => "medium",
+                escurel_types::runtime::ThinkingLevel::High => "high",
+                escurel_types::runtime::ThinkingLevel::Max => "xhigh",
+            };
+            out.push_str(&format!("model_reasoning_effort = \"{effort}\"\n\n"));
+        }
+        out.push_str(&format!(
             "[mcp_servers.{server}]\nurl = \"{url}\"\nbearer_token_env_var = \"{env}\"\n",
             server = MCP_SERVER_NAME,
             url = task.mcp_endpoint,
             env = BEARER_ENV_VAR,
-        )
+        ));
+        out
     }
 
     /// Build the single prompt argument: the skill body as framing in front
@@ -185,7 +209,7 @@ impl Harness for CodexHarness {
             })?;
         std::fs::write(
             codex_home.path().join("config.toml"),
-            Self::config_toml(task),
+            self.config_toml(task),
         )
         .map_err(|source| HarnessError::Io {
             harness: NAME,
@@ -451,7 +475,7 @@ mod tests {
 
     #[test]
     fn config_toml_declares_escurel_http_server_with_env_var_bearer() {
-        let toml = CodexHarness::config_toml(&task());
+        let toml = CodexHarness::new("codex").config_toml(&task());
         assert!(toml.contains("[mcp_servers.escurel]"), "{toml}");
         assert!(
             toml.contains("url = \"http://127.0.0.1:8080/mcp\""),
@@ -464,6 +488,32 @@ mod tests {
         // The token itself is never written to the config — only the env-var
         // name that codex reads it from.
         assert!(!toml.contains("scoped-bearer-XYZ"), "{toml}");
+        assert!(!toml.contains("model_reasoning_effort"), "{toml}");
+    }
+
+    #[test]
+    fn thinking_writes_top_level_model_reasoning_effort_into_codex_config_toml() {
+        use escurel_types::runtime::ThinkingLevel;
+        for (level, want) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "xhigh"),
+        ] {
+            let toml = CodexHarness::new("codex")
+                .with_thinking(Some(level))
+                .config_toml(&task());
+            let key_pos = toml
+                .find(&format!("model_reasoning_effort = \"{want}\""))
+                .expect("model_reasoning_effort present");
+            let section_pos = toml
+                .find("[mcp_servers.escurel]")
+                .expect("mcp_servers section present");
+            assert!(
+                key_pos < section_pos,
+                "model_reasoning_effort must be a top-level TOML key before [mcp_servers.escurel]: {toml}"
+            );
+        }
     }
 
     #[test]

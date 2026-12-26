@@ -59,5 +59,7 @@ pub struct RunPolicy {
     pub skill: crate::SkillContract,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     pub agent: Option<String>,
 }

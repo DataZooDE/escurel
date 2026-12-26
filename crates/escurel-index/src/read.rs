@@ -82,6 +82,12 @@ pub struct SkillInfo {
     /// `harness:` — the adapter this skill asks to run on. Advisory here;
     /// the runner honours it within its allow-list.
     pub harness: Option<String>,
+    /// `model:` — the model id this skill asks to run on. Advisory here; the
+    /// runner honours it within `ESCUREL_RUNNER_MODEL_ALLOW`.
+    pub model: Option<String>,
+    /// `thinking:` — canonical thinking level (`low` | `medium` | `high` | `max`).
+    /// `None` when undeclared or unrecognised (`validate` reports the latter).
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// `schedule:` — the cron expression the runner fires this skill on (#819), as written.
     /// `None` when undeclared. Shape is `check_schedule`'s concern, not this projection's.
     pub schedule: Option<String>,
@@ -931,6 +937,16 @@ impl Indexer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                model: fm
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                thinking: fm
+                    .get("thinking")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(escurel_types::runtime::ThinkingLevel::parse),
                 schedule: schedule.0,
                 schedule_invalid: schedule.1,
                 schedule_budget: parse_schedule_budget(&fm),

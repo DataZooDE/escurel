@@ -21,7 +21,10 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use escurel_index::{AclCaller, Indexer};
-use escurel_types::runtime::{RUNTIME_SKILL, Requires, RuntimeHarness, RuntimeInfo};
+use escurel_types::runtime::{
+    RUNNER_LABEL_PREFIX, RUNTIME_SKILL, Requires, RuntimeHarness, RuntimeInfo, ThinkingLevel,
+    is_direct_manual_pin, runner_identity_label,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -235,7 +238,25 @@ async fn runtime_snapshot(
             .map_err(|e| JsonRpcError::internal(format!("list_runtimes: {e}")))?;
         let mut info = RuntimeInfo {
             runner_id,
+            display_name: fm["display_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             page_id: i.page_id.clone(),
+            default_harness: fm["default_harness"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            default_thinking: fm["default_thinking"]
+                .as_str()
+                .and_then(ThinkingLevel::parse),
+            exclusive: fm["exclusive"].as_bool().unwrap_or(false),
+            allowed_models: fm
+                .get("allowed_models")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()),
             harnesses: serde_json::from_value::<Vec<RuntimeHarness>>(fm["harnesses"].clone())
                 .unwrap_or_default(),
             labels: serde_json::from_value(fm["labels"].clone()).unwrap_or_default(),
@@ -338,20 +359,14 @@ pub(super) async fn inbox_diagnostics(
                 "Admission diagnostics are unavailable".to_owned(),
             )
         } else if skill.is_some() || caller.is_admin {
-            let requires = skill
-                .and_then(|s| s.requires.clone())
-                .unwrap_or_default()
-                .and(Requires::declared(event.provenance.get("requires")));
-            let matches = runtimes.as_ref().is_some_and(|rs| {
-                rs.iter().any(|r| {
-                    let available: Vec<&str> = r
-                        .harnesses
-                        .iter()
-                        .filter(|h| h.available)
-                        .map(|h| h.name.as_str())
-                        .collect();
-                    r.status == "online" && requires.satisfied_by(&available, &r.labels)
-                })
+            let skill_req = skill.and_then(|s| s.requires.clone());
+            let event_req = Requires::declared(event.provenance.get("requires"));
+            let requires = skill_req.clone().unwrap_or_default().and(event_req);
+            let rs = runtimes.as_deref().unwrap_or(&[]);
+            let matches = rs.iter().any(|r| {
+                r.status == "online"
+                    && runtime_satisfies_requires(r, &requires)
+                    && runtime_exclusive_allows(r, skill_req.as_ref(), &event.provenance)
             });
             if requires.invalid {
                 (
@@ -360,37 +375,13 @@ pub(super) async fn inbox_diagnostics(
                 )
             } else if matches {
                 ("eligible", "A visible online runtime meets the requirements; pickup depends on capacity and dispatch policy".to_owned())
-            } else if complete {
-                // Only caller-visible requirements; cap text independently of the event body.
-                let harness: String = requires
-                    .harness
-                    .as_deref()
-                    .unwrap_or("any available harness")
-                    .chars()
-                    .take(80)
-                    .collect();
-                let mut labels = requires
-                    .labels
-                    .iter()
-                    .take(8)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if requires.labels.len() > 8 {
-                    labels.push_str(", …");
-                }
-                if labels.is_empty() {
-                    labels.push_str("none");
-                }
-                let reason = format!(
-                    "No online runtime meets required harness: {harness}; labels: {labels}"
-                );
-                ("requirements_unmet", reason)
             } else {
-                (
-                    "incomplete",
-                    "No match in visible current evidence; other runtimes may be eligible"
-                        .to_owned(),
+                diagnose_unmatched(
+                    rs,
+                    skill_req.as_ref(),
+                    &requires,
+                    &event.provenance,
+                    complete,
                 )
             }
         } else {
@@ -406,4 +397,212 @@ pub(super) async fn inbox_diagnostics(
         rows.insert(event.event_id.clone(), row);
     }
     json!({"checked_at": checked_at, "complete": complete, "events": rows})
+}
+
+fn format_age_short(age_s: u64) -> String {
+    if age_s < 60 {
+        format!("{age_s}s ago")
+    } else if age_s < 3600 {
+        format!("{}m ago", age_s / 60)
+    } else if age_s < 86_400 {
+        format!("{}h ago", age_s / 3600)
+    } else {
+        format!("{}d ago", age_s / 86_400)
+    }
+}
+
+fn runtime_display_name(r: &RuntimeInfo) -> &str {
+    r.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&r.runner_id)
+}
+
+fn runtime_satisfies_requires(r: &RuntimeInfo, requires: &Requires) -> bool {
+    let available: Vec<&str> = r
+        .harnesses
+        .iter()
+        .filter(|h| h.available)
+        .map(|h| h.name.as_str())
+        .collect();
+    requires.satisfied_by(&available, &r.labels)
+}
+
+fn runtime_exclusive_allows(
+    r: &RuntimeInfo,
+    skill_req: Option<&Requires>,
+    provenance: &Value,
+) -> bool {
+    if !r.exclusive {
+        return true;
+    }
+    let available: Vec<&str> = r
+        .harnesses
+        .iter()
+        .filter(|h| h.available)
+        .map(|h| h.name.as_str())
+        .collect();
+    let default_harness = r
+        .default_harness
+        .as_deref()
+        .or_else(|| r.harnesses.first().map(|h| h.name.as_str()));
+    let asks_for_me = skill_req.is_some_and(|sr| {
+        sr.labels.iter().any(|l| r.labels.contains(l))
+            || sr
+                .harness
+                .as_deref()
+                .is_some_and(|h| default_harness != Some(h) && available.contains(&h))
+    });
+    if asks_for_me {
+        return true;
+    }
+    let own_label = runner_identity_label(&r.runner_id);
+    is_direct_manual_pin(provenance, &own_label)
+}
+
+fn diagnose_unmatched(
+    runtimes: &[RuntimeInfo],
+    skill_req: Option<&Requires>,
+    requires: &Requires,
+    provenance: &Value,
+    complete: bool,
+) -> (&'static str, String) {
+    let pinned_slugs: Vec<&str> = requires
+        .labels
+        .iter()
+        .filter_map(|l| l.strip_prefix(RUNNER_LABEL_PREFIX))
+        .collect();
+    if pinned_slugs.len() > 1 {
+        return (
+            "requirements_unmet",
+            "Skill and event pin different runners; no runtime can satisfy both".to_owned(),
+        );
+    }
+    if let Some(&slug) = pinned_slugs.first() {
+        let pin_label = format!("{RUNNER_LABEL_PREFIX}{slug}");
+        let pinned_runtime = runtimes.iter().find(|r| {
+            r.labels.iter().any(|l| l == &pin_label)
+                || runner_identity_label(&r.runner_id) == pin_label
+        });
+        if let Some(r) = pinned_runtime {
+            let name = runtime_display_name(r);
+            if r.status != "online" {
+                let reason = match r.age_s {
+                    Some(age) => format!(
+                        "Waiting for {name} (offline, last seen {})",
+                        format_age_short(age)
+                    ),
+                    None => format!("Waiting for {name} (offline)"),
+                };
+                return ("requirements_unmet", reason);
+            }
+            if !runtime_exclusive_allows(r, skill_req, provenance) {
+                let reason = if provenance.get("manual").is_some_and(Value::is_object) {
+                    format!(
+                        "{name} is exclusive and does not take automated or delegated manual events for this skill"
+                    )
+                } else {
+                    format!(
+                        "{name} is exclusive and does not take non-manual events for this skill"
+                    )
+                };
+                return ("requirements_unmet", reason);
+            }
+            let available: Vec<&str> = r
+                .harnesses
+                .iter()
+                .filter(|h| h.available)
+                .map(|h| h.name.as_str())
+                .collect();
+            let mut missing = Vec::new();
+            if let Some(h) = requires.harness.as_deref()
+                && !available.contains(&h)
+            {
+                missing.push(format!("harness {h}"));
+            }
+            for l in &requires.labels {
+                if !r.labels.iter().any(|rl| rl == l) {
+                    missing.push(format!("label {l}"));
+                }
+            }
+            let reason = if missing.is_empty() {
+                format!("{name} does not meet this event's requirements")
+            } else {
+                format!(
+                    "{name} does not meet requirements: missing {}",
+                    missing.join(", ")
+                )
+            };
+            return ("requirements_unmet", reason);
+        }
+        if complete {
+            return (
+                "requirements_unmet",
+                format!("Pinned runner {slug} is not registered"),
+            );
+        }
+        return (
+            "incomplete",
+            "No match in visible current evidence; other runtimes may be eligible".to_owned(),
+        );
+    }
+
+    if !complete {
+        return (
+            "incomplete",
+            "No match in visible current evidence; other runtimes may be eligible".to_owned(),
+        );
+    }
+
+    let exclusive_blockers: Vec<&RuntimeInfo> = runtimes
+        .iter()
+        .filter(|r| {
+            r.status == "online"
+                && r.exclusive
+                && runtime_satisfies_requires(r, requires)
+                && !runtime_exclusive_allows(r, skill_req, provenance)
+        })
+        .collect();
+    if exclusive_blockers.len() == 1 {
+        let name = runtime_display_name(exclusive_blockers[0]);
+        let reason = if provenance.get("manual").is_some_and(Value::is_object) {
+            format!(
+                "{name} is exclusive and only takes skills requesting it or runs pinned directly to it"
+            )
+        } else {
+            format!("{name} is exclusive and does not take non-manual events for this skill")
+        };
+        return ("requirements_unmet", reason);
+    }
+    if !exclusive_blockers.is_empty() {
+        return (
+            "requirements_unmet",
+            "Online runtimes are exclusive and do not take events for this skill".to_owned(),
+        );
+    }
+
+    // Only caller-visible requirements; cap text independently of the event body.
+    let harness: String = requires
+        .harness
+        .as_deref()
+        .unwrap_or("any available harness")
+        .chars()
+        .take(80)
+        .collect();
+    let mut labels = requires
+        .labels
+        .iter()
+        .take(8)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if requires.labels.len() > 8 {
+        labels.push_str(", …");
+    }
+    if labels.is_empty() {
+        labels.push_str("none");
+    }
+    let reason = format!("No online runtime meets required harness: {harness}; labels: {labels}");
+    ("requirements_unmet", reason)
 }

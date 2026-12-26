@@ -338,6 +338,11 @@ async fn serve() -> anyhow::Result<()> {
         );
     }
     config.labels.push(format!("ledger:{}", ledger.identity()?));
+    config
+        .labels
+        .push(escurel_types::runtime::runner_identity_label(
+            &config.runner_id,
+        ));
     // The routing + claim gate (#818). Its holder id is the ledger's own
     // identity, so a restart on the same ledger keeps the leases it held.
     let gate: Option<Arc<RuntimeGate>> = match (config.tenant.as_ref(), tokens.as_ref()) {
@@ -677,6 +682,13 @@ async fn serve() -> anyhow::Result<()> {
                 clis: harness_clis.clone(),
                 labels: config.labels.clone(),
                 max_concurrent: config.max_harness_procs as u64,
+                meta: escurel_runner_core::runtime::RuntimeMeta {
+                    display_name: config.runner_name.clone(),
+                    default_harness: Some(config.harness.clone()),
+                    default_thinking: config.thinking,
+                    exclusive: config.exclusive,
+                    allowed_models: config.model_allow.clone(),
+                },
             },
             config.probe_interval,
             Arc::clone(&draining),
@@ -2169,12 +2181,30 @@ fn resolve_harness(
         .workflow
         .as_ref()
         .map(|wf| wf.harness.as_str())
-        .filter(|h| !h.is_empty() && *h != default.name());
+        .filter(|h| !h.is_empty());
+    if let Some(name) = declared {
+        if name == default.name() {
+            return Arc::clone(default);
+        }
+        return match build_harness_named(config, name) {
+            Some(h) => h,
+            None => {
+                tracing::error!(
+                    target: "escurel_runner",
+                    event_id = %trigger.event_id,
+                    declared = %name,
+                    "the workflow declares a harness this runner cannot build; failing the step \
+                     closed rather than running the default harness, which would fabricate a result"
+                );
+                Arc::new(RefusingHarness::new(name))
+            }
+        };
+    }
     // A manual start's ask (workbench backend P2-5), honoured only within
     // the allow-list: a name outside it fails the run closed — running the
     // default in its place would do something the requester did not ask.
     // Priority: a workflow step's declaration, then the manual ask, then
-    // the skill page's own `harness:` (P2-7) — the last two within the
+    // the agent/skill page's own `harness:` (P2-7) — the last two within the
     // allow-list.
     let manual = trigger
         .manual
@@ -2182,9 +2212,7 @@ fn resolve_harness(
         .and_then(|m| m.harness.as_deref())
         .filter(|h| !h.is_empty())
         .or(skill_harness.filter(|h| !h.is_empty()));
-    if declared.is_none()
-        && let Some(name) = manual
-    {
+    if let Some(name) = manual {
         if !config.harness_allow.iter().any(|a| a == name) {
             tracing::warn!(
                 target: "escurel_runner",
@@ -2203,22 +2231,7 @@ fn resolve_harness(
             None => Arc::new(RefusingHarness::new(name)),
         };
     }
-    let Some(name) = declared else {
-        return Arc::clone(default);
-    };
-    match build_harness_named(config, name) {
-        Some(h) => h,
-        None => {
-            tracing::error!(
-                target: "escurel_runner",
-                event_id = %trigger.event_id,
-                declared = %name,
-                "the workflow declares a harness this runner cannot build; failing the step \
-                 closed rather than running the default harness, which would fabricate a result"
-            );
-            Arc::new(RefusingHarness::new(name))
-        }
-    }
+    Arc::clone(default)
 }
 
 /// The model the runner itself configures for harness `name` — what a skill
@@ -2278,7 +2291,8 @@ fn long_model(config: &RunnerConfig, name: &str) -> Option<String> {
     (Some(&long) != configured_model(config, name).as_ref()).then_some(long)
 }
 
-/// Which model a run uses, by priority: the skill page's `model:` (within
+/// Which model a run uses, by priority:
+/// `manual.model` > `agent.model` > `skill.model` (all within
 /// `ESCUREL_RUNNER_MODEL_ALLOW`), else — for a chat run —
 /// `ESCUREL_RUNNER_CHAT_MODEL`, else — for a workflow step — the harness's
 /// long model, else the harness's configured one. The last two are the
@@ -2289,8 +2303,14 @@ fn select_model(
     skill_model: Option<&str>,
     trigger: &Trigger,
 ) -> (Arc<dyn Harness>, Option<String>) {
-    let skill_model = skill_model.map(str::trim).filter(|m| !m.is_empty());
-    if skill_model.is_none() {
+    let requested_model = trigger
+        .manual
+        .as_ref()
+        .and_then(|m| m.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| skill_model.map(str::trim).filter(|m| !m.is_empty()));
+    if requested_model.is_none() {
         if let Some(model) = trigger.chat.as_ref().and(config.chat_model.as_deref()) {
             return override_model(config, harness, model);
         }
@@ -2300,7 +2320,7 @@ fn select_model(
             return override_model(config, harness, &model);
         }
     }
-    apply_skill_model(config, harness, skill_model)
+    apply_skill_model(config, harness, requested_model)
 }
 
 /// Build an OpenAI-compatible preset from the runner's configuration: the API
@@ -2367,16 +2387,36 @@ fn apply_skill_model(
     else {
         return (harness, configured);
     };
-    if !config.model_allow.iter().any(|a| a == model) {
+    if !config.allows_model(model) {
         tracing::warn!(
             target: "escurel_runner",
             asked = %model,
             allow = ?config.model_allow,
-            "the skill asks for a model outside ESCUREL_RUNNER_MODEL_ALLOW; refusing"
+            "the run asks for a model outside ESCUREL_RUNNER_MODEL_ALLOW; refusing"
         );
         return (Arc::new(RefusingHarness::model_not_allowed(model)), None);
     }
     override_model(config, harness, model)
+}
+
+/// Clone `config` with harness `name`'s model slot overridden to `model`.
+/// Returns `None` for harnesses without a configurable model slot (`echo`,
+/// `delegate`, `gemini-vertex`).
+fn config_with_model(config: &RunnerConfig, name: &str, model: &str) -> Option<RunnerConfig> {
+    let mut overridden = config.clone();
+    let slot = match name {
+        "claude" => &mut overridden.claude_model,
+        "codex" => &mut overridden.codex_model,
+        "agy" => &mut overridden.agy_model,
+        "muse" => &mut overridden.muse_model,
+        "gemini" => &mut overridden.gemini_model,
+        "alibaba" => &mut overridden.alibaba.model,
+        "hetzner" => &mut overridden.hetzner.model,
+        "openai-compatible" => &mut overridden.openai_compatible.model,
+        _ => return None,
+    };
+    *slot = Some(model.to_owned());
+    Some(overridden)
 }
 
 /// Rebuild `harness` with `model` in its model slot. A harness with no slot
@@ -2391,24 +2431,12 @@ fn override_model(
     if name == "refusing" || configured.as_deref() == Some(model) {
         return (harness, configured);
     }
-    let mut overridden = config.clone();
-    let slot = match name.as_str() {
-        "claude" => &mut overridden.claude_model,
-        "codex" => &mut overridden.codex_model,
-        "agy" => &mut overridden.agy_model,
-        "muse" => &mut overridden.muse_model,
-        "gemini" => &mut overridden.gemini_model,
-        "alibaba" => &mut overridden.alibaba.model,
-        "hetzner" => &mut overridden.hetzner.model,
-        "openai-compatible" => &mut overridden.openai_compatible.model,
-        _ => {
-            return (
-                Arc::new(RefusingHarness::model_unsupported(&name, model)),
-                None,
-            );
-        }
+    let Some(overridden) = config_with_model(config, &name, model) else {
+        return (
+            Arc::new(RefusingHarness::model_unsupported(&name, model)),
+            None,
+        );
     };
-    *slot = Some(model.to_owned());
     if let Some(preset) = OpenAiPreset::from_name(&name) {
         // Rebuilt (the key file is re-read, so a rotated key is picked up);
         // a failure is reported as what it is, not as an unsupported model.
@@ -2429,8 +2457,113 @@ fn override_model(
     }
 }
 
+/// Resolve the explicit thinking override by strict precedence:
+/// `provenance.manual.thinking` > `agent.thinking` > `skill.thinking`.
+fn resolve_explicit_thinking(
+    trigger: &Trigger,
+    agent_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    skill_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+) -> Option<escurel_types::runtime::ThinkingLevel> {
+    trigger
+        .manual
+        .as_ref()
+        .and_then(|m| m.thinking)
+        .or(agent_thinking)
+        .or(skill_thinking)
+}
+
+/// Apply canonical thinking effort to the chosen `(harness, step_model)`:
+/// `explicit_thinking` (`manual > agent > skill`) > `ESCUREL_RUNNER_THINKING`
+/// (thinking-capable harnesses/models only, when `apply_runner_default` is true)
+/// > CLI default.
+///
+/// Non-thinking harnesses (`echo`, `muse`, `delegate`) ignore the runner
+/// default and fail closed via [`RefusingHarness::thinking_unsupported`] when
+/// an explicit override is requested.
+fn select_thinking(
+    config: &RunnerConfig,
+    harness: Arc<dyn Harness>,
+    step_model: Option<&str>,
+    explicit_thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    apply_runner_default: bool,
+) -> (
+    Arc<dyn Harness>,
+    Option<escurel_types::runtime::ThinkingLevel>,
+) {
+    let name = harness.name().to_owned();
+    if name == "refusing" {
+        return (harness, None);
+    }
+    let supported = !escurel_types::runtime::harness_thinking_levels(&name).is_empty();
+    if !supported {
+        if let Some(level) = explicit_thinking {
+            tracing::warn!(
+                target: "escurel_runner",
+                harness = %name,
+                thinking = %level,
+                "explicit thinking override requested on harness without thinking support; refusing"
+            );
+            return (
+                Arc::new(RefusingHarness::thinking_unsupported(&name, level)),
+                None,
+            );
+        }
+        return (harness, None);
+    }
+    let resolved = if let Some(level) = explicit_thinking {
+        Some(level)
+    } else if apply_runner_default {
+        if matches!(name.as_str(), "gemini" | "gemini-vertex")
+            && step_model.is_some_and(|m| !GeminiHarness::model_supports_thinking(m))
+        {
+            None
+        } else {
+            config.thinking
+        }
+    } else {
+        None
+    };
+    let Some(level) = resolved else {
+        return (harness, None);
+    };
+    let effective_config = match step_model {
+        Some(model) if configured_model(config, &name).as_deref() != Some(model) => {
+            match config_with_model(config, &name, model) {
+                Some(overridden) => std::borrow::Cow::Owned(overridden),
+                None => std::borrow::Cow::Borrowed(config),
+            }
+        }
+        _ => std::borrow::Cow::Borrowed(config),
+    };
+    if let Some(preset) = OpenAiPreset::from_name(&name) {
+        return match build_openai(&effective_config, preset) {
+            Ok(h) => (Arc::new(h.with_thinking(Some(level))), Some(level)),
+            Err(error) => (
+                Arc::new(RefusingHarness::unbuildable(&name, error.to_string())),
+                None,
+            ),
+        };
+    }
+    match build_harness_named_with_thinking(&effective_config, &name, Some(level)) {
+        Some(h) => (h, Some(level)),
+        None => (
+            Arc::new(RefusingHarness::thinking_unsupported(&name, level)),
+            None,
+        ),
+    }
+}
+
 /// Build one adapter by name, or `None` when the name is unknown.
 fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harness>> {
+    build_harness_named_with_thinking(config, name, None)
+}
+
+/// Build one adapter by name with an optional canonical thinking override.
+fn build_harness_named_with_thinking(
+    config: &RunnerConfig,
+    name: &str,
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
+) -> Option<Arc<dyn Harness>> {
     let built: Arc<dyn Harness> = match name {
         "echo" => Arc::new(EchoHarness::new(echo_harness_path())),
         // The A2A delegate harness (async-ops Phase 4 slice 3c): stateless —
@@ -2440,10 +2573,14 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         // closed at the harness, never delegating with the runner's identity.
         n if n == escurel_runner_core::DELEGATE_HARNESS => Arc::new(DelegateHarness::new()),
         "claude" => Arc::new(
-            ClaudeHarness::new(config.claude_bin.clone()).with_model(config.claude_model.clone()),
+            ClaudeHarness::new(config.claude_bin.clone())
+                .with_model(config.claude_model.clone())
+                .with_thinking(thinking),
         ),
         "codex" => Arc::new(
-            CodexHarness::new(config.codex_bin.clone()).with_model(config.codex_model.clone()),
+            CodexHarness::new(config.codex_bin.clone())
+                .with_model(config.codex_model.clone())
+                .with_thinking(thinking),
         ),
         // A CLI harness for a HOST with agy installed and logged in — not for
         // the cluster, which has neither. It runs `autonomy: auto` skills
@@ -2452,6 +2589,7 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         "agy" => Arc::new(
             AgyHarness::new(config.agy_bin.clone())
                 .with_model(config.agy_model.clone())
+                .with_thinking(thinking)
                 .with_home(config.agy_home.clone()),
         ),
         // Muse Code, on a HOST with `muse` installed and logged in. Like
@@ -2483,6 +2621,7 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
             Some(key) => {
                 let mut h = GeminiHarness::new(key)
                     .with_model(config.gemini_model.clone())
+                    .with_thinking(thinking)
                     .with_base_url(config.gemini_base_url.clone());
                 if let Some(turns) = config.harness_max_turns {
                     h = h.with_max_turns(turns);
@@ -2552,7 +2691,9 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
                     std::process::exit(2);
                 }
             }
-            h = h.with_base_url(config.gemini_base_url.clone());
+            h = h
+                .with_thinking(thinking)
+                .with_base_url(config.gemini_base_url.clone());
             if let Some(url) = config.gemini_metadata_url.clone() {
                 h = h.with_metadata_url(url);
             }
@@ -2567,7 +2708,9 @@ fn build_harness_named(config: &RunnerConfig, name: &str) -> Option<Arc<dyn Harn
         // A misconfigured preset was refused at boot (`build_harness`); one
         // that still fails here — a model override, a key file gone since —
         // is `None`, which fails the run closed rather than running another.
-        n => match OpenAiPreset::from_name(n).map(|p| build_openai(config, p)) {
+        n => match OpenAiPreset::from_name(n)
+            .map(|p| build_openai(config, p).map(|h| h.with_thinking(thinking)))
+        {
             Some(Ok(h)) => Arc::new(h),
             Some(Err(error)) => {
                 tracing::error!(target: "escurel_runner", harness = %n, %error, "cannot build the OpenAI-compatible harness");
@@ -3027,18 +3170,33 @@ async fn dispatch_loop(
             }
             _ => resolve_harness(&config, &harness, &trigger, skill_harness.as_deref()),
         };
-        // The skill's `model:`, within ESCUREL_RUNNER_MODEL_ALLOW; else, for a
-        // chat run, the operator's ESCUREL_RUNNER_CHAT_MODEL.
-        // A workflow step (the multi-step kind) takes the harness's long model.
+        // The skill's `model:` (after `manual.model` and `agent.model`), within
+        // ESCUREL_RUNNER_MODEL_ALLOW; else, for a chat run, the operator's
+        // ESCUREL_RUNNER_CHAT_MODEL. A workflow step (the multi-step kind)
+        // takes the harness's long model.
         let skill_model = profile
             .and_then(|p| p.model.as_deref())
             .or_else(|| skill_contract.as_ref().and_then(|c| c.model.as_deref()));
-        let (step_harness, step_model) = match &retained_policy {
+        let explicit_thinking = resolve_explicit_thinking(
+            &trigger,
+            profile.and_then(|p| p.thinking),
+            skill_contract.as_ref().and_then(|c| c.thinking),
+        );
+        let (step_harness, step_model, step_thinking) = match &retained_policy {
             Ok(Some(policy)) if !matches!(agent, escurel_runner_core::AgentChoice::Refused(_)) => {
                 let selected = resolve_harness(&config, &harness, &trigger, Some(&policy.harness));
-                select_model(&config, selected, policy.model.as_deref(), &trigger)
+                let (selected, model) =
+                    select_model(&config, selected, policy.model.as_deref(), &trigger);
+                let (selected, thinking) =
+                    select_thinking(&config, selected, model.as_deref(), policy.thinking, false);
+                (selected, model, thinking)
             }
-            _ => select_model(&config, step_harness, skill_model, &trigger),
+            _ => {
+                let (selected, model) = select_model(&config, step_harness, skill_model, &trigger);
+                let (selected, thinking) =
+                    select_thinking(&config, selected, model.as_deref(), explicit_thinking, true);
+                (selected, model, thinking)
+            }
         };
         // Capture durably BEFORE any attempt. All settings and instructions came from
         // one skill expansion; automatic attempts receive that exact captured body.
@@ -3054,6 +3212,7 @@ async fn dispatch_loop(
                 skill: skill.clone(),
                 harness: step_harness.name().to_owned(),
                 model: step_model.clone(),
+                thinking: step_thinking,
                 agent: profile.map(|p| p.id.clone()),
             };
             if let Err(error) = ledger.capture_policy(run_id.as_str(), &policy) {
@@ -3073,6 +3232,7 @@ async fn dispatch_loop(
         // P1): a projection of the ledger for the humans watching the run,
         // best-effort — a refusal is logged and counted, never acted on.
         let run_ctx = escurel_runner_core::RunEventCtx {
+            runner_id: Some(config.runner_id.clone()),
             runner_ledger_id: ledger.identity().ok(),
             skill_revision: if trigger.chat.is_none() && preparation_error.is_none() {
                 captured.map(|i| i.revision.clone())
@@ -3092,6 +3252,7 @@ async fn dispatch_loop(
             trace_id: Some(trace_id.clone()),
             harness: step_harness.name().to_owned(),
             model: step_model,
+            thinking: step_thinking,
             max_attempts: config.max_attempts,
             target_page_id: trigger.instance_page_id.clone(),
             manual: trigger
@@ -5287,6 +5448,7 @@ struct Registration {
     clis: Vec<escurel_runner_core::runtime::HarnessSpec>,
     labels: Vec<String>,
     max_concurrent: u64,
+    meta: escurel_runner_core::runtime::RuntimeMeta,
 }
 
 /// Renew the leases this runner holds every third of the lease, on its own
@@ -5373,10 +5535,14 @@ fn harness_spec(config: &RunnerConfig, name: String) -> escurel_runner_core::run
     let cli = harness_cli(config, &name);
     let supports_inject =
         cli.is_some() && build_harness_named(config, &name).is_some_and(|h| h.supports_inject());
+    let default_model = configured_model(config, &name);
+    let thinking_levels = escurel_types::runtime::harness_thinking_levels(&name).to_vec();
     escurel_runner_core::runtime::HarnessSpec {
         name,
         cli,
         supports_inject,
+        default_model,
+        thinking_levels,
     }
 }
 
@@ -5420,7 +5586,7 @@ async fn runtime_loop(
         }
         let harnesses = probe_harnesses(&reg.clis).await;
         gate.apply_probe(&harnesses);
-        let seen = registration(&harnesses, &reg.labels, reg.max_concurrent);
+        let seen = registration(&harnesses, &reg.labels, reg.max_concurrent, &reg.meta);
         if written.as_ref() == Some(&seen) {
             continue;
         }
@@ -5433,6 +5599,7 @@ async fn runtime_loop(
             &harnesses,
             &reg.labels,
             reg.max_concurrent,
+            &reg.meta,
         );
         match client
             .update_page(escurel_client::UpdatePageRequest {
@@ -5740,6 +5907,8 @@ mod tests {
         let mut approval = trigger_with_label("evt-evolve-approval", "evolve_run");
         approval.manual = Some(escurel_runner_core::ManualStart {
             harness: None,
+            model: None,
+            thinking: None,
             mode: "run".into(),
             requested_by: Some("dev-user".into()),
             approved_plan_run_id: Some("plan-1".into()),
@@ -5752,6 +5921,8 @@ mod tests {
         let mut plan = trigger_with_label("evt-evolve-plan", "evolve_run");
         plan.manual = Some(escurel_runner_core::ManualStart {
             harness: None,
+            model: None,
+            thinking: None,
             mode: "plan".into(),
             requested_by: Some("dev-user".into()),
             approved_plan_run_id: None,
@@ -5958,8 +6129,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": "{\"ok\":true}" }],
-                    "structuredContent": { "ok": true }
+                    "content": [{ "type": "text", "text": "{\"ok\":true}" }]
                 }
             }))
         }
@@ -6104,16 +6274,17 @@ mod tests {
                 let count = records.lines().filter(|l| !l.trim().is_empty()).count() as u64;
                 let bytes = records.len() as u64;
                 gw.stored.lock().unwrap().push((run_id, records));
+                let payload = json!({
+                    "records": count,
+                    "bytes": bytes,
+                    "sha256": "sha256:0000"
+                })
+                .to_string();
                 return axum::Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": "{}" }],
-                        "structuredContent": {
-                            "records": count,
-                            "bytes": bytes,
-                            "sha256": "sha256:0000"
-                        }
+                        "content": [{ "type": "text", "text": payload }]
                     }
                 }));
             }
@@ -6121,8 +6292,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": "{}" }],
-                    "structuredContent": {}
+                    "content": [{ "type": "text", "text": "{}" }]
                 }
             }))
         }
@@ -6199,5 +6369,256 @@ mod tests {
         assert_eq!(summary.unwrap().records, 1);
         assert_eq!(gw.stored.lock().unwrap().len(), 1);
         server.abort();
+    }
+
+    #[test]
+    fn routing_precedence_for_harness_model_allow_and_thinking() {
+        use escurel_types::runtime::ThinkingLevel;
+
+        let dir = escurel_test_support::private_tempdir().expect("tempdir");
+        let key = dir.path().join("key");
+        std::fs::write(&key, "sk-test\n").expect("key");
+        let key = key.to_str().expect("utf8").to_owned();
+
+        // 1. Harness precedence: workflow > manual > agent > skill > default,
+        // even when workflow names the runner's default harness.
+        let config = RunnerConfig::from_env_with(|k| match k {
+            "ESCUREL_RUNNER_HARNESS" => Some("echo".to_owned()),
+            "ESCUREL_RUNNER_HARNESS_ALLOW" => {
+                Some("echo,claude,codex,agy,gemini,alibaba,muse".to_owned())
+            }
+            "ESCUREL_GEMINI_API_KEY" => Some("g-test".to_owned()),
+            "ESCUREL_RUNNER_ALIBABA_API_KEY_FILE" => Some(key.clone()),
+            "ESCUREL_RUNNER_CLAUDE_MODEL" => Some("claude-sonnet-4-6".to_owned()),
+            "ESCUREL_RUNNER_THINKING" => Some("medium".to_owned()),
+            _ => None,
+        })
+        .expect("config");
+        let default = build_harness(&config);
+
+        let mut wf_trigger = trigger_with_label("evt-wf", "note");
+        wf_trigger.workflow = Some(escurel_types::WorkflowProvenance {
+            harness: "echo".to_owned(),
+            ..Default::default()
+        });
+        wf_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: None,
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_harness(&config, &default, &wf_trigger, Some("codex")).name(),
+            "echo",
+            "workflow.harness beats manual and skill even when it equals default"
+        );
+
+        let mut manual_trigger = trigger_with_label("evt-man", "note");
+        manual_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: None,
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_harness(&config, &default, &manual_trigger, Some("codex")).name(),
+            "claude",
+            "manual.harness beats agent/skill harness"
+        );
+        let plain = trigger_with_label("evt-plain", "note");
+        assert_eq!(
+            resolve_harness(&config, &default, &plain, Some("codex")).name(),
+            "codex",
+            "agent/skill harness beats runner default"
+        );
+        assert_eq!(
+            resolve_harness(&config, &default, &plain, None).name(),
+            "echo",
+            "runner default wins when nothing overrides"
+        );
+
+        // 2. Model precedence & uniform ESCUREL_RUNNER_MODEL_ALLOW enforcement:
+        // default model_allow is empty (fail-closed) for manual, agent, and skill models,
+        // while the runner's own configured model is allowed.
+        let claude = build_harness_named(&config, "claude").expect("claude");
+        let (h, m) = select_model(&config, Arc::clone(&claude), None, &plain);
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-sonnet-4-6"))
+        );
+        let (h, m) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-sonnet-4-6"),
+            &plain,
+        );
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-sonnet-4-6")),
+            "matching the runner's own configured model needs no allow-list entry"
+        );
+        // Empty model_allow refuses both skill/agent model and manual.model.
+        let (h, _) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            &plain,
+        );
+        assert_eq!(h.name(), "refusing");
+        let mut manual_model_trigger = trigger_with_label("evt-man-model", "note");
+        manual_model_trigger.manual = Some(escurel_runner_core::ManualStart {
+            harness: Some("claude".to_owned()),
+            model: Some("claude-opus-4-6".to_owned()),
+            thinking: None,
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        let (h, _) = select_model(
+            &config,
+            Arc::clone(&claude),
+            Some("claude-sonnet-4-6"),
+            &manual_model_trigger,
+        );
+        assert_eq!(
+            h.name(),
+            "refusing",
+            "manual.model beats configured/skill model and fails closed when disallowed"
+        );
+
+        // Wildcard ESCUREL_RUNNER_MODEL_ALLOW=* permits manual, agent, and skill models,
+        // with manual.model taking precedence over agent/skill model.
+        let mut wildcard_cfg = config.clone();
+        wildcard_cfg.model_allow = vec!["*".to_owned()];
+        let (h, m) = select_model(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-haiku-4-5"),
+            &manual_model_trigger,
+        );
+        assert_eq!(
+            (h.name(), m.as_deref()),
+            ("claude", Some("claude-opus-4-6")),
+            "manual.model beats skill/agent model under wildcard allow"
+        );
+        // Even with wildcard allow, a harness without a model slot (echo) fails closed.
+        let (h, m) = select_model(
+            &wildcard_cfg,
+            Arc::clone(&default),
+            None,
+            &manual_model_trigger,
+        );
+        assert_eq!((h.name(), m), ("refusing", None));
+
+        // 3. Thinking precedence: manual > agent > skill > ESCUREL_RUNNER_THINKING > CLI default.
+        let mut t_manual = trigger_with_label("evt-t", "note");
+        t_manual.manual = Some(escurel_runner_core::ManualStart {
+            harness: None,
+            model: None,
+            thinking: Some(ThinkingLevel::Max),
+            mode: "run".to_owned(),
+            requested_by: Some("alice".to_owned()),
+            approved_plan_run_id: None,
+        });
+        assert_eq!(
+            resolve_explicit_thinking(
+                &t_manual,
+                Some(ThinkingLevel::High),
+                Some(ThinkingLevel::Low)
+            ),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(
+            resolve_explicit_thinking(&plain, Some(ThinkingLevel::High), Some(ThinkingLevel::Low)),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            resolve_explicit_thinking(&plain, None, Some(ThinkingLevel::Low)),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(resolve_explicit_thinking(&plain, None, None), None);
+
+        // Thinking-capable harness applies runner default when explicit is None and apply_runner_default=true,
+        // and preserves None when apply_runner_default=false (retained policy retry).
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            None,
+            true,
+        );
+        assert_eq!((h.name(), t), ("claude", Some(ThinkingLevel::Medium)));
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&claude),
+            Some("claude-opus-4-6"),
+            None,
+            false,
+        );
+        assert_eq!((h.name(), t), ("claude", None));
+
+        // Non-thinking harnesses (echo, muse, delegate) ignore ESCUREL_RUNNER_THINKING default
+        // and fail closed via RefusingHarness::thinking_unsupported on explicit override.
+        for name in ["echo", "muse", escurel_runner_core::DELEGATE_HARNESS] {
+            let h = build_harness_named(&wildcard_cfg, name).expect(name);
+            let (out_h, out_t) = select_thinking(&wildcard_cfg, Arc::clone(&h), None, None, true);
+            assert_eq!(
+                (out_h.name(), out_t),
+                (name, None),
+                "{name} ignores runner default thinking"
+            );
+            let (refused, out_t) =
+                select_thinking(&wildcard_cfg, h, None, Some(ThinkingLevel::High), true);
+            assert_eq!(
+                (refused.name(), out_t),
+                ("refusing", None),
+                "{name} refuses explicit thinking override"
+            );
+        }
+
+        // Gemini with an older model ignores runner default thinking, but passes an explicit
+        // override through so GeminiHarness fails closed with HarnessError::Unsupported.
+        let gemini = build_harness_named(&wildcard_cfg, "gemini").expect("gemini");
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            Arc::clone(&gemini),
+            Some("gemini-2.0-flash"),
+            None,
+            true,
+        );
+        assert_eq!((h.name(), t), ("gemini", None));
+        let (h, t) = select_thinking(
+            &wildcard_cfg,
+            gemini,
+            Some("gemini-2.0-flash"),
+            Some(ThinkingLevel::High),
+            true,
+        );
+        assert_eq!((h.name(), t), ("gemini", Some(ThinkingLevel::High)));
+
+        // 4. harness_spec advertises default_model and thinking_levels accurately.
+        let spec_claude = harness_spec(&config, "claude".to_owned());
+        assert_eq!(
+            spec_claude.default_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(spec_claude.thinking_levels, ThinkingLevel::ALL);
+        let spec_alibaba = harness_spec(&config, "alibaba".to_owned());
+        assert_eq!(spec_alibaba.default_model.as_deref(), Some("qwen3.8-flash"));
+        assert_eq!(
+            spec_alibaba.thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High
+            ]
+        );
+        let spec_echo = harness_spec(&config, "echo".to_owned());
+        assert_eq!(spec_echo.default_model, None);
+        assert!(spec_echo.thinking_levels.is_empty());
     }
 }

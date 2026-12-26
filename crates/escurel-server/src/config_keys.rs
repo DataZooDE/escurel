@@ -1449,13 +1449,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_RUNNER_LABELS",
         component: "Runner",
         default: "(none)",
-        doc: "comma-separated labels this runner carries (`site:muc,has:sap-gui`); work whose `requires: {labels}` it lacks is left in the inbox for a runner that has them, and the labels are advertised on its `runtime` page. Like every runner, its credential needs `escurel:runner` or `escurel:admin` to claim (an error is logged at boot otherwise, and it takes no inbox work); a webhook trigger it cannot route or claim at once is left to the poller",
+        doc: "comma-separated labels this runner carries (`site:muc,has:sap-gui`); reserved prefixes `runner:*` and `ledger:*` are rejected because the runner manages them automatically. Work whose `requires: {labels}` it lacks is left in the inbox for a runner that has them, and the labels are advertised on its `runtime` page. Like every runner, its credential needs `escurel:runner` or `escurel:admin` to claim (an error is logged at boot otherwise, and it takes no inbox work); a webhook trigger it cannot route or claim at once is left to the poller",
     },
     ConfigKey {
         name: "ESCUREL_RUNNER_EXCLUSIVE",
         component: "Runner",
         default: "false",
-        doc: "take only inbox work whose SKILL page's `requires:` names one of this runner's labels or a harness it offers besides its default; recommended for laptop and on-prem runners, so they do not race the central runner for the whole inbox and an event's `provenance.requires` cannot steer arbitrary work onto them",
+        doc: "take only inbox work whose SKILL page's `requires:` names one of this runner's labels or a harness it offers besides its default, or a direct human manual trigger explicitly pinned to this runner's `runner:<slug>` identity label (while still enforcing `skill.requires`); recommended for laptop and on-prem runners, so they do not race the central runner for the whole inbox and non-manual events cannot steer arbitrary work onto them",
     },
     ConfigKey {
         name: "ESCUREL_RUNNER_DISPATCH",
@@ -1491,7 +1491,13 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         name: "ESCUREL_RUNNER_MODEL_ALLOW",
         component: "Runner",
         default: "—",
-        doc: "comma-separated models a skill page's `model:` may pick instead of the runner's configured one; others fail the run closed",
+        doc: "comma-separated models (or `*` for any model) that a manual start, agent profile, or skill page's `model:` may pick instead of the runner's configured one; others fail the run closed",
+    },
+    ConfigKey {
+        name: "ESCUREL_RUNNER_THINKING",
+        component: "Runner",
+        default: "—",
+        doc: "default canonical thinking / reasoning effort level (`low`, `medium`, `high`, or `max`) applied to thinking-capable harnesses when no manual, agent, or skill override is set; ignored by non-thinking harnesses (`echo`, `muse`, `delegate`)",
     },
     ConfigKey {
         name: "ESCUREL_RUNNER_CHAT_MODEL",
@@ -1504,6 +1510,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         component: "Runner",
         default: "<HOSTNAME>:<pid>",
         doc: "this runner's name in its status reports",
+    },
+    ConfigKey {
+        name: "ESCUREL_RUNNER_NAME",
+        component: "Runner",
+        default: "—",
+        doc: "optional human-friendly display name advertised as `display_name` on this runner's `escurel-runtime` registration",
     },
     ConfigKey {
         name: "ESCUREL_RUNNER_CANCEL_GRACE",

@@ -886,6 +886,28 @@ mod tests {
         assert_eq!(trigger.lineage.depth, 0);
         assert_eq!(trigger.lineage.root_event_id, "01ABCDEF");
     }
+
+    #[test]
+    fn manual_start_parses_and_serializes_model_and_thinking() {
+        use escurel_types::runtime::ThinkingLevel;
+        let prov = serde_json::json!({
+            "manual": {
+                "mode": "plan",
+                "harness": "claude",
+                "model": "opus",
+                "thinking": "max",
+                "requested_by": "alice"
+            }
+        });
+        let m = ManualStart::from_provenance(&prov).expect("manual start");
+        assert_eq!(m.mode, "plan");
+        assert_eq!(m.harness.as_deref(), Some("claude"));
+        assert_eq!(m.model.as_deref(), Some("opus"));
+        assert_eq!(m.thinking, Some(ThinkingLevel::Max));
+        let v = m.to_value();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["thinking"], "max");
+    }
 }
 
 /// A manual start's asks (workbench backend P2-5), read from
@@ -896,6 +918,10 @@ mod tests {
 pub struct ManualStart {
     /// The harness the requester asked for, if any.
     pub harness: Option<String>,
+    /// The model the requester asked for, if any (honoured within `ESCUREL_RUNNER_MODEL_ALLOW`).
+    pub model: Option<String>,
+    /// The thinking level the requester asked for, if any.
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// `run` (the default) or `plan`.
     pub mode: String,
     /// Who asked — the token's subject, server-stamped.
@@ -912,11 +938,17 @@ impl ManualStart {
         let text = |k: &str| {
             m.get(k)
                 .and_then(|v| v.as_str())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
         Some(Self {
             harness: text("harness"),
+            model: text("model"),
+            thinking: m
+                .get("thinking")
+                .and_then(|v| v.as_str())
+                .and_then(escurel_types::runtime::ThinkingLevel::parse),
             mode: text("mode").unwrap_or_else(|| "run".to_owned()),
             requested_by: text("requested_by"),
             approved_plan_run_id: text("approved_plan_run_id"),
@@ -929,6 +961,12 @@ impl ManualStart {
         let mut v = serde_json::json!({ "mode": self.mode });
         if let Some(h) = &self.harness {
             v["harness"] = serde_json::json!(h);
+        }
+        if let Some(m) = &self.model {
+            v["model"] = serde_json::json!(m);
+        }
+        if let Some(t) = self.thinking {
+            v["thinking"] = serde_json::json!(t.as_str());
         }
         if let Some(r) = &self.requested_by {
             v["requested_by"] = serde_json::json!(r);
