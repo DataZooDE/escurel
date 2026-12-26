@@ -1,4 +1,4 @@
-//! Pure-Rust HTTP/MCP and binary multipart upload client (Android-safe, zero OpenSSL).
+//! Pure-Rust HTTP/MCP and ingest upload client (Android-safe, zero OpenSSL).
 //!
 //! Uses `reqwest` with `rustls-tls-webpki-roots` only, disables redirects,
 //! enforces strict URL validation (`https://` or loopback `http://`), and
@@ -9,10 +9,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 const MAX_ERROR_SNIPPET_CHARS: usize = 512;
 
@@ -63,7 +62,7 @@ impl Default for EscurelHttpClientConfig {
     }
 }
 
-/// Direct binary multipart upload payload for `POST /ingest/upload`.
+/// Direct upload payload for `POST /ingest/upload` (matches `escurel-server::IngestUploadRequest`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestUploadPayload {
     pub bytes: Vec<u8>,
@@ -74,7 +73,7 @@ pub struct IngestUploadPayload {
     pub label_skill: Option<String>,
 }
 
-/// Pure-Rust HTTP client for Escurel MCP JSON-RPC and multipart ingest uploads.
+/// Pure-Rust HTTP client for Escurel MCP JSON-RPC and `POST /ingest/upload`.
 #[derive(Debug, Clone)]
 pub struct EscurelHttpClient {
     client: reqwest::Client,
@@ -139,13 +138,19 @@ fn parse_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), Str
 /// - Allows `http://` only for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
 /// - Rejects empty host, userinfo (`user@host`), whitespace, control characters, query, and fragment.
 pub fn validate_gateway_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err(
+            "gateway URL must not contain whitespace, control characters, backslashes, query, or fragment"
+                .to_owned(),
+        );
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("gateway URL must not be empty".to_owned());
     }
     if trimmed
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#' || c == '\\')
+        .any(|c| c.is_whitespace() || c == '?' || c == '#' || c == '\\')
     {
         return Err(
             "gateway URL must not contain whitespace, control characters, backslashes, query, or fragment"
@@ -194,7 +199,40 @@ pub fn validate_workspace_segment(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sanitize a filename for multipart `Content-Disposition` (strip path separators and control chars).
+/// Encode bytes using RFC 4648 standard padded base64 (matches `escurel-server`'s `bytes_b64`).
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Sanitize a filename for safe display or header metadata (strip path separators and control chars).
 #[must_use]
 pub fn sanitize_filename(raw: &str) -> String {
     let tail = raw
@@ -453,7 +491,6 @@ impl EscurelHttpClient {
                 token,
             ));
         }
-        let safe_name = sanitize_filename(&upload.filename);
         let safe_mime: String = upload
             .mime
             .chars()
@@ -467,30 +504,29 @@ impl EscurelHttpClient {
             &safe_mime
         };
 
-        let file_part = Part::bytes(upload.bytes)
-            .file_name(safe_name)
-            .mime_str(mime)
-            .map_err(|e| HttpMcpError::msg(format!("invalid upload MIME type: {e}"), token))?;
-
-        let mut form = Form::new()
-            .text("event_id", event_id.to_owned())
-            .part("file", file_part);
+        let mut body = Map::with_capacity(5);
+        body.insert("content_type".to_owned(), Value::String(mime.to_owned()));
+        body.insert(
+            "bytes_b64".to_owned(),
+            Value::String(encode_base64_standard(&upload.bytes)),
+        );
+        body.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
         if let Some(title) = upload.title.map(|s| s.trim().to_owned())
             && !title.is_empty()
         {
-            form = form.text("title", title);
+            body.insert("title".to_owned(), Value::String(title));
         }
         if let Some(label_skill) = upload.label_skill.map(|s| s.trim().to_owned())
             && !label_skill.is_empty()
         {
-            form = form.text("label_skill", label_skill);
+            body.insert("skill".to_owned(), Value::String(label_skill));
         }
 
         let mut req = self
             .client
             .post(&url)
             .header(ACCEPT, "application/json")
-            .multipart(form);
+            .json(&Value::Object(body));
         if let Some(val) = auth_header {
             req = req.header(AUTHORIZATION, val);
         }
@@ -648,11 +684,24 @@ mod tests {
         assert!(validate_gateway_url("http://0.0.0.0:8080").is_err());
         assert!(validate_gateway_url("https://user:pass@example.com").is_err());
         assert!(validate_gateway_url("https://example.com/\nheader").is_err());
+        assert!(validate_gateway_url("https://example.com\r\n").is_err());
+        assert!(validate_gateway_url("http://127.0.0.1:8080\n").is_err());
         assert!(validate_gateway_url("https://example.com?foo=bar").is_err());
         assert!(validate_gateway_url("https://example.com#frag").is_err());
         assert!(validate_gateway_url("https://").is_err());
         assert!(validate_gateway_url("ftp://example.com").is_err());
         assert!(validate_gateway_url("").is_err());
+    }
+
+    #[test]
+    fn encode_base64_standard_rfc4648_vectors() {
+        assert_eq!(encode_base64_standard(b""), "");
+        assert_eq!(encode_base64_standard(b"f"), "Zg==");
+        assert_eq!(encode_base64_standard(b"fo"), "Zm8=");
+        assert_eq!(encode_base64_standard(b"foo"), "Zm9v");
+        assert_eq!(encode_base64_standard(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64_standard(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64_standard(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]
@@ -825,7 +874,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ingest_upload_sends_binary_multipart_with_event_id() {
+    async fn ingest_upload_sends_json_matching_server_contract() {
         let raw_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0xFF, 0x42];
         let resp = serde_json::to_vec(&json!({ "ok": true, "event_id": "evt-upload-1" })).unwrap();
         let (base, handle) = spawn_mock_server("200 OK", "application/json", &[], resp).await;
@@ -837,7 +886,7 @@ mod tests {
                 Some("inbox-ws"),
                 Some("tok_upload_77"),
                 IngestUploadPayload {
-                    bytes: raw_bytes.clone(),
+                    bytes: raw_bytes,
                     filename: "../../evil/path/photo.png".to_owned(),
                     mime: "image/png".to_owned(),
                     event_id: "evt-upload-1".to_owned(),
@@ -853,17 +902,55 @@ mod tests {
         assert_eq!(req.request_line, "POST /w/inbox-ws/ingest/upload HTTP/1.1");
         assert_eq!(req.header("authorization"), Some("Bearer tok_upload_77"));
         let ct = req.header("content-type").expect("content-type header");
-        assert!(ct.starts_with("multipart/form-data;"), "got {ct}");
+        assert!(ct.starts_with("application/json"), "got {ct}");
 
-        assert!(
-            req.body.windows(raw_bytes.len()).any(|w| w == raw_bytes),
-            "raw binary bytes not found in multipart body"
+        let body_json: Value = serde_json::from_slice(&req.body).expect("JSON upload body");
+        assert_eq!(
+            body_json,
+            json!({
+                "content_type": "image/png",
+                "bytes_b64": "iVBORwAB/0I=",
+                "event_id": "evt-upload-1",
+                "title": "Receipt",
+                "skill": "receipts"
+            })
         );
-        let body_lossy = String::from_utf8_lossy(&req.body);
-        assert!(body_lossy.contains("evt-upload-1"));
-        assert!(body_lossy.contains("filename=\"photo.png\""));
-        assert!(!body_lossy.contains("../../evil/path/"));
-        assert!(body_lossy.contains("Receipt"));
-        assert!(body_lossy.contains("receipts"));
+    }
+
+    #[tokio::test]
+    async fn ingest_upload_omits_optional_fields_when_none() {
+        let resp = serde_json::to_vec(&json!({ "ok": true, "event_id": "evt-upload-2" })).unwrap();
+        let (base, handle) = spawn_mock_server("200 OK", "application/json", &[], resp).await;
+
+        let client = EscurelHttpClient::new().unwrap();
+        client
+            .ingest_upload(
+                &base,
+                None,
+                None,
+                IngestUploadPayload {
+                    bytes: b"foobar".to_vec(),
+                    filename: "note.txt".to_owned(),
+                    mime: "text/plain".to_owned(),
+                    event_id: "evt-upload-2".to_owned(),
+                    title: None,
+                    label_skill: Some("   ".to_owned()),
+                },
+            )
+            .await
+            .expect("upload should succeed");
+
+        let req = handle.await.unwrap();
+        assert_eq!(req.request_line, "POST /ingest/upload HTTP/1.1");
+        assert!(req.header("authorization").is_none());
+        let body_json: Value = serde_json::from_slice(&req.body).expect("JSON upload body");
+        assert_eq!(
+            body_json,
+            json!({
+                "content_type": "text/plain",
+                "bytes_b64": "Zm9vYmFy",
+                "event_id": "evt-upload-2"
+            })
+        );
     }
 }

@@ -48,6 +48,8 @@ export class EscurelDraftReview extends LitElement {
   @state() private activeTab: 'changes' | 'preview' = 'changes';
 
   private lastDraftKey = '';
+  private cachedEditedKey = '';
+  private cachedEditedContent?: string;
 
   static override styles = [
     theme,
@@ -498,6 +500,8 @@ export class EscurelDraftReview extends LitElement {
     this.fieldOrder = order;
     this.originalFields = orig;
     this.fieldDrafts = { ...orig };
+    this.cachedEditedKey = '';
+    this.cachedEditedContent = undefined;
   }
 
   private get dirtyEdits(): Record<string, string> {
@@ -515,7 +519,12 @@ export class EscurelDraftReview extends LitElement {
     if (!this.draft) return undefined;
     const edits = this.dirtyEdits;
     if (Object.keys(edits).length === 0) return undefined;
-    return applyFrontmatterFieldEdits(this.draft.content ?? '', edits);
+    const cacheKey = `${this.lastDraftKey}::${JSON.stringify(edits)}`;
+    if (cacheKey === this.cachedEditedKey) return this.cachedEditedContent;
+    const computed = applyFrontmatterFieldEdits(this.draft.content ?? '', edits);
+    this.cachedEditedKey = cacheKey;
+    this.cachedEditedContent = computed;
+    return computed;
   }
 
   private emitApprove(): void {

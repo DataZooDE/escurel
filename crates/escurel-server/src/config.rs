@@ -4722,14 +4722,11 @@ impl EscurelConfig {
         };
 
         let companion_tokens = if self.auth.is_none() {
-            let parent_dir = self
-                .local_token_file
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(self.data_dir.as_path());
             Some(Arc::new(escurel_local::CompanionTokenVerifier::new(
-                escurel_local::default_companion_tokens_path(parent_dir),
+                escurel_local::companion_token_store_path(
+                    self.local_token_file.as_deref(),
+                    &self.data_dir,
+                ),
             )))
         } else {
             None

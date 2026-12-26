@@ -277,3 +277,17 @@ export function buildApprovalBrief(
     defaultTab,
   };
 }
+
+/**
+ * Extract human-readable error message(s) from a `{ ok: false, issues: [...] }` draft response.
+ */
+export function draftDecisionError(res: unknown, fallback: string): string {
+  const issues = (res as { issues?: Array<{ message?: unknown }> } | undefined)?.issues;
+  if (Array.isArray(issues)) {
+    const msgs = issues
+      .map((i) => (typeof i?.message === 'string' ? i.message.trim() : ''))
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join('; ');
+  }
+  return fallback;
+}

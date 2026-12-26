@@ -1,10 +1,9 @@
 import { LitElement, css, html, nothing, svg } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
-import { buildApprovalBrief, formatApprovalFieldValue } from '../../shared/draftSummary';
+import { buildApprovalBrief, draftDecisionError } from '../../shared/draftSummary';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
 import { collectRecentRuns, type RecentRunEntry } from '../../shared/runModel';
-import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
 import type {
   OverviewTile,
   OverviewView,
@@ -25,6 +24,8 @@ import '../page-as-ui/page-as-ui';
 import '../skill-page/skill-page';
 import '../review-preview/review-preview';
 import '../shared/run-rail';
+import '../shared/draft-review';
+import type { DraftApproveEventDetail } from '../shared/draft-review';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
 
 const RAIL_PREF_KEY = 'escurel:explorer-rail-open';
@@ -113,7 +114,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
   static override styles = [
     theme,
     confirmStyles,
-    markdownStyles,
     css`
       :host {
         display: block;
@@ -582,254 +582,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .draft-hero {
-        margin: 16px 20px 12px;
-        padding: 16px 18px;
-        border: 1px solid var(--escurel-border);
-        border-left: 4px solid #0B4F4A;
-        border-radius: 8px;
-        background: var(--vscode-sideBar-background, #F8FAFC);
+      .draft-review-wrap {
+        padding: 16px 20px 12px;
+      }
+      .draft-toolbar-row {
         display: flex;
-        flex-direction: column;
-        gap: 10px;
-      }
-      .draft-hero.is-conflict {
-        border-left-color: #B45309;
-      }
-      .draft-hero.is-create {
-        border-left-color: #15803D;
-      }
-      .draft-hero-top {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 14px;
-        flex-wrap: wrap;
-      }
-      .draft-hero-main {
-        flex: 1 1 280px;
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-      .draft-verdict-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-      .draft-verdict-pill {
-        display: inline-flex;
-        align-items: center;
-        font-size: 0.76em;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-        padding: 2px 8px;
-        border-radius: 999px;
-        background: #E6F4F1;
-        color: #0B4F4A;
-        border: 1px solid #99D5CE;
-      }
-      .draft-verdict-pill.is-create {
-        background: #DCFCE7;
-        color: #166534;
-        border-color: #86EFAC;
-      }
-      .draft-verdict-pill.is-conflict {
-        background: #FEF3C7;
-        color: #92400E;
-        border-color: #FCD34D;
-      }
-      .draft-hero-title {
-        margin: 0;
-        font-size: 1.28em;
-        line-height: 1.25;
-        font-weight: 700;
-      }
-      .draft-impact {
-        margin: 0;
-        font-size: 0.94em;
-        color: var(--vscode-foreground, #0F172A);
-      }
-      .draft-reason-callout {
-        padding: 8px 12px;
-        border-radius: 6px;
-        background: var(--vscode-editor-background, #FFFFFF);
-        border: 1px solid var(--escurel-border);
-        font-size: 0.9em;
-      }
-      .draft-reason-label {
-        font-size: 0.76em;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-        color: var(--escurel-muted);
-        margin-right: 6px;
-      }
-      .draft-structured-diff {
-        padding: 0 20px 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-      }
-      .draft-fields-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        gap: 8px;
-      }
-      .draft-field-card {
-        padding: 8px 10px;
-        border: 1px solid var(--escurel-border);
-        border-radius: 6px;
-        background: var(--vscode-editor-background, #FFFFFF);
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-        min-width: 0;
-      }
-      .draft-field-card.changed {
-        border-color: #FCD34D;
-        background: #FFFBEB;
-      }
-      .draft-field-card.added {
-        border-color: #86EFAC;
-        background: #F0FDF4;
-      }
-      .draft-field-card.removed {
-        border-color: #FCA5A5;
-        background: #FEF2F2;
-      }
-      .draft-field-label {
-        font-size: 0.76em;
-        font-weight: 600;
-        color: var(--escurel-muted);
-      }
-      .draft-field-value {
-        font-size: 0.9em;
-        overflow-wrap: anywhere;
-      }
-      .draft-field-from {
-        text-decoration: line-through;
-        color: #991B1B;
-        margin-right: 6px;
-      }
-      .draft-field-to {
-        font-weight: 600;
-        color: #166534;
-      }
-      .draft-tabs {
-        display: flex;
-        gap: 6px;
-        padding: 0 20px 10px;
-        border-bottom: 1px solid var(--escurel-border);
-        margin-bottom: 12px;
-      }
-      .draft-tab-btn {
-        padding: 5px 12px;
-        border-radius: 6px;
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--escurel-muted);
-        font-weight: 600;
-        font-size: 0.88em;
-        cursor: pointer;
-      }
-      .draft-tab-btn.active {
-        background: #E6F4F1;
-        color: #0B4F4A;
-        border-color: #99D5CE;
-      }
-      .draft-preview-card {
-        margin: 0 20px 14px;
-        padding: 14px 18px;
-        border: 1px solid var(--escurel-border);
-        border-radius: 8px;
-        background: var(--vscode-editor-background, #FFFFFF);
-        line-height: 1.5;
-      }
-      .draft-preview-card h1:first-child,
-      .draft-preview-card h2:first-child,
-      .draft-preview-card h3:first-child {
-        margin-top: 0;
-      }
-      .draft-tech-meta {
-        margin: 0 0 8px;
-        font-size: 0.84em;
-        color: var(--escurel-muted);
-        display: grid;
-        grid-template-columns: max-content 1fr;
-        gap: 3px 12px;
-      }
-      .draft-tech-meta dt {
-        font-weight: 600;
-      }
-      .draft-tech-meta dd {
-        margin: 0;
-        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
-        overflow-wrap: anywhere;
-      }
-      .diff-badge {
-        font-size: 0.84em;
-        font-weight: 600;
-        padding: 6px 10px;
-        border-radius: 6px;
-        border: 1px solid var(--escurel-border);
-      }
-      .diff-badge.new {
-        color: #166534;
-        background: #F0FDF4;
-        border-color: #86EFAC;
-      }
-      .diff-badge.warn {
-        color: #92400E;
-        background: #FFFBEB;
-        border-color: #FCD34D;
-      }
-      .diff-block-card {
-        border: 1px solid var(--escurel-border);
-        border-radius: 6px;
-        padding: 10px 12px;
-        background: var(--vscode-editor-background, #FFFFFF);
-      }
-      .diff-block-head {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 0.82em;
-        font-weight: 600;
-        color: var(--escurel-muted);
-        margin-bottom: 6px;
-      }
-      .diff-kind-pill {
-        font-size: 0.85em;
-        padding: 1px 7px;
-        border-radius: 999px;
-        border: 1px solid var(--escurel-border);
-        color: var(--vscode-foreground, #0F172A);
-        background: var(--vscode-sideBar-background, #F8FAFC);
-      }
-      .diff-kind-pill.insert {
-        color: #166534;
-        border-color: #86EFAC;
-        background: #F0FDF4;
-      }
-      .diff-kind-pill.delete {
-        color: #991B1B;
-        border-color: #FCA5A5;
-        background: #FEF2F2;
-      }
-      .diff-kind-pill.replace {
-        color: #92400E;
-        border-color: #FCD34D;
-        background: #FFFBEB;
-      }
-      .diff-block-body {
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-        font-size: 0.92em;
-        line-height: 1.45;
+        justify-content: flex-end;
+        padding: 8px 20px 0;
       }
       .raw-draft-details > summary {
         cursor: pointer;
@@ -989,7 +748,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private decidingAction: 'approve' | 'discard' | undefined;
   @state() private confirmDiscard = false;
   @state() private diffError = '';
-  @state() private draftTab: 'changes' | 'preview' = 'changes';
   @state() private failedSkills: ReadonlySet<string> = new Set();
   @state() private draftsFailed = false;
 
@@ -1418,9 +1176,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
       this.activeDraft = draft;
       this.activeDraftDiff = diff;
       this.diffError = diffError;
-      const live = this.findInstance(draft.target_page_id);
-      const liveTitle = live ? this.resolvePageTitle(live.page_id) : undefined;
-      this.draftTab = buildApprovalBrief(draft, diff, liveTitle).defaultTab;
     } catch (err) {
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
     }
@@ -1477,7 +1232,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   /** One decision at a time: a second click while the first is on its way does nothing. */
-  private async decideDraft(draft: Draft, decision: 'approve' | 'discard'): Promise<void> {
+  private async decideDraft(
+    draft: Draft,
+    decision: 'approve' | 'discard',
+    editedContent?: string,
+  ): Promise<void> {
     if (!this.transport || this.deciding) return;
     const gen = this.loadGeneration;
     const title = draftTitle(draft);
@@ -1488,10 +1247,18 @@ export class EscurelKnowledgeExplorer extends LitElement {
     try {
       const res =
         decision === 'approve'
-          ? await this.transport.promoteDraft(draft.draft_id)
+          ? await this.transport.promoteDraft(
+              draft.draft_id,
+              editedContent ? { content: editedContent } : undefined,
+            )
           : await this.transport.discardDraft(draft.draft_id);
       if ((res as { ok?: boolean } | undefined)?.ok === false)
-        throw new Error(`The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`);
+        throw new Error(
+          draftDecisionError(
+            res,
+            `The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`,
+          ),
+        );
       this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
       this.emitCountsChanged();
       if (gen === this.loadGeneration) this.navigate({ kind: 'home' });
@@ -1692,46 +1459,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
           : nothing}
       </li>
     `;
-  }
-
-  private renderDraftFieldValue(key: string, value: string | undefined) {
-    const formatted = formatApprovalFieldValue(key, value);
-    if (!formatted) return html`—`;
-    const wikilinkRe = /\[\[([^\]]+)\]\]/g;
-    if (!wikilinkRe.test(formatted)) return html`${formatted}`;
-    wikilinkRe.lastIndex = 0;
-    const parts: unknown[] = [];
-    let lastIdx = 0;
-    let match: RegExpExecArray | null;
-    while ((match = wikilinkRe.exec(formatted)) !== null) {
-      if (match.index > lastIdx) parts.push(formatted.slice(lastIdx, match.index));
-      const rawRef = (match[1] ?? '').trim();
-      const [refSkill, refId] = rawRef.includes('::') ? rawRef.split('::', 2) : ['', rawRef];
-      const candidates = refSkill ? this.instancesBySkill[refSkill] ?? [] : [];
-      const found = candidates.find(
-        (i) => i.page_id === refId || i.page_id.endsWith(`/${refId}.md`) || i.frontmatter?.id === refId,
-      );
-      const fmTitle =
-        typeof found?.frontmatter?.title === 'string'
-          ? found.frontmatter.title.trim()
-          : typeof found?.frontmatter?.name === 'string'
-            ? found.frontmatter.name.trim()
-            : '';
-      const label = fmTitle || (found ? pageSlug(found.page_id) : (refId ?? rawRef));
-      parts.push(
-        html`<button
-          type="button"
-          class="wikilink-chip"
-          title=${rawRef}
-          @click=${() => void (found ? this.openPage(found.page_id) : this.openWikilink(rawRef))}
-        >
-          ${label}
-        </button>`,
-      );
-      lastIdx = match.index + match[0].length;
-    }
-    if (lastIdx < formatted.length) parts.push(formatted.slice(lastIdx));
-    return html`${parts}`;
   }
 
   private renderDraftsSection(urgent = false) {
@@ -2005,10 +1732,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
       const brief = draft ? buildApprovalBrief(draft, this.activeDraftDiff, liveTitle) : undefined;
       const hasBodyPreview = Boolean(brief?.renderedBody);
       const showTruncatedWarning = Boolean(brief?.truncated && !(brief.isNewPage && hasBodyPreview));
-      const activeTab =
-        this.draftTab === 'changes' && brief && (brief.isNewPage || brief.blockChanges.length === 0) && hasBodyPreview
-          ? 'preview'
-          : this.draftTab;
       const displayAuthor = draft?.author === 'anonymous' ? 'Local agent' : (draft?.author ?? '');
       return html`
         <main class="pane-document">
@@ -2023,60 +1746,37 @@ export class EscurelKnowledgeExplorer extends LitElement {
           ${banners}
           ${draft && brief
             ? html`
-                <section class=${`draft-hero is-${brief.verdict}`} aria-label="Approval decision">
-                  <div class="draft-hero-top">
-                    <div class="draft-hero-main">
-                      <div class="draft-verdict-row">
-                        <span class=${`draft-verdict-pill is-${brief.verdict}`}>
-                          ${brief.verdictLabel}
-                        </span>
-                        <span class="muted">
-                          Proposed by ${displayAuthor}${draft.created_at ? ` · ${formatDateTime(draft.created_at)}` : ''}
-                        </span>
-                      </div>
-                      <h1 class="draft-hero-title">${brief.headline}</h1>
-                      <p class="draft-impact">${brief.effectSummary}</p>
-                    </div>
-                    <div class="toolbar-actions">
-                      <button
-                        type="button"
-                        class="context-toggle"
-                        data-action="toggle-context"
-                        aria-expanded=${this.contextOpen ? 'true' : 'false'}
-                        aria-label="Toggle info rail"
-                        title="Toggle info rail"
-                        @click=${() => this.toggleContextRail()}
-                      >
-                        ${railToggleIcon()}
-                      </button>
-                      <button
-                        class="primary draft-approve"
-                        ?disabled=${this.deciding}
-                        @click=${() => void this.decideDraft(draft, 'approve')}
-                      >
-                        ${this.deciding && this.decidingAction === 'approve'
-                          ? html`<span class="escurel-spinner" aria-hidden="true"></span>Approving…`
-                          : brief.approveLabel}
-                      </button>
-                      <button
-                        class="draft-discard"
-                        ?disabled=${this.deciding}
-                        @click=${() => {
-                          this.confirmDiscard = true;
-                        }}
-                      >
-                        Discard
-                      </button>
-                    </div>
-                  </div>
-                  ${brief.reason
-                    ? html`<div class="draft-reason-callout">
-                        <span class="draft-reason-label">Why</span>
-                        <span>${brief.reason}</span>
-                      </div>`
-                    : nothing}
-                  ${this.confirmDiscard
-                    ? confirmRow(
+                <div class="draft-toolbar-row">
+                  <button
+                    type="button"
+                    class="context-toggle"
+                    data-action="toggle-context"
+                    aria-expanded=${this.contextOpen ? 'true' : 'false'}
+                    aria-label="Toggle info rail"
+                    title="Toggle info rail"
+                    @click=${() => this.toggleContextRail()}
+                  >
+                    ${railToggleIcon()}
+                  </button>
+                </div>
+                <div class="draft-review-wrap">
+                  <escurel-draft-review
+                    .draft=${draft}
+                    .diff=${this.activeDraftDiff}
+                    .targetTitle=${liveTitle}
+                    .diffError=${this.diffError}
+                    .busy=${this.deciding}
+                    .busyAction=${this.decidingAction}
+                    @draft-approve=${(e: CustomEvent<DraftApproveEventDetail>) =>
+                      void this.decideDraft(e.detail.draft, 'approve', e.detail.editedContent)}
+                    @draft-discard=${() => {
+                      this.confirmDiscard = true;
+                    }}
+                  ></escurel-draft-review>
+                </div>
+                ${this.confirmDiscard
+                  ? html`<div class="confirm-wrap">
+                      ${confirmRow(
                         {
                           message: 'Discard this draft?',
                           detail: 'The proposed change is dropped. The current page stays as it is.',
@@ -2087,13 +1787,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                           this.confirmDiscard = false;
                         },
                         { busy: this.deciding && this.decidingAction === 'discard', busyLabel: 'Discarding…' },
-                      )
-                    : nothing}
-                </section>
-                ${this.diffError
-                  ? html`<div class="banner error" role="alert">
-                      Could not load the list of changes: ${this.diffError} Read the full Markdown
-                      below before you decide.
+                      )}
                     </div>`
                   : nothing}
                 ${showTruncatedWarning
@@ -2101,89 +1795,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       Preview shortened. The full proposed text is below.
                     </div>`
                   : nothing}
-                <div class="draft-structured-diff">
-                  ${brief.baseMoved
-                    ? html`<div class="diff-badge warn">Target changed since draft — promotion may need a merge.</div>`
-                    : nothing}
-                  ${brief.keyFields.length
-                    ? html`
-                        <div class="section-heading">
-                          <span>${brief.isNewPage ? 'Key fields' : 'Changed fields'}</span>
-                        </div>
-                        <div class="draft-fields-grid">
-                          ${brief.keyFields.map(
-                            (f) => html`
-                              <div class=${`draft-field-card ${f.kind}`}>
-                                <span class="draft-field-label" title=${f.key}>${f.label}</span>
-                                <span class="draft-field-value">
-                                  ${f.kind === 'changed'
-                                    ? html`<span class="draft-field-from">${this.renderDraftFieldValue(f.key, f.fromText)}</span><span class="draft-field-to">→ ${this.renderDraftFieldValue(f.key, f.toText)}</span>`
-                                    : f.kind === 'removed'
-                                      ? html`<span class="draft-field-from">${this.renderDraftFieldValue(f.key, f.fromText)}</span>`
-                                      : f.kind === 'added'
-                                        ? html`<span class="draft-field-to">+ ${this.renderDraftFieldValue(f.key, f.toText)}</span>`
-                                        : html`${this.renderDraftFieldValue(f.key, f.toText)}`}
-                                </span>
-                              </div>
-                            `,
-                          )}
-                        </div>
-                      `
-                    : nothing}
-                  ${(!brief.isNewPage && brief.blockChanges.length) || hasBodyPreview
-                    ? html`
-                        ${!brief.isNewPage && brief.blockChanges.length && hasBodyPreview
-                          ? html`<div class="draft-tabs" role="tablist" aria-label="Draft content view">
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected=${activeTab === 'changes' ? 'true' : 'false'}
-                                class=${`draft-tab-btn${activeTab === 'changes' ? ' active' : ''}`}
-                                @click=${() => {
-                                  this.draftTab = 'changes';
-                                }}
-                              >
-                                Changes (${brief.blockChanges.length})
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected=${activeTab === 'preview' ? 'true' : 'false'}
-                                class=${`draft-tab-btn${activeTab === 'preview' ? ' active' : ''}`}
-                                @click=${() => {
-                                  this.draftTab = 'preview';
-                                }}
-                              >
-                                Rendered preview
-                              </button>
-                            </div>`
-                          : nothing}
-                        ${activeTab === 'changes' && !brief.isNewPage && brief.blockChanges.length
-                          ? html`
-                              ${brief.blockChanges.map(
-                                (blk) => html`
-                                  <div class="diff-block-card">
-                                    <div class="diff-block-head">
-                                      <span class=${`diff-kind-pill ${blk.kind}`}>${blk.kindLabel}</span>
-                                      <span>${blk.anchor}</span>
-                                    </div>
-                                    <div class="diff-block-body">${blk.preview}</div>
-                                  </div>
-                                `,
-                              )}
-                            `
-                          : hasBodyPreview
-                            ? html`<div
-                                class="draft-preview-card md"
-                                @escurel-wikilink=${(e: CustomEvent<string>) =>
-                                  void this.openWikilink(e.detail)}
-                              >
-                                ${renderMarkdown(brief.renderedBody)}
-                              </div>`
-                            : nothing}
-                      `
-                    : nothing}
-                </div>
                 <div class="draft-diff">
                   <details
                     class="raw-draft-details"
