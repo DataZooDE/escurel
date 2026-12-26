@@ -50,6 +50,7 @@ object ShareIntentHandler {
       val mime: String,
       val title: String?,
     ) : PendingDispatch()
+    data class ShareError(val message: String) : PendingDispatch()
   }
 
   fun attachWebView(webView: WebView) {
@@ -124,36 +125,59 @@ object ShareIntentHandler {
     val resolver = context.contentResolver
     // Open stream immediately on arrival before temporary URI read grants expire.
     val openedStream: InputStream = try {
-      resolver.openInputStream(uri) ?: return
+      resolver.openInputStream(uri) ?: run {
+        emitShareError("Could not open shared file.")
+        return
+      }
     } catch (_: Exception) {
+      emitShareError("Could not open shared file.")
       return
     }
-    val rawName = queryDisplayName(resolver, uri) ?: uri.lastPathSegment
-    val safeFilename = sanitizeFilename(rawName)
-    val mime = (resolver.getType(uri) ?: intentMime ?: "application/octet-stream")
-      .trim()
-      .ifEmpty { "application/octet-stream" }
+    val (safeFilename, mime) = try {
+      val rawName = queryDisplayName(resolver, uri) ?: uri.lastPathSegment
+      val resolvedMime = (try {
+        resolver.getType(uri)
+      } catch (_: Exception) {
+        null
+      } ?: intentMime ?: "application/octet-stream")
+        .trim()
+        .ifEmpty { "application/octet-stream" }
+      Pair(sanitizeFilename(rawName), resolvedMime)
+    } catch (_: Exception) {
+      openedStream.closeQuietly()
+      emitShareError("Could not read shared file metadata.")
+      return
+    }
 
-    copyExecutor.execute {
-      val staged = stageStreamBounded(context.filesDir, openedStream)
-      if (staged != null) {
-        enqueueDispatch(
-          PendingDispatch.StagedFile(
-            stagingName = staged.first,
-            filename = safeFilename,
-            mime = mime,
-            title = title,
-          ),
-        )
+    try {
+      copyExecutor.execute {
+        val result = stageStreamBounded(context.filesDir, openedStream)
+        val stagingName = result.first
+        val errMessage = result.second
+        if (stagingName != null) {
+          enqueueDispatch(
+            PendingDispatch.StagedFile(
+              stagingName = stagingName,
+              filename = safeFilename,
+              mime = mime,
+              title = title,
+            ),
+          )
+        } else {
+          emitShareError(errMessage ?: "Could not save shared file.")
+        }
       }
+    } catch (_: Exception) {
+      openedStream.closeQuietly()
+      emitShareError("Could not process shared file.")
     }
   }
 
-  private fun stageStreamBounded(filesDir: File, stream: InputStream): Pair<String, Long>? {
+  private fun stageStreamBounded(filesDir: File, stream: InputStream): Pair<String?, String?> {
     val stagingDir = File(filesDir, STAGING_DIR_NAME)
     if (!stagingDir.exists() && !stagingDir.mkdirs()) {
       stream.closeQuietly()
-      return null
+      return Pair(null, "Could not prepare storage for shared file.")
     }
     val stagingName = "${UUID.randomUUID()}.bin"
     val targetFile = File(stagingDir, stagingName)
@@ -168,18 +192,27 @@ object ShareIntentHandler {
             if (read <= 0) break
             totalBytes += read.toLong()
             if (totalBytes > MAX_SHARE_BYTES) {
-              throw IllegalStateException("shared file exceeds 50 MiB limit")
+              throw SizeLimitExceededException()
             }
             output.write(buffer, 0, read)
           }
           output.fd.sync()
         }
       }
-      Pair(stagingName, totalBytes)
+      Pair(stagingName, null)
+    } catch (_: SizeLimitExceededException) {
+      targetFile.delete()
+      Pair(null, "Shared file exceeds the 50 MiB limit.")
     } catch (_: Exception) {
       targetFile.delete()
-      null
+      Pair(null, "Could not read shared file.")
     }
+  }
+
+  private class SizeLimitExceededException : Exception()
+
+  private fun emitShareError(safeMessage: String) {
+    enqueueDispatch(PendingDispatch.ShareError(safeMessage))
   }
 
   private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
@@ -258,12 +291,18 @@ object ShareIntentHandler {
 
       is PendingDispatch.StagedFile -> {
         val args = JSONObject().apply {
-          put("staging_name", item.stagingName)
+          put("stagingName", item.stagingName)
           put("filename", item.filename)
           put("mime", item.mime)
           if (!item.title.isNullOrBlank()) put("title", item.title)
         }.toString()
-        "(function(){try{var c=window.__TAURI__&&window.__TAURI__.core;if(!c)return;c.invoke('outbox_enqueue_staged_file_cmd',$args).then(function(){return c.invoke('outbox_flush_cmd');}).catch(function(){});}catch(_){}})();"
+        val fallbackMsg = JSONObject.quote("Could not save shared file to outbox.")
+        "(function(){try{var reportErr=function(m){try{if(typeof window.__ESCUREL_SHARE_ERROR__==='function'){window.__ESCUREL_SHARE_ERROR__(m);}window.dispatchEvent(new CustomEvent('escurel://share-error',{detail:{message:m}}));}catch(_){}};var c=window.__TAURI__&&window.__TAURI__.core;if(!c){reportErr($fallbackMsg);return;}c.invoke('outbox_enqueue_staged_file_cmd',$args).then(function(){return c.invoke('outbox_flush_cmd');}).catch(function(e){var msg=(e&&typeof e==='object'&&e.message)?String(e.message):$fallbackMsg;reportErr(msg);});}catch(_){}})();"
+      }
+
+      is PendingDispatch.ShareError -> {
+        val encoded = JSONObject.quote(item.message)
+        "(function(){try{if(typeof window.__ESCUREL_SHARE_ERROR__==='function'){window.__ESCUREL_SHARE_ERROR__($encoded);}window.dispatchEvent(new CustomEvent('escurel://share-error',{detail:{message:$encoded}}));}catch(_){}})();"
       }
     }
     webView.evaluateJavascript(js, null)
