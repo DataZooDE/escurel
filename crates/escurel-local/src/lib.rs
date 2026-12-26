@@ -13,7 +13,8 @@ pub mod token;
 
 pub use companion_token::{
     COMPANION_TOKENS_FILE, CompanionTokenError, CompanionTokenRecord, CompanionTokenStore,
-    CompanionTokenSummary, CompanionTokenVerifier, default_companion_tokens_path,
+    CompanionTokenSummary, CompanionTokenVerifier, companion_token_store_path,
+    default_companion_tokens_path,
 };
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,

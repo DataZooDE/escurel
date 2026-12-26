@@ -11,7 +11,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use escurel_local::{
-    CompanionTokenStore, LocalConfig, LockState, default_companion_tokens_path, inspect_lock,
+    CompanionTokenStore, LocalConfig, LockState, companion_token_store_path, inspect_lock,
+    process_non_empty_env,
 };
 use serde_json::{Value, json};
 
@@ -82,7 +83,13 @@ pub fn cmd_mobile(
         .filter(|p| p.exists())
         .and_then(|p| local::load_config(p).ok());
     let data_dir = local::resolve_data_dir(cfg.as_ref())?;
-    let store = CompanionTokenStore::new(default_companion_tokens_path(&data_dir));
+    let local_token_file = process_non_empty_env("ESCUREL_LOCAL_TOKEN_FILE")
+        .or_else(|| cfg.as_ref().and_then(|c| c.auth.local_token_file.clone()))
+        .map(|p| local::expand_tilde_path(&p));
+    let store = CompanionTokenStore::new(companion_token_store_path(
+        local_token_file.as_deref(),
+        &data_dir,
+    ));
     let local_port = resolve_local_port(cfg.as_ref(), &data_dir);
     let tailscale = detect_tailscale(local_port);
 
@@ -298,7 +305,7 @@ pub(crate) fn pair_with_store(
         &record.id,
     );
     let qr_code = qr::QrCode::encode(pair_uri.as_bytes()).context("generate pairing QR code")?;
-    let qr_svg = qr_code.to_svg(2, 4);
+    let qr_svg = qr_code.to_svg(4, 4);
     let qr_ascii = qr_code.to_ascii(2);
 
     let value = json!({
@@ -1190,7 +1197,7 @@ mod qr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use escurel_local::create_dir_0700;
+    use escurel_local::{create_dir_0700, default_companion_tokens_path};
 
     #[test]
     fn url_validation_enforces_https_for_remote_and_allows_loopback_http() {
@@ -1270,6 +1277,14 @@ mod tests {
         let qr_svg = paired["qr_svg"].as_str().unwrap();
         assert!(qr_svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(qr_svg.ends_with("</svg>"));
+        // ISO/IEC 18004 recommends a 4-module quiet zone around the matrix.
+        let expected_viewbox_side = qr::QrCode::encode(pair_uri.as_bytes()).unwrap().size() + 8;
+        assert!(
+            qr_svg.contains(&format!(
+                r#"viewBox="0 0 {expected_viewbox_side} {expected_viewbox_side}""#
+            )),
+            "expected 4-module quiet zone viewBox {expected_viewbox_side}, got {qr_svg}"
+        );
         assert!(qr_ascii.contains('█') && qr_ascii.contains('▀'));
 
         // status omits tokens and hashes completely.

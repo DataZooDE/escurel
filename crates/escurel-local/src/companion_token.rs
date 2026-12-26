@@ -28,6 +28,18 @@ pub fn default_companion_tokens_path(data_dir: &Path) -> PathBuf {
     data_dir.join(COMPANION_TOKENS_FILE)
 }
 
+/// Resolve the shared `companion-tokens.json` path consistently across
+/// `escurel-server` and `escurel-cli`: uses the parent directory of
+/// `local_token_file` when provided with a non-empty parent, else `data_dir`.
+#[must_use]
+pub fn companion_token_store_path(local_token_file: Option<&Path>, data_dir: &Path) -> PathBuf {
+    let parent_dir = local_token_file
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(data_dir);
+    default_companion_tokens_path(parent_dir)
+}
+
 /// Errors returned while loading, issuing, listing, or revoking companion tokens.
 #[derive(Debug, Error)]
 pub enum CompanionTokenError {
@@ -543,5 +555,24 @@ mod tests {
             CompanionTokenError::Permission(TokenError::Symlink { .. })
         ));
         assert!(verifier.verify(&plain).is_none());
+    }
+
+    #[test]
+    fn companion_token_store_path_prefers_local_token_file_parent() {
+        let data_dir = Path::new("/tmp/escurel-data");
+        let custom_tok = Path::new("/etc/escurel/custom/token");
+        assert_eq!(
+            companion_token_store_path(Some(custom_tok), data_dir),
+            PathBuf::from("/etc/escurel/custom/companion-tokens.json")
+        );
+        assert_eq!(
+            companion_token_store_path(None, data_dir),
+            PathBuf::from("/tmp/escurel-data/companion-tokens.json")
+        );
+        // Bare filename with no parent falls back to data_dir.
+        assert_eq!(
+            companion_token_store_path(Some(Path::new("token")), data_dir),
+            PathBuf::from("/tmp/escurel-data/companion-tokens.json")
+        );
     }
 }
