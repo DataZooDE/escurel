@@ -385,8 +385,8 @@ sync = {{ kind = "local_folder", path = "{sync_t}" }}
             .as_array()
             .expect("profile tools array");
         assert!(
-            !profile_tools.is_empty() && profile_tools.len() <= 10,
-            "expected <= 10 tools under ?profile=personal, got {}",
+            !profile_tools.is_empty() && profile_tools.len() <= 18,
+            "expected <= 18 tools under ?profile=personal, got {}",
             profile_tools.len()
         );
 

@@ -61,6 +61,9 @@ const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
     ("update_page", "ui://escurel/review.html"),
     ("get_draft", "ui://escurel/review.html"),
     ("list_drafts", "ui://escurel/review.html"),
+    ("diff_draft", "ui://escurel/review.html"),
+    ("promote_draft", "ui://escurel/review.html"),
+    ("discard_draft", "ui://escurel/review.html"),
     ("list_runtimes", "ui://escurel/inspector.html"),
     ("validate_bindings", "ui://escurel/inspector.html"),
     ("validate_endpoints", "ui://escurel/inspector.html"),
@@ -73,6 +76,13 @@ const EXPECTED_TOOL_UI_URIS: &[(&str, &str)] = &[
     ("list_inbox", "ui://escurel/inbox.html"),
     ("capture_event", "ui://escurel/inbox.html"),
     ("assign_event", "ui://escurel/inbox.html"),
+    ("dismiss_event", "ui://escurel/inbox.html"),
+    ("ingest_upload", "ui://escurel/inbox.html"),
+];
+
+const EXPECTED_LIVE_RESOURCES: &[(&str, &str)] = &[
+    ("escurel://inbox/pending", "Escurel Pending Inbox"),
+    ("escurel://inbox/drafts", "Escurel Pending Drafts"),
 ];
 
 async fn post_mcp_raw(url: &str, token: Option<&str>, body: Value) -> (reqwest::StatusCode, Value) {
@@ -140,7 +150,7 @@ async fn initialize_advertises_resources_and_ui_extension() {
     let caps = &init["result"]["capabilities"];
     assert_eq!(
         caps["resources"],
-        json!({ "subscribe": false, "listChanged": false }),
+        json!({ "subscribe": true, "listChanged": false }),
         "initialize must advertise resources capability: {init}"
     );
     assert_eq!(
@@ -172,9 +182,10 @@ async fn resources_list_and_read_return_self_contained_mcp_app_bundles() {
         .expect("result.resources array");
     assert_eq!(
         resources.len(),
+        EXPECTED_RESOURCES.len() + EXPECTED_LIVE_RESOURCES.len(),
+        "expected {} UI resources + {} live inbox resources: {list}",
         EXPECTED_RESOURCES.len(),
-        "expected exactly {} UI resources: {list}",
-        EXPECTED_RESOURCES.len()
+        EXPECTED_LIVE_RESOURCES.len()
     );
 
     for (uri, name, element) in EXPECTED_RESOURCES {
@@ -237,6 +248,14 @@ async fn resources_list_and_read_return_self_contained_mcp_app_bundles() {
                 "{uri} HTML must contain `escurel-run-detail`"
             );
         }
+    }
+
+    // Live JSON resources appear after the 7 ui:// apps.
+    for (idx, (uri, name)) in EXPECTED_LIVE_RESOURCES.iter().enumerate() {
+        let entry = &resources[EXPECTED_RESOURCES.len() + idx];
+        assert_eq!(entry["uri"], *uri);
+        assert_eq!(entry["name"], *name);
+        assert_eq!(entry["mimeType"], "application/json");
     }
 
     // Unknown URI -> -32002 (Resource not found)
@@ -326,7 +345,7 @@ async fn tools_list_attaches_ui_resource_uris_and_keeps_personal_under_8kb() {
         );
     }
 
-    // Personal profile via query string must preserve _meta.ui AND stay < 8192 bytes.
+    // Personal profile via query string must preserve _meta.ui AND stay < 16384 bytes.
     let personal_q = post_mcp(
         &format!("{}?profile=personal", p.mcp_url()),
         None,
@@ -335,8 +354,8 @@ async fn tools_list_attaches_ui_resource_uris_and_keeps_personal_under_8kb() {
     .await;
     let personal_q_bytes = serde_json::to_vec(&personal_q).unwrap().len();
     assert!(
-        personal_q_bytes < 8192,
-        "HTTP ?profile=personal tools/list must stay < 8192 bytes, got {personal_q_bytes}"
+        personal_q_bytes < 16_384,
+        "HTTP ?profile=personal tools/list must stay < 16384 bytes, got {personal_q_bytes}"
     );
     let p_tools = personal_q["result"]["tools"].as_array().unwrap();
     for (name, expected_uri) in [
@@ -359,7 +378,7 @@ async fn tools_list_attaches_ui_resource_uris_and_keeps_personal_under_8kb() {
 
     p.shutdown().await;
 
-    // Server-configured Personal profile without ?profile=personal must also stay < 8192 bytes.
+    // Server-configured Personal profile without ?profile=personal must also stay < 16384 bytes.
     let p_cfg = EscurelProcess::spawn(Opts {
         auth: AuthMode::Disabled,
         config_overrides: ConfigOverrides {
@@ -377,8 +396,8 @@ async fn tools_list_attaches_ui_resource_uris_and_keeps_personal_under_8kb() {
     .await;
     let personal_default_bytes = serde_json::to_vec(&personal_default).unwrap().len();
     assert!(
-        personal_default_bytes < 8192,
-        "server Personal profile tools/list must stay < 8192 bytes, got {personal_default_bytes}"
+        personal_default_bytes < 16_384,
+        "server Personal profile tools/list must stay < 16384 bytes, got {personal_default_bytes}"
     );
     p_cfg.shutdown().await;
 }
@@ -545,7 +564,7 @@ sync = {{ kind = "local_folder", path = "{sync_p}" }}
         .await;
         assert_eq!(
             list["result"]["resources"].as_array().unwrap().len(),
-            EXPECTED_RESOURCES.len(),
+            EXPECTED_RESOURCES.len() + EXPECTED_LIVE_RESOURCES.len(),
             "resources/list on {url}: {list}"
         );
 

@@ -1294,7 +1294,9 @@ pub(crate) async fn serve_local(
         .route("/sync/trigger", post(default_sync_trigger))
         .route(
             "/mcp",
-            post(default_mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
+            post(default_mcp)
+                .get(default_mcp_sse)
+                .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/ingest", post(default_ingest))
         .route(
@@ -1309,7 +1311,9 @@ pub(crate) async fn serve_local(
         .route("/w/{workspace}/sync/trigger", post(workspace_sync_trigger))
         .route(
             "/w/{workspace}/mcp",
-            post(workspace_mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
+            post(workspace_mcp)
+                .get(workspace_mcp_sse)
+                .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/w/{workspace}/ingest", post(workspace_ingest))
         .route(
@@ -1754,6 +1758,27 @@ async fn workspace_mcp(
 ) -> axum::response::Response {
     match local.workspaces.get(&workspace) {
         Some(st) => crate::mcp::mcp(State(st.clone()), raw_query, headers, body).await,
+        None => workspace_not_found(&workspace),
+    }
+}
+
+async fn default_mcp_sse(
+    State(local): State<LocalRouterState>,
+    raw_query: RawQuery,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ws = local.default_workspace.clone();
+    workspace_mcp_sse(State(local), AxumPath(ws), raw_query, headers).await
+}
+
+async fn workspace_mcp_sse(
+    State(local): State<LocalRouterState>,
+    AxumPath(workspace): AxumPath<String>,
+    raw_query: RawQuery,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    match local.workspaces.get(&workspace) {
+        Some(st) => crate::mcp::mcp_sse(State(st.clone()), raw_query, headers).await,
         None => workspace_not_found(&workspace),
     }
 }

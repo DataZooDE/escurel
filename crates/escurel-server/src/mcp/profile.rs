@@ -11,7 +11,8 @@ pub use escurel_types::ToolProfile;
 
 use super::schema;
 
-/// The 10 core tools exposed under [`ToolProfile::Personal`].
+/// The 18 core tools exposed under [`ToolProfile::Personal`]:
+/// KB CRUD/search/graph + inbox triage + draft review.
 pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
     "list_skills",
     "list_instances",
@@ -23,30 +24,30 @@ pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
     "delete_page",
     "ingest_upload",
     "provenance_ancestry",
-];
-
-/// Additional 11 tools exposed under [`ToolProfile::Knowledge`] (21 total):
-/// validation, events, inbox triage, blobs, stored queries, and draft review.
-pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
-    "fetch_blob",
-    "validate",
     "capture_event",
-    "list_events",
     "list_inbox",
     "assign_event",
     "dismiss_event",
-    "query_instance",
     "list_drafts",
     "diff_draft",
     "promote_draft",
     "discard_draft",
 ];
 
+/// Additional 4 tools exposed under [`ToolProfile::Knowledge`] (22 total):
+/// blobs, validation, event history, and stored queries.
+pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
+    "fetch_blob",
+    "validate",
+    "list_events",
+    "query_instance",
+];
+
 /// Cloud, multi-tenant, OIDC-bridge, owned remote-store-mirror, and
 /// operator-only admin tools hidden and refused when `ServerMode::Local`
 /// (`ESCUREL_MODE=local`, Solo Local Mode) is active.
 ///
-/// Solo Local Mode keeps all 10 [`PERSONAL_PROFILE_TOOLS`], all 12
+/// Solo Local Mode keeps all 18 [`PERSONAL_PROFILE_TOOLS`], all 4
 /// [`KNOWLEDGE_EXTRA_TOOLS`], drafts/changesets/branches, Solo runner and
 /// workbench tools (`mint_run_token`, `claim_event`, `renew_claim`,
 /// `report_runner_status`, `report_progress`, `put_run_transcript`,
@@ -145,18 +146,30 @@ fn personal_description(name: &str) -> Option<&'static str> {
         }
         "delete_page" => "Archive (soft-delete) a markdown page.",
         "ingest_upload" => {
-            "Upload base64 file bytes (PDF, DOCX, PPTX, XLSX, MD, TXT) to extract and index a document page."
+            "Ingest text content, base64 bytes, or a local file URI into a document page (or park in inbox)."
         }
         "provenance_ancestry" => {
             "Trace multi-hop provenance links up/down from a page or check reachability to `to_page`."
         }
+        "capture_event" => {
+            "Append an event to the inbox queue (label_skill routes it; idempotent on event_id)."
+        }
+        "list_inbox" => {
+            "List unprocessed inbox events with optional since/label/source/FIFO filters, drafts, and summary."
+        }
+        "assign_event" => "Assign an inbox event to an instance page and mark it processed (CAS).",
+        "dismiss_event" => "Dismiss a single non-system inbox event without assigning it.",
+        "list_drafts" => "List pending drafts awaiting review, newest first, with optional since filter.",
+        "diff_draft" => "Show frontmatter and block changes a draft would apply, plus base_moved.",
+        "promote_draft" => "Approve and land a draft via update_page (supports approve-with-edit content).",
+        "discard_draft" => "Refuse a draft without modifying the target page (optional reason).",
         _ => return None,
     })
 }
 
 /// Concise call-critical parameter descriptions preserved under [`ToolProfile::Personal`]
 /// so LLMs retain path formats, CAS semantics, cursor contracts, and idempotency keys
-/// while keeping the 10-tool discovery payload strictly under 8 KB.
+/// while keeping the 18-tool discovery payload strictly under 16 KB.
 fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
     Some(match (tool, param) {
         ("list_instances", "skill_id") => "Skill id from list_skills.",
@@ -167,9 +180,32 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
         ("expand", "full") => "Return all chunks of a document instance.",
         ("neighbours", "direction") => "Link direction: in, out, or both.",
         ("update_page", "base_sha256") => "CAS sha256 from expand; \"\" to create.",
-        ("ingest_upload", "content_type") => "MIME type (e.g. application/pdf, text/markdown).",
+        ("ingest_upload", "content") => "Inline UTF-8/Markdown text (one of content, bytes_b64, or source_uri).",
         ("ingest_upload", "bytes_b64") => "Base64-encoded file bytes.",
+        ("ingest_upload", "source_uri") => "Local file path or file:// URI (allowlisted).",
+        ("ingest_upload", "filename") => "Original filename for extension/title hint.",
+        ("ingest_upload", "content_type") => "MIME type (e.g. application/pdf, text/markdown).",
+        ("ingest_upload", "park_in_inbox") => "Park as inbox event instead of immediate page write.",
         ("ingest_upload", "event_id") => "Stable idempotency key for retries.",
+        ("capture_event", "event_id") => "Non-empty idempotency key; omit for ULID.",
+        ("capture_event", "label_skill") => "Skill id to route this event.",
+        ("capture_event", "at") => "RFC 3339 event timestamp.",
+        ("capture_event", "source") => "Origin source (e.g. gmail, desktop).",
+        ("list_inbox", "cursor") => "Resume cursor from previous next_cursor.",
+        ("list_inbox", "since") => "RFC 3339 lower bound (pass previous checked_at).",
+        ("list_inbox", "label_skill") => "Filter by exact label_skill.",
+        ("list_inbox", "source") => "Filter by exact source.",
+        ("list_inbox", "oldest_first") => "Drain FIFO (ascending order).",
+        ("list_inbox", "include_drafts") => "Include open drafts and summary.",
+        ("list_inbox", "include_summary") => "Include pending count summary.",
+        ("assign_event", "event_id") => "Inbox event id to assign.",
+        ("assign_event", "instance_page_id") => "Target instance page path.",
+        ("dismiss_event", "event_id") => "Inbox event id to dismiss.",
+        ("list_drafts", "cursor") => "Resume cursor from previous next_cursor.",
+        ("list_drafts", "since") => "RFC 3339 lower bound on created_at.",
+        ("diff_draft" | "promote_draft" | "discard_draft", "draft_id") => "Pending draft id.",
+        ("promote_draft", "content") => "Optional corrected bytes to land instead.",
+        ("discard_draft", "reason") => "Why the draft was rejected.",
         (
             "expand" | "neighbours" | "update_page" | "delete_page" | "provenance_ancestry",
             "page_id",
@@ -179,7 +215,7 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
 }
 
 /// Trim verbose enterprise prose from `personal`-profile entries while retaining
-/// call-critical parameter contracts so the 10-tool payload stays strictly < 8 KB.
+/// call-critical parameter contracts so the 18-tool payload stays strictly < 16 KB.
 fn compact_personal_entry(mut entry: Value) -> Value {
     let Some(name) = entry["name"].as_str().map(str::to_owned) else {
         return entry;
@@ -270,17 +306,19 @@ mod tests {
     }
 
     #[test]
-    fn profile_subsets_ratchet_strictly_and_personal_fits_under_8kb() {
+    fn profile_subsets_ratchet_strictly_and_personal_fits_under_16kb() {
         let personal = names_for(ToolProfile::Personal);
         let knowledge = names_for(ToolProfile::Knowledge);
         let agent = names_for(ToolProfile::Agent);
         let full = names_for(ToolProfile::Full);
 
         assert_eq!(personal.len(), PERSONAL_PROFILE_TOOLS.len());
+        assert_eq!(personal.len(), 18);
         assert_eq!(
             knowledge.len(),
             PERSONAL_PROFILE_TOOLS.len() + KNOWLEDGE_EXTRA_TOOLS.len()
         );
+        assert_eq!(knowledge.len(), 22);
         assert!(personal.is_subset(&knowledge));
         assert!(knowledge.is_subset(&agent));
         assert!(agent.is_subset(&full));
@@ -289,8 +327,8 @@ mod tests {
         let payload = tools_list_payload_for(None, None, ToolProfile::Personal);
         let bytes = serde_json::to_vec(&payload).unwrap().len();
         assert!(
-            bytes < 8192,
-            "personal tools/list payload must stay < 8192 bytes, got {bytes}"
+            bytes < 16_384,
+            "personal tools/list payload must stay < 16384 bytes, got {bytes}"
         );
     }
 
@@ -348,14 +386,14 @@ mod tests {
         assert!(local_agent.len() < agent.len());
         assert_eq!(local_knowledge, knowledge);
         assert_eq!(local_personal, personal);
-        assert_eq!(local_personal.len(), 10);
+        assert_eq!(local_personal.len(), 18);
 
         let local_personal_payload =
             tools_list_payload_for_mode(None, None, ToolProfile::Personal, true);
         let bytes = serde_json::to_vec(&local_personal_payload).unwrap().len();
         assert!(
-            bytes < 8192,
-            "local personal tools/list payload must stay < 8192 bytes, got {bytes}"
+            bytes < 16_384,
+            "local personal tools/list payload must stay < 16384 bytes, got {bytes}"
         );
     }
 }

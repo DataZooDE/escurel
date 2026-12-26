@@ -107,6 +107,9 @@ pub(super) struct ListDraftsArgs {
     limit: Option<usize>,
     #[serde(default)]
     cursor: Option<String>,
+    /// Optional RFC 3339 lower bound (`created_at >= since`, UTC).
+    #[serde(default)]
+    since: Option<String>,
 }
 
 /// One page of an already-ACL-filtered list that is ordered NEWEST FIRST by `key` (a string that
@@ -323,7 +326,7 @@ pub(super) async fn may_see(
         .map_err(|e| JsonRpcError::internal(format!("draft acl: {e}")))
 }
 
-fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
+pub(super) fn draft_to_json(d: &escurel_index::drafts::DraftInfo) -> Value {
     let mut out = draft_json_fields(d);
     if d.is_store_proposal() {
         // The reviewer is told before deciding: rejecting is not a local
@@ -1065,6 +1068,42 @@ pub(super) async fn open_draft_count(indexer: &Indexer, caller: &AclCaller<'_>) 
     count
 }
 
+/// Collect open drafts visible to `caller`, optionally filtered to
+/// `created_at >= since` (RFC 3339, UTC). Shared by `list_drafts`,
+/// `list_inbox(include_drafts: true)`, and `escurel://inbox/{pending,drafts}`.
+pub(super) async fn collect_pending_drafts_for_caller(
+    indexer: &Indexer,
+    caller: &AclCaller<'_>,
+    since: Option<&str>,
+) -> Result<Vec<DraftInfo>, JsonRpcError> {
+    let since_ts = match since {
+        Some(raw) => Some(
+            escurel_index::parse_rfc3339_utc(raw, "since")
+                .map_err(JsonRpcError::invalid_params)?,
+        ),
+        None => None,
+    };
+    let drafts = indexer
+        .list_drafts(None)
+        .await
+        .map_err(|e| JsonRpcError::internal(format!("list_drafts: {e}")))?;
+    let mut visible = Vec::new();
+    for d in drafts {
+        if let Some(bound) = since_ts {
+            let Ok(created) = chrono::DateTime::parse_from_rfc3339(&d.created_at) else {
+                continue;
+            };
+            if created.with_timezone(&chrono::Utc) < bound {
+                continue;
+            }
+        }
+        if may_see(indexer, caller, &d).await? {
+            visible.push(d);
+        }
+    }
+    Ok(visible)
+}
+
 /// Everything still waiting, newest first.
 pub(super) async fn tool_list_drafts(
     indexer: &Indexer,
@@ -1072,18 +1111,10 @@ pub(super) async fn tool_list_drafts(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: ListDraftsArgs = parse_args(args, "list_drafts")?;
-    // Fetch every open draft, filter by what the caller may see, THEN page: a limit applied before the
-    // ACL filter made a page shorter than asked for no reason a caller could see.
-    let drafts = indexer
-        .list_drafts(None)
-        .await
-        .map_err(|e| JsonRpcError::internal(format!("list_drafts: {e}")))?;
-    let mut visible = Vec::new();
-    for d in drafts {
-        if may_see(indexer, &caller, &d).await? {
-            visible.push(d);
-        }
-    }
+    let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Fetch every open draft, filter by `since` + what the caller may see, THEN page: a limit
+    // applied before the ACL filter made a page shorter than asked for no reason a caller could see.
+    let visible = collect_pending_drafts_for_caller(indexer, &caller, a.since.as_deref()).await?;
     let (page, next) = page_newest_first(
         &format!("drafts:{}", indexer.tenant()),
         visible,
@@ -1091,7 +1122,10 @@ pub(super) async fn tool_list_drafts(
         a.limit,
         a.cursor.as_deref(),
     )?;
-    let mut out = json!({ "drafts": page.iter().map(draft_to_json).collect::<Vec<_>>() });
+    let mut out = json!({
+        "drafts": page.iter().map(draft_to_json).collect::<Vec<_>>(),
+        "checked_at": checked_at,
+    });
     if let Some(c) = next {
         out["next_cursor"] = json!(c);
     }

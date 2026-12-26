@@ -165,15 +165,19 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             Execution::Orchestration,
             Scope::Agent,
             Touches::INDEX,
-            "Deposit base64 file bytes in the tenant inbox and materialise them as a document-backed instance. Use event_id to make retries idempotent; the original bytes remain available through fetch_blob. A refusal is returned as ok:false with an issue carrying the HTTP status.",
+            "Ingest inline text, base64 file bytes, or an allowlisted local file URI into the tenant inbox and materialise a document-backed instance (or park in the inbox). Use event_id to make retries idempotent; the original bytes remain available through fetch_blob. A refusal is returned as ok:false with an issue carrying the HTTP status.",
             json!({
                 "type": "object",
-                "required": ["content_type", "bytes_b64"],
+                "required": [],
                 "properties": {
-                    "content_type": { "type": "string", "description": "MIME type of the original file." },
+                    "content": { "type": "string", "description": "Inline UTF-8/Markdown text content (provide exactly one of content, bytes_b64, or source_uri)." },
                     "bytes_b64": { "type": "string", "description": "Base64-encoded original file bytes." },
+                    "source_uri": { "type": "string", "description": "Local file path or file:// URI inside an allowlisted directory." },
+                    "filename": { "type": "string", "description": "Original filename for extension detection and default title." },
+                    "content_type": { "type": "string", "description": "MIME type of the original file." },
                     "title": { "type": "string" },
                     "skill": { "type": "string", "description": "Document skill to receive the file; it must accept content_type." },
+                    "park_in_inbox": { "type": "boolean", "description": "Park as an inbox event instead of immediately writing a document page." },
                     "event_id": { "type": "string", "description": "Stable non-empty idempotency key for retries." }
                 }
             }),
@@ -374,7 +378,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." }
+                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." },
+                    "since": { "type": "string", "description": "Optional RFC 3339 lower bound on created_at (UTC)." }
                 }
             }),
         ),
@@ -450,7 +455,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." }
+                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." },
+                    "since": { "type": "string", "description": "Optional RFC 3339 lower bound on created_at (UTC)." }
                 }
             }),
         ),
@@ -544,7 +550,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
-                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." }
+                    "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." },
+                    "since": { "type": "string", "description": "Optional RFC 3339 lower bound on created_at (UTC)." }
                 }
             }),
         ),
@@ -1219,7 +1226,13 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000 },
                     "cursor": { "type": "string", "description": "Opaque resume cursor from a previous page's next_cursor." },
                     "include_diagnostics": { "type": "boolean", "description": "Read-only admission evidence for this page (caps the page at 100 events). Default false." },
-                    "include_system": { "type": "boolean", "description": "Also list `kind: system` rows. Default false." }
+                    "include_system": { "type": "boolean", "description": "Also list `kind: system` rows. Default false." },
+                    "since": { "type": "string", "description": "Optional RFC 3339 lower bound on at_ts (UTC). Pass previous checked_at to poll incrementally." },
+                    "label_skill": { "type": "string", "description": "Optional exact label_skill filter." },
+                    "source": { "type": "string", "description": "Optional exact source filter." },
+                    "oldest_first": { "type": "boolean", "description": "Return events oldest first for FIFO draining. Default false." },
+                    "include_drafts": { "type": "boolean", "description": "Include ACL-filtered open drafts (`drafts`) and `summary`. Default false." },
+                    "include_summary": { "type": "boolean", "description": "Include `summary: { inbox_count, draft_count, total_pending, checked_at }`. Default false." }
                 }
             }),
         ),
@@ -2847,7 +2860,11 @@ fn output_schema_for(name: &str) -> Option<Value> {
             "instances": { "type": "array" },
             "next_cursor": { "type": ["string", "null"], "description": "string = more rows (pass back as cursor); null = done" }
         })),
-        "list_drafts" => obj(json!({ "drafts": { "type": "array" } })),
+        "list_drafts" => obj(json!({
+            "drafts": { "type": "array" },
+            "checked_at": { "type": "string", "description": "RFC 3339 UTC timestamp captured before querying." },
+            "next_cursor": { "type": "string", "description": "Opaque resume cursor when more drafts follow." }
+        })),
         "create_branch" => obj(json!({
             "ok": { "type": "boolean" },
             "branch": { "type": "object", "description": "{name, base_version, author, status, created_at}" },
@@ -2894,6 +2911,9 @@ fn output_schema_for(name: &str) -> Option<Value> {
         "list_inbox" | "list_events" => obj(json!({
             "diagnostics": { "type": "object", "description": "Optional list_inbox admission snapshot: checked_at, complete, events keyed by event id with state and reason" },
             "events": { "type": "array" },
+            "drafts": { "type": "array", "description": "list_inbox(include_drafts: true) only: ACL-filtered open drafts" },
+            "summary": { "type": "object", "description": "list_inbox(include_summary|include_drafts) only: { inbox_count, draft_count, total_pending, checked_at }" },
+            "checked_at": { "type": "string", "description": "list_inbox only: RFC 3339 UTC timestamp captured before querying" },
             "claim": { "type": "object", "description": "list_events{event_id} only: the live claim lease {holder, expires_at}; absent when nobody holds one" },
             "next_cursor": { "type": "string", "description": "where this page ENDED (present iff the page is non-empty): pass it back as `cursor` to continue or to tail; null = done" },
             "has_more": { "type": "boolean", "description": "true iff rows already lie past this page" }
