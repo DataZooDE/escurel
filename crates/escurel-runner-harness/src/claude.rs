@@ -25,6 +25,7 @@
 //! end-to-end test (real `claude` against a real `/mcp`) runs on demand
 //! behind `#[ignore]`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -202,6 +203,7 @@ impl Harness for ClaudeHarness {
         };
 
         let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -209,6 +211,7 @@ impl Harness for ClaudeHarness {
             envs: Vec::new(),
             stdin: Some(&user_message(&task.input)),
             stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             // Stdin stays open while a turn is in flight; claude exits at
             // the EOF sent once the last turn's `result` is out.
             turns: Some(crate::harness::Turns {
@@ -221,7 +224,9 @@ impl Harness for ClaudeHarness {
             cancel: task.cancel.as_ref(),
         })
         .await;
-        let entries = lines.transcribe_and_collect(task, transcript_entries);
+        let mut parser = ClaudeStreamParser::default();
+        let entries = lines.transcribe_and_collect(task, |l| parser.parse_line(l));
+        stderr_lines.transcribe_stderr(task);
 
         let output = match output {
             Ok(out) => out,
@@ -260,90 +265,190 @@ impl Harness for ClaudeHarness {
     }
 }
 
+/// Stateful Claude stream-json parser that correlates `tool_use.id` ->
+/// `tool_use.name` so every `tool_result` (and tool error) carries the name of
+/// the tool it answered.
+#[derive(Default)]
+struct ClaudeStreamParser {
+    tool_names: HashMap<String, String>,
+}
+
+impl ClaudeStreamParser {
+    fn parse_line(&mut self, line: &str) -> Vec<TranscriptEntry> {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        let at = v
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(escurel_runner_core::parse_rfc3339);
+        let content = || {
+            v["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        match v.get("type").and_then(serde_json::Value::as_str) {
+            Some("system") => {
+                let subtype = v["subtype"].as_str().unwrap_or("");
+                if !subtype.is_empty() && subtype != "init" {
+                    let progress = v["description"]
+                        .as_str()
+                        .or_else(|| v["message"].as_str())
+                        .or_else(|| v["status"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(text) = progress {
+                        out.push(
+                            TranscriptEntry::new(TranscriptKind::Message, text).named("progress"),
+                        );
+                    }
+                }
+            }
+            Some("assistant") => {
+                for item in content() {
+                    match item["type"].as_str() {
+                        Some("tool_use") => {
+                            let name = item["name"].as_str().unwrap_or("unknown");
+                            if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
+                                self.tool_names.insert(id.to_owned(), name.to_owned());
+                            }
+                            out.push(TranscriptEntry::tool_call(
+                                name,
+                                item.get("input").cloned().unwrap_or_default(),
+                            ));
+                        }
+                        Some("thinking") => {
+                            let text = item["thinking"]
+                                .as_str()
+                                .or_else(|| item["text"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !text.is_empty() {
+                                out.push(
+                                    TranscriptEntry::new(TranscriptKind::Message, text)
+                                        .named("thinking"),
+                                );
+                            }
+                        }
+                        Some("text") => {
+                            let text = item["text"].as_str().unwrap_or("").trim();
+                            if !text.is_empty() {
+                                out.push(TranscriptEntry::new(TranscriptKind::Message, text));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("user") => {
+                for item in content() {
+                    if item["type"] != "tool_result" {
+                        continue;
+                    }
+                    let kind = if item["is_error"].as_bool() == Some(true) {
+                        TranscriptKind::Error
+                    } else {
+                        TranscriptKind::ToolResult
+                    };
+                    let mut text = result_text(&item["content"]);
+                    if text.trim().is_empty()
+                        && let Some(fallback) = v.get("tool_use_result")
+                    {
+                        text = result_text(fallback);
+                    }
+                    let mut entry = TranscriptEntry::new(kind, text);
+                    let tool_name = item["tool_use_id"]
+                        .as_str()
+                        .and_then(|id| self.tool_names.get(id))
+                        .cloned()
+                        .or_else(|| {
+                            item["name"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                    if let Some(name) = tool_name {
+                        entry = entry.named(name);
+                    }
+                    out.push(entry);
+                }
+            }
+            Some("result") => {
+                let subtype = v["subtype"].as_str().unwrap_or("");
+                if v["is_error"].as_bool() == Some(true) || subtype.starts_with("error") {
+                    let text = v["result"]
+                        .as_str()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or(subtype);
+                    out.push(TranscriptEntry::new(TranscriptKind::Error, text));
+                } else {
+                    let text = v["result"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if subtype.is_empty() {
+                                "claude run completed".to_owned()
+                            } else {
+                                format!("claude run: {subtype}")
+                            }
+                        });
+                    out.push(TranscriptEntry::new(TranscriptKind::Message, text).named("result"));
+                }
+            }
+            _ => {}
+        }
+        if let Some(at) = at {
+            out = out.into_iter().map(|e| e.at(at)).collect();
+        }
+        out
+    }
+}
+
 /// One stream-json output line as transcript entries — the one parser of
 /// the claude stream: the outcome's `tool_calls` counts its `tool_use`s.
 ///
-/// - `assistant`: each `tool_use` is a tool call (name, input), each `text`
-///   a message;
+/// - `system` (non-`init`): progress/status description as a `message` named
+///   `"progress"`;
+/// - `assistant`: each `tool_use` is a tool call (name, input), each
+///   `thinking` a `message` named `"thinking"`, each `text` a `message`;
 /// - `user`: each `tool_result` is a tool result, or an error when
 ///   `is_error`;
-/// - `result`: an error when the turn failed (`is_error`, `error_*`).
+/// - `result`: an error when the turn failed (`is_error`, `error_*`), or a
+///   final `message` named `"result"` when it succeeded.
 ///
 /// A line's own `timestamp` dates its entries.
 pub(crate) fn transcript_entries(line: &str) -> Vec<TranscriptEntry> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-        return Vec::new();
-    };
-    let at = v
-        .get("timestamp")
-        .and_then(serde_json::Value::as_str)
-        .and_then(escurel_runner_core::parse_rfc3339);
-    let content = || {
-        v["message"]["content"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut out = Vec::new();
-    match v.get("type").and_then(serde_json::Value::as_str) {
-        Some("assistant") => {
-            for item in content() {
-                match item["type"].as_str() {
-                    Some("tool_use") => out.push(TranscriptEntry::tool_call(
-                        item["name"].as_str().unwrap_or("unknown"),
-                        item.get("input").cloned().unwrap_or_default(),
-                    )),
-                    Some("text") => {
-                        let text = item["text"].as_str().unwrap_or("").trim();
-                        if !text.is_empty() {
-                            out.push(TranscriptEntry::new(TranscriptKind::Message, text));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some("user") => {
-            for item in content() {
-                if item["type"] != "tool_result" {
-                    continue;
-                }
-                let kind = if item["is_error"].as_bool() == Some(true) {
-                    TranscriptKind::Error
-                } else {
-                    TranscriptKind::ToolResult
-                };
-                out.push(TranscriptEntry::new(kind, result_text(&item["content"])));
-            }
-        }
-        Some("result") => {
-            let subtype = v["subtype"].as_str().unwrap_or("");
-            if v["is_error"].as_bool() == Some(true) || subtype.starts_with("error") {
-                let text = v["result"]
-                    .as_str()
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or(subtype);
-                out.push(TranscriptEntry::new(TranscriptKind::Error, text));
-            }
-        }
-        _ => {}
-    }
-    if let Some(at) = at {
-        out = out.into_iter().map(|e| e.at(at)).collect();
-    }
-    out
+    ClaudeStreamParser::default().parse_line(line)
 }
 
-/// A `tool_result`'s content: a string, or the text of its text blocks.
+/// A `tool_result`'s content: a string, the text of its text blocks (falling
+/// back to compact JSON for structured blocks), or compact JSON for an object.
 fn result_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|i| i["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => String::new(),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|i| {
+                    if let Some(s) = i.as_str() {
+                        Some(s.to_owned())
+                    } else if let Some(t) = i["text"].as_str() {
+                        Some(t.to_owned())
+                    } else if !i.is_null() {
+                        Some(i.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            parts.join(" ")
+        }
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
     }
 }
 
@@ -827,5 +932,173 @@ mod tests {
     fn unparseable_stdout_is_a_bad_outcome_error() {
         let err = parse_outcome(b"not json at all").expect_err("must be BadOutcome");
         assert!(matches!(err, HarnessError::BadOutcome { .. }));
+    }
+
+    #[test]
+    fn successful_bare_result_envelope_records_result_entry() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"Plan drafted for renewal","num_turns":2,"timestamp":"2026-12-26T05:00:00Z"}"#;
+        let entries = transcript_entries(line);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].kind, TranscriptKind::Message);
+        assert_eq!(entries[0].name.as_deref(), Some("result"));
+        assert_eq!(entries[0].text, "Plan drafted for renewal");
+        assert_eq!(
+            entries[0].at,
+            escurel_runner_core::parse_rfc3339("2026-12-26T05:00:00Z")
+        );
+    }
+
+    #[test]
+    fn thinking_progress_and_structured_tool_results_are_captured() {
+        let lines = [
+            r#"{"type":"system","subtype":"task_progress","description":"Reading renewal history"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"First inspect the customer page before writing."},{"type":"tool_use","id":"toolu_1","name":"mcp__escurel__expand","input":{"page_id":"markdown/instances/renewal/c1.md"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":{"ok":true,"title":"C1"},"is_error":false}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"All done."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"All done.","num_turns":2}"#,
+        ];
+        let entries: Vec<TranscriptEntry> =
+            lines.iter().flat_map(|l| transcript_entries(l)).collect();
+        let summary_shape: Vec<(TranscriptKind, Option<String>)> =
+            entries.iter().map(|e| (e.kind, e.name.clone())).collect();
+        assert_eq!(
+            summary_shape,
+            vec![
+                (TranscriptKind::Message, Some("progress".to_owned())),
+                (TranscriptKind::Message, Some("thinking".to_owned())),
+                (
+                    TranscriptKind::ToolCall,
+                    Some("mcp__escurel__expand".to_owned())
+                ),
+                (TranscriptKind::ToolResult, None),
+                (TranscriptKind::Message, None),
+                (TranscriptKind::Message, Some("result".to_owned())),
+            ],
+            "{entries:?}"
+        );
+        assert!(
+            entries[3].text.contains("\"ok\":true"),
+            "object tool_result content must not be dropped: {:?}",
+            entries[3]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_claude_run_captures_named_tool_results_full_text_result_and_scrubbed_stderr()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "scoped-bearer-CLAUDE-SECRET-98765";
+        let long_assistant_text = format!(
+            "Step 1: expanded the page.\nStep 2: updated with token Bearer {token} redacted.\nStep 3: {}",
+            "verified renewal terms ".repeat(20)
+        );
+        let stream = [
+            serde_json::json!({"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet-5"}),
+            serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"thinking","thinking":"Checking customer page first."},
+                {"type":"tool_use","id":"toolu_abc","name":"mcp__escurel__update_page","input":{"page_id":"markdown/instances/renewal/c1.md","secret":"ARG_SECRET_VALUE"}}
+            ]}}),
+            serde_json::json!({"type":"user","message":{"content":[
+                {"tool_use_id":"toolu_abc","type":"tool_result","content":[{"type":"text","text":format!("updated ok with {token}")}],"is_error":false}
+            ]}}),
+            serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":long_assistant_text}
+            ]}}),
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":"Folded renewal cleanly.","num_turns":2}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let stream_file = dir.path().join("stream.jsonl");
+        std::fs::write(&stream_file, format!("{stream}\n")).unwrap();
+        let bin = dir.path().join("claude-stub");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 read _first_turn\n\
+                 echo 'mcp warning: Authorization: Bearer {token} sk-ant-api03-LEAKEDKEY1234567890' >&2\n\
+                 cat '{}'\n",
+                stream_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        let mut t = TaskContext::for_test(
+            "INSTRUCT".to_owned(),
+            "INPUT".to_owned(),
+            "http://127.0.0.1:8080/mcp".to_owned(),
+            vec!["update_page".to_owned()],
+            SecretString::from(token.to_owned()),
+        );
+        t.transcript = Some(sink.clone());
+
+        let outcome = ClaudeHarness::new(bin.to_string_lossy().into_owned())
+            .with_timeout(Duration::from_secs(10))
+            .run(&t)
+            .await
+            .expect("claude stub succeeds");
+        assert!(outcome.ok);
+        assert_eq!(outcome.tool_calls, 1);
+
+        let records = sink.take();
+        let jsonl = serde_json::to_string(&records).unwrap();
+        assert!(!jsonl.contains(token), "bearer leaked: {jsonl}");
+        assert!(!jsonl.contains("LEAKEDKEY"), "api key leaked: {jsonl}");
+        assert!(
+            !jsonl.contains("ARG_SECRET_VALUE"),
+            "raw arg leaked: {jsonl}"
+        );
+
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == TranscriptKind::Message && r.name.as_deref() == Some("thinking")),
+            "thinking missing: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::ToolCall
+                && r.name.as_deref() == Some("mcp__escurel__update_page")
+                && r.args_digest
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("sha256:"))),
+            "tool_call missing: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::ToolResult
+                && r.name.as_deref() == Some("mcp__escurel__update_page")
+                && r.summary.contains("updated ok with [redacted]")),
+            "correlated named tool_result missing: {records:?}"
+        );
+        let assistant = records
+            .iter()
+            .find(|r| r.kind == TranscriptKind::Message && r.name.is_none())
+            .expect("assistant message record");
+        let assistant_json = serde_json::to_value(assistant).unwrap();
+        assert!(
+            assistant_json["text"]
+                .as_str()
+                .is_some_and(|txt| txt.contains("Step 3: verified renewal terms")),
+            "full multi-line assistant text missing: {assistant_json}"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::Message
+                && r.name.as_deref() == Some("result")
+                && r.summary.contains("Folded renewal cleanly.")),
+            "final result record missing: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::Error
+                && r.name.as_deref() == Some("stderr")
+                && r.summary.contains("mcp warning:")),
+            "scrubbed stderr record missing on exit 0: {records:?}"
+        );
     }
 }

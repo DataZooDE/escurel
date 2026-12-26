@@ -1254,6 +1254,10 @@ struct AttemptSink {
     usage: Option<Usage>,
     /// Every attempt's transcript records, in order (#822).
     transcript: Vec<escurel_runner_core::TranscriptRecord>,
+    /// The last attempt's run-bound token (when the gateway or runner minted
+    /// one), held redacted in `SecretString` so `store_transcript` can prefer
+    /// the run's own bearer before falling back to the runner's own client.
+    run_token: Option<SecretString>,
 }
 
 impl AttemptSink {
@@ -1306,48 +1310,87 @@ async fn resolve_run_agent_retrying(
 /// (`escurel_runner_run_events_failed_total{kind="transcript"}`) and the run
 /// is unaffected.
 ///
-/// Uploaded with a token for exactly this run when the runner mints, so the
-/// gateway's own-run rule applies; a static-bearer runner has no run token
-/// and uses its own admin bearer, which the gateway accepts for any run.
+/// Uploaded with a token for exactly this run when one is available (minted by
+/// the runner, or the run-bound token minted by the gateway for the attempt),
+/// so the gateway's own-run rule applies; when no run token can be minted or
+/// the per-run bearer cannot upload (e.g. Solo local mode without a signing
+/// key, or an unusable agent subject), falls back to the runner's own
+/// credential (`client`), which the gateway accepts via `may_keep_books`.
+#[allow(clippy::too_many_arguments)]
 async fn store_transcript(
     client: &escurel_client::Client,
     gateway_url: &str,
     tokens: &escurel_runner_core::TokenSource,
     trigger: &escurel_runner_core::Trigger,
     run: &escurel_runner_core::RunClaims,
+    attempt_run_token: Option<&SecretString>,
     metrics: &Metrics,
     records: &[escurel_runner_core::TranscriptRecord],
 ) -> Option<escurel_types::run_record::TranscriptSummary> {
     let (jsonl, _) = escurel_runner_core::to_jsonl(records)?;
-    let run_client = match tokens.mint_agent(&trigger.label_skill, 300, Some(run), None) {
-        Ok(Some(token)) => {
-            match escurel_client::Client::connect(
-                gateway_url,
-                escurel_runner_core::SecretString::from(token),
-            )
-            .await
-            {
-                Ok(c) => Some(c.with_run_id(&run.run_id)),
-                Err(e) => {
-                    record_run_event(metrics, "transcript", Err(e));
-                    return None;
-                }
-            }
-        }
-        Ok(None) => None,
+    let preferred_token = match tokens.mint_agent(&trigger.label_skill, 300, Some(run), None) {
+        Ok(Some(token)) => Some(SecretString::from(token)),
+        Ok(None) => attempt_run_token.cloned(),
         Err(e) => {
-            metrics.inc_runner_run_event_failed("transcript");
-            tracing::warn!(target: "escurel_runner", run_id = %run.run_id, error = %e,
-                "transcript: no run token; not stored (best-effort); run unaffected");
-            return None;
+            tracing::warn!(
+                target: "escurel_runner",
+                run_id = %run.run_id,
+                error = %e,
+                "transcript: could not mint per-run token; falling back to runner credential"
+            );
+            attempt_run_token.cloned()
         }
     };
-    match run_client
-        .as_ref()
-        .unwrap_or(client)
-        .put_run_transcript(&run.run_id, jsonl)
-        .await
-    {
+    if let Some(token) = preferred_token {
+        match escurel_client::Client::connect(gateway_url, token).await {
+            Ok(run_client) => {
+                match run_client
+                    .with_run_id(&run.run_id)
+                    .put_run_transcript(&run.run_id, jsonl.clone())
+                    .await
+                {
+                    Ok(stored) => {
+                        return Some(escurel_types::run_record::TranscriptSummary {
+                            records: stored.records,
+                            bytes: stored.bytes,
+                            sha256: stored.sha256,
+                        });
+                    }
+                    Err(e) => {
+                        let non_retryable_payload = matches!(
+                            &e,
+                            escurel_client::Error::JsonRpc { data_code: Some(code), .. }
+                                if matches!(
+                                    code.as_str(),
+                                    "transcript_exists"
+                                        | "transcript_too_large"
+                                        | "transcript_malformed"
+                                )
+                        );
+                        if non_retryable_payload {
+                            record_run_event(metrics, "transcript", Err(e));
+                            return None;
+                        }
+                        tracing::warn!(
+                            target: "escurel_runner",
+                            run_id = %run.run_id,
+                            error = %e,
+                            "transcript: upload with per-run token failed; retrying with runner credential"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "escurel_runner",
+                    run_id = %run.run_id,
+                    error = %e,
+                    "transcript: could not connect per-run client; falling back to runner credential"
+                );
+            }
+        }
+    }
+    match client.put_run_transcript(&run.run_id, jsonl).await {
         Ok(stored) => Some(escurel_types::run_record::TranscriptSummary {
             records: stored.records,
             bytes: stored.bytes,
@@ -3276,6 +3319,7 @@ async fn dispatch_loop(
                 &tokens,
                 &trigger,
                 &run_claims,
+                sink.run_token.as_ref(),
                 &metrics,
                 &sink.transcript,
             )
@@ -3680,6 +3724,11 @@ async fn attempt_run(
         .await;
     }
     task.inject = inject.cloned();
+    if task.has_run_token()
+        && let Ok(mut s) = sink.lock()
+    {
+        s.run_token = Some(SecretString::from(task.token_str().to_owned()));
+    }
     let transcript = escurel_runner_core::TranscriptSink::new(attempt);
     task.transcript = Some(transcript.clone());
     task.prior_model_tokens = sink
@@ -6029,6 +6078,126 @@ mod tests {
             .expect("status_loop did not exit promptly on draining")
             .unwrap();
         assert_eq!(gw.reports.lock().unwrap().last().unwrap().0, "stopping");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn store_transcript_falls_back_to_runner_client_when_mint_agent_errors() {
+        use axum::extract::State as AxumState;
+        use rsa::pkcs8::EncodePrivateKey;
+
+        #[derive(Clone, Default)]
+        struct MockTranscriptGw {
+            stored: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+
+        async fn mcp_handler(
+            AxumState(gw): AxumState<MockTranscriptGw>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let id = body.get("id").cloned().unwrap_or(json!(1));
+            let tool = body["params"]["name"].as_str().unwrap_or("");
+            if tool == "put_run_transcript" {
+                let args = &body["params"]["arguments"];
+                let run_id = args["run_id"].as_str().unwrap_or("").to_owned();
+                let records = args["records"].as_str().unwrap_or("").to_owned();
+                let count = records.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+                let bytes = records.len() as u64;
+                gw.stored.lock().unwrap().push((run_id, records));
+                return axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "{}" }],
+                        "structuredContent": {
+                            "records": count,
+                            "bytes": bytes,
+                            "sha256": "sha256:0000"
+                        }
+                    }
+                }));
+            }
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "{}" }],
+                    "structuredContent": {}
+                }
+            }))
+        }
+
+        let gw = MockTranscriptGw::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(gw.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let gateway_url = format!("http://{addr}");
+        let client = escurel_client::Client::connect(
+            &gateway_url,
+            SecretString::from("runner-admin-bearer".to_owned()),
+        )
+        .await
+        .expect("connect");
+
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+            .unwrap()
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let signer = escurel_runner_core::Signer::build(
+            "https://issuer".into(),
+            "escurel".into(),
+            "acme".into(),
+            None,
+            &key,
+        )
+        .unwrap();
+        let tokens = escurel_runner_core::TokenSource::Minted {
+            signer,
+            subject: "escurel-runner".into(),
+            ttl_secs: 300,
+            cached: std::sync::Mutex::new(None),
+        };
+        // A label_skill containing `:` causes `tokens.mint_agent` to return Err(UnusableAgentSubject).
+        // `store_transcript` must fall back to the runner's own `client` rather than dropping the transcript.
+        let trigger = trigger_with_label("evt-tx-fallback", "invalid:skill:label");
+        let run = escurel_runner_core::RunClaims {
+            run_id: "01HTXFallback".to_owned(),
+            root_event_id: "evt-tx-fallback".to_owned(),
+            trace_id: None,
+        };
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        sink.record(
+            escurel_runner_core::TranscriptEntry::new(
+                escurel_runner_core::TranscriptKind::Message,
+                "completed cleanly",
+            ),
+            &[],
+        );
+        let records = sink.take();
+        let metrics = Metrics::new();
+
+        let summary = store_transcript(
+            &client,
+            &gateway_url,
+            &tokens,
+            &trigger,
+            &run,
+            None,
+            &metrics,
+            &records,
+        )
+        .await;
+        assert!(
+            summary.is_some(),
+            "store_transcript must fall back to runner client when mint_agent errors"
+        );
+        assert_eq!(summary.unwrap().records, 1);
+        assert_eq!(gw.stored.lock().unwrap().len(), 1);
         server.abort();
     }
 }

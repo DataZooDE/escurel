@@ -241,6 +241,10 @@ pub(crate) struct Spawn<'a, 'b> {
     /// still accumulated into [`std::process::Output::stdout`] for the
     /// post-exit parsers.
     pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
+    /// Every stderr line as it arrives (without its newline) and when, for
+    /// preserving diagnostic stderr in the run transcript on BOTH successful
+    /// and failed runs. Still accumulated into [`std::process::Output::stderr`].
+    pub stderr_lines: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
     /// Keep stdin open after `stdin` for further user turns. `None` keeps
     /// the write-then-close default above.
     pub turns: Option<Turns<'a, 'b>>,
@@ -283,7 +287,7 @@ impl LineLog {
     pub(crate) fn transcribe_and_collect(
         mut self,
         task: &TaskContext,
-        entries: fn(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
+        mut entries: impl FnMut(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
     ) -> Vec<escurel_runner_core::TranscriptEntry> {
         let mut collected = Vec::new();
         while let Ok((at, line)) = self.rx.try_recv() {
@@ -307,12 +311,32 @@ impl LineLog {
     pub(crate) fn transcribe(
         self,
         task: &TaskContext,
-        entries: fn(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
+        entries: impl FnMut(&str) -> Vec<escurel_runner_core::TranscriptEntry>,
     ) {
         if task.transcript.is_none() {
             return;
         }
         let _ = self.transcribe_and_collect(task, entries);
+    }
+
+    /// Record every non-empty stderr line onto the task's transcript as an
+    /// `error` entry named `"stderr"`. Scrubbing happens inside
+    /// [`TaskContext::transcribe`], so credentials in stderr are redacted.
+    pub(crate) fn transcribe_stderr(self, task: &TaskContext) {
+        self.transcribe(task, |line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    escurel_runner_core::TranscriptEntry::new(
+                        escurel_runner_core::TranscriptKind::Error,
+                        trimmed,
+                    )
+                    .named("stderr"),
+                ]
+            }
+        });
     }
 }
 
@@ -405,12 +429,9 @@ pub(crate) async fn run_capture(
         let sink = spawn.stdout_lines.clone();
         tokio::spawn(stream_stdout(h, sink, turn_ended, ended_tx))
     });
-    let stderr = child.stderr.take().map(|mut h| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut h, &mut buf).await;
-            buf
-        })
+    let stderr = child.stderr.take().map(|h| {
+        let sink = spawn.stderr_lines.clone();
+        tokio::spawn(stream_stderr(h, sink))
     });
     let cancelled = async {
         match spawn.cancel {
@@ -539,6 +560,30 @@ async fn stream_stdout(
             let _ = ended.send(());
         }
         if let Some(sink) = &sink {
+            let _ = sink.send((std::time::SystemTime::now(), line.to_owned()));
+        }
+    }
+    all
+}
+
+/// Read stderr line by line: accumulate every byte for `output.stderr` while
+/// streaming each line to `sink` so diagnostics survive exit 0, failure,
+/// timeout, and cancellation alike.
+async fn stream_stderr(
+    pipe: tokio::process::ChildStderr,
+    sink: Option<tokio::sync::mpsc::UnboundedSender<StdoutLine>>,
+) -> Vec<u8> {
+    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut all = Vec::new();
+    loop {
+        let start = all.len();
+        match tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut all).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Some(sink) = &sink {
+            let line = String::from_utf8_lossy(&all[start..]);
+            let line = line.trim_end_matches(['\n', '\r']);
             let _ = sink.send((std::time::SystemTime::now(), line.to_owned()));
         }
     }
@@ -759,6 +804,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: bearer,
                 timeout: Duration::from_secs(10),
@@ -794,6 +840,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(60),
@@ -829,6 +876,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(60),
@@ -856,6 +904,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(10),
@@ -877,6 +926,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: Some(log.sender()),
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(10),
@@ -924,6 +974,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: Some(b"first\n"),
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: Some(Turns {
                     inbox: Some(&mut rx),
                     encode: line,
@@ -962,6 +1013,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: Some(b"task\n"),
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: Some(Turns {
                     inbox: Some(&mut rx),
                     encode: line,
@@ -999,6 +1051,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: bearer,
                 timeout: Duration::from_secs(10),
@@ -1028,6 +1081,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: Some(log.sender()),
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(10),
@@ -1073,6 +1127,7 @@ mod cancel_tests {
                 envs: Vec::new(),
                 stdin: None,
                 stdout_lines: None,
+                stderr_lines: None,
                 turns: None,
                 secret: "",
                 timeout: Duration::from_secs(60),

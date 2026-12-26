@@ -62,8 +62,8 @@ pub use packager::{
     chat_tools, package, package_captured, plan_tools,
 };
 pub use transcript::{
-    MAX_RECORDS_PER_RUN, SUMMARY_MAX_CHARS, TranscriptEntry, TranscriptKind, TranscriptRecord,
-    TranscriptSink, args_digest, parse_rfc3339, to_jsonl,
+    MAX_RECORDS_PER_RUN, MAX_TRANSCRIPT_BYTES, SUMMARY_MAX_CHARS, TEXT_MAX_CHARS, TranscriptEntry,
+    TranscriptKind, TranscriptRecord, TranscriptSink, args_digest, parse_rfc3339, to_jsonl,
 };
 
 /// The harness selector for a step that delegates to the agent over A2A

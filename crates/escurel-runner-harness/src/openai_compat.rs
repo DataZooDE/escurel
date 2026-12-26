@@ -49,7 +49,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use escurel_runner_core::TaskContext;
+use escurel_runner_core::{TaskContext, TranscriptEntry, TranscriptKind};
 use serde_json::{Value, json};
 
 use crate::harness::{Harness, HarnessError, HarnessOutcome, HarnessStatus, Usage};
@@ -751,6 +751,18 @@ impl OpenAiCompatHarness {
                 ));
             }
             summary.push_str(&turn.content);
+            if !isolated {
+                let reasoning = turn.reasoning.trim();
+                if !reasoning.is_empty() {
+                    task.transcribe(
+                        TranscriptEntry::new(TranscriptKind::Message, reasoning).named("thinking"),
+                    );
+                }
+                let content = turn.content.trim();
+                if !content.is_empty() {
+                    task.transcribe(TranscriptEntry::new(TranscriptKind::Message, content));
+                }
+            }
 
             if turn.tool_calls.is_empty() {
                 if turn.finish_reason.as_deref() == Some("length") {
@@ -809,14 +821,19 @@ impl OpenAiCompatHarness {
 
             for call in &calls {
                 let content = if !task.allowed_tools.contains(&call.name) {
-                    // The declarations are a prompt, not a control: refuse an
-                    // out-of-surface call before the wire, and name what IS
-                    // available so the model does not retry the same name.
-                    json!({ "error": format!(
+                    task.transcribe(TranscriptEntry::tool_call(call.name.clone(), json!({})));
+                    let why = format!(
                         "tool `{}` is not available for this run; call one of: {}",
                         call.name,
                         task.allowed_tools.join(", ")
-                    ) })
+                    );
+                    task.transcribe(
+                        TranscriptEntry::new(TranscriptKind::Error, &why).named(call.name.clone()),
+                    );
+                    // The declarations are a prompt, not a control: refuse an
+                    // out-of-surface call before the wire, and name what IS
+                    // available so the model does not retry the same name.
+                    json!({ "error": why })
                 } else {
                     let args_raw = if call.arguments.trim().is_empty() {
                         "{}"
@@ -825,6 +842,10 @@ impl OpenAiCompatHarness {
                     };
                     match serde_json::from_str::<Value>(args_raw) {
                         Ok(args) if args.is_object() => {
+                            task.transcribe(TranscriptEntry::tool_call(
+                                call.name.clone(),
+                                args.clone(),
+                            ));
                             tool_calls += 1;
                             let result = crate::mcp::call(
                                 &client,
@@ -839,24 +860,38 @@ impl OpenAiCompatHarness {
                             {
                                 produced_instance = Some(page);
                             }
-                            // The model sees the error envelope too: a refused
-                            // write it cannot read is one it repeats verbatim.
-                            if let Some(err) = result.get("error") {
+                            let payload = if let Some(err) = result.get("error") {
                                 json!({ "error": err })
                             } else {
-                                // A refusal's payload (`ok: false`, issues) is
-                                // passed on as is: the model must read why.
                                 escurel_types::call_result::payload_of(&result["result"])
-                            }
+                            };
+                            task.transcribe(if crate::mcp::landed(&result) {
+                                TranscriptEntry::new(
+                                    TranscriptKind::ToolResult,
+                                    payload.to_string(),
+                                )
+                                .named(call.name.clone())
+                            } else {
+                                TranscriptEntry::new(TranscriptKind::Error, payload.to_string())
+                                    .named(call.name.clone())
+                            });
+                            payload
                         }
                         // Malformed arguments are the model's mistake to
                         // correct, not the run's to fail; it was NOT executed.
-                        _ => json!({ "error": format!(
-                            "the arguments for `{}` were not a JSON object and the call was NOT \
-                             executed; call it again with arguments as a JSON object matching \
-                             its parameters",
-                            call.name
-                        ) }),
+                        _ => {
+                            let why = format!(
+                                "the arguments for `{}` were not a JSON object and the call was NOT \
+                                 executed; call it again with arguments as a JSON object matching \
+                                 its parameters",
+                                call.name
+                            );
+                            task.transcribe(
+                                TranscriptEntry::new(TranscriptKind::Error, &why)
+                                    .named(call.name.clone()),
+                            );
+                            json!({ "error": why })
+                        }
                     }
                 };
                 messages.push(json!({

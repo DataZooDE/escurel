@@ -671,3 +671,92 @@ async fn isolated_text_refuses_an_unexpected_production_write_without_executing_
     assert_eq!(seen.lock().unwrap().requests.len(), 1);
     assert_eq!(body_of(&gw).await, before);
 }
+
+#[tokio::test]
+async fn openai_compat_records_reasoning_tool_calls_results_and_messages_into_transcript() {
+    let gw = gateway().await;
+    let (base, _seen) = spawn_fake_model(vec![
+        Reply::Json(
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Let me inspect globex first.",
+                        "content": "Checking customer page.",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "expand",
+                                "arguments": json!({"page_id": PAGE}).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": usage()
+            }),
+        ),
+        Reply::Json(
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Expanded globex cleanly."
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": usage()
+            }),
+        ),
+    ])
+    .await;
+    let h = harness(
+        OpenAiPreset::Generic,
+        &base,
+        ProviderSettings {
+            model: Some("fixture-model".into()),
+            stream: Some(false),
+            tools: Some(ToolSupport::Native),
+            ..Default::default()
+        },
+    );
+    let sink = escurel_runner_core::TranscriptSink::new(1);
+    let mut t = task(&gw);
+    t.transcript = Some(sink.clone());
+    let outcome = h.run(&t).await.expect("run succeeds");
+    assert!(outcome.ok, "{outcome:?}");
+
+    let records = sink.take();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.kind == escurel_runner_core::TranscriptKind::Message
+                && r.name.as_deref() == Some("thinking")),
+        "missing thinking record: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.kind == escurel_runner_core::TranscriptKind::ToolCall
+                && r.name.as_deref() == Some("expand")),
+        "missing tool_call record: {records:?}"
+    );
+    assert!(
+        records.iter().any(
+            |r| r.kind == escurel_runner_core::TranscriptKind::ToolResult
+                && r.name.as_deref() == Some("expand")
+        ),
+        "missing tool_result record: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.kind == escurel_runner_core::TranscriptKind::Message
+                && r.name.is_none()
+                && r.summary.contains("Expanded globex cleanly.")),
+        "missing assistant message record: {records:?}"
+    );
+}

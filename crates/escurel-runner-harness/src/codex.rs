@@ -206,6 +206,7 @@ impl Harness for CodexHarness {
         let args = self.build_args(task, &last_message_path);
 
         let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -220,6 +221,7 @@ impl Harness for CodexHarness {
             // codex reads the prompt until stdin closes.
             stdin: Some(Self::build_prompt(task).as_bytes()),
             stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             turns: None,
             secret: task.token_str(),
             timeout: self.timeout,
@@ -227,6 +229,7 @@ impl Harness for CodexHarness {
         })
         .await;
         lines.transcribe(task, transcript_entries);
+        stderr_lines.transcribe_stderr(task);
         let output = output?;
 
         // Read the final agent message the `-o` file captured (the clean
@@ -717,5 +720,55 @@ mod tests {
         let outcome = parse_outcome("ok", jsonl).expect("parse");
         assert!(outcome.ok);
         assert_eq!(outcome.tool_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_codex_run_captures_scrubbed_stderr_without_failing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "codex-secret-token-77777";
+        let bin = dir.path().join("codex-stub");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 echo 'codex notice: Bearer {token}' >&2\n\
+                 echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"folded\"}}}}'\n\
+                 echo '{{\"type\":\"turn.completed\"}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        let mut t = TaskContext::for_test(
+            "INSTRUCT".to_owned(),
+            "INPUT".to_owned(),
+            "http://127.0.0.1:8080/mcp".to_owned(),
+            vec!["update_page".to_owned()],
+            SecretString::from(token.to_owned()),
+        );
+        t.transcript = Some(sink.clone());
+
+        let outcome = CodexHarness::new(bin.to_string_lossy().into_owned())
+            .with_timeout(Duration::from_secs(10))
+            .run(&t)
+            .await
+            .expect("codex stub succeeds");
+        assert!(outcome.ok);
+        let records = sink.take();
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::Error
+                && r.name.as_deref() == Some("stderr")
+                && r.summary.contains("codex notice: Bearer [redacted]")),
+            "stderr missing or unredacted: {records:?}"
+        );
+        assert!(
+            !serde_json::to_string(&records).unwrap().contains(token),
+            "token leaked"
+        );
     }
 }

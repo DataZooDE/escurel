@@ -397,3 +397,217 @@ async fn a_tenant_zero_keeps_transcripts_and_clearing_it_inherits_the_gateway() 
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Solo local mode (`escurel-server --local` with `local.token`, no OIDC verifier/signing key,
+/// `ESCUREL_EVENT_ACL=enforce`): both `local.token` (runner fallback credential) and local-mode
+/// `mint_run_token` JWTs can persist run transcripts via `put_run_transcript`, and a Solo local
+/// caller (Desktop `TauriTransport`) can read transcripts via `fetch_blob{run_id}` for BOTH
+/// successful `processed` and `planned` runs.
+#[tokio::test]
+async fn solo_local_mode_successful_runs_persist_and_serve_transcripts_without_oidc_key() {
+    use assert_cmd::cargo::CommandCargoExt as _;
+    use base64::Engine as _;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn local_call(mcp_url: &str, token: &str, name: &str, args: Value) -> Value {
+        let body: Value = reqwest::Client::new()
+            .post(mcp_url)
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .send()
+            .await
+            .expect("post /mcp")
+            .json()
+            .await
+            .expect("json");
+        assert!(body.get("error").is_none(), "{name}: {body}");
+        assert_eq!(body["result"]["isError"], false, "{name}: {body}");
+        body["result"]["structuredContent"].clone()
+    }
+
+    let root = escurel_test_support::private_tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let token_path = root.path().join("local.token");
+    let local_token = "solo-local-bearer-secret-token-42";
+    std::fs::write(&token_path, format!("{local_token}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+data_dir = "{}"
+listen = "127.0.0.1:0"
+default_workspace = "personal"
+
+[embedding]
+provider = "zero"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut srv = Command::cargo_bin("escurel-server")
+        .expect("locate escurel-server")
+        .current_dir(root.path())
+        .args(["--local", "--config", cfg_path.to_str().unwrap()])
+        .env("ESCUREL_LOCAL_TOKEN_FILE", &token_path)
+        .env("ESCUREL_EVENT_ACL", "enforce")
+        .env_remove("ESCUREL_AUTH_SIGNING_KEY")
+        .env_remove("ESCUREL_CURSOR_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn escurel-server --local");
+
+    let stdout = srv.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read stdout");
+        assert!(n != 0, "escurel-server --local exited before listening");
+        if let Some(rest) = line.trim().strip_prefix("escurel-server listening http=") {
+            break rest.to_owned();
+        }
+    };
+    let _srv_guard = Guard(srv);
+
+    let mcp_url = format!("http://{addr}/w/personal/mcp");
+
+    // 1. Successful `processed` run stored via local-mode `mint_run_token` JWT and read via `local.token`.
+    let run_processed = "01HSOLOPROCESSED0000000001";
+    let minted = local_call(
+        &mcp_url,
+        local_token,
+        "mint_run_token",
+        json!({ "run_id": run_processed, "skill": "note" }),
+    )
+    .await;
+    let run_jwt = minted["token"].as_str().expect("minted run jwt");
+    let processed_jsonl = concat!(
+        "{\"ts\":\"2026-12-26T05:00:00.000000Z\",\"attempt\":1,\"kind\":\"message\",\"name\":\"thinking\",\"summary\":\"Inspecting note\"}\n",
+        "{\"ts\":\"2026-12-26T05:00:01.000000Z\",\"attempt\":1,\"kind\":\"tool_call\",\"name\":\"mcp__escurel__update_page\",\"args_digest\":\"sha256:abc\",\"summary\":\"\"}\n",
+        "{\"ts\":\"2026-12-26T05:00:02.000000Z\",\"attempt\":1,\"kind\":\"tool_result\",\"name\":\"mcp__escurel__update_page\",\"summary\":\"ok\"}\n",
+        "{\"ts\":\"2026-12-26T05:00:03.000000Z\",\"attempt\":1,\"kind\":\"message\",\"name\":\"result\",\"summary\":\"Folded cleanly.\",\"text\":\"Folded cleanly.\\nFull multi-line details.\"}\n"
+    );
+    let stored_processed = local_call(
+        &mcp_url,
+        run_jwt,
+        "put_run_transcript",
+        json!({ "run_id": run_processed, "records": processed_jsonl }),
+    )
+    .await;
+    assert_eq!(stored_processed["records"], 4, "{stored_processed}");
+    local_call(
+        &mcp_url,
+        local_token,
+        "capture_event",
+        json!({
+            "event_id": format!("run:{run_processed}:finished"),
+            "kind": "system",
+            "source": "escurel-runner",
+            "mime": "application/json",
+            "label_skill": "escurel:run",
+            "title": "run-finished",
+            "body": json!({ "status": "processed", "transcript": stored_processed }).to_string(),
+            "provenance": { "runner": { "run_id": run_processed, "root_event_id": ROOT } }
+        }),
+    )
+    .await;
+    let fetched_processed = local_call(
+        &mcp_url,
+        local_token,
+        "fetch_blob",
+        json!({ "run_id": run_processed }),
+    )
+    .await;
+    assert_eq!(fetched_processed["blob"]["run_id"], run_processed);
+    assert_eq!(
+        fetched_processed["blob"]["content_type"],
+        "application/x-ndjson"
+    );
+    let decoded_processed = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(fetched_processed["blob"]["bytes_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded_processed, processed_jsonl);
+
+    // 2. Successful `planned` run stored directly via `local.token` (fallback path without run JWT)
+    //    and read via `local.token` even when `ESCUREL_EVENT_ACL=enforce`.
+    let run_planned = "01HSOLOPLANNED000000000002";
+    let planned_jsonl = concat!(
+        "{\"ts\":\"2026-12-26T05:01:00.000000Z\",\"attempt\":1,\"kind\":\"tool_call\",\"name\":\"mcp__escurel__report_progress\",\"args_digest\":\"sha256:def\",\"summary\":\"\"}\n",
+        "{\"ts\":\"2026-12-26T05:01:01.000000Z\",\"attempt\":1,\"kind\":\"tool_result\",\"name\":\"mcp__escurel__report_progress\",\"summary\":\"{\\\"ok\\\":true}\"}\n",
+        "{\"ts\":\"2026-12-26T05:01:02.000000Z\",\"attempt\":1,\"kind\":\"message\",\"name\":\"result\",\"summary\":\"Solo plan ready.\"}\n"
+    );
+    let stored_planned = local_call(
+        &mcp_url,
+        local_token,
+        "put_run_transcript",
+        json!({ "run_id": run_planned, "records": planned_jsonl }),
+    )
+    .await;
+    assert_eq!(stored_planned["records"], 3, "{stored_planned}");
+    local_call(
+        &mcp_url,
+        local_token,
+        "capture_event",
+        json!({
+            "event_id": format!("run:{run_planned}:finished"),
+            "kind": "system",
+            "source": "escurel-runner",
+            "mime": "application/json",
+            "label_skill": "escurel:run",
+            "title": "run-finished",
+            "body": json!({ "status": "planned", "transcript": stored_planned }).to_string(),
+            "provenance": { "runner": { "run_id": run_planned, "root_event_id": ROOT } }
+        }),
+    )
+    .await;
+    let fetched_planned = local_call(
+        &mcp_url,
+        local_token,
+        "fetch_blob",
+        json!({ "run_id": run_planned }),
+    )
+    .await;
+    assert_eq!(fetched_planned["blob"]["run_id"], run_planned);
+    assert_eq!(
+        fetched_planned["blob"]["content_type"],
+        "application/x-ndjson"
+    );
+    let decoded_planned = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(fetched_planned["blob"]["bytes_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded_planned, planned_jsonl);
+}

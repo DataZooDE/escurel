@@ -98,6 +98,7 @@ impl Harness for EchoHarness {
         };
 
         let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -105,6 +106,7 @@ impl Harness for EchoHarness {
             envs,
             stdin: Some(&payload),
             stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             turns,
             secret: task.token_str(),
             timeout: self.timeout,
@@ -112,6 +114,7 @@ impl Harness for EchoHarness {
         })
         .await;
         lines.transcribe(task, transcript_entries);
+        stderr_lines.transcribe_stderr(task);
 
         parse_outcome(&output?.stdout)
     }
