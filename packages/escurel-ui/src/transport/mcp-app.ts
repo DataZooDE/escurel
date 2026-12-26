@@ -376,8 +376,9 @@ export class McpAppTransport implements EscurelTransport {
     return this.callTool<GetRunToolCallsResponse>('get_run_tool_calls', { ...req });
   }
 
-  fetchRunTranscript(runId: string): Promise<FetchRunTranscriptResponse> {
-    return this.callTool<FetchRunTranscriptResponse>('fetch_blob', { run_id: runId });
+  async fetchRunTranscript(runId: string): Promise<FetchRunTranscriptResponse> {
+    const res = await this.callTool<FetchRunTranscriptResponse>('fetch_blob', { run_id: runId });
+    return res && typeof res === 'object' && 'blob' in res ? res : { blob: null };
   }
 
   listMessages(req: ListMessagesRequest): Promise<ListMessagesResponse> {

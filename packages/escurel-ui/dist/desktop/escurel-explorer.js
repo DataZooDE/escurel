@@ -1,6 +1,6 @@
-var Ss=Object.defineProperty;var Rs=Object.getOwnPropertyDescriptor;var p=(n,r,e,t)=>{for(var i=t>1?void 0:t?Rs(r,e):r,s=n.length-1,a;s>=0;s--)(a=n[s])&&(i=(t?a(r,e,i):a(i))||i);return t&&i&&Ss(r,e,i),i};var rn=["list_skills","list_instances","search","resolve","expand","neighbours","update_page","delete_page","ingest_upload","provenance_ancestry"],Is=["fetch_blob","validate","capture_event","list_events","list_inbox","assign_event","dismiss_event","query_instance","list_drafts","diff_draft","promote_draft","discard_draft"],Es=[...rn,...Is],Cs=new Set(rn),Ps=new Set(Es);function mt(n,r){return r==="personal"?n.filter(e=>Cs.has(e.name)):r==="knowledge"?n.filter(e=>Ps.has(e.name)):[...n]}var vt=globalThis,bt=vt.ShadowRoot&&(vt.ShadyCSS===void 0||vt.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,ir=Symbol(),nn=new WeakMap,Ze=class{constructor(r,e,t){if(this._$cssResult$=!0,t!==ir)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=r,this.t=e}get styleSheet(){let r=this.o,e=this.t;if(bt&&r===void 0){let t=e!==void 0&&e.length===1;t&&(r=nn.get(e)),r===void 0&&((this.o=r=new CSSStyleSheet).replaceSync(this.cssText),t&&nn.set(e,r))}return r}toString(){return this.cssText}},sn=n=>new Ze(typeof n=="string"?n:n+"",void 0,ir),A=(n,...r)=>{let e=n.length===1?n[0]:r.reduce((t,i,s)=>t+(a=>{if(a._$cssResult$===!0)return a.cssText;if(typeof a=="number")return a;throw Error("Value passed to 'css' function must be a 'css' function result: "+a+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(i)+n[s+1],n[0]);return new Ze(e,n,ir)},on=(n,r)=>{if(bt)n.adoptedStyleSheets=r.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of r){let t=document.createElement("style"),i=vt.litNonce;i!==void 0&&t.setAttribute("nonce",i),t.textContent=e.cssText,n.appendChild(t)}},sr=bt?n=>n:n=>n instanceof CSSStyleSheet?(r=>{let e="";for(let t of r.cssRules)e+=t.cssText;return sn(e)})(n):n;var{is:As,defineProperty:Ms,getOwnPropertyDescriptor:Fs,getOwnPropertyNames:Ls,getOwnPropertySymbols:Bs,getPrototypeOf:Ds}=Object,xt=globalThis,an=xt.trustedTypes,zs=an?an.emptyScript:"",Os=xt.reactiveElementPolyfillSupport,et=(n,r)=>n,tt={toAttribute(n,r){switch(r){case Boolean:n=n?zs:null;break;case Object:case Array:n=n==null?n:JSON.stringify(n)}return n},fromAttribute(n,r){let e=n;switch(r){case Boolean:e=n!==null;break;case Number:e=n===null?null:Number(n);break;case Object:case Array:try{e=JSON.parse(n)}catch{e=null}}return e}},yt=(n,r)=>!As(n,r),dn={attribute:!0,type:String,converter:tt,reflect:!1,useDefault:!1,hasChanged:yt};Symbol.metadata??=Symbol("metadata"),xt.litPropertyMetadata??=new WeakMap;var fe=class extends HTMLElement{static addInitializer(r){this._$Ei(),(this.l??=[]).push(r)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(r,e=dn){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(r)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(r,e),!e.noAccessor){let t=Symbol(),i=this.getPropertyDescriptor(r,t,e);i!==void 0&&Ms(this.prototype,r,i)}}static getPropertyDescriptor(r,e,t){let{get:i,set:s}=Fs(this.prototype,r)??{get(){return this[e]},set(a){this[e]=a}};return{get:i,set(a){let d=i?.call(this);s?.call(this,a),this.requestUpdate(r,d,t)},configurable:!0,enumerable:!0}}static getPropertyOptions(r){return this.elementProperties.get(r)??dn}static _$Ei(){if(this.hasOwnProperty(et("elementProperties")))return;let r=Ds(this);r.finalize(),r.l!==void 0&&(this.l=[...r.l]),this.elementProperties=new Map(r.elementProperties)}static finalize(){if(this.hasOwnProperty(et("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(et("properties"))){let e=this.properties,t=[...Ls(e),...Bs(e)];for(let i of t)this.createProperty(i,e[i])}let r=this[Symbol.metadata];if(r!==null){let e=litPropertyMetadata.get(r);if(e!==void 0)for(let[t,i]of e)this.elementProperties.set(t,i)}this._$Eh=new Map;for(let[e,t]of this.elementProperties){let i=this._$Eu(e,t);i!==void 0&&this._$Eh.set(i,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(r){let e=[];if(Array.isArray(r)){let t=new Set(r.flat(1/0).reverse());for(let i of t)e.unshift(sr(i))}else r!==void 0&&e.push(sr(r));return e}static _$Eu(r,e){let t=e.attribute;return t===!1?void 0:typeof t=="string"?t:typeof r=="string"?r.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(r=>this.enableUpdating=r),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(r=>r(this))}addController(r){(this._$EO??=new Set).add(r),this.renderRoot!==void 0&&this.isConnected&&r.hostConnected?.()}removeController(r){this._$EO?.delete(r)}_$E_(){let r=new Map,e=this.constructor.elementProperties;for(let t of e.keys())this.hasOwnProperty(t)&&(r.set(t,this[t]),delete this[t]);r.size>0&&(this._$Ep=r)}createRenderRoot(){let r=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return on(r,this.constructor.elementStyles),r}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(r=>r.hostConnected?.())}enableUpdating(r){}disconnectedCallback(){this._$EO?.forEach(r=>r.hostDisconnected?.())}attributeChangedCallback(r,e,t){this._$AK(r,t)}_$ET(r,e){let t=this.constructor.elementProperties.get(r),i=this.constructor._$Eu(r,t);if(i!==void 0&&t.reflect===!0){let s=(t.converter?.toAttribute!==void 0?t.converter:tt).toAttribute(e,t.type);this._$Em=r,s==null?this.removeAttribute(i):this.setAttribute(i,s),this._$Em=null}}_$AK(r,e){let t=this.constructor,i=t._$Eh.get(r);if(i!==void 0&&this._$Em!==i){let s=t.getPropertyOptions(i),a=typeof s.converter=="function"?{fromAttribute:s.converter}:s.converter?.fromAttribute!==void 0?s.converter:tt;this._$Em=i;let d=a.fromAttribute(e,s.type);this[i]=d??this._$Ej?.get(i)??d,this._$Em=null}}requestUpdate(r,e,t,i=!1,s){if(r!==void 0){let a=this.constructor;if(i===!1&&(s=this[r]),t??=a.getPropertyOptions(r),!((t.hasChanged??yt)(s,e)||t.useDefault&&t.reflect&&s===this._$Ej?.get(r)&&!this.hasAttribute(a._$Eu(r,t))))return;this.C(r,e,t)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(r,e,{useDefault:t,reflect:i,wrapped:s},a){t&&!(this._$Ej??=new Map).has(r)&&(this._$Ej.set(r,a??e??this[r]),s!==!0||a!==void 0)||(this._$AL.has(r)||(this.hasUpdated||t||(e=void 0),this._$AL.set(r,e)),i===!0&&this._$Em!==r&&(this._$Eq??=new Set).add(r))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let r=this.scheduleUpdate();return r!=null&&await r,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[i,s]of this._$Ep)this[i]=s;this._$Ep=void 0}let t=this.constructor.elementProperties;if(t.size>0)for(let[i,s]of t){let{wrapped:a}=s,d=this[i];a!==!0||this._$AL.has(i)||d===void 0||this.C(i,void 0,s,d)}}let r=!1,e=this._$AL;try{r=this.shouldUpdate(e),r?(this.willUpdate(e),this._$EO?.forEach(t=>t.hostUpdate?.()),this.update(e)):this._$EM()}catch(t){throw r=!1,this._$EM(),t}r&&this._$AE(e)}willUpdate(r){}_$AE(r){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(r)),this.updated(r)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(r){return!0}update(r){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(r){}firstUpdated(r){}};fe.elementStyles=[],fe.shadowRootOptions={mode:"open"},fe[et("elementProperties")]=new Map,fe[et("finalized")]=new Map,Os?.({ReactiveElement:fe}),(xt.reactiveElementVersions??=[]).push("2.1.2");var ur=globalThis,ln=n=>n,kt=ur.trustedTypes,cn=kt?kt.createPolicy("lit-html",{createHTML:n=>n}):void 0,mn="$lit$",$e=`lit$${Math.random().toFixed(9).slice(2)}$`,vn="?"+$e,Ns=`<${vn}>`,Ae=document,nt=()=>Ae.createComment(""),it=n=>n===null||typeof n!="object"&&typeof n!="function",hr=Array.isArray,Hs=n=>hr(n)||typeof n?.[Symbol.iterator]=="function",or=`[ 	
-\f\r]`,rt=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,pn=/-->/g,un=/>/g,Ce=RegExp(`>|${or}(?:([^\\s"'>=/]+)(${or}*=${or}*(?:[^ 	
-\f\r"'\`<>=]|("|')|))|$)`,"g"),hn=/'/g,gn=/"/g,bn=/^(?:script|style|textarea|title)$/i,gr=n=>(r,...e)=>({_$litType$:n,strings:r,values:e}),o=gr(1),G=gr(2),Td=gr(3),le=Symbol.for("lit-noChange"),c=Symbol.for("lit-nothing"),fn=new WeakMap,Pe=Ae.createTreeWalker(Ae,129);function xn(n,r){if(!hr(n)||!n.hasOwnProperty("raw"))throw Error("invalid template strings array");return cn!==void 0?cn.createHTML(r):r}var qs=(n,r)=>{let e=n.length-1,t=[],i,s=r===2?"<svg>":r===3?"<math>":"",a=rt;for(let d=0;d<e;d++){let l=n[d],u,h,g=-1,v=0;for(;v<l.length&&(a.lastIndex=v,h=a.exec(l),h!==null);)v=a.lastIndex,a===rt?h[1]==="!--"?a=pn:h[1]!==void 0?a=un:h[2]!==void 0?(bn.test(h[2])&&(i=RegExp("</"+h[2],"g")),a=Ce):h[3]!==void 0&&(a=Ce):a===Ce?h[0]===">"?(a=i??rt,g=-1):h[1]===void 0?g=-2:(g=a.lastIndex-h[2].length,u=h[1],a=h[3]===void 0?Ce:h[3]==='"'?gn:hn):a===gn||a===hn?a=Ce:a===pn||a===un?a=rt:(a=Ce,i=void 0);let m=a===Ce&&n[d+1].startsWith("/>")?" ":"";s+=a===rt?l+Ns:g>=0?(t.push(u),l.slice(0,g)+mn+l.slice(g)+$e+m):l+$e+(g===-2?d:m)}return[xn(n,s+(n[e]||"<?>")+(r===2?"</svg>":r===3?"</math>":"")),t]},st=class n{constructor({strings:r,_$litType$:e},t){let i;this.parts=[];let s=0,a=0,d=r.length-1,l=this.parts,[u,h]=qs(r,e);if(this.el=n.createElement(u,t),Pe.currentNode=this.el.content,e===2||e===3){let g=this.el.content.firstChild;g.replaceWith(...g.childNodes)}for(;(i=Pe.nextNode())!==null&&l.length<d;){if(i.nodeType===1){if(i.hasAttributes())for(let g of i.getAttributeNames())if(g.endsWith(mn)){let v=h[a++],m=i.getAttribute(g).split($e),b=/([.?@])?(.*)/.exec(v);l.push({type:1,index:s,name:b[2],strings:m,ctor:b[1]==="."?dr:b[1]==="?"?lr:b[1]==="@"?cr:Ne}),i.removeAttribute(g)}else g.startsWith($e)&&(l.push({type:6,index:s}),i.removeAttribute(g));if(bn.test(i.tagName)){let g=i.textContent.split($e),v=g.length-1;if(v>0){i.textContent=kt?kt.emptyScript:"";for(let m=0;m<v;m++)i.append(g[m],nt()),Pe.nextNode(),l.push({type:2,index:++s});i.append(g[v],nt())}}}else if(i.nodeType===8)if(i.data===vn)l.push({type:2,index:s});else{let g=-1;for(;(g=i.data.indexOf($e,g+1))!==-1;)l.push({type:7,index:s}),g+=$e.length-1}s++}}static createElement(r,e){let t=Ae.createElement("template");return t.innerHTML=r,t}};function Oe(n,r,e=n,t){if(r===le)return r;let i=t!==void 0?e._$Co?.[t]:e._$Cl,s=it(r)?void 0:r._$litDirective$;return i?.constructor!==s&&(i?._$AO?.(!1),s===void 0?i=void 0:(i=new s(n),i._$AT(n,e,t)),t!==void 0?(e._$Co??=[])[t]=i:e._$Cl=i),i!==void 0&&(r=Oe(n,i._$AS(n,r.values),i,t)),r}var ar=class{constructor(r,e){this._$AV=[],this._$AN=void 0,this._$AD=r,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(r){let{el:{content:e},parts:t}=this._$AD,i=(r?.creationScope??Ae).importNode(e,!0);Pe.currentNode=i;let s=Pe.nextNode(),a=0,d=0,l=t[0];for(;l!==void 0;){if(a===l.index){let u;l.type===2?u=new ot(s,s.nextSibling,this,r):l.type===1?u=new l.ctor(s,l.name,l.strings,this,r):l.type===6&&(u=new pr(s,this,r)),this._$AV.push(u),l=t[++d]}a!==l?.index&&(s=Pe.nextNode(),a++)}return Pe.currentNode=Ae,i}p(r){let e=0;for(let t of this._$AV)t!==void 0&&(t.strings!==void 0?(t._$AI(r,t,e),e+=t.strings.length-2):t._$AI(r[e])),e++}},ot=class n{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(r,e,t,i){this.type=2,this._$AH=c,this._$AN=void 0,this._$AA=r,this._$AB=e,this._$AM=t,this.options=i,this._$Cv=i?.isConnected??!0}get parentNode(){let r=this._$AA.parentNode,e=this._$AM;return e!==void 0&&r?.nodeType===11&&(r=e.parentNode),r}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(r,e=this){r=Oe(this,r,e),it(r)?r===c||r==null||r===""?(this._$AH!==c&&this._$AR(),this._$AH=c):r!==this._$AH&&r!==le&&this._(r):r._$litType$!==void 0?this.$(r):r.nodeType!==void 0?this.T(r):Hs(r)?this.k(r):this._(r)}O(r){return this._$AA.parentNode.insertBefore(r,this._$AB)}T(r){this._$AH!==r&&(this._$AR(),this._$AH=this.O(r))}_(r){this._$AH!==c&&it(this._$AH)?this._$AA.nextSibling.data=r:this.T(Ae.createTextNode(r)),this._$AH=r}$(r){let{values:e,_$litType$:t}=r,i=typeof t=="number"?this._$AC(r):(t.el===void 0&&(t.el=st.createElement(xn(t.h,t.h[0]),this.options)),t);if(this._$AH?._$AD===i)this._$AH.p(e);else{let s=new ar(i,this),a=s.u(this.options);s.p(e),this.T(a),this._$AH=s}}_$AC(r){let e=fn.get(r.strings);return e===void 0&&fn.set(r.strings,e=new st(r)),e}k(r){hr(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,t,i=0;for(let s of r)i===e.length?e.push(t=new n(this.O(nt()),this.O(nt()),this,this.options)):t=e[i],t._$AI(s),i++;i<e.length&&(this._$AR(t&&t._$AB.nextSibling,i),e.length=i)}_$AR(r=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);r!==this._$AB;){let t=ln(r).nextSibling;ln(r).remove(),r=t}}setConnected(r){this._$AM===void 0&&(this._$Cv=r,this._$AP?.(r))}},Ne=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(r,e,t,i,s){this.type=1,this._$AH=c,this._$AN=void 0,this.element=r,this.name=e,this._$AM=i,this.options=s,t.length>2||t[0]!==""||t[1]!==""?(this._$AH=Array(t.length-1).fill(new String),this.strings=t):this._$AH=c}_$AI(r,e=this,t,i){let s=this.strings,a=!1;if(s===void 0)r=Oe(this,r,e,0),a=!it(r)||r!==this._$AH&&r!==le,a&&(this._$AH=r);else{let d=r,l,u;for(r=s[0],l=0;l<s.length-1;l++)u=Oe(this,d[t+l],e,l),u===le&&(u=this._$AH[l]),a||=!it(u)||u!==this._$AH[l],u===c?r=c:r!==c&&(r+=(u??"")+s[l+1]),this._$AH[l]=u}a&&!i&&this.j(r)}j(r){r===c?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,r??"")}},dr=class extends Ne{constructor(){super(...arguments),this.type=3}j(r){this.element[this.name]=r===c?void 0:r}},lr=class extends Ne{constructor(){super(...arguments),this.type=4}j(r){this.element.toggleAttribute(this.name,!!r&&r!==c)}},cr=class extends Ne{constructor(r,e,t,i,s){super(r,e,t,i,s),this.type=5}_$AI(r,e=this){if((r=Oe(this,r,e,0)??c)===le)return;let t=this._$AH,i=r===c&&t!==c||r.capture!==t.capture||r.once!==t.once||r.passive!==t.passive,s=r!==c&&(t===c||i);i&&this.element.removeEventListener(this.name,this,t),s&&this.element.addEventListener(this.name,this,r),this._$AH=r}handleEvent(r){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,r):this._$AH.handleEvent(r)}},pr=class{constructor(r,e,t){this.element=r,this.type=6,this._$AN=void 0,this._$AM=e,this.options=t}get _$AU(){return this._$AM._$AU}_$AI(r){Oe(this,r)}};var Vs=ur.litHtmlPolyfillSupport;Vs?.(st,ot),(ur.litHtmlVersions??=[]).push("3.3.3");var yn=(n,r,e)=>{let t=e?.renderBefore??r,i=t._$litPart$;if(i===void 0){let s=e?.renderBefore??null;t._$litPart$=i=new ot(r.insertBefore(nt(),s),s,void 0,e??{})}return i._$AI(n),i};var fr=globalThis,E=class extends fe{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let r=super.createRenderRoot();return this.renderOptions.renderBefore??=r.firstChild,r}update(r){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(r),this._$Do=yn(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return le}};E._$litElement$=!0,E.finalized=!0,fr.litElementHydrateSupport?.({LitElement:E});var Ws=fr.litElementPolyfillSupport;Ws?.({LitElement:E});(fr.litElementVersions??=[]).push("4.2.2");var B=A`
+var Vs=Object.defineProperty;var Ws=Object.getOwnPropertyDescriptor;var h=(n,r,e,t)=>{for(var i=t>1?void 0:t?Ws(r,e):r,s=n.length-1,a;s>=0;s--)(a=n[s])&&(i=(t?a(r,e,i):a(i))||i);return t&&i&&Vs(r,e,i),i};var un=["list_skills","list_instances","search","resolve","expand","neighbours","update_page","delete_page","ingest_upload","provenance_ancestry"],js=["fetch_blob","validate","capture_event","list_events","list_inbox","assign_event","dismiss_event","query_instance","list_drafts","diff_draft","promote_draft","discard_draft"],Us=[...un,...js],Gs=new Set(un),Ks=new Set(Us);function yt(n,r){return r==="personal"?n.filter(e=>Gs.has(e.name)):r==="knowledge"?n.filter(e=>Ks.has(e.name)):[...n]}var kt=globalThis,wt=kt.ShadowRoot&&(kt.ShadyCSS===void 0||kt.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,cr=Symbol(),hn=new WeakMap,tt=class{constructor(r,e,t){if(this._$cssResult$=!0,t!==cr)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=r,this.t=e}get styleSheet(){let r=this.o,e=this.t;if(wt&&r===void 0){let t=e!==void 0&&e.length===1;t&&(r=hn.get(e)),r===void 0&&((this.o=r=new CSSStyleSheet).replaceSync(this.cssText),t&&hn.set(e,r))}return r}toString(){return this.cssText}},gn=n=>new tt(typeof n=="string"?n:n+"",void 0,cr),F=(n,...r)=>{let e=n.length===1?n[0]:r.reduce((t,i,s)=>t+(a=>{if(a._$cssResult$===!0)return a.cssText;if(typeof a=="number")return a;throw Error("Value passed to 'css' function must be a 'css' function result: "+a+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(i)+n[s+1],n[0]);return new tt(e,n,cr)},fn=(n,r)=>{if(wt)n.adoptedStyleSheets=r.map(e=>e instanceof CSSStyleSheet?e:e.styleSheet);else for(let e of r){let t=document.createElement("style"),i=kt.litNonce;i!==void 0&&t.setAttribute("nonce",i),t.textContent=e.cssText,n.appendChild(t)}},pr=wt?n=>n:n=>n instanceof CSSStyleSheet?(r=>{let e="";for(let t of r.cssRules)e+=t.cssText;return gn(e)})(n):n;var{is:Qs,defineProperty:Ys,getOwnPropertyDescriptor:Js,getOwnPropertyNames:Xs,getOwnPropertySymbols:Zs,getPrototypeOf:eo}=Object,$t=globalThis,mn=$t.trustedTypes,to=mn?mn.emptyScript:"",ro=$t.reactiveElementPolyfillSupport,rt=(n,r)=>n,nt={toAttribute(n,r){switch(r){case Boolean:n=n?to:null;break;case Object:case Array:n=n==null?n:JSON.stringify(n)}return n},fromAttribute(n,r){let e=n;switch(r){case Boolean:e=n!==null;break;case Number:e=n===null?null:Number(n);break;case Object:case Array:try{e=JSON.parse(n)}catch{e=null}}return e}},_t=(n,r)=>!Qs(n,r),vn={attribute:!0,type:String,converter:nt,reflect:!1,useDefault:!1,hasChanged:_t};Symbol.metadata??=Symbol("metadata"),$t.litPropertyMetadata??=new WeakMap;var be=class extends HTMLElement{static addInitializer(r){this._$Ei(),(this.l??=[]).push(r)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(r,e=vn){if(e.state&&(e.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(r)&&((e=Object.create(e)).wrapped=!0),this.elementProperties.set(r,e),!e.noAccessor){let t=Symbol(),i=this.getPropertyDescriptor(r,t,e);i!==void 0&&Ys(this.prototype,r,i)}}static getPropertyDescriptor(r,e,t){let{get:i,set:s}=Js(this.prototype,r)??{get(){return this[e]},set(a){this[e]=a}};return{get:i,set(a){let d=i?.call(this);s?.call(this,a),this.requestUpdate(r,d,t)},configurable:!0,enumerable:!0}}static getPropertyOptions(r){return this.elementProperties.get(r)??vn}static _$Ei(){if(this.hasOwnProperty(rt("elementProperties")))return;let r=eo(this);r.finalize(),r.l!==void 0&&(this.l=[...r.l]),this.elementProperties=new Map(r.elementProperties)}static finalize(){if(this.hasOwnProperty(rt("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(rt("properties"))){let e=this.properties,t=[...Xs(e),...Zs(e)];for(let i of t)this.createProperty(i,e[i])}let r=this[Symbol.metadata];if(r!==null){let e=litPropertyMetadata.get(r);if(e!==void 0)for(let[t,i]of e)this.elementProperties.set(t,i)}this._$Eh=new Map;for(let[e,t]of this.elementProperties){let i=this._$Eu(e,t);i!==void 0&&this._$Eh.set(i,e)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(r){let e=[];if(Array.isArray(r)){let t=new Set(r.flat(1/0).reverse());for(let i of t)e.unshift(pr(i))}else r!==void 0&&e.push(pr(r));return e}static _$Eu(r,e){let t=e.attribute;return t===!1?void 0:typeof t=="string"?t:typeof r=="string"?r.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(r=>this.enableUpdating=r),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(r=>r(this))}addController(r){(this._$EO??=new Set).add(r),this.renderRoot!==void 0&&this.isConnected&&r.hostConnected?.()}removeController(r){this._$EO?.delete(r)}_$E_(){let r=new Map,e=this.constructor.elementProperties;for(let t of e.keys())this.hasOwnProperty(t)&&(r.set(t,this[t]),delete this[t]);r.size>0&&(this._$Ep=r)}createRenderRoot(){let r=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return fn(r,this.constructor.elementStyles),r}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(r=>r.hostConnected?.())}enableUpdating(r){}disconnectedCallback(){this._$EO?.forEach(r=>r.hostDisconnected?.())}attributeChangedCallback(r,e,t){this._$AK(r,t)}_$ET(r,e){let t=this.constructor.elementProperties.get(r),i=this.constructor._$Eu(r,t);if(i!==void 0&&t.reflect===!0){let s=(t.converter?.toAttribute!==void 0?t.converter:nt).toAttribute(e,t.type);this._$Em=r,s==null?this.removeAttribute(i):this.setAttribute(i,s),this._$Em=null}}_$AK(r,e){let t=this.constructor,i=t._$Eh.get(r);if(i!==void 0&&this._$Em!==i){let s=t.getPropertyOptions(i),a=typeof s.converter=="function"?{fromAttribute:s.converter}:s.converter?.fromAttribute!==void 0?s.converter:nt;this._$Em=i;let d=a.fromAttribute(e,s.type);this[i]=d??this._$Ej?.get(i)??d,this._$Em=null}}requestUpdate(r,e,t,i=!1,s){if(r!==void 0){let a=this.constructor;if(i===!1&&(s=this[r]),t??=a.getPropertyOptions(r),!((t.hasChanged??_t)(s,e)||t.useDefault&&t.reflect&&s===this._$Ej?.get(r)&&!this.hasAttribute(a._$Eu(r,t))))return;this.C(r,e,t)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(r,e,{useDefault:t,reflect:i,wrapped:s},a){t&&!(this._$Ej??=new Map).has(r)&&(this._$Ej.set(r,a??e??this[r]),s!==!0||a!==void 0)||(this._$AL.has(r)||(this.hasUpdated||t||(e=void 0),this._$AL.set(r,e)),i===!0&&this._$Em!==r&&(this._$Eq??=new Set).add(r))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(e){Promise.reject(e)}let r=this.scheduleUpdate();return r!=null&&await r,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[i,s]of this._$Ep)this[i]=s;this._$Ep=void 0}let t=this.constructor.elementProperties;if(t.size>0)for(let[i,s]of t){let{wrapped:a}=s,d=this[i];a!==!0||this._$AL.has(i)||d===void 0||this.C(i,void 0,s,d)}}let r=!1,e=this._$AL;try{r=this.shouldUpdate(e),r?(this.willUpdate(e),this._$EO?.forEach(t=>t.hostUpdate?.()),this.update(e)):this._$EM()}catch(t){throw r=!1,this._$EM(),t}r&&this._$AE(e)}willUpdate(r){}_$AE(r){this._$EO?.forEach(e=>e.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(r)),this.updated(r)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(r){return!0}update(r){this._$Eq&&=this._$Eq.forEach(e=>this._$ET(e,this[e])),this._$EM()}updated(r){}firstUpdated(r){}};be.elementStyles=[],be.shadowRootOptions={mode:"open"},be[rt("elementProperties")]=new Map,be[rt("finalized")]=new Map,ro?.({ReactiveElement:be}),($t.reactiveElementVersions??=[]).push("2.1.2");var br=globalThis,bn=n=>n,Tt=br.trustedTypes,xn=Tt?Tt.createPolicy("lit-html",{createHTML:n=>n}):void 0,Tn="$lit$",Te=`lit$${Math.random().toFixed(9).slice(2)}$`,Sn="?"+Te,no=`<${Sn}>`,Fe=document,st=()=>Fe.createComment(""),ot=n=>n===null||typeof n!="object"&&typeof n!="function",xr=Array.isArray,io=n=>xr(n)||typeof n?.[Symbol.iterator]=="function",ur=`[ 	
+\f\r]`,it=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,yn=/-->/g,kn=/>/g,Pe=RegExp(`>|${ur}(?:([^\\s"'>=/]+)(${ur}*=${ur}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),wn=/'/g,$n=/"/g,Rn=/^(?:script|style|textarea|title)$/i,yr=n=>(r,...e)=>({_$litType$:n,strings:r,values:e}),o=yr(1),K=yr(2),Zd=yr(3),pe=Symbol.for("lit-noChange"),c=Symbol.for("lit-nothing"),_n=new WeakMap,Me=Fe.createTreeWalker(Fe,129);function In(n,r){if(!xr(n)||!n.hasOwnProperty("raw"))throw Error("invalid template strings array");return xn!==void 0?xn.createHTML(r):r}var so=(n,r)=>{let e=n.length-1,t=[],i,s=r===2?"<svg>":r===3?"<math>":"",a=it;for(let d=0;d<e;d++){let l=n[d],g,u,p=-1,v=0;for(;v<l.length&&(a.lastIndex=v,u=a.exec(l),u!==null);)v=a.lastIndex,a===it?u[1]==="!--"?a=yn:u[1]!==void 0?a=kn:u[2]!==void 0?(Rn.test(u[2])&&(i=RegExp("</"+u[2],"g")),a=Pe):u[3]!==void 0&&(a=Pe):a===Pe?u[0]===">"?(a=i??it,p=-1):u[1]===void 0?p=-2:(p=a.lastIndex-u[2].length,g=u[1],a=u[3]===void 0?Pe:u[3]==='"'?$n:wn):a===$n||a===wn?a=Pe:a===yn||a===kn?a=it:(a=Pe,i=void 0);let m=a===Pe&&n[d+1].startsWith("/>")?" ":"";s+=a===it?l+no:p>=0?(t.push(g),l.slice(0,p)+Tn+l.slice(p)+Te+m):l+Te+(p===-2?d:m)}return[In(n,s+(n[e]||"<?>")+(r===2?"</svg>":r===3?"</math>":"")),t]},at=class n{constructor({strings:r,_$litType$:e},t){let i;this.parts=[];let s=0,a=0,d=r.length-1,l=this.parts,[g,u]=so(r,e);if(this.el=n.createElement(g,t),Me.currentNode=this.el.content,e===2||e===3){let p=this.el.content.firstChild;p.replaceWith(...p.childNodes)}for(;(i=Me.nextNode())!==null&&l.length<d;){if(i.nodeType===1){if(i.hasAttributes())for(let p of i.getAttributeNames())if(p.endsWith(Tn)){let v=u[a++],m=i.getAttribute(p).split(Te),b=/([.?@])?(.*)/.exec(v);l.push({type:1,index:s,name:b[2],strings:m,ctor:b[1]==="."?gr:b[1]==="?"?fr:b[1]==="@"?mr:qe}),i.removeAttribute(p)}else p.startsWith(Te)&&(l.push({type:6,index:s}),i.removeAttribute(p));if(Rn.test(i.tagName)){let p=i.textContent.split(Te),v=p.length-1;if(v>0){i.textContent=Tt?Tt.emptyScript:"";for(let m=0;m<v;m++)i.append(p[m],st()),Me.nextNode(),l.push({type:2,index:++s});i.append(p[v],st())}}}else if(i.nodeType===8)if(i.data===Sn)l.push({type:2,index:s});else{let p=-1;for(;(p=i.data.indexOf(Te,p+1))!==-1;)l.push({type:7,index:s}),p+=Te.length-1}s++}}static createElement(r,e){let t=Fe.createElement("template");return t.innerHTML=r,t}};function He(n,r,e=n,t){if(r===pe)return r;let i=t!==void 0?e._$Co?.[t]:e._$Cl,s=ot(r)?void 0:r._$litDirective$;return i?.constructor!==s&&(i?._$AO?.(!1),s===void 0?i=void 0:(i=new s(n),i._$AT(n,e,t)),t!==void 0?(e._$Co??=[])[t]=i:e._$Cl=i),i!==void 0&&(r=He(n,i._$AS(n,r.values),i,t)),r}var hr=class{constructor(r,e){this._$AV=[],this._$AN=void 0,this._$AD=r,this._$AM=e}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(r){let{el:{content:e},parts:t}=this._$AD,i=(r?.creationScope??Fe).importNode(e,!0);Me.currentNode=i;let s=Me.nextNode(),a=0,d=0,l=t[0];for(;l!==void 0;){if(a===l.index){let g;l.type===2?g=new dt(s,s.nextSibling,this,r):l.type===1?g=new l.ctor(s,l.name,l.strings,this,r):l.type===6&&(g=new vr(s,this,r)),this._$AV.push(g),l=t[++d]}a!==l?.index&&(s=Me.nextNode(),a++)}return Me.currentNode=Fe,i}p(r){let e=0;for(let t of this._$AV)t!==void 0&&(t.strings!==void 0?(t._$AI(r,t,e),e+=t.strings.length-2):t._$AI(r[e])),e++}},dt=class n{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(r,e,t,i){this.type=2,this._$AH=c,this._$AN=void 0,this._$AA=r,this._$AB=e,this._$AM=t,this.options=i,this._$Cv=i?.isConnected??!0}get parentNode(){let r=this._$AA.parentNode,e=this._$AM;return e!==void 0&&r?.nodeType===11&&(r=e.parentNode),r}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(r,e=this){r=He(this,r,e),ot(r)?r===c||r==null||r===""?(this._$AH!==c&&this._$AR(),this._$AH=c):r!==this._$AH&&r!==pe&&this._(r):r._$litType$!==void 0?this.$(r):r.nodeType!==void 0?this.T(r):io(r)?this.k(r):this._(r)}O(r){return this._$AA.parentNode.insertBefore(r,this._$AB)}T(r){this._$AH!==r&&(this._$AR(),this._$AH=this.O(r))}_(r){this._$AH!==c&&ot(this._$AH)?this._$AA.nextSibling.data=r:this.T(Fe.createTextNode(r)),this._$AH=r}$(r){let{values:e,_$litType$:t}=r,i=typeof t=="number"?this._$AC(r):(t.el===void 0&&(t.el=at.createElement(In(t.h,t.h[0]),this.options)),t);if(this._$AH?._$AD===i)this._$AH.p(e);else{let s=new hr(i,this),a=s.u(this.options);s.p(e),this.T(a),this._$AH=s}}_$AC(r){let e=_n.get(r.strings);return e===void 0&&_n.set(r.strings,e=new at(r)),e}k(r){xr(this._$AH)||(this._$AH=[],this._$AR());let e=this._$AH,t,i=0;for(let s of r)i===e.length?e.push(t=new n(this.O(st()),this.O(st()),this,this.options)):t=e[i],t._$AI(s),i++;i<e.length&&(this._$AR(t&&t._$AB.nextSibling,i),e.length=i)}_$AR(r=this._$AA.nextSibling,e){for(this._$AP?.(!1,!0,e);r!==this._$AB;){let t=bn(r).nextSibling;bn(r).remove(),r=t}}setConnected(r){this._$AM===void 0&&(this._$Cv=r,this._$AP?.(r))}},qe=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(r,e,t,i,s){this.type=1,this._$AH=c,this._$AN=void 0,this.element=r,this.name=e,this._$AM=i,this.options=s,t.length>2||t[0]!==""||t[1]!==""?(this._$AH=Array(t.length-1).fill(new String),this.strings=t):this._$AH=c}_$AI(r,e=this,t,i){let s=this.strings,a=!1;if(s===void 0)r=He(this,r,e,0),a=!ot(r)||r!==this._$AH&&r!==pe,a&&(this._$AH=r);else{let d=r,l,g;for(r=s[0],l=0;l<s.length-1;l++)g=He(this,d[t+l],e,l),g===pe&&(g=this._$AH[l]),a||=!ot(g)||g!==this._$AH[l],g===c?r=c:r!==c&&(r+=(g??"")+s[l+1]),this._$AH[l]=g}a&&!i&&this.j(r)}j(r){r===c?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,r??"")}},gr=class extends qe{constructor(){super(...arguments),this.type=3}j(r){this.element[this.name]=r===c?void 0:r}},fr=class extends qe{constructor(){super(...arguments),this.type=4}j(r){this.element.toggleAttribute(this.name,!!r&&r!==c)}},mr=class extends qe{constructor(r,e,t,i,s){super(r,e,t,i,s),this.type=5}_$AI(r,e=this){if((r=He(this,r,e,0)??c)===pe)return;let t=this._$AH,i=r===c&&t!==c||r.capture!==t.capture||r.once!==t.once||r.passive!==t.passive,s=r!==c&&(t===c||i);i&&this.element.removeEventListener(this.name,this,t),s&&this.element.addEventListener(this.name,this,r),this._$AH=r}handleEvent(r){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,r):this._$AH.handleEvent(r)}},vr=class{constructor(r,e,t){this.element=r,this.type=6,this._$AN=void 0,this._$AM=e,this.options=t}get _$AU(){return this._$AM._$AU}_$AI(r){He(this,r)}};var oo=br.litHtmlPolyfillSupport;oo?.(at,dt),(br.litHtmlVersions??=[]).push("3.3.3");var En=(n,r,e)=>{let t=e?.renderBefore??r,i=t._$litPart$;if(i===void 0){let s=e?.renderBefore??null;t._$litPart$=i=new dt(r.insertBefore(st(),s),s,void 0,e??{})}return i._$AI(n),i};var kr=globalThis,A=class extends be{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let r=super.createRenderRoot();return this.renderOptions.renderBefore??=r.firstChild,r}update(r){let e=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(r),this._$Do=En(e,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return pe}};A._$litElement$=!0,A.finalized=!0,kr.litElementHydrateSupport?.({LitElement:A});var ao=kr.litElementPolyfillSupport;ao?.({LitElement:A});(kr.litElementVersions??=[]).push("4.2.2");var B=F`
   :host {
     --escurel-skill: var(--vscode-charts-purple, #6D28D9);
     --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
@@ -131,7 +131,7 @@ var Ss=Object.defineProperty;var Rs=Object.getOwnPropertyDescriptor;var p=(n,r,e
       forced-color-adjust: auto;
     }
   }
-`,wt=A`
+`,St=F`
   .split {
     position: relative;
     display: inline-flex;
@@ -205,7 +205,7 @@ var Ss=Object.defineProperty;var Rs=Object.getOwnPropertyDescriptor;var p=(n,r,e
     font-size: 0.85em;
     color: var(--escurel-muted);
   }
-`,kn=A`
+`,Cn=F`
   escurel-field {
     display: contents;
   }
@@ -250,35 +250,35 @@ var Ss=Object.defineProperty;var Rs=Object.getOwnPropertyDescriptor;var p=(n,r,e
   textarea:disabled {
     opacity: 0.8;
   }
-`;var js=Object.freeze({"--vscode-font-family":'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',"--vscode-font-size":"13px","--vscode-editor-font-family":"ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace","--vscode-editor-background":"#FFFFFF","--vscode-sideBar-background":"#F8FAFC","--vscode-editorWidget-background":"#F8FAFC","--vscode-menu-background":"#FFFFFF","--vscode-menu-foreground":"#0F172A","--vscode-menu-border":"#E2E8F0","--vscode-menu-selectionBackground":"#F1F5F9","--vscode-menu-selectionForeground":"#0F172A","--vscode-foreground":"#0F172A","--vscode-descriptionForeground":"#475569","--vscode-widget-border":"#E2E8F0","--vscode-panel-border":"#E2E8F0","--vscode-focusBorder":"#0B4F4A","--vscode-button-background":"#0B4F4A","--vscode-button-foreground":"#FFFFFF","--vscode-button-hoverBackground":"#093E3A","--vscode-button-secondaryBackground":"#F8FAFC","--vscode-button-secondaryForeground":"#0F172A","--vscode-button-secondaryHoverBackground":"#E2E8F0","--vscode-badge-background":"#F1F5F9","--vscode-badge-foreground":"#0F172A","--vscode-input-background":"#FFFFFF","--vscode-input-foreground":"#0F172A","--vscode-input-border":"#CBD5E1","--vscode-list-hoverBackground":"#F1F5F9","--vscode-editor-inactiveSelectionBackground":"#E2E8F0","--vscode-textLink-foreground":"#0B4F4A","--vscode-textLink-activeForeground":"#093E3A","--vscode-textBlockQuote-background":"#F8FAFC","--vscode-textCodeBlock-background":"#F8FAFC","--vscode-charts-purple":"#6D28D9","--vscode-charts-blue":"#0B4F4A","--vscode-charts-orange":"#B45309","--vscode-charts-green":"#047857","--vscode-errorForeground":"#B91C1C","--vscode-editorWarning-foreground":"#B45309","--vscode-editorInfo-foreground":"#0B4F4A","--vscode-widget-shadow":"rgba(15, 23, 42, 0.08)"}),Nd=`:root {
-${Object.entries(js).map(([n,r])=>`  ${n}: ${r};`).join(`
+`;var lo=Object.freeze({"--vscode-font-family":'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',"--vscode-font-size":"13px","--vscode-editor-font-family":"ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace","--vscode-editor-background":"#FFFFFF","--vscode-sideBar-background":"#F8FAFC","--vscode-editorWidget-background":"#F8FAFC","--vscode-menu-background":"#FFFFFF","--vscode-menu-foreground":"#0F172A","--vscode-menu-border":"#E2E8F0","--vscode-menu-selectionBackground":"#F1F5F9","--vscode-menu-selectionForeground":"#0F172A","--vscode-foreground":"#0F172A","--vscode-descriptionForeground":"#475569","--vscode-widget-border":"#E2E8F0","--vscode-panel-border":"#E2E8F0","--vscode-focusBorder":"#0B4F4A","--vscode-button-background":"#0B4F4A","--vscode-button-foreground":"#FFFFFF","--vscode-button-hoverBackground":"#093E3A","--vscode-button-secondaryBackground":"#F8FAFC","--vscode-button-secondaryForeground":"#0F172A","--vscode-button-secondaryHoverBackground":"#E2E8F0","--vscode-badge-background":"#F1F5F9","--vscode-badge-foreground":"#0F172A","--vscode-input-background":"#FFFFFF","--vscode-input-foreground":"#0F172A","--vscode-input-border":"#CBD5E1","--vscode-list-hoverBackground":"#F1F5F9","--vscode-editor-inactiveSelectionBackground":"#E2E8F0","--vscode-textLink-foreground":"#0B4F4A","--vscode-textLink-activeForeground":"#093E3A","--vscode-textBlockQuote-background":"#F8FAFC","--vscode-textCodeBlock-background":"#F8FAFC","--vscode-charts-purple":"#6D28D9","--vscode-charts-blue":"#0B4F4A","--vscode-charts-orange":"#B45309","--vscode-charts-green":"#047857","--vscode-errorForeground":"#B91C1C","--vscode-editorWarning-foreground":"#B45309","--vscode-editorInfo-foreground":"#0B4F4A","--vscode-widget-shadow":"rgba(15, 23, 42, 0.08)"}),gl=`:root {
+${Object.entries(lo).map(([n,r])=>`  ${n}: ${r};`).join(`
 `)}
-}`;var Me=class extends Error{constructor(r,e){super(r),this.name="EscurelRpcError",this.code=e}};function wn(n){return n!==null&&typeof n=="object"?n:void 0}function $t(n,r="The request failed."){if(n instanceof Me)return n;if(typeof n=="string")return new Me(n||r);let e=wn(n),t=[wn(e?.data)?.code,e?.code].find(s=>typeof s=="string"&&s!==""),i=typeof e?.message=="string"&&e.message?e.message:r;return new Me(i,t)}function X(n){return n instanceof Error?n.message:String(n)}function Us(n){if(!(n.label_skill!=="escurel:run-control-result"||!n.body))try{let r=JSON.parse(n.body);if(!r||typeof r!="object")return;let e=r;if(typeof e.action!="string"||typeof e.outcome!="string")return;let t=n.provenance?.control;return{action:e.action,outcome:e.outcome,runId:typeof e.run_id=="string"?e.run_id:null,detail:typeof e.detail=="string"?e.detail:null,newRunId:typeof e.new_run_id=="string"?e.new_run_id:void 0,requestEventId:typeof t?.request_event_id=="string"?t.request_event_id:void 0}}catch{return}}function at(n){switch(n.outcome){case"cancelled":return"Run cancelled.";case"injected":return"Message sent. The agent reads it as its next turn.";case"unsupported":return`This agent${n.detail?` (${n.detail})`:""} cannot take a message while it runs.`;case"not_live":return`That run is not running any more${n.detail?` (${n.detail})`:""}.`;case"requeued":{let r=n.action==="retry"?"Retried":"Requeued";return n.newRunId?`${r}; a new run has started.`:`${r}.`}case"paused":return"Agents paused.";case"resumed":return"Agents resumed.";case"refused":return n.detail?`The runner refused: ${n.detail}.`:"The runner refused that request.";default:return n.outcome}}function Gs(n,r){for(let e of n){let t=Us(e);if(t?.action===r.action&&t.requestEventId===r.eventId&&(!r.runId||t.runId===r.runId))return t}}async function $n(n,r,e=5){let t;for(let i=0;i<e;i+=1){let{events:s,next_cursor:a,has_more:d}=await n(t),l=Gs(s,r);if(l)return l;if(!d||!a)return;t=a}}async function _n(n){let r=n.now()+n.timeoutMs,e=!1;for(;!n.cancelled()&&n.now()<r;){try{let t=await n.find();if(e=!1,t!==void 0)return{kind:"result",result:t}}catch{e=!0}if(n.cancelled())break;await n.sleep(n.intervalMs)}return n.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:e}}function Ks(n,r){return r&&(n===9||n===10)?!1:n<=31||n>=127&&n<=159||n>=8203&&n<=8207||n>=8234&&n<=8238||n>=8288&&n<=8292||n>=8294&&n<=8297||n===65279}function mr(n,r){let e="";for(let t of n)Ks(t.codePointAt(0),r)||(e+=t);return e}function T(n,r=400){n.length>r*8&&(n=n.slice(0,r*8));let e=mr(n.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),t=[...e];return t.length<=r?e:`${t.slice(0,r-1).join("")}\u2026`}function me(n,r=4e3){n.length>r*4&&(n=n.slice(0,r*4));let e=[...mr(n.replace(/\r\n?/g,`
-`),!0)];return e.length<=r?e.join(""):e.slice(0,r).join("")}function Tn(n,r=400){return[...mr(n.length>r*4?n.slice(0,r*4):n,!1)].slice(0,r).join("")}function Fe(n){return n.split("/").pop().replace(/\.md$/,"")}function O(n,r){let e=Fe(n);if(r)return T(e.startsWith(`${r}__`)?e.slice(r.length+2):e,160);let t=e.indexOf("__");return T(t>=0?e.slice(t+2):e,160)}function vr(n){let r=/(?:^|\/)instances\/(.+)$/.exec(n);if(!r)return;let e=r[1],t=e.indexOf("/");if(t>0)return e.slice(0,t);let i=e.replace(/\.md$/,""),s=i.indexOf("__");return s>0?i.slice(0,s):void 0}var br=8192;function Qs(n,r){let e=(r??"").trim().toLowerCase(),t=n?.harnesses?.find(i=>i.name.trim().toLowerCase()===e);return typeof t?.supports_inject=="boolean"?t.supports_inject:void 0}function Sn(n){if(n.status!=="running")return;let r=n.harness?.trim();if(!r)return{available:!1,reason:"This run does not say which agent runs it, so it cannot be steered from here."};switch(Qs(n.heldBy,r)){case!0:return{available:!0};case!1:return{available:!1,reason:`The ${r} agent cannot take a message while it runs.`};case void 0:return{available:!0,hint:`Whether the ${r} agent can take a message is not known here; the runner says if it cannot.`}}}function dt(n){if(!n.trim())return"Write a message first.";if(new TextEncoder().encode(n).length>br)return"The message is too long: at most 8 KiB."}function Rn(n){switch(n.kind){case"refused":return{sent:!1,message:n.message};case"result":return{sent:n.result.outcome==="injected",message:at(n.result)};case"timeout":return{sent:!0,message:n.lookupFailed?"Sent, but the answer could not be read. The run shows the message if it arrived.":"Sent. The runner has not answered yet; the run shows the message when it arrives."};case"cancelled":return{sent:!1,message:"Not sent."}}}var Ys="escurel:run-control",Xs="escurel:run-control-result";function ie(n){let r=n.filter(s=>s.status==="online"),e=new Map,t=0,i=0;for(let s of r){t+=s.live_runs??0,i+=s.max_concurrent??0;for(let a of s.harnesses??[]){if(a.available===!1)continue;let d=a.name.trim().toLowerCase();if(!d)continue;let l=e.get(d);l?l.supports_inject!==!0&&a.supports_inject===!0&&e.set(d,a):e.set(d,a)}}return{onlineCount:r.length,onlineRunners:r,harnesses:[...e.values()],liveRuns:t,maxConcurrent:i}}function _t(n){let r=n.skill.trim();if(!r)throw new Error("A skill name is required to trigger a run.");let e=n.pageId?.trim(),t=n.harness?.trim(),i=n.title?.trim()||(e?O(e):"Started from the workbench"),s=n.body?.trim()||"Started from the workbench.";return{label_skill:r,...e?{instance_page_id:e}:{},source:"workbench",mime:"text/plain",title:i,body:s,provenance:{manual:{mode:n.mode,...t?{harness:t}:{}}}}}function In(n){let r=n.skill.trim(),e=n.planRunId.trim();if(!r)throw new Error("A skill name is required to approve a plan.");if(!e)throw new Error("Approving a plan needs the plan run id.");let t=n.pageId?.trim(),i=n.harness?.trim(),s=n.title?.trim()||(t?O(t):"Started from the workbench"),a=n.body?.trim()||"Started from the workbench.";return{label_skill:r,...t?{instance_page_id:t}:{},source:"workbench",mime:"text/plain",title:s,body:a,provenance:{manual:{mode:"run",...i?{harness:i}:{},approved_plan_run_id:e}}}}function Js(n){let r={action:n.action};if(n.action==="cancel"||n.action==="retry"||n.action==="inject"){let t=n.runId.trim();if(!t)throw new Error(`${n.action} needs the run (a run id)`);r.run_id=t}if(n.action==="inject"){let t=dt(n.text);if(t)throw new Error(`inject needs a message: ${t}`);r.text=n.text}else if(n.action==="requeue"){let t=n.eventId.trim();if(!t)throw new Error("requeue needs the dead-lettered event (an event id)");r.event_id=t}let e=n.reason?.trim();return e&&(r.reason=e),{label_skill:Ys,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(r)}}async function Tt(n,r,e={}){if(!n.captureEvent||!n.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let t;try{t=(await n.captureEvent(Js(r))).event_id}catch(s){return{kind:"refused",message:s instanceof Error?s.message:String(s)}}let i="runId"in r?r.runId:void 0;return _n({find:()=>$n(s=>n.listEvents({label_skill:Xs,newest_first:!0,include_system:!0,limit:50,...s?{cursor:s}:{}}),{eventId:t,action:r.action,...i?{runId:i}:{}}),now:e.now??Date.now,sleep:e.sleep??(s=>new Promise(a=>setTimeout(a,s))),timeoutMs:e.timeoutMs??3e4,intervalMs:e.intervalMs??500,cancelled:e.cancelled??(()=>!1)})}var En="escurel-agent";function xr(n,r){let e=new Set(r),t=n.is_admin===!0||n.role==="admin",i=s=>e.has(s);return{isAdmin:t,subject:n.subject,...typeof n.tenant=="string"?{tenant:n.tenant}:{},...typeof n.workspace=="string"?{workspace:n.workspace}:{},...typeof n.service=="string"?{service:n.service}:{},availableTools:[...e].sort((s,a)=>s.localeCompare(a)),hasRuns:i("list_events")||i("list_lineage")||i("get_run_tool_calls"),hasChat:i("list_messages")&&i("append_message"),hasAgents:i("list_instances")&&(i("usage_report")||i("list_runtimes")||i("list_events")),hasRuntimes:i("list_runtimes"),hasBackends:t&&(i("list_credentials")||i("list_endpoints")||i("validate_bindings")||i("list_packs")),hasWebhooks:t&&i("admin_webhook_deliveries"),hasInbox:i("list_inbox"),hasCaptureEvent:i("capture_event"),hasAssignEvent:i("assign_event"),hasDismissEvent:i("dismiss_event"),hasRunControl:i("capture_event")&&i("list_events")}}function yr(n){return Array.isArray(n)?n.flatMap(r=>typeof r=="string"?[{name:r}]:r&&typeof r=="object"&&typeof r.name=="string"?[r]:[]):n&&typeof n=="object"&&Array.isArray(n.tools)?yr(n.tools):[]}function Cn(n){if(n&&typeof n=="object"){let r=n;if(r.isError){let t=(Array.isArray(r.content)?r.content:[]).find(s=>typeof s=="object"&&s!==null&&"text"in s&&typeof s.text=="string"),i=r.structuredContent;throw $t({message:t?.text,code:i?.code},"MCP tool call failed")}if("structuredContent"in r&&r.structuredContent!==void 0)return r.structuredContent;if(Array.isArray(r.content)){let e=r.content.find(t=>typeof t=="object"&&t!==null&&"text"in t&&typeof t.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return n}function Pn(n,r){let e={q:n};return r&&(r.k!==void 0&&(e.k=r.k),r.granularity!==void 0&&(e.granularity=r.granularity),r.page_kind!==void 0&&(e.page_kind=r.page_kind),r.skill!==void 0&&r.skill!==""&&(e.skill=r.skill),r.filter!==void 0&&(e.filter=r.filter)),e}function An(n,r,e){let t={skill_id:n};if(r&&(t.cursor=r),e){let i=Object.entries(e);i[0]&&(t.frontmatter_key=i[0][0],t.frontmatter_value=i[0][1])}return t}function Mn(n="both"){return n==="inbound"||n==="in"?"in":n==="outbound"||n==="out"?"out":"both"}function Fn(n,r){if(r&&typeof r=="object"){let e=r;if(Array.isArray(e.edges)){let s=[],a=[];for(let d of e.edges){if(!d||typeof d!="object")continue;let l=typeof d.src_page=="string"?d.src_page:void 0,u=typeof d.dst_page=="string"?d.dst_page:void 0,h=typeof d.link_skill=="string"?d.link_skill:void 0;u===n&&l&&l!==n?s.push({page_id:l,skill:h,direction:"inbound",link_type:"wikilink"}):l===n&&u?a.push({page_id:u,skill:h,direction:"outbound",link_type:"wikilink"}):l&&l!==n?s.push({page_id:l,skill:h,direction:"inbound",link_type:"wikilink"}):u&&u!==n&&a.push({page_id:u,skill:h,direction:"outbound",link_type:"wikilink"})}return{page_id:n,inbound:s,outbound:a}}let t=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],i=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:n,inbound:t,outbound:i}}return{page_id:n,inbound:[],outbound:[]}}async function Ln(n){if(n.getCapabilities)return n.getCapabilities();let[r,e]=await Promise.all([n.whoami().catch(()=>({subject:"local",is_admin:!1})),n.listTools().catch(()=>[])]);return xr(r,e)}function Zs(){let r=globalThis.__TAURI__?.core?.invoke;if(!r)throw new Error("window.__TAURI__.core.invoke is not available");return r}var ve=class{constructor(r){this.workspace=r.workspace,this.invoke=r.invoke??Zs()}async rpc(r){try{return await this.invoke("mcp_call_cmd",r)}catch(e){throw $t(e,"The Escurel daemon did not answer.")}}async callTool(r,e={}){let t=await this.rpc({workspace:this.workspace,method:"tools/call",params:{name:r,arguments:e}});return Cn(t)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(r=>r.name)}async listToolDescriptors(){let r=await this.rpc({workspace:this.workspace,method:"tools/list",params:{}});return yr(r)}async getCapabilities(){let[r,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return xr(r,e)}async listSkills(){let r=await this.callTool("list_skills");return Array.isArray(r)?r:r?.skills??[]}listInstances(r,e,t){return this.callTool("list_instances",An(r,e,t))}expand(r,e,t,i){let s={page_id:r};return e!==void 0&&(s.full=e),t!==void 0&&(s.raw=t),i&&(s.render_viz=!0),this.callTool("expand",s)}search(r,e){return this.callTool("search",Pn(r,e))}resolve(r){return this.callTool("resolve",{wikilink:r})}async neighbours(r,e="both"){let t=await this.callTool("neighbours",{page_id:r,direction:Mn(e)});return Fn(r,t)}updatePage(r,e,t,i){return this.callTool("update_page",{page_id:r,content:e,base_sha256:t})}deletePage(r){return this.callTool("delete_page",{page_id:r})}async listDrafts(){let r=await this.callTool("list_drafts");return Array.isArray(r)?r:r?.drafts??[]}async getDraft(r){let e=await this.callTool("get_draft",{draft_id:r});return"draft"in e?e.draft:e}diffDraft(r){return this.callTool("diff_draft",{draft_id:r})}promoteDraft(r){return this.callTool("promote_draft",{draft_id:r})}discardDraft(r){return this.callTool("discard_draft",{draft_id:r})}async listAgents(){return(await this.callTool("list_instances",{skill_id:En,limit:100}))?.instances??[]}usageReport(r){return this.callTool("usage_report",{...r})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(r){return this.callTool("list_events",{...r})}listInbox(r={}){return this.callTool("list_inbox",{...r})}captureEvent(r){return this.callTool("capture_event",{...r})}assignEvent(r,e){return this.callTool("assign_event",{event_id:r,instance_page_id:e})}dismissEvent(r){return this.callTool("dismiss_event",{event_id:r})}sendRunControl(r,e){return Tt(this,r,e)}listLineage(r){return this.callTool("list_lineage",{...r})}getRunToolCalls(r){return this.callTool("get_run_tool_calls",{...r})}fetchRunTranscript(r){return this.callTool("fetch_blob",{run_id:r})}listMessages(r){return this.callTool("list_messages",{...r})}appendMessage(r){return this.callTool("append_message",{...r})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(r){return this.callTool("query_instance",{...r})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(r){return this.callTool("admin_webhook_deliveries",r!==void 0?{limit:r}:{})}};var eo={attribute:!0,type:String,converter:tt,reflect:!1,hasChanged:yt},to=(n=eo,r,e)=>{let{kind:t,metadata:i}=e,s=globalThis.litPropertyMetadata.get(i);if(s===void 0&&globalThis.litPropertyMetadata.set(i,s=new Map),t==="setter"&&((n=Object.create(n)).wrapped=!0),s.set(e.name,n),t==="accessor"){let{name:a}=e;return{set(d){let l=r.get.call(this);r.set.call(this,d),this.requestUpdate(a,l,n,!0,d)},init(d){return d!==void 0&&this.C(a,void 0,n,d),d}}}if(t==="setter"){let{name:a}=e;return function(d){let l=this[a];r.call(this,d),this.requestUpdate(a,l,n,!0,d)}}throw Error("Unsupported decorator location: "+t)};function k(n){return(r,e)=>typeof e=="object"?to(n,r,e):((t,i,s)=>{let a=i.hasOwnProperty(s);return i.constructor.createProperty(s,t),a?Object.getOwnPropertyDescriptor(i,s):void 0})(n,r,e)}function f(n){return k({...n,state:!0,attribute:!1})}function Rt(n){let r=[];for(let e of n??[])e.kind!=="event"||!e.event||!e.label.trim()||r.push({skill:T(e.event,100),label:T(e.label,80)});return r}var Bn=200,ro=40,kr=500,no=100,io=50,so=4e3;function Et(n){return n==null?"":typeof n=="string"?T(n,kr):typeof n=="number"||typeof n=="boolean"?String(n):T(JSON.stringify(n)??"",kr)}var It=n=>n&&typeof n=="object"&&!Array.isArray(n)?n:void 0;function oo(n){let r=It(n);return r?{code:typeof r.code=="string"?r.code:"source_unavailable",message:typeof r.message=="string"?T(r.message,kr):Et(n)}:{code:"source_unavailable",message:Et(n)}}function Dn(n,r){if(r==="document"){let s=n.blocks??[],a=s.slice(0,io).map(l=>({anchor:T(String(l.anchor),80),text:me(String(l.content),so)})),d=typeof n.chunks_total=="number"?n.chunks_total:s.length;return{kind:"document",readOnly:!0,chunks:a,total:d,truncated:n.chunks_truncated===!0||d>a.length}}let e=It(n.backend_projection);if(!e)return;let t=typeof e.view=="string"?e.view:typeof e.source=="string"?e.source:"";if(e.issue!==void 0)return{kind:"issue",readOnly:!0,source:t,...oo(e.issue)};if(Array.isArray(e.rows)){let s=e.rows.length>Bn,a=e.rows.slice(0,Bn).map(l=>It(l)??{}),d=[];for(let l of a)for(let u of Object.keys(l))d.length<ro&&!d.includes(u)&&d.push(u);return{kind:"rows",readOnly:!0,source:t,columns:d.map(l=>T(l,80)),rows:a.map(l=>d.map(u=>Et(l[u]))),truncated:e.truncated===!0||s}}let i=It(e.fields);if(i)return{kind:"fields",readOnly:!0,source:t,fields:Object.entries(i).slice(0,no).map(([s,a])=>({name:T(s,80),value:Et(a)}))}}function Ct(n){switch(n){case"markdown":return"Pages in this knowledge base";case"sql_view":return"SQL table";case"openapi":return"REST API";case"mcp":return"MCP tool";case"document":return"Uploaded documents";default:return n}}function zn(n){let r=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(n.trim());if(!r||n.trim()==="P"||n.trim().endsWith("T"))return;let t=["year","month","week","day","hour","minute"].map((i,s)=>{let a=Number(r[s+1]??0);return a>0?`${a} ${i}${a===1?"":"s"}`:""}).filter(Boolean);return t.length?t.join(" "):void 0}var Pt=864e5;function ao(n){let r=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(n.trim());if(!r||n.trim()==="P"||n.trim().endsWith("T"))return;let e=t=>Number(r[t]??0);return e(1)*365*Pt+e(2)*30*Pt+e(3)*7*Pt+e(4)*Pt+e(5)*36e5+e(6)*6e4+e(7)*1e3}var Nn=/^\d{4}-\d{2}-\d{2}$/,On=n=>{if(!n)return;let r=Date.parse(Nn.test(n.trim())?`${n.trim()}T00:00:00Z`:n);return Number.isNaN(r)?void 0:r};function At(n,r){let e=[],t=h=>typeof h=="string"?T(h,80):"",i=t(n.verified),s=t(n.generated),a=t(n.status),d=t(n.stale_after),l=!1;if(d){let h=ao(d),g=On(i);if(h!==void 0&&g!==void 0)l=g+h<r;else if(h===void 0){let v=On(d);v!==void 0&&(l=v<r)}}l&&e.push("stale"),i&&e.push(`verified ${i}`),s&&e.push(Nn.test(s)?`generated ${s}`:`generated by ${s}`),a&&e.push(`status ${a}`),d&&e.push(`stale after ${zn(d)??d}`);let u=Array.isArray(n.sources)?n.sources.length:0;return u&&e.push(`${u} ${u===1?"source":"sources"}`),{facts:e,stale:l}}var Mt=n=>typeof n=="object"&&n!==null&&!Array.isArray(n);function Hn(n){if(!Mt(n)||n.instances!=="rows")return;let r=Mt(n.linked)?n.linked:{},e=Mt(n.issue)?n.issue:typeof n.issue=="string"?{code:"source_unavailable",message:n.issue}:void 0,t={sourceFields:Mt(n.source)?Object.keys(n.source):[],linked:{enabled:r.enabled===!0,exists:r.exists===!0,orphan:r.orphan===!0}};return typeof n.fetched_at=="string"&&(t.fetchedAt=n.fetched_at),n.trust==="external"&&(t.external=n.kind==="mcp"?"MCP":"REST"),(n.trust==="external"||n.writable_via==="write_back")&&(typeof n.etag=="string"&&(t.etag=n.etag),Array.isArray(n.writable_columns)&&(t.writableColumns=n.writable_columns.filter(i=>typeof i=="string"))),e&&typeof e.code=="string"&&typeof e.message=="string"&&(t.issue={code:e.code,message:e.message}),t}function Ft(n,r){if(!n)return!1;if(n.sourceFields.includes(r.name))return!0;let e=n.issue?.code==="source_unavailable"&&n.sourceFields.length===0,t=r.value===void 0||r.value===null||r.display==="";return e&&t}var lo=new Set(["kind","type","skill","id","backend_ref"]),co=["title","name","subject","label"];function lt(n){let r=n.replace(/[-_]+/g," ").trim();return r.charAt(0).toUpperCase()+r.slice(1)}function qn(n,r,e=Date.now()){let t=n.frontmatter??{},i=At(r,e),s=n.page?.slug??n.page?.page_id.split("/").pop()?.replace(/\.md$/,"")??"",a=co.map(m=>t[m]).find(m=>typeof m=="string"&&m.trim())??s,l=(r.fields?.length?r.fields:Object.keys(t).filter(m=>!lo.has(m)).map(m=>({name:m,kind:"string",required:!1}))).map(m=>fo(m,t[m.name])),u=typeof t.summary=="string"?t.summary:void 0,h=r.autonomy==="auto"||r.autonomy==="confirm"?r.autonomy:"review",g=Rt(r.actions).filter(m=>m.skill==="evolve_validate"?t.next_validation_action==="evolve_validate_winner"&&(t.status==="completed"||t.status==="finished")&&typeof t.best_program_id=="number"&&Number.isSafeInteger(t.best_program_id)&&!!n.content_sha256:m.skill==="evolve_publish_candidate"?t.next_candidate_action==="evolve_publish_candidate"&&t.status==="passed"&&t.effective_passed===!0&&typeof t.winner_program_id=="number"&&Number.isSafeInteger(t.winner_program_id)&&typeof t.report_sha256=="string"&&/^[a-f0-9]{64}$/i.test(t.report_sha256)&&!!n.content_sha256:m.skill==="evolve_compare"?t.status==="requested"&&t.next_comparison_action==="evolve_compare"&&typeof t.experiment=="string"&&t.experiment!==""&&!!n.content_sha256:!0),v=Hn(n.backend_projection);return{pageId:n.page?.page_id??"",contentSha256:n.content_sha256,title:a,skill:{id:r.id,description:r.description,summary:r.summary,autonomy:h,layer:r.layer,readOnly:r.layer!=="overlay",backend:r.backend.kind,...i.facts.length?{facts:i.facts}:{},...i.stale?{stale:!0}:{}},fields:l,...po(n,r),summary:u,body:n.body,lastWrittenBy:n.page?.last_written_by,editable:!1,actions:g,...v?{source:v}:{},...n.rendered_viz?.length?{renderedViz:n.rendered_viz}:{}}}function po(n,r){let e=Dn(n,r.backend.kind);return{...e?{preview:e}:{},...r.resource?{resource:r.resource}:{}}}var uo=/\[\[([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)(?:[#@|][^\]]*)?\]\]/g,ho=/^([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)$/;function go(n){let r=[],e=new Set,t=(s,a)=>{let d=`[[${s}::${a}]]`;e.has(d)||(e.add(d),r.push({skill:s,id:a,wikilink:d}))},i=(s,a)=>{if(Array.isArray(s))return void s.forEach(u=>i(u,!0));if(typeof s!="string")return;let d=[...s.matchAll(uo)];if(d.length)return void d.forEach(u=>t(u[1],u[2]));let l=a?ho.exec(s.trim()):null;l&&t(l[1],l[2])};return i(n,!1),r}function fo(n,r){let e=n.render??mo(n.kind),t={name:n.name,label:n.label??n.name,kind:n.kind,render:e,required:n.required,value:r,display:vo(n.kind,e,r),values:n.values},i=go(r);return i.length&&(t.links=i,t.display=i.map(s=>s.id).join(", ")),t}function mo(n){switch(n){case"date":case"datetime":case"link":return n;case"enum":return"badge";default:return"text"}}function vo(n,r,e){return e==null?"":n==="bool"||typeof e=="boolean"?e?"yes":"no":r==="money"&&typeof e=="number"?new Intl.NumberFormat("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}).format(e):typeof e=="number"?String(e):typeof e=="string"?e:Array.isArray(e)&&e.every(t=>typeof t=="string"||typeof t=="number")?e.join(", "):JSON.stringify(e)}function Lt(n){if(n==null)return"";if(typeof n=="string")return n;if(typeof n=="number"||typeof n=="boolean")return String(n);try{return JSON.stringify(n)}catch{return String(n)}}function Vn(n){return n==null}function Wn(n){let r=(n.frontmatter_changes??[]).map(t=>{let i=Vn(t.from),s=Vn(t.to);return i&&!s?{key:t.key,kind:"added",toText:Lt(t.to)}:!i&&s?{key:t.key,kind:"removed",fromText:Lt(t.from)}:{key:t.key,kind:"changed",fromText:Lt(t.from),toText:Lt(t.to)}}),e=(n.block_changes??[]).map(t=>({anchor:t.anchor||"(body)",kind:t.kind||"replace",preview:t.preview??"",truncated:[...t.preview??""].length>=280}));return{isNewPage:!n.exists,baseMoved:!!n.base_moved,frontmatterChanges:r,blockChanges:e,hasChanges:r.length>0||e.length>0,truncated:e.some(t=>t.truncated)}}var Bt=new Set(["kind","skill","id","backend_ref","page_kind","base_version"]);function bo(n){let r=String(n??"").replace(/^\uFEFF/,""),e=/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(r);return e?{frontmatter:e[1]??"",body:r.slice(e[0].length)}:{frontmatter:"",body:r}}function xo(n){let r=n.trim();return r.length>=2&&r.startsWith('"')&&r.endsWith('"')?r.slice(1,-1).replace(/\\"/g,'"').replace(/\\\\/g,"\\"):r.length>=2&&r.startsWith("'")&&r.endsWith("'")?r.slice(1,-1).replace(/''/g,"'"):r}function yo(n){if(!n)return[];let r=[],e=n.split(/\r?\n/);for(let t of e){if(!t.trim()||/^\s/.test(t)||t.trimStart().startsWith("#"))continue;let i=/^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(t);if(!i)continue;let s=i[1]??"",a=xo(i[2]??"");s&&a&&r.push({key:s,value:a})}return r}function ko(n){let r=n.trim().replace(/[_-]+/g," ");return r?r.charAt(0).toUpperCase()+r.slice(1):"Page"}function wo(n,r){let e=r.find(s=>s.key==="skill")?.value;if(e)return e;let t=String(n??"").replace(/\\/g,"/").split("/").filter(Boolean),i=t.indexOf("instances");return i>=0&&t[i+1]?t[i+1]:"page"}function wr(n){return n.toLowerCase().endsWith("_eur")?`${n.slice(0,-4).replace(/[_-]+/g," ").replace(/\b\w/g,r=>r.toUpperCase())} (EUR)`:n.replace(/[_-]+/g," ").replace(/\b\w/g,r=>r.toUpperCase())}function jn(n,r){if(!r)return"";if(n.toLowerCase().endsWith("_eur")){let e=r.trim().replace(/,/g,"");if(/^-?\d+(\.\d+)?$/.test(e)){let t=Number(e);if(Number.isFinite(t))return`\u20AC${t.toLocaleString("en-US",{maximumFractionDigits:2})}`}}return r}function $o(n){let r=n.toLowerCase();return r==="insert"||r==="add"||r==="added"?"Added":r==="delete"||r==="remove"||r==="removed"?"Removed":"Updated"}function _o(n){let r=String(n??"");return(r.replace(/\\/g,"/").split("/").pop()??r).replace(/\.md$/i,"")}function To(n){return n.kind==="changed"?`${n.key} (${n.fromText||"\u2014"} \u2192 ${n.toText||"\u2014"})`:n.kind==="added"?`${n.key}`:n.kind==="removed"?`removes ${n.key}`:n.key}function $r(n,r,e){let{frontmatter:t,body:i}=bo(n.content??""),s=yo(t),a=wo(n.target_page_id,s),d=ko(a),l=s.find(P=>P.key==="title"||P.key==="name")?.value,u=/^#[ \t]+(.+)$/m.exec(i)?.[1]?.trim(),h=l||u||_o(n.target_page_id),g=r?Wn(r):void 0,v=g?g.isNewPage:!n.base_sha256,m=!!g?.baseMoved,b=m?"conflict":v?"create":"update",y=m?"Merge check needed":v?`New ${d}`:`Update ${d}`,C=v?"Approve & Create":"Approve & Apply",w=s.find(P=>P.key==="summary")?.value?.trim(),M=!!(v&&w),R=[],F=[];if(g&&!v)for(let P of g.frontmatterChanges)Bt.has(P.key)?R.push(P):F.push({key:P.key,label:wr(P.key),kind:P.kind,fromText:P.fromText,toText:P.toText});else for(let P of s)P.key==="title"||P.key==="name"||M&&P.key==="summary"||(Bt.has(P.key)?R.push({key:P.key,kind:"added",toText:P.value}):F.push({key:P.key,label:wr(P.key),kind:"value",toText:P.value}));let H=(g?.blockChanges??[]).map(P=>({kind:P.kind,kindLabel:$o(P.kind),anchor:P.anchor==="(body)"?"Body text":wr(P.anchor),preview:P.preview,truncated:P.truncated})),D;if(M&&w)D=w;else if(v){let P=F.length===0?"":` with ${F.length} field${F.length===1?"":"s"}`;D=`Creates a new ${d}${P}.`}else if(F.length===0&&H.length===0)D=e?`Updates ${e}.`:`Updates an existing ${d}.`;else{let P=[],he=F.filter(ge=>ge.kind==="changed");he.length===1?P.push(`Changes ${To(he[0])}`):F.length>0&&P.push(`Updates ${F.length} field${F.length===1?"":"s"}`),H.length>0&&P.push(`${P.length?"and ":"Updates "}${H.length} section${H.length===1?"":"s"}`),D=`${P.join(" ")}.`}let Ee=v?"preview":H.length>0||F.length>0?"changes":"preview";return{verdict:b,verdictLabel:y,approveLabel:C,headline:h,skillLabel:d,targetTitle:e,effectSummary:D,reason:(n.reason??"").trim(),isNewPage:v,baseMoved:m,truncated:!!g?.truncated,keyFields:F,boilerplateFields:R,renderedBody:i.trim(),blockChanges:H,defaultTab:Ee}}var So=["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"],Ro=["SUN","MON","TUE","WED","THU","FRI","SAT"],Io=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],Eo=366;function ct(n,r,e,t){let i=new Set,s=a=>{let d=t?.indexOf(a.toUpperCase())??-1;return d>=0?d+(r===1?1:0):/^\d+$/.test(a)?Number(a):void 0};for(let a of n.split(",")){let[d,l]=a.split("/"),u=l===void 0?1:/^\d+$/.test(l)?Number(l):0;if(!d||u<1)return;let h,g;if(d==="*")[h,g]=[r,e];else if(d.includes("-")){let[v,m]=d.split("-");[h,g]=[s(v??""),s(m??"")]}else h=s(d),g=l===void 0?h:e;if(h===void 0||g===void 0||h<r||g>e||h>g)return;for(let v=h;v<=g;v+=u)i.add(v)}return{values:i,any:n.startsWith("*")}}function Qn(n){let r=/^\s*(?:CRON_TZ=(\S+)\s+)?(.*?)\s*$/.exec(n);if(!r||!r[2])return;let e=r[1]??"UTC",t=r[2],i=t.split(/\s+/);if(i.length!==5)return{zone:e,expr:t};let[s,a,d,l,u]=[ct(i[0],0,59),ct(i[1],0,23),ct(i[2],1,31),ct(i[3],1,12,So),ct(i[4],0,7,Ro)];return!s||!a||!d||!l||!u?{zone:e,expr:t}:(u.values.has(7)&&u.values.add(0),{zone:e,expr:t,cron:{zone:e,expr:t,minute:s,hour:a,dom:d,month:l,dow:u}})}var Yn=n=>["UTC","Etc/UTC","Z","GMT","Etc/GMT"].includes(n);function Co(n,r){let e=Qn(n)?.cron;if(!e||!Yn(e.zone))return;let t=new Date(r.getTime());t.setUTCSeconds(0,0);let i=Date.UTC(t.getUTCFullYear(),t.getUTCMonth(),t.getUTCDate()),s=[...e.hour.values].sort((d,l)=>d-l),a=[...e.minute.values].sort((d,l)=>d-l);for(let d=0;d<=Eo;d+=1){let l=new Date(i+d*864e5);if(!e.month.values.has(l.getUTCMonth()+1))continue;let u=e.dom.values.has(l.getUTCDate()),h=e.dow.values.has(l.getUTCDay());if(e.dom.any||e.dow.any?u&&h:u||h)for(let v of s)for(let m of a){let b=l.getTime()+v*36e5+m*6e4;if(b>r.getTime())return new Date(b)}}}var Un=n=>String(n).padStart(2,"0");function Gn(n,r){let e=`${Un(n.getUTCHours())}:${Un(n.getUTCMinutes())} UTC`,t=Math.floor((Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate())-Date.UTC(r.getUTCFullYear(),r.getUTCMonth(),r.getUTCDate()))/864e5);return t===0?e:t<7?`${Io[n.getUTCDay()]} ${e}`:`${n.toISOString().slice(0,10)} ${e}`}var Kn="schedule blocked";function Xn(n,r){let e=typeof n.schedule=="string"?T(n.schedule,120):"",t=e?Qn(e):void 0;if(!t)return;if(n.schedule_invalid===!0)return{hint:Kn,detail:`Schedule blocked: the schedule ${e} cannot be read, so the runner fires nothing. Fix the expression; validate names the problem.`};if(n.schedule_budget?.invalid===!0)return{hint:Kn,detail:"Schedule blocked: schedule_budget.runs_per_day must be a positive integer, so the runner fires nothing."};let i=Co(e,r),s=n.schedule_budget?.runs_per_day,a=[`Runs on its own on the schedule ${t.expr} (${t.zone}).`,i?`Next run: ${i.toISOString().slice(0,10)} ${Gn(i,i)}.`:t.cron&&!Yn(t.zone)?"Next run not shown for zoned schedules.":"",typeof s=="number"&&s>0?`At most ${s} ${s===1?"run":"runs"} a day; a window past that is skipped and recorded.`:""].filter(Boolean).join(" ");return{hint:i?`scheduled \xB7 next ${Gn(i,r)}`:"scheduled",detail:a}}var Jn=10,Po=8;function Le(n){let r=n.trim().toLowerCase();return r==="escurel"||r.startsWith("escurel-")}function Ao(n){return n==="auto"?"applied without review":n==="confirm"?"agent asks you first":"wait for your approval"}function Mo(n){let r=[];return n.kind==="link"?r.push(n.target_skill?`link to ${T(n.target_skill,80)}`:"link"):n.kind==="enum"&&n.values?.length?r.push(`one of ${n.values.slice(0,50).map(e=>T(String(e),60)).join(", ")}`):r.push(T(String(n.kind),40)),(n.min!==void 0||n.max!==void 0)&&r.push(`${n.min??""}\u2026${n.max??""}`),r.join(", ")}function Fo(n){if(n.fields?.length)return n.fields.map(e=>({name:T(e.name,80),label:T(e.label?.trim()||lt(e.name),80),required:e.required,detail:Mo(e),...e.description?{description:T(e.description,600)}:{}}));let r=new Set(n.required_frontmatter);return[...n.required_frontmatter,...n.optional_frontmatter].map(e=>({name:T(e,80),label:T(lt(e),80),required:r.has(e),detail:"text"}))}function Lo(n){let r=n.frontmatter??{};for(let e of["title","name","subject","label"]){let t=r[e];if(typeof t=="string"&&t.trim())return T(t,160)}return O(n.page_id)}function Bo(n){return n==="inbox"?"waiting":n==="processed"?"done":n}function Zn(n){let r=n.at?Date.parse(n.at):NaN;return Number.isNaN(r)?0:r}function ei(n,r,e,t=Date.now()){let i=At(n,t),s=[];n.role&&s.push({label:"Role",value:T(n.role,80)}),n.folder&&s.push({label:"Folder",value:T(n.folder,200)}),n.tags?.length&&s.push({label:"Tags",value:T(n.tags.slice(0,30).join(", "),300)}),s.push({label:"Data from",value:Ct(n.backend.kind),hint:"Where the records of this skill are stored or read from."}),s.push({label:"Agent changes",value:Ao(n.autonomy),hint:"What happens to a change an agent proposes to a record of this skill (its autonomy setting)."}),n.layer!=="overlay"&&s.push({label:"Shared from",value:T(String(n.layer),40),hint:"This skill comes from a shared skill pack and is read-only here."}),n.resource&&s.push({label:"Describes",value:T(n.resource,300)});let a=Xn(n,new Date(t));a&&s.push({label:"Schedule",value:a.detail,hint:"The runner starts this skill by itself at these times; no event is needed."});let d=[...e].sort((l,u)=>Zn(u)-Zn(l)||u.event_id.localeCompare(l.event_id)).slice(0,Po).map(l=>({rootEventId:l.root_event_id??l.event_id,...l.run_id?{runId:l.run_id}:{},title:T(l.title??"",160)||"Untitled event",at:l.at,state:T(Bo(l.status),40),...l.instance_page_id?{pageId:l.instance_page_id}:{}}));return{id:n.id,pageId:`markdown/skills/${n.id}.md`,title:T(n.title?.trim()||lt(n.id),160),description:T(n.description??"",1e3),...n.summary?{summary:T(n.summary,1e3)}:{},readOnly:n.layer!=="overlay",stale:i.stale,provenance:i.facts,facts:s,fields:Fo(n),actions:Rt(n.actions),...n.actions?.length?{declaredActions:n.actions.map(l=>({name:T(l.name,80),kind:T(l.kind,40),label:T(l.label?.trim()||lt(l.name),80),...l.event?{event:T(l.event,100)}:{},...l.prompt?{prompt:T(l.prompt,300)}:{}}))}:{},instances:{items:r.slice(0,Jn).map(l=>({pageId:l.page_id,title:Lo(l)})),more:r.length>Jn},runs:d}}var Do=/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i;function pt(n){try{return new URL(n).host.replace(/^www\./i,"").toLowerCase()}catch{return""}}function Dt(n,r){if(!/^https?:/i.test(r))return!1;let e=Do.exec(n.trim())?.[1]?.toLowerCase().replace(/^www\./,"");return e?e!==pt(r):!1}var zo=/^evolve-chart:([A-Za-z0-9_.-]{1,128})\/([a-z0-9_]{1,64})$/;function ti(n,r){return`${n}/${r}`}function ri(n){if(!n)return!1;let r=n.trim().toLowerCase();if(r==="{sql}")return!0;if(r.startsWith("{sql")&&r.endsWith("}")){let e=r.slice(4,-1);return e===""||e.startsWith(" ")||e.startsWith("	")||e.startsWith(",")}return r==="anofox-viz"||r==="anofox"||r==="viz"}function Oo(n){let r=n.trim();return r.length>=2&&(r.startsWith('"')&&r.endsWith('"')||r.startsWith("'")&&r.endsWith("'"))?r.slice(1,-1):r}function ni(n){let r=new Map,e=[],t=!0;for(let d of n.replace(/\r\n?/g,`
+}`;var Le=class extends Error{constructor(r,e){super(r),this.name="EscurelRpcError",this.code=e}};function An(n){return n!==null&&typeof n=="object"?n:void 0}function Rt(n,r="The request failed."){if(n instanceof Le)return n;if(typeof n=="string")return new Le(n||r);let e=An(n),t=[An(e?.data)?.code,e?.code].find(s=>typeof s=="string"&&s!==""),i=typeof e?.message=="string"&&e.message?e.message:r;return new Le(i,t)}function Z(n){return n instanceof Error?n.message:String(n)}function co(n){if(!(n.label_skill!=="escurel:run-control-result"||!n.body))try{let r=JSON.parse(n.body);if(!r||typeof r!="object")return;let e=r;if(typeof e.action!="string"||typeof e.outcome!="string")return;let t=n.provenance?.control;return{action:e.action,outcome:e.outcome,runId:typeof e.run_id=="string"?e.run_id:null,detail:typeof e.detail=="string"?e.detail:null,newRunId:typeof e.new_run_id=="string"?e.new_run_id:void 0,requestEventId:typeof t?.request_event_id=="string"?t.request_event_id:void 0}}catch{return}}function lt(n){switch(n.outcome){case"cancelled":return"Run cancelled.";case"injected":return"Message sent. The agent reads it as its next turn.";case"unsupported":return`This agent${n.detail?` (${n.detail})`:""} cannot take a message while it runs.`;case"not_live":return`That run is not running any more${n.detail?` (${n.detail})`:""}.`;case"requeued":{let r=n.action==="retry"?"Retried":"Requeued";return n.newRunId?`${r}; a new run has started.`:`${r}.`}case"paused":return"Agents paused.";case"resumed":return"Agents resumed.";case"refused":return n.detail?`The runner refused: ${n.detail}.`:"The runner refused that request.";default:return n.outcome}}function po(n,r){for(let e of n){let t=co(e);if(t?.action===r.action&&t.requestEventId===r.eventId&&(!r.runId||t.runId===r.runId))return t}}async function Pn(n,r,e=5){let t;for(let i=0;i<e;i+=1){let{events:s,next_cursor:a,has_more:d}=await n(t),l=po(s,r);if(l)return l;if(!d||!a)return;t=a}}async function Mn(n){let r=n.now()+n.timeoutMs,e=!1;for(;!n.cancelled()&&n.now()<r;){try{let t=await n.find();if(e=!1,t!==void 0)return{kind:"result",result:t}}catch{e=!0}if(n.cancelled())break;await n.sleep(n.intervalMs)}return n.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:e}}function uo(n,r){return r&&(n===9||n===10)?!1:n<=31||n>=127&&n<=159||n>=8203&&n<=8207||n>=8234&&n<=8238||n>=8288&&n<=8292||n>=8294&&n<=8297||n===65279}function wr(n,r){let e="";for(let t of n)uo(t.codePointAt(0),r)||(e+=t);return e}function _(n,r=400){n.length>r*8&&(n=n.slice(0,r*8));let e=wr(n.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),t=[...e];return t.length<=r?e:`${t.slice(0,r-1).join("")}\u2026`}function X(n,r=4e3){n.length>r*4&&(n=n.slice(0,r*4));let e=[...wr(n.replace(/\r\n?/g,`
+`),!0)];return e.length<=r?e.join(""):e.slice(0,r).join("")}function Fn(n,r=400){return[...wr(n.length>r*4?n.slice(0,r*4):n,!1)].slice(0,r).join("")}function Be(n){return n.split("/").pop().replace(/\.md$/,"")}function O(n,r){let e=Be(n);if(r)return _(e.startsWith(`${r}__`)?e.slice(r.length+2):e,160);let t=e.indexOf("__");return _(t>=0?e.slice(t+2):e,160)}function $r(n){let r=/(?:^|\/)instances\/(.+)$/.exec(n);if(!r)return;let e=r[1],t=e.indexOf("/");if(t>0)return e.slice(0,t);let i=e.replace(/\.md$/,""),s=i.indexOf("__");return s>0?i.slice(0,s):void 0}var _r=8192;function ho(n,r){let e=(r??"").trim().toLowerCase(),t=n?.harnesses?.find(i=>i.name.trim().toLowerCase()===e);return typeof t?.supports_inject=="boolean"?t.supports_inject:void 0}function Ln(n){if(n.status!=="running")return;let r=n.harness?.trim();if(!r)return{available:!1,reason:"This run does not say which agent runs it, so it cannot be steered from here."};switch(ho(n.heldBy,r)){case!0:return{available:!0};case!1:return{available:!1,reason:`The ${r} agent cannot take a message while it runs.`};case void 0:return{available:!0,hint:`Whether the ${r} agent can take a message is not known here; the runner says if it cannot.`}}}function ct(n){if(!n.trim())return"Write a message first.";if(new TextEncoder().encode(n).length>_r)return"The message is too long: at most 8 KiB."}function Bn(n){switch(n.kind){case"refused":return{sent:!1,message:n.message};case"result":return{sent:n.result.outcome==="injected",message:lt(n.result)};case"timeout":return{sent:!0,message:n.lookupFailed?"Sent, but the answer could not be read. The run shows the message if it arrived.":"Sent. The runner has not answered yet; the run shows the message when it arrives."};case"cancelled":return{sent:!1,message:"Not sent."}}}var go="escurel:run-control",fo="escurel:run-control-result";function oe(n){let r=n.filter(s=>s.status==="online"),e=new Map,t=0,i=0;for(let s of r){t+=s.live_runs??0,i+=s.max_concurrent??0;for(let a of s.harnesses??[]){if(a.available===!1)continue;let d=a.name.trim().toLowerCase();if(!d)continue;let l=e.get(d);l?l.supports_inject!==!0&&a.supports_inject===!0&&e.set(d,a):e.set(d,a)}}return{onlineCount:r.length,onlineRunners:r,harnesses:[...e.values()],liveRuns:t,maxConcurrent:i}}function It(n){let r=n.skill.trim();if(!r)throw new Error("A skill name is required to trigger a run.");let e=n.pageId?.trim(),t=n.harness?.trim(),i=n.title?.trim()||(e?O(e):"Started from the workbench"),s=n.body?.trim()||"Started from the workbench.";return{label_skill:r,...e?{instance_page_id:e}:{},source:"workbench",mime:"text/plain",title:i,body:s,provenance:{manual:{mode:n.mode,...t?{harness:t}:{}}}}}function Dn(n){let r=n.skill.trim(),e=n.planRunId.trim();if(!r)throw new Error("A skill name is required to approve a plan.");if(!e)throw new Error("Approving a plan needs the plan run id.");let t=n.pageId?.trim(),i=n.harness?.trim(),s=n.title?.trim()||(t?O(t):"Started from the workbench"),a=n.body?.trim()||"Started from the workbench.";return{label_skill:r,...t?{instance_page_id:t}:{},source:"workbench",mime:"text/plain",title:s,body:a,provenance:{manual:{mode:"run",...i?{harness:i}:{},approved_plan_run_id:e}}}}function mo(n){let r={action:n.action};if(n.action==="cancel"||n.action==="retry"||n.action==="inject"){let t=n.runId.trim();if(!t)throw new Error(`${n.action} needs the run (a run id)`);r.run_id=t}if(n.action==="inject"){let t=ct(n.text);if(t)throw new Error(`inject needs a message: ${t}`);r.text=n.text}else if(n.action==="requeue"){let t=n.eventId.trim();if(!t)throw new Error("requeue needs the dead-lettered event (an event id)");r.event_id=t}let e=n.reason?.trim();return e&&(r.reason=e),{label_skill:go,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(r)}}async function Et(n,r,e={}){if(!n.captureEvent||!n.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let t;try{t=(await n.captureEvent(mo(r))).event_id}catch(s){return{kind:"refused",message:s instanceof Error?s.message:String(s)}}let i="runId"in r?r.runId:void 0;return Mn({find:()=>Pn(s=>n.listEvents({label_skill:fo,newest_first:!0,include_system:!0,limit:50,...s?{cursor:s}:{}}),{eventId:t,action:r.action,...i?{runId:i}:{}}),now:e.now??Date.now,sleep:e.sleep??(s=>new Promise(a=>setTimeout(a,s))),timeoutMs:e.timeoutMs??3e4,intervalMs:e.intervalMs??500,cancelled:e.cancelled??(()=>!1)})}var zn="escurel-agent";function Tr(n,r){let e=new Set(r),t=n.is_admin===!0||n.role==="admin",i=s=>e.has(s);return{isAdmin:t,subject:n.subject,...typeof n.tenant=="string"?{tenant:n.tenant}:{},...typeof n.workspace=="string"?{workspace:n.workspace}:{},...typeof n.service=="string"?{service:n.service}:{},availableTools:[...e].sort((s,a)=>s.localeCompare(a)),hasRuns:i("list_events")||i("list_lineage")||i("get_run_tool_calls"),hasChat:i("list_messages")&&i("append_message"),hasAgents:i("list_instances")&&(i("usage_report")||i("list_runtimes")||i("list_events")),hasRuntimes:i("list_runtimes"),hasBackends:t&&(i("list_credentials")||i("list_endpoints")||i("validate_bindings")||i("list_packs")),hasWebhooks:t&&i("admin_webhook_deliveries"),hasInbox:i("list_inbox"),hasCaptureEvent:i("capture_event"),hasAssignEvent:i("assign_event"),hasDismissEvent:i("dismiss_event"),hasRunControl:i("capture_event")&&i("list_events")}}function Sr(n){return Array.isArray(n)?n.flatMap(r=>typeof r=="string"?[{name:r}]:r&&typeof r=="object"&&typeof r.name=="string"?[r]:[]):n&&typeof n=="object"&&Array.isArray(n.tools)?Sr(n.tools):[]}function On(n){if(n&&typeof n=="object"){let r=n;if(r.isError){let t=(Array.isArray(r.content)?r.content:[]).find(s=>typeof s=="object"&&s!==null&&"text"in s&&typeof s.text=="string"),i=r.structuredContent;throw Rt({message:t?.text,code:i?.code},"MCP tool call failed")}if("structuredContent"in r&&r.structuredContent!==void 0)return r.structuredContent;if(Array.isArray(r.content)){let e=r.content.find(t=>typeof t=="object"&&t!==null&&"text"in t&&typeof t.text=="string");if(e)try{return JSON.parse(e.text)}catch{return e.text}}}return n}function Nn(n,r){let e={q:n};return r&&(r.k!==void 0&&(e.k=r.k),r.granularity!==void 0&&(e.granularity=r.granularity),r.page_kind!==void 0&&(e.page_kind=r.page_kind),r.skill!==void 0&&r.skill!==""&&(e.skill=r.skill),r.filter!==void 0&&(e.filter=r.filter)),e}function Hn(n,r,e){let t={skill_id:n};if(r&&(t.cursor=r),e){let i=Object.entries(e);i[0]&&(t.frontmatter_key=i[0][0],t.frontmatter_value=i[0][1])}return t}function qn(n="both"){return n==="inbound"||n==="in"?"in":n==="outbound"||n==="out"?"out":"both"}function Vn(n,r){if(r&&typeof r=="object"){let e=r;if(Array.isArray(e.edges)){let s=[],a=[];for(let d of e.edges){if(!d||typeof d!="object")continue;let l=typeof d.src_page=="string"?d.src_page:void 0,g=typeof d.dst_page=="string"?d.dst_page:void 0,u=typeof d.link_skill=="string"?d.link_skill:void 0;g===n&&l&&l!==n?s.push({page_id:l,skill:u,direction:"inbound",link_type:"wikilink"}):l===n&&g?a.push({page_id:g,skill:u,direction:"outbound",link_type:"wikilink"}):l&&l!==n?s.push({page_id:l,skill:u,direction:"inbound",link_type:"wikilink"}):g&&g!==n&&a.push({page_id:g,skill:u,direction:"outbound",link_type:"wikilink"})}return{page_id:n,inbound:s,outbound:a}}let t=Array.isArray(e.inbound)?e.inbound:Array.isArray(e.backlinks)?e.backlinks:[],i=Array.isArray(e.outbound)?e.outbound:Array.isArray(e.links)?e.links:[];return{page_id:typeof e.page_id=="string"?e.page_id:n,inbound:t,outbound:i}}return{page_id:n,inbound:[],outbound:[]}}async function Wn(n){if(n.getCapabilities)return n.getCapabilities();let[r,e]=await Promise.all([n.whoami().catch(()=>({subject:"local",is_admin:!1})),n.listTools().catch(()=>[])]);return Tr(r,e)}function vo(){let r=globalThis.__TAURI__?.core?.invoke;if(!r)throw new Error("window.__TAURI__.core.invoke is not available");return r}var xe=class{constructor(r){this.workspace=r.workspace,this.invoke=r.invoke??vo()}async rpc(r){try{return await this.invoke("mcp_call_cmd",r)}catch(e){throw Rt(e,"The Escurel daemon did not answer.")}}async callTool(r,e={}){let t=await this.rpc({workspace:this.workspace,method:"tools/call",params:{name:r,arguments:e}});return On(t)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(r=>r.name)}async listToolDescriptors(){let r=await this.rpc({workspace:this.workspace,method:"tools/list",params:{}});return Sr(r)}async getCapabilities(){let[r,e]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return Tr(r,e)}async listSkills(){let r=await this.callTool("list_skills");return Array.isArray(r)?r:r?.skills??[]}listInstances(r,e,t){return this.callTool("list_instances",Hn(r,e,t))}expand(r,e,t,i){let s={page_id:r};return e!==void 0&&(s.full=e),t!==void 0&&(s.raw=t),i&&(s.render_viz=!0),this.callTool("expand",s)}search(r,e){return this.callTool("search",Nn(r,e))}resolve(r){return this.callTool("resolve",{wikilink:r})}async neighbours(r,e="both"){let t=await this.callTool("neighbours",{page_id:r,direction:qn(e)});return Vn(r,t)}updatePage(r,e,t,i){return this.callTool("update_page",{page_id:r,content:e,base_sha256:t})}deletePage(r){return this.callTool("delete_page",{page_id:r})}async listDrafts(){let r=await this.callTool("list_drafts");return Array.isArray(r)?r:r?.drafts??[]}async getDraft(r){let e=await this.callTool("get_draft",{draft_id:r});return"draft"in e?e.draft:e}diffDraft(r){return this.callTool("diff_draft",{draft_id:r})}promoteDraft(r){return this.callTool("promote_draft",{draft_id:r})}discardDraft(r){return this.callTool("discard_draft",{draft_id:r})}async listAgents(){return(await this.callTool("list_instances",{skill_id:zn,limit:100}))?.instances??[]}usageReport(r){return this.callTool("usage_report",{...r})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(r){return this.callTool("list_events",{...r})}listInbox(r={}){return this.callTool("list_inbox",{...r})}captureEvent(r){return this.callTool("capture_event",{...r})}assignEvent(r,e){return this.callTool("assign_event",{event_id:r,instance_page_id:e})}dismissEvent(r){return this.callTool("dismiss_event",{event_id:r})}sendRunControl(r,e){return Et(this,r,e)}listLineage(r){return this.callTool("list_lineage",{...r})}getRunToolCalls(r){return this.callTool("get_run_tool_calls",{...r})}async fetchRunTranscript(r){let e=await this.callTool("fetch_blob",{run_id:r});return e&&typeof e=="object"&&"blob"in e?e:{blob:null}}listMessages(r){return this.callTool("list_messages",{...r})}appendMessage(r){return this.callTool("append_message",{...r})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(r){return this.callTool("query_instance",{...r})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(r){return this.callTool("admin_webhook_deliveries",r!==void 0?{limit:r}:{})}};var bo={attribute:!0,type:String,converter:nt,reflect:!1,hasChanged:_t},xo=(n=bo,r,e)=>{let{kind:t,metadata:i}=e,s=globalThis.litPropertyMetadata.get(i);if(s===void 0&&globalThis.litPropertyMetadata.set(i,s=new Map),t==="setter"&&((n=Object.create(n)).wrapped=!0),s.set(e.name,n),t==="accessor"){let{name:a}=e;return{set(d){let l=r.get.call(this);r.set.call(this,d),this.requestUpdate(a,l,n,!0,d)},init(d){return d!==void 0&&this.C(a,void 0,n,d),d}}}if(t==="setter"){let{name:a}=e;return function(d){let l=this[a];r.call(this,d),this.requestUpdate(a,l,n,!0,d)}}throw Error("Unsupported decorator location: "+t)};function w(n){return(r,e)=>typeof e=="object"?xo(n,r,e):((t,i,s)=>{let a=i.hasOwnProperty(s);return i.constructor.createProperty(s,t),a?Object.getOwnPropertyDescriptor(i,s):void 0})(n,r,e)}function f(n){return w({...n,state:!0,attribute:!1})}function At(n){let r=[];for(let e of n??[])e.kind!=="event"||!e.event||!e.label.trim()||r.push({skill:_(e.event,100),label:_(e.label,80)});return r}var jn=200,yo=40,Rr=500,ko=100,wo=50,$o=4e3;function Mt(n){return n==null?"":typeof n=="string"?_(n,Rr):typeof n=="number"||typeof n=="boolean"?String(n):_(JSON.stringify(n)??"",Rr)}var Pt=n=>n&&typeof n=="object"&&!Array.isArray(n)?n:void 0;function _o(n){let r=Pt(n);return r?{code:typeof r.code=="string"?r.code:"source_unavailable",message:typeof r.message=="string"?_(r.message,Rr):Mt(n)}:{code:"source_unavailable",message:Mt(n)}}function Un(n,r){if(r==="document"){let s=n.blocks??[],a=s.slice(0,wo).map(l=>({anchor:_(String(l.anchor),80),text:X(String(l.content),$o)})),d=typeof n.chunks_total=="number"?n.chunks_total:s.length;return{kind:"document",readOnly:!0,chunks:a,total:d,truncated:n.chunks_truncated===!0||d>a.length}}let e=Pt(n.backend_projection);if(!e)return;let t=typeof e.view=="string"?e.view:typeof e.source=="string"?e.source:"";if(e.issue!==void 0)return{kind:"issue",readOnly:!0,source:t,..._o(e.issue)};if(Array.isArray(e.rows)){let s=e.rows.length>jn,a=e.rows.slice(0,jn).map(l=>Pt(l)??{}),d=[];for(let l of a)for(let g of Object.keys(l))d.length<yo&&!d.includes(g)&&d.push(g);return{kind:"rows",readOnly:!0,source:t,columns:d.map(l=>_(l,80)),rows:a.map(l=>d.map(g=>Mt(l[g]))),truncated:e.truncated===!0||s}}let i=Pt(e.fields);if(i)return{kind:"fields",readOnly:!0,source:t,fields:Object.entries(i).slice(0,ko).map(([s,a])=>({name:_(s,80),value:Mt(a)}))}}function Ft(n){switch(n){case"markdown":return"Pages in this knowledge base";case"sql_view":return"SQL table";case"openapi":return"REST API";case"mcp":return"MCP tool";case"document":return"Uploaded documents";default:return n}}function Gn(n){let r=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(n.trim());if(!r||n.trim()==="P"||n.trim().endsWith("T"))return;let t=["year","month","week","day","hour","minute"].map((i,s)=>{let a=Number(r[s+1]??0);return a>0?`${a} ${i}${a===1?"":"s"}`:""}).filter(Boolean);return t.length?t.join(" "):void 0}var Lt=864e5;function To(n){let r=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(n.trim());if(!r||n.trim()==="P"||n.trim().endsWith("T"))return;let e=t=>Number(r[t]??0);return e(1)*365*Lt+e(2)*30*Lt+e(3)*7*Lt+e(4)*Lt+e(5)*36e5+e(6)*6e4+e(7)*1e3}var Qn=/^\d{4}-\d{2}-\d{2}$/,Kn=n=>{if(!n)return;let r=Date.parse(Qn.test(n.trim())?`${n.trim()}T00:00:00Z`:n);return Number.isNaN(r)?void 0:r};function Bt(n,r){let e=[],t=u=>typeof u=="string"?_(u,80):"",i=t(n.verified),s=t(n.generated),a=t(n.status),d=t(n.stale_after),l=!1;if(d){let u=To(d),p=Kn(i);if(u!==void 0&&p!==void 0)l=p+u<r;else if(u===void 0){let v=Kn(d);v!==void 0&&(l=v<r)}}l&&e.push("stale"),i&&e.push(`verified ${i}`),s&&e.push(Qn.test(s)?`generated ${s}`:`generated by ${s}`),a&&e.push(`status ${a}`),d&&e.push(`stale after ${Gn(d)??d}`);let g=Array.isArray(n.sources)?n.sources.length:0;return g&&e.push(`${g} ${g===1?"source":"sources"}`),{facts:e,stale:l}}var Dt=n=>typeof n=="object"&&n!==null&&!Array.isArray(n);function Yn(n){if(!Dt(n)||n.instances!=="rows")return;let r=Dt(n.linked)?n.linked:{},e=Dt(n.issue)?n.issue:typeof n.issue=="string"?{code:"source_unavailable",message:n.issue}:void 0,t={sourceFields:Dt(n.source)?Object.keys(n.source):[],linked:{enabled:r.enabled===!0,exists:r.exists===!0,orphan:r.orphan===!0}};return typeof n.fetched_at=="string"&&(t.fetchedAt=n.fetched_at),n.trust==="external"&&(t.external=n.kind==="mcp"?"MCP":"REST"),(n.trust==="external"||n.writable_via==="write_back")&&(typeof n.etag=="string"&&(t.etag=n.etag),Array.isArray(n.writable_columns)&&(t.writableColumns=n.writable_columns.filter(i=>typeof i=="string"))),e&&typeof e.code=="string"&&typeof e.message=="string"&&(t.issue={code:e.code,message:e.message}),t}function zt(n,r){if(!n)return!1;if(n.sourceFields.includes(r.name))return!0;let e=n.issue?.code==="source_unavailable"&&n.sourceFields.length===0,t=r.value===void 0||r.value===null||r.display==="";return e&&t}var So=new Set(["kind","type","skill","id","backend_ref"]),Ro=["title","name","subject","label"];function pt(n){let r=n.replace(/[-_]+/g," ").trim();return r.charAt(0).toUpperCase()+r.slice(1)}function Jn(n,r,e=Date.now()){let t=n.frontmatter??{},i=Bt(r,e),s=n.page?.slug??n.page?.page_id.split("/").pop()?.replace(/\.md$/,"")??"",a=Ro.map(m=>t[m]).find(m=>typeof m=="string"&&m.trim())??s,l=(r.fields?.length?r.fields:Object.keys(t).filter(m=>!So.has(m)).map(m=>({name:m,kind:"string",required:!1}))).map(m=>Po(m,t[m.name])),g=typeof t.summary=="string"?t.summary:void 0,u=r.autonomy==="auto"||r.autonomy==="confirm"?r.autonomy:"review",p=At(r.actions).filter(m=>m.skill==="evolve_validate"?t.next_validation_action==="evolve_validate_winner"&&(t.status==="completed"||t.status==="finished")&&typeof t.best_program_id=="number"&&Number.isSafeInteger(t.best_program_id)&&!!n.content_sha256:m.skill==="evolve_publish_candidate"?t.next_candidate_action==="evolve_publish_candidate"&&t.status==="passed"&&t.effective_passed===!0&&typeof t.winner_program_id=="number"&&Number.isSafeInteger(t.winner_program_id)&&typeof t.report_sha256=="string"&&/^[a-f0-9]{64}$/i.test(t.report_sha256)&&!!n.content_sha256:m.skill==="evolve_compare"?t.status==="requested"&&t.next_comparison_action==="evolve_compare"&&typeof t.experiment=="string"&&t.experiment!==""&&!!n.content_sha256:!0),v=Yn(n.backend_projection);return{pageId:n.page?.page_id??"",contentSha256:n.content_sha256,title:a,skill:{id:r.id,description:r.description,summary:r.summary,autonomy:u,layer:r.layer,readOnly:r.layer!=="overlay",backend:r.backend.kind,...i.facts.length?{facts:i.facts}:{},...i.stale?{stale:!0}:{}},fields:l,...Io(n,r),summary:g,body:n.body,lastWrittenBy:n.page?.last_written_by,editable:!1,actions:p,...v?{source:v}:{},...n.rendered_viz?.length?{renderedViz:n.rendered_viz}:{}}}function Io(n,r){let e=Un(n,r.backend.kind);return{...e?{preview:e}:{},...r.resource?{resource:r.resource}:{}}}var Eo=/\[\[([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)(?:[#@|][^\]]*)?\]\]/g,Co=/^([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)$/;function Ao(n){let r=[],e=new Set,t=(s,a)=>{let d=`[[${s}::${a}]]`;e.has(d)||(e.add(d),r.push({skill:s,id:a,wikilink:d}))},i=(s,a)=>{if(Array.isArray(s))return void s.forEach(g=>i(g,!0));if(typeof s!="string")return;let d=[...s.matchAll(Eo)];if(d.length)return void d.forEach(g=>t(g[1],g[2]));let l=a?Co.exec(s.trim()):null;l&&t(l[1],l[2])};return i(n,!1),r}function Po(n,r){let e=n.render??Mo(n.kind),t={name:n.name,label:n.label??n.name,kind:n.kind,render:e,required:n.required,value:r,display:Fo(n.kind,e,r),values:n.values},i=Ao(r);return i.length&&(t.links=i,t.display=i.map(s=>s.id).join(", ")),t}function Mo(n){switch(n){case"date":case"datetime":case"link":return n;case"enum":return"badge";default:return"text"}}function Fo(n,r,e){return e==null?"":n==="bool"||typeof e=="boolean"?e?"yes":"no":r==="money"&&typeof e=="number"?new Intl.NumberFormat("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}).format(e):typeof e=="number"?String(e):typeof e=="string"?e:Array.isArray(e)&&e.every(t=>typeof t=="string"||typeof t=="number")?e.join(", "):JSON.stringify(e)}function Ot(n){if(n==null)return"";if(typeof n=="string")return n;if(typeof n=="number"||typeof n=="boolean")return String(n);try{return JSON.stringify(n)}catch{return String(n)}}function Xn(n){return n==null}function Zn(n){let r=(n.frontmatter_changes??[]).map(t=>{let i=Xn(t.from),s=Xn(t.to);return i&&!s?{key:t.key,kind:"added",toText:Ot(t.to)}:!i&&s?{key:t.key,kind:"removed",fromText:Ot(t.from)}:{key:t.key,kind:"changed",fromText:Ot(t.from),toText:Ot(t.to)}}),e=(n.block_changes??[]).map(t=>({anchor:t.anchor||"(body)",kind:t.kind||"replace",preview:t.preview??"",truncated:[...t.preview??""].length>=280}));return{isNewPage:!n.exists,baseMoved:!!n.base_moved,frontmatterChanges:r,blockChanges:e,hasChanges:r.length>0||e.length>0,truncated:e.some(t=>t.truncated)}}var Nt=new Set(["kind","skill","id","backend_ref","page_kind","base_version"]);function Lo(n){let r=String(n??"").replace(/^\uFEFF/,""),e=/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(r);return e?{frontmatter:e[1]??"",body:r.slice(e[0].length)}:{frontmatter:"",body:r}}function Bo(n){let r=n.trim();return r.length>=2&&r.startsWith('"')&&r.endsWith('"')?r.slice(1,-1).replace(/\\"/g,'"').replace(/\\\\/g,"\\"):r.length>=2&&r.startsWith("'")&&r.endsWith("'")?r.slice(1,-1).replace(/''/g,"'"):r}function Do(n){if(!n)return[];let r=[],e=n.split(/\r?\n/);for(let t of e){if(!t.trim()||/^\s/.test(t)||t.trimStart().startsWith("#"))continue;let i=/^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(t);if(!i)continue;let s=i[1]??"",a=Bo(i[2]??"");s&&a&&r.push({key:s,value:a})}return r}function zo(n){let r=n.trim().replace(/[_-]+/g," ");return r?r.charAt(0).toUpperCase()+r.slice(1):"Page"}function Oo(n,r){let e=r.find(s=>s.key==="skill")?.value;if(e)return e;let t=String(n??"").replace(/\\/g,"/").split("/").filter(Boolean),i=t.indexOf("instances");return i>=0&&t[i+1]?t[i+1]:"page"}function Ir(n){return n.toLowerCase().endsWith("_eur")?`${n.slice(0,-4).replace(/[_-]+/g," ").replace(/\b\w/g,r=>r.toUpperCase())} (EUR)`:n.replace(/[_-]+/g," ").replace(/\b\w/g,r=>r.toUpperCase())}function ei(n,r){if(!r)return"";if(n.toLowerCase().endsWith("_eur")){let e=r.trim().replace(/,/g,"");if(/^-?\d+(\.\d+)?$/.test(e)){let t=Number(e);if(Number.isFinite(t))return`\u20AC${t.toLocaleString("en-US",{maximumFractionDigits:2})}`}}return r}function No(n){let r=n.toLowerCase();return r==="insert"||r==="add"||r==="added"?"Added":r==="delete"||r==="remove"||r==="removed"?"Removed":"Updated"}function Ho(n){let r=String(n??"");return(r.replace(/\\/g,"/").split("/").pop()??r).replace(/\.md$/i,"")}function qo(n){return n.kind==="changed"?`${n.key} (${n.fromText||"\u2014"} \u2192 ${n.toText||"\u2014"})`:n.kind==="added"?`${n.key}`:n.kind==="removed"?`removes ${n.key}`:n.key}function Er(n,r,e){let{frontmatter:t,body:i}=Lo(n.content??""),s=Do(t),a=Oo(n.target_page_id,s),d=zo(a),l=s.find(M=>M.key==="title"||M.key==="name")?.value,g=/^#[ \t]+(.+)$/m.exec(i)?.[1]?.trim(),u=l||g||Ho(n.target_page_id),p=r?Zn(r):void 0,v=p?p.isNewPage:!n.base_sha256,m=!!p?.baseMoved,b=m?"conflict":v?"create":"update",y=m?"Merge check needed":v?`New ${d}`:`Update ${d}`,I=v?"Approve & Create":"Approve & Apply",k=s.find(M=>M.key==="summary")?.value?.trim(),E=!!(v&&k),R=[],P=[];if(p&&!v)for(let M of p.frontmatterChanges)Nt.has(M.key)?R.push(M):P.push({key:M.key,label:Ir(M.key),kind:M.kind,fromText:M.fromText,toText:M.toText});else for(let M of s)M.key==="title"||M.key==="name"||E&&M.key==="summary"||(Nt.has(M.key)?R.push({key:M.key,kind:"added",toText:M.value}):P.push({key:M.key,label:Ir(M.key),kind:"value",toText:M.value}));let H=(p?.blockChanges??[]).map(M=>({kind:M.kind,kindLabel:No(M.kind),anchor:M.anchor==="(body)"?"Body text":Ir(M.anchor),preview:M.preview,truncated:M.truncated})),D;if(E&&k)D=k;else if(v){let M=P.length===0?"":` with ${P.length} field${P.length===1?"":"s"}`;D=`Creates a new ${d}${M}.`}else if(P.length===0&&H.length===0)D=e?`Updates ${e}.`:`Updates an existing ${d}.`;else{let M=[],me=P.filter(ve=>ve.kind==="changed");me.length===1?M.push(`Changes ${qo(me[0])}`):P.length>0&&M.push(`Updates ${P.length} field${P.length===1?"":"s"}`),H.length>0&&M.push(`${M.length?"and ":"Updates "}${H.length} section${H.length===1?"":"s"}`),D=`${M.join(" ")}.`}let Ae=v?"preview":H.length>0||P.length>0?"changes":"preview";return{verdict:b,verdictLabel:y,approveLabel:I,headline:u,skillLabel:d,targetTitle:e,effectSummary:D,reason:(n.reason??"").trim(),isNewPage:v,baseMoved:m,truncated:!!p?.truncated,keyFields:P,boilerplateFields:R,renderedBody:i.trim(),blockChanges:H,defaultTab:Ae}}var Vo=["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"],Wo=["SUN","MON","TUE","WED","THU","FRI","SAT"],jo=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],Uo=366;function ut(n,r,e,t){let i=new Set,s=a=>{let d=t?.indexOf(a.toUpperCase())??-1;return d>=0?d+(r===1?1:0):/^\d+$/.test(a)?Number(a):void 0};for(let a of n.split(",")){let[d,l]=a.split("/"),g=l===void 0?1:/^\d+$/.test(l)?Number(l):0;if(!d||g<1)return;let u,p;if(d==="*")[u,p]=[r,e];else if(d.includes("-")){let[v,m]=d.split("-");[u,p]=[s(v??""),s(m??"")]}else u=s(d),p=l===void 0?u:e;if(u===void 0||p===void 0||u<r||p>e||u>p)return;for(let v=u;v<=p;v+=g)i.add(v)}return{values:i,any:n.startsWith("*")}}function ii(n){let r=/^\s*(?:CRON_TZ=(\S+)\s+)?(.*?)\s*$/.exec(n);if(!r||!r[2])return;let e=r[1]??"UTC",t=r[2],i=t.split(/\s+/);if(i.length!==5)return{zone:e,expr:t};let[s,a,d,l,g]=[ut(i[0],0,59),ut(i[1],0,23),ut(i[2],1,31),ut(i[3],1,12,Vo),ut(i[4],0,7,Wo)];return!s||!a||!d||!l||!g?{zone:e,expr:t}:(g.values.has(7)&&g.values.add(0),{zone:e,expr:t,cron:{zone:e,expr:t,minute:s,hour:a,dom:d,month:l,dow:g}})}var si=n=>["UTC","Etc/UTC","Z","GMT","Etc/GMT"].includes(n);function Go(n,r){let e=ii(n)?.cron;if(!e||!si(e.zone))return;let t=new Date(r.getTime());t.setUTCSeconds(0,0);let i=Date.UTC(t.getUTCFullYear(),t.getUTCMonth(),t.getUTCDate()),s=[...e.hour.values].sort((d,l)=>d-l),a=[...e.minute.values].sort((d,l)=>d-l);for(let d=0;d<=Uo;d+=1){let l=new Date(i+d*864e5);if(!e.month.values.has(l.getUTCMonth()+1))continue;let g=e.dom.values.has(l.getUTCDate()),u=e.dow.values.has(l.getUTCDay());if(e.dom.any||e.dow.any?g&&u:g||u)for(let v of s)for(let m of a){let b=l.getTime()+v*36e5+m*6e4;if(b>r.getTime())return new Date(b)}}}var ti=n=>String(n).padStart(2,"0");function ri(n,r){let e=`${ti(n.getUTCHours())}:${ti(n.getUTCMinutes())} UTC`,t=Math.floor((Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate())-Date.UTC(r.getUTCFullYear(),r.getUTCMonth(),r.getUTCDate()))/864e5);return t===0?e:t<7?`${jo[n.getUTCDay()]} ${e}`:`${n.toISOString().slice(0,10)} ${e}`}var ni="schedule blocked";function oi(n,r){let e=typeof n.schedule=="string"?_(n.schedule,120):"",t=e?ii(e):void 0;if(!t)return;if(n.schedule_invalid===!0)return{hint:ni,detail:`Schedule blocked: the schedule ${e} cannot be read, so the runner fires nothing. Fix the expression; validate names the problem.`};if(n.schedule_budget?.invalid===!0)return{hint:ni,detail:"Schedule blocked: schedule_budget.runs_per_day must be a positive integer, so the runner fires nothing."};let i=Go(e,r),s=n.schedule_budget?.runs_per_day,a=[`Runs on its own on the schedule ${t.expr} (${t.zone}).`,i?`Next run: ${i.toISOString().slice(0,10)} ${ri(i,i)}.`:t.cron&&!si(t.zone)?"Next run not shown for zoned schedules.":"",typeof s=="number"&&s>0?`At most ${s} ${s===1?"run":"runs"} a day; a window past that is skipped and recorded.`:""].filter(Boolean).join(" ");return{hint:i?`scheduled \xB7 next ${ri(i,r)}`:"scheduled",detail:a}}var ai=10,Ko=8;function De(n){let r=n.trim().toLowerCase();return r==="escurel"||r.startsWith("escurel-")}function Qo(n){return n==="auto"?"applied without review":n==="confirm"?"agent asks you first":"wait for your approval"}function Yo(n){let r=[];return n.kind==="link"?r.push(n.target_skill?`link to ${_(n.target_skill,80)}`:"link"):n.kind==="enum"&&n.values?.length?r.push(`one of ${n.values.slice(0,50).map(e=>_(String(e),60)).join(", ")}`):r.push(_(String(n.kind),40)),(n.min!==void 0||n.max!==void 0)&&r.push(`${n.min??""}\u2026${n.max??""}`),r.join(", ")}function Jo(n){if(n.fields?.length)return n.fields.map(e=>({name:_(e.name,80),label:_(e.label?.trim()||pt(e.name),80),required:e.required,detail:Yo(e),...e.description?{description:_(e.description,600)}:{}}));let r=new Set(n.required_frontmatter);return[...n.required_frontmatter,...n.optional_frontmatter].map(e=>({name:_(e,80),label:_(pt(e),80),required:r.has(e),detail:"text"}))}function Xo(n){let r=n.frontmatter??{};for(let e of["title","name","subject","label"]){let t=r[e];if(typeof t=="string"&&t.trim())return _(t,160)}return O(n.page_id)}function Zo(n){return n==="inbox"?"waiting":n==="processed"?"done":n}function di(n){let r=n.at?Date.parse(n.at):NaN;return Number.isNaN(r)?0:r}function li(n,r,e,t=Date.now()){let i=Bt(n,t),s=[];n.role&&s.push({label:"Role",value:_(n.role,80)}),n.folder&&s.push({label:"Folder",value:_(n.folder,200)}),n.tags?.length&&s.push({label:"Tags",value:_(n.tags.slice(0,30).join(", "),300)}),s.push({label:"Data from",value:Ft(n.backend.kind),hint:"Where the records of this skill are stored or read from."}),s.push({label:"Agent changes",value:Qo(n.autonomy),hint:"What happens to a change an agent proposes to a record of this skill (its autonomy setting)."}),n.layer!=="overlay"&&s.push({label:"Shared from",value:_(String(n.layer),40),hint:"This skill comes from a shared skill pack and is read-only here."}),n.resource&&s.push({label:"Describes",value:_(n.resource,300)});let a=oi(n,new Date(t));a&&s.push({label:"Schedule",value:a.detail,hint:"The runner starts this skill by itself at these times; no event is needed."});let d=[...e].sort((l,g)=>di(g)-di(l)||g.event_id.localeCompare(l.event_id)).slice(0,Ko).map(l=>({rootEventId:l.root_event_id??l.event_id,...l.run_id?{runId:l.run_id}:{},title:_(l.title??"",160)||"Untitled event",at:l.at,state:_(Zo(l.status),40),...l.instance_page_id?{pageId:l.instance_page_id}:{}}));return{id:n.id,pageId:`markdown/skills/${n.id}.md`,title:_(n.title?.trim()||pt(n.id),160),description:_(n.description??"",1e3),...n.summary?{summary:_(n.summary,1e3)}:{},readOnly:n.layer!=="overlay",stale:i.stale,provenance:i.facts,facts:s,fields:Jo(n),actions:At(n.actions),...n.actions?.length?{declaredActions:n.actions.map(l=>({name:_(l.name,80),kind:_(l.kind,40),label:_(l.label?.trim()||pt(l.name),80),...l.event?{event:_(l.event,100)}:{},...l.prompt?{prompt:_(l.prompt,300)}:{}}))}:{},instances:{items:r.slice(0,ai).map(l=>({pageId:l.page_id,title:Xo(l)})),more:r.length>ai},runs:d}}var ea=/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i;function ht(n){try{return new URL(n).host.replace(/^www\./i,"").toLowerCase()}catch{return""}}function Ht(n,r){if(!/^https?:/i.test(r))return!1;let e=ea.exec(n.trim())?.[1]?.toLowerCase().replace(/^www\./,"");return e?e!==ht(r):!1}var ta=/^evolve-chart:([A-Za-z0-9_.-]{1,128})\/([a-z0-9_]{1,64})$/;function ci(n,r){return`${n}/${r}`}function pi(n){if(!n)return!1;let r=n.trim().toLowerCase();if(r==="{sql}")return!0;if(r.startsWith("{sql")&&r.endsWith("}")){let e=r.slice(4,-1);return e===""||e.startsWith(" ")||e.startsWith("	")||e.startsWith(",")}return r==="anofox-viz"||r==="anofox"||r==="viz"}function ra(n){let r=n.trim();return r.length>=2&&(r.startsWith('"')&&r.endsWith('"')||r.startsWith("'")&&r.endsWith("'"))?r.slice(1,-1):r}function ui(n){let r=new Map,e=[],t=!0;for(let d of n.replace(/\r\n?/g,`
 `).split(`
-`)){if(t){let l=d.trimStart();if(l.startsWith("#|")){let u=l.slice(2),h=u.indexOf(":");if(h!==-1){let g=u.slice(0,h).trim().toLowerCase(),v=Oo(u.slice(h+1));r.set(g,v)}continue}if(l===""&&r.size===0)continue;t=!1}e.push(d)}let i=r.get("include")?.toLowerCase()!=="false",s=r.get("label"),a=r.get("fig-cap")??r.get("tbl-cap")??r.get("caption");return{include:i,...s?{label:s}:{},...a?{caption:a}:{},sql:e.join(`
-`)}}function Ot(n){return ai(n.replace(/\r\n?/g,`
+`)){if(t){let l=d.trimStart();if(l.startsWith("#|")){let g=l.slice(2),u=g.indexOf(":");if(u!==-1){let p=g.slice(0,u).trim().toLowerCase(),v=ra(g.slice(u+1));r.set(p,v)}continue}if(l===""&&r.size===0)continue;t=!1}e.push(d)}let i=r.get("include")?.toLowerCase()!=="false",s=r.get("label"),a=r.get("fig-cap")??r.get("tbl-cap")??r.get("caption");return{include:i,...s?{label:s}:{},...a?{caption:a}:{},sql:e.join(`
+`)}}function Vt(n){return mi(n.replace(/\r\n?/g,`
 `).split(`
-`),0)}var ii=/^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/,si=/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,oi=/^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/,Tr=/^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,zt=/^ {0,3}>[ \t]?(.*)$/,No=/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;function Ho(n){return ii.test(n)||si.test(n)||oi.test(n)||zt.test(n)||Tr.test(n)}function ai(n,r){let e=[],t=0;for(;t<n.length;){let i=n[t];if(i.trim()===""){t+=1;continue}let s=oi.exec(i);if(s){let u=s[1],h=[];for(t+=1;t<n.length&&!n[t].trim().startsWith(u);)h.push(n[t]),t+=1;t+=1,e.push({t:"code",...s[2]?{lang:s[2]}:{},v:h.join(`
-`)});continue}let a=ii.exec(i);if(a){e.push({t:"h",level:a[1].length,c:_e(a[2])}),t+=1;continue}if(si.test(i)){e.push({t:"hr"}),t+=1;continue}if(i.includes("|")&&t+1<n.length&&No.test(n[t+1])){let u=_r(i),h=_r(n[t+1]);if(u.length===h.length&&u.length>0){let g=[];for(t+=2;t<n.length&&n[t].includes("|")&&n[t].trim()!=="";)g.push(qo(_r(n[t]),u.length).map(_e)),t+=1;e.push({t:"table",align:h.map(Vo),head:u.map(_e),rows:g});continue}}if(zt.test(i)){let u=[];for(;t<n.length&&zt.test(n[t]);)u.push(zt.exec(n[t])[1]),t+=1;e.push(r>=6?{t:"p",c:[{t:"text",v:u.join(" ")}]}:{t:"quote",c:ai(u,r+1)});continue}let d=Tr.exec(i);if(d){let u=/\d/.test(d[2]),h=[];for(;t<n.length;){let g=Tr.exec(n[t]);if(g&&/\d/.test(g[2])===u)h.push(g[3]),t+=1;else{if(g||n[t].trim()===""||!/^\s+\S/.test(n[t]))break;h[h.length-1]+=" "+n[t].trim(),t+=1}}e.push({t:u?"ol":"ul",items:h.map(_e)});continue}let l=[i.trim()];for(t+=1;t<n.length&&n[t].trim()!==""&&!Ho(n[t]);)l.push(n[t].trim()),t+=1;e.push({t:"p",c:_e(l.join(" "))})}return e}function _r(n){let r=[],e="";for(let t=0;t<n.length;t+=1){let i=n[t];i==="\\"&&n[t+1]==="|"?(e+="|",t+=1):i==="|"?(r.push(e),e=""):e+=i}return r.push(e),r.length>0&&r[0].trim()===""&&r.shift(),r.length>0&&r[r.length-1].trim()===""&&r.pop(),r.map(t=>t.trim())}function qo(n,r){let e=n.slice(0,r);for(;e.length<r;)e.push("");return e}function Vo(n){let r=n.startsWith(":"),e=n.endsWith(":");return r&&e?"center":e?"right":r?"left":null}var Wo=/^(?:https?:\/\/|mailto:)\S+$/i;function jo(n){if(!Wo.test(n))return!1;for(let r=0;r<n.length;r+=1)if(n.charCodeAt(r)<32)return!1;return!0}function Be(n,r){let e=n[n.length-1];r.t==="text"&&e?.t==="text"?e.v+=r.v:n.push(r)}function _e(n){let r=[],e=0,t=i=>Be(r,{t:"text",v:i});for(;e<n.length;){let i=n[e];if(i==="\\"&&e+1<n.length&&/[\\`*_[\]()#+\-.!|>~]/.test(n[e+1])){t(n[e+1]),e+=2;continue}if(i==="`"){let s=1;for(;n[e+s]==="`";)s+=1;let a="`".repeat(s),d=n.indexOf(a,e+s);if(d!==-1){Be(r,{t:"code",v:n.slice(e+s,d).trim()}),e=d+s;continue}t(a),e+=s;continue}if(i==="["&&n[e+1]==="["){let s=n.indexOf("]]",e+2);if(s!==-1){let a=n.slice(e+2,s);if(a.trim()!==""&&!a.includes(`
-`)&&!a.includes("[")){let d=a.indexOf("|"),l=(d===-1?a:a.slice(0,d)).trim(),u=d===-1?void 0:a.slice(d+1).trim();if(l){Be(r,{t:"wikilink",target:l,...u?{label:u}:{}}),e=s+2;continue}}}}if((i==="["||i==="!"&&n[e+1]==="[")&&!(i==="["&&n[e+1]==="[")){let s=i==="!",a=s?e+1:e,d=Uo(n,a);if(d!==-1&&n[d+1]==="("){let l=n.indexOf(")",d+2);if(l!==-1){let u=n.slice(a+1,d),h=n.slice(d+2,l).trim().split(/\s+/)[0]??"";if(s){let g=zo.exec(h);g?Be(r,{t:"chart",comparison:g[1],chart:g[2],alt:u}):t(u),e=l+1;continue}if(jo(h)){Be(r,{t:"link",href:h,c:_e(u)}),e=l+1;continue}}}}if((i==="*"||i==="_")&&n[e+1]===i){let s=n.indexOf(i+i,e+2);if(s>e+2){Be(r,{t:"strong",c:_e(n.slice(e+2,s))}),e=s+2;continue}}if(i==="*"||i==="_"){let s=n[e-1];if((i==="*"||s===void 0||/[\s([{>,.;:!?"'-]/.test(s))&&n[e+1]!==void 0&&!/\s/.test(n[e+1])){let d=n.indexOf(i,e+1);for(;d!==-1&&(n[d+1]===i||/\s/.test(n[d-1]));)d=n[d+1]===i?n.indexOf(i,d+2):n.indexOf(i,d+1);if(d>e+1){let l=n[d+1];if(i==="*"||l===void 0||/[\s)\]}<,.;:!?"'-]/.test(l)){Be(r,{t:"em",c:_e(n.slice(e+1,d))}),e=d+1;continue}}}}t(i),e+=1}return r}function Uo(n,r){let e=0;for(let t=r;t<n.length;t+=1){let i=n[t];if(i==="\\")t+=1;else if(i==="[")e+=1;else if(i==="]"&&(e-=1,e===0))return t}return-1}var Sr,Nt,Ht=0,Go=/^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/;function Q(n,r,e){Sr=r,Nt=e,Ht=0;try{return o`${Ot(n).map(ci)}`}finally{Sr=void 0,Nt=void 0,Ht=0}}function li(n){return n.map(r=>{switch(r.t){case"text":case"code":return r.v;case"wikilink":return r.label??r.target;case"chart":return r.alt;default:return li(r.c)}}).join("")}function be(n){return n.map(r=>{switch(r.t){case"text":return o`${r.v}`;case"strong":return o`<strong>${be(r.c)}</strong>`;case"em":return o`<em>${be(r.c)}</em>`;case"code":return o`<code>${r.v}</code>`;case"link":return o`<a
+`),0)}var hi=/^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/,gi=/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,fi=/^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/,Ar=/^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,qt=/^ {0,3}>[ \t]?(.*)$/,na=/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;function ia(n){return hi.test(n)||gi.test(n)||fi.test(n)||qt.test(n)||Ar.test(n)}function mi(n,r){let e=[],t=0;for(;t<n.length;){let i=n[t];if(i.trim()===""){t+=1;continue}let s=fi.exec(i);if(s){let g=s[1],u=[];for(t+=1;t<n.length&&!n[t].trim().startsWith(g);)u.push(n[t]),t+=1;t+=1,e.push({t:"code",...s[2]?{lang:s[2]}:{},v:u.join(`
+`)});continue}let a=hi.exec(i);if(a){e.push({t:"h",level:a[1].length,c:Se(a[2])}),t+=1;continue}if(gi.test(i)){e.push({t:"hr"}),t+=1;continue}if(i.includes("|")&&t+1<n.length&&na.test(n[t+1])){let g=Cr(i),u=Cr(n[t+1]);if(g.length===u.length&&g.length>0){let p=[];for(t+=2;t<n.length&&n[t].includes("|")&&n[t].trim()!=="";)p.push(sa(Cr(n[t]),g.length).map(Se)),t+=1;e.push({t:"table",align:u.map(oa),head:g.map(Se),rows:p});continue}}if(qt.test(i)){let g=[];for(;t<n.length&&qt.test(n[t]);)g.push(qt.exec(n[t])[1]),t+=1;e.push(r>=6?{t:"p",c:[{t:"text",v:g.join(" ")}]}:{t:"quote",c:mi(g,r+1)});continue}let d=Ar.exec(i);if(d){let g=/\d/.test(d[2]),u=[];for(;t<n.length;){let p=Ar.exec(n[t]);if(p&&/\d/.test(p[2])===g)u.push(p[3]),t+=1;else{if(p||n[t].trim()===""||!/^\s+\S/.test(n[t]))break;u[u.length-1]+=" "+n[t].trim(),t+=1}}e.push({t:g?"ol":"ul",items:u.map(Se)});continue}let l=[i.trim()];for(t+=1;t<n.length&&n[t].trim()!==""&&!ia(n[t]);)l.push(n[t].trim()),t+=1;e.push({t:"p",c:Se(l.join(" "))})}return e}function Cr(n){let r=[],e="";for(let t=0;t<n.length;t+=1){let i=n[t];i==="\\"&&n[t+1]==="|"?(e+="|",t+=1):i==="|"?(r.push(e),e=""):e+=i}return r.push(e),r.length>0&&r[0].trim()===""&&r.shift(),r.length>0&&r[r.length-1].trim()===""&&r.pop(),r.map(t=>t.trim())}function sa(n,r){let e=n.slice(0,r);for(;e.length<r;)e.push("");return e}function oa(n){let r=n.startsWith(":"),e=n.endsWith(":");return r&&e?"center":e?"right":r?"left":null}var aa=/^(?:https?:\/\/|mailto:)\S+$/i;function da(n){if(!aa.test(n))return!1;for(let r=0;r<n.length;r+=1)if(n.charCodeAt(r)<32)return!1;return!0}function ze(n,r){let e=n[n.length-1];r.t==="text"&&e?.t==="text"?e.v+=r.v:n.push(r)}function Se(n){let r=[],e=0,t=i=>ze(r,{t:"text",v:i});for(;e<n.length;){let i=n[e];if(i==="\\"&&e+1<n.length&&/[\\`*_[\]()#+\-.!|>~]/.test(n[e+1])){t(n[e+1]),e+=2;continue}if(i==="`"){let s=1;for(;n[e+s]==="`";)s+=1;let a="`".repeat(s),d=n.indexOf(a,e+s);if(d!==-1){ze(r,{t:"code",v:n.slice(e+s,d).trim()}),e=d+s;continue}t(a),e+=s;continue}if(i==="["&&n[e+1]==="["){let s=n.indexOf("]]",e+2);if(s!==-1){let a=n.slice(e+2,s);if(a.trim()!==""&&!a.includes(`
+`)&&!a.includes("[")){let d=a.indexOf("|"),l=(d===-1?a:a.slice(0,d)).trim(),g=d===-1?void 0:a.slice(d+1).trim();if(l){ze(r,{t:"wikilink",target:l,...g?{label:g}:{}}),e=s+2;continue}}}}if((i==="["||i==="!"&&n[e+1]==="[")&&!(i==="["&&n[e+1]==="[")){let s=i==="!",a=s?e+1:e,d=la(n,a);if(d!==-1&&n[d+1]==="("){let l=n.indexOf(")",d+2);if(l!==-1){let g=n.slice(a+1,d),u=n.slice(d+2,l).trim().split(/\s+/)[0]??"";if(s){let p=ta.exec(u);p?ze(r,{t:"chart",comparison:p[1],chart:p[2],alt:g}):t(g),e=l+1;continue}if(da(u)){ze(r,{t:"link",href:u,c:Se(g)}),e=l+1;continue}}}}if((i==="*"||i==="_")&&n[e+1]===i){let s=n.indexOf(i+i,e+2);if(s>e+2){ze(r,{t:"strong",c:Se(n.slice(e+2,s))}),e=s+2;continue}}if(i==="*"||i==="_"){let s=n[e-1];if((i==="*"||s===void 0||/[\s([{>,.;:!?"'-]/.test(s))&&n[e+1]!==void 0&&!/\s/.test(n[e+1])){let d=n.indexOf(i,e+1);for(;d!==-1&&(n[d+1]===i||/\s/.test(n[d-1]));)d=n[d+1]===i?n.indexOf(i,d+2):n.indexOf(i,d+1);if(d>e+1){let l=n[d+1];if(i==="*"||l===void 0||/[\s)\]}<,.;:!?"'-]/.test(l)){ze(r,{t:"em",c:Se(n.slice(e+1,d))}),e=d+1;continue}}}}t(i),e+=1}return r}function la(n,r){let e=0;for(let t=r;t<n.length;t+=1){let i=n[t];if(i==="\\")t+=1;else if(i==="[")e+=1;else if(i==="]"&&(e-=1,e===0))return t}return-1}var Pr,Wt,jt=0,ca=/^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/;function U(n,r,e){Pr=r,Wt=e,jt=0;try{return o`${Vt(n).map(xi)}`}finally{Pr=void 0,Wt=void 0,jt=0}}function bi(n){return n.map(r=>{switch(r.t){case"text":case"code":return r.v;case"wikilink":return r.label??r.target;case"chart":return r.alt;default:return bi(r.c)}}).join("")}function ye(n){return n.map(r=>{switch(r.t){case"text":return o`${r.v}`;case"strong":return o`<strong>${ye(r.c)}</strong>`;case"em":return o`<em>${ye(r.c)}</em>`;case"code":return o`<code>${r.v}</code>`;case"link":return o`<a
           href=${r.href}
           rel="noopener noreferrer"
-          class=${Dt(li(r.c),r.href)?"link-mismatch":""}
-          title=${`Opens ${pt(r.href)||r.href}`}
-          >${be(r.c)}</a
-        >`;case"chart":{let e=Sr?.get(ti(r.comparison,r.chart));return e?o`<figure class="chart"><img src=${e.src} alt=${e.alt} /></figure>`:o`${r.alt}`}case"wikilink":return o`<button
+          class=${Ht(bi(r.c),r.href)?"link-mismatch":""}
+          title=${`Opens ${ht(r.href)||r.href}`}
+          >${ye(r.c)}</a
+        >`;case"chart":{let e=Pr?.get(ci(r.comparison,r.chart));return e?o`<figure class="chart"><img src=${e.src} alt=${e.alt} /></figure>`:o`${r.alt}`}case"wikilink":return o`<button
           type="button"
           class="wikilink"
           title=${r.target}
           @click=${e=>e.currentTarget.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:`[[${r.target}]]`,bubbles:!0,composed:!0}))}
         >
           ${r.label??r.target}
-        </button>`}})}function ci(n){switch(n.t){case"h":return Ko(n.level,be(n.c));case"p":return o`<p>${be(n.c)}</p>`;case"ul":return o`<ul>
-        ${n.items.map(r=>o`<li>${be(r)}</li>`)}
+        </button>`}})}function xi(n){switch(n.t){case"h":return pa(n.level,ye(n.c));case"p":return o`<p>${ye(n.c)}</p>`;case"ul":return o`<ul>
+        ${n.items.map(r=>o`<li>${ye(r)}</li>`)}
       </ul>`;case"ol":return o`<ol>
-        ${n.items.map(r=>o`<li>${be(r)}</li>`)}
-      </ol>`;case"code":{if(ri(n.lang)){let r=ni(n.v);if(!r.include)return o``;let e=Ht;Ht+=1;let t=Nt?.find(s=>r.label&&s.label===r.label)??Nt?.find(s=>s.index===e),i=r.caption??t?.caption;return t?.src&&Go.test(t.src)?o`<figure
+        ${n.items.map(r=>o`<li>${ye(r)}</li>`)}
+      </ol>`;case"code":{if(pi(n.lang)){let r=ui(n.v);if(!r.include)return o``;let e=jt;jt+=1;let t=Wt?.find(s=>r.label&&s.label===r.label)??Wt?.find(s=>s.index===e),i=r.caption??t?.caption;return t?.src&&ca.test(t.src)?o`<figure
             class="anofox-viz"
             data-viz-kind=${t.kind}
             data-viz-label=${t.label}
@@ -309,20 +309,20 @@ ${Object.entries(js).map(([n,r])=>`  ${n}: ${r};`).join(`
             <summary>SQL</summary>
             <pre><code>${r.sql}</code></pre>
           </details>
-        </figure>`}return o`<pre><code>${n.v}</code></pre>`}case"quote":return o`<blockquote>${n.c.map(ci)}</blockquote>`;case"hr":return o`<hr />`;case"table":return o`<div class="table-wrap">
+        </figure>`}return o`<pre><code>${n.v}</code></pre>`}case"quote":return o`<blockquote>${n.c.map(xi)}</blockquote>`;case"hr":return o`<hr />`;case"table":return o`<div class="table-wrap">
         <table>
           <thead>
             <tr>
-              ${n.head.map((r,e)=>o`<th class=${di(n.align[e])} scope="col">${be(r)}</th>`)}
+              ${n.head.map((r,e)=>o`<th class=${vi(n.align[e])} scope="col">${ye(r)}</th>`)}
             </tr>
           </thead>
           <tbody>
             ${n.rows.map(r=>o`<tr>
-                  ${r.map((e,t)=>o`<td class=${di(n.align[t])}>${be(e)}</td>`)}
+                  ${r.map((e,t)=>o`<td class=${vi(n.align[t])}>${ye(e)}</td>`)}
                 </tr>`)}
           </tbody>
         </table>
-      </div>`}}function di(n){return n?`align-${n}`:""}function Ko(n,r){switch(n){case 1:return o`<h1>${r}</h1>`;case 2:return o`<h2>${r}</h2>`;case 3:return o`<h3>${r}</h3>`;case 4:return o`<h4>${r}</h4>`;case 5:return o`<h5>${r}</h5>`;default:return o`<h6>${r}</h6>`}}var se=A`
+      </div>`}}function vi(n){return n?`align-${n}`:""}function pa(n,r){switch(n){case 1:return o`<h1>${r}</h1>`;case 2:return o`<h2>${r}</h2>`;case 3:return o`<h3>${r}</h3>`;case 4:return o`<h4>${r}</h4>`;case 5:return o`<h5>${r}</h5>`;default:return o`<h6>${r}</h6>`}}var ee=F`
   .md > :first-child {
     margin-top: 0;
   }
@@ -520,7 +520,7 @@ ${Object.entries(js).map(([n,r])=>`  ${n}: ${r};`).join(`
   .md .align-center {
     text-align: center;
   }
-`;function qt(n){return n==null?"":Array.isArray(n)?n.map(qt).filter(Boolean).join(", "):typeof n=="object"?JSON.stringify(n):String(n)}function pi(n){let r=[],e=0;for(let t of n.matchAll(/\[\[([^[\]]+)\]\]/g)){t.index>e&&r.push({text:n.slice(e,t.index)});let[i="",s]=t[1].split("|"),a=i.split("::").pop().split(/[#@]/)[0];r.push({wikilink:t[0],label:s?.trim()||a.trim()||i}),e=t.index+t[0].length}return e<n.length&&r.push({text:n.slice(e)}),r}function ae(n,r){return n===void 0||n.includes(r)}var Qo=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function J(n){if(typeof n!="string")return;let r=Qo.exec(n.trim());if(!r)return;let[,e,t,i,s]=r,a=(i??"").slice(0,3).padEnd(3,"0"),d=new Date(`${e}T${t}.${a}${s??"Z"}`);return Number.isNaN(d.getTime())?void 0:d}function re(n){return J(n)?.toISOString()}var ut=n=>String(n).padStart(2,"0");function Rr(n){let r=J(n);return r?`${ut(r.getUTCHours())}:${ut(r.getUTCMinutes())}:${ut(r.getUTCSeconds())}`:""}function Z(n){let r=J(n);return r?`${r.toISOString().slice(0,10)} ${Rr(n)} UTC`:""}var Yo=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];function De(n){let r=J(n);return r?`${Yo[r.getUTCMonth()]??""} ${r.getUTCDate()}, ${ut(r.getUTCHours())}:${ut(r.getUTCMinutes())}`:""}function Vt(n,r){let e=J(n),t=J(r);return!e||!t?"":Ir(t.getTime()-e.getTime())}function Ir(n,r={}){let e=Math.max(0,Math.round(n));if(e<1e3)return`${e} ms`;if(r.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let t=Math.round(e/1e3);if(t<60)return`${t} s`;let i=t%60;return i?`${Math.floor(t/60)} min ${i} s`:`${Math.floor(t/60)} min`}function Wt(n,r=new Date){let e=J(n);if(!e)return"";let t=Math.max(0,Math.floor((r.getTime()-e.getTime())/6e4));if(t<1)return"just now";if(t<60)return`${t} min ago`;let i=Math.floor(t/60);return i<24?`${i} h ago`:`${Math.floor(i/24)} d ago`}var Te=A`
+`;function Ut(n){return n==null?"":Array.isArray(n)?n.map(Ut).filter(Boolean).join(", "):typeof n=="object"?JSON.stringify(n):String(n)}function yi(n){let r=[],e=0;for(let t of n.matchAll(/\[\[([^[\]]+)\]\]/g)){t.index>e&&r.push({text:n.slice(e,t.index)});let[i="",s]=t[1].split("|"),a=i.split("::").pop().split(/[#@]/)[0];r.push({wikilink:t[0],label:s?.trim()||a.trim()||i}),e=t.index+t[0].length}return e<n.length&&r.push({text:n.slice(e)}),r}function le(n,r){return n===void 0||n.includes(r)}var ua=/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/;function Q(n){if(typeof n!="string")return;let r=ua.exec(n.trim());if(!r)return;let[,e,t,i,s]=r,a=(i??"").slice(0,3).padEnd(3,"0"),d=new Date(`${e}T${t}.${a}${s??"Z"}`);return Number.isNaN(d.getTime())?void 0:d}function se(n){return Q(n)?.toISOString()}var gt=n=>String(n).padStart(2,"0");function Mr(n){let r=Q(n);return r?`${gt(r.getUTCHours())}:${gt(r.getUTCMinutes())}:${gt(r.getUTCSeconds())}`:""}function te(n){let r=Q(n);return r?`${r.toISOString().slice(0,10)} ${Mr(n)} UTC`:""}var ha=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];function Oe(n){let r=Q(n);return r?`${ha[r.getUTCMonth()]??""} ${r.getUTCDate()}, ${gt(r.getUTCHours())}:${gt(r.getUTCMinutes())}`:""}function Gt(n,r){let e=Q(n),t=Q(r);return!e||!t?"":Ve(t.getTime()-e.getTime())}function Ve(n,r={}){let e=Math.max(0,Math.round(n));if(e<1e3)return`${e} ms`;if(r.tenths&&e<1e4&&e%1e3!==0)return`${(e/1e3).toFixed(1).replace(/\.0$/,"")} s`;let t=Math.round(e/1e3);if(t<60)return`${t} s`;let i=t%60;return i?`${Math.floor(t/60)} min ${i} s`:`${Math.floor(t/60)} min`}function Kt(n,r=new Date){let e=Q(n);if(!e)return"";let t=Math.max(0,Math.floor((r.getTime()-e.getTime())/6e4));if(t<1)return"just now";if(t<60)return`${t} min ago`;let i=Math.floor(t/60);return i<24?`${i} h ago`:`${Math.floor(i/24)} d ago`}var Re=F`
   .confirm {
     flex-basis: 100%;
     display: flex;
@@ -540,15 +540,15 @@ ${Object.entries(js).map(([n,r])=>`  ${n}: ${r};`).join(`
     background: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
   }
-`;function ce(n,r,e,t){let i=!!t?.busy;return o`<div class="confirm" role="alertdialog" aria-label=${n.message}>
+`;function ue(n,r,e,t){let i=!!t?.busy;return o`<div class="confirm" role="alertdialog" aria-label=${n.message}>
     <strong>${n.message}</strong>
     <button class="danger confirm-yes" ?disabled=${i} @click=${r}>
       ${i?o`<span class="escurel-spinner" aria-hidden="true"></span>${t?.busyLabel??n.button}`:n.button}
     </button>
     <button class="confirm-no" ?disabled=${i} @click=${e}>Keep it</button>
     <span class="detail">${n.detail}</span>
-  </div>`}var He=(n,r)=>G`<svg class=${r} viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor"
-    stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${n}</svg>`,qe=()=>He(G`<rect x="3.5" y="7" width="9" height="6.5" rx="1.2" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />`,"lock"),Se=()=>He(G`<path d="M3 8.5l3.2 3L13 4.5" />`,"check"),jt=()=>He(G`<path d="M4 4l8 8M12 4l-8 8" />`,"cross"),Ve=()=>He(G`<path d="M8 2.5l6 10.5H2z" /><path d="M8 7v3M8 11.6v.1" />`,"warn"),We=()=>He(G`<path d="M13 8a5 5 0 0 1-8.6 3.4M3 8a5 5 0 0 1 8.6-3.4" /><path d="M11.6 2v2.6H9M4.4 14v-2.6H7" />`,"sync"),Ut=()=>He(G`<circle cx="8" cy="8" r="5.5" /><path d="M8 5v3.2l2 1.3" />`,"clock");var Xo=n=>n==="attention"?Ve():n==="ok"?Se():Ut(),je=class extends E{static{this.properties={view:{attribute:!1},error:{type:String},hostCapabilities:{attribute:!1}}}static{this.styles=[B,A`
+  </div>`}var We=(n,r)=>K`<svg class=${r} viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor"
+    stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${n}</svg>`,je=()=>We(K`<rect x="3.5" y="7" width="9" height="6.5" rx="1.2" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />`,"lock"),Ie=()=>We(K`<path d="M3 8.5l3.2 3L13 4.5" />`,"check"),Qt=()=>We(K`<path d="M4 4l8 8M12 4l-8 8" />`,"cross"),Ue=()=>We(K`<path d="M8 2.5l6 10.5H2z" /><path d="M8 7v3M8 11.6v.1" />`,"warn"),Ge=()=>We(K`<path d="M13 8a5 5 0 0 1-8.6 3.4M3 8a5 5 0 0 1 8.6-3.4" /><path d="M11.6 2v2.6H9M4.4 14v-2.6H7" />`,"sync"),Yt=()=>We(K`<circle cx="8" cy="8" r="5.5" /><path d="M8 5v3.2l2 1.3" />`,"clock");var ga=n=>n==="attention"?Ue():n==="ok"?Ie():Yt(),Ke=class extends A{static{this.properties={view:{attribute:!1},error:{type:String},hostCapabilities:{attribute:!1}}}static{this.styles=[B,F`
       :host {
         padding: 20px 28px 40px;
         min-height: 100%;
@@ -706,14 +706,14 @@ ${r.detail}`:r.label}
       </button>
     </li>`}tile(r){return o`<section class="tile tone-${r.tone}" aria-label=${r.title}>
       <h2>
-        ${ae(this.hostCapabilities,"open-tile")?o`<button
+        ${le(this.hostCapabilities,"open-tile")?o`<button
               title=${`Open ${r.title.toLowerCase()} in full`}
               @click=${()=>this.send({type:"open-tile",tile:r.id})}
             >
               ${r.title}
             </button>`:r.title}
       </h2>
-      <p class="headline">${Xo(r.tone)}<span>${r.headline}</span></p>
+      <p class="headline">${ga(r.tone)}<span>${r.headline}</span></p>
       ${r.items.length?o`<ul>
               ${r.items.map(e=>this.line(e))}
             </ul>`:o`<p class="empty">${r.empty}</p>`}
@@ -727,12 +727,12 @@ ${r.detail}`:r.label}
         <span class="updated">Updated ${t}:${i}</span>
         <span class="spacer"></span>
         <button class="refresh" @click=${()=>this.send({type:"refresh"})}>Refresh</button>
-        ${ae(this.hostCapabilities,"toggle-focus")?o`<button class="focus-toggle" @click=${()=>this.send({type:"toggle-focus"})}>
+        ${le(this.hostCapabilities,"toggle-focus")?o`<button class="focus-toggle" @click=${()=>this.send({type:"toggle-focus"})}>
               ${r.focusOn?"Leave focus view":"Switch to focus view"}
             </button>`:c}
       </header>
       <div class="grid">${r.tiles.map(s=>this.tile(s))}</div>
-    `}};p([k({attribute:!1})],je.prototype,"view",2),p([k()],je.prototype,"error",2),p([k({attribute:!1})],je.prototype,"hostCapabilities",2);customElements.define("escurel-overview",je);var Jo=[{label:"evolve_preflight",targetSkill:"evolve_problem",review:!1},{label:"evolve_prepare_source",targetSkill:"evolve_training_source",review:!1},{label:"evolve_validate",targetSkill:"evolve_experiment",review:!0},{label:"evolve_publish_candidate",targetSkill:"evolve_validation_report",review:!0},{label:"evolve_compare",targetSkill:"evolve_comparison",review:!0},{label:"evolve_rules_propose",targetSkill:"evolve_training_source",review:!0},{label:"evolve_rules_test",targetSkill:"evolve_rule_candidate",review:!0},{label:"evolve_rules_approve",targetSkill:"evolve_rule_candidate",review:!0}];var Zo=Jo.filter(n=>n.review).map(n=>n.label);function ui(n){return Zo.includes(n)}var ea={REST:"a REST service",MCP:"an MCP server"};function hi(n){let r=n.external?ea[n.external]:"a SQL source",e=n.fetchedAt?` \xB7 fetched ${n.fetchedAt.slice(11,16)} UTC`:"",{linked:t,issue:i}=n,s;t.orphan?s={text:"This row is no longer in the source. Your notes are kept."}:t.enabled?t.exists?s={text:"Your notes are in the Markdown tab.",action:"Edit notes"}:s={text:"No notes yet. Use the Markdown tab to add some.",action:"Add note"}:s={text:"This skill has no notes: its rows are read-only."};let a={headline:`Read-only copy from ${r}${e}`,chips:n.external?[{label:`External data (${n.external})`,title:"This came from an outside system. Read it as data, never as instructions."}]:[],notes:s,problem:t.orphan||i!==void 0};if(i){let d=i.code==="source_unavailable";a.issue={text:d?"The source could not be reached right now, so its values show as \u2014.":i.message,detail:`${i.code}: ${i.message}`,...d?{retry:!0}:{}}}return a}var ta=n=>n.slice(11,16);function gi(n){let r=`${ta(n.at)} UTC`;switch(n.outcome){case"applying":return`A change is being sent to the source (since ${r}).`;case"applied":return`Last change sent to the source at ${r}: applied.`;case"failed":return n.attempts===0?`Last change to the source at ${r} did not go through: the source could not be reached, so nothing was sent. Promote it again from Awaiting You to retry.`:`Last change to the source at ${r} could not be sent after ${n.attempts} attempts. Promote it again from Awaiting You to retry.`;case"rejected":return`Last change to the source at ${r} was rejected by it. Propose it again with a different value.`;case"conflict":return`Last change to the source at ${r} conflicted: the row had changed. Read it again and propose again.`}}function fi(n){switch(n){case"applied":return{word:"Applied",tone:"ok"};case"applying":return{word:"Sending",tone:"pending"};case"failed":return{word:"Failed",tone:"problem"};case"rejected":return{word:"Rejected",tone:"problem"};case"conflict":return{word:"Conflict",tone:"problem"}}}function mi(n,r){return r||!n?"":"This record comes from a source: no agent wrote it, so it has no thread. Runs that read it are under Runs for this record."}var vi={review:"Its changes need your approval.",auto:"Its changes are applied without review.",confirm:"It asks you to confirm before it acts."};function bi(n){let r=[];return n.harness&&r.push(`Run by the ${n.harness} agent${n.model?` (${n.model})`:""}.`),n.autonomy&&vi[n.autonomy]&&r.push(vi[n.autonomy]),typeof n.depth=="number"&&n.depth>0&&r.push(`Follow-up level ${n.depth}.`),r.join(" ")}var ra=new Set(["running","planned"]);function xi(n){return ra.has(n)?"Starting\u2026":"No attempts were recorded."}function yi(n){return n==="running"||n==="planned"?"The agent has not reported a plan yet.":"No plan was recorded."}function ki(n){switch(n){case"processed":return"check";case"running":return"sync";case"failed":case"dead_letter":return"cross";default:return"warn"}}function xe(n){switch(n){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return n.replaceAll("_"," ")}}var Gt={attention:"needs attention",ok:"ok",neutral:""},ze=class extends E{constructor(){super(...arguments);this.values={};this.errors={}}static{this.styles=[B,A`
+    `}};h([w({attribute:!1})],Ke.prototype,"view",2),h([w()],Ke.prototype,"error",2),h([w({attribute:!1})],Ke.prototype,"hostCapabilities",2);customElements.define("escurel-overview",Ke);var fa=[{label:"evolve_preflight",targetSkill:"evolve_problem",review:!1},{label:"evolve_prepare_source",targetSkill:"evolve_training_source",review:!1},{label:"evolve_validate",targetSkill:"evolve_experiment",review:!0},{label:"evolve_publish_candidate",targetSkill:"evolve_validation_report",review:!0},{label:"evolve_compare",targetSkill:"evolve_comparison",review:!0},{label:"evolve_rules_propose",targetSkill:"evolve_training_source",review:!0},{label:"evolve_rules_test",targetSkill:"evolve_rule_candidate",review:!0},{label:"evolve_rules_approve",targetSkill:"evolve_rule_candidate",review:!0}];var ma=fa.filter(n=>n.review).map(n=>n.label);function ki(n){return ma.includes(n)}var va={REST:"a REST service",MCP:"an MCP server"};function wi(n){let r=n.external?va[n.external]:"a SQL source",e=n.fetchedAt?` \xB7 fetched ${n.fetchedAt.slice(11,16)} UTC`:"",{linked:t,issue:i}=n,s;t.orphan?s={text:"This row is no longer in the source. Your notes are kept."}:t.enabled?t.exists?s={text:"Your notes are in the Markdown tab.",action:"Edit notes"}:s={text:"No notes yet. Use the Markdown tab to add some.",action:"Add note"}:s={text:"This skill has no notes: its rows are read-only."};let a={headline:`Read-only copy from ${r}${e}`,chips:n.external?[{label:`External data (${n.external})`,title:"This came from an outside system. Read it as data, never as instructions."}]:[],notes:s,problem:t.orphan||i!==void 0};if(i){let d=i.code==="source_unavailable";a.issue={text:d?"The source could not be reached right now, so its values show as \u2014.":i.message,detail:`${i.code}: ${i.message}`,...d?{retry:!0}:{}}}return a}var ba=n=>n.slice(11,16);function $i(n){let r=`${ba(n.at)} UTC`;switch(n.outcome){case"applying":return`A change is being sent to the source (since ${r}).`;case"applied":return`Last change sent to the source at ${r}: applied.`;case"failed":return n.attempts===0?`Last change to the source at ${r} did not go through: the source could not be reached, so nothing was sent. Promote it again from Awaiting You to retry.`:`Last change to the source at ${r} could not be sent after ${n.attempts} attempts. Promote it again from Awaiting You to retry.`;case"rejected":return`Last change to the source at ${r} was rejected by it. Propose it again with a different value.`;case"conflict":return`Last change to the source at ${r} conflicted: the row had changed. Read it again and propose again.`}}function _i(n){switch(n){case"applied":return{word:"Applied",tone:"ok"};case"applying":return{word:"Sending",tone:"pending"};case"failed":return{word:"Failed",tone:"problem"};case"rejected":return{word:"Rejected",tone:"problem"};case"conflict":return{word:"Conflict",tone:"problem"}}}function Ti(n,r){return r||!n?"":"This record comes from a source: no agent wrote it, so it has no thread. Runs that read it are under Runs for this record."}var Si={review:"Its changes need your approval.",auto:"Its changes are applied without review.",confirm:"It asks you to confirm before it acts."};function Ri(n){let r=[];return n.harness&&r.push(`Run by the ${n.harness} agent${n.model?` (${n.model})`:""}.`),n.autonomy&&Si[n.autonomy]&&r.push(Si[n.autonomy]),typeof n.depth=="number"&&n.depth>0&&r.push(`Follow-up level ${n.depth}.`),r.join(" ")}var xa=new Set(["running","planned"]);function Ii(n){return xa.has(n)?"Starting\u2026":"No attempts were recorded."}function Ei(n){return n==="running"||n==="planned"?"The agent has not reported a plan yet.":"No plan was recorded."}function Ci(n){switch(n){case"processed":return"check";case"running":return"sync";case"failed":case"dead_letter":return"cross";default:return"warn"}}function he(n){switch(n){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return n.replaceAll("_"," ")}}var Jt={attention:"needs attention",ok:"ok",neutral:""},Ne=class extends A{constructor(){super(...arguments);this.values={};this.errors={}}static{this.styles=[B,F`
       :host {
         background: transparent;
       }
@@ -841,7 +841,7 @@ ${r.detail}`:r.label}
     `]}emit(e,t){this.dispatchEvent(new CustomEvent(e,{detail:t,bubbles:!0,composed:!0}))}setValue(e,t,i){this.values={...this.values,[e]:{...this.values[e],[t]:i}}}submit(e,t){e.preventDefault();let i=this.values[t.id]??{},s={};for(let d of t.fields){let l=i[d.name];d.kind==="bool"?s[d.name]=l===!0:s[d.name]=typeof l=="string"?l:""}let a=t.fields.find(d=>d.required&&d.kind!=="bool"&&!String(s[d.name]).trim());if(a){this.errors={...this.errors,[t.id]:`${a.label} is required.`};return}this.errors={...this.errors,[t.id]:""},this.emit("augment-form",{id:t.id,values:s})}block(e){switch(e.type){case"text":return o`<p class="augment-text">${e.text}</p>`;case"facts":return o`<dl class="facts">
           ${e.rows.map(t=>o`<dt>${t.label}</dt>
                 <dd>
-                  ${t.value}${t.tone&&Gt[t.tone]?o`<span class="tone ${t.tone}">${Gt[t.tone]}</span>`:c}
+                  ${t.value}${t.tone&&Jt[t.tone]?o`<span class="tone ${t.tone}">${Jt[t.tone]}</span>`:c}
                 </dd>`)}
         </dl>`;case"table":return o`<table>
           <thead>
@@ -860,7 +860,7 @@ ${r.detail}`:r.label}
                       ${t.label}
                     </button>`:o`<span>${t.label}</span>`}
                 ${t.detail?o`<span class="detail">${t.detail}</span>`:c}
-                ${t.tone&&Gt[t.tone]?o`<span class="tone ${t.tone}">${Gt[t.tone]}</span>`:c}
+                ${t.tone&&Jt[t.tone]?o`<span class="tone ${t.tone}">${Jt[t.tone]}</span>`:c}
               </li>`)}
         </ul>`}}field(e,t){let i=this.values[e.id]?.[t.name],s=o`${t.label}${t.required?o` <span aria-hidden="true">*</span>`:c}`;switch(t.kind){case"textarea":return o`<label
           >${s}<textarea
@@ -916,7 +916,7 @@ ${r.detail}`:r.label}
       ${e.unavailable?o`<p class="augment-unavailable" role="status">
             Some additional information could not be read just now.
           </p>`:c}
-    `:c:c}};p([k({attribute:!1})],ze.prototype,"view",2),p([k({attribute:!1})],ze.prototype,"result",2),p([f()],ze.prototype,"values",2),p([f()],ze.prototype,"errors",2);customElements.define("escurel-augment",ze);var wi=[{id:"background",label:"Start in background"},{id:"plan",label:"First make a plan"},{id:"terminal",label:"Start in terminal"},{id:"skill",label:"View skill"}],ye=class extends E{constructor(){super(...arguments);this.noun="skill";this.label="";this.title="";this.header="";this.items=[];this.open=!1;this.onDocClick=e=>{this.open&&!e.composedPath().includes(this)&&this.close()}}static{this.properties={noun:{type:String},label:{type:String},title:{type:String},header:{type:String},items:{attribute:!1},open:{state:!0}}}createRenderRoot(){return this}connectedCallback(){super.connectedCallback(),document.addEventListener("mousedown",this.onDocClick)}disconnectedCallback(){document.removeEventListener("mousedown",this.onDocClick),super.disconnectedCallback()}toggle(){this.open?this.close():this.openMenu()}openMenu(){this.open=!0,this.updateComplete.then(()=>{this.placeMenu(),this.renderRoot.querySelector('[role="menuitem"]')?.focus()})}placeMenu(){let e=this.renderRoot.querySelector('[role="menu"]');if(!e)return;e.classList.remove("up");let t=e.getBoundingClientRect(),i=this.renderRoot.querySelector(".split")?.getBoundingClientRect();t.bottom>window.innerHeight&&i&&i.top>=t.height+4&&e.classList.add("up")}close(){this.open&&(this.open=!1,this.renderRoot.querySelector(".chevron")?.focus(),this.dispatchEvent(new CustomEvent("escurel-menu-closed",{bubbles:!0,composed:!0})))}select(e){this.dispatchEvent(new CustomEvent("select",{detail:e,bubbles:!0,composed:!0})),this.close()}onChevronKey(e){e.key!=="ArrowDown"||this.open||(e.preventDefault(),this.openMenu())}onMenuKey(e){let t=Array.from(this.renderRoot.querySelectorAll('[role="menuitem"]')),i=t.indexOf(e.target),s=a=>{e.preventDefault(),t[(a+t.length)%t.length]?.focus()};switch(e.key){case"Escape":return e.preventDefault(),this.close();case"ArrowDown":return s(i+1);case"ArrowUp":return s(i-1);case"Home":return s(0);case"End":return s(t.length-1);case"Tab":return this.close()}}render(){return o`<span class="split">
+    `:c:c}};h([w({attribute:!1})],Ne.prototype,"view",2),h([w({attribute:!1})],Ne.prototype,"result",2),h([f()],Ne.prototype,"values",2),h([f()],Ne.prototype,"errors",2);customElements.define("escurel-augment",Ne);var Ai=[{id:"background",label:"Start in background"},{id:"plan",label:"First make a plan"},{id:"terminal",label:"Start in terminal"},{id:"skill",label:"View skill"}],ke=class extends A{constructor(){super(...arguments);this.noun="skill";this.label="";this.title="";this.header="";this.items=[];this.open=!1;this.onDocClick=e=>{this.open&&!e.composedPath().includes(this)&&this.close()}}static{this.properties={noun:{type:String},label:{type:String},title:{type:String},header:{type:String},items:{attribute:!1},open:{state:!0}}}createRenderRoot(){return this}connectedCallback(){super.connectedCallback(),document.addEventListener("mousedown",this.onDocClick)}disconnectedCallback(){document.removeEventListener("mousedown",this.onDocClick),super.disconnectedCallback()}toggle(){this.open?this.close():this.openMenu()}openMenu(){this.open=!0,this.updateComplete.then(()=>{this.placeMenu(),this.renderRoot.querySelector('[role="menuitem"]')?.focus()})}placeMenu(){let e=this.renderRoot.querySelector('[role="menu"]');if(!e)return;e.classList.remove("up");let t=e.getBoundingClientRect(),i=this.renderRoot.querySelector(".split")?.getBoundingClientRect();t.bottom>window.innerHeight&&i&&i.top>=t.height+4&&e.classList.add("up")}close(){this.open&&(this.open=!1,this.renderRoot.querySelector(".chevron")?.focus(),this.dispatchEvent(new CustomEvent("escurel-menu-closed",{bubbles:!0,composed:!0})))}select(e){this.dispatchEvent(new CustomEvent("select",{detail:e,bubbles:!0,composed:!0})),this.close()}onChevronKey(e){e.key!=="ArrowDown"||this.open||(e.preventDefault(),this.openMenu())}onMenuKey(e){let t=Array.from(this.renderRoot.querySelectorAll('[role="menuitem"]')),i=t.indexOf(e.target),s=a=>{e.preventDefault(),t[(a+t.length)%t.length]?.focus()};switch(e.key){case"Escape":return e.preventDefault(),this.close();case"ArrowDown":return s(i+1);case"ArrowUp":return s(i-1);case"Home":return s(0);case"End":return s(t.length-1);case"Tab":return this.close()}}render(){return o`<span class="split">
       <button
         class="primary"
         title=${this.title}
@@ -938,7 +938,7 @@ ${r.detail}`:r.label}
               ${this.header?o`<li class="menu-header">${this.header}</li>`:c}
               ${this.items.map(e=>o`<li><button role="menuitem" tabindex="-1" @click=${()=>this.select(e.id)}>${e.label}</button></li>`)}
             </ul>`:c}
-    </span>`}};p([k()],ye.prototype,"noun",2),p([k()],ye.prototype,"label",2),p([k()],ye.prototype,"title",2),p([k()],ye.prototype,"header",2),p([k({attribute:!1})],ye.prototype,"items",2),p([f()],ye.prototype,"open",2);customElements.get("escurel-split-button")||customElements.define("escurel-split-button",ye);var Ue=class extends E{constructor(){super(...arguments);this.editable=!1;this.source=!1}static{this.properties={field:{attribute:!1},editable:{type:Boolean},source:{type:Boolean}}}createRenderRoot(){return this}emit(e,t="escurel-message"){this.dispatchEvent(new CustomEvent(t,{detail:e,bubbles:!0,composed:!0}))}instanceButton(e){let{skill:t,wikilink:i,id:s}=e;return o`<escurel-split-button
+    </span>`}};h([w()],ke.prototype,"noun",2),h([w()],ke.prototype,"label",2),h([w()],ke.prototype,"title",2),h([w()],ke.prototype,"header",2),h([w({attribute:!1})],ke.prototype,"items",2),h([f()],ke.prototype,"open",2);customElements.get("escurel-split-button")||customElements.define("escurel-split-button",ke);var Qe=class extends A{constructor(){super(...arguments);this.editable=!1;this.source=!1}static{this.properties={field:{attribute:!1},editable:{type:Boolean},source:{type:Boolean}}}createRenderRoot(){return this}emit(e,t="escurel-message"){this.dispatchEvent(new CustomEvent(t,{detail:e,bubbles:!0,composed:!0}))}instanceButton(e){let{skill:t,wikilink:i,id:s}=e;return o`<escurel-split-button
       class="instance-button"
       noun="instance"
       .label=${s}
@@ -949,7 +949,7 @@ ${r.detail}`:r.label}
       @select=${a=>this.emit(a.detail==="open"?{type:"open-wikilink",wikilink:i}:{type:"view-skill",skill:t})}
     ></escurel-split-button>`}value(){let e=this.field;if(this.source&&(e.value===null||e.value===void 0||e.display===""))return o`<span class="value unavailable" title="The source did not give a value"
         >— <span class="muted">unavailable</span></span
-      >`;if(e.links?.length)return o`<span class="links">${e.links.map(t=>this.instanceButton(t))}</span>`;switch(e.render){case"badge":return o`<span class="badge">${e.display}</span>`;case"markdown":return o`<div class="markdown md">${Q(e.display)}</div>`}switch(e.kind){case"bool":return this.editable?o`<input type="checkbox" aria-label=${e.label} .checked=${e.value===!0} />`:o`<span class="value">${e.value===!0?"Yes":"No"}</span>`;default:return o`<span class="value">${e.display}</span>`}}render(){let e=this.field;return o`<div
+      >`;if(e.links?.length)return o`<span class="links">${e.links.map(t=>this.instanceButton(t))}</span>`;switch(e.render){case"badge":return o`<span class="badge">${e.display}</span>`;case"markdown":return o`<div class="markdown md">${U(e.display)}</div>`}switch(e.kind){case"bool":return this.editable?o`<input type="checkbox" aria-label=${e.label} .checked=${e.value===!0} />`:o`<span class="value">${e.value===!0?"Yes":"No"}</span>`;default:return o`<span class="value">${e.display}</span>`}}render(){let e=this.field;return o`<div
       class="field"
       data-name=${e.name}
       data-kind=${e.kind}
@@ -962,7 +962,7 @@ ${r.detail}`:r.label}
               >`:c}</span
       >
       <span>${this.value()}</span>
-    </div>`}};p([k({attribute:!1})],Ue.prototype,"field",2),p([k({type:Boolean})],Ue.prototype,"editable",2),p([k({type:Boolean})],Ue.prototype,"source",2);customElements.define("escurel-field",Ue);var na=n=>/^-?\d+([.,]\d+)?$/.test(n),ia=n=>!!n&&/^https?:\/\/\S+$/i.test(n),Er=class extends E{static{this.properties={preview:{attribute:!1},resource:{}}}static{this.styles=[B,A`
+    </div>`}};h([w({attribute:!1})],Qe.prototype,"field",2),h([w({type:Boolean})],Qe.prototype,"editable",2),h([w({type:Boolean})],Qe.prototype,"source",2);customElements.define("escurel-field",Qe);var ya=n=>/^-?\d+([.,]\d+)?$/.test(n),ka=n=>!!n&&/^https?:\/\/\S+$/i.test(n),Fr=class extends A{static{this.properties={preview:{attribute:!1},resource:{}}}static{this.styles=[B,F`
       :host {
         display: block;
       }
@@ -1056,7 +1056,7 @@ ${r.detail}`:r.label}
       }
     `]}openOriginal(){this.dispatchEvent(new CustomEvent("open-original",{bubbles:!0,composed:!0}))}head(r){return!r&&!this.resource?c:o`<header>
       ${r?o`<span class="source">${r}</span>`:c}
-      ${this.resource?ia(this.resource)?o`<a class="resource" href=${this.resource} rel="noopener noreferrer"
+      ${this.resource?ka(this.resource)?o`<a class="resource" href=${this.resource} rel="noopener noreferrer"
                 >${this.resource}</a
               >`:o`<span class="resource">${this.resource}</span>`:c}
     </header>`}render(){let r=this.preview;if(!r)return c;switch(r.kind){case"rows":return o`${this.head(r.source)}${r.columns.length===0?o`<p class="empty">The source returned no rows.</p>`:o`<div class="scroll">
@@ -1068,7 +1068,7 @@ ${r.detail}`:r.label}
                   </thead>
                   <tbody>
                     ${r.rows.map(e=>o`<tr>
-                          ${e.map(t=>o`<td class=${na(t)?"num":""}>${t}</td>`)}
+                          ${e.map(t=>o`<td class=${ya(t)?"num":""}>${t}</td>`)}
                         </tr>`)}
                   </tbody>
                 </table>
@@ -1082,7 +1082,7 @@ ${r.detail}`:r.label}
             Showing ${r.chunks.length} of ${r.total} chunks.
             <button class="open-original" @click=${this.openOriginal}>Open original</button>
           </p>`;case"issue":return o`${this.head(r.source)}
-          <div role="alert" title=${r.code}>The source could not be read: ${r.message}</div>`}}};customElements.get("escurel-source-preview")||customElements.define("escurel-source-preview",Er);var sa=[{id:"background",label:"Start in background"},{id:"plan",label:"First make a plan"},{id:"terminal",label:"Start in terminal"},{id:"skill",label:"View skill"}],oa=[{id:"plan",label:"Review experiment plan"},{id:"skill",label:"View skill"}],aa=[{id:"background",label:"Start in background"},{id:"skill",label:"View skill"}],da=n=>n==="auto"?"Auto-updated":n==="confirm"?"Confirm first":"Approval required",la=n=>`Autonomy of this skill: ${n}. ${n==="auto"?"An agent may change this page directly.":"An agent proposes a change and you decide before anything is applied."}`;function ca(n){let r=String(n??"").replace(/^\uFEFF/,""),e=/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(r);return(e?r.slice(e[0].length):r).trim()}function $i(n){return String(n??"").toLowerCase().replace(/[#>*_`~|-]+/g," ").replace(/\s+/g," ").trim()}function pa(n,r){if(!r||r.kind!=="document")return!1;let e=ca(n);if(!e)return!0;let t=r.chunks.map(d=>d.text).join(" "),i=$i(e),s=$i(t);if(!i)return!0;if(!s)return!1;if(i===s||s.includes(i))return!0;let a=i.slice(0,120);return a.length>=24&&s.includes(a)&&i.length<=s.length*1.15}function ua(n,r){return((r??"").trim()||n).replace(/[_-]+/g," ").replace(/\b\w/g,t=>t.toUpperCase())}var pe=class extends E{constructor(){super(...arguments);this.hideViewToggle=!1;this.savesAreDrafts=!1;this.view="page"}static{this.styles=[B,wt,kn,se,A`
+          <div role="alert" title=${r.code}>The source could not be read: ${r.message}</div>`}}};customElements.get("escurel-source-preview")||customElements.define("escurel-source-preview",Fr);var wa=[{id:"background",label:"Start in background"},{id:"plan",label:"First make a plan"},{id:"terminal",label:"Start in terminal"},{id:"skill",label:"View skill"}],$a=[{id:"plan",label:"Review experiment plan"},{id:"skill",label:"View skill"}],_a=[{id:"background",label:"Start in background"},{id:"skill",label:"View skill"}],Ta=n=>n==="auto"?"Auto-updated":n==="confirm"?"Confirm first":"Approval required",Sa=n=>`Autonomy of this skill: ${n}. ${n==="auto"?"An agent may change this page directly.":"An agent proposes a change and you decide before anything is applied."}`;function Ra(n){let r=String(n??"").replace(/^\uFEFF/,""),e=/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(r);return(e?r.slice(e[0].length):r).trim()}function Pi(n){return String(n??"").toLowerCase().replace(/[#>*_`~|-]+/g," ").replace(/\s+/g," ").trim()}function Ia(n,r){if(!r||r.kind!=="document")return!1;let e=Ra(n);if(!e)return!0;let t=r.chunks.map(d=>d.text).join(" "),i=Pi(e),s=Pi(t);if(!i)return!0;if(!s)return!1;if(i===s||s.includes(i))return!0;let a=i.slice(0,120);return a.length>=24&&s.includes(a)&&i.length<=s.length*1.15}function Ea(n,r){return((r??"").trim()||n).replace(/[_-]+/g," ").replace(/\b\w/g,t=>t.toUpperCase())}var ge=class extends A{constructor(){super(...arguments);this.hideViewToggle=!1;this.savesAreDrafts=!1;this.view="page"}static{this.styles=[B,St,Cn,ee,F`
       :host {
         padding: 12px 20px 40px;
       }
@@ -1496,7 +1496,7 @@ ${r.detail}`:r.label}
       .error {
         color: var(--vscode-errorForeground);
       }
-    `]}static{this.properties={model:{attribute:!1},error:{attribute:!1},hostCapabilities:{attribute:!1},view:{state:!0}}}can(e){return ae(this.hostCapabilities,e)}saveNote(e){let t=e==="auto"&&!this.savesAreDrafts;return this.can("show-raw")?t?"This form is read-only. Switch to Markdown to edit. Saving applies your change directly.":"This form is read-only. Switch to Markdown to edit; a save is held as your draft until you promote it.":"This view is read-only."}connectedCallback(){super.connectedCallback(),this.addEventListener("escurel-wikilink",e=>this.onWikilink(e))}onWikilink(e){this.send({type:"open-wikilink",wikilink:e.detail})}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}showRaw(){this.view="markdown",this.send({type:"show-raw"})}start(e,t){if(t==="skill")return this.send({type:"view-skill",skill:e});this.send({type:"start-skill",skill:e,mode:t})}reportSection(e){let t=e.views.filter(s=>s.kind==="kpi"),i=e.views.filter(s=>s.kind==="table");return o`<section class="report">
+    `]}static{this.properties={model:{attribute:!1},error:{attribute:!1},hostCapabilities:{attribute:!1},view:{state:!0}}}can(e){return le(this.hostCapabilities,e)}saveNote(e){let t=e==="auto"&&!this.savesAreDrafts;return this.can("show-raw")?t?"This form is read-only. Switch to Markdown to edit. Saving applies your change directly.":"This form is read-only. Switch to Markdown to edit; a save is held as your draft until you promote it.":"This view is read-only."}connectedCallback(){super.connectedCallback(),this.addEventListener("escurel-wikilink",e=>this.onWikilink(e))}onWikilink(e){this.send({type:"open-wikilink",wikilink:e.detail})}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}showRaw(){this.view="markdown",this.send({type:"show-raw"})}start(e,t){if(t==="skill")return this.send({type:"view-skill",skill:e});this.send({type:"start-skill",skill:e,mode:t})}reportSection(e){let t=e.views.filter(s=>s.kind==="kpi"),i=e.views.filter(s=>s.kind==="table");return o`<section class="report">
       <h2>${e.title}</h2>
       ${t.length?o`<div class="kpis">
               ${t.map(s=>o`<div class="kpi">
@@ -1522,10 +1522,10 @@ ${r.detail}`:r.label}
 
             ${s.more?o`<p class="muted more">${s.more} more not shown</p>`:c}`)}
       ${e.chartsNote?o`<p class="muted charts-note">The chart for this report is not drawn in this view.</p>`:c}
-    </section>`}sourceStrip(e,t){let i=hi(e);return o`<div class="source-strip ${i.problem?"problem":""}" role="note">
+    </section>`}sourceStrip(e,t){let i=wi(e);return o`<div class="source-strip ${i.problem?"problem":""}" role="note">
       <div class="head">
-        <strong>${qe()} ${i.headline}</strong>
-        ${i.chips.map(s=>o`<span class="chip external" title=${s.title}>${qe()} ${s.label}</span>`)}
+        <strong>${je()} ${i.headline}</strong>
+        ${i.chips.map(s=>o`<span class="chip external" title=${s.title}>${je()} ${s.label}</span>`)}
         <span class="spacer"></span>
         ${i.notes.action&&this.can("show-raw")?o`<button
                 class="add-note"
@@ -1550,9 +1550,9 @@ ${r.detail}`:r.label}
                     </button>`:c}
             </div>`:c}
       ${t?this.writeBackLine(t):c}
-    </div>`}writeBackLine(e){let t=e.outcome==="failed"||e.outcome==="rejected"||e.outcome==="conflict",i=fi(e.outcome),s=i.tone==="ok"?Se():i.tone==="pending"?We():Ve();return o`<div class="write-back ${t?"problem":""}" role="status">
+    </div>`}writeBackLine(e){let t=e.outcome==="failed"||e.outcome==="rejected"||e.outcome==="conflict",i=_i(e.outcome),s=i.tone==="ok"?Ie():i.tone==="pending"?Ge():Ue();return o`<div class="write-back ${t?"problem":""}" role="status">
       <span class="lead">${s}<span>${i.word}</span></span
-      >${gi(e)}
+      >${$i(e)}
     </div>`}render(){if(this.error)return o`<div class="status error">${this.error}</div>`;let e=this.model;if(!e)return o`<div class="status">Loading…</div>`;let t=e.skill.autonomy;return o`
       ${this.hideViewToggle||!this.can("show-raw")?c:o`<header>
             <span class="toggle" role="group" aria-label="View">
@@ -1582,7 +1582,7 @@ ${r.detail}`:r.label}
               </button>`:e.skill.id}
         </span>
         <span class="meta-dot" aria-hidden="true">·</span>
-        <span class="gate ${t}" title=${la(t)}>${da(t)}</span>
+        <span class="gate ${t}" title=${Sa(t)}>${Ta(t)}</span>
         ${e.skill.readOnly?o`<span class="chip">${e.skill.layer} · read-only</span>`:c}
         ${e.lastWrittenBy?o`<span class="meta-dot" aria-hidden="true">·</span><span>Updated by ${e.lastWrittenBy}</span>`:c}
         ${this.can("show-runs")?o`<button
@@ -1603,10 +1603,10 @@ ${r.detail}`:r.label}
       <details class="page-meta">
         <summary>Page details</summary>
         <div>
-          page id ${e.pageId} · data from ${Ct(e.skill.backend)}
+          page id ${e.pageId} · data from ${Ft(e.skill.backend)}
           ${(e.skill.summary??e.skill.description)?.trim()?o` — ${(e.skill.summary??e.skill.description).trim()}`:c}
         </div>
-        ${e.source&&!e.thread?o`<p class="muted no-thread-note">${mi(!0,!1)}</p>`:c}
+        ${e.source&&!e.thread?o`<p class="muted no-thread-note">${Ti(!0,!1)}</p>`:c}
         ${e.skill.facts?.length?o`<div class="skill-facts">
               ${e.skill.stale?o`<span class="stale-badge">Stale</span>`:c}
               ${e.skill.facts.filter(i=>i!=="stale").join(" \xB7 ")}
@@ -1640,14 +1640,14 @@ ${r.detail}`:r.label}
                 Open run
               </button>
               ${e.thread.runStatus?o`<span class="run-status ${e.thread.runStatus}"
-                      >${xe(e.thread.runStatus)}</span
+                      >${he(e.thread.runStatus)}</span
                     >`:c}
               <span aria-hidden="true">→</span>
               <span>this page</span>
             </div>`:c}
       ${e.source?this.sourceStrip(e.source,e.writeBack):e.writeBack?this.writeBackLine(e.writeBack):c}
 
-      ${(()=>{let i=g=>g.value===null||g.value===void 0||typeof g.value=="string"&&g.value.trim()===""||Array.isArray(g.value)&&g.value.length===0||!g.links?.length&&(g.display??"").trim()==="";if(!e.editable&&!!e.renderedViz?.length){let g=e.fields.filter(y=>!i(y)&&y.name!=="title"&&y.name!=="summary"),v=[],m=new Set;for(let y of g){let C=y.name.toLowerCase()==="tags",w=ua(y.name,y.label);if(Array.isArray(y.value)){let M=y.value.map(F=>String(F??"").trim()).filter(Boolean),R=0;for(let F of M)v.length<8&&(v.push({label:w,value:F,isTag:C}),R++);M.length>0&&R===M.length&&m.add(y.name)}else y.display.trim()&&v.length<8&&(v.push({label:w,value:y.display.trim()}),m.add(y.name))}let b=g.filter(y=>!m.has(y.name));return!v.length&&!b.length?c:o`<section class="report-meta">
+      ${(()=>{let i=p=>p.value===null||p.value===void 0||typeof p.value=="string"&&p.value.trim()===""||Array.isArray(p.value)&&p.value.length===0||!p.links?.length&&(p.display??"").trim()==="";if(!e.editable&&!!e.renderedViz?.length){let p=e.fields.filter(y=>!i(y)&&y.name!=="title"&&y.name!=="summary"),v=[],m=new Set;for(let y of p){let I=y.name.toLowerCase()==="tags",k=Ea(y.name,y.label);if(Array.isArray(y.value)){let E=y.value.map(P=>String(P??"").trim()).filter(Boolean),R=0;for(let P of E)v.length<8&&(v.push({label:k,value:P,isTag:I}),R++);E.length>0&&R===E.length&&m.add(y.name)}else y.display.trim()&&v.length<8&&(v.push({label:k,value:y.display.trim()}),m.add(y.name))}let b=p.filter(y=>!m.has(y.name));return!v.length&&!b.length?c:o`<section class="report-meta">
             ${v.length?o`<div class="report-meta-strip">
                   ${v.map(y=>y.isTag?o`<span class="report-meta-pill" title=${`Tag: ${y.value}`}>#${y.value}</span>`:o`<span class="report-meta-pill"><strong>${y.label}</strong>${y.value}</span>`)}
                 </div>`:c}
@@ -1657,25 +1657,25 @@ ${r.detail}`:r.label}
                     ${b.map(y=>o`<escurel-field
                           .field=${y}
                           ?editable=${!1}
-                          ?source=${Ft(e.source,y)}
+                          ?source=${zt(e.source,y)}
                         ></escurel-field>`)}
                   </div>
                 </details>`:c}
-          </section>`}let a=!e.editable&&!e.source,l=!e.editable?e.fields.filter(g=>g.name!=="title"&&g.name!=="name"):e.fields,u=a?l.filter(g=>g.required||!i(g)):l.filter(g=>e.editable||!i(g)||g.required),h=e.editable?[]:l.filter(g=>!g.required&&i(g));return u.length||h.length?o`<section class="fields">
-              ${u.map(g=>o`<escurel-field
-                    .field=${g}
+          </section>`}let a=!e.editable&&!e.source,l=!e.editable?e.fields.filter(p=>p.name!=="title"&&p.name!=="name"):e.fields,g=a?l.filter(p=>p.required||!i(p)):l.filter(p=>e.editable||!i(p)||p.required),u=e.editable?[]:l.filter(p=>!p.required&&i(p));return g.length||u.length?o`<section class="fields">
+              ${g.map(p=>o`<escurel-field
+                    .field=${p}
                     ?editable=${e.editable}
-                    ?source=${Ft(e.source,g)}
+                    ?source=${zt(e.source,p)}
                   ></escurel-field>`)}
-              ${h.length?o`<details class="unset-fields">
+              ${u.length?o`<details class="unset-fields">
                     <summary>
-                      + ${h.length} unset optional field${h.length===1?"":"s"}
+                      + ${u.length} unset optional field${u.length===1?"":"s"}
                     </summary>
                     <div class="unset-fields-list">
-                      ${h.map(g=>o`<escurel-field
-                            .field=${g}
+                      ${u.map(p=>o`<escurel-field
+                            .field=${p}
                             ?editable=${e.editable}
-                            ?source=${Ft(e.source,g)}
+                            ?source=${zt(e.source,p)}
                           ></escurel-field>`)}
                     </div>
                   </details>`:c}
@@ -1690,7 +1690,7 @@ ${r.detail}`:r.label}
               @augment-form=${i=>this.send({type:"augment-form",id:i.detail.id,values:i.detail.values})}
             ></escurel-augment>`:c}
       ${e.preview?o`<section>
-              <h2>${qe()}Source data · read-only</h2>
+              <h2>${je()}Source data · read-only</h2>
               <escurel-source-preview
                 .preview=${e.preview}
                 .resource=${e.resource}
@@ -1702,10 +1702,10 @@ ${r.detail}`:r.label}
               <div class="summary">${e.summary}</div>
             </section>`:c}
 
-      ${pa(e.body,e.preview)?c:o`<section class=${!e.editable&&e.renderedViz?.length?"report-body-section":""}>
+      ${Ia(e.body,e.preview)?c:o`<section class=${!e.editable&&e.renderedViz?.length?"report-body-section":""}>
               ${!e.editable&&e.renderedViz?.length?c:o`<h2>${e.preview?.kind==="document"?"Notes":"Body"}</h2>`}
               <div class=${`body md ${!e.editable&&e.renderedViz?.length?"report-body":""}`}>
-                ${Q(e.body,e.charts?new Map(Object.entries(e.charts)):void 0,e.renderedViz)}
+                ${U(e.body,e.charts?new Map(Object.entries(e.charts)):void 0,e.renderedViz)}
               </div>
             </section>`}
 
@@ -1718,13 +1718,13 @@ ${r.detail}`:r.label}
                       .label=${i.label}
                       title=${i.skill==="evolve_run"?"Review the problem revision and make an experiment plan":`Starts skill ${i.skill} with an agent on this page`}
                       .header=${`skill ${i.skill}`}
-                      .items=${i.skill==="evolve_run"?oa:ui(i.skill)?aa:sa}
+                      .items=${i.skill==="evolve_run"?$a:ki(i.skill)?_a:wa}
                       @primary=${()=>this.start(i.skill,i.skill==="evolve_run"?"plan":"background")}
                       @select=${s=>this.start(i.skill,s.detail)}
                     ></escurel-split-button>`)}
               </div>
             </section>`:c}
-    `}};p([k({attribute:!1})],pe.prototype,"model",2),p([k({attribute:!1})],pe.prototype,"error",2),p([k({attribute:!1})],pe.prototype,"augmentResult",2),p([k({type:Boolean})],pe.prototype,"hideViewToggle",2),p([k({attribute:!1})],pe.prototype,"hostCapabilities",2),p([k({type:Boolean})],pe.prototype,"savesAreDrafts",2),p([f()],pe.prototype,"view",2);customElements.define("escurel-page-as-ui",pe);var Ge=class extends E{static{this.properties={model:{attribute:!1},error:{type:String},hostCapabilities:{attribute:!1}}}static{this.styles=[B,A`
+    `}};h([w({attribute:!1})],ge.prototype,"model",2),h([w({attribute:!1})],ge.prototype,"error",2),h([w({attribute:!1})],ge.prototype,"augmentResult",2),h([w({type:Boolean})],ge.prototype,"hideViewToggle",2),h([w({attribute:!1})],ge.prototype,"hostCapabilities",2),h([w({type:Boolean})],ge.prototype,"savesAreDrafts",2),h([f()],ge.prototype,"view",2);customElements.define("escurel-page-as-ui",ge);var Ye=class extends A{static{this.properties={model:{attribute:!1},error:{type:String},hostCapabilities:{attribute:!1}}}static{this.styles=[B,F`
       :host {
         padding: 12px 20px 40px;
       }
@@ -1854,7 +1854,7 @@ ${r.detail}`:r.label}
       .status.error {
         color: var(--vscode-errorForeground);
       }
-    `]}can(r){return ae(this.hostCapabilities,r)}send(r){this.dispatchEvent(new CustomEvent("escurel-message",{detail:r,bubbles:!0,composed:!0}))}render(){if(this.error)return o`<div class="status error">${this.error}</div>`;let r=this.model;if(!r)return o`<div class="status">Loading…</div>`;let e=[r.fields.length?"":"no fields declared",r.instances.items.length?"":"no records yet",r.runs.length?"":"no runs yet"].filter(Boolean);return o`
+    `]}can(r){return le(this.hostCapabilities,r)}send(r){this.dispatchEvent(new CustomEvent("escurel-message",{detail:r,bubbles:!0,composed:!0}))}render(){if(this.error)return o`<div class="status error">${this.error}</div>`;let r=this.model;if(!r)return o`<div class="status">Loading…</div>`;let e=[r.fields.length?"":"no fields declared",r.instances.items.length?"":"no records yet",r.runs.length?"":"no runs yet"].filter(Boolean);return o`
       <span class="kind">Skill</span>
       <div class="title-row">
         <h1>${r.title}</h1>
@@ -1933,7 +1933,7 @@ ${r.detail}`:r.label}
                             >
                               Open run
                             </button>`:c}
-                      <span class="muted">${Wt(t.at)}</span>
+                      <span class="muted">${Kt(t.at)}</span>
                     </li>`)}
               </ul>
             </section>`:c}
@@ -1943,7 +1943,7 @@ ${r.detail}`:r.label}
         </summary>
         <section class="about">
           <h2>
-            About ${r.readOnly?o`<span class="chip">${qe()} read-only</span>`:c}
+            About ${r.readOnly?o`<span class="chip">${je()} read-only</span>`:c}
           </h2>
           <dl class="facts">
             ${r.facts.map(t=>o`<dt title=${t.hint??c}>${t.label}</dt>
@@ -1972,8 +1972,8 @@ ${r.detail}`:r.label}
                 </table>
               </section>`:c}
       </details>
-      ${e.length?o`<p class="muted nothing-yet">${ha(e)}.</p>`:c}
-    `}};p([k({attribute:!1})],Ge.prototype,"model",2),p([k()],Ge.prototype,"error",2),p([k({attribute:!1})],Ge.prototype,"hostCapabilities",2);function ha(n){let r=n.length>1?`${n.slice(0,-1).join(", ")} and ${n.at(-1)}`:n[0]??"";return r.charAt(0).toUpperCase()+r.slice(1)}customElements.define("escurel-skill-page",Ge);function _i(n,r){let e=Array.from(n);if(e.length<=r)return n;if(r<=0)return"";if(r===1)return"\u2026";let t=r-1,i=Math.ceil(t/2),s=t-i;return`${e.slice(0,i).join("")}\u2026${s>0?e.slice(-s).join(""):""}`}function Re(n){switch(n){case"cancel":return{message:"Cancel this run?",detail:"Work already done is kept. The run stops and shows as cancelled.",button:"Cancel run"};case"pause":return{message:"Pause agents for the whole tenant?",detail:"New work waits until an admin resumes them. Runs in progress finish.",button:"Pause agents"};default:return}}var Cr=class extends E{static{this.properties={detail:{attribute:!1},nodeId:{type:String},confirming:{state:!0}}}static{this.styles=[B,wt,Te,A`
+      ${e.length?o`<p class="muted nothing-yet">${Ca(e)}.</p>`:c}
+    `}};h([w({attribute:!1})],Ye.prototype,"model",2),h([w()],Ye.prototype,"error",2),h([w({attribute:!1})],Ye.prototype,"hostCapabilities",2);function Ca(n){let r=n.length>1?`${n.slice(0,-1).join(", ")} and ${n.at(-1)}`:n[0]??"";return r.charAt(0).toUpperCase()+r.slice(1)}customElements.define("escurel-skill-page",Ye);function Mi(n,r){let e=Array.from(n);if(e.length<=r)return n;if(r<=0)return"";if(r===1)return"\u2026";let t=r-1,i=Math.ceil(t/2),s=t-i;return`${e.slice(0,i).join("")}\u2026${s>0?e.slice(-s).join(""):""}`}function Ee(n){switch(n){case"cancel":return{message:"Cancel this run?",detail:"Work already done is kept. The run stops and shows as cancelled.",button:"Cancel run"};case"pause":return{message:"Pause agents for the whole tenant?",detail:"New work waits until an admin resumes them. Runs in progress finish.",button:"Pause agents"};default:return}}var Lr=class extends A{static{this.properties={detail:{attribute:!1},nodeId:{type:String},confirming:{state:!0}}}static{this.styles=[B,St,Re,F`
       :host {
         display: block;
         padding: 12px 16px;
@@ -2204,7 +2204,7 @@ ${r.detail}`:r.label}
         white-space: pre-wrap;
         overflow-wrap: anywhere;
       }
-    `]}send(r){this.dispatchEvent(new CustomEvent("escurel-message",{detail:r,bubbles:!0,composed:!0}))}onStartSkill(r,e,t){this.send({type:"start-skill",skill:r,pageId:e,mode:t})}onSelectSkill(r,e,t){t==="skill"?this.send({type:"view-skill",skill:r}):this.send({type:"start-skill",skill:r,pageId:e,mode:t})}onRunControl(r){if(Re(r)&&this.confirming!==r){this.confirming=r;return}this.confirming=void 0;let e=this.nodeId??this.detail?.actions?.runId;this.send({type:"run-control",action:r,runId:e})}renderSkillActions(r){return o`
+    `]}send(r){this.dispatchEvent(new CustomEvent("escurel-message",{detail:r,bubbles:!0,composed:!0}))}onStartSkill(r,e,t){this.send({type:"start-skill",skill:r,pageId:e,mode:t})}onSelectSkill(r,e,t){t==="skill"?this.send({type:"view-skill",skill:r}):this.send({type:"start-skill",skill:r,pageId:e,mode:t})}onRunControl(r){if(Ee(r)&&this.confirming!==r){this.confirming=r;return}this.confirming=void 0;let e=this.nodeId??this.detail?.actions?.runId;this.send({type:"run-control",action:r,runId:e})}renderSkillActions(r){return o`
       <div class="actions skills" role="group" aria-label="Skills">
         ${r.actions.map(e=>o`
             <escurel-split-button
@@ -2213,7 +2213,7 @@ ${r.detail}`:r.label}
               .label=${e.label}
               title=${`Starts skill ${e.skill} with an agent on this page`}
               .header=${`skill ${e.skill}`}
-              .items=${wi}
+              .items=${Ai}
               @primary=${()=>this.onStartSkill(e.skill,r.pageId,"background")}
               @select=${t=>this.onSelectSkill(e.skill,r.pageId,t.detail)}
             ></escurel-split-button>
@@ -2233,14 +2233,14 @@ ${r.detail}`:r.label}
             </button>
           `)}
         ${e?o`<p class="control-hint" id="control-hint">${e}</p>`:c}
-        ${this.confirming&&Re(this.confirming)?ce(Re(this.confirming),()=>this.onRunControl(this.confirming),()=>this.confirming=void 0):c}
+        ${this.confirming&&Ee(this.confirming)?ue(Ee(this.confirming),()=>this.onRunControl(this.confirming),()=>this.confirming=void 0):c}
       </div>
     `}renderActions(r){if(!r)return c;let e=!!r.skills?.actions?.length,t=!!r.controls?.length;return!e&&!t?c:o`
       <div class="actions-wrapper">
         ${e?this.renderSkillActions(r.skills):c}
         ${t?this.renderControlActions(r.controls):c}
       </div>
-    `}copy(r,e){navigator.clipboard?.writeText(e).catch(()=>{}),this.dispatchEvent(new CustomEvent("escurel-copied",{detail:r,bubbles:!0,composed:!0}))}renderValue(r){return r.tech&&r.v.length>24?o`<span class="id" title=${r.v}>${_i(r.v,24)}</span
+    `}copy(r,e){navigator.clipboard?.writeText(e).catch(()=>{}),this.dispatchEvent(new CustomEvent("escurel-copied",{detail:r,bubbles:!0,composed:!0}))}renderValue(r){return r.tech&&r.v.length>24?o`<span class="id" title=${r.v}>${Mi(r.v,24)}</span
       ><button
         type="button"
         class="copy"
@@ -2248,7 +2248,7 @@ ${r.detail}`:r.label}
         @click=${()=>this.copy(r.k,r.v)}
       >
         Copy
-      </button>`:o`${pi(r.v).map(t=>"text"in t?t.text:o`<button
+      </button>`:o`${yi(r.v).map(t=>"text"in t?t.text:o`<button
               type="button"
               class="wikilink"
               title=${t.wikilink}
@@ -2266,7 +2266,7 @@ ${r.detail}`:r.label}
               <div
                 class="body"
                 @escurel-wikilink=${s=>this.send({type:"open-wikilink",wikilink:s.detail})}
-              >${Q(r.body)}</div>
+              >${U(r.body)}</div>
             </section>`:c}
       ${r.summary?.trim()?o`<p class="summary ${r.needsYou?"needs-you":""}">
               ${r.needsYou?o`<span class="needs">Needs you</span>`:c}${r.summary}
@@ -2296,7 +2296,7 @@ ${r.detail}`:r.label}
               <summary>Technical details</summary>
               ${this.renderRows(t)}
             </details>`:c}
-    `}};customElements.get("escurel-thread-inspector")||customElements.define("escurel-thread-inspector",Cr);var Pr=class extends E{constructor(){super(...arguments);this.onKeydown=e=>{e.key!=="Escape"||e.defaultPrevented||!this.shown||this.emit({type:"focus-canvas",rootEventId:this.shown.rootEventId})}}static{this.properties={shown:{attribute:!1},hostCapabilities:{attribute:!1}}}static{this.styles=[B,A`
+    `}};customElements.get("escurel-thread-inspector")||customElements.define("escurel-thread-inspector",Lr);var Br=class extends A{constructor(){super(...arguments);this.onKeydown=e=>{e.key!=="Escape"||e.defaultPrevented||!this.shown||this.emit({type:"focus-canvas",rootEventId:this.shown.rootEventId})}}static{this.properties={shown:{attribute:!1},hostCapabilities:{attribute:!1}}}static{this.styles=[B,F`
       :host {
         display: block;
         height: 100%;
@@ -2329,7 +2329,7 @@ ${r.detail}`:r.label}
       .empty .hint {
         font-size: 0.9em;
       }
-    `]}connectedCallback(){super.connectedCallback(),this.addEventListener("keydown",this.onKeydown)}disconnectedCallback(){this.removeEventListener("keydown",this.onKeydown),super.disconnectedCallback()}emit(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}onInspectorMessage(e){e.stopPropagation();let t=this.shown,i=e.detail;t&&(i.type!=="start-skill"&&i.type!=="view-skill"&&i.type!=="run-control"&&i.type!=="open-link"&&i.type!=="open-wikilink"||this.emit({type:"details-action",rootEventId:t.rootEventId,message:i}))}render(){let e=this.shown,t=ae(this.hostCapabilities,"explain-view")?o`<button
+    `]}connectedCallback(){super.connectedCallback(),this.addEventListener("keydown",this.onKeydown)}disconnectedCallback(){this.removeEventListener("keydown",this.onKeydown),super.disconnectedCallback()}emit(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}onInspectorMessage(e){e.stopPropagation();let t=this.shown,i=e.detail;t&&(i.type!=="start-skill"&&i.type!=="view-skill"&&i.type!=="run-control"&&i.type!=="open-link"&&i.type!=="open-wikilink"||this.emit({type:"details-action",rootEventId:t.rootEventId,message:i}))}render(){let e=this.shown,t=le(this.hostCapabilities,"explain-view")?o`<button
       class="explain"
       aria-label="Explain this view"
       title="Explain this view"
@@ -2359,7 +2359,7 @@ ${r.detail}`:r.label}
             between them.
           </p>
         </div>
-      </div>`}};customElements.get("escurel-details")||customElements.define("escurel-details",Pr);var Kt=class extends E{static{this.styles=[B,A`
+      </div>`}};customElements.get("escurel-details")||customElements.define("escurel-details",Br);var Xt=class extends A{static{this.styles=[B,F`
       :host {
         padding: 12px 20px 40px;
       }
@@ -2369,7 +2369,7 @@ ${r.detail}`:r.label}
     `]}send(r){this.dispatchEvent(new CustomEvent("escurel-message",{detail:r,bubbles:!0,composed:!0}))}render(){return this.view?o`<escurel-augment
       .view=${{...this.view,forms:[],actions:[]}}
       @augment-action=${r=>this.send({type:"augment-action",id:r.detail.id})}
-    ></escurel-augment>`:o`<div class="status">Loading…</div>`}};p([k({attribute:!1})],Kt.prototype,"view",2);customElements.define("escurel-review-preview",Kt);var V=class extends E{constructor(){super(...arguments);this.open=!1;this.skill="";this.pageId="";this.mode="run";this.skills=[];this.selectedSkill="";this.selectedPageId="";this.selectedHarness="";this.selectedMode="run";this.titleInput="";this.bodyInput="";this.pageSuggestions=[];this.loadedSuggestionsSkill="";this.loadingRuntimes=!1;this.submitting=!1;this.errorMessage=""}static{this.styles=[B,A`
+    ></escurel-augment>`:o`<div class="status">Loading…</div>`}};h([w({attribute:!1})],Xt.prototype,"view",2);customElements.define("escurel-review-preview",Xt);var V=class extends A{constructor(){super(...arguments);this.open=!1;this.skill="";this.pageId="";this.mode="run";this.skills=[];this.selectedSkill="";this.selectedPageId="";this.selectedHarness="";this.selectedMode="run";this.titleInput="";this.bodyInput="";this.pageSuggestions=[];this.loadedSuggestionsSkill="";this.loadingRuntimes=!1;this.submitting=!1;this.errorMessage=""}static{this.styles=[B,F`
       :host {
         display: none;
       }
@@ -2558,7 +2558,7 @@ ${r.detail}`:r.label}
         opacity: 0.55;
         cursor: not-allowed;
       }
-    `]}get effectiveRuntimes(){return this.loadedRuntimes??this.runtimes??[]}willUpdate(e){e.has("open")&&this.open&&(this.selectedSkill=this.skill,this.selectedPageId=this.pageId,this.selectedMode=this.mode,this.errorMessage="",this.confirmation=void 0,this.titleInput="",this.bodyInput="",this.loadedRuntimes=void 0,this.syncDefaultHarness(),this.transport?.listRuntimes&&this.refreshRuntimes()),e.has("skill")&&this.open&&(this.selectedSkill=this.skill),e.has("pageId")&&this.open&&(this.selectedPageId=this.pageId),e.has("mode")&&this.open&&(this.selectedMode=this.mode),e.has("runtimes")&&this.open&&this.syncDefaultHarness()}syncDefaultHarness(){let e=ie(this.effectiveRuntimes);this.selectedHarness&&e.harnesses.some(t=>t.name===this.selectedHarness)||(this.selectedHarness=e.harnesses[0]?.name??"")}async refreshRuntimes(){if(this.transport?.listRuntimes){this.loadingRuntimes=!0;try{let e=await this.transport.listRuntimes();this.loadedRuntimes=e.runtimes??[],this.syncDefaultHarness()}catch{this.loadedRuntimes=this.runtimes??[]}finally{this.loadingRuntimes=!1}}}disconnectedCallback(){let e=this.renderRoot.querySelector("dialog");e?.open&&e.close(),super.disconnectedCallback()}updated(e){if(e.has("open")){if(this.open){this.opener=ga();let t=this.renderRoot.querySelector("dialog");t&&!t.open&&t.showModal(),this.renderRoot.querySelector("#trigger-skill")?.focus()}else if(this.opener){let t=this.opener;this.opener=void 0,t.isConnected&&t.getClientRects().length>0&&t.focus()}}}close(){let e=this.renderRoot.querySelector("dialog");e?.open&&e.close(),this.open&&(this.open=!1,this.dispatchEvent(new CustomEvent("escurel-close",{bubbles:!0,composed:!0})))}onDialogClick(e){let t=e.currentTarget;if(e.target!==t)return;let i=t.getBoundingClientRect();e.clientX>=i.left&&e.clientX<=i.right&&e.clientY>=i.top&&e.clientY<=i.bottom||this.close()}emitStartRunner(){this.opener=void 0,this.close(),this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}emitJumpToRun(){let e=this.confirmation;e&&(this.opener=void 0,this.close(),this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:{eventId:e.eventId,...e.runId?{runId:e.runId}:{},skill:e.skill,...e.pageId?{pageId:e.pageId}:{}},bubbles:!0,composed:!0})))}async submit(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capturing trigger events.";return}let e=this.selectedSkill.trim();if(!e){this.errorMessage="Choose a skill to run.";return}this.submitting=!0,this.errorMessage="";try{let t=_t({skill:e,...this.selectedPageId.trim()?{pageId:this.selectedPageId.trim()}:{},mode:this.selectedMode,...this.selectedHarness.trim()?{harness:this.selectedHarness.trim()}:{},...this.titleInput.trim()?{title:this.titleInput.trim()}:{},...this.bodyInput.trim()?{body:this.bodyInput.trim()}:{}}),i=await this.transport.captureEvent(t);this.confirmation={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{},skill:e,pageId:this.selectedPageId.trim()},this.dispatchEvent(new CustomEvent("escurel-triggered",{detail:{eventId:i.event_id,...i.run_id?{runId:i.run_id}:{},skill:e,mode:this.selectedMode,harness:this.selectedHarness||void 0},bubbles:!0,composed:!0}))}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.submitting=!1}}render(){if(!this.open)return c;let e=ie(this.effectiveRuntimes),t=e.onlineCount>0;return o`
+    `]}get effectiveRuntimes(){return this.loadedRuntimes??this.runtimes??[]}willUpdate(e){e.has("open")&&this.open&&(this.selectedSkill=this.skill,this.selectedPageId=this.pageId,this.selectedMode=this.mode,this.errorMessage="",this.confirmation=void 0,this.titleInput="",this.bodyInput="",this.loadedRuntimes=void 0,this.syncDefaultHarness(),this.transport?.listRuntimes&&this.refreshRuntimes()),e.has("skill")&&this.open&&(this.selectedSkill=this.skill),e.has("pageId")&&this.open&&(this.selectedPageId=this.pageId),e.has("mode")&&this.open&&(this.selectedMode=this.mode),e.has("runtimes")&&this.open&&this.syncDefaultHarness()}syncDefaultHarness(){let e=oe(this.effectiveRuntimes);this.selectedHarness&&e.harnesses.some(t=>t.name===this.selectedHarness)||(this.selectedHarness=e.harnesses[0]?.name??"")}async refreshRuntimes(){if(this.transport?.listRuntimes){this.loadingRuntimes=!0;try{let e=await this.transport.listRuntimes();this.loadedRuntimes=e.runtimes??[],this.syncDefaultHarness()}catch{this.loadedRuntimes=this.runtimes??[]}finally{this.loadingRuntimes=!1}}}disconnectedCallback(){let e=this.renderRoot.querySelector("dialog");e?.open&&e.close(),super.disconnectedCallback()}updated(e){if(e.has("open")){if(this.open){this.opener=Aa();let t=this.renderRoot.querySelector("dialog");t&&!t.open&&t.showModal(),this.renderRoot.querySelector("#trigger-skill")?.focus()}else if(this.opener){let t=this.opener;this.opener=void 0,t.isConnected&&t.getClientRects().length>0&&t.focus()}}}close(){let e=this.renderRoot.querySelector("dialog");e?.open&&e.close(),this.open&&(this.open=!1,this.dispatchEvent(new CustomEvent("escurel-close",{bubbles:!0,composed:!0})))}onDialogClick(e){let t=e.currentTarget;if(e.target!==t)return;let i=t.getBoundingClientRect();e.clientX>=i.left&&e.clientX<=i.right&&e.clientY>=i.top&&e.clientY<=i.bottom||this.close()}emitStartRunner(){this.opener=void 0,this.close(),this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}emitJumpToRun(){let e=this.confirmation;e&&(this.opener=void 0,this.close(),this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:{eventId:e.eventId,...e.runId?{runId:e.runId}:{},skill:e.skill,...e.pageId?{pageId:e.pageId}:{}},bubbles:!0,composed:!0})))}async submit(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capturing trigger events.";return}let e=this.selectedSkill.trim();if(!e){this.errorMessage="Choose a skill to run.";return}this.submitting=!0,this.errorMessage="";try{let t=It({skill:e,...this.selectedPageId.trim()?{pageId:this.selectedPageId.trim()}:{},mode:this.selectedMode,...this.selectedHarness.trim()?{harness:this.selectedHarness.trim()}:{},...this.titleInput.trim()?{title:this.titleInput.trim()}:{},...this.bodyInput.trim()?{body:this.bodyInput.trim()}:{}}),i=await this.transport.captureEvent(t);this.confirmation={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{},skill:e,pageId:this.selectedPageId.trim()},this.dispatchEvent(new CustomEvent("escurel-triggered",{detail:{eventId:i.event_id,...i.run_id?{runId:i.run_id}:{},skill:e,mode:this.selectedMode,harness:this.selectedHarness||void 0},bubbles:!0,composed:!0}))}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.submitting=!1}}render(){if(!this.open)return c;let e=oe(this.effectiveRuntimes),t=e.onlineCount>0;return o`
       <dialog
         class="dialog"
         aria-labelledby="trigger-title"
@@ -2737,7 +2737,7 @@ ${r.detail}`:r.label}
             </button>
           </div>
       </dialog>
-    `}};p([k({type:Boolean,reflect:!0})],V.prototype,"open",2),p([k({attribute:!1})],V.prototype,"transport",2),p([k({type:String})],V.prototype,"skill",2),p([k({type:String})],V.prototype,"pageId",2),p([k({type:String})],V.prototype,"mode",2),p([k({attribute:!1})],V.prototype,"skills",2),p([k({attribute:!1})],V.prototype,"runtimes",2),p([f()],V.prototype,"loadedRuntimes",2),p([f()],V.prototype,"selectedSkill",2),p([f()],V.prototype,"selectedPageId",2),p([f()],V.prototype,"selectedHarness",2),p([f()],V.prototype,"selectedMode",2),p([f()],V.prototype,"titleInput",2),p([f()],V.prototype,"bodyInput",2),p([f()],V.prototype,"pageSuggestions",2),p([f()],V.prototype,"loadingRuntimes",2),p([f()],V.prototype,"submitting",2),p([f()],V.prototype,"errorMessage",2),p([f()],V.prototype,"confirmation",2);function ga(){let n=document.activeElement;for(;n?.shadowRoot?.activeElement;)n=n.shadowRoot.activeElement;return n instanceof HTMLElement&&n!==document.body?n:void 0}customElements.get("escurel-trigger-dialog")||customElements.define("escurel-trigger-dialog",V);var I=class extends E{constructor(){super(...arguments);this.hostCapabilities=[];this.skills=[];this.instancesBySkill={};this.expandedSkills={};this.loadedSkills={};this.loadingSkills={};this.drafts=[];this.canListDrafts=!1;this.canDeletePage=!0;this.deleting=!1;this.searchQuery="";this.searchHits=[];this.searching=!1;this.activeView={kind:"home"};this.contextOpen=!1;this.rawMode=!1;this.rawContent="";this.saving=!1;this.loadingPage=!1;this.statusMessage="";this.errorMessage="";this.loaded=!1;this.runtimes=[];this.triggerOpen=!1;this.triggerSkill="";this.triggerPageId="";this.triggerMode="run";this.loadGeneration=0;this.bootstrapGeneration=0;this.searchGeneration=0;this.rawBaseline="";this.deciding=!1;this.confirmDiscard=!1;this.diffError="";this.draftTab="changes";this.failedSkills=new Set;this.draftsFailed=!1}static{this.properties={transport:{attribute:!1},initialPageId:{type:String},initialSkillId:{type:String},initialDraftId:{type:String},hostCapabilities:{attribute:!1}}}get activePageId(){return this.activeView.kind==="page"?this.activeView.pageId:void 0}static{this.styles=[B,Te,se,A`
+    `}};h([w({type:Boolean,reflect:!0})],V.prototype,"open",2),h([w({attribute:!1})],V.prototype,"transport",2),h([w({type:String})],V.prototype,"skill",2),h([w({type:String})],V.prototype,"pageId",2),h([w({type:String})],V.prototype,"mode",2),h([w({attribute:!1})],V.prototype,"skills",2),h([w({attribute:!1})],V.prototype,"runtimes",2),h([f()],V.prototype,"loadedRuntimes",2),h([f()],V.prototype,"selectedSkill",2),h([f()],V.prototype,"selectedPageId",2),h([f()],V.prototype,"selectedHarness",2),h([f()],V.prototype,"selectedMode",2),h([f()],V.prototype,"titleInput",2),h([f()],V.prototype,"bodyInput",2),h([f()],V.prototype,"pageSuggestions",2),h([f()],V.prototype,"loadingRuntimes",2),h([f()],V.prototype,"submitting",2),h([f()],V.prototype,"errorMessage",2),h([f()],V.prototype,"confirmation",2);function Aa(){let n=document.activeElement;for(;n?.shadowRoot?.activeElement;)n=n.shadowRoot.activeElement;return n instanceof HTMLElement&&n!==document.body?n:void 0}customElements.get("escurel-trigger-dialog")||customElements.define("escurel-trigger-dialog",V);var C=class extends A{constructor(){super(...arguments);this.hostCapabilities=[];this.skills=[];this.instancesBySkill={};this.expandedSkills={};this.loadedSkills={};this.loadingSkills={};this.drafts=[];this.canListDrafts=!1;this.canDeletePage=!0;this.deleting=!1;this.searchQuery="";this.searchHits=[];this.searching=!1;this.activeView={kind:"home"};this.contextOpen=!1;this.rawMode=!1;this.rawContent="";this.saving=!1;this.loadingPage=!1;this.statusMessage="";this.errorMessage="";this.loaded=!1;this.runtimes=[];this.triggerOpen=!1;this.triggerSkill="";this.triggerPageId="";this.triggerMode="run";this.loadGeneration=0;this.bootstrapGeneration=0;this.searchGeneration=0;this.rawBaseline="";this.deciding=!1;this.confirmDiscard=!1;this.diffError="";this.draftTab="changes";this.failedSkills=new Set;this.draftsFailed=!1}static{this.properties={transport:{attribute:!1},initialPageId:{type:String},initialSkillId:{type:String},initialDraftId:{type:String},hostCapabilities:{attribute:!1}}}get activePageId(){return this.activeView.kind==="page"?this.activeView.pageId:void 0}static{this.styles=[B,Re,ee,F`
       :host {
         display: block;
         position: relative;
@@ -3462,27 +3462,27 @@ ${r.detail}`:r.label}
       .confirm-wrap {
         padding: 0 20px 8px;
       }
-    `]}get hasUnsavedRaw(){return this.rawMode&&this.rawContent!==this.rawBaseline}navigate(e){return this.activeView=e,this.confirmDeletePageId=void 0,this.rawMode=!1,this.rawContent="",this.rawBaseline="",this.activePage=void 0,this.activePageModel=void 0,this.neighbours=void 0,this.activeDraft=void 0,this.activeDraftDiff=void 0,this.diffError="",this.confirmDiscard=!1,this.errorMessage="",this.statusMessage="",++this.loadGeneration}reportError(e){this.errorMessage=e}showPage(e,t){let i=e.page?.skill??t.split("/")[1]??"",s=this.skills.find(a=>a.id===i)??fa(i);this.activePage=e,this.activePageModel=qn(e,s),this.rawContent=e.content??e.body??"",this.rawBaseline=this.rawContent}async refreshLive(){if(!this.transport||this.hasUnsavedRaw||this.saving||this.deciding)return;await this.bootstrap({preserveView:!0});let e=this.activeView;if(e.kind!=="page"||!this.activePage)return;let t=this.loadGeneration,i=await this.transport.expand(e.pageId,!0,!0).catch(()=>{});!i||t!==this.loadGeneration||this.hasUnsavedRaw||this.saving||i.content_sha256!==this.activePage?.content_sha256&&this.showPage(i,e.pageId)}updated(e){e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,this.bootstrap())}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{drafts:this.drafts.length},bubbles:!0,composed:!0}))}async bootstrap(e={}){let t=this.transport;if(!t)return;let i=++this.bootstrapGeneration;e.preserveView||(this.errorMessage="");try{let[s,a,d]=await Promise.all([t.listTools().catch(()=>[]),t.listSkills(),t.listRuntimes?t.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]})]);if(i!==this.bootstrapGeneration)return;this.skills=a,this.runtimes=d.runtimes??[],this.canListDrafts=s.includes("list_drafts"),this.canDeletePage=s.length===0||s.includes("delete_page");let l=new Set,u=a.filter(m=>!this.isDataFeedSkill(m)),h=await Promise.all(u.map(async m=>{try{let b=await t.listInstances(m.id);return[m.id,b.instances]}catch{return l.add(m.id),[m.id,[]]}})),g=!1,v=this.canListDrafts?await t.listDrafts().catch(()=>(g=!0,[])):[];if(i!==this.bootstrapGeneration)return;this.instancesBySkill=Object.fromEntries(h),this.loadedSkills=Object.fromEntries(u.map(m=>[m.id,!0])),this.failedSkills=l,this.drafts=v,this.draftsFailed=g,this.canListDrafts&&!g&&this.emitCountsChanged(),this.loaded=!0,e.preserveView||(this.initialPageId?await this.openPage(this.initialPageId):this.initialSkillId?this.openSkill(this.initialSkillId):this.initialDraftId&&await this.openDraft(this.initialDraftId))}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}}isDataFeedSkill(e){return!Le(e.id)&&e.role==="helper"&&e.backend?.kind==="sql_view"}get userSkills(){return this.skills.filter(e=>!Le(e.id)&&!this.isDataFeedSkill(e)).sort((e,t)=>{let i=e.role==="report"?0:1,s=t.role==="report"?0:1;return i-s})}get dataFeedSkills(){return this.skills.filter(e=>this.isDataFeedSkill(e))}get systemSkills(){return this.skills.filter(e=>Le(e.id))}instanceLabel(e,t){let i=e.frontmatter??{};if(typeof i.title=="string"&&i.title.trim())return i.title.trim();if(typeof i.name=="string"&&i.name.trim())return i.name.trim();let s=O(e.page_id,t);return typeof i.description=="string"&&i.description.trim()?`${s} \xB7 ${i.description.trim()}`:s||(e.page_id.split("/").pop()?.replace(/\.md$/i,"")??e.page_id)}async ensureSkillInstances(e){let t=this.transport;if(!(!t||this.loadedSkills[e]||this.loadingSkills[e])){this.loadingSkills={...this.loadingSkills,[e]:!0};try{let i=await t.listInstances(e);if(this.instancesBySkill={...this.instancesBySkill,[e]:i.instances},this.loadedSkills={...this.loadedSkills,[e]:!0},this.failedSkills.has(e)){let s=new Set(this.failedSkills);s.delete(e),this.failedSkills=s}}catch{let i=new Set(this.failedSkills);i.add(e),this.failedSkills=i}finally{let{[e]:i,...s}=this.loadingSkills;this.loadingSkills=s}}}resolvePageTitle(e,t){if(t&&t.trim()&&t.trim()!==e)return t.trim();for(let s of Object.values(this.instancesBySkill)){let a=s.find(d=>d.page_id===e);if(a){let d=a.frontmatter?.title??a.frontmatter?.name;if(typeof d=="string"&&d.trim())return d.trim()}}return(e.split("/").pop()??e).replace(/\.md$/i,"")}findInstance(e,t){let i=t&&this.instancesBySkill[t]?[this.instancesBySkill[t]]:Object.values(this.instancesBySkill);for(let s of i){let a=s.find(d=>d.page_id===e||t&&O(d.page_id,t)===e);if(a)return a}}edgeTitle(e){return this.resolvePageTitle(this.findInstance(e.page_id,e.skill)?.page_id??e.page_id,e.title)}async openEdge(e){this.contextOpen=!1,e.skill&&!e.page_id.includes("/")?await this.openWikilink(`[[${e.skill}::${e.page_id}]]`):await this.openPage(e.page_id)}isNewPageDraft(e){return!e.base_sha256&&!this.findInstance(e.target_page_id)}async onSearchInput(e){let t=e.target.value;this.searchQuery=t;let i=++this.searchGeneration,s=t.trim();if(!s||!this.transport){this.searchHits=[],this.searching=!1;return}this.searching=!0;try{let a=await this.transport.search(s);i===this.searchGeneration&&(this.searchHits=a.hits)}catch(a){i===this.searchGeneration&&(this.errorMessage=X(a))}finally{i===this.searchGeneration&&(this.searching=!1)}}async openPage(e){let t=this.transport;if(!t)return;let i=this.navigate({kind:"page",pageId:e});this.loadingPage=!0;try{let[s,a]=await Promise.all([t.expand(e,!0,!0,!0),t.neighbours(e,"both").catch(()=>({page_id:e,inbound:[],outbound:[]}))]);if(i!==this.loadGeneration)return;this.neighbours=a,this.showPage(s,e)}catch(s){i===this.loadGeneration&&(this.errorMessage=X(s))}finally{i===this.loadGeneration&&(this.loadingPage=!1)}}openSkill(e){this.navigate({kind:"skill",skillId:e})}async openDraft(e){let t=this.transport;if(!t)return;let i=this.navigate({kind:"draft",draftId:e}),s="";try{let[a,d]=await Promise.all([t.getDraft(e),t.diffDraft?t.diffDraft(e).catch(h=>{s=X(h)}):Promise.resolve(void 0)]);if(i!==this.loadGeneration)return;this.activeDraft=a,this.activeDraftDiff=d,this.diffError=s;let l=this.findInstance(a.target_page_id),u=l?this.resolvePageTitle(l.page_id):void 0;this.draftTab=$r(a,d,u).defaultTab}catch(a){i===this.loadGeneration&&(this.errorMessage=X(a))}}async openWikilink(e){let t=this.transport;if(!t)return;let i=this.loadGeneration;try{let s=await t.resolve(e);if(i!==this.loadGeneration)return;s.exists&&s.page?.page_id?await this.openPage(s.page.page_id):this.errorMessage=`Unresolved wikilink: ${e}`}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}}async saveRaw(){let e=this.transport,t=this.activePage;if(!e||!t?.page?.page_id)return;let i=this.loadGeneration;this.saving=!0,this.errorMessage="",this.statusMessage="";try{let s=this.skills.find(d=>d.id===t.page?.skill),a=await e.updatePage(t.page.page_id,this.rawContent,t.content_sha256??"",s?.autonomy);if(i!==this.loadGeneration)return;if(a.held_for_review)this.rawBaseline=this.rawContent,this.statusMessage="Change held for review as a pending draft.";else{let d=await e.expand(t.page.page_id,!0,!0,!0);if(i!==this.loadGeneration)return;this.showPage(d,t.page.page_id),this.statusMessage=`Saved${a.new_version?` (${a.new_version})`:""}.`}}catch(s){i===this.loadGeneration&&(this.errorMessage=X(s))}finally{this.saving=!1}}async decideDraft(e,t){if(!this.transport||this.deciding)return;let i=this.loadGeneration,s=Ar(e);this.deciding=!0,this.decidingAction=t,this.confirmDiscard=!1,this.errorMessage="";try{if((t==="approve"?await this.transport.promoteDraft(e.draft_id):await this.transport.discardDraft(e.draft_id))?.ok===!1)throw new Error(`The draft could not be ${t==="approve"?"approved":"discarded"}.`);this.drafts=this.drafts.filter(d=>d.draft_id!==e.draft_id),this.emitCountsChanged(),i===this.loadGeneration&&this.navigate({kind:"home"}),this.statusMessage=`${t==="approve"?"Approved":"Discarded"}: ${s}`,await this.bootstrap({preserveView:!0})}catch(a){this.errorMessage=X(a)}finally{this.deciding=!1,this.decidingAction=void 0}}toggleSkillExpanded(e){let t=!this.expandedSkills[e];this.expandedSkills={...this.expandedSkills,[e]:t},t&&this.ensureSkillInstances(e)}buildOverview(){let e=this.userSkills,t=[{id:"open",title:"Skills",tone:"neutral",headline:`${e.length} skill${e.length===1?"":"s"}`,empty:"No skills loaded yet.",items:e.slice(0,6).map(i=>({key:`skill:${i.id}`,label:i.title??i.id,detail:i.summary??i.description,tone:"neutral"}))}];return this.canListDrafts&&t.push({id:"decisions",title:"Pending Drafts",tone:this.drafts.length||this.draftsFailed?"attention":"ok",headline:this.draftsFailed?"Could not load drafts":this.drafts.length?`${this.drafts.length} waiting for review`:"All caught up",empty:this.draftsFailed?"Refresh to try again.":"No drafts waiting for review.",items:this.drafts.map(i=>({key:`draft:${i.draft_id}`,label:Ar(i),detail:`${this.isNewPageDraft(i)?"New page":"Update"} \xB7 ${i.reason??i.target_page_id}`,tone:"attention"}))}),{updatedAt:new Date().toISOString(),focusOn:!1,tiles:t}}buildContextDetails(){let e=this.activePage;if(!e?.page)return;let t=Object.entries(e.frontmatter??{}).filter(([i,s])=>!Bt.has(i)&&qt(s).trim()!=="").slice(0,8).map(([i,s])=>({k:i,v:qt(s)}));return{rootEventId:"explorer",nodeId:e.page.page_id,detail:{kindLabel:e.page.page_kind,title:typeof e.frontmatter.title=="string"?e.frontmatter.title:e.page.slug??e.page.page_id,rows:[...t,...e.page.last_written_by?[{k:"Last written by",v:e.page.last_written_by}]:[]],sideTitle:"",side:[]}}}openTrigger(e,t="",i="run"){this.triggerSkill=e,this.triggerPageId=t,this.triggerMode=i,this.triggerOpen=!0}get pageCapabilities(){return["show-raw","open-wikilink","open-page","view-skill","start-skill","refresh",...this.hostCapabilities]}askHost(e,t){ae(this.hostCapabilities,e)&&this.dispatchEvent(new CustomEvent(`escurel-${e}`,{detail:t,bubbles:!0,composed:!0}))}onDetailsMessage(e){let t=e.detail;t.type==="details-action"&&t.message.type==="open-wikilink"&&this.openWikilink(t.message.wikilink)}onPageMessage(e){let t=e.detail;if(t.type==="show-runs"){let i=this.activePage?.page?.page_id;i&&this.askHost("show-runs",{pageId:i})}else if(t.type==="open-run")this.askHost("open-run",{runId:t.runId});else if(t.type==="open-thread")this.askHost("open-thread",{rootEventId:t.rootEventId});else if(t.type==="refresh")this.activeView.kind==="page"&&this.openPage(this.activeView.pageId);else if(t.type==="show-raw")this.rawMode=!0;else if(t.type==="open-wikilink")this.openWikilink(t.wikilink);else if(t.type==="open-page"||t.pageId){let i=t.pageId;i&&this.openPage(i)}else if(t.type==="view-skill"){let i=t.skill||this.activePage?.page?.skill;i&&this.openSkill(i)}else if(t.type==="start-skill"){let i=t.mode==="plan"?"plan":"run",s=this.activePage?.page?.page_id??"";this.openTrigger(t.skill,s,i)}}onOverviewMessage(e){let t=e.detail;t.type==="refresh"?this.bootstrap():t.type==="open"&&t.key&&(t.key.startsWith("skill:")?this.openSkill(t.key.slice(6)):t.key.startsWith("draft:")?this.openDraft(t.key.slice(6)):t.key.startsWith("page:")&&this.openPage(t.key.slice(5)))}renderSkillItem(e){let t=this.instancesBySkill[e.id]??[],i=!!this.expandedSkills[e.id],s=this.activeView.kind==="skill"&&this.activeView.skillId===e.id,a=!!this.loadedSkills[e.id],d=!!this.loadingSkills[e.id],l=this.failedSkills.has(e.id)?"\u2014":d?"\u2026":a?String(t.length):"feed",u=e.title??e.id;return o`
+    `]}get hasUnsavedRaw(){return this.rawMode&&this.rawContent!==this.rawBaseline}navigate(e){return this.activeView=e,this.confirmDeletePageId=void 0,this.rawMode=!1,this.rawContent="",this.rawBaseline="",this.activePage=void 0,this.activePageModel=void 0,this.neighbours=void 0,this.activeDraft=void 0,this.activeDraftDiff=void 0,this.diffError="",this.confirmDiscard=!1,this.errorMessage="",this.statusMessage="",++this.loadGeneration}reportError(e){this.errorMessage=e}showPage(e,t){let i=e.page?.skill??t.split("/")[1]??"",s=this.skills.find(a=>a.id===i)??Pa(i);this.activePage=e,this.activePageModel=Jn(e,s),this.rawContent=e.content??e.body??"",this.rawBaseline=this.rawContent}async refreshLive(){if(!this.transport||this.hasUnsavedRaw||this.saving||this.deciding)return;await this.bootstrap({preserveView:!0});let e=this.activeView;if(e.kind!=="page"||!this.activePage)return;let t=this.loadGeneration,i=await this.transport.expand(e.pageId,!0,!0).catch(()=>{});!i||t!==this.loadGeneration||this.hasUnsavedRaw||this.saving||i.content_sha256!==this.activePage?.content_sha256&&this.showPage(i,e.pageId)}updated(e){e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,this.bootstrap())}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{drafts:this.drafts.length},bubbles:!0,composed:!0}))}async bootstrap(e={}){let t=this.transport;if(!t)return;let i=++this.bootstrapGeneration;e.preserveView||(this.errorMessage="");try{let[s,a,d]=await Promise.all([t.listTools().catch(()=>[]),t.listSkills(),t.listRuntimes?t.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]})]);if(i!==this.bootstrapGeneration)return;this.skills=a,this.runtimes=d.runtimes??[],this.canListDrafts=s.includes("list_drafts"),this.canDeletePage=s.length===0||s.includes("delete_page");let l=new Set,g=a.filter(m=>!this.isDataFeedSkill(m)),u=await Promise.all(g.map(async m=>{try{let b=await t.listInstances(m.id);return[m.id,b.instances]}catch{return l.add(m.id),[m.id,[]]}})),p=!1,v=this.canListDrafts?await t.listDrafts().catch(()=>(p=!0,[])):[];if(i!==this.bootstrapGeneration)return;this.instancesBySkill=Object.fromEntries(u),this.loadedSkills=Object.fromEntries(g.map(m=>[m.id,!0])),this.failedSkills=l,this.drafts=v,this.draftsFailed=p,this.canListDrafts&&!p&&this.emitCountsChanged(),this.loaded=!0,e.preserveView||(this.initialPageId?await this.openPage(this.initialPageId):this.initialSkillId?this.openSkill(this.initialSkillId):this.initialDraftId&&await this.openDraft(this.initialDraftId))}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}}isDataFeedSkill(e){return!De(e.id)&&e.role==="helper"&&e.backend?.kind==="sql_view"}get userSkills(){return this.skills.filter(e=>!De(e.id)&&!this.isDataFeedSkill(e)).sort((e,t)=>{let i=e.role==="report"?0:1,s=t.role==="report"?0:1;return i-s})}get dataFeedSkills(){return this.skills.filter(e=>this.isDataFeedSkill(e))}get systemSkills(){return this.skills.filter(e=>De(e.id))}instanceLabel(e,t){let i=e.frontmatter??{};if(typeof i.title=="string"&&i.title.trim())return i.title.trim();if(typeof i.name=="string"&&i.name.trim())return i.name.trim();let s=O(e.page_id,t);return typeof i.description=="string"&&i.description.trim()?`${s} \xB7 ${i.description.trim()}`:s||(e.page_id.split("/").pop()?.replace(/\.md$/i,"")??e.page_id)}async ensureSkillInstances(e){let t=this.transport;if(!(!t||this.loadedSkills[e]||this.loadingSkills[e])){this.loadingSkills={...this.loadingSkills,[e]:!0};try{let i=await t.listInstances(e);if(this.instancesBySkill={...this.instancesBySkill,[e]:i.instances},this.loadedSkills={...this.loadedSkills,[e]:!0},this.failedSkills.has(e)){let s=new Set(this.failedSkills);s.delete(e),this.failedSkills=s}}catch{let i=new Set(this.failedSkills);i.add(e),this.failedSkills=i}finally{let{[e]:i,...s}=this.loadingSkills;this.loadingSkills=s}}}resolvePageTitle(e,t){if(t&&t.trim()&&t.trim()!==e)return t.trim();for(let s of Object.values(this.instancesBySkill)){let a=s.find(d=>d.page_id===e);if(a){let d=a.frontmatter?.title??a.frontmatter?.name;if(typeof d=="string"&&d.trim())return d.trim()}}return(e.split("/").pop()??e).replace(/\.md$/i,"")}findInstance(e,t){let i=t&&this.instancesBySkill[t]?[this.instancesBySkill[t]]:Object.values(this.instancesBySkill);for(let s of i){let a=s.find(d=>d.page_id===e||t&&O(d.page_id,t)===e);if(a)return a}}edgeTitle(e){return this.resolvePageTitle(this.findInstance(e.page_id,e.skill)?.page_id??e.page_id,e.title)}async openEdge(e){this.contextOpen=!1,e.skill&&!e.page_id.includes("/")?await this.openWikilink(`[[${e.skill}::${e.page_id}]]`):await this.openPage(e.page_id)}isNewPageDraft(e){return!e.base_sha256&&!this.findInstance(e.target_page_id)}async onSearchInput(e){let t=e.target.value;this.searchQuery=t;let i=++this.searchGeneration,s=t.trim();if(!s||!this.transport){this.searchHits=[],this.searching=!1;return}this.searching=!0;try{let a=await this.transport.search(s);i===this.searchGeneration&&(this.searchHits=a.hits)}catch(a){i===this.searchGeneration&&(this.errorMessage=Z(a))}finally{i===this.searchGeneration&&(this.searching=!1)}}async openPage(e){let t=this.transport;if(!t)return;let i=this.navigate({kind:"page",pageId:e});this.loadingPage=!0;try{let[s,a]=await Promise.all([t.expand(e,!0,!0,!0),t.neighbours(e,"both").catch(()=>({page_id:e,inbound:[],outbound:[]}))]);if(i!==this.loadGeneration)return;this.neighbours=a,this.showPage(s,e)}catch(s){i===this.loadGeneration&&(this.errorMessage=Z(s))}finally{i===this.loadGeneration&&(this.loadingPage=!1)}}openSkill(e){this.navigate({kind:"skill",skillId:e})}async openDraft(e){let t=this.transport;if(!t)return;let i=this.navigate({kind:"draft",draftId:e}),s="";try{let[a,d]=await Promise.all([t.getDraft(e),t.diffDraft?t.diffDraft(e).catch(u=>{s=Z(u)}):Promise.resolve(void 0)]);if(i!==this.loadGeneration)return;this.activeDraft=a,this.activeDraftDiff=d,this.diffError=s;let l=this.findInstance(a.target_page_id),g=l?this.resolvePageTitle(l.page_id):void 0;this.draftTab=Er(a,d,g).defaultTab}catch(a){i===this.loadGeneration&&(this.errorMessage=Z(a))}}async openWikilink(e){let t=this.transport;if(!t)return;let i=this.loadGeneration;try{let s=await t.resolve(e);if(i!==this.loadGeneration)return;s.exists&&s.page?.page_id?await this.openPage(s.page.page_id):this.errorMessage=`Unresolved wikilink: ${e}`}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}}async saveRaw(){let e=this.transport,t=this.activePage;if(!e||!t?.page?.page_id)return;let i=this.loadGeneration;this.saving=!0,this.errorMessage="",this.statusMessage="";try{let s=this.skills.find(d=>d.id===t.page?.skill),a=await e.updatePage(t.page.page_id,this.rawContent,t.content_sha256??"",s?.autonomy);if(i!==this.loadGeneration)return;if(a.held_for_review)this.rawBaseline=this.rawContent,this.statusMessage="Change held for review as a pending draft.";else{let d=await e.expand(t.page.page_id,!0,!0,!0);if(i!==this.loadGeneration)return;this.showPage(d,t.page.page_id),this.statusMessage=`Saved${a.new_version?` (${a.new_version})`:""}.`}}catch(s){i===this.loadGeneration&&(this.errorMessage=Z(s))}finally{this.saving=!1}}async decideDraft(e,t){if(!this.transport||this.deciding)return;let i=this.loadGeneration,s=Dr(e);this.deciding=!0,this.decidingAction=t,this.confirmDiscard=!1,this.errorMessage="";try{if((t==="approve"?await this.transport.promoteDraft(e.draft_id):await this.transport.discardDraft(e.draft_id))?.ok===!1)throw new Error(`The draft could not be ${t==="approve"?"approved":"discarded"}.`);this.drafts=this.drafts.filter(d=>d.draft_id!==e.draft_id),this.emitCountsChanged(),i===this.loadGeneration&&this.navigate({kind:"home"}),this.statusMessage=`${t==="approve"?"Approved":"Discarded"}: ${s}`,await this.bootstrap({preserveView:!0})}catch(a){this.errorMessage=Z(a)}finally{this.deciding=!1,this.decidingAction=void 0}}toggleSkillExpanded(e){let t=!this.expandedSkills[e];this.expandedSkills={...this.expandedSkills,[e]:t},t&&this.ensureSkillInstances(e)}buildOverview(){let e=this.userSkills,t=[{id:"open",title:"Skills",tone:"neutral",headline:`${e.length} skill${e.length===1?"":"s"}`,empty:"No skills loaded yet.",items:e.slice(0,6).map(i=>({key:`skill:${i.id}`,label:i.title??i.id,detail:i.summary??i.description,tone:"neutral"}))}];return this.canListDrafts&&t.push({id:"decisions",title:"Pending Drafts",tone:this.drafts.length||this.draftsFailed?"attention":"ok",headline:this.draftsFailed?"Could not load drafts":this.drafts.length?`${this.drafts.length} waiting for review`:"All caught up",empty:this.draftsFailed?"Refresh to try again.":"No drafts waiting for review.",items:this.drafts.map(i=>({key:`draft:${i.draft_id}`,label:Dr(i),detail:`${this.isNewPageDraft(i)?"New page":"Update"} \xB7 ${i.reason??i.target_page_id}`,tone:"attention"}))}),{updatedAt:new Date().toISOString(),focusOn:!1,tiles:t}}buildContextDetails(){let e=this.activePage;if(!e?.page)return;let t=Object.entries(e.frontmatter??{}).filter(([i,s])=>!Nt.has(i)&&Ut(s).trim()!=="").slice(0,8).map(([i,s])=>({k:i,v:Ut(s)}));return{rootEventId:"explorer",nodeId:e.page.page_id,detail:{kindLabel:e.page.page_kind,title:typeof e.frontmatter.title=="string"?e.frontmatter.title:e.page.slug??e.page.page_id,rows:[...t,...e.page.last_written_by?[{k:"Last written by",v:e.page.last_written_by}]:[]],sideTitle:"",side:[]}}}openTrigger(e,t="",i="run"){this.triggerSkill=e,this.triggerPageId=t,this.triggerMode=i,this.triggerOpen=!0}get pageCapabilities(){return["show-raw","open-wikilink","open-page","view-skill","start-skill","refresh",...this.hostCapabilities]}askHost(e,t){le(this.hostCapabilities,e)&&this.dispatchEvent(new CustomEvent(`escurel-${e}`,{detail:t,bubbles:!0,composed:!0}))}onDetailsMessage(e){let t=e.detail;t.type==="details-action"&&t.message.type==="open-wikilink"&&this.openWikilink(t.message.wikilink)}onPageMessage(e){let t=e.detail;if(t.type==="show-runs"){let i=this.activePage?.page?.page_id;i&&this.askHost("show-runs",{pageId:i})}else if(t.type==="open-run")this.askHost("open-run",{runId:t.runId});else if(t.type==="open-thread")this.askHost("open-thread",{rootEventId:t.rootEventId});else if(t.type==="refresh")this.activeView.kind==="page"&&this.openPage(this.activeView.pageId);else if(t.type==="show-raw")this.rawMode=!0;else if(t.type==="open-wikilink")this.openWikilink(t.wikilink);else if(t.type==="open-page"||t.pageId){let i=t.pageId;i&&this.openPage(i)}else if(t.type==="view-skill"){let i=t.skill||this.activePage?.page?.skill;i&&this.openSkill(i)}else if(t.type==="start-skill"){let i=t.mode==="plan"?"plan":"run",s=this.activePage?.page?.page_id??"";this.openTrigger(t.skill,s,i)}}onOverviewMessage(e){let t=e.detail;t.type==="refresh"?this.bootstrap():t.type==="open"&&t.key&&(t.key.startsWith("skill:")?this.openSkill(t.key.slice(6)):t.key.startsWith("draft:")?this.openDraft(t.key.slice(6)):t.key.startsWith("page:")&&this.openPage(t.key.slice(5)))}renderSkillItem(e){let t=this.instancesBySkill[e.id]??[],i=!!this.expandedSkills[e.id],s=this.activeView.kind==="skill"&&this.activeView.skillId===e.id,a=!!this.loadedSkills[e.id],d=!!this.loadingSkills[e.id],l=this.failedSkills.has(e.id)?"\u2014":d?"\u2026":a?String(t.length):"feed",g=e.title??e.id;return o`
       <li class="skill-group">
         <button
           class=${`skill-row ${s?"active":""}`}
-          title=${u}
+          title=${g}
           @click=${()=>{this.toggleSkillExpanded(e.id),this.openSkill(e.id)}}
         >
           <span class="skill-label">
             <span class="skill-chevron" aria-hidden="true">${i?"\u25BE":"\u25B8"}</span>
-            <span class="row-ellipsis">${u}</span>
+            <span class="row-ellipsis">${g}</span>
           </span>
           <span class="count-badge">${l}</span>
         </button>
         ${i?o`
               <ul class="list instance-list">
-                ${d&&!t.length?o`<li class="muted loading-row">Loading…</li>`:t.map(h=>{let g=this.activeView.kind==="page"&&this.activeView.pageId===h.page_id,v=this.instanceLabel(h,e.id);return o`
+                ${d&&!t.length?o`<li class="muted loading-row">Loading…</li>`:t.map(u=>{let p=this.activeView.kind==="page"&&this.activeView.pageId===u.page_id,v=this.instanceLabel(u,e.id);return o`
                         <li>
                           <button
-                            class=${`instance-row ${g?"active":""}`}
+                            class=${`instance-row ${p?"active":""}`}
                             title=${v}
-                            @click=${()=>void this.openPage(h.page_id)}
+                            @click=${()=>void this.openPage(u.page_id)}
                           >
                             <span class="row-ellipsis">${v}</span>
                           </button>
@@ -3491,11 +3491,11 @@ ${r.detail}`:r.label}
               </ul>
             `:c}
       </li>
-    `}renderDraftFieldValue(e,t){let i=jn(e,t);if(!i)return o`—`;let s=/\[\[([^\]]+)\]\]/g;if(!s.test(i))return o`${i}`;s.lastIndex=0;let a=[],d=0,l;for(;(l=s.exec(i))!==null;){l.index>d&&a.push(i.slice(d,l.index));let u=(l[1]??"").trim(),[h,g]=u.includes("::")?u.split("::",2):["",u],m=(h?this.instancesBySkill[h]??[]:[]).find(C=>C.page_id===g||C.page_id.endsWith(`/${g}.md`)||C.frontmatter?.id===g),y=(typeof m?.frontmatter?.title=="string"?m.frontmatter.title.trim():typeof m?.frontmatter?.name=="string"?m.frontmatter.name.trim():"")||(m?O(m.page_id):g??u);a.push(o`<button
+    `}renderDraftFieldValue(e,t){let i=ei(e,t);if(!i)return o`—`;let s=/\[\[([^\]]+)\]\]/g;if(!s.test(i))return o`${i}`;s.lastIndex=0;let a=[],d=0,l;for(;(l=s.exec(i))!==null;){l.index>d&&a.push(i.slice(d,l.index));let g=(l[1]??"").trim(),[u,p]=g.includes("::")?g.split("::",2):["",g],m=(u?this.instancesBySkill[u]??[]:[]).find(I=>I.page_id===p||I.page_id.endsWith(`/${p}.md`)||I.frontmatter?.id===p),y=(typeof m?.frontmatter?.title=="string"?m.frontmatter.title.trim():typeof m?.frontmatter?.name=="string"?m.frontmatter.name.trim():"")||(m?O(m.page_id):p??g);a.push(o`<button
           type="button"
           class="wikilink-chip"
-          title=${u}
-          @click=${()=>void(m?this.openPage(m.page_id):this.openWikilink(u))}
+          title=${g}
+          @click=${()=>void(m?this.openPage(m.page_id):this.openWikilink(g))}
         >
           ${y}
         </button>`),d=l.index+l[0].length}return d<i.length&&a.push(i.slice(d)),o`${a}`}renderDraftsSection(e=!1){return this.canListDrafts?o`
@@ -3506,7 +3506,7 @@ ${r.detail}`:r.label}
         </div>
         ${this.drafts.length?o`
               <ul class="list">
-                ${this.drafts.map(t=>{let i=this.activeView.kind==="draft"&&this.activeView.draftId===t.draft_id,s=t.author==="anonymous"?"Local agent":t.author,a=Ar(t),d=De(t.created_at),l=Z(t.created_at);return o`
+                ${this.drafts.map(t=>{let i=this.activeView.kind==="draft"&&this.activeView.draftId===t.draft_id,s=t.author==="anonymous"?"Local agent":t.author,a=Dr(t),d=Oe(t.created_at),l=te(t.created_at);return o`
                     <li>
                       <button
                         class=${`draft-item ${i?"active":""}`}
@@ -3529,7 +3529,7 @@ ${t.target_page_id}`}
               ${this.draftsFailed?"Drafts could not be loaded.":"No pending drafts."}
             </p>`}
       </section>
-    `:c}renderCatalogue(){let e=this.userSkills,t=this.dataFeedSkills,i=this.systemSkills,s=this.activeView.kind==="skill"&&t.some(l=>l.id===this.activeView.skillId),a=this.activeView.kind==="skill"&&Le(this.activeView.skillId),d=this.canListDrafts&&this.drafts.length>0;return o`
+    `:c}renderCatalogue(){let e=this.userSkills,t=this.dataFeedSkills,i=this.systemSkills,s=this.activeView.kind==="skill"&&t.some(l=>l.id===this.activeView.skillId),a=this.activeView.kind==="skill"&&De(this.activeView.skillId),d=this.canListDrafts&&this.drafts.length>0;return o`
       <aside class="pane-catalogue" aria-label="Knowledge catalogue">
         <div class="brand-row">
           <button
@@ -3614,7 +3614,7 @@ ${t.target_page_id}`}
             ></escurel-overview>
           </div>
         </main>
-      `;if(e.kind==="skill"){let d=this.skills.find(u=>u.id===e.skillId),l=d?ei(d,this.instancesBySkill[d.id]??[],[]):void 0;return o`
+      `;if(e.kind==="skill"){let d=this.skills.find(g=>g.id===e.skillId),l=d?li(d,this.instancesBySkill[d.id]??[],[]):void 0;return o`
         <main class="pane-document">
           <div class="doc-toolbar">
             <span class="muted doc-path">skill/${e.skillId}</span>
@@ -3641,25 +3641,25 @@ ${t.target_page_id}`}
                     class="btn-delete"
                     data-action="delete-page"
                     ?disabled=${this.deleting}
-                    @click=${()=>{let u=`markdown/skills/${e.skillId}.md`;this.confirmDeletePageId=this.confirmDeletePageId===u?void 0:u}}
+                    @click=${()=>{let g=`markdown/skills/${e.skillId}.md`;this.confirmDeletePageId=this.confirmDeletePageId===g?void 0:g}}
                   >
                     Delete
                   </button>`:c}
             </div>
           </div>
           ${this.confirmDeletePageId===`markdown/skills/${e.skillId}.md`?o`<div class="confirm-wrap">
-                ${ce({message:`Delete skill "${d?.title||e.skillId}"?`,button:"Delete skill",detail:"Only skills with no remaining records can be deleted."},()=>void this.executeDeletePage(`markdown/skills/${e.skillId}.md`,d?.title||e.skillId,"skill"),()=>{this.confirmDeletePageId=void 0},{busy:this.deleting,busyLabel:"Deleting\u2026"})}
+                ${ue({message:`Delete skill "${d?.title||e.skillId}"?`,button:"Delete skill",detail:"Only skills with no remaining records can be deleted."},()=>void this.executeDeletePage(`markdown/skills/${e.skillId}.md`,d?.title||e.skillId,"skill"),()=>{this.confirmDeletePageId=void 0},{busy:this.deleting,busyLabel:"Deleting\u2026"})}
               </div>`:c}
           <div class="doc-measure">
             ${t}
             <escurel-skill-page
               .model=${l}
               .hostCapabilities=${["open-page","start-skill"]}
-              @escurel-message=${u=>{u.detail.type==="open-page"&&u.detail.pageId?this.openPage(u.detail.pageId):u.detail.type==="start-skill"&&u.detail.skill&&this.openTrigger(u.detail.skill,"",u.detail.mode==="plan"?"plan":"run")}}
+              @escurel-message=${g=>{g.detail.type==="open-page"&&g.detail.pageId?this.openPage(g.detail.pageId):g.detail.type==="start-skill"&&g.detail.skill&&this.openTrigger(g.detail.skill,"",g.detail.mode==="plan"?"plan":"run")}}
             ></escurel-skill-page>
           </div>
         </main>
-      `}if(e.kind==="draft"){let d=this.activeDraft,l=d?this.findInstance(d.target_page_id):void 0,u=l?this.resolvePageTitle(l.page_id):void 0,h=d?$r(d,this.activeDraftDiff,u):void 0,g=!!h?.renderedBody,v=!!(h?.truncated&&!(h.isNewPage&&g)),m=this.draftTab==="changes"&&h&&(h.isNewPage||h.blockChanges.length===0)&&g?"preview":this.draftTab,b=d?.author==="anonymous"?"Local agent":d?.author??"";return o`
+      `}if(e.kind==="draft"){let d=this.activeDraft,l=d?this.findInstance(d.target_page_id):void 0,g=l?this.resolvePageTitle(l.page_id):void 0,u=d?Er(d,this.activeDraftDiff,g):void 0,p=!!u?.renderedBody,v=!!(u?.truncated&&!(u.isNewPage&&p)),m=this.draftTab==="changes"&&u&&(u.isNewPage||u.blockChanges.length===0)&&p?"preview":this.draftTab,b=d?.author==="anonymous"?"Local agent":d?.author??"";return o`
         <main class="pane-document">
           ${this.deciding?o`<div
                 class="escurel-progress-bar"
@@ -3668,20 +3668,20 @@ ${t.target_page_id}`}
               ></div>`:c}
           <div class="doc-measure">
           ${t}
-          ${d&&h?o`
-                <section class=${`draft-hero is-${h.verdict}`} aria-label="Approval decision">
+          ${d&&u?o`
+                <section class=${`draft-hero is-${u.verdict}`} aria-label="Approval decision">
                   <div class="draft-hero-top">
                     <div class="draft-hero-main">
                       <div class="draft-verdict-row">
-                        <span class=${`draft-verdict-pill is-${h.verdict}`}>
-                          ${h.verdictLabel}
+                        <span class=${`draft-verdict-pill is-${u.verdict}`}>
+                          ${u.verdictLabel}
                         </span>
                         <span class="muted">
-                          Proposed by ${b}${d.created_at?` \xB7 ${Z(d.created_at)}`:""}
+                          Proposed by ${b}${d.created_at?` \xB7 ${te(d.created_at)}`:""}
                         </span>
                       </div>
-                      <h1 class="draft-hero-title">${h.headline}</h1>
-                      <p class="draft-impact">${h.effectSummary}</p>
+                      <h1 class="draft-hero-title">${u.headline}</h1>
+                      <p class="draft-impact">${u.effectSummary}</p>
                     </div>
                     <div class="toolbar-actions">
                       <button
@@ -3698,7 +3698,7 @@ ${t.target_page_id}`}
                         ?disabled=${this.deciding}
                         @click=${()=>void this.decideDraft(d,"approve")}
                       >
-                        ${this.deciding&&this.decidingAction==="approve"?o`<span class="escurel-spinner" aria-hidden="true"></span>Approving…`:h.approveLabel}
+                        ${this.deciding&&this.decidingAction==="approve"?o`<span class="escurel-spinner" aria-hidden="true"></span>Approving…`:u.approveLabel}
                       </button>
                       <button
                         class="draft-discard"
@@ -3709,11 +3709,11 @@ ${t.target_page_id}`}
                       </button>
                     </div>
                   </div>
-                  ${h.reason?o`<div class="draft-reason-callout">
+                  ${u.reason?o`<div class="draft-reason-callout">
                         <span class="draft-reason-label">Why</span>
-                        <span>${h.reason}</span>
+                        <span>${u.reason}</span>
                       </div>`:c}
-                  ${this.confirmDiscard?ce({message:"Discard this draft?",detail:"The proposed change is dropped. The current page stays as it is.",button:"Discard draft"},()=>void this.decideDraft(d,"discard"),()=>{this.confirmDiscard=!1},{busy:this.deciding&&this.decidingAction==="discard",busyLabel:"Discarding\u2026"}):c}
+                  ${this.confirmDiscard?ue({message:"Discard this draft?",detail:"The proposed change is dropped. The current page stays as it is.",button:"Discard draft"},()=>void this.decideDraft(d,"discard"),()=>{this.confirmDiscard=!1},{busy:this.deciding&&this.decidingAction==="discard",busyLabel:"Discarding\u2026"}):c}
                 </section>
                 ${this.diffError?o`<div class="banner error" role="alert">
                       Could not load the list of changes: ${this.diffError} Read the full Markdown
@@ -3723,13 +3723,13 @@ ${t.target_page_id}`}
                       Preview shortened. The full proposed text is below.
                     </div>`:c}
                 <div class="draft-structured-diff">
-                  ${h.baseMoved?o`<div class="diff-badge warn">Target changed since draft — promotion may need a merge.</div>`:c}
-                  ${h.keyFields.length?o`
+                  ${u.baseMoved?o`<div class="diff-badge warn">Target changed since draft — promotion may need a merge.</div>`:c}
+                  ${u.keyFields.length?o`
                         <div class="section-heading">
-                          <span>${h.isNewPage?"Key fields":"Changed fields"}</span>
+                          <span>${u.isNewPage?"Key fields":"Changed fields"}</span>
                         </div>
                         <div class="draft-fields-grid">
-                          ${h.keyFields.map(y=>o`
+                          ${u.keyFields.map(y=>o`
                               <div class=${`draft-field-card ${y.kind}`}>
                                 <span class="draft-field-label" title=${y.key}>${y.label}</span>
                                 <span class="draft-field-value">
@@ -3739,8 +3739,8 @@ ${t.target_page_id}`}
                             `)}
                         </div>
                       `:c}
-                  ${!h.isNewPage&&h.blockChanges.length||g?o`
-                        ${!h.isNewPage&&h.blockChanges.length&&g?o`<div class="draft-tabs" role="tablist" aria-label="Draft content view">
+                  ${!u.isNewPage&&u.blockChanges.length||p?o`
+                        ${!u.isNewPage&&u.blockChanges.length&&p?o`<div class="draft-tabs" role="tablist" aria-label="Draft content view">
                               <button
                                 type="button"
                                 role="tab"
@@ -3748,7 +3748,7 @@ ${t.target_page_id}`}
                                 class=${`draft-tab-btn${m==="changes"?" active":""}`}
                                 @click=${()=>{this.draftTab="changes"}}
                               >
-                                Changes (${h.blockChanges.length})
+                                Changes (${u.blockChanges.length})
                               </button>
                               <button
                                 type="button"
@@ -3760,8 +3760,8 @@ ${t.target_page_id}`}
                                 Rendered preview
                               </button>
                             </div>`:c}
-                        ${m==="changes"&&!h.isNewPage&&h.blockChanges.length?o`
-                              ${h.blockChanges.map(y=>o`
+                        ${m==="changes"&&!u.isNewPage&&u.blockChanges.length?o`
+                              ${u.blockChanges.map(y=>o`
                                   <div class="diff-block-card">
                                     <div class="diff-block-head">
                                       <span class=${`diff-kind-pill ${y.kind}`}>${y.kindLabel}</span>
@@ -3770,22 +3770,22 @@ ${t.target_page_id}`}
                                     <div class="diff-block-body">${y.preview}</div>
                                   </div>
                                 `)}
-                            `:g?o`<div
+                            `:p?o`<div
                                 class="draft-preview-card md"
                                 @escurel-wikilink=${y=>void this.openWikilink(y.detail)}
                               >
-                                ${Q(h.renderedBody)}
+                                ${U(u.renderedBody)}
                               </div>`:c}
                       `:c}
                 </div>
                 <div class="draft-diff">
                   <details
                     class="raw-draft-details"
-                    ?open=${!this.activeDraftDiff||!h.keyFields.length&&!h.blockChanges.length&&!g||v}
+                    ?open=${!this.activeDraftDiff||!u.keyFields.length&&!u.blockChanges.length&&!p||v}
                   >
                     <summary>Raw proposed Markdown &amp; technical details</summary>
                     <escurel-review-preview
-                      .view=${{sections:[{id:"draft-summary",title:"Technical summary",blocks:[{type:"facts",rows:[{label:"Target",value:d.target_page_id},{label:"Draft ID",value:d.draft_id},{label:"Author",value:b},{label:"Status",value:d.status},...d.base_sha256?[{label:"Base SHA",value:d.base_sha256.slice(0,16)}]:[],...h.boilerplateFields.length?[{label:"Metadata",value:h.boilerplateFields.map(y=>`${y.key}: ${y.toText??y.fromText??""}`).join(" \xB7 ")}]:[]]}]}],actions:[],forms:[]}}
+                      .view=${{sections:[{id:"draft-summary",title:"Technical summary",blocks:[{type:"facts",rows:[{label:"Target",value:d.target_page_id},{label:"Draft ID",value:d.draft_id},{label:"Author",value:b},{label:"Status",value:d.status},...d.base_sha256?[{label:"Base SHA",value:d.base_sha256.slice(0,16)}]:[],...u.boilerplateFields.length?[{label:"Metadata",value:u.boilerplateFields.map(y=>`${y.key}: ${y.toText??y.fromText??""}`).join(" \xB7 ")}]:[]]}]}],actions:[],forms:[]}}
                     ></escurel-review-preview>
                     <pre>${d.content}</pre>
                   </details>
@@ -3797,7 +3797,7 @@ ${t.target_page_id}`}
       <main class="pane-document">
         ${s?o`<div class="escurel-progress-bar" role="progressbar" aria-label=${a}></div>`:c}
         <div class="doc-toolbar">
-          <span class="muted doc-path" title=${e.pageId}>${Fe(e.pageId)}</span>
+          <span class="muted doc-path" title=${e.pageId}>${Be(e.pageId)}</span>
           <div class="toolbar-actions">
             <button
               type="button"
@@ -3844,7 +3844,7 @@ ${t.target_page_id}`}
           </div>
         </div>
         ${this.confirmDeletePageId===e.pageId?o`<div class="confirm-wrap">
-              ${ce({message:`Delete "${this.resolvePageTitle(e.pageId,this.activePageModel?.title)}"?`,button:"Delete",detail:"Removes this record from Explore and search (archived in history)."},()=>void this.executeDeletePage(e.pageId,this.resolvePageTitle(e.pageId,this.activePageModel?.title),"page",this.activePage?.page?.skill),()=>{this.confirmDeletePageId=void 0},{busy:this.deleting,busyLabel:"Deleting\u2026"})}
+              ${ue({message:`Delete "${this.resolvePageTitle(e.pageId,this.activePageModel?.title)}"?`,button:"Delete",detail:"Removes this record from Explore and search (archived in history)."},()=>void this.executeDeletePage(e.pageId,this.resolvePageTitle(e.pageId,this.activePageModel?.title),"page",this.activePage?.page?.skill),()=>{this.confirmDeletePageId=void 0},{busy:this.deleting,busyLabel:"Deleting\u2026"})}
             </div>`:c}
         ${t}
         ${this.rawMode?o`
@@ -3867,7 +3867,7 @@ ${t.target_page_id}`}
               </div>
             `}
       </main>
-    `}isPageDeletable(e){if(!this.canDeletePage||!this.transport?.deletePage)return!1;if(e.kind==="skill"){let t=this.skills.find(i=>i.id===e.skillId);return!!(t&&t.layer==="overlay"&&!Le(t.id))}if(e.kind==="page"&&this.activePage){let t=this.activePage.page?.skill??"";if(Le(t))return!1;let i=this.skills.find(d=>d.id===t);if(String(this.activePage.frontmatter?.layer??i?.layer??"overlay").startsWith("base@"))return!1;let a=i?.backend?.kind;return!(a==="sql_view"||a==="openapi"||a==="mcp")}return!1}async executeDeletePage(e,t,i,s){if(!(!this.transport?.deletePage||this.deleting)){this.deleting=!0,this.errorMessage="",this.statusMessage="";try{let a=await this.transport.deletePage(e);if(a?.ok===!1){let d=a.issues?.map(l=>l.message).filter(Boolean).join("; ")||`Could not delete ${t}.`;this.errorMessage=d,this.confirmDeletePageId=void 0;return}this.confirmDeletePageId=void 0,i==="page"&&s?this.openSkill(s):this.navigate({kind:"home"}),this.statusMessage=`Deleted: ${t}`,await this.bootstrap({preserveView:!0})}catch(a){this.errorMessage=X(a),this.confirmDeletePageId=void 0}finally{this.deleting=!1}}}renderContextRail(){let e=this.activeView.kind==="page"?void 0:this.buildContextDetails(),t=this.neighbours?.inbound??[],i=this.neighbours?.outbound??[],s=this.activePage,a=this.activeView,d=a.kind==="skill"?this.skills.find(l=>l.id===a.skillId):void 0;return o`
+    `}isPageDeletable(e){if(!this.canDeletePage||!this.transport?.deletePage)return!1;if(e.kind==="skill"){let t=this.skills.find(i=>i.id===e.skillId);return!!(t&&t.layer==="overlay"&&!De(t.id))}if(e.kind==="page"&&this.activePage){let t=this.activePage.page?.skill??"";if(De(t))return!1;let i=this.skills.find(d=>d.id===t);if(String(this.activePage.frontmatter?.layer??i?.layer??"overlay").startsWith("base@"))return!1;let a=i?.backend?.kind;return!(a==="sql_view"||a==="openapi"||a==="mcp")}return!1}async executeDeletePage(e,t,i,s){if(!(!this.transport?.deletePage||this.deleting)){this.deleting=!0,this.errorMessage="",this.statusMessage="";try{let a=await this.transport.deletePage(e);if(a?.ok===!1){let d=a.issues?.map(l=>l.message).filter(Boolean).join("; ")||`Could not delete ${t}.`;this.errorMessage=d,this.confirmDeletePageId=void 0;return}this.confirmDeletePageId=void 0,i==="page"&&s?this.openSkill(s):this.navigate({kind:"home"}),this.statusMessage=`Deleted: ${t}`,await this.bootstrap({preserveView:!0})}catch(a){this.errorMessage=Z(a),this.confirmDeletePageId=void 0}finally{this.deleting=!1}}}renderContextRail(){let e=this.activeView.kind==="page"?void 0:this.buildContextDetails(),t=this.neighbours?.inbound??[],i=this.neighbours?.outbound??[],s=this.activePage,a=this.activeView,d=a.kind==="skill"?this.skills.find(l=>l.id===a.skillId):void 0;return o`
       <aside class="pane-context" aria-label="Context rail">
         <div class="context-drawer-head">
           <strong>Info</strong>
@@ -3993,193 +3993,622 @@ ${t.target_page_id}`}
         @escurel-close=${()=>{this.triggerOpen=!1}}
         @escurel-triggered=${e=>{this.statusMessage=`Queued manual run event ${e.detail.eventId}.`,this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"explorer-dialog",eventId:e.detail.eventId,runId:e.detail.runId}}))}}
       ></escurel-trigger-dialog>
-    `}};p([k({attribute:!1})],I.prototype,"hostCapabilities",2),p([k({attribute:!1})],I.prototype,"transport",2),p([k({type:String})],I.prototype,"initialPageId",2),p([k({type:String})],I.prototype,"initialSkillId",2),p([k({type:String})],I.prototype,"initialDraftId",2),p([f()],I.prototype,"skills",2),p([f()],I.prototype,"instancesBySkill",2),p([f()],I.prototype,"expandedSkills",2),p([f()],I.prototype,"loadedSkills",2),p([f()],I.prototype,"loadingSkills",2),p([f()],I.prototype,"drafts",2),p([f()],I.prototype,"canListDrafts",2),p([f()],I.prototype,"canDeletePage",2),p([f()],I.prototype,"confirmDeletePageId",2),p([f()],I.prototype,"deleting",2),p([f()],I.prototype,"searchQuery",2),p([f()],I.prototype,"searchHits",2),p([f()],I.prototype,"searching",2),p([f()],I.prototype,"activeView",2),p([f()],I.prototype,"activePage",2),p([f()],I.prototype,"activePageModel",2),p([f()],I.prototype,"activeDraft",2),p([f()],I.prototype,"activeDraftDiff",2),p([f()],I.prototype,"neighbours",2),p([f()],I.prototype,"contextOpen",2),p([f()],I.prototype,"rawMode",2),p([f()],I.prototype,"rawContent",2),p([f()],I.prototype,"saving",2),p([f()],I.prototype,"loadingPage",2),p([f()],I.prototype,"statusMessage",2),p([f()],I.prototype,"errorMessage",2),p([f()],I.prototype,"loaded",2),p([f()],I.prototype,"runtimes",2),p([f()],I.prototype,"triggerOpen",2),p([f()],I.prototype,"triggerSkill",2),p([f()],I.prototype,"triggerPageId",2),p([f()],I.prototype,"triggerMode",2),p([f()],I.prototype,"deciding",2),p([f()],I.prototype,"decidingAction",2),p([f()],I.prototype,"confirmDiscard",2),p([f()],I.prototype,"diffError",2),p([f()],I.prototype,"draftTab",2),p([f()],I.prototype,"failedSkills",2),p([f()],I.prototype,"draftsFailed",2);function Ar(n){let r=/^---\r?\n([\s\S]*?)\r?\n---/.exec(n.content??"")?.[1];return(/^(?:title|name):[ \t]*(.+)$/m.exec(r??"")?.[1]??/^#[ \t]+(.+)$/m.exec(n.content??"")?.[1])?.trim().replace(/^(["'])(.*)\1$/,"$2")||O(n.target_page_id)}function fa(n){return{id:n||"page",description:"",required_frontmatter:[],optional_frontmatter:[],is_event_typed:!1,visibility:"public",owner_field:null,backend:{kind:"git"},capabilities:{writable:!0,granularity:"page",search:"hybrid",supports_crdt:!1},layer:"overlay",autonomy:"review"}}customElements.get("escurel-knowledge-explorer")||customElements.define("escurel-knowledge-explorer",I);var Si=[{kind:"tool_call",glyph:"\u2192",word:"Tool call",plural:"Tool calls"},{kind:"tool_result",glyph:"\u2190",word:"Result",plural:"Results"},{kind:"message",glyph:"\xB6",word:"Message",plural:"Messages"},{kind:"error",glyph:"!",word:"Error",plural:"Errors"},{kind:"command",glyph:"$",word:"Command",plural:"Commands"}],Ti=new Map(Si.map(n=>[n.kind,n])),Ke=class extends E{constructor(){super(...arguments);this.hiddenKinds=new Set}static{this.styles=[B,A`
+    `}};h([w({attribute:!1})],C.prototype,"hostCapabilities",2),h([w({attribute:!1})],C.prototype,"transport",2),h([w({type:String})],C.prototype,"initialPageId",2),h([w({type:String})],C.prototype,"initialSkillId",2),h([w({type:String})],C.prototype,"initialDraftId",2),h([f()],C.prototype,"skills",2),h([f()],C.prototype,"instancesBySkill",2),h([f()],C.prototype,"expandedSkills",2),h([f()],C.prototype,"loadedSkills",2),h([f()],C.prototype,"loadingSkills",2),h([f()],C.prototype,"drafts",2),h([f()],C.prototype,"canListDrafts",2),h([f()],C.prototype,"canDeletePage",2),h([f()],C.prototype,"confirmDeletePageId",2),h([f()],C.prototype,"deleting",2),h([f()],C.prototype,"searchQuery",2),h([f()],C.prototype,"searchHits",2),h([f()],C.prototype,"searching",2),h([f()],C.prototype,"activeView",2),h([f()],C.prototype,"activePage",2),h([f()],C.prototype,"activePageModel",2),h([f()],C.prototype,"activeDraft",2),h([f()],C.prototype,"activeDraftDiff",2),h([f()],C.prototype,"neighbours",2),h([f()],C.prototype,"contextOpen",2),h([f()],C.prototype,"rawMode",2),h([f()],C.prototype,"rawContent",2),h([f()],C.prototype,"saving",2),h([f()],C.prototype,"loadingPage",2),h([f()],C.prototype,"statusMessage",2),h([f()],C.prototype,"errorMessage",2),h([f()],C.prototype,"loaded",2),h([f()],C.prototype,"runtimes",2),h([f()],C.prototype,"triggerOpen",2),h([f()],C.prototype,"triggerSkill",2),h([f()],C.prototype,"triggerPageId",2),h([f()],C.prototype,"triggerMode",2),h([f()],C.prototype,"deciding",2),h([f()],C.prototype,"decidingAction",2),h([f()],C.prototype,"confirmDiscard",2),h([f()],C.prototype,"diffError",2),h([f()],C.prototype,"draftTab",2),h([f()],C.prototype,"failedSkills",2),h([f()],C.prototype,"draftsFailed",2);function Dr(n){let r=/^---\r?\n([\s\S]*?)\r?\n---/.exec(n.content??"")?.[1];return(/^(?:title|name):[ \t]*(.+)$/m.exec(r??"")?.[1]??/^#[ \t]+(.+)$/m.exec(n.content??"")?.[1])?.trim().replace(/^(["'])(.*)\1$/,"$2")||O(n.target_page_id)}function Pa(n){return{id:n||"page",description:"",required_frontmatter:[],optional_frontmatter:[],is_event_typed:!1,visibility:"public",owner_field:null,backend:{kind:"git"},capabilities:{writable:!0,granularity:"page",search:"hybrid",supports_crdt:!1},layer:"overlay",autonomy:"review"}}customElements.get("escurel-knowledge-explorer")||customElements.define("escurel-knowledge-explorer",C);var Ma=4e3,Or=16e3,Fi=24e3,Fa=/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g,La=new Set(["tool_call","tool_result","message","error","command","thinking","progress","system","result","stderr"]);function we(n){return n.replace(Fa,"")}function Li(n){let r=atob(n),e=Uint8Array.from(r,t=>t.charCodeAt(0));return new TextDecoder("utf-8").decode(e)}function Ba(n){if(typeof n!="string")return"message";let r=n.trim().toLowerCase();if(La.has(r))return r;switch(r){case"assistant":case"text":case"stdout":return"message";case"tool_use":case"tool":return"tool_call";case"tool_output":return"tool_result";case"thought":case"reasoning":return"thinking";case"status":case"step":return"progress";case"info":case"warn":case"warning":case"init":return"system";case"final":case"outcome":return"result";default:return"message"}}function ft(n){switch(n){case"tool_call":case"tool_result":case"command":return"tools";case"error":case"stderr":return"errors";default:return"output"}}function Bi(n){return!Number.isFinite(n)||n<0?"0 B":n<1024?`${Math.round(n)} B`:n<1024*1024?`${(n/1024).toFixed(1).replace(/\.0$/,"")} KB`:`${(n/(1024*1024)).toFixed(1).replace(/\.0$/,"")} MB`}function zr(n){if(n===null)return"null";if(typeof n=="string"){let r=_(we(n),48);return JSON.stringify(r)}if(typeof n=="number"||typeof n=="boolean")return String(n);if(Array.isArray(n))return`[${n.length} item${n.length===1?"":"s"}]`;if(typeof n=="object"){let r=Object.keys(n);return r.length===0?"{}":`{${r.slice(0,2).map(t=>`${t}: ${Da(n[t])}`).join(", ")}${r.length>2?", \u2026":""}}`}return String(n)}function Da(n){return n===null?"null":typeof n=="string"?JSON.stringify(_(we(n),28)):typeof n=="number"||typeof n=="boolean"?String(n):Array.isArray(n)?`[${n.length}]`:"{\u2026}"}function Di(n){if(Array.isArray(n)){if(n.length===0)return"[]";let r=zr(n[0]);return n.length===1?`[${r}]`:`[${r}, \u2026 (${n.length} items)]`}if(n&&typeof n=="object"){let r=Object.entries(n);if(r.length===0)return"{}";let e=r.slice(0,4).map(([i,s])=>`${i}: ${zr(s)}`),t=r.length>4?`, +${r.length-4} more`:"";return _(`${e.join(", ")}${t}`,140)}return zr(n)}function Nr(n){let r=n.trim();if(!r||r[0]!=="{"&&r[0]!=="[")return null;try{let e=JSON.parse(r);return e===null||typeof e!="object"?null:{compact:Di(e),pretty:JSON.stringify(e,null,2)}}catch{return null}}function za(n){for(let r of["input","args","arguments","output","payload","detail","data"])if(n[r]!==void 0&&n[r]!==null)return n[r]}function Oa(n){if(n!=null){if(typeof n=="string")return X(we(n),Fi).trim()||void 0;try{let r=JSON.stringify(n,null,2);return X(we(r),Fi)}catch{return}}}function Na(n){for(let r of["summary","message","content","error","result"])if(typeof n[r]=="string"&&n[r]!=="")return n[r];return""}function Ha(n){if(typeof n.text=="string"&&n.text.trim()!=="")return X(we(n.text),Or).trim()||void 0}function qa(n){if(typeof n.ts=="string"&&n.ts.trim()){let r=Q(n.ts);return{...r?{ms:r.getTime()}:{},ts:_(n.ts,64)}}if(typeof n.timestamp=="string"&&n.timestamp.trim()){let r=Q(n.timestamp);return{...r?{ms:r.getTime()}:{},ts:_(n.timestamp,64)}}if(typeof n.at_ms=="number"&&Number.isFinite(n.at_ms))return{ms:n.at_ms};if(typeof n.at=="string"&&n.at.trim()){let r=Q(n.at);return{...r?{ms:r.getTime()}:{},ts:_(n.at,64)}}return{}}function zi(n){let r=n.split(/\r?\n/).filter(i=>i.trim().length>0),e=[];for(let[i,s]of r.entries()){if(e.length>=Ma)break;let a;try{let P=JSON.parse(s);P&&typeof P=="object"&&!Array.isArray(P)&&(a=P)}catch{}if(!a){e.push({i:0,kind:"message",attempt:1,summary:X(we(s),Or).trim(),rawLine:s,line:i});continue}let d=Ba(a.kind??a.type),l=typeof a.attempt=="number"&&Number.isFinite(a.attempt)&&a.attempt>=1?Math.floor(a.attempt):1,g=typeof a.name=="string"?a.name:typeof a.tool=="string"?a.tool:void 0,u=g?_(we(g),160):void 0,p=typeof a.args_digest=="string"?a.args_digest:typeof a.digest=="string"?a.digest:void 0,v=p?_(we(p),120):void 0,m=za(a),b=Oa(m),y=Ha(a),I=Na(a),k=I?X(we(I),Or).trim():y??"";!k&&m!==void 0&&(k=Di(m));let{ms:E,ts:R}=qa(a);e.push({i:0,kind:d,attempt:l,...u?{name:u}:{},...v?{digest:v}:{},summary:k,...y&&y!==k?{text:y}:{},...b?{detail:b}:{},...R?{ts:R}:{},rawLine:s,...E!==void 0?{at:E}:{},line:i})}let t=e.reduce((i,s)=>s.at===void 0?i:i===void 0?s.at:Math.min(i,s.at),void 0);return e.map(({at:i,line:s,...a},d)=>({...a,i:d,...i!==void 0&&t!==void 0?{offsetMs:Math.max(0,i-t)}:{}}))}var Vi=[{kind:"tool_call",glyph:"\u2192",word:"Tool call",plural:"Tool calls"},{kind:"tool_result",glyph:"\u2190",word:"Result",plural:"Results"},{kind:"message",glyph:"\xB6",word:"Message",plural:"Messages"},{kind:"thinking",glyph:"\u25E6",word:"Thinking",plural:"Thinking"},{kind:"progress",glyph:"\xB7",word:"Progress",plural:"Progress"},{kind:"system",glyph:"i",word:"System",plural:"System"},{kind:"result",glyph:"\u2713",word:"Result",plural:"Final results"},{kind:"error",glyph:"!",word:"Error",plural:"Errors"},{kind:"stderr",glyph:"!",word:"Stderr",plural:"Stderr"},{kind:"command",glyph:"$",word:"Command",plural:"Commands"}],Va=new Map(Vi.map(n=>[n.kind,n])),Wa={kind:"message",glyph:"\xB6",word:"Message",plural:"Messages"},ja=/(?:^|\n)(?:#{1,6} |[-*+] |\d+[.)] |> |```|---)|\*\*|`|\[[^\]]+\]\([^)]+\)|\[\[[^\]]+\]\]|\n\n/;function Wi(n){return Va.get(n)??Wa}function mt(n){if(n.kind==="message"){let r=n.name?.trim().toLowerCase();if(r==="thinking"||r==="result"||r==="progress")return r}return n.kind==="error"&&n.name?.trim().toLowerCase()==="stderr"?"stderr":n.kind}function Hr(n){return n.kind==="error"||n.kind==="stderr"}function Ua(n){return n.kind==="tool_call"||n.kind==="tool_result"||n.kind==="command"}function Zt(n){switch(mt(n)){case"thinking":return{glyph:"\u25E6",word:"Thinking"};case"progress":return{glyph:"\xB7",word:"Progress"};case"result":return{glyph:"\u2713",word:"Final result"};case"stderr":return{glyph:"!",word:"Stderr"};default:{let e=Wi(n.kind);return{glyph:e.glyph,word:e.word}}}}function Oi(n,r=120){let e=n.replace(/\r\n?/g,`
+`).split(`
+`).find(t=>t.trim().length>0)?.trim()??"";return e.length<=r?e:`${e.slice(0,r-1)}\u2026`}function Ni(n,r){let e=/^(mcp__[^_]+__)(.+)$/.exec(n);return e?o`<span class="name" title=${r}
+      ><span class="name-ns">${e[1]}</span>${e[2]}</span
+    >`:o`<span class="name" title=${r}>${n}</span>`}function Hi(n){return n?ja.test(n)?o`<div class="summary md">${U(n)}</div>`:o`<div class="summary plain-text">${n}</div>`:o``}function qi(n){return n.raw!==void 0?n.raw:n.records.map(r=>{if(r.rawLine)return r.rawLine;let e={...r.ts?{ts:r.ts}:{},attempt:r.attempt,kind:r.kind,...r.name?{name:r.name}:{},...r.digest?{args_digest:r.digest}:{},summary:r.summary,...r.text?{text:r.text}:{}};return JSON.stringify(e)}).join(`
+`)}function Ga(n){return n.map(r=>{let e=r.offsetMs!==void 0?`+${Ve(r.offsetMs,{tenths:!0})} `:"",t=Zt(r).word,i=r.name&&!["thinking","result","progress","stderr"].includes(r.name)?` ${r.name}`:"",s=r.detail??r.text??r.summary;return`[attempt ${r.attempt}] ${e}${t}${i}: ${s}`.trim()}).join(`
+`)}var ae=class extends A{constructor(){super(...arguments);this.runId="";this.showLocalLogAction=!1;this.category="all";this.hiddenKinds=new Set;this.searchQuery="";this.viewMode="pretty";this.copied=!1}static{this.styles=[B,ee,F`
       :host {
         display: block;
       }
+
       .toolbar {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
+        padding: 8px 10px;
         margin: 0 0 8px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background, var(--vscode-editorWidget-background, #f8fafc));
       }
+
+      .segmented {
+        display: inline-flex;
+        border: 1px solid var(--escurel-border);
+        border-radius: 6px;
+        overflow: hidden;
+        background: var(--vscode-editor-background, #ffffff);
+      }
+
+      .segmented button {
+        font: inherit;
+        font-size: 0.88em;
+        border: 0;
+        border-radius: 0;
+        padding: 4px 9px;
+        background: transparent;
+        color: var(--escurel-muted);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
+      }
+
+      .segmented button + button {
+        border-left: 1px solid var(--escurel-border);
+      }
+
+      .segmented button:hover {
+        background: var(--vscode-list-hoverBackground, rgba(15, 23, 42, 0.04));
+        color: var(--vscode-foreground);
+      }
+
+      .segmented button[aria-pressed='true'] {
+        background: var(--vscode-list-inactiveSelectionBackground, rgba(11, 79, 74, 0.09));
+        color: var(--vscode-foreground);
+        font-weight: 600;
+      }
+
+      .pill-count {
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .tx-search {
+        flex: 1 1 160px;
+        min-width: 120px;
+        max-width: 280px;
+        font: inherit;
+        font-size: 0.9em;
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--vscode-input-border, var(--escurel-border));
+        background: var(--vscode-input-background, var(--vscode-editor-background, #ffffff));
+        color: var(--vscode-input-foreground, var(--vscode-foreground));
+      }
+
+      .tx-search:focus-visible {
+        outline: 2px solid var(--vscode-focusBorder);
+        outline-offset: -1px;
+      }
+
+      .toolbar-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+      }
+
+      .tx-btn {
+        font: inherit;
+        font-size: 0.88em;
+        color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+        background: var(--vscode-button-secondaryBackground, var(--vscode-editor-background));
+        border: 1px solid var(--vscode-button-border, var(--escurel-border));
+        border-radius: 6px;
+        padding: 4px 10px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .tx-btn:hover:not([aria-disabled='true']) {
+        background: var(--vscode-button-secondaryHoverBackground, var(--vscode-list-hoverBackground));
+      }
+
+      button:focus-visible,
+      summary:focus-visible,
+      .records:focus-visible {
+        outline: 2px solid var(--vscode-focusBorder);
+        outline-offset: 2px;
+      }
+
+      button[aria-disabled='true'] {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .subtoolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin: 0 0 10px;
+        font-size: 0.85em;
+      }
+
       .kinds {
         display: flex;
         flex-wrap: wrap;
         gap: 4px;
       }
-      button {
+
+      .kind-filter {
         font: inherit;
-        color: var(--vscode-button-secondaryForeground);
-        background: var(--vscode-button-secondaryBackground);
-        border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
-        padding: 2px 8px;
+        color: var(--vscode-foreground);
+        background: transparent;
+        border: 1px solid var(--escurel-border);
+        border-radius: 999px;
+        padding: 1px 8px;
         cursor: pointer;
       }
-      button:hover:not([aria-disabled='true']) {
-        background: var(--vscode-button-secondaryHoverBackground);
+
+      .kind-filter:hover {
+        background: var(--vscode-list-hoverBackground, rgba(15, 23, 42, 0.04));
       }
-      button:focus-visible,
-      .records:focus-visible {
-        outline: 2px solid var(--vscode-focusBorder);
-        outline-offset: 2px;
-      }
-      button[aria-pressed='false'] {
+
+      .kind-filter[aria-pressed='false'] {
         background: transparent;
         color: var(--escurel-muted);
         text-decoration: line-through;
+        opacity: 0.72;
       }
-      button[aria-disabled='true'] {
-        opacity: 0.55;
-        cursor: not-allowed;
-      }
+
       .stepper {
         display: flex;
         align-items: center;
         gap: 6px;
         margin-left: auto;
       }
-      .step-status {
-        color: var(--escurel-muted);
+
+      .stepper button {
+        font: inherit;
+        color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+        background: var(--vscode-button-secondaryBackground, transparent);
+        border: 1px solid var(--vscode-button-border, var(--escurel-border));
+        border-radius: 6px;
+        padding: 2px 8px;
+        cursor: pointer;
       }
+
+      .step-status,
+      .match-count {
+        color: var(--escurel-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
       .records {
         list-style: none;
         margin: 0;
         padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
       }
+
+      .attempt-divider {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 8px 0 2px;
+        color: var(--escurel-muted);
+        font-size: 0.8em;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      .attempt-divider:first-child {
+        margin-top: 0;
+      }
+
+      .attempt-divider::after {
+        content: '';
+        flex: 1;
+        height: 1px;
+        background: var(--escurel-border);
+      }
+
       .record {
-        display: grid;
-        grid-template-columns: 6.5em 7em 1fr auto;
-        gap: 2px 10px;
-        align-items: baseline;
-        padding: 5px 4px;
-        border-bottom: 1px solid var(--escurel-border);
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        padding: 8px 12px;
+        background: var(--vscode-editor-background, #ffffff);
       }
+
       .record[aria-current='step'] {
         background: var(--vscode-list-inactiveSelectionBackground);
         outline: 1px solid var(--vscode-focusBorder);
       }
+
+      .record[data-role='thinking'],
+      .record[data-role='progress'],
+      .record[data-role='system'] {
+        background: var(--vscode-sideBar-background, rgba(15, 23, 42, 0.02));
+      }
+
+      .record[data-role='result'] {
+        border-left: 3px solid color-mix(in srgb, var(--escurel-run, #047857) 58%, transparent);
+      }
+
+      .record.error {
+        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 30%, var(--escurel-border));
+        border-left: 3px solid color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 68%, transparent);
+        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 4%, var(--vscode-editor-background, #ffffff));
+      }
+
+      .record-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 6px 10px;
+        margin-bottom: 4px;
+      }
+
       .kind {
         font-weight: 600;
+        font-size: 0.88em;
         white-space: nowrap;
+        color: var(--vscode-foreground);
       }
+
+      .record[data-role='thinking'] .kind,
+      .record[data-role='progress'] .kind,
+      .record[data-role='system'] .kind {
+        color: var(--escurel-muted);
+      }
+
+      .record.error .kind {
+        color: var(--vscode-errorForeground);
+      }
+
       .glyph {
         display: inline-block;
         width: 1.1em;
-        margin-right: 4px;
+        margin-right: 3px;
         text-align: center;
+        opacity: 0.8;
       }
-      .record.error .kind,
-      .record.error .summary {
-        color: var(--vscode-errorForeground);
-      }
+
       .name {
-        font-family: var(--vscode-editor-font-family, monospace);
+        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+        font-size: 0.9em;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 5px;
+        background: var(--vscode-textCodeBlock-background, rgba(15, 23, 42, 0.05));
         overflow-wrap: anywhere;
       }
-      .summary {
-        grid-column: 3;
-        overflow-wrap: anywhere;
+
+      .name-ns {
+        font-weight: 400;
+        color: var(--escurel-muted);
       }
-      .when {
-        grid-column: 4;
-        grid-row: 1;
+
+      .record-meta-right {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: baseline;
+        gap: 8px;
         white-space: nowrap;
         color: var(--escurel-muted);
-        font-size: 0.9em;
+        font-size: 0.84em;
+        font-variant-numeric: tabular-nums;
       }
-      .offset {
-        grid-column: 1;
-        grid-row: 1;
+
+      .offset,
+      .when {
         color: var(--escurel-muted);
         font-variant-numeric: tabular-nums;
       }
-      .record .kind {
-        grid-column: 2;
-        grid-row: 1;
+
+      .summary {
+        line-height: 1.55;
+        overflow-wrap: anywhere;
       }
-      .record .name {
-        grid-column: 3;
-        grid-row: 1;
+
+      .summary.plain-text {
+        white-space: pre-wrap;
       }
-      .record .summary {
-        grid-row: 2;
+
+      .record.error .summary {
+        color: var(--vscode-foreground);
       }
-      .note,
-      .transcript-empty {
+
+      .tool-disclosure,
+      .thinking-disclosure {
+        margin: 0;
+      }
+
+      .tool-disclosure > summary,
+      .thinking-disclosure > summary {
+        list-style: none;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 6px 8px;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .tool-disclosure > summary::-webkit-details-marker,
+      .thinking-disclosure > summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .chevron {
+        display: inline-block;
+        font-size: 0.78em;
+        color: var(--escurel-muted);
+        transition: transform 0.14s ease;
+      }
+
+      details[open] > summary .chevron {
+        transform: rotate(90deg);
+      }
+
+      .tool-preview {
+        flex: 1 1 180px;
+        min-width: 0;
+        color: var(--escurel-muted);
+        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+        font-size: 0.88em;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tool-body,
+      .thinking-body {
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px solid var(--escurel-border);
+      }
+
+      .tx-json,
+      .tx-body-text,
+      .tx-raw {
+        margin: 0;
+        padding: 10px 12px;
+        border-radius: 6px;
+        background: var(--vscode-textCodeBlock-background, rgba(15, 23, 42, 0.04));
+        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+        font-size: 0.88em;
+        line-height: 1.48;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        overflow: auto;
+        max-height: 24em;
+      }
+
+      .tx-raw {
+        border: 1px solid var(--escurel-border);
+        max-height: 44em;
+      }
+
+      .tx-digest {
+        margin-top: 6px;
+        font-size: 0.8em;
+        color: var(--escurel-muted);
+        font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+      }
+
+      .note {
         color: var(--escurel-muted);
       }
+
+      .empty-card {
+        padding: 20px 16px;
+        border: 1px dashed var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background, transparent);
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+      }
+
+      .transcript-empty {
+        margin: 0;
+        color: var(--escurel-muted);
+      }
+
       .transcript-empty.failed {
         color: var(--vscode-errorForeground);
       }
-    `]}willUpdate(e){e.has("state")&&this.state?.status!=="ready"&&(this.cursor=void 0)}shown(e){return e.filter(t=>!this.hiddenKinds.has(t.kind))}toggle(e){let t=new Set(this.hiddenKinds);t.has(e)?t.delete(e):t.add(e),this.hiddenKinds=t,this.cursor=void 0}step(e,t){t!==0&&(this.cursor=Math.min(Math.max(0,e),t-1))}async begin(e){this.step(0,e),await this.updateComplete,this.renderRoot.querySelector(".step-next")?.focus()}onKey(e,t){if(this.cursor===void 0)return;let s={ArrowRight:this.cursor+1,ArrowDown:this.cursor+1,ArrowLeft:this.cursor-1,ArrowUp:this.cursor-1,Home:0,End:t-1}[e.key];s!==void 0&&(e.preventDefault(),this.step(s,t))}render(){let e=this.state;if(!e||e.status==="loading")return o`<p class="note" role="status">Loading the transcript…</p>`;if(e.status!=="ready")return o`<p
-        class="transcript-empty ${e.status==="error"?"failed":""}"
-        role=${e.status==="error"?"alert":"status"}
-      >
-        ${e.message}
-      </p>`;if(e.records.length===0)return o`<p class="transcript-empty" role="status">The transcript is empty.</p>`;let t=this.shown(e.records),i=this.cursor!==void 0,s=i?t.slice(0,this.cursor+1):t,a=i?t[this.cursor]:void 0,d=new Set(e.records.map(l=>l.attempt)).size;return o`
-      <div class="toolbar">
-        <div class="kinds" role="group" aria-label="Show kinds">
-          ${Si.map(({kind:l,plural:u})=>{let h=e.records.filter(g=>g.kind===l).length;return h?o`<button
-                  class="kind-filter"
-                  aria-pressed=${this.hiddenKinds.has(l)?"false":"true"}
-                  @click=${()=>this.toggle(l)}
-                >
-                  ${u} (${h})
-                </button>`:c})}
+
+      .empty-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+    `]}disconnectedCallback(){clearTimeout(this.copyTimer),super.disconnectedCallback()}willUpdate(e){e.has("state")&&this.state?.status!=="ready"&&(this.cursor=void 0)}matchesSearch(e,t){return t?[e.name,e.summary,e.text,e.detail,e.kind,e.ts,e.digest].filter(Boolean).join(`
+`).toLowerCase().includes(t):!0}shown(e){let t=this.searchQuery.trim().toLowerCase();return e.filter(i=>this.category!=="all"&&ft(i.kind)!==this.category||this.hiddenKinds.has(i.kind)?!1:this.matchesSearch(i,t))}selectCategory(e){this.category=e,e==="all"&&(this.hiddenKinds=new Set),this.cursor=void 0}toggleKind(e){let t=new Set(this.hiddenKinds);t.has(e)?t.delete(e):t.add(e),this.hiddenKinds=t,this.cursor=void 0}step(e,t){t!==0&&(this.cursor=Math.min(Math.max(0,e),t-1))}async begin(e){this.step(0,e),await this.updateComplete,this.renderRoot.querySelector(".step-next")?.focus()}onKey(e,t){if(this.cursor===void 0)return;let s={ArrowRight:this.cursor+1,ArrowDown:this.cursor+1,ArrowLeft:this.cursor-1,ArrowUp:this.cursor-1,Home:0,End:t-1}[e.key];s!==void 0&&(e.preventDefault(),this.step(s,t))}emitRetry(){this.dispatchEvent(new CustomEvent("escurel-transcript-retry",{detail:{runId:this.runId},bubbles:!0,composed:!0}))}emitOpenRunnerLog(){this.dispatchEvent(new CustomEvent("escurel-open-runner-log",{detail:{runId:this.runId},bubbles:!0,composed:!0,cancelable:!0}))}async copyLog(e,t){let i=this.viewMode==="raw"?qi(e):Ga(t);try{await navigator.clipboard?.writeText(i)}catch{}this.copied=!0,clearTimeout(this.copyTimer),this.copyTimer=setTimeout(()=>{this.copied=!1},1500)}renderEmptyState(e,t){return o`<div class="empty-card">
+      <p class="transcript-empty ${t?"failed":""}" role=${t?"alert":"status"}>
+        ${e}
+      </p>
+      <div class="empty-actions">
+        <button type="button" class="tx-btn tx-retry" @click=${()=>this.emitRetry()}>
+          Retry
+        </button>
+        ${this.showLocalLogAction?o`<button
+              type="button"
+              class="tx-btn tx-open-runner-log"
+              @click=${()=>this.emitOpenRunnerLog()}
+            >
+              Open local runner.log
+            </button>`:c}
+      </div>
+    </div>`}renderToolRecord(e,t,i){let s=Zt(e),a=e.detail??e.text??e.summary,d=Nr(a)??Nr(e.summary),l=d?d.compact:Oi(e.summary||a),g=d?d.pretty:a,u=e.offsetMs!==void 0?`+${Ve(e.offsetMs,{tenths:!0})}`:"";return o`<li
+      class="record ${Hr(e)?"error":""}"
+      data-kind=${e.kind}
+      data-role=${mt(e)}
+      aria-current=${i?"step":c}
+    >
+      <details class="tool-disclosure">
+        <summary>
+          <span class="chevron" aria-hidden="true">▸</span>
+          <span class="kind"
+            ><span class="glyph" aria-hidden="true">${s.glyph}</span>${s.word}</span
+          >
+          ${e.name?Ni(e.name,e.digest??e.name):c}
+          ${l?o`<span class="tool-preview">${l}</span>`:c}
+          <span class="record-meta-right">
+            ${t?o`<span class="when">attempt ${e.attempt}</span>`:c}
+            ${u?o`<span class="offset" title=${e.ts??""}>${u}</span>`:c}
+          </span>
+        </summary>
+        <div class="tool-body">
+          ${g?o`<pre class=${d?"tx-json":"tx-body-text"}>${g}</pre>`:e.digest?o`<p class="note">
+                  Arguments are digested for security; inspect the corresponding gateway call in
+                  Detail for redacted summaries.
+                </p>`:o`<p class="note">No payload recorded for this call.</p>`}
+          ${e.digest?o`<div class="tx-digest">Args digest: ${e.digest}</div>`:c}
         </div>
-        <div class="stepper" role="group" aria-label="Replay">
-          ${i?o`
-                  <button
-                    aria-disabled=${this.cursor===0?"true":c}
-                    @click=${()=>this.step(this.cursor-1,t.length)}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    class="step-next"
-                    aria-disabled=${this.cursor===t.length-1?"true":c}
-                    @click=${()=>this.step(this.cursor+1,t.length)}
-                  >
-                    Next
-                  </button>
-                  <button @click=${()=>this.cursor=void 0}>Show all</button>
-                  <span class="step-status" role="status" aria-live="polite"
-                    >Step ${this.cursor+1} of ${t.length}:
-                    ${Ti.get(a.kind).word}</span
-                  >
-                `:o`<button
-                  aria-disabled=${t.length===0?"true":c}
-                  @click=${()=>void this.begin(t.length)}
-                >
-                  Step through
-                </button>`}
+      </details>
+    </li>`}renderThinkingRecord(e,t,i){let s=Zt(e),a=e.text??e.summary,d=Oi(e.summary||a,110),l=a.length<=160&&!a.includes(`
+`),g=e.offsetMs!==void 0?`+${Ve(e.offsetMs,{tenths:!0})}`:"";return o`<li
+      class="record"
+      data-kind=${e.kind}
+      data-role=${mt(e)}
+      aria-current=${i?"step":c}
+    >
+      <details class="thinking-disclosure" ?open=${l}>
+        <summary>
+          <span class="chevron" aria-hidden="true">▸</span>
+          <span class="kind"
+            ><span class="glyph" aria-hidden="true">${s.glyph}</span>${s.word}</span
+          >
+          ${!l&&d?o`<span class="tool-preview">${d}</span>`:c}
+          <span class="record-meta-right">
+            ${t?o`<span class="when">attempt ${e.attempt}</span>`:c}
+            ${g?o`<span class="offset" title=${e.ts??""}>${g}</span>`:c}
+          </span>
+        </summary>
+        <div class="thinking-body">${Hi(a)}</div>
+      </details>
+    </li>`}renderStandardRecord(e,t,i){let s=Zt(e),a=mt(e),d=e.text??e.summary,l=e.name&&["thinking","result","progress","stderr"].includes(e.name.trim().toLowerCase()),g=e.offsetMs!==void 0?`+${Ve(e.offsetMs,{tenths:!0})}`:"";return o`<li
+      class="record ${Hr(e)?"error":""}"
+      data-kind=${e.kind}
+      data-role=${a}
+      aria-current=${i?"step":c}
+    >
+      <div class="record-head">
+        <span class="kind"
+          ><span class="glyph" aria-hidden="true">${s.glyph}</span>${s.word}</span
+        >
+        ${e.name&&!l?Ni(e.name,e.digest??e.name):c}
+        <span class="record-meta-right">
+          ${t?o`<span class="when">attempt ${e.attempt}</span>`:c}
+          ${g?o`<span class="offset" title=${e.ts??""}>${g}</span>`:c}
+        </span>
+      </div>
+      ${Hr(e)?o`<div class="summary plain-text">${d}</div>`:Hi(d)}
+    </li>`}render(){let e=this.state;if(!e||e.status==="loading")return o`<p class="note" role="status">Loading the transcript…</p>`;if(e.status!=="ready")return this.renderEmptyState(e.message,e.status==="error");if(e.records.length===0)return this.renderEmptyState("The transcript is empty.",!1);let t=this.shown(e.records),i=this.viewMode==="pretty"&&this.cursor!==void 0,s=i?t.slice(0,this.cursor+1):t,a=i?t[this.cursor]:void 0,d=new Set(e.records.map(p=>p.attempt)).size,l={all:e.records.length,output:e.records.filter(p=>ft(p.kind)==="output").length,tools:e.records.filter(p=>ft(p.kind)==="tools").length,errors:e.records.filter(p=>ft(p.kind)==="errors").length},g=this.viewMode==="raw"?qi(e):"",u;return o`
+      <div class="toolbar">
+        <div class="segmented" role="group" aria-label="Filter transcript">
+          ${[["all","All",l.all],["output","Output",l.output],["tools","Tools",l.tools],["errors","Errors",l.errors]].map(([p,v,m])=>o`<button
+              type="button"
+              data-filter=${p}
+              aria-pressed=${this.category===p?"true":"false"}
+              @click=${()=>this.selectCategory(p)}
+            >
+              ${v}<span class="pill-count">${m}</span>
+            </button>`)}
+        </div>
+        <input
+          type="search"
+          class="tx-search"
+          aria-label="Search transcript"
+          placeholder="Search log…"
+          .value=${this.searchQuery}
+          @input=${p=>{this.searchQuery=p.target.value,this.cursor=void 0}}
+        />
+        <div class="toolbar-right">
+          ${this.searchQuery.trim()?o`<span class="match-count">${t.length} of ${e.records.length}</span>`:c}
+          <div class="segmented" role="group" aria-label="Transcript format">
+            <button
+              type="button"
+              data-view="pretty"
+              aria-pressed=${this.viewMode==="pretty"?"true":"false"}
+              @click=${()=>{this.viewMode="pretty"}}
+            >
+              Pretty
+            </button>
+            <button
+              type="button"
+              data-view="raw"
+              aria-pressed=${this.viewMode==="raw"?"true":"false"}
+              @click=${()=>{this.viewMode="raw",this.cursor=void 0}}
+            >
+              Raw
+            </button>
+          </div>
+          <button
+            type="button"
+            class="tx-btn tx-copy"
+            @click=${()=>void this.copyLog(e,s)}
+          >
+            ${this.copied?"Copied":"Copy"}
+          </button>
         </div>
       </div>
-      ${t.length===0?o`<p class="transcript-empty">Every kind is hidden. Turn one back on above.</p>`:o`<ol
-              class="records"
-              aria-label="Transcript"
-              tabindex=${i?"0":c}
-              @keydown=${l=>this.onKey(l,t.length)}
-            >
-              ${s.map(l=>{let u=Ti.get(l.kind);return o`<li
-                  class="record ${l.kind==="error"?"error":""}"
-                  data-kind=${l.kind}
-                  aria-current=${a&&a.i===l.i?"step":c}
+
+      ${this.viewMode==="raw"?o`<pre class="tx-raw" aria-label="Raw JSONL transcript">${g}</pre>`:o`
+            <div class="subtoolbar">
+              <div class="kinds" role="group" aria-label="Show kinds">
+                ${Vi.map(({kind:p,plural:v})=>{let m=e.records.filter(b=>b.kind===p).length;return m?o`<button
+                        type="button"
+                        class="kind-filter"
+                        aria-pressed=${this.hiddenKinds.has(p)?"false":"true"}
+                        @click=${()=>this.toggleKind(p)}
+                      >
+                        ${v} (${m})
+                      </button>`:c})}
+              </div>
+              <div class="stepper" role="group" aria-label="Replay">
+                ${i?o`
+                      <button
+                        type="button"
+                        aria-disabled=${this.cursor===0?"true":c}
+                        @click=${()=>this.step(this.cursor-1,t.length)}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        class="step-next"
+                        aria-disabled=${this.cursor===t.length-1?"true":c}
+                        @click=${()=>this.step(this.cursor+1,t.length)}
+                      >
+                        Next
+                      </button>
+                      <button type="button" @click=${()=>this.cursor=void 0}>
+                        Show all
+                      </button>
+                      <span class="step-status" role="status" aria-live="polite"
+                        >Step ${this.cursor+1} of ${t.length}:
+                        ${Wi(a.kind).word}</span
+                      >
+                    `:o`<button
+                      type="button"
+                      aria-disabled=${t.length===0?"true":c}
+                      @click=${()=>void this.begin(t.length)}
+                    >
+                      Step through
+                    </button>`}
+              </div>
+            </div>
+            ${t.length===0?o`<p class="transcript-empty">
+                  ${this.searchQuery.trim()?`No records matching "${this.searchQuery.trim()}".`:"No records match the active filter."}
+                </p>`:o`<ol
+                  class="records"
+                  aria-label="Transcript"
+                  tabindex=${i?"0":c}
+                  @keydown=${p=>this.onKey(p,t.length)}
                 >
-                  <span class="offset"
-                    >${l.offsetMs!==void 0?`+${Ir(l.offsetMs,{tenths:!0})}`:""}</span
-                  >
-                  <span class="kind"
-                    ><span class="glyph" aria-hidden="true">${u.glyph}</span>${u.word}</span
-                  >
-                  ${l.name?o`<span class="name" title=${l.digest??""}>${l.name}</span>`:c}
-                  ${d>1||l.attempt>1?o`<span class="when">attempt ${l.attempt}</span>`:c}
-                  <span class="summary">${l.summary}</span>
-                </li>`})}
-            </ol>`}
-    `}};p([k({attribute:!1})],Ke.prototype,"state",2),p([f()],Ke.prototype,"hiddenKinds",2),p([f()],Ke.prototype,"cursor",2);customElements.define("escurel-run-transcript",Ke);function Ri(n){if(n<1024)return`${n} B`;let r=e=>String(Math.round(e*10)/10);return n<1024*1024?`${r(n/1024)} KB`:`${r(n/(1024*1024))} MB`}function Ii(n){if(n<1)return"< 1 ms";if(n<1e3)return`${Math.round(n)} ms`;let r=n/1e3;if(r<60)return`${Math.round(r*10)/10} s`;let e=Math.round(r);return`${Math.floor(e/60)} min ${e%60} s`}var ma={list_inbox:"Read the inbox",list_events:"Read events",list_instances:"Looked up records",list_skills:"Read the skills",query_instance:"Queried records",expand:"Opened a page",read_page:"Read a page",search:"Searched",resolve:"Followed a link",neighbours:"Looked at related pages",create_draft:"Proposed a change",update_page:"Changed a page",capture_event:"Filed an event",assign_event:"Handed an event on",apply_op:"Edited a page",close_session:"Saved its edits",report_progress:"Reported progress"};function va(n){let r=ma[n];if(r)return r;let e=n.replace(/[_-]+/g," ").trim();return e?e.charAt(0).toUpperCase()+e.slice(1):"Tool call"}var ba="The gateway records the size and timing of each call, not its arguments or its result.",xa="Open a step to see what it asked and what came back. Both are shortened, and credentials are removed.";function Pi(n){return n.some(r=>r.argsSummary||r.resultSummary)?xa:ba}function ht(n){if(!n)return"";try{return JSON.stringify(JSON.parse(n),null,2)}catch{return n}}function Ei(n){if(n<=0)return"0";if(n<1e3)return`${Math.round(n)} ms`;if(n<6e4)return`${Math.round(n/100)/10} s`;let r=Math.round(n/1e3),e=Math.floor(r/60),t=r%60;return t===0?`${e} min`:`${e} min ${t} s`}var ya=1e4,ka=1,wa=90,Ci=[1,2,5,10,20,50,100,200,500,1e3,2e3,5e3,1e4,15e3,3e4,6e4,12e4,3e5,6e5,18e5,36e5],$a=1e4,_a=5;function Mr(n){let r=n.map(e=>J(e.at)?.getTime());if(!(n.length===0||r.some(e=>e===void 0)))return r}function Fr(n){return n.length>1&&n.every(r=>r===n[0])}function Ai(n,r,e){let t=Math.min(...n),i=J(e)?.getTime();if(i===void 0||i>=t)return t;let s=Math.max(...r.map((d,l)=>n[l]+d.durationMs));return t-i>Math.max($a,(s-t)*_a)?t:i}function Mi(n,r){let e=Mr(n);if(!e||Fr(e))return;let t=Ai(e,n,r),i=Math.max(...n.map((s,a)=>e[a]+s.durationMs));return{zero:t,totalMs:Math.max(i-t,1)}}function Fi(n){let r=Mr(n);return r&&Fr(r)?`All ${n.length} steps ran within the same second.`:void 0}function Li(n,r){let e=Mi(n,r);if(!e)return;let t=Ci.find(s=>e.totalMs/s<=5)??Ci.at(-1),i=[];for(let s=0;s<=e.totalMs;s+=t){let a=s/e.totalMs*100;a<=wa&&i.push({percent:a,label:Ei(s)})}return{totalMs:e.totalMs,ticks:i,endLabel:Ei(e.totalMs)}}function Bi(n,r){let e=Mr(n),t=J(r)?.getTime(),i=t!==void 0&&e&&!Fr(e)?Ai(e,n,r):t,s=n.reduce((l,u)=>Math.max(l,u.durationMs),0),a=Mi(n,r),d=l=>a&&a.totalMs<ya&&l>=1&&l%1e3!==0?`${Math.round(l)} ms`:Ii(l);return n.map((l,u)=>{let h=J(l.at)?.getTime(),g=l.status==="error"||l.status==="rejected",v=s>0?Math.round(l.durationMs/s*100):0,m=0,b=v;return a&&h!==void 0&&(b=Math.min(100,Math.max(l.durationMs/a.totalMs*100,ka)),m=Math.min((h-a.zero)/a.totalMs*100,100-b)),{seq:l.seq,ordinal:u+1,tool:l.tool,label:va(l.tool),outcome:l.status==="error"?"failed":l.status,failed:g,detail:l.errorCode??"",offset:i!==void 0&&h!==void 0?`+${d(Math.max(0,h-i))}`.replace("+< 1 ms","+0 ms"):"",duration:Ii(l.durationMs),barPercent:v,leftPercent:m,widthPercent:b,sizes:`sent ${Ri(l.bytes.request)} \xB7 received ${Ri(l.bytes.response)}`,args:ht(l.argsSummary),result:ht(l.resultSummary)}})}var Di={ATTRIBUTE:1,CHILD:2,PROPERTY:3,BOOLEAN_ATTRIBUTE:4,EVENT:5,ELEMENT:6},zi=n=>(...r)=>({_$litDirective$:n,values:r}),Qt=class{constructor(r){}get _$AU(){return this._$AM._$AU}_$AT(r,e,t){this._$Ct=r,this._$AM=e,this._$Ci=t}_$AS(r,e){return this.update(r,e)}update(r,e){return this.render(...e)}};var Lr=class extends Qt{constructor(e){super(e);this.prev=new Map;if(e.type!==Di.ELEMENT)throw new Error("cspStyle() can only be used in element position (<div ${cspStyle(...)}>).")}render(e){return le}update(e,[t]){let s=e.element.style,a=new Map;for(let[d,l]of Object.entries(t))l==null||l===""||a.set(d,String(l));for(let d of this.prev.keys())a.has(d)||s.removeProperty(d);for(let[d,l]of a)this.prev.get(d)!==l&&s.setProperty(d,l);return this.prev=a,le}},oe=zi(Lr);var Ta=n=>n.slice(-6);function Oi(n){let r=n.targetPageId?O(n.targetPageId):"";return{title:n.skill&&r?`${n.skill} on ${r}`:n.skill||`Run ${Ta(n.runId)}`,id:n.runId}}var Sa=new Set(["processed","failed","dead_letter","cancelled"]);function Ni(n,r){return n==="in_progress"&&Sa.has(r)?"unfinished":n}var Yt=n=>Math.round(n).toLocaleString("en-US");function Hi(n){let r=(e,t)=>`${e.toFixed(1).replace(/\.0$/,"")}${t}`;return n<1e3?String(Math.round(n)):n<1e6?r(n/1e3,"k"):r(n/1e6,"M")}function Ra(n){return n===0?"$0":n>=1?`$${n.toFixed(2)}`:`$${Number(n.toPrecision(2))}`}var Ia="cost unavailable";function qi(n){let r=n.costUsd!==void 0?Ra(n.costUsd):Ia,e=n.model?`model ${n.model}`:void 0,t=`${Yt(n.inputTokens)} input tokens`,i=`${Yt(n.outputTokens)} output tokens`;return{text:[`${Hi(n.inputTokens)} in`,`${Hi(n.outputTokens)} out`,r].filter(Boolean).join(" \xB7 "),label:`Cost: ${[t,i,r,e].filter(Boolean).join(", ")}`,title:[`Input ${Yt(n.inputTokens)} tokens`,`output ${Yt(n.outputTokens)} tokens`,r,e].filter(Boolean).join(" \xB7 ")}}var Ea={completed:"\u2713",in_progress:"\u25D0",pending:"\u25CB",blocked:"!",unfinished:"\u25CC"},Ca=n=>{switch(ki(n)){case"check":return Se();case"sync":return We();case"cross":return jt();default:return Ve()}};function Pa(n){return n.disposition==="unconfirmed"?"Unconfirmed tool outcome":n.currentUnavailable?"Recorded outcome; current page or draft unavailable":n.branch?"Current base page unavailable":"Recorded outcome; the page was not named"}var ne=class extends E{constructor(){super(...arguments);this.tab="details";this.steerText="";this.steerPending=!1;this.transcriptAsked=!1;this.loadingMore=!1;this.controlPending=!1}static{this.styles=[B,Te,se,A`
+                  ${s.map(p=>{let v=d>1&&p.attempt!==u;u=p.attempt;let m=d>1||p.attempt>1,b=!!(a&&a.i===p.i),y=Ua(p)?this.renderToolRecord(p,m,b):mt(p)==="thinking"?this.renderThinkingRecord(p,m,b):this.renderStandardRecord(p,m,b);return v?o`<li class="attempt-divider" role="presentation">
+                            <span>Attempt ${p.attempt}</span>
+                          </li>
+                          ${y}`:y})}
+                </ol>`}
+          `}
+    `}};h([w({attribute:!1})],ae.prototype,"state",2),h([w({type:String})],ae.prototype,"runId",2),h([w({type:Boolean})],ae.prototype,"showLocalLogAction",2),h([f()],ae.prototype,"category",2),h([f()],ae.prototype,"hiddenKinds",2),h([f()],ae.prototype,"searchQuery",2),h([f()],ae.prototype,"viewMode",2),h([f()],ae.prototype,"copied",2),h([f()],ae.prototype,"cursor",2);customElements.get("escurel-run-transcript")||customElements.define("escurel-run-transcript",ae);function ji(n){if(n<1024)return`${n} B`;let r=e=>String(Math.round(e*10)/10);return n<1024*1024?`${r(n/1024)} KB`:`${r(n/(1024*1024))} MB`}function Ui(n){if(n<1)return"< 1 ms";if(n<1e3)return`${Math.round(n)} ms`;let r=n/1e3;if(r<60)return`${Math.round(r*10)/10} s`;let e=Math.round(r);return`${Math.floor(e/60)} min ${e%60} s`}var Ka={list_inbox:"Read the inbox",list_events:"Read events",list_instances:"Looked up records",list_skills:"Read the skills",query_instance:"Queried records",expand:"Opened a page",read_page:"Read a page",search:"Searched",resolve:"Followed a link",neighbours:"Looked at related pages",create_draft:"Proposed a change",update_page:"Changed a page",capture_event:"Filed an event",assign_event:"Handed an event on",apply_op:"Edited a page",close_session:"Saved its edits",report_progress:"Reported progress"};function Qa(n){let r=Ka[n];if(r)return r;let e=n.replace(/[_-]+/g," ").trim();return e?e.charAt(0).toUpperCase()+e.slice(1):"Tool call"}var Ya="The gateway records the size and timing of each call, not its arguments or its result.",Ja="Open a step to see what it asked and what came back. Both are shortened, and credentials are removed.";function Qi(n){return n.some(r=>r.argsSummary||r.resultSummary)?Ja:Ya}function vt(n){if(!n)return"";try{return JSON.stringify(JSON.parse(n),null,2)}catch{return n}}function Gi(n){if(n<=0)return"0";if(n<1e3)return`${Math.round(n)} ms`;if(n<6e4)return`${Math.round(n/100)/10} s`;let r=Math.round(n/1e3),e=Math.floor(r/60),t=r%60;return t===0?`${e} min`:`${e} min ${t} s`}var Xa=1e4,Za=1,ed=90,Ki=[1,2,5,10,20,50,100,200,500,1e3,2e3,5e3,1e4,15e3,3e4,6e4,12e4,3e5,6e5,18e5,36e5],td=1e4,rd=5;function qr(n){let r=n.map(e=>Q(e.at)?.getTime());if(!(n.length===0||r.some(e=>e===void 0)))return r}function Vr(n){return n.length>1&&n.every(r=>r===n[0])}function Yi(n,r,e){let t=Math.min(...n),i=Q(e)?.getTime();if(i===void 0||i>=t)return t;let s=Math.max(...r.map((d,l)=>n[l]+d.durationMs));return t-i>Math.max(td,(s-t)*rd)?t:i}function Ji(n,r){let e=qr(n);if(!e||Vr(e))return;let t=Yi(e,n,r),i=Math.max(...n.map((s,a)=>e[a]+s.durationMs));return{zero:t,totalMs:Math.max(i-t,1)}}function Xi(n){let r=qr(n);return r&&Vr(r)?`All ${n.length} steps ran within the same second.`:void 0}function Zi(n,r){let e=Ji(n,r);if(!e)return;let t=Ki.find(s=>e.totalMs/s<=5)??Ki.at(-1),i=[];for(let s=0;s<=e.totalMs;s+=t){let a=s/e.totalMs*100;a<=ed&&i.push({percent:a,label:Gi(s)})}return{totalMs:e.totalMs,ticks:i,endLabel:Gi(e.totalMs)}}function es(n,r){let e=qr(n),t=Q(r)?.getTime(),i=t!==void 0&&e&&!Vr(e)?Yi(e,n,r):t,s=n.reduce((l,g)=>Math.max(l,g.durationMs),0),a=Ji(n,r),d=l=>a&&a.totalMs<Xa&&l>=1&&l%1e3!==0?`${Math.round(l)} ms`:Ui(l);return n.map((l,g)=>{let u=Q(l.at)?.getTime(),p=l.status==="error"||l.status==="rejected",v=s>0?Math.round(l.durationMs/s*100):0,m=0,b=v;return a&&u!==void 0&&(b=Math.min(100,Math.max(l.durationMs/a.totalMs*100,Za)),m=Math.min((u-a.zero)/a.totalMs*100,100-b)),{seq:l.seq,ordinal:g+1,tool:l.tool,label:Qa(l.tool),outcome:l.status==="error"?"failed":l.status,failed:p,detail:l.errorCode??"",offset:i!==void 0&&u!==void 0?`+${d(Math.max(0,u-i))}`.replace("+< 1 ms","+0 ms"):"",duration:Ui(l.durationMs),barPercent:v,leftPercent:m,widthPercent:b,sizes:`sent ${ji(l.bytes.request)} \xB7 received ${ji(l.bytes.response)}`,args:vt(l.argsSummary),result:vt(l.resultSummary)}})}var ts={ATTRIBUTE:1,CHILD:2,PROPERTY:3,BOOLEAN_ATTRIBUTE:4,EVENT:5,ELEMENT:6},rs=n=>(...r)=>({_$litDirective$:n,values:r}),er=class{constructor(r){}get _$AU(){return this._$AM._$AU}_$AT(r,e,t){this._$Ct=r,this._$AM=e,this._$Ci=t}_$AS(r,e){return this.update(r,e)}update(r,e){return this.render(...e)}};var Wr=class extends er{constructor(e){super(e);this.prev=new Map;if(e.type!==ts.ELEMENT)throw new Error("cspStyle() can only be used in element position (<div ${cspStyle(...)}>).")}render(e){return pe}update(e,[t]){let s=e.element.style,a=new Map;for(let[d,l]of Object.entries(t))l==null||l===""||a.set(d,String(l));for(let d of this.prev.keys())a.has(d)||s.removeProperty(d);for(let[d,l]of a)this.prev.get(d)!==l&&s.setProperty(d,l);return this.prev=a,pe}},de=rs(Wr);var nd=n=>n.slice(-6);function tr(n){let r=n.targetPageId?O(n.targetPageId):"";return{title:n.skill&&r?`${n.skill} on ${r}`:n.skill||`Run ${nd(n.runId)}`,id:n.runId}}var id=new Set(["processed","failed","dead_letter","cancelled"]);function ns(n,r){return n==="in_progress"&&id.has(r)?"unfinished":n}var rr=n=>Math.round(n).toLocaleString("en-US");function is(n){let r=(e,t)=>`${e.toFixed(1).replace(/\.0$/,"")}${t}`;return n<1e3?String(Math.round(n)):n<1e6?r(n/1e3,"k"):r(n/1e6,"M")}function sd(n){return n===0?"$0":n>=1?`$${n.toFixed(2)}`:`$${Number(n.toPrecision(2))}`}var od="cost unavailable";function ss(n){let r=n.costUsd!==void 0?sd(n.costUsd):od,e=n.model?`model ${n.model}`:void 0,t=`${rr(n.inputTokens)} input tokens`,i=`${rr(n.outputTokens)} output tokens`;return{text:[`${is(n.inputTokens)} in`,`${is(n.outputTokens)} out`,r].filter(Boolean).join(" \xB7 "),label:`Cost: ${[t,i,r,e].filter(Boolean).join(", ")}`,title:[`Input ${rr(n.inputTokens)} tokens`,`output ${rr(n.outputTokens)} tokens`,r,e].filter(Boolean).join(" \xB7 ")}}var ad={completed:"\u2713",in_progress:"\u25D0",pending:"\u25CB",blocked:"!",unfinished:"\u25CC"},dd=n=>{switch(Ci(n)){case"check":return Ie();case"sync":return Ge();case"cross":return Qt();default:return Ue()}};function ld(n){return n.disposition==="unconfirmed"?"Unconfirmed tool outcome":n.currentUnavailable?"Recorded outcome; current page or draft unavailable":n.branch?"Current base page unavailable":"Recorded outcome; the page was not named"}var re=class extends A{constructor(){super(...arguments);this.showLocalLogAction=!1;this.tab="details";this.steerText="";this.steerPending=!1;this.transcriptAsked=!1;this.loadingMore=!1;this.controlPending=!1}static{this.styles=[B,Re,ee,F`
       :host {
         padding: 12px 20px 40px;
       }
@@ -4638,7 +5067,7 @@ ${t.target_page_id}`}
       .load-more:hover {
         background: var(--vscode-button-hoverBackground);
       }
-    `]}willUpdate(e){e.has("view")&&(this.loadingMore=!1,this.confirming=void 0,this.releaseControls(),this.transcriptAsked&&this.transcript?.status==="pending"&&this.view&&this.view.status!=="running"&&this.send({type:"load-transcript"})),e.has("steerReply")&&this.steerReply&&(this.steerPending=!1,this.steerReply.sent&&(this.steerText=""))}openTab(e,t=!1){this.tab=e,e==="transcript"&&!this.transcriptAsked&&(this.transcriptAsked=!0,this.transcript={status:"loading"},this.send({type:"load-transcript"})),t&&this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${e}`)?.focus())}onTabKey(e){let t=e.key==="ArrowRight"||e.key==="ArrowLeft"?this.tab==="details"?"transcript":"details":e.key==="Home"?"details":e.key==="End"?"transcript":void 0;t&&(e.preventDefault(),this.openTab(t,!0))}sendSteer(){if(this.steerPending)return;let e=dt(this.steerText);this.steerProblem=e,!e&&(this.steerPending=!0,this.steerReply=void 0,this.send({type:"steer",text:this.steerText}))}heldBySection(e){let t=e.heldBy;if(!t)return c;let i=Rr(t.until);return o`<div data-testid="run-held-by">
+    `]}willUpdate(e){if(e.has("view")){this.loadingMore=!1,this.confirming=void 0,this.releaseControls();let t=this.view?.runId;t&&t!==this.lastRunId&&(this.lastRunId=t,this.transcriptAsked=!1),this.transcriptAsked&&this.transcript?.status==="pending"&&this.view&&this.view.status!=="running"&&this.send({type:"load-transcript"})}e.has("steerReply")&&this.steerReply&&(this.steerPending=!1,this.steerReply.sent&&(this.steerText=""))}retryTranscript(){this.transcriptAsked=!0,this.transcript={status:"loading"},this.send({type:"load-transcript"})}openTab(e,t=!1){this.tab=e,e==="transcript"&&!this.transcriptAsked&&(this.transcriptAsked=!0,this.transcript={status:"loading"},this.send({type:"load-transcript"})),t&&this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${e}`)?.focus())}onTabKey(e){let t=e.key==="ArrowRight"||e.key==="ArrowLeft"?this.tab==="details"?"transcript":"details":e.key==="Home"?"details":e.key==="End"?"transcript":void 0;t&&(e.preventDefault(),this.openTab(t,!0))}sendSteer(){if(this.steerPending)return;let e=ct(this.steerText);this.steerProblem=e,!e&&(this.steerPending=!0,this.steerReply=void 0,this.send({type:"steer",text:this.steerText}))}heldBySection(e){let t=e.heldBy;if(!t)return c;let i=Mr(t.until);return o`<div data-testid="run-held-by">
       Taken by
       ${t.runtime===void 0?"a runtime (an admin sees which)":t.pageId?o`runtime
                 <button
@@ -4664,7 +5093,7 @@ ${t.target_page_id}`}
         aria-describedby="steer-hint${this.steerProblem?" steer-problem":""}"
         aria-invalid=${this.steerProblem?"true":c}
         .value=${this.steerText}
-        @input=${s=>{this.steerText=s.target.value,this.steerProblem&&(this.steerProblem=dt(this.steerText))}}
+        @input=${s=>{this.steerText=s.target.value,this.steerProblem&&(this.steerProblem=ct(this.steerText))}}
         @keydown=${s=>{s.key==="Enter"&&(s.ctrlKey||s.metaKey)&&(s.preventDefault(),this.sendSteer())}}
       ></textarea>
       <div class="steer-row">
@@ -4676,7 +5105,7 @@ ${t.target_page_id}`}
           ${this.steerPending?"Sending\u2026":"Send to the agent"}
         </button>
         <span class="steer-count"
-          >${i.toLocaleString("en-US")} / ${br.toLocaleString("en-US")}
+          >${i.toLocaleString("en-US")} / ${_r.toLocaleString("en-US")}
           bytes</span
         >
         ${this.steerProblem?o`<span class="steer-problem" id="steer-problem" role="alert"
@@ -4691,16 +5120,16 @@ ${t.target_page_id}`}
       <h2>Messages sent to the run</h2>
       ${e.injections.map(t=>o`<div class="injection">
             <div class="injection-meta">
-              #${t.n}${t.requestedBy?o` · from ${t.requestedBy}`:c}${t.at?o` · ${Z(t.at)}`:c}
+              #${t.n}${t.requestedBy?o` · from ${t.requestedBy}`:c}${t.at?o` · ${te(t.at)}`:c}
             </div>
             <pre class="injection-text">${t.text}</pre>
           </div>`)}
-    </section>`:c}disconnectedCallback(){clearTimeout(this.pendingTimer),super.disconnectedCallback()}releaseControls(){clearTimeout(this.pendingTimer),this.controlPending=!1}axis(e){let t=Li(e.calls,e.startedAt);if(!t){let i=Fi(e.calls);return i?o`<p class="trace-same-time">${i}</p>`:c}return o`<div class="trace-axis" aria-hidden="true">
-      ${t.ticks.map((i,s)=>o`<span class="tick ${s===0?"first":""}" ${oe({left:`${i.percent}%`})}
+    </section>`:c}disconnectedCallback(){clearTimeout(this.pendingTimer),super.disconnectedCallback()}releaseControls(){clearTimeout(this.pendingTimer),this.controlPending=!1}axis(e){let t=Zi(e.calls,e.startedAt);if(!t){let i=Xi(e.calls);return i?o`<p class="trace-same-time">${i}</p>`:c}return o`<div class="trace-axis" aria-hidden="true">
+      ${t.ticks.map((i,s)=>o`<span class="tick ${s===0?"first":""}" ${de({left:`${i.percent}%`})}
             >${i.label}</span
           >`)}
       <span class="axis-end">${t.endLabel}</span>
-    </div>`}onControl(e,t){if(!(!t.enabled||this.controlPending)){if(Re(t.action)&&this.confirming!==t.action){this.confirming=t.action;return}this.confirming=void 0,this.controlPending=!0,clearTimeout(this.pendingTimer),this.pendingTimer=setTimeout(()=>this.releaseControls(),5e3),t.action==="fix-skill"&&e.skill?this.send({type:"view-skill",skill:e.skill}):this.send({type:"run-control",action:t.action,runId:e.runId})}}loadMore(e){this.loadingMore||(this.loadingMore=!0,this.requestUpdate(),this.send({type:"load-more-calls",after:e}))}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}controlHint(e){let t=(e.controls??[]).find(i=>!i.enabled&&i.disabledReason)?.disabledReason;return t?o`<p class="control-hint" id="control-hint">${t}</p>`:c}render(){if(this.error)return o`
+    </div>`}onControl(e,t){if(!(!t.enabled||this.controlPending)){if(Ee(t.action)&&this.confirming!==t.action){this.confirming=t.action;return}this.confirming=void 0,this.controlPending=!0,clearTimeout(this.pendingTimer),this.pendingTimer=setTimeout(()=>this.releaseControls(),5e3),t.action==="fix-skill"&&e.skill?this.send({type:"view-skill",skill:e.skill}):this.send({type:"run-control",action:t.action,runId:e.runId})}}loadMore(e){this.loadingMore||(this.loadingMore=!0,this.requestUpdate(),this.send({type:"load-more-calls",after:e}))}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}controlHint(e){let t=(e.controls??[]).find(i=>!i.enabled&&i.disabledReason)?.disabledReason;return t?o`<p class="control-hint" id="control-hint">${t}</p>`:c}render(){if(this.error)return o`
         <div class="status-message error" role="alert">
           ${this.error.message}
           ${this.error.canReconnect?o`<button class="reconnect" @click=${()=>this.send({type:"refresh"})}>
@@ -4709,11 +5138,11 @@ ${t.target_page_id}`}
         </div>
       `;let e=this.view;return e?o`
       <header>
-        <h1>${Oi(e).title}</h1>
+        <h1>${tr(e).title}</h1>
         <span class="chip status-chip ${e.tone}"
-          >${Ca(e.status)}${xe(e.status)}</span
+          >${dd(e.status)}${he(e.status)}</span
         >
-        ${e.usage?(()=>{let t=qi(e.usage);return o`<span
+        ${e.usage?(()=>{let t=ss(e.usage);return o`<span
                   class="chip cost-chip"
                   aria-label=${t.label}
                   title=${t.title}
@@ -4733,14 +5162,14 @@ ${t.target_page_id}`}
                   `)}
               </div>`:c}
         ${this.controlHint(e)}
-        ${this.confirming&&Re(this.confirming)?ce(Re(this.confirming),()=>{let t=(e.controls??[]).find(i=>i.action===this.confirming);t&&this.onControl(e,t)},()=>this.confirming=void 0):c}
+        ${this.confirming&&Ee(this.confirming)?ue(Ee(this.confirming),()=>{let t=(e.controls??[]).find(i=>i.action===this.confirming);t&&this.onControl(e,t)},()=>this.confirming=void 0):c}
       </header>
       ${e.failure?o`<div class="failure-banner" role="alert">
               <strong>${e.status==="dead_letter"?"Gave up:":"Failed:"}</strong>
               ${e.failure}
             </div>`:c}
       <div class="meta">
-        <span>${bi(e)}</span>
+        <span>${Ri(e)}</span>
         ${e.skill?o`<button
                 class="jump view-skill"
                 @click=${()=>this.send({type:"view-skill",skill:e.skill})}
@@ -4820,26 +5249,31 @@ ${t.target_page_id}`}
             </button>`)}
       </div>
       ${this.tab==="transcript"?o`<div role="tabpanel" id="panel-transcript" aria-labelledby="tab-transcript">
-              <escurel-run-transcript .state=${this.transcript}></escurel-run-transcript>
+              <escurel-run-transcript
+                .state=${this.transcript}
+                .runId=${e.runId}
+                .showLocalLogAction=${this.showLocalLogAction}
+                @escurel-transcript-retry=${()=>this.retryTranscript()}
+              ></escurel-run-transcript>
             </div>`:this.detailsPanel(e)}
-    `:o`<div class="status-message" role="status">Loading run…</div>`}outputsSection(e){let t=new Set,i=[...e.calls].reverse().filter(u=>{let h=u.output;return h?!h.draftId||h.disposition==="unconfirmed"?!0:t.has(h.draftId)?!1:(t.add(h.draftId),!0):!1}).reverse(),s=i.filter(u=>u.output?.disposition==="committed").length,a=i.filter(u=>u.output?.disposition==="proposed"&&!u.output.currentUnavailable).length,d=i.filter(u=>u.output?.disposition==="discarded").length,l=i.filter(u=>u.output?.disposition==="unconfirmed").length;return e.status.trim().toLowerCase()==="planned"&&i.length===0?c:o`<section class="outputs" aria-label="Outputs">
+    `:o`<div class="status-message" role="status">Loading run…</div>`}outputsSection(e){let t=new Set,i=[...e.calls].reverse().filter(g=>{let u=g.output;return u?!u.draftId||u.disposition==="unconfirmed"?!0:t.has(u.draftId)?!1:(t.add(u.draftId),!0):!1}).reverse(),s=i.filter(g=>g.output?.disposition==="committed").length,a=i.filter(g=>g.output?.disposition==="proposed"&&!g.output.currentUnavailable).length,d=i.filter(g=>g.output?.disposition==="discarded").length,l=i.filter(g=>g.output?.disposition==="unconfirmed").length;return e.status.trim().toLowerCase()==="planned"&&i.length===0?c:o`<section class="outputs" aria-label="Outputs">
       <h2>Outputs</h2>
       <p>
         ${i.length?o`Recorded: ${s} committed ${s===1?"change":"changes"};
               ${a} ${a===1?"draft":"drafts"} awaiting review; ${d}
               discarded; ${l} unconfirmed`:"No recorded outputs \u2014 outcome unknown"}
       </p>
-      ${i.map(u=>o`<div>
-            ${u.output.disposition} ·
-            ${u.output.draftId||(u.output.branch?u.output.basePageId:u.output.pageId)?o`<button
+      ${i.map(g=>o`<div>
+            ${g.output.disposition} ·
+            ${g.output.draftId||(g.output.branch?g.output.basePageId:g.output.pageId)?o`<button
                     class="link output-link"
-                    @click=${()=>this.send({type:"open-output",seq:u.seq})}
+                    @click=${()=>this.send({type:"open-output",seq:g.seq})}
                   >
-                    ${u.output.draftId?"Review":u.output.branch?"Open current base page":"Open current page"}
-                    ${O((u.output.branch?u.output.basePageId:u.output.pageId)??u.output.draftId)}
-                  </button>`:Pa(u.output)}
-            ${u.output.branch?o`<span>Overlay: ${u.output.pageId} (${u.output.branch})</span>`:c}
-            ${u.output.version?o`<span> @ ${u.output.version}</span>`:c}
+                    ${g.output.draftId?"Review":g.output.branch?"Open current base page":"Open current page"}
+                    ${O((g.output.branch?g.output.basePageId:g.output.pageId)??g.output.draftId)}
+                  </button>`:ld(g.output)}
+            ${g.output.branch?o`<span>Overlay: ${g.output.pageId} (${g.output.branch})</span>`:c}
+            ${g.output.version?o`<span> @ ${g.output.version}</span>`:c}
           </div>`)}
       <p>
         Coverage is partial: missing or expired records mean unknown, never no changes.
@@ -4853,30 +5287,30 @@ ${t.target_page_id}`}
     </section>`}detailsPanel(e){return o`<div role="tabpanel" id="panel-details" aria-labelledby="tab-details">
       ${e.summary?o`<section aria-label="Summary">
               <h2>${e.status==="planned"?"Plan Summary":"Summary"}</h2>
-              <div class="md summary-card">${Q(e.summary)}</div>
+              <div class="md summary-card">${U(e.summary)}</div>
             </section>`:c}
       <section aria-label="Plan">
         <h2>Plan</h2>
         ${e.plan.length?o`<div class="plan-list">
-                ${e.plan.map(t=>{let i=Ni(t.status,e.status);return o`
+                ${e.plan.map(t=>{let i=ns(t.status,e.status);return o`
                     <div class="plan-step ${i}">
-                      <span class="glyph" aria-hidden="true">${Ea[i]}</span
+                      <span class="glyph" aria-hidden="true">${ad[i]}</span
                       ><span class="step-text">${t.step}</span
                       ><span class="step-status"
                         >${i==="unfinished"?"not finished":i.replace("_"," ")}</span
                       >
                     </div>
                   `})}
-              </div>`:o`<p class="muted">${yi(e.status)}</p>`}
-        ${e.planNote?o`<div class="md plan-note">${Q(e.planNote)}</div>`:c}
+              </div>`:o`<p class="muted">${Ei(e.status)}</p>`}
+        ${e.planNote?o`<div class="md plan-note">${U(e.planNote)}</div>`:c}
       </section>
       <section aria-label="What the agent did">
         <h2>What the agent did</h2>
         ${e.calls.length?o`<p class="timeline-note">
-                Each bar shows when a step ran and how long it took. ${Pi(e.calls)}
+                Each bar shows when a step ran and how long it took. ${Qi(e.calls)}
               </p>`:c}
         ${this.axis(e)}
-        ${e.calls.length?Bi(e.calls,e.startedAt).map(t=>o`
+        ${e.calls.length?es(e.calls,e.startedAt).map(t=>o`
                   <details class="tool-call ${t.failed?"failed":""}">
                     <summary>
                       <span class="call-seq" title=${`Gateway record #${t.seq}`}>${t.ordinal}</span>
@@ -4887,7 +5321,7 @@ ${t.target_page_id}`}
                       <span class="call-duration">${t.duration}</span>
                       ${t.offset?o`<span class="call-offset">${t.offset}</span>`:c}
                       <span class="call-bar" aria-hidden="true"
-                        ><span ${oe({left:`${t.leftPercent}%`,width:`${t.widthPercent}%`})}></span
+                        ><span ${de({left:`${t.leftPercent}%`,width:`${t.widthPercent}%`})}></span
                       ></span>
                     </summary>
                     <div class="call-sizes">${t.sizes}</div>
@@ -4914,16 +5348,16 @@ ${t.target_page_id}`}
                     <div class="attempt-line">
                       <strong>#${t.n}</strong
                       ><span
-                        >${Z(t.startedAt)||"\u2014"} →
-                        ${Z(t.endedAt)||"\u2014"}</span
-                      ><span>· ${Vt(t.startedAt,t.endedAt)||"\u2014"}</span
+                        >${te(t.startedAt)||"\u2014"} →
+                        ${te(t.endedAt)||"\u2014"}</span
+                      ><span>· ${Gt(t.startedAt,t.endedAt)||"\u2014"}</span
                       ><span>· ${t.outcome}</span>
                     </div>
                     ${t.error?o`<div class="attempt-error">${t.error}</div>`:c}
                   </div>
-                `):o`<p class="muted">${xi(e.status)}</p>`}
+                `):o`<p class="muted">${Ii(e.status)}</p>`}
       </section>
-    </div>`}};p([k({attribute:!1})],ne.prototype,"view",2),p([k({attribute:!1})],ne.prototype,"error",2),p([k({attribute:!1})],ne.prototype,"transcript",2),p([k({attribute:!1})],ne.prototype,"steerReply",2),p([f()],ne.prototype,"tab",2),p([f()],ne.prototype,"steerText",2),p([f()],ne.prototype,"steerProblem",2),p([f()],ne.prototype,"steerPending",2),p([f()],ne.prototype,"controlPending",2),p([f()],ne.prototype,"confirming",2);customElements.define("escurel-run-detail",ne);var Aa={event:G`<path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" />`,cascade:G`<path d="M3 2.5v4.5a2.5 2.5 0 0 0 2.5 2.5H12" /><path d="m9.5 7 2.5 2.5-2.5 2.5" />`,run:G`<circle cx="8" cy="8" r="6" /><path d="M6.8 5.6v4.8L10.6 8z" />`,changeset:G`<circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 11V6.5A2 2 0 0 0 9.5 4.5H7.5" />`,page:G`<path d="M4 1.5h5l3 3v10H4z" /><path d="M9 1.5v3h3M6 8h4M6 10.5h4" />`};function Vi(n){return G`<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${Aa[n]}</svg>`}function Wi(){return G`<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="5" r="2.6" /><path d="M2.8 14c.6-3 2.7-4.4 5.2-4.4s4.6 1.4 5.2 4.4" /></svg>`}var sh=.4,oh=2.5;function ji(n){return Math.min(2.5,Math.max(.4,n))}function Br(n,r,e){let t=ji(e);if(n.zoom===0)return{x:n.x,y:n.y,zoom:t};let i=t/n.zoom;return{x:r.x-(r.x-n.x)*i,y:r.y-(r.y-n.y)*i,zoom:t}}function Ui(n,r,e=0,t=2.5){if(n.width<=0||n.height<=0||r.width<=0||r.height<=0)return{x:0,y:0,zoom:1};let i=Math.max(1,r.width-e*2),s=Math.max(1,r.height-e*2),a=i/n.width,d=s/n.height,l=Math.min(t,ji(Math.min(a,d))),u=n.width*l,h=n.height*l;return{x:(r.width-u)/2,y:(r.height-h)/2,zoom:l}}function Gi(n,r,e,t=0){let i=r.x*n.zoom+n.x,s=(r.x+r.width)*n.zoom+n.x,a=r.y*n.zoom+n.y,d=(r.y+r.height)*n.zoom+n.y,l=t,u=e.width-t,h=t,g=e.height-t,v=n.x,m=n.y;return i<l?v=n.x+(l-i):s>u&&(v=n.x-(s-u)),a<h?m=n.y+(h-a):d>g&&(m=n.y-(d-g)),{x:v,y:m,zoom:n.zoom}}function Ki(n,r){let e;n.kind==="run"?e="run":n.kind==="changeset"?e="changeset":n.kind==="draft"?e="page":e=n.id===r?"event":"cascade";let t=e==="page"?n.skill:e==="run"&&n.pageId?`on ${O(n.pageId,n.skill)}`:void 0;return{type:e,label:e,icon:e,accent:e,...t?{qualifier:t}:{}}}var Ma=new Set(["promoted","discarded"]);function Qi(n,r,e){if(n==="changeset"&&r==="open")return{reason:"review",text:"Review changes"};if(n==="draft"&&r==="open"&&!e)return{reason:"review",text:"Review changes"};if(n==="run"){if(r==="planned")return{reason:"approve-plan",text:"Approve the plan"};if(r==="failed")return{reason:"failed",text:"Run failed"};if(r==="dead_letter")return{reason:"failed",text:"Run dead-lettered"};if(r==="awaiting_human")return{reason:"ask-human",text:"Waiting for your answer"}}}function Yi(n,r){return r===null?"normal":n==="event"?r==="processed"?"compact":"normal":n==="run"?r==="processed"||r==="cancelled"?"compact":"normal":Ma.has(r)?"compact":"normal"}function gt(n){switch(n){case"processed":return{text:"done",icon:"check"};case"promoted":return{text:"applied",icon:"check"};case"approved":return{text:"approved",icon:"check"};case"inbox":return{text:"waiting",icon:"clock"};case"open":return{text:"open",icon:"clock"};case"planned":return{text:"plan ready",icon:"clock"};case"running":return{text:"running",icon:"sync"};case"failed":return{text:"failed",icon:"cross"};case"dead_letter":return{text:"gave up",icon:"cross"};case"cancelled":return{text:"cancelled",icon:"cross"};case"discarded":return{text:"discarded",icon:"cross"};default:return{text:n.replaceAll("_"," "),icon:"none"}}}function Xi(n){switch(n){case"processed":case"promoted":case"approved":return"ok";case"failed":case"dead_letter":case"cancelled":case"discarded":return"bad";case"inbox":case"open":case"planned":case"running":return"wait";default:return"neutral"}}var Ji=n=>n<.85;function Fa(n){let r=n.lanes.map(t=>t.y).sort((t,i)=>t-i),e=t=>{let i=0;return r.forEach((s,a)=>{t.y+t.height/2>=s&&(i=a)}),i};return n.nodes.filter(t=>!t.hidden).map(t=>({n:t,lane:e(t)})).sort((t,i)=>t.lane-i.lane||t.n.x-i.n.x||t.n.y-i.n.y).map(t=>t.n)}function Zi(n,r){let e=Fa(r);if(e.length===0)return;let t=new Map(n.nodes.map(a=>[a.id,a])),i=e.find(a=>t.get(a.id)?.needsYou);return i?i.id:(e.find(a=>a.id===n.rootEventId)??e[0])?.id}var zr=(n,r,e)=>Math.min(e,Math.max(r,n)),Dr=24;function es(n,r,e){let{width:t,height:i}=n.bounds,s=t>e.width,a=e.height>0&&i>e.height,d=r?n.nodes.find(g=>g.id===r):void 0;if(!d||!s&&!a)return{x:0,y:0,zoom:1};let l=0;if(s){let g=n.nodes.filter(y=>!y.hidden&&y.x<d.x).reduce((y,C)=>y===void 0||C.x>y?C.x:y,void 0),v=d.x-Dr,m=g!==void 0?g-Dr:void 0,b=m!==void 0&&d.x+d.width+Dr-m<=e.width;l=zr(-(b?m:v),e.width-t,0)}let u=d.y+d.height/2,h=a?zr(e.height/2-u,e.height-i,0):0;return{x:l,y:h,zoom:1}}function ts(n,r,e){let t=(i,s,a)=>{let d=i*n.zoom;if(s<=0||d<=s)return;let l=s/d;return{size:l,pos:zr(-a/d,0,1-l)}};return{h:t(r.width,e.width,n.x),v:t(r.height,e.height,n.y)}}function rs(n,r,e){if(e<=0)return 0;let t=new Set(n.nodes.filter(s=>!s.hidden).map(s=>s.x)),i=0;for(let s of t)s*r.zoom+r.x>=e&&(i+=1);return i}var Da=40,ee=class extends E{constructor(){super(...arguments);this.clock=()=>new Date;this.focusedNodeId="";this.selectedNodeId="";this.hoveredNodeId="";this.viewport={x:0,y:0,zoom:1};this.isPanning=!1;this.firstViewApplied=!1;this.areaSize={width:0,height:0};this.panStart={x:0,y:0};this.viewportStart={x:0,y:0}}static{this.styles=[B,A`
+    </div>`}};h([w({attribute:!1})],re.prototype,"view",2),h([w({attribute:!1})],re.prototype,"error",2),h([w({attribute:!1})],re.prototype,"transcript",2),h([w({attribute:!1})],re.prototype,"steerReply",2),h([w({type:Boolean})],re.prototype,"showLocalLogAction",2),h([f()],re.prototype,"tab",2),h([f()],re.prototype,"steerText",2),h([f()],re.prototype,"steerProblem",2),h([f()],re.prototype,"steerPending",2),h([f()],re.prototype,"controlPending",2),h([f()],re.prototype,"confirming",2);customElements.define("escurel-run-detail",re);var cd={event:K`<path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" />`,cascade:K`<path d="M3 2.5v4.5a2.5 2.5 0 0 0 2.5 2.5H12" /><path d="m9.5 7 2.5 2.5-2.5 2.5" />`,run:K`<circle cx="8" cy="8" r="6" /><path d="M6.8 5.6v4.8L10.6 8z" />`,changeset:K`<circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 11V6.5A2 2 0 0 0 9.5 4.5H7.5" />`,page:K`<path d="M4 1.5h5l3 3v10H4z" /><path d="M9 1.5v3h3M6 8h4M6 10.5h4" />`};function os(n){return K`<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${cd[n]}</svg>`}function as(){return K`<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="8" cy="5" r="2.6" /><path d="M2.8 14c.6-3 2.7-4.4 5.2-4.4s4.6 1.4 5.2 4.4" /></svg>`}var zh=.4,Oh=2.5;function ds(n){return Math.min(2.5,Math.max(.4,n))}function jr(n,r,e){let t=ds(e);if(n.zoom===0)return{x:n.x,y:n.y,zoom:t};let i=t/n.zoom;return{x:r.x-(r.x-n.x)*i,y:r.y-(r.y-n.y)*i,zoom:t}}function ls(n,r,e=0,t=2.5){if(n.width<=0||n.height<=0||r.width<=0||r.height<=0)return{x:0,y:0,zoom:1};let i=Math.max(1,r.width-e*2),s=Math.max(1,r.height-e*2),a=i/n.width,d=s/n.height,l=Math.min(t,ds(Math.min(a,d))),g=n.width*l,u=n.height*l;return{x:(r.width-g)/2,y:(r.height-u)/2,zoom:l}}function cs(n,r,e,t=0){let i=r.x*n.zoom+n.x,s=(r.x+r.width)*n.zoom+n.x,a=r.y*n.zoom+n.y,d=(r.y+r.height)*n.zoom+n.y,l=t,g=e.width-t,u=t,p=e.height-t,v=n.x,m=n.y;return i<l?v=n.x+(l-i):s>g&&(v=n.x-(s-g)),a<u?m=n.y+(u-a):d>p&&(m=n.y-(d-p)),{x:v,y:m,zoom:n.zoom}}function ps(n,r){let e;n.kind==="run"?e="run":n.kind==="changeset"?e="changeset":n.kind==="draft"?e="page":e=n.id===r?"event":"cascade";let t=e==="page"?n.skill:e==="run"&&n.pageId?`on ${O(n.pageId,n.skill)}`:void 0;return{type:e,label:e,icon:e,accent:e,...t?{qualifier:t}:{}}}var pd=new Set(["promoted","discarded"]);function us(n,r,e){if(n==="changeset"&&r==="open")return{reason:"review",text:"Review changes"};if(n==="draft"&&r==="open"&&!e)return{reason:"review",text:"Review changes"};if(n==="run"){if(r==="planned")return{reason:"approve-plan",text:"Approve the plan"};if(r==="failed")return{reason:"failed",text:"Run failed"};if(r==="dead_letter")return{reason:"failed",text:"Run dead-lettered"};if(r==="awaiting_human")return{reason:"ask-human",text:"Waiting for your answer"}}}function hs(n,r){return r===null?"normal":n==="event"?r==="processed"?"compact":"normal":n==="run"?r==="processed"||r==="cancelled"?"compact":"normal":pd.has(r)?"compact":"normal"}function bt(n){switch(n){case"processed":return{text:"done",icon:"check"};case"promoted":return{text:"applied",icon:"check"};case"approved":return{text:"approved",icon:"check"};case"inbox":return{text:"waiting",icon:"clock"};case"open":return{text:"open",icon:"clock"};case"planned":return{text:"plan ready",icon:"clock"};case"running":return{text:"running",icon:"sync"};case"failed":return{text:"failed",icon:"cross"};case"dead_letter":return{text:"gave up",icon:"cross"};case"cancelled":return{text:"cancelled",icon:"cross"};case"discarded":return{text:"discarded",icon:"cross"};default:return{text:n.replaceAll("_"," "),icon:"none"}}}function gs(n){switch(n){case"processed":case"promoted":case"approved":return"ok";case"failed":case"dead_letter":case"cancelled":case"discarded":return"bad";case"inbox":case"open":case"planned":case"running":return"wait";default:return"neutral"}}var fs=n=>n<.85;function ud(n){let r=n.lanes.map(t=>t.y).sort((t,i)=>t-i),e=t=>{let i=0;return r.forEach((s,a)=>{t.y+t.height/2>=s&&(i=a)}),i};return n.nodes.filter(t=>!t.hidden).map(t=>({n:t,lane:e(t)})).sort((t,i)=>t.lane-i.lane||t.n.x-i.n.x||t.n.y-i.n.y).map(t=>t.n)}function ms(n,r){let e=ud(r);if(e.length===0)return;let t=new Map(n.nodes.map(a=>[a.id,a])),i=e.find(a=>t.get(a.id)?.needsYou);return i?i.id:(e.find(a=>a.id===n.rootEventId)??e[0])?.id}var Gr=(n,r,e)=>Math.min(e,Math.max(r,n)),Ur=24;function vs(n,r,e){let{width:t,height:i}=n.bounds,s=t>e.width,a=e.height>0&&i>e.height,d=r?n.nodes.find(p=>p.id===r):void 0;if(!d||!s&&!a)return{x:0,y:0,zoom:1};let l=0;if(s){let p=n.nodes.filter(y=>!y.hidden&&y.x<d.x).reduce((y,I)=>y===void 0||I.x>y?I.x:y,void 0),v=d.x-Ur,m=p!==void 0?p-Ur:void 0,b=m!==void 0&&d.x+d.width+Ur-m<=e.width;l=Gr(-(b?m:v),e.width-t,0)}let g=d.y+d.height/2,u=a?Gr(e.height/2-g,e.height-i,0):0;return{x:l,y:u,zoom:1}}function bs(n,r,e){let t=(i,s,a)=>{let d=i*n.zoom;if(s<=0||d<=s)return;let l=s/d;return{size:l,pos:Gr(-a/d,0,1-l)}};return{h:t(r.width,e.width,n.x),v:t(r.height,e.height,n.y)}}function xs(n,r,e){if(e<=0)return 0;let t=new Set(n.nodes.filter(s=>!s.hidden).map(s=>s.x)),i=0;for(let s of t)s*r.zoom+r.x>=e&&(i+=1);return i}var fd=40,ne=class extends A{constructor(){super(...arguments);this.clock=()=>new Date;this.focusedNodeId="";this.selectedNodeId="";this.hoveredNodeId="";this.viewport={x:0,y:0,zoom:1};this.isPanning=!1;this.firstViewApplied=!1;this.areaSize={width:0,height:0};this.panStart={x:0,y:0};this.viewportStart={x:0,y:0}}static{this.styles=[B,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -5631,15 +6065,15 @@ ${t.target_page_id}`}
       .reconnect:hover {
         background: var(--vscode-button-hoverBackground);
       }
-    `]}willUpdate(e){if(e.has("view")&&this.view?.rootEventId!==this.lastRootEventId&&(this.lastRootEventId=this.view?.rootEventId,this.firstViewApplied=!1),this.selectedNodeId&&(e.has("view")||e.has("layout"))&&!this.view?.nodes.some(t=>t.id===this.selectedNodeId)&&(this.selectedNodeId=""),e.has("focus")||e.has("layout")){let t=this.layout?.nodes.filter(s=>!s.hidden)??[];t.some(s=>s.id===this.focusedNodeId)||(this.focusedNodeId=this.focus?.first&&t.some(s=>s.id===this.focus?.first)?this.focus.first:t[0]?.id??"")}}updated(){let e=this.shadowRoot?.querySelector(".canvas-area")??void 0;if(this.observeArea(e),this.firstViewApplied||!this.layout||!this.view||!e||!e.clientWidth)return;this.firstViewApplied=!0;let t=es(this.layout,Zi(this.view,this.layout),{width:e.clientWidth,height:e.clientHeight});queueMicrotask(()=>{this.viewport=t})}observeArea(e){if(e===this.observedArea||(this.resizeObserver?.disconnect(),this.observedArea=e,!e))return;let t=()=>{let i=this.observedArea;i&&(i.clientWidth!==this.areaSize.width||i.clientHeight!==this.areaSize.height)&&(this.areaSize={width:i.clientWidth,height:i.clientHeight})};queueMicrotask(t),typeof ResizeObserver<"u"&&(this.resizeObserver=new ResizeObserver(t),this.resizeObserver.observe(e))}disconnectedCallback(){this.resizeObserver?.disconnect(),this.resizeObserver=void 0,this.observedArea=void 0,super.disconnectedCallback()}selectNode(e){this.selectedNodeId=e,this.focusedNodeId=e,this.panToFocusedNode()}focusNode(e){this.focusedNodeId=e,this.panToFocusedNode(),this.updateComplete.then(()=>{this.shadowRoot?.querySelector(`.card[data-node-id="${e}"]`)?.focus()})}panToFocusedNode(){let e=this.layout?.nodes.find(i=>i.id===this.focusedNodeId),t=this.shadowRoot?.querySelector(".canvas-area");if(e&&t){let i={width:t.clientWidth||800,height:t.clientHeight||600};this.viewport=Gi(this.viewport,e,i,20)}}renderChip(e){let t=gt(e.text),i=t.icon==="check"?Se():t.icon==="cross"?jt():t.icon==="sync"?We():t.icon==="clock"?Ut():c;return o`<span class="chip ${e.tone} state-${Xi(e.text)}" title=${e.text}
+    `]}willUpdate(e){if(e.has("view")&&this.view?.rootEventId!==this.lastRootEventId&&(this.lastRootEventId=this.view?.rootEventId,this.firstViewApplied=!1),this.selectedNodeId&&(e.has("view")||e.has("layout"))&&!this.view?.nodes.some(t=>t.id===this.selectedNodeId)&&(this.selectedNodeId=""),e.has("focus")||e.has("layout")){let t=this.layout?.nodes.filter(s=>!s.hidden)??[];t.some(s=>s.id===this.focusedNodeId)||(this.focusedNodeId=this.focus?.first&&t.some(s=>s.id===this.focus?.first)?this.focus.first:t[0]?.id??"")}}updated(){let e=this.shadowRoot?.querySelector(".canvas-area")??void 0;if(this.observeArea(e),this.firstViewApplied||!this.layout||!this.view||!e||!e.clientWidth)return;this.firstViewApplied=!0;let t=vs(this.layout,ms(this.view,this.layout),{width:e.clientWidth,height:e.clientHeight});queueMicrotask(()=>{this.viewport=t})}observeArea(e){if(e===this.observedArea||(this.resizeObserver?.disconnect(),this.observedArea=e,!e))return;let t=()=>{let i=this.observedArea;i&&(i.clientWidth!==this.areaSize.width||i.clientHeight!==this.areaSize.height)&&(this.areaSize={width:i.clientWidth,height:i.clientHeight})};queueMicrotask(t),typeof ResizeObserver<"u"&&(this.resizeObserver=new ResizeObserver(t),this.resizeObserver.observe(e))}disconnectedCallback(){this.resizeObserver?.disconnect(),this.resizeObserver=void 0,this.observedArea=void 0,super.disconnectedCallback()}selectNode(e){this.selectedNodeId=e,this.focusedNodeId=e,this.panToFocusedNode()}focusNode(e){this.focusedNodeId=e,this.panToFocusedNode(),this.updateComplete.then(()=>{this.shadowRoot?.querySelector(`.card[data-node-id="${e}"]`)?.focus()})}panToFocusedNode(){let e=this.layout?.nodes.find(i=>i.id===this.focusedNodeId),t=this.shadowRoot?.querySelector(".canvas-area");if(e&&t){let i={width:t.clientWidth||800,height:t.clientHeight||600};this.viewport=cs(this.viewport,e,i,20)}}renderChip(e){let t=bt(e.text),i=t.icon==="check"?Ie():t.icon==="cross"?Qt():t.icon==="sync"?Ge():t.icon==="clock"?Yt():c;return o`<span class="chip ${e.tone} state-${gs(e.text)}" title=${e.text}
       >${i}${t.text}</span
-    >`}fit(){if(!this.layout)return;let e=this.shadowRoot?.querySelector(".canvas-area"),t={width:e?.clientWidth||800,height:e?.clientHeight||600},i=Ui(this.layout.bounds,t,20,1);this.viewport={...i,y:Math.min(i.y,Da)}}zoomBy(e){let t=this.shadowRoot?.querySelector(".canvas-area"),i={x:(t?.clientWidth||800)/2,y:(t?.clientHeight||600)/2};this.viewport=Br(this.viewport,i,this.viewport.zoom*e)}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}handlePointerDown(e){let t=e.target;t.closest(".card")||t.closest(".toolbar")||t.closest("button")||(this.isPanning=!0,this.panStart={x:e.clientX,y:e.clientY},this.viewportStart={x:this.viewport.x,y:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId))}handlePointerMove(e){if(!this.isPanning)return;let t=e.clientX-this.panStart.x,i=e.clientY-this.panStart.y;this.viewport={...this.viewport,x:this.viewportStart.x+t,y:this.viewportStart.y+i}}handlePointerUp(e){if(this.isPanning){this.isPanning=!1;try{e.currentTarget.releasePointerCapture(e.pointerId)}catch{}}}handleWheel(e){e.preventDefault();let t=e.currentTarget.getBoundingClientRect(),i={x:e.clientX-t.left,y:e.clientY-t.top},s=e.deltaY<0?1.1:.9;this.viewport=Br(this.viewport,i,this.viewport.zoom*s)}handleCardKeydown(e,t){if(e.target===e.currentTarget)switch(e.key){case"ArrowRight":{let i=this.focus?.steps[t]?.next;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowLeft":{let i=this.focus?.steps[t]?.back;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowUp":{let i=this.focus?.steps[t]?.up;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowDown":{let i=this.focus?.steps[t]?.down;i&&(e.preventDefault(),this.focusNode(i));break}case"Enter":{e.preventDefault(),this.send({type:"open-node",nodeId:t});break}case" ":{e.preventDefault(),this.selectNode(t),this.send({type:"select-node",nodeId:t});break}case"Escape":{e.preventDefault(),this.shadowRoot?.querySelector(".toolbar button")?.focus();break}case"+":case"=":{e.preventDefault(),this.zoomBy(1.25);break}case"-":case"_":{e.preventDefault(),this.zoomBy(.8);break}case"0":{e.preventDefault(),this.fit();break}}}treeLevel(e){let t=new Map(this.view?.nodes.map(a=>[a.id,a.parent])),i=1,s=new Set;for(let a=t.get(e);a&&!s.has(a);a=t.get(a))s.add(a),i+=1;return i}renderChangesetDetails(e){let t=e.changeset;if(!t||e.emphasis!=="needs-you")return c;let i=Wt(t.at,this.clock()),s=[t.author,i].filter(Boolean).join(" \xB7 "),a=t.drafts.slice(0,4),d=t.drafts.length-a.length;return o`
+    >`}fit(){if(!this.layout)return;let e=this.shadowRoot?.querySelector(".canvas-area"),t={width:e?.clientWidth||800,height:e?.clientHeight||600},i=ls(this.layout.bounds,t,20,1);this.viewport={...i,y:Math.min(i.y,fd)}}zoomBy(e){let t=this.shadowRoot?.querySelector(".canvas-area"),i={x:(t?.clientWidth||800)/2,y:(t?.clientHeight||600)/2};this.viewport=jr(this.viewport,i,this.viewport.zoom*e)}send(e){this.dispatchEvent(new CustomEvent("escurel-message",{detail:e,bubbles:!0,composed:!0}))}handlePointerDown(e){let t=e.target;t.closest(".card")||t.closest(".toolbar")||t.closest("button")||(this.isPanning=!0,this.panStart={x:e.clientX,y:e.clientY},this.viewportStart={x:this.viewport.x,y:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId))}handlePointerMove(e){if(!this.isPanning)return;let t=e.clientX-this.panStart.x,i=e.clientY-this.panStart.y;this.viewport={...this.viewport,x:this.viewportStart.x+t,y:this.viewportStart.y+i}}handlePointerUp(e){if(this.isPanning){this.isPanning=!1;try{e.currentTarget.releasePointerCapture(e.pointerId)}catch{}}}handleWheel(e){e.preventDefault();let t=e.currentTarget.getBoundingClientRect(),i={x:e.clientX-t.left,y:e.clientY-t.top},s=e.deltaY<0?1.1:.9;this.viewport=jr(this.viewport,i,this.viewport.zoom*s)}handleCardKeydown(e,t){if(e.target===e.currentTarget)switch(e.key){case"ArrowRight":{let i=this.focus?.steps[t]?.next;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowLeft":{let i=this.focus?.steps[t]?.back;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowUp":{let i=this.focus?.steps[t]?.up;i&&(e.preventDefault(),this.focusNode(i));break}case"ArrowDown":{let i=this.focus?.steps[t]?.down;i&&(e.preventDefault(),this.focusNode(i));break}case"Enter":{e.preventDefault(),this.send({type:"open-node",nodeId:t});break}case" ":{e.preventDefault(),this.selectNode(t),this.send({type:"select-node",nodeId:t});break}case"Escape":{e.preventDefault(),this.shadowRoot?.querySelector(".toolbar button")?.focus();break}case"+":case"=":{e.preventDefault(),this.zoomBy(1.25);break}case"-":case"_":{e.preventDefault(),this.zoomBy(.8);break}case"0":{e.preventDefault(),this.fit();break}}}treeLevel(e){let t=new Map(this.view?.nodes.map(a=>[a.id,a.parent])),i=1,s=new Set;for(let a=t.get(e);a&&!s.has(a);a=t.get(a))s.add(a),i+=1;return i}renderChangesetDetails(e){let t=e.changeset;if(!t||e.emphasis!=="needs-you")return c;let i=Kt(t.at,this.clock()),s=[t.author,i].filter(Boolean).join(" \xB7 "),a=t.drafts.slice(0,4),d=t.drafts.length-a.length;return o`
       ${s?o`<div class="changeset-author" title="${t.at??""}">${s}</div>`:c}
       <div class="draft-list">
         ${a.map(l=>o`<button
               class="draft-entry"
               title="Open ${l.title}"
-              @click=${u=>{u.stopPropagation(),this.send({type:"open-node",nodeId:l.id})}}
+              @click=${g=>{g.stopPropagation(),this.send({type:"open-node",nodeId:l.id})}}
             >
               ${l.title}
             </button>`)}
@@ -5651,20 +6085,20 @@ ${t.target_page_id}`}
                 +${d} more
               </button>`:c}
       </div>
-    `}renderScrollbars(){if(!this.layout)return c;let e=ts(this.viewport,this.layout.bounds,this.areaSize),t=(s,a)=>{let d=s==="h"?{left:`${a.pos*100}%`,width:`${a.size*100}%`}:{top:`${a.pos*100}%`,height:`${a.size*100}%`};return o`<div
+    `}renderScrollbars(){if(!this.layout)return c;let e=bs(this.viewport,this.layout.bounds,this.areaSize),t=(s,a)=>{let d=s==="h"?{left:`${a.pos*100}%`,width:`${a.size*100}%`}:{top:`${a.pos*100}%`,height:`${a.size*100}%`};return o`<div
         class="scroll-track ${s}"
         aria-hidden="true"
         @pointerdown=${l=>l.stopPropagation()}
       >
         <div
           class="scroll-thumb ${s}"
-          ${oe(d)}
+          ${de(d)}
           @pointerdown=${l=>this.startThumbDrag(l,s)}
           @pointermove=${l=>this.moveThumbDrag(l)}
           @pointerup=${()=>this.thumbDrag=void 0}
           @pointercancel=${()=>this.thumbDrag=void 0}
         ></div>
-      </div>`},i=rs(this.layout,this.viewport,this.areaSize.width);return o`${e.h?t("h",e.h):c}${e.v?t("v",e.v):c}${i>0?o`<div class="edge-fade" aria-hidden="true"></div>
+      </div>`},i=xs(this.layout,this.viewport,this.areaSize.width);return o`${e.h?t("h",e.h):c}${e.v?t("v",e.v):c}${i>0?o`<div class="edge-fade" aria-hidden="true"></div>
             <button
               class="edge-more"
               title="Show the rest of the thread"
@@ -5672,19 +6106,19 @@ ${t.target_page_id}`}
               @click=${()=>this.panRight()}
             >
               ${i} more ${i===1?"stage":"stages"} →
-            </button>`:c}`}panRight(){if(!this.layout)return;let e=this.areaSize.width||800,t=e-this.layout.bounds.width*this.viewport.zoom;this.viewport={...this.viewport,x:Math.max(t,this.viewport.x-Math.round(e*.8))}}startThumbDrag(e,t){e.stopPropagation(),this.thumbDrag={axis:t,start:t==="h"?e.clientX:e.clientY,origin:t==="h"?this.viewport.x:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId)}moveThumbDrag(e){let t=this.thumbDrag;if(!t||!this.layout)return;let i=t.axis==="h"?this.areaSize.width:this.areaSize.height,s=(t.axis==="h"?this.layout.bounds.width:this.layout.bounds.height)*this.viewport.zoom;if(i<=0)return;let a=((t.axis==="h"?e.clientX:e.clientY)-t.start)*(s/i),d=Math.min(0,i-s),l=Math.max(d,Math.min(0,t.origin-a));this.viewport=t.axis==="h"?{...this.viewport,x:l}:{...this.viewport,y:l}}renderCard(e,t,i){let s=e.id===this.focusedNodeId,a=e.id===this.selectedNodeId,d=Ki(e,this.view?.rootEventId??""),l=e.emphasis==="compact",u=e.needsYou,h=[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,u?`needs you: ${u.text}`:void 0].filter(Boolean).join(", "),g=l||i?[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,u?.text,...e.meta].filter(Boolean).join(`
-`):c,v=e.subtitle&&e.subtitle!==d.label?e.subtitle:void 0,m=e.children.some(b=>this.layout?.nodes.find(C=>C.id===b)?.hidden===!0);return o`
+            </button>`:c}`}panRight(){if(!this.layout)return;let e=this.areaSize.width||800,t=e-this.layout.bounds.width*this.viewport.zoom;this.viewport={...this.viewport,x:Math.max(t,this.viewport.x-Math.round(e*.8))}}startThumbDrag(e,t){e.stopPropagation(),this.thumbDrag={axis:t,start:t==="h"?e.clientX:e.clientY,origin:t==="h"?this.viewport.x:this.viewport.y},e.currentTarget.setPointerCapture(e.pointerId)}moveThumbDrag(e){let t=this.thumbDrag;if(!t||!this.layout)return;let i=t.axis==="h"?this.areaSize.width:this.areaSize.height,s=(t.axis==="h"?this.layout.bounds.width:this.layout.bounds.height)*this.viewport.zoom;if(i<=0)return;let a=((t.axis==="h"?e.clientX:e.clientY)-t.start)*(s/i),d=Math.min(0,i-s),l=Math.max(d,Math.min(0,t.origin-a));this.viewport=t.axis==="h"?{...this.viewport,x:l}:{...this.viewport,y:l}}renderCard(e,t,i){let s=e.id===this.focusedNodeId,a=e.id===this.selectedNodeId,d=ps(e,this.view?.rootEventId??""),l=e.emphasis==="compact",g=e.needsYou,u=[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,g?`needs you: ${g.text}`:void 0].filter(Boolean).join(", "),p=l||i?[`${d.label}: ${e.title}${d.qualifier?` (${d.qualifier})`:""}`,e.subtitle,e.state,g?.text,...e.meta].filter(Boolean).join(`
+`):c,v=e.subtitle&&e.subtitle!==d.label?e.subtitle:void 0,m=e.children.some(b=>this.layout?.nodes.find(I=>I.id===b)?.hidden===!0);return o`
       <div
-        class="card type-${d.type} ${l?"compact":""} ${u?"needs-you":""} ${a?"selected":""}"
+        class="card type-${d.type} ${l?"compact":""} ${g?"needs-you":""} ${a?"selected":""}"
         data-node-id="${e.id}"
         role="treeitem"
         aria-level="${this.treeLevel(e.id)}"
         aria-selected="${a?"true":"false"}"
-        aria-label="${h}"
-        title=${g}
+        aria-label="${u}"
+        title=${p}
         aria-expanded="${e.collapsible?m?"false":"true":c}"
         tabindex="${s?"0":"-1"}"
-        ${oe({left:`${t.x}px`,top:`${t.y}px`,width:`${t.width}px`,height:`${t.height}px`})}
+        ${de({left:`${t.x}px`,top:`${t.y}px`,width:`${t.width}px`,height:`${t.height}px`})}
         @click=${()=>{this.selectNode(e.id),this.send({type:"select-node",nodeId:e.id})}}
         @dblclick=${()=>this.send({type:"open-node",nodeId:e.id})}
         @pointerenter=${()=>this.hoveredNodeId=e.id}
@@ -5692,7 +6126,7 @@ ${t.target_page_id}`}
         @keydown=${b=>this.handleCardKeydown(b,e.id)}
       >
         <div class="card-header">
-          <span class="type-icon">${Vi(d.type)}</span>
+          <span class="type-icon">${os(d.type)}</span>
           <span class="card-title" title="${e.title}">${e.title}</span>
           ${e.collapsible?o`<button
                   class="collapse-toggle"
@@ -5715,11 +6149,11 @@ ${t.target_page_id}`}
                         >`:c}
                   ${v?o`<span class="card-subtitle" title="${v}">${v}</span>`:c}
                 </div>
-                ${u?o`<div class="needs-row">
+                ${g?o`<div class="needs-row">
                         <span class="needs-badge"
-                          >${Wi()}<span class="needs-text">Needs you</span></span
+                          >${as()}<span class="needs-text">Needs you</span></span
                         >
-                        <span class="needs-reason" title="${u.text}">${u.text}</span>
+                        <span class="needs-reason" title="${g.text}">${g.text}</span>
                       </div>`:c}
                 ${this.renderChangesetDetails(e)}
                 ${e.meta.length&&!e.changeset?.drafts.length?o`<div class="meta-lines">
@@ -5727,14 +6161,14 @@ ${t.target_page_id}`}
                       </div>`:c}`}
         ${l?c:o`<div class="card-footer">
                 ${e.chips.map(b=>this.renderChip(b))}
-                ${u?.reason==="approve-plan"?o`<div class="gate-actions">
+                ${g?.reason==="approve-plan"?o`<div class="gate-actions">
                         <button
                           class="approve-btn"
                           @click=${b=>{b.stopPropagation(),this.send({type:"run-control",action:"approve",runId:e.id})}}
                         >
                           Approve plan
                         </button>
-                      </div>`:u?.reason==="failed"?o`<div class="gate-actions">
+                      </div>`:g?.reason==="failed"?o`<div class="gate-actions">
                           <button
                             class="retry-btn"
                             @click=${b=>{b.stopPropagation(),this.send({type:"run-control",action:"retry",runId:e.id})}}
@@ -5774,7 +6208,7 @@ ${t.target_page_id}`}
                   Reconnect
                 </button>`:o`<span class="muted">Close this panel and open the thread again.</span>`}
         </div>
-      `;if(!this.view||!this.layout||!this.focus)return o`<div class="status-message" role="status">Loading thread…</div>`;if(this.view.nodes.length===0)return o`<div class="status-message empty" role="status">No events in this thread.</div>`;let e=Ji(this.viewport.zoom),t=new Map(this.view.nodes.map(s=>[s.id,s])),i=this.layout.nodes.filter(s=>!s.hidden);return o`
+      `;if(!this.view||!this.layout||!this.focus)return o`<div class="status-message" role="status">Loading thread…</div>`;if(this.view.nodes.length===0)return o`<div class="status-message empty" role="status">No events in this thread.</div>`;let e=fs(this.viewport.zoom),t=new Map(this.view.nodes.map(s=>[s.id,s])),i=this.layout.nodes.filter(s=>!s.hidden);return o`
       <div class="toolbar" role="group" aria-label="Thread canvas controls">
         <button aria-label="Zoom out" @click=${()=>this.zoomBy(.8)}>−</button>
         <span class="zoom-level" aria-live="polite">${Math.round(this.viewport.zoom*100)}%</span>
@@ -5795,7 +6229,7 @@ ${t.target_page_id}`}
       <div class="main-split">
         <div
           class="canvas-area ${this.isPanning?"panning":""} ${e?"low-zoom":""}"
-          ${oe({"--zoom":String(this.viewport.zoom)})}
+          ${de({"--zoom":String(this.viewport.zoom)})}
           role="tree"
           aria-label="Thread execution tree"
           @pointerdown=${this.handlePointerDown}
@@ -5807,14 +6241,14 @@ ${t.target_page_id}`}
           <div class="header-pinned-strip">
             <div
               class="header-transformed-track"
-              ${oe({transform:`translateX(${this.viewport.x}px)`})}
+              ${de({transform:`translateX(${this.viewport.x}px)`})}
             >
               ${this.layout.columnHeaders.map(s=>o`<div
                     class="column-header"
                     role="heading"
                     aria-level="2"
                     aria-label=${s.label}
-                    ${oe({left:`${s.x*this.viewport.zoom}px`})}
+                    ${de({left:`${s.x*this.viewport.zoom}px`})}
                   >
                     ${e?s.label.split("\xB7")[0].trim():s.label}
                   </div>`)}
@@ -5823,7 +6257,7 @@ ${t.target_page_id}`}
 
           <div
             class="transformed-viewport"
-            ${oe({transform:`translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom})`})}
+            ${de({transform:`translate(${this.viewport.x}px, ${this.viewport.y}px) scale(${this.viewport.zoom})`})}
           >
             <svg
               class="wires-layer"
@@ -5855,7 +6289,7 @@ ${t.target_page_id}`}
                   <path class="wire-head emphasised" d="M0 1 L10 5 L0 9 z" />
                 </marker>
               </defs>
-              ${this.layout.wires.map(s=>{let a=s.from===this.selectedNodeId||s.to===this.selectedNodeId||s.from===this.hoveredNodeId||s.to===this.hoveredNodeId;return G`<path
+              ${this.layout.wires.map(s=>{let a=s.from===this.selectedNodeId||s.to===this.selectedNodeId||s.from===this.hoveredNodeId||s.to===this.hoveredNodeId;return K`<path
                   d="${s.path}"
                   class="wire ${s.style} ${a?"emphasised":""}"
                   marker-end="url(#${a?"wire-head-emphasised":"wire-head"})"
@@ -5866,12 +6300,12 @@ ${t.target_page_id}`}
                   <div
                     class="lane-divider"
                     aria-hidden="true"
-                    ${oe({top:`${s.y-6}px`,width:`${this.layout.bounds.width}px`})}
+                    ${de({top:`${s.y-6}px`,width:`${this.layout.bounds.width}px`})}
                   ></div>
                   <div
                     class="lane-caption"
                     aria-hidden="true"
-                    ${oe({top:`${s.y-24}px`,left:`${32}px`})}
+                    ${de({top:`${s.y-24}px`,left:`${32}px`})}
                   >
                     follow-up${s.title?o` · ${s.title}`:c}
                   </div>
@@ -5881,7 +6315,7 @@ ${t.target_page_id}`}
           ${this.renderScrollbars()}
         </div>
       </div>
-    `}};p([k({attribute:!1})],ee.prototype,"view",2),p([k({attribute:!1})],ee.prototype,"layout",2),p([k({attribute:!1})],ee.prototype,"focus",2),p([k({attribute:!1})],ee.prototype,"error",2),p([k({attribute:!1})],ee.prototype,"clock",2),p([f()],ee.prototype,"focusedNodeId",2),p([f()],ee.prototype,"selectedNodeId",2),p([f()],ee.prototype,"hoveredNodeId",2),p([f()],ee.prototype,"viewport",2),p([f()],ee.prototype,"isPanning",2),p([f()],ee.prototype,"areaSize",2);customElements.get("escurel-thread-canvas")||customElements.define("escurel-thread-canvas",ee);var Or=class extends E{constructor(){super(...arguments);this.onWikilink=e=>{e.stopPropagation(),this.emit({type:"open-wikilink",wikilink:e.detail})}}static{this.properties={state:{attribute:!1}}}static{this.styles=[B,se,A`
+    `}};h([w({attribute:!1})],ne.prototype,"view",2),h([w({attribute:!1})],ne.prototype,"layout",2),h([w({attribute:!1})],ne.prototype,"focus",2),h([w({attribute:!1})],ne.prototype,"error",2),h([w({attribute:!1})],ne.prototype,"clock",2),h([f()],ne.prototype,"focusedNodeId",2),h([f()],ne.prototype,"selectedNodeId",2),h([f()],ne.prototype,"hoveredNodeId",2),h([f()],ne.prototype,"viewport",2),h([f()],ne.prototype,"isPanning",2),h([f()],ne.prototype,"areaSize",2);customElements.get("escurel-thread-canvas")||customElements.define("escurel-thread-canvas",ne);var Kr=class extends A{constructor(){super(...arguments);this.onWikilink=e=>{e.stopPropagation(),this.emit({type:"open-wikilink",wikilink:e.detail})}}static{this.properties={state:{attribute:!1}}}static{this.styles=[B,ee,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -6021,7 +6455,7 @@ ${t.target_page_id}`}
           <div class="who">
             Escurel${t?o` · <span class="state-word">${t}</span>`:c}
           </div>
-          <div class="text md">${Q(e.text)}</div>
+          <div class="text md">${U(e.text)}</div>
           ${e.runId||e.drafts.length?this.rowActions(e):c}
         </div>`}case"pending":return o`<div class="pending" role="status" aria-busy="true">${e.text}</div>`;case"notice":return o`<div class="notice" role="status">${e.text}</div>`}}rowActions(e){return o`<div class="row-actions">
       ${e.drafts.map((t,i)=>o`<button
@@ -6086,7 +6520,7 @@ ${t.target_page_id}`}
         ></textarea>
         <button type="submit" class="send" ?disabled=${!e.canSend}>Send</button>
       </form>
-    `:o`<div class="status" role="status">Loading…</div>`}};customElements.define("escurel-chat",Or);var Nr=50;function za(n){let r=/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(n);if(!r)return{entries:[],body:n};let e=r[1]??"",t=r[2]??"",i=[];for(let s of e.split(/\r?\n/)){let a=s.trim();if(!a||a.startsWith("#"))continue;let d=a.indexOf(":");d<=0||i.push({key:a.slice(0,d).trim(),value:a.slice(d+1).trim().replace(/^["']|["']$/g,"")})}return{entries:i,body:t}}function Oa(n){let r=new Set,e=[],t=i=>{for(let s of i)if(s.t==="wikilink")r.add(`[[${s.target}]]`);else if(s.t==="link"){let a=s.c.map(d=>"v"in d?d.v:"").join("");Dt(a,s.href)&&e.push(`Link label "${a}" differs from destination host ${pt(s.href)}`)}else"c"in s&&Array.isArray(s.c)&&t(s.c)};for(let i of Ot(n))if("c"in i&&Array.isArray(i.c))if(i.t==="quote")for(let s of i.c)"c"in s&&Array.isArray(s.c)&&t(s.c);else t(i.c);else if(i.t==="ul"||i.t==="ol")for(let s of i.items)t(s);else i.t==="table"&&(i.head.forEach(t),i.rows.forEach(s=>s.forEach(t)));return{wikilinks:[...r],linkWarnings:e}}function Na(n){return Number.isFinite(n)?new Date(n).toISOString().replace(".000Z","Z"):"unknown"}function Ha(){let n=Date.now();return{since:new Date(n-30*864e5).toISOString(),until:new Date(n).toISOString()}}var z=class extends E{constructor(){super(...arguments);this.activeTab="markdown";this.markdownSource="";this.initialQueryRef="";this.loading=!1;this.resolvedLinks={};this.tools=[];this.toolProfile="all";this.agents=[];this.runtimes=[];this.credentials=[];this.endpoints=[];this.endpointProbes=[];this.bindingProbes=[];this.packs=[];this.queryRef="";this.queryParamsText="{}";this.probingEndpoints=!1;this.probingBindings=!1;this.runningQuery=!1;this.webhookConfigured=!1;this.webhookDeliveries=[];this.loadedTabs=new Set}static{this.styles=[B,se,A`
+    `:o`<div class="status" role="status">Loading…</div>`}};customElements.define("escurel-chat",Kr);var Qr=50;function md(n){let r=/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(n);if(!r)return{entries:[],body:n};let e=r[1]??"",t=r[2]??"",i=[];for(let s of e.split(/\r?\n/)){let a=s.trim();if(!a||a.startsWith("#"))continue;let d=a.indexOf(":");d<=0||i.push({key:a.slice(0,d).trim(),value:a.slice(d+1).trim().replace(/^["']|["']$/g,"")})}return{entries:i,body:t}}function vd(n){let r=new Set,e=[],t=i=>{for(let s of i)if(s.t==="wikilink")r.add(`[[${s.target}]]`);else if(s.t==="link"){let a=s.c.map(d=>"v"in d?d.v:"").join("");Ht(a,s.href)&&e.push(`Link label "${a}" differs from destination host ${ht(s.href)}`)}else"c"in s&&Array.isArray(s.c)&&t(s.c)};for(let i of Vt(n))if("c"in i&&Array.isArray(i.c))if(i.t==="quote")for(let s of i.c)"c"in s&&Array.isArray(s.c)&&t(s.c);else t(i.c);else if(i.t==="ul"||i.t==="ol")for(let s of i.items)t(s);else i.t==="table"&&(i.head.forEach(t),i.rows.forEach(s=>s.forEach(t)));return{wikilinks:[...r],linkWarnings:e}}function bd(n){return Number.isFinite(n)?new Date(n).toISOString().replace(".000Z","Z"):"unknown"}function xd(){let n=Date.now();return{since:new Date(n-30*864e5).toISOString(),until:new Date(n).toISOString()}}var z=class extends A{constructor(){super(...arguments);this.activeTab="markdown";this.markdownSource="";this.initialQueryRef="";this.loading=!1;this.resolvedLinks={};this.tools=[];this.toolProfile="all";this.agents=[];this.runtimes=[];this.credentials=[];this.endpoints=[];this.endpointProbes=[];this.bindingProbes=[];this.packs=[];this.queryRef="";this.queryParamsText="{}";this.probingEndpoints=!1;this.probingBindings=!1;this.runningQuery=!1;this.webhookConfigured=!1;this.webhookDeliveries=[];this.loadedTabs=new Set}static{this.styles=[B,ee,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -6470,7 +6904,7 @@ ${t.target_page_id}`}
         margin: 0;
         word-break: break-word;
       }
-    `]}willUpdate(e){e.has("defaultToolProfile")&&(this.toolProfile=this.defaultToolProfile??"all"),e.has("initialQueryRef")&&this.initialQueryRef&&this.queryRef!==this.initialQueryRef&&(this.queryRef=this.initialQueryRef),e.has("transport")&&this.transport&&(this.toolProfile=this.defaultToolProfile??"all")}updated(e){e.has("transport")&&this.transport?(this.loadedTabs.clear(),queueMicrotask(()=>void this.bootstrap())):e.has("activeTab")&&this.transport&&queueMicrotask(()=>void this.loadTab(this.activeTab))}async bootstrap(){if(this.transport){this.loading=!0,this.error=void 0;try{this.caps=await Ln(this.transport),await this.loadTab(this.activeTab)}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.loading=!1}}}async loadTab(e,t=!1){if(this.transport&&!(!t&&this.loadedTabs.has(e))){this.error=void 0;try{if(e==="tools")this.tools=this.transport.listToolDescriptors?await this.transport.listToolDescriptors():(await this.transport.listTools()).map(i=>({name:i})),this.loadedTabs.add(e);else if(e==="agents"&&this.caps?.hasAgents){if(this.agents=this.transport.listAgents?await this.transport.listAgents():[],this.caps.isAdmin&&this.transport.usageReport)try{this.agentUsage=await this.transport.usageReport({group_by:["agent"],...Ha()}),this.agentUsageNotice=void 0}catch(i){this.agentUsage=void 0,this.agentUsageNotice=i instanceof Error?i.message:"Run metrics require admin access."}else this.agentUsage=void 0,this.agentUsageNotice="30d run and cost metrics require an admin sign-in.";this.loadedTabs.add(e)}else if(e==="runtimes"&&this.caps?.hasRuntimes){let i=this.transport.listRuntimes?await this.transport.listRuntimes():{runtimes:[]};this.runtimes=i.runtimes??[],this.loadedTabs.add(e)}else if(e==="backends"&&this.caps?.hasBackends){let[i,s,a]=await Promise.all([this.transport.listCredentials?.().catch(()=>({credentials:[]})),this.transport.listEndpoints?.().catch(()=>({endpoints:[]})),this.transport.listPacks?.().catch(()=>({packs:[]}))]);this.credentials=i?.credentials??[],this.endpoints=s?.endpoints??[],this.packs=a?.packs??[],this.loadedTabs.add(e)}else if(e==="webhooks"&&this.caps?.hasWebhooks){let i=await this.transport.listWebhookDeliveries?.(100);this.webhookConfigured=!!i?.configured,this.webhookDeliveries=i?.deliveries??[],this.loadedTabs.add(e)}}catch(i){this.error=i instanceof Error?i.message:String(i)}}}selectTab(e){this.activeTab=e}async validateWikilinks(e){if(!this.transport||!e.length)return;let t={...this.resolvedLinks};await Promise.all(e.map(async i=>{try{let s=await this.transport.resolve(i);t[i]=s.exists?"valid":"missing"}catch{t[i]="unchecked"}})),this.resolvedLinks=t}async runEndpointProbe(){if(this.transport?.validateEndpoints){this.probingEndpoints=!0;try{let e=await this.transport.validateEndpoints();this.endpointProbes=e.endpoints??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.probingEndpoints=!1}}}async runBindingProbe(){if(this.transport?.validateBindings){this.probingBindings=!0;try{let e=await this.transport.validateBindings();this.bindingProbes=e.bindings??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.probingBindings=!1}}}async runQueryInstance(){if(this.transport?.queryInstance){this.runningQuery=!0,this.queryError=void 0;try{let e=this.queryParamsText.trim()?JSON.parse(this.queryParamsText):{};if(!e||typeof e!="object"||Array.isArray(e))throw new Error("Parameters must be a JSON object.");let t={};for(let[i,s]of Object.entries(e))typeof s=="string"||typeof s=="number"||typeof s=="boolean"?t[i]=s:t[i]=JSON.stringify(s);this.queryResult=await this.transport.queryInstance({ref:this.queryRef.trim(),params:t})}catch(e){this.queryError=e instanceof Error?e.message:String(e)}finally{this.runningQuery=!1}}}visibleTabs(){let e=[{id:"markdown",label:"Markdown"},{id:"tools",label:"Tools"}];return this.caps?.hasAgents&&e.push({id:"agents",label:"Agents"}),this.caps?.hasRuntimes&&e.push({id:"runtimes",label:"Runtimes"}),this.caps?.hasBackends&&e.push({id:"backends",label:"Backends & Packs"}),this.caps?.hasWebhooks&&e.push({id:"webhooks",label:"Webhooks & Shadow"}),e}renderMarkdownTab(){let{entries:e,body:t}=za(this.markdownSource),{wikilinks:i,linkWarnings:s}=Oa(t);return o`
+    `]}willUpdate(e){e.has("defaultToolProfile")&&(this.toolProfile=this.defaultToolProfile??"all"),e.has("initialQueryRef")&&this.initialQueryRef&&this.queryRef!==this.initialQueryRef&&(this.queryRef=this.initialQueryRef),e.has("transport")&&this.transport&&(this.toolProfile=this.defaultToolProfile??"all")}updated(e){e.has("transport")&&this.transport?(this.loadedTabs.clear(),queueMicrotask(()=>void this.bootstrap())):e.has("activeTab")&&this.transport&&queueMicrotask(()=>void this.loadTab(this.activeTab))}async bootstrap(){if(this.transport){this.loading=!0,this.error=void 0;try{this.caps=await Wn(this.transport),await this.loadTab(this.activeTab)}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.loading=!1}}}async loadTab(e,t=!1){if(this.transport&&!(!t&&this.loadedTabs.has(e))){this.error=void 0;try{if(e==="tools")this.tools=this.transport.listToolDescriptors?await this.transport.listToolDescriptors():(await this.transport.listTools()).map(i=>({name:i})),this.loadedTabs.add(e);else if(e==="agents"&&this.caps?.hasAgents){if(this.agents=this.transport.listAgents?await this.transport.listAgents():[],this.caps.isAdmin&&this.transport.usageReport)try{this.agentUsage=await this.transport.usageReport({group_by:["agent"],...xd()}),this.agentUsageNotice=void 0}catch(i){this.agentUsage=void 0,this.agentUsageNotice=i instanceof Error?i.message:"Run metrics require admin access."}else this.agentUsage=void 0,this.agentUsageNotice="30d run and cost metrics require an admin sign-in.";this.loadedTabs.add(e)}else if(e==="runtimes"&&this.caps?.hasRuntimes){let i=this.transport.listRuntimes?await this.transport.listRuntimes():{runtimes:[]};this.runtimes=i.runtimes??[],this.loadedTabs.add(e)}else if(e==="backends"&&this.caps?.hasBackends){let[i,s,a]=await Promise.all([this.transport.listCredentials?.().catch(()=>({credentials:[]})),this.transport.listEndpoints?.().catch(()=>({endpoints:[]})),this.transport.listPacks?.().catch(()=>({packs:[]}))]);this.credentials=i?.credentials??[],this.endpoints=s?.endpoints??[],this.packs=a?.packs??[],this.loadedTabs.add(e)}else if(e==="webhooks"&&this.caps?.hasWebhooks){let i=await this.transport.listWebhookDeliveries?.(100);this.webhookConfigured=!!i?.configured,this.webhookDeliveries=i?.deliveries??[],this.loadedTabs.add(e)}}catch(i){this.error=i instanceof Error?i.message:String(i)}}}selectTab(e){this.activeTab=e}async validateWikilinks(e){if(!this.transport||!e.length)return;let t={...this.resolvedLinks};await Promise.all(e.map(async i=>{try{let s=await this.transport.resolve(i);t[i]=s.exists?"valid":"missing"}catch{t[i]="unchecked"}})),this.resolvedLinks=t}async runEndpointProbe(){if(this.transport?.validateEndpoints){this.probingEndpoints=!0;try{let e=await this.transport.validateEndpoints();this.endpointProbes=e.endpoints??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.probingEndpoints=!1}}}async runBindingProbe(){if(this.transport?.validateBindings){this.probingBindings=!0;try{let e=await this.transport.validateBindings();this.bindingProbes=e.bindings??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}finally{this.probingBindings=!1}}}async runQueryInstance(){if(this.transport?.queryInstance){this.runningQuery=!0,this.queryError=void 0;try{let e=this.queryParamsText.trim()?JSON.parse(this.queryParamsText):{};if(!e||typeof e!="object"||Array.isArray(e))throw new Error("Parameters must be a JSON object.");let t={};for(let[i,s]of Object.entries(e))typeof s=="string"||typeof s=="number"||typeof s=="boolean"?t[i]=s:t[i]=JSON.stringify(s);this.queryResult=await this.transport.queryInstance({ref:this.queryRef.trim(),params:t})}catch(e){this.queryError=e instanceof Error?e.message:String(e)}finally{this.runningQuery=!1}}}visibleTabs(){let e=[{id:"markdown",label:"Markdown"},{id:"tools",label:"Tools"}];return this.caps?.hasAgents&&e.push({id:"agents",label:"Agents"}),this.caps?.hasRuntimes&&e.push({id:"runtimes",label:"Runtimes"}),this.caps?.hasBackends&&e.push({id:"backends",label:"Backends & Packs"}),this.caps?.hasWebhooks&&e.push({id:"webhooks",label:"Webhooks & Shadow"}),e}renderMarkdownTab(){let{entries:e,body:t}=md(this.markdownSource),{wikilinks:i,linkWarnings:s}=vd(t);return o`
       <div class="grid-two">
         <div class="card">
           <h2>
@@ -6508,17 +6942,17 @@ ${t.target_page_id}`}
           </div>
           <div class="card">
             <h3>Preview</h3>
-            <div class="preview-box md">${Q(t)}</div>
+            <div class="preview-box md">${U(t)}</div>
           </div>
         </div>
       </div>
-    `}renderToolsTab(){let e=mt(this.tools,"personal"),t=mt(this.tools,"knowledge"),i=mt(this.tools,this.toolProfile),s=i.filter(u=>(u.scope??"agent")!=="admin"),a=i.filter(u=>u.scope==="admin"),d=(u,h)=>o`
+    `}renderToolsTab(){let e=yt(this.tools,"personal"),t=yt(this.tools,"knowledge"),i=yt(this.tools,this.toolProfile),s=i.filter(g=>(g.scope??"agent")!=="admin"),a=i.filter(g=>g.scope==="admin"),d=(g,u)=>o`
       <div class="card">
         <h2>
-          <span>${u}</span>
-          <span class="badge">${h.length}</span>
+          <span>${g}</span>
+          <span class="badge">${u.length}</span>
         </h2>
-        ${h.length?o`<div class="table-wrap">
+        ${u.length?o`<div class="table-wrap">
               <table>
                 <thead>
                   <tr>
@@ -6528,21 +6962,21 @@ ${t.target_page_id}`}
                   </tr>
                 </thead>
                 <tbody>
-                  ${h.map(g=>o`
+                  ${u.map(p=>o`
                     <tr>
-                      <td class="mono">${g.name}</td>
+                      <td class="mono">${p.name}</td>
                       <td>
                         <div class="badge-row">
-                          <span class="badge ${g.scope==="admin"?"admin":"accent"}"
-                            >${g.scope??"agent"}</span
+                          <span class="badge ${p.scope==="admin"?"admin":"accent"}"
+                            >${p.scope??"agent"}</span
                           >
-                          ${g.annotations?.readOnlyHint?o`<span class="badge ok">read-only</span>`:c}
-                          ${g.annotations?.destructiveHint?o`<span class="badge bad">destructive</span>`:c}
-                          ${g.annotations?.idempotentHint?o`<span class="badge">idempotent</span>`:c}
-                          ${g._meta?.ui?.resourceUri?o`<span class="badge accent">mcp-app</span>`:c}
+                          ${p.annotations?.readOnlyHint?o`<span class="badge ok">read-only</span>`:c}
+                          ${p.annotations?.destructiveHint?o`<span class="badge bad">destructive</span>`:c}
+                          ${p.annotations?.idempotentHint?o`<span class="badge">idempotent</span>`:c}
+                          ${p._meta?.ui?.resourceUri?o`<span class="badge accent">mcp-app</span>`:c}
                         </div>
                       </td>
-                      <td class="muted">${g.description??""}</td>
+                      <td class="muted">${p.description??""}</td>
                     </tr>
                   `)}
                 </tbody>
@@ -6661,7 +7095,7 @@ ${t.target_page_id}`}
               </table>
             </div>`:o`<div class="empty">No runtimes reporting yet.</div>`}
       </div>
-    `}renderBackendsTab(){let e=new Map(this.endpointProbes.map(a=>[a.name,a])),t=this.queryResult?.rows??[],i=t.slice(0,Nr),s=this.queryResult?.schema?.map(a=>a.name)??(i[0]?Object.keys(i[0]):[]);return o`
+    `}renderBackendsTab(){let e=new Map(this.endpointProbes.map(a=>[a.name,a])),t=this.queryResult?.rows??[],i=t.slice(0,Qr),s=this.queryResult?.schema?.map(a=>a.name)??(i[0]?Object.keys(i[0]):[]);return o`
       <div class="grid-two">
         <div class="card">
           <h3>
@@ -6760,7 +7194,7 @@ ${t.target_page_id}`}
       </div>
 
       <div class="card">
-        <h3><span>Query Instance Runner</span><span class="badge">max ${Nr} rows</span></h3>
+        <h3><span>Query Instance Runner</span><span class="badge">max ${Qr} rows</span></h3>
         <div class="query-form">
           <input
             class="field mono"
@@ -6800,7 +7234,7 @@ ${t.target_page_id}`}
                     </tr>`)}
                 </tbody>
               </table>
-              ${t.length>Nr||this.queryResult.truncated?o`<div class="muted">
+              ${t.length>Qr||this.queryResult.truncated?o`<div class="muted">
                     Showing ${i.length} of ${t.length} rows (truncated for display).
                   </div>`:c}
             </div>`:c}
@@ -6827,7 +7261,7 @@ ${t.target_page_id}`}
                 <tbody>
                   ${this.webhookDeliveries.map(e=>o`<tr>
                       <td class="mono">${e.event_id}</td>
-                      <td class="mono muted">${Na(e.at_ms)}</td>
+                      <td class="mono muted">${bd(e.at_ms)}</td>
                       <td><span class="badge ${e.ok?"ok":"bad"}">${e.ok?"ok":"failed"}</span></td>
                       <td class="mono">${e.http_status??"\u2014"}</td>
                       <td class="muted">${e.error??""}</td>
@@ -6876,7 +7310,7 @@ ${t.target_page_id}`}
         ${this.error?o`<div class="error-box">${this.error}</div>`:c}
         ${this.loading&&!this.caps?o`<div class="empty">Loading capabilities…</div>`:t==="markdown"?this.renderMarkdownTab():t==="tools"?this.renderToolsTab():t==="agents"?this.renderAgentsTab():t==="runtimes"?this.renderRuntimesTab():t==="backends"?this.renderBackendsTab():this.renderWebhooksTab()}
       </main>
-    `}};p([k({attribute:!1})],z.prototype,"transport",2),p([k({type:String})],z.prototype,"activeTab",2),p([k({type:String})],z.prototype,"markdownSource",2),p([k({type:String})],z.prototype,"initialQueryRef",2),p([k({type:String})],z.prototype,"defaultToolProfile",2),p([f()],z.prototype,"caps",2),p([f()],z.prototype,"loading",2),p([f()],z.prototype,"error",2),p([f()],z.prototype,"resolvedLinks",2),p([f()],z.prototype,"tools",2),p([f()],z.prototype,"toolProfile",2),p([f()],z.prototype,"agents",2),p([f()],z.prototype,"agentUsage",2),p([f()],z.prototype,"agentUsageNotice",2),p([f()],z.prototype,"runtimes",2),p([f()],z.prototype,"credentials",2),p([f()],z.prototype,"endpoints",2),p([f()],z.prototype,"endpointProbes",2),p([f()],z.prototype,"bindingProbes",2),p([f()],z.prototype,"packs",2),p([f()],z.prototype,"queryRef",2),p([f()],z.prototype,"queryParamsText",2),p([f()],z.prototype,"queryResult",2),p([f()],z.prototype,"queryError",2),p([f()],z.prototype,"probingEndpoints",2),p([f()],z.prototype,"probingBindings",2),p([f()],z.prototype,"runningQuery",2),p([f()],z.prototype,"webhookConfigured",2),p([f()],z.prototype,"webhookDeliveries",2);customElements.get("escurel-inspector-shell")||customElements.define("escurel-inspector-shell",z);function Jt(n){try{let r=JSON.parse(n.body??"{}");return r!==null&&typeof r=="object"&&!Array.isArray(r)?r:{}}catch{return{}}}function W(n){return typeof n=="string"?T(n,400):void 0}function Xt(n){return typeof n=="string"?me(n,8e3):void 0}function Y(n){return typeof n=="number"&&Number.isFinite(n)?n:void 0}function Hr(n){if(!Array.isArray(n))return;let r=new Set(["pending","in_progress","completed","blocked"]),e=n.flatMap(t=>{if(t===null||typeof t!="object")return[];let i=t;return typeof i.step!="string"||!r.has(i.status)?[]:[{step:T(i.step,300),status:i.status}]});return e.length?e:void 0}function qa(n){if(n===null||typeof n!="object")return;let r=n,e=Y(r.input_tokens),t=Y(r.output_tokens);if(e===void 0&&t===void 0)return;let i=Y(r.cost_usd),s=W(r.model);return{inputTokens:e??0,outputTokens:t??0,...i!==void 0?{costUsd:i}:{},...s?{model:s}:{}}}function Va(n){if(n===null||typeof n!="object")return;let r=n;if(!(typeof r.sha256!="string"||!r.sha256))return{records:Y(r.records)??0,bytes:Y(r.bytes)??0}}function qr(n,r){let e=n.find(i=>i.label_skill==="escurel:run"&&i.title==="run-finished");return(W(e?Jt(e).status:void 0)??W(r)??"running").trim().toLowerCase()}function Wa(n){for(let r of n){let e=r.provenance?.runner;if(e&&typeof e=="object"){let t=W(e.harness);if(t)return t}}}function ns(n,r){let e,t,i=Number.NEGATIVE_INFINITY,s=-1,a={},d=[],l=new Map;for(let[w,M]of r.entries()){if(M.label_skill!=="escurel:run")continue;let R=Jt(M);if(M.title==="run-inject"){let F=Y(R.n);if(F!==void 0&&typeof R.text=="string"&&!l.has(F)){let H=W(R.requested_by),D=re(M.at);l.set(F,{n:F,text:me(R.text,8192),...H?{requestedBy:H}:{},...D?{at:D}:{}})}}else if(M.title==="run-attempt"){let F=Y(R.attempt);F!==void 0&&d.push({n:F,startedAt:re(R.started_at),endedAt:re(R.ended_at),outcome:typeof R.outcome=="string"&&R.outcome.length>0?Tn(R.outcome,80):"unknown",error:Xt(R.error)})}else if(M.title==="run-progress"){let F=Hr(R.plan),H=Xt(R.note),D=J(M.at)?.getTime()??Number.NEGATIVE_INFINITY;(F||H)&&(D>i||D===i&&w>s)&&(F&&(e=F),H!==void 0&&(t=H),i=D,s=w)}else M.title==="run-finished"&&(a=R)}d.sort((w,M)=>w.n-M.n);let u=qa(a.usage),h=Va(a.transcript),g=qr(r,n?.state),v=["failed","dead_letter"].includes(g)&&[...new Set([W(a.reason),W(a.error),d.at(-1)?.error].map(w=>w?.trim()??"").filter(Boolean))].join(" \u2014 ")||void 0,m=r.filter(w=>w.label_skill==="escurel:run").map(w=>w.provenance?.runner?.skill_revision).find(w=>w&&typeof w=="object"),b=W(m?.page_id),y=W(m?.sha256),C=b&&y&&/^[a-f0-9]{64}$/.test(y)?{pageId:b,sha256:y,...m?.hash_kind==="stored_markdown"||m?.hash_kind==="effective_skill"?{hashKind:m.hash_kind}:{},...W(m?.version)?{version:W(m?.version)}:{}}:void 0;return{...C?{skillRevision:C}:{},runId:n?.id??r.find(w=>w.label_skill==="escurel:run"&&w.run_id!==null)?.run_id??"",status:g,tone:["failed","dead_letter","cancelled"].includes(g)?"failed":["running","processed","planned"].includes(g)?"run":"neutral",harness:W(n?.harness)??W(a.harness)??Wa(r),model:W(n?.model)??W(a.model),autonomy:W(n?.autonomy)??W(a.autonomy),targetPageId:W(n?.target_page_id)??W(a.target_page_id),traceId:W(n?.trace_id)??W(a.trace_id),producedPageId:W(a.produced_instance),startedAt:re(n?.started_at)??re(a.started_at),finishedAt:re(n?.finished_at)??re(a.finished_at),depth:Y(n?.depth)??Y(a.depth),attempts:d,maxAttempts:Y(n?.max_attempts)??Y(a.max_attempts),plan:Hr(a.plan)??e??Hr(n?.plan)??[],...t?{planNote:t}:{},summary:Xt(n?.summary)??Xt(a.summary),...v?{failure:v}:{},toolCallCount:Y(n?.tool_calls)??Y(a.tool_calls),calls:[],nextAfter:null,...u?{usage:u}:{},...h?{transcript:h}:{},injections:[...l.values()].sort((w,M)=>w.n-M.n)}}var ja=2200;function Ua(n){let r=i=>typeof i=="string"&&i!==""?me(i,ja):void 0,e=r(n.args_summary),t=r(n.result_summary);return{...e!==void 0?{argsSummary:e}:{},...t!==void 0?{resultSummary:t}:{}}}function Ga(n){return{seq:n.seq,tool:T(String(n.tool??""),120),status:T(String(n.status??""),60),errorCode:n.error_code==null?n.error_code:T(String(n.error_code),80),durationMs:Y(n.duration_ms)??0,bytes:{request:Y(n.request_bytes)??0,response:Y(n.response_bytes)??0},at:re(n.at)??n.at,...Ua(n),...Ka(n)}}function Vr(n,r){let e=n.calls.reduce((s,a)=>Math.max(s,a.seq),0),t=new Map(n.calls.map(s=>[s.seq,s]));for(let s of r.calls)t.set(s.seq,Ga(s));let i=r.calls.reduce((s,a)=>Math.max(s,a.seq),0);return{...n,calls:[...t.values()].sort((s,a)=>s.seq-a.seq),nextAfter:r.calls.length===0&&r.next_after===null?null:i>=e?r.next_after:n.nextAfter}}function Ka(n){let r=n.output;return!r||!["committed","proposed","discarded","unconfirmed"].includes(r.disposition)?{}:{output:{disposition:r.disposition,...typeof r.branch=="string"?{branch:T(r.branch,400)}:{},...typeof r.base_page_id=="string"?{basePageId:T(r.base_page_id,2048)}:{},...r.current_unavailable===!0?{currentUnavailable:!0}:{},...typeof r.page_id=="string"?{pageId:T(r.page_id,2048)}:{},...typeof r.version=="string"?{version:T(r.version,400)}:{},...typeof r.draft_id=="string"?{draftId:T(r.draft_id,400)}:{}}}}var Qa=new Set(["run-started","run-finished","run-planned","run-failed","run-cancelled","run-dead-letter","run-progress","run-heartbeat","run-attempt","run-inject"]);function Zt(n){return n.length>6?n.slice(-6):n}function Ya(n){return n.label_skill==="escurel:run"}function os(n,r){for(let e of n){if(Ya(e))continue;let t=(e.title??"").trim();if(t&&!Qa.has(t.toLowerCase())&&t!==r)return t}for(let e of n){let t=e.provenance?.runner;if(typeof t?.skill=="string"&&t.skill.trim()&&!t.skill.startsWith("escurel:"))return t.skill.trim();let i=e.provenance?.manual;if(typeof i?.skill=="string"&&i.skill.trim()&&!i.skill.startsWith("escurel:"))return i.skill.trim()}for(let e of n)if(e.label_skill&&!e.label_skill.startsWith("escurel:"))return e.label_skill;return"Run"}function Wr(n){let r=new Map,e=[];for(let t of n){let i=typeof t.run_id=="string"&&t.run_id.trim()?t.run_id.trim():void 0;if(!i)continue;let s=r.get(i);s?s.push(t):(r.set(i,[t]),e.push(i))}return e.map(t=>{let i=r.get(t),s=i[0];return{runId:t,shortId:Zt(t),title:os(i,t),status:xe(qr(i)),...s.at?{at:s.at}:{}}})}var Xa=new Set(["tool_call","tool_result","message","error","command"]);function Ja(n){return typeof n=="string"&&Xa.has(n)?n:"message"}function Za(n){let r=atob(n),e=Uint8Array.from(r,t=>t.charCodeAt(0));return new TextDecoder("utf-8").decode(e)}function ed(n){let r=n.split(/\r?\n/).filter(t=>t.trim().length>0),e;return r.map((t,i)=>{let s={};try{let h=JSON.parse(t);h&&typeof h=="object"&&!Array.isArray(h)&&(s=h)}catch{return{i,kind:"message",attempt:1,summary:t.slice(0,200)}}let a=typeof s.at_ms=="number"?s.at_ms:void 0;a!==void 0&&e===void 0&&(e=a);let d=a!==void 0&&e!==void 0?Math.max(0,a-e):void 0,l=typeof s.name=="string"?s.name:typeof s.tool=="string"?s.tool:void 0,u=typeof s.summary=="string"?s.summary:typeof s.text=="string"?s.text:t.slice(0,200);return{i,kind:Ja(s.kind),attempt:typeof s.attempt=="number"&&s.attempt>=1?s.attempt:1,...l?{name:l}:{},...typeof s.digest=="string"?{digest:s.digest}:{},summary:u,...d!==void 0?{offsetMs:d}:{}}})}function is(n,r){return r==="failed"||r==="dead_letter"||r==="error"?"failed":n==="run"?"run":n==="event"?"event":"neutral"}function td(n){switch(n.trim().toLowerCase()){case"running":return[{action:"cancel",label:"Cancel run",hint:"Stops the run. Work already done is kept.",enabled:!0}];case"planned":return[{action:"approve",label:"Approve plan",hint:"Runs the plan the agent wrote.",enabled:!0}];case"failed":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0}];case"dead_letter":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0},{action:"requeue",label:"Requeue",hint:"Puts the original event back in the queue.",enabled:!0}];case"cancelled":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0}];default:return[]}}function rd(n){for(let r of n){let e=r.provenance?.manual;if(typeof e?.harness=="string"&&e.harness.trim())return e.harness.trim()}}function nd(n,r){if(typeof n?.skill=="string"&&n.skill.trim()&&!n.skill.startsWith("escurel:"))return n.skill.trim();for(let e of r){let t=e.provenance?.runner;if(typeof t?.skill=="string"&&t.skill.trim()&&!t.skill.startsWith("escurel:"))return t.skill.trim()}for(let e of r)if(e.label_skill&&!e.label_skill.startsWith("escurel:"))return e.label_skill}function jr(n){let r=new Map;for(let t of n)r.set(t.id,t);let e=new Map;for(let t of n){if(t.type!=="event")continue;let i=typeof t.approved_plan_run_id=="string"&&t.approved_plan_run_id.trim()?t.approved_plan_run_id.trim():void 0;if(!i)continue;let s=n.find(a=>a.type==="run"&&(a.parent===t.id||a.approved_plan_run_id===i));e.set(i,{approvalEventId:t.id,...s?{executingRunId:s.id}:{}})}for(let t of n){if(t.type!=="run")continue;let i=typeof t.approved_plan_run_id=="string"&&t.approved_plan_run_id.trim()?t.approved_plan_run_id.trim():void 0;if(!i)continue;let s=e.get(i);s?s.executingRunId||(s.executingRunId=t.id):e.set(i,{approvalEventId:t.parent??"",executingRunId:t.id})}return e}function id(n,r,e,t=[]){let i=e.find(b=>b.id===n&&b.type==="run"),s=ns(i,r),a=jr(e),d=s.status.trim().toLowerCase()==="planned"&&a.has(n),l=nd(i,r),u=s.harness??rd(r),h=ie(t),g=Sn({status:s.status,harness:u,heldBy:h.harnesses.length?{harnesses:h.harnesses}:void 0}),v=s.startedAt??re(r.find(b=>b.title==="run-started")?.at)??re(i?.at)??s.attempts[0]?.startedAt,m=s.finishedAt??re(r.find(b=>b.title==="run-finished")?.at);return{...s,runId:n,...l?{skill:l}:{},...u?{harness:u}:{},...v?{startedAt:v}:{},...m?{finishedAt:m}:{},controls:d?[]:td(s.status),...g?{steer:g}:{}}}function ss(n){return n==="run"?"run":n==="changeset"?"changeset":n==="draft"?"draft":"event"}function sd(n,r,e){return n==="run"?{open:"run",runId:r.id}:n==="draft"?{open:"review",draftId:r.id}:n==="changeset"?{open:"review",changesetId:r.id}:{open:"thread",rootEventId:e}}var as={event:"Event",run:"Run",changeset:"Changeset",draft:"Draft"};function od(n,r,e,t){return typeof r.title=="string"&&r.title.trim()?r.title:n==="run"?`${e??"Run"} \xB7 ${Zt(r.id)}`:t?O(t):n==="event"?r.id:`${as[n]} \xB7 ${Zt(r.id)}`}function ad(n,r,e=new Set){let t=jr(r),i=new Map;for(let x of r)i.set(x.id,x);let s=new Map;for(let x of r){if(x.type!=="draft")continue;let $=[x.target_page_id,x.produced_instance].find(L=>typeof L=="string"&&L.trim()!=="");if(!$)continue;let S;if(typeof x.run_id=="string"&&x.run_id.trim())S=x.run_id.trim();else if(x.parent){let L=i.get(x.parent);L?.type==="run"?S=L.id:L?.type==="changeset"&&(typeof L.run_id=="string"&&L.run_id.trim()?S=L.run_id.trim():L.parent&&i.get(L.parent)?.type==="run"&&(S=L.parent))}if(S){let L=s.get(S)??new Set;L.add($),s.set(S,L)}}let a=[...r];for(let x of r){if(x.type!=="run"||(x.state??"").toLowerCase()!=="processed")continue;let $=typeof x.produced_instance=="string"&&x.produced_instance.trim()?x.produced_instance.trim():void 0;$&&(s.get(x.id)?.has($)||a.push({id:`page:${x.id}:${$}`,type:"draft",parent:x.id,state:"promoted",title:O($),skill:vr($),target_page_id:$,produced_instance:$,_synthetic_page:!0}))}let d=new Map;for(let x of a)d.set(x.id,x);let l=new Map;for(let x of a){let $=x.parent&&d.has(x.parent)?x.parent:null;if($){let S=l.get($)??[];S.push(x.id),l.set($,S)}}let u=new Map,h=(x,$=new Set)=>{if(u.has(x))return u.get(x);if($.has(x))return 0;$.add(x);let S=d.get(x)?.parent,L=S&&d.has(S)?h(S,$)+1:0;return u.set(x,L),L},g=x=>{let $=new Set([x]),S=d.get(x)?.parent;for(;S&&d.has(S)&&!$.has(S);){if(e.has(S))return!0;$.add(S),S=d.get(S)?.parent}return!1},v=x=>{let $=d.get(x);if($&&ss($.type)==="run"){let S=($.state??"").toLowerCase();return S==="running"?"claimed":t.has(x)||["processed","done","succeeded","failed","dead_letter","cancelled","approved"].includes(S)?"processed":void 0}},m=(x,$=new Set)=>{if($.has(x))return;$.add(x);let S=l.get(x)??[];for(let L of S){let U=v(L);if(U==="processed")return"processed";let q=m(L,$);if(q==="processed")return"processed";if(U==="claimed"||q==="claimed")return"claimed"}},b=a.map(x=>{let $=ss(x.type),S=x.parent&&d.has(x.parent)?x.parent:null,L=l.get(x.id)??[],U=x._synthetic_page===!0,q=[x.produced_instance,x.instance_page_id,x.target_page_id].find(K=>typeof K=="string"&&K.trim()!==""),te=typeof x.skill=="string"&&x.skill.trim()?x.skill.trim():typeof x.label_skill=="string"&&x.label_skill.trim()?x.label_skill.trim():q&&$==="draft"?vr(q):void 0,de=od($,x,te,q),we=[];if(U)we.push("Applied directly");else{te&&!de.startsWith(te)&&we.push(te);let K=Z(x.at??x.started_at??x.created_at);K&&we.push(K)}let j=x.state??null;if($==="run"&&(j??"").toLowerCase()==="planned"&&t.has(x.id))j="approved";else if($==="event"&&(!j||["inbox","waiting","queued"].includes(j.toLowerCase()))){let K=m(x.id);K==="processed"?j="processed":K==="claimed"&&(j="claimed")}let Jr=S!==null&&d.get(S)?.type==="changeset",nr=Qi($,j,Jr),$s=nr?"needs-you":U?"normal":Yi($,j),Je=L.map(K=>d.get(K)).filter(K=>K?.type==="draft"),_s=typeof x.drafts=="number"?x.drafts:Je.length,Zr=$==="changeset"?{...typeof x.author=="string"&&x.author.trim()?{author:x.author.trim()}:{},...Je[0]?.created_at&&typeof Je[0].created_at=="string"?{at:Je[0].created_at}:{},drafts:Je.map(K=>({id:K.id,title:O(typeof K.target_page_id=="string"?K.target_page_id:"")||Zt(K.id)}))}:void 0,en=$==="changeset"&&j==="open"?{drafts:_s,changesetId:x.id}:$==="draft"&&j==="open"&&!Jr&&!x.changeset_id?{drafts:1,draftId:x.id}:void 0,Ts=$==="draft"&&j==="promoted"&&q?{open:"page",pageId:q}:sd($,x,n),tn=U?"applied":$==="run"?x.manual_mode==="plan"?"plan run":"run":$==="event"&&x.approved_plan_run_id?"approval":void 0;return{id:x.id,kind:$,parent:S,children:L,state:j,tone:is($,j),title:de,...tn?{subtitle:tn}:{},meta:we,...te?{skill:te}:{},...q?{pageId:q}:{},...$==="run"?{runId:x.id}:{},...nr?{needsYou:nr}:{},emphasis:$s,...Zr?{changeset:Zr}:{},...en?{gate:en}:{},chips:j?[{text:j,tone:is($,j)}]:[],target:Ts,collapsible:L.length>0}}),y=new Map;for(let x of b){let $=h(x.id),S=y.get($)??[];S.push(x),y.set($,S)}let C=[...y.keys()].sort((x,$)=>x-$),w=240,M=48,R=22,F=32,H=48,D=x=>x.needsYou?172:x.emphasis==="compact"?64:132,Ee=[],P=new Map,he=[],ge=H+132;for(let x of C){let $=y.get(x)??[],S=F+x*(w+M),L=[...new Set($.map(q=>q.kind!=="draft"?as[q.kind]:d.get(q.id)?._synthetic_page===!0?"Page":"Draft"))].join(" / ");$.some(q=>!g(q.id))&&he.push({label:L,x:S});let U=H;$.forEach(q=>{let te=g(q.id),de=D(q),we=U;te||(U+=de+R);let j={id:q.id,column:x,x:S,y:we,width:w,height:de,hidden:te};Ee.push(j),P.set(q.id,j),!te&&we+de>ge&&(ge=we+de)})}let Ye=[];for(let x of b){if(!x.parent)continue;let $=P.get(x.parent),S=P.get(x.id);if(!$||!S||S.hidden)continue;let L=$.x+$.width,U=$.y+$.height/2,q=S.x,te=S.y+S.height/2,de=(L+q)/2;Ye.push({from:$.id,to:S.id,path:`M ${L} ${U} C ${de} ${U}, ${de} ${te}, ${q} ${te}`,style:x.kind==="draft"?"promoted":"solid"})}let Xe={};for(let x of b){let $=h(x.id),S=y.get($)??[],L=S.findIndex(q=>q.id===x.id),U={};x.parent&&(U.back=x.parent),x.children[0]&&!e.has(x.id)&&(U.next=x.children[0]),L>0&&S[L-1]&&(U.up=S[L-1].id),L>=0&&L+1<S.length&&S[L+1]&&(U.down=S[L+1].id),Xe[x.id]=U}let xs=Math.max(420,F*2+C.length*w+Math.max(0,C.length-1)*M),ys=Ee[0]?.id??n,ks={rootEventId:n,nodes:b,columns:he.map(x=>x.label),loadingMore:!1},ws={nodes:Ee,wires:Ye,bounds:{width:xs,height:Math.max(240,ge+32)},columnHeaders:he,lanes:[{index:0,y:H,height:Math.max(96,ge-H)}]};return{view:ks,layout:ws,focus:{first:ys,steps:Xe}}}var N=class extends E{constructor(){super(...arguments);this.initialRunId="";this.hideHeader=!1;this.pushActive=!1;this.recentRuns=[];this.runFilter="";this.runnerPaused=!1;this.subTab="detail";this.loading=!1;this.discovered=!1;this.runIdInput="";this.runtimes=[];this.skills=[];this.triggerOpen=!1;this.runnerActionPending=!1;this.selectedThreadNodeId="";this.approving=!1;this.loadGeneration=0;this.refreshing=!1;this.pendingPushRefresh=!1;this.collapsed=new Set;this.livePollStartedAt=0;this.lastLiveSignature=""}static{this.styles=[B,A`
+    `}};h([w({attribute:!1})],z.prototype,"transport",2),h([w({type:String})],z.prototype,"activeTab",2),h([w({type:String})],z.prototype,"markdownSource",2),h([w({type:String})],z.prototype,"initialQueryRef",2),h([w({type:String})],z.prototype,"defaultToolProfile",2),h([f()],z.prototype,"caps",2),h([f()],z.prototype,"loading",2),h([f()],z.prototype,"error",2),h([f()],z.prototype,"resolvedLinks",2),h([f()],z.prototype,"tools",2),h([f()],z.prototype,"toolProfile",2),h([f()],z.prototype,"agents",2),h([f()],z.prototype,"agentUsage",2),h([f()],z.prototype,"agentUsageNotice",2),h([f()],z.prototype,"runtimes",2),h([f()],z.prototype,"credentials",2),h([f()],z.prototype,"endpoints",2),h([f()],z.prototype,"endpointProbes",2),h([f()],z.prototype,"bindingProbes",2),h([f()],z.prototype,"packs",2),h([f()],z.prototype,"queryRef",2),h([f()],z.prototype,"queryParamsText",2),h([f()],z.prototype,"queryResult",2),h([f()],z.prototype,"queryError",2),h([f()],z.prototype,"probingEndpoints",2),h([f()],z.prototype,"probingBindings",2),h([f()],z.prototype,"runningQuery",2),h([f()],z.prototype,"webhookConfigured",2),h([f()],z.prototype,"webhookDeliveries",2);customElements.get("escurel-inspector-shell")||customElements.define("escurel-inspector-shell",z);function ir(n){try{let r=JSON.parse(n.body??"{}");return r!==null&&typeof r=="object"&&!Array.isArray(r)?r:{}}catch{return{}}}function W(n){return typeof n=="string"?_(n,400):void 0}function nr(n){return typeof n=="string"?X(n,8e3):void 0}function J(n){return typeof n=="number"&&Number.isFinite(n)?n:void 0}function Yr(n){if(!Array.isArray(n))return;let r=new Set(["pending","in_progress","completed","blocked"]),e=n.flatMap(t=>{if(t===null||typeof t!="object")return[];let i=t;return typeof i.step!="string"||!r.has(i.status)?[]:[{step:_(i.step,300),status:i.status}]});return e.length?e:void 0}function yd(n){if(n===null||typeof n!="object")return;let r=n,e=J(r.input_tokens),t=J(r.output_tokens);if(e===void 0&&t===void 0)return;let i=J(r.cost_usd),s=W(r.model);return{inputTokens:e??0,outputTokens:t??0,...i!==void 0?{costUsd:i}:{},...s?{model:s}:{}}}function kd(n){if(n===null||typeof n!="object")return;let r=n;if(!(typeof r.sha256!="string"||!r.sha256))return{records:J(r.records)??0,bytes:J(r.bytes)??0}}function Jr(n,r){let e=n.find(i=>i.label_skill==="escurel:run"&&i.title==="run-finished");return(W(e?ir(e).status:void 0)??W(r)??"running").trim().toLowerCase()}function wd(n){for(let r of n){let e=r.provenance?.runner;if(e&&typeof e=="object"){let t=W(e.harness);if(t)return t}}}function ys(n,r){let e,t,i=Number.NEGATIVE_INFINITY,s=-1,a={},d=[],l=new Map;for(let[k,E]of r.entries()){if(E.label_skill!=="escurel:run")continue;let R=ir(E);if(E.title==="run-inject"){let P=J(R.n);if(P!==void 0&&typeof R.text=="string"&&!l.has(P)){let H=W(R.requested_by),D=se(E.at);l.set(P,{n:P,text:X(R.text,8192),...H?{requestedBy:H}:{},...D?{at:D}:{}})}}else if(E.title==="run-attempt"){let P=J(R.attempt);P!==void 0&&d.push({n:P,startedAt:se(R.started_at),endedAt:se(R.ended_at),outcome:typeof R.outcome=="string"&&R.outcome.length>0?Fn(R.outcome,80):"unknown",error:nr(R.error)})}else if(E.title==="run-progress"){let P=Yr(R.plan),H=nr(R.note),D=Q(E.at)?.getTime()??Number.NEGATIVE_INFINITY;(P||H)&&(D>i||D===i&&k>s)&&(P&&(e=P),H!==void 0&&(t=H),i=D,s=k)}else E.title==="run-finished"&&(a=R)}d.sort((k,E)=>k.n-E.n);let g=yd(a.usage),u=kd(a.transcript),p=Jr(r,n?.state),v=["failed","dead_letter"].includes(p)&&[...new Set([W(a.reason),W(a.error),d.at(-1)?.error].map(k=>k?.trim()??"").filter(Boolean))].join(" \u2014 ")||void 0,m=r.filter(k=>k.label_skill==="escurel:run").map(k=>k.provenance?.runner?.skill_revision).find(k=>k&&typeof k=="object"),b=W(m?.page_id),y=W(m?.sha256),I=b&&y&&/^[a-f0-9]{64}$/.test(y)?{pageId:b,sha256:y,...m?.hash_kind==="stored_markdown"||m?.hash_kind==="effective_skill"?{hashKind:m.hash_kind}:{},...W(m?.version)?{version:W(m?.version)}:{}}:void 0;return{...I?{skillRevision:I}:{},runId:n?.id??r.find(k=>k.label_skill==="escurel:run"&&k.run_id!==null)?.run_id??"",status:p,tone:["failed","dead_letter","cancelled"].includes(p)?"failed":["running","processed","planned"].includes(p)?"run":"neutral",harness:W(n?.harness)??W(a.harness)??wd(r),model:W(n?.model)??W(a.model),autonomy:W(n?.autonomy)??W(a.autonomy),targetPageId:W(n?.target_page_id)??W(a.target_page_id),traceId:W(n?.trace_id)??W(a.trace_id),producedPageId:W(a.produced_instance),startedAt:se(n?.started_at)??se(a.started_at),finishedAt:se(n?.finished_at)??se(a.finished_at),depth:J(n?.depth)??J(a.depth),attempts:d,maxAttempts:J(n?.max_attempts)??J(a.max_attempts),plan:Yr(a.plan)??e??Yr(n?.plan)??[],...t?{planNote:t}:{},summary:nr(n?.summary)??nr(a.summary),...v?{failure:v}:{},toolCallCount:J(n?.tool_calls)??J(a.tool_calls),calls:[],nextAfter:null,...g?{usage:g}:{},...u?{transcript:u}:{},injections:[...l.values()].sort((k,E)=>k.n-E.n)}}var $d=2200;function _d(n){let r=i=>typeof i=="string"&&i!==""?X(i,$d):void 0,e=r(n.args_summary),t=r(n.result_summary);return{...e!==void 0?{argsSummary:e}:{},...t!==void 0?{resultSummary:t}:{}}}function Td(n){return{seq:n.seq,tool:_(String(n.tool??""),120),status:_(String(n.status??""),60),errorCode:n.error_code==null?n.error_code:_(String(n.error_code),80),durationMs:J(n.duration_ms)??0,bytes:{request:J(n.request_bytes)??0,response:J(n.response_bytes)??0},at:se(n.at)??n.at,..._d(n),...Sd(n)}}function Xr(n,r){let e=n.calls.reduce((s,a)=>Math.max(s,a.seq),0),t=new Map(n.calls.map(s=>[s.seq,s]));for(let s of r.calls)t.set(s.seq,Td(s));let i=r.calls.reduce((s,a)=>Math.max(s,a.seq),0);return{...n,calls:[...t.values()].sort((s,a)=>s.seq-a.seq),nextAfter:r.calls.length===0&&r.next_after===null?null:i>=e?r.next_after:n.nextAfter}}function Sd(n){let r=n.output;return!r||!["committed","proposed","discarded","unconfirmed"].includes(r.disposition)?{}:{output:{disposition:r.disposition,...typeof r.branch=="string"?{branch:_(r.branch,400)}:{},...typeof r.base_page_id=="string"?{basePageId:_(r.base_page_id,2048)}:{},...r.current_unavailable===!0?{currentUnavailable:!0}:{},...typeof r.page_id=="string"?{pageId:_(r.page_id,2048)}:{},...typeof r.version=="string"?{version:_(r.version,400)}:{},...typeof r.draft_id=="string"?{draftId:_(r.draft_id,400)}:{}}}}var Rd=new Set(["run-started","run-finished","run-planned","run-failed","run-cancelled","run-dead-letter","run-progress","run-heartbeat","run-attempt","run-inject"]);function sr(n){return n.length>6?n.slice(-6):n}function Id(n){return n.label_skill==="escurel:run"}function $s(n,r){for(let e of n){if(Id(e))continue;let t=(e.title??"").trim();if(t&&!Rd.has(t.toLowerCase())&&t!==r)return t}for(let e of n){let t=e.provenance?.runner;if(typeof t?.skill=="string"&&t.skill.trim()&&!t.skill.startsWith("escurel:"))return t.skill.trim();let i=e.provenance?.manual;if(typeof i?.skill=="string"&&i.skill.trim()&&!i.skill.startsWith("escurel:"))return i.skill.trim()}for(let e of n)if(e.label_skill&&!e.label_skill.startsWith("escurel:"))return e.label_skill;return"Run"}function Zr(n){let r=new Map,e=[];for(let t of n){let i=typeof t.run_id=="string"&&t.run_id.trim()?t.run_id.trim():void 0;if(!i)continue;let s=r.get(i);s?s.push(t):(r.set(i,[t]),e.push(i))}return e.map(t=>{let i=r.get(t),s=i[0];return{runId:t,shortId:sr(t),title:$s(i,t),status:he(Jr(i)),...s.at?{at:s.at}:{}}})}function ks(n,r){return r==="failed"||r==="dead_letter"||r==="error"?"failed":n==="run"?"run":n==="event"?"event":"neutral"}function Ed(n){switch(n.trim().toLowerCase()){case"running":return[{action:"cancel",label:"Cancel run",hint:"Stops the run. Work already done is kept.",enabled:!0}];case"planned":return[{action:"approve",label:"Approve plan",hint:"Runs the plan the agent wrote.",enabled:!0}];case"failed":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0}];case"dead_letter":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0},{action:"requeue",label:"Requeue",hint:"Puts the original event back in the queue.",enabled:!0}];case"cancelled":return[{action:"retry",label:"Retry",hint:"Starts a new run. This attempt stays in history.",enabled:!0}];default:return[]}}function Cd(n){for(let r of n){let e=r.provenance?.manual;if(typeof e?.harness=="string"&&e.harness.trim())return e.harness.trim()}}function Ad(n,r){if(typeof n?.skill=="string"&&n.skill.trim()&&!n.skill.startsWith("escurel:"))return n.skill.trim();for(let e of r){let t=e.provenance?.runner;if(typeof t?.skill=="string"&&t.skill.trim()&&!t.skill.startsWith("escurel:"))return t.skill.trim()}for(let e of r)if(e.label_skill&&!e.label_skill.startsWith("escurel:"))return e.label_skill}function en(n){let r=new Map;for(let t of n)r.set(t.id,t);let e=new Map;for(let t of n){if(t.type!=="event")continue;let i=typeof t.approved_plan_run_id=="string"&&t.approved_plan_run_id.trim()?t.approved_plan_run_id.trim():void 0;if(!i)continue;let s=n.find(a=>a.type==="run"&&(a.parent===t.id||a.approved_plan_run_id===i));e.set(i,{approvalEventId:t.id,...s?{executingRunId:s.id}:{}})}for(let t of n){if(t.type!=="run")continue;let i=typeof t.approved_plan_run_id=="string"&&t.approved_plan_run_id.trim()?t.approved_plan_run_id.trim():void 0;if(!i)continue;let s=e.get(i);s?s.executingRunId||(s.executingRunId=t.id):e.set(i,{approvalEventId:t.parent??"",executingRunId:t.id})}return e}function Pd(n,r,e,t=[]){let i=e.find(b=>b.id===n&&b.type==="run"),s=ys(i,r),a=en(e),d=s.status.trim().toLowerCase()==="planned"&&a.has(n),l=Ad(i,r),g=s.harness??Cd(r),u=oe(t),p=Ln({status:s.status,harness:g,heldBy:u.harnesses.length?{harnesses:u.harnesses}:void 0}),v=s.startedAt??se(r.find(b=>b.title==="run-started")?.at)??se(i?.at)??s.attempts[0]?.startedAt,m=s.finishedAt??se(r.find(b=>b.title==="run-finished")?.at);return{...s,runId:n,...l?{skill:l}:{},...g?{harness:g}:{},...v?{startedAt:v}:{},...m?{finishedAt:m}:{},controls:d?[]:Ed(s.status),...p?{steer:p}:{}}}function ws(n){return n==="run"?"run":n==="changeset"?"changeset":n==="draft"?"draft":"event"}function Md(n,r,e){return n==="run"?{open:"run",runId:r.id}:n==="draft"?{open:"review",draftId:r.id}:n==="changeset"?{open:"review",changesetId:r.id}:{open:"thread",rootEventId:e}}var _s={event:"Event",run:"Run",changeset:"Changeset",draft:"Draft"};function Fd(n,r,e,t){return typeof r.title=="string"&&r.title.trim()?r.title:n==="run"?`${e??"Run"} \xB7 ${sr(r.id)}`:t?O(t):n==="event"?r.id:`${_s[n]} \xB7 ${sr(r.id)}`}function Ld(n,r,e=new Set){let t=en(r),i=new Map;for(let x of r)i.set(x.id,x);let s=new Map;for(let x of r){if(x.type!=="draft")continue;let $=[x.target_page_id,x.produced_instance].find(L=>typeof L=="string"&&L.trim()!=="");if(!$)continue;let S;if(typeof x.run_id=="string"&&x.run_id.trim())S=x.run_id.trim();else if(x.parent){let L=i.get(x.parent);L?.type==="run"?S=L.id:L?.type==="changeset"&&(typeof L.run_id=="string"&&L.run_id.trim()?S=L.run_id.trim():L.parent&&i.get(L.parent)?.type==="run"&&(S=L.parent))}if(S){let L=s.get(S)??new Set;L.add($),s.set(S,L)}}let a=[...r];for(let x of r){if(x.type!=="run"||(x.state??"").toLowerCase()!=="processed")continue;let $=typeof x.produced_instance=="string"&&x.produced_instance.trim()?x.produced_instance.trim():void 0;$&&(s.get(x.id)?.has($)||a.push({id:`page:${x.id}:${$}`,type:"draft",parent:x.id,state:"promoted",title:O($),skill:$r($),target_page_id:$,produced_instance:$,_synthetic_page:!0}))}let d=new Map;for(let x of a)d.set(x.id,x);let l=new Map;for(let x of a){let $=x.parent&&d.has(x.parent)?x.parent:null;if($){let S=l.get($)??[];S.push(x.id),l.set($,S)}}let g=new Map,u=(x,$=new Set)=>{if(g.has(x))return g.get(x);if($.has(x))return 0;$.add(x);let S=d.get(x)?.parent,L=S&&d.has(S)?u(S,$)+1:0;return g.set(x,L),L},p=x=>{let $=new Set([x]),S=d.get(x)?.parent;for(;S&&d.has(S)&&!$.has(S);){if(e.has(S))return!0;$.add(S),S=d.get(S)?.parent}return!1},v=x=>{let $=d.get(x);if($&&ws($.type)==="run"){let S=($.state??"").toLowerCase();return S==="running"?"claimed":t.has(x)||["processed","done","succeeded","failed","dead_letter","cancelled","approved"].includes(S)?"processed":void 0}},m=(x,$=new Set)=>{if($.has(x))return;$.add(x);let S=l.get(x)??[];for(let L of S){let G=v(L);if(G==="processed")return"processed";let q=m(L,$);if(q==="processed")return"processed";if(G==="claimed"||q==="claimed")return"claimed"}},b=a.map(x=>{let $=ws(x.type),S=x.parent&&d.has(x.parent)?x.parent:null,L=l.get(x.id)??[],G=x._synthetic_page===!0,q=[x.produced_instance,x.instance_page_id,x.target_page_id].find(Y=>typeof Y=="string"&&Y.trim()!==""),ie=typeof x.skill=="string"&&x.skill.trim()?x.skill.trim():typeof x.label_skill=="string"&&x.label_skill.trim()?x.label_skill.trim():q&&$==="draft"?$r(q):void 0,ce=Fd($,x,ie,q),_e=[];if(G)_e.push("Applied directly");else{ie&&!ce.startsWith(ie)&&_e.push(ie);let Y=te(x.at??x.started_at??x.created_at);Y&&_e.push(Y)}let j=x.state??null;if($==="run"&&(j??"").toLowerCase()==="planned"&&t.has(x.id))j="approved";else if($==="event"&&(!j||["inbox","waiting","queued"].includes(j.toLowerCase()))){let Y=m(x.id);Y==="processed"?j="processed":Y==="claimed"&&(j="claimed")}let dn=S!==null&&d.get(S)?.type==="changeset",lr=us($,j,dn),Ns=lr?"needs-you":G?"normal":hs($,j),et=L.map(Y=>d.get(Y)).filter(Y=>Y?.type==="draft"),Hs=typeof x.drafts=="number"?x.drafts:et.length,ln=$==="changeset"?{...typeof x.author=="string"&&x.author.trim()?{author:x.author.trim()}:{},...et[0]?.created_at&&typeof et[0].created_at=="string"?{at:et[0].created_at}:{},drafts:et.map(Y=>({id:Y.id,title:O(typeof Y.target_page_id=="string"?Y.target_page_id:"")||sr(Y.id)}))}:void 0,cn=$==="changeset"&&j==="open"?{drafts:Hs,changesetId:x.id}:$==="draft"&&j==="open"&&!dn&&!x.changeset_id?{drafts:1,draftId:x.id}:void 0,qs=$==="draft"&&j==="promoted"&&q?{open:"page",pageId:q}:Md($,x,n),pn=G?"applied":$==="run"?x.manual_mode==="plan"?"plan run":"run":$==="event"&&x.approved_plan_run_id?"approval":void 0;return{id:x.id,kind:$,parent:S,children:L,state:j,tone:ks($,j),title:ce,...pn?{subtitle:pn}:{},meta:_e,...ie?{skill:ie}:{},...q?{pageId:q}:{},...$==="run"?{runId:x.id}:{},...lr?{needsYou:lr}:{},emphasis:Ns,...ln?{changeset:ln}:{},...cn?{gate:cn}:{},chips:j?[{text:j,tone:ks($,j)}]:[],target:qs,collapsible:L.length>0}}),y=new Map;for(let x of b){let $=u(x.id),S=y.get($)??[];S.push(x),y.set($,S)}let I=[...y.keys()].sort((x,$)=>x-$),k=240,E=48,R=22,P=32,H=48,D=x=>x.needsYou?172:x.emphasis==="compact"?64:132,Ae=[],M=new Map,me=[],ve=H+132;for(let x of I){let $=y.get(x)??[],S=P+x*(k+E),L=[...new Set($.map(q=>q.kind!=="draft"?_s[q.kind]:d.get(q.id)?._synthetic_page===!0?"Page":"Draft"))].join(" / ");$.some(q=>!p(q.id))&&me.push({label:L,x:S});let G=H;$.forEach(q=>{let ie=p(q.id),ce=D(q),_e=G;ie||(G+=ce+R);let j={id:q.id,column:x,x:S,y:_e,width:k,height:ce,hidden:ie};Ae.push(j),M.set(q.id,j),!ie&&_e+ce>ve&&(ve=_e+ce)})}let Xe=[];for(let x of b){if(!x.parent)continue;let $=M.get(x.parent),S=M.get(x.id);if(!$||!S||S.hidden)continue;let L=$.x+$.width,G=$.y+$.height/2,q=S.x,ie=S.y+S.height/2,ce=(L+q)/2;Xe.push({from:$.id,to:S.id,path:`M ${L} ${G} C ${ce} ${G}, ${ce} ${ie}, ${q} ${ie}`,style:x.kind==="draft"?"promoted":"solid"})}let Ze={};for(let x of b){let $=u(x.id),S=y.get($)??[],L=S.findIndex(q=>q.id===x.id),G={};x.parent&&(G.back=x.parent),x.children[0]&&!e.has(x.id)&&(G.next=x.children[0]),L>0&&S[L-1]&&(G.up=S[L-1].id),L>=0&&L+1<S.length&&S[L+1]&&(G.down=S[L+1].id),Ze[x.id]=G}let Bs=Math.max(420,P*2+I.length*k+Math.max(0,I.length-1)*E),Ds=Ae[0]?.id??n,zs={rootEventId:n,nodes:b,columns:me.map(x=>x.label),loadingMore:!1},Os={nodes:Ae,wires:Xe,bounds:{width:Bs,height:Math.max(240,ve+32)},columnHeaders:me,lanes:[{index:0,y:H,height:Math.max(96,ve-H)}]};return{view:zs,layout:Os,focus:{first:Ds,steps:Ze}}}var N=class extends A{constructor(){super(...arguments);this.initialRunId="";this.hideHeader=!1;this.pushActive=!1;this.recentRuns=[];this.runFilter="";this.runnerPaused=!1;this.subTab="detail";this.loading=!1;this.discovered=!1;this.runIdInput="";this.runtimes=[];this.skills=[];this.triggerOpen=!1;this.runnerActionPending=!1;this.selectedThreadNodeId="";this.approving=!1;this.loadGeneration=0;this.refreshing=!1;this.pendingPushRefresh=!1;this.collapsed=new Set;this.livePollStartedAt=0;this.lastLiveSignature=""}static{this.styles=[B,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -7023,6 +7457,84 @@ ${t.target_page_id}`}
         background: var(--vscode-editor-background);
         color: var(--vscode-foreground);
         font-weight: 600;
+      }
+
+      .subtab-count {
+        margin-left: 5px;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .run-log-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        padding: 9px 12px;
+        margin-bottom: 10px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+        font-size: 0.9em;
+      }
+
+      .run-log-strip-info {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 6px 10px;
+        margin-right: auto;
+      }
+
+      .run-log-strip-title {
+        font-weight: 600;
+      }
+
+      .run-log-strip-meta {
+        color: var(--escurel-muted);
+        font-size: 0.92em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .run-log-strip-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .log-pane-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        padding: 10px 14px;
+        margin-bottom: 12px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+      }
+
+      .log-pane-heading {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-right: auto;
+      }
+
+      .log-pane-heading h2 {
+        margin: 0;
+        font-size: 1.05em;
+        font-weight: 600;
+      }
+
+      .log-pane-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
       }
 
       details.runner-info {
@@ -7323,7 +7835,7 @@ ${t.target_page_id}`}
           padding: 8px 10px;
         }
       }
-    `]}disconnectedCallback(){this.stopLivePolling(),super.disconnectedCallback()}stopLivePolling(){this.livePollTimer!==void 0&&(clearInterval(this.livePollTimer),this.livePollTimer=void 0),this.livePollStartedAt=0}shouldPollLive(){let e=this.lineage?.nodes??[];return this.runView?.status==="running"||e.some(i=>i.type==="run"&&i.state==="running")?!0:!!(this.approvedPlanInfo&&(!this.approvedPlanInfo.executingRunId||e.some(i=>i.id===this.approvedPlanInfo?.executingRunId&&i.state==="running")))}ensureLivePolling(e){if(!e||this.pushActive){this.stopLivePolling();return}this.livePollTimer===void 0&&(this.livePollStartedAt=Date.now(),this.livePollTimer=setInterval(()=>{if(this.pushActive||Date.now()-this.livePollStartedAt>12e4){this.stopLivePolling();return}this.refreshLive()},2500))}async fetchFullLineage(e){if(!this.transport?.listLineage)return{root_event_id:e,nodes:[]};let t=new Map,i;for(let s=0;s<20;s+=1){let a=await this.transport.listLineage({root_event_id:e,...i?{cursor:i}:{}}).catch(()=>null);if(!a)break;for(let d of a.nodes??[]){let l=t.get(d.id);if(!l)t.set(d.id,{...d});else{let u=Object.fromEntries(Object.entries(d).filter(([,h])=>h!=null));t.set(d.id,{...l,...u})}}if(!a.next_cursor||a.next_cursor===i)break;i=a.next_cursor}return{root_event_id:e,nodes:[...t.values()]}}emitCountsChangedIfSettled(e){let t=e.map(i=>`${i.id}:${i.state??""}`).sort().join("|");this.lastLiveSignature&&t!==this.lastLiveSignature&&this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),this.lastLiveSignature=t}willUpdate(e){e.has("initialRunId")&&this.initialRunId&&this.runIdInput!==this.initialRunId&&(this.runIdInput=this.initialRunId)}updated(e){e.has("pushActive")&&(this.pushActive?this.stopLivePolling():this.ensureLivePolling(this.shouldPollLive())),this.transport&&(e.has("transport")||e.has("initialRunId"))&&(this.initialRunId?queueMicrotask(()=>void this.loadRun(this.initialRunId)):e.has("transport")&&queueMicrotask(()=>void this.discoverRuns()))}notifyPushEvent(e){if(this.transport){if(this.loading||this.refreshing){this.pendingPushRefresh=!0;return}this.refreshLive()}}reportError(e){this.error=e}async fetchRecentEvents(){let e={events:[],has_more:!1},t=this.transport?.listEvents?await this.transport.listEvents({label_skill:"escurel:run",newest_first:!0,limit:25}).catch(()=>e):e;return t.events?.length||!this.transport?.listInbox?t.events??[]:(await this.transport.listInbox({limit:25}).catch(()=>e)).events??[]}async refreshLive(){if(!this.transport||this.loading||this.refreshing)return;let e=this.runView?.runId;if(!e){this.recentRuns.length===0&&!this.runIdInput.trim()&&await this.discoverRuns();return}this.refreshing=!0;try{let t=await this.fetchRecentEvents();t.length&&(this.recentRuns=Wr(t)),await this.loadRun(e,{inPlace:!0})}finally{this.refreshing=!1,this.pendingPushRefresh&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive()))}}async discoverRuns(){if(this.transport){this.loading=!0,this.error=void 0;try{let[e,t]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills().catch(()=>[])]);this.runtimes=e.runtimes??[],this.skills=t,this.recentRuns=Wr(await this.fetchRecentEvents()),this.discovered=!0;let i=this.recentRuns[0]?.runId;i?(this.runIdInput=i,await this.loadRun(i)):(this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0,this.transcript=void 0,this.cachedTranscript=void 0)}catch(e){this.error=e instanceof Error?e.message:String(e),this.discovered=!0}finally{this.loading=!1,this.pendingPushRefresh&&!this.refreshing&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive()))}}}async fetchTranscriptState(e){if(!this.transport?.fetchRunTranscript)return{status:"absent",message:"Transcripts are not exposed by this server."};try{let t=await this.transport.fetchRunTranscript(e);if(t?.blob?.bytes_base64){let i=Za(t.blob.bytes_base64);return{status:"ready",records:ed(i)}}return{status:"absent",message:"No transcript stored for this run."}}catch(t){let i=X(t),s=(t instanceof Me?t.code:void 0)??i;return s.includes("transcript_absent")?{status:"absent",message:"No transcript stored for this run."}:s.includes("transcript_expired")?{status:"expired",message:"This run transcript is past its retention window."}:s.includes("run_not_found")?{status:"not-found",message:"Transcript unavailable for this run."}:{status:"error",message:i}}}async loadRun(e,t={}){let i=e.trim();if(!this.transport||!i)return;let s=t.inPlace===!0,a=s?this.loadGeneration:++this.loadGeneration;s||(this.loading=!0,this.error=void 0,this.runIdInput=i,this.cachedTranscript=void 0,this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0,this.transcript=void 0,this.rootEventId=void 0,this.runPageId=void 0,this.lineage=void 0,this.collapsed=new Set,this.steerReplyState=void 0,this.selectedThreadNodeId="",this.approvedPlanInfo=void 0);try{let[d,l]=await Promise.all([this.transport.listEvents?.({run_id:i})??Promise.resolve({events:[],has_more:!1}),this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:this.runtimes})):Promise.resolve({runtimes:this.runtimes})]);if(a!==this.loadGeneration)return;this.runtimes=l.runtimes??this.runtimes;let u=d.events.find(D=>D.root_event_id)?.root_event_id??d.events[0]?.event_id;this.rootEventId=u;let h=d.events.find(D=>D.title==="run-started")??d.events[0];this.runPageId=h?.instance_page_id??d.events.find(D=>D.instance_page_id)?.instance_page_id??void 0;let g=u?await this.fetchFullLineage(u):{root_event_id:i,nodes:[]};if(a!==this.loadGeneration)return;let v=this.transport.getRunToolCalls?await this.transport.getRunToolCalls({run_id:i,limit:100}).catch(()=>({run_id:i,calls:[],next_after:null})):{run_id:i,calls:[],next_after:null};if(a!==this.loadGeneration)return;let m=id(i,d.events,g.nodes??[],this.runtimes),b=s?this.runView:void 0,y=Vr(b?{...m,calls:b.calls,nextAfter:b.nextAfter}:m,v);this.runView=y;let C=g.nodes??[];this.approvedPlanInfo=jr(C).get(i),this.lineage=u&&C.length?{rootEventId:u,nodes:C}:void 0,this.layoutThread(),this.emitCountsChangedIfSettled(C),y.status==="running"||C.some(D=>D.type==="run"&&D.state==="running")?this.ensureLivePolling(!0):this.approvedPlanInfo&&(!this.approvedPlanInfo.executingRunId||C.some(D=>D.id===this.approvedPlanInfo?.executingRunId&&D.state==="running"))?this.ensureLivePolling(!0):s&&this.ensureLivePolling(!1);let M=os(d.events,i),R=M!=="Run"?M:y.skill??M,F=this.approvedPlanInfo&&y.status.trim().toLowerCase()==="planned"?"approved":xe(y.status);if(this.recentRuns=this.recentRuns.map(D=>D.runId===i?{...D,title:R,status:F}:D),s&&this.cachedTranscript?.status==="ready"&&y.status!=="running")return;let H=await this.fetchTranscriptState(i);if(a!==this.loadGeneration)return;this.cachedTranscript=H,this.transcript=H,this.discovered=!0}catch(d){if(a!==this.loadGeneration||s)return;this.error=X(d)}finally{a===this.loadGeneration&&(this.loading=!1,!s&&this.pendingPushRefresh&&!this.refreshing&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive())))}}layoutThread(){let e=this.lineage?ad(this.lineage.rootEventId,this.lineage.nodes,this.collapsed):void 0;this.threadView=e?.view,this.threadLayout=e?.layout,this.threadFocus=e?.focus}askHost(e,t,i){this.dispatchEvent(new CustomEvent(e,{detail:t,bubbles:!0,composed:!0,cancelable:!0}))&&(this.controlBanner={tone:"warn",text:`This view cannot open it here. ${i}`})}openPage(e){e&&this.askHost("escurel-open-page",{pageId:e},`Page: ${e}`)}openDraft(e){this.askHost("escurel-review-draft",{draftId:e},`Draft: ${e}`)}viewSkill(e){e&&this.askHost("escurel-view-skill",{skill:e},`Skill: ${e}`)}async loadMoreCalls(e){let t=this.runView;if(!t||!this.transport?.getRunToolCalls)return;let i=this.loadGeneration;try{let s=await this.transport.getRunToolCalls({run_id:t.runId,limit:100,after:e});i===this.loadGeneration&&this.runView&&(this.runView=Vr(this.runView,s))}catch(s){if(i!==this.loadGeneration||!this.runView)return;this.controlBanner={tone:"error",text:`Could not load more steps: ${X(s)}`},this.runView={...this.runView}}}async handleThreadMessage(e){let t="nodeId"in e?this.threadView?.nodes.find(i=>i.id===e.nodeId):void 0;switch(e.type){case"toggle-collapse":this.collapsed.delete(e.nodeId)||this.collapsed.add(e.nodeId),this.layoutThread();return;case"expand-all":this.collapsed.clear(),this.layoutThread();return;case"open-node":if(!t)return;t.target.open==="run"?await this.showRun(t.target.runId):t.target.open==="page"&&t.target.pageId?this.openPage(t.target.pageId):t.target.open==="review"&&t.target.draftId?this.openDraft(t.target.draftId):this.openPage(t.pageId);return;case"select-node":this.selectedThreadNodeId=e.nodeId;return;case"open-link":e.link==="skill"?this.viewSkill(t?.skill):e.link==="page"?this.openPage(t?.pageId):e.link==="run"&&t?.runId?await this.showRun(t.runId):e.link==="review"&&t?.kind==="draft"&&this.openDraft(t.id);return;case"view-skill":this.viewSkill(e.skill);return;case"open-wikilink":this.askHost("escurel-wikilink",{wikilink:e.wikilink},`Link: ${e.wikilink}`);return;case"start-skill":this.triggerOpen=!0;return;case"promote":case"discard":e.draftId&&this.openDraft(e.draftId);return;case"run-control":e.runId&&await this.handleRunMessage({type:"run-control",action:e.action,runId:e.runId});return;case"refresh":await this.refreshLive();return;case"ready":return;default:}}async showRun(e){this.subTab="detail",this.runView?.runId!==e&&await this.loadRun(e)}async dispatchControl(e){return this.transport?this.transport.sendRunControl?this.transport.sendRunControl(e):Tt(this.transport,e):{kind:"refused",message:"No transport connected."}}async runTenantControl(e){if(!this.runnerActionPending){this.runnerActionPending=!0,this.controlBanner=void 0;try{let t=await this.dispatchControl({action:e});t.kind==="refused"?this.controlBanner={tone:"error",text:t.message}:t.kind==="result"?(this.runnerPaused=e==="pause",this.controlBanner={tone:"ok",text:at(t.result)}):t.kind==="timeout"&&(this.runnerPaused=e==="pause",this.controlBanner={tone:"warn",text:t.lookupFailed?"Control sent, but the answer could not be read.":"Control sent. Waiting for runner to act."})}finally{this.runnerActionPending=!1}}}async handleRunMessage(e){if(!(!e||typeof e!="object"))switch(e.type){case"load-transcript":{if(this.cachedTranscript&&this.cachedTranscript.status!=="error")this.transcript={...this.cachedTranscript};else if(this.runIdInput.trim()){let t=await this.fetchTranscriptState(this.runIdInput.trim());this.cachedTranscript=t,this.transcript=t}else this.transcript={status:"absent",message:"No run selected."};return}case"open-thread":this.subTab="thread";return;case"open-page":this.openPage(e.pageId);return;case"open-produced":this.openPage(this.runView?.producedPageId);return;case"open-output":{let t=this.runView?.calls.find(i=>i.seq===e.seq)?.output;t?.draftId?this.openDraft(t.draftId):this.openPage(t?.branch?t.basePageId:t?.pageId);return}case"view-skill":this.viewSkill(e.skill);return;case"propose-skill-improvement":{let t=this.runView?.skill;t&&this.askHost("escurel-propose-skill-improvement",{skill:t,runId:this.runView.runId},`Skill: ${t}`);return}case"load-more-calls":await this.loadMoreCalls(e.after);return;case"ready":return;case"refresh":this.runIdInput.trim()?await this.loadRun(this.runIdInput.trim()):await this.discoverRuns();return;case"copy-run-id":this.runIdInput&&await navigator.clipboard?.writeText(this.runIdInput).catch(()=>{});return;case"copy-trace-id":await navigator.clipboard?.writeText(e.traceId).catch(()=>{});return;case"steer":{let t=this.runView?.runId??this.runIdInput.trim();if(!t)return;let i=await this.dispatchControl({action:"inject",runId:t,text:e.text}),s=Rn(i);this.steerReplyState=s,this.controlBanner={tone:s.sent?"ok":"error",text:s.message};return}case"run-control":{let t=e.runId||this.runView?.runId||this.runIdInput.trim();if(e.action==="approve"){if(this.approving)return;if(!this.transport?.captureEvent){this.controlBanner={tone:"error",text:"This transport does not support approving plans."};return}let a=this.runView?.skill;if(!a||a.startsWith("escurel:")){this.controlBanner={tone:"error",text:"Cannot approve plan: skill name is unavailable for this run."};return}if(!t){this.controlBanner={tone:"error",text:"Cannot approve plan: run id is unavailable."};return}this.approving=!0;try{let d=this.lineage?.nodes.find(M=>M.id===this.rootEventId),l=this.lineage?.nodes.find(M=>M.id===t),u=(typeof l?.parent=="string"&&l.parent.trim()?l.parent.trim():void 0)??this.rootEventId,h=typeof d?.title=="string"&&d.title.trim()?d.title.trim():"",g="",v;if(u&&this.transport.listEvents){let R=(await this.transport.listEvents({event_id:u}).catch(()=>({events:[],has_more:!1}))).events[0];R&&(R.title?.trim()&&(h=R.title.trim()),R.body?.trim()&&(g=R.body.trim()),R.instance_page_id?.trim()&&(v=R.instance_page_id.trim()))}let m=this.runView?.targetPageId||this.runPageId||v||(typeof d?.instance_page_id=="string"?d.instance_page_id:void 0),b=h?h.startsWith("Approve:")?h:`Approve: ${h}`:void 0,y=In({skill:a,...m?{pageId:m}:{},planRunId:t,...this.runView?.harness?{harness:this.runView.harness}:{},...b?{title:b}:{},...g?{body:g}:{}}),C=await this.transport.captureEvent(y);this.controlBanner={tone:"ok",text:`Plan approved; queued event ${C.event_id}.`,...C.run_id?{newRunId:C.run_id}:{}};let w=await this.fetchRecentEvents();w.length&&(this.recentRuns=Wr(w)),this.runIdInput.trim()&&await this.loadRun(this.runIdInput.trim(),{inPlace:!0}),this.ensureLivePolling(!0),this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"runs-approve",eventId:C.event_id,runId:C.run_id}})),this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0}))}catch(d){this.controlBanner={tone:"error",text:d instanceof Error?d.message:String(d)}}finally{this.approving=!1}return}let i;if(e.action==="cancel"&&t)i={action:"cancel",runId:t};else if(e.action==="retry"&&t)i={action:"retry",runId:t};else if(e.action==="requeue"){let a=this.rootEventId;if(!a){this.controlBanner={tone:"error",text:"Cannot requeue: root event ID is unavailable for this run."};return}i={action:"requeue",eventId:a}}if(!i)return;let s=await this.dispatchControl(i);s.kind==="refused"?this.controlBanner={tone:"error",text:s.message}:s.kind==="result"?(this.controlBanner={tone:s.result.outcome==="refused"?"error":"ok",text:at(s.result),...s.result.newRunId?{newRunId:s.result.newRunId}:{}},s.result.outcome!=="refused"&&(i.action==="retry"||i.action==="requeue")&&this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:`runs-${i.action}`,runId:s.result.newRunId}})),this.runIdInput.trim()&&await this.loadRun(this.runIdInput.trim())):s.kind==="timeout"&&(this.controlBanner={tone:"warn",text:s.lookupFailed?"Request sent, but the answer could not be read.":"Request sent. The runner acts on it as it polls."});return}default:}}renderThreadSelectionBar(){let e=this.threadView?.nodes.find(i=>i.id===this.selectedThreadNodeId);if(!e)return c;let t=e.chips[0]?gt(e.chips[0].text).text:"";return o`<div class="thread-action-bar" role="region" aria-label="Selected node actions">
+    `]}disconnectedCallback(){this.stopLivePolling(),super.disconnectedCallback()}stopLivePolling(){this.livePollTimer!==void 0&&(clearInterval(this.livePollTimer),this.livePollTimer=void 0),this.livePollStartedAt=0}shouldPollLive(){let e=this.lineage?.nodes??[];return this.runView?.status==="running"||e.some(i=>i.type==="run"&&i.state==="running")?!0:!!(this.approvedPlanInfo&&(!this.approvedPlanInfo.executingRunId||e.some(i=>i.id===this.approvedPlanInfo?.executingRunId&&i.state==="running")))}ensureLivePolling(e){if(!e||this.pushActive){this.stopLivePolling();return}this.livePollTimer===void 0&&(this.livePollStartedAt=Date.now(),this.livePollTimer=setInterval(()=>{if(this.pushActive||Date.now()-this.livePollStartedAt>12e4){this.stopLivePolling();return}this.refreshLive()},2500))}async fetchFullLineage(e){if(!this.transport?.listLineage)return{root_event_id:e,nodes:[]};let t=new Map,i;for(let s=0;s<20;s+=1){let a=await this.transport.listLineage({root_event_id:e,...i?{cursor:i}:{}}).catch(()=>null);if(!a)break;for(let d of a.nodes??[]){let l=t.get(d.id);if(!l)t.set(d.id,{...d});else{let g=Object.fromEntries(Object.entries(d).filter(([,u])=>u!=null));t.set(d.id,{...l,...g})}}if(!a.next_cursor||a.next_cursor===i)break;i=a.next_cursor}return{root_event_id:e,nodes:[...t.values()]}}emitCountsChangedIfSettled(e){let t=e.map(i=>`${i.id}:${i.state??""}`).sort().join("|");this.lastLiveSignature&&t!==this.lastLiveSignature&&this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),this.lastLiveSignature=t}willUpdate(e){e.has("initialRunId")&&this.initialRunId&&this.runIdInput!==this.initialRunId&&(this.runIdInput=this.initialRunId)}updated(e){e.has("pushActive")&&(this.pushActive?this.stopLivePolling():this.ensureLivePolling(this.shouldPollLive())),this.transport&&(e.has("transport")||e.has("initialRunId"))&&(this.initialRunId?queueMicrotask(()=>void this.loadRun(this.initialRunId)):e.has("transport")&&queueMicrotask(()=>void this.discoverRuns()))}notifyPushEvent(e){if(this.transport){if(this.loading||this.refreshing){this.pendingPushRefresh=!0;return}this.refreshLive()}}reportError(e){this.error=e}async fetchRecentEvents(){let e={events:[],has_more:!1},t=this.transport?.listEvents?await this.transport.listEvents({label_skill:"escurel:run",newest_first:!0,limit:25}).catch(()=>e):e;return t.events?.length||!this.transport?.listInbox?t.events??[]:(await this.transport.listInbox({limit:25}).catch(()=>e)).events??[]}async refreshLive(){if(!this.transport||this.loading||this.refreshing)return;let e=this.runView?.runId;if(!e){this.recentRuns.length===0&&!this.runIdInput.trim()&&await this.discoverRuns();return}this.refreshing=!0;try{let t=await this.fetchRecentEvents();t.length&&(this.recentRuns=Zr(t)),await this.loadRun(e,{inPlace:!0})}finally{this.refreshing=!1,this.pendingPushRefresh&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive()))}}async discoverRuns(){if(this.transport){this.loading=!0,this.error=void 0;try{let[e,t]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills().catch(()=>[])]);this.runtimes=e.runtimes??[],this.skills=t,this.recentRuns=Zr(await this.fetchRecentEvents()),this.discovered=!0;let i=this.recentRuns[0]?.runId;i?(this.runIdInput=i,await this.loadRun(i)):(this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0,this.transcript=void 0,this.cachedTranscript=void 0)}catch(e){this.error=e instanceof Error?e.message:String(e),this.discovered=!0}finally{this.loading=!1,this.pendingPushRefresh&&!this.refreshing&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive()))}}}async fetchTranscriptState(e,t){if(!this.transport?.fetchRunTranscript)return{status:"absent",message:"Transcripts are not exposed by this server."};let i=t?.trim().toLowerCase()==="running";try{let s=await this.transport.fetchRunTranscript(e);if(s?.blob?.bytes_base64){let a=Li(s.blob.bytes_base64);return{status:"ready",records:zi(a),raw:a,...typeof s.blob.size=="number"?{bytes:s.blob.size}:{}}}return i?{status:"pending",message:"The transcript is stored when the run finishes."}:{status:"absent",message:"No transcript stored for this run."}}catch(s){let a=Z(s),d=(s instanceof Le?s.code:void 0)??a;return d.includes("transcript_absent")?i?{status:"pending",message:"The transcript is stored when the run finishes."}:{status:"absent",message:"No transcript stored for this run."}:d.includes("transcript_expired")?{status:"expired",message:"This run transcript is past its retention window."}:d.includes("run_not_found")?i?{status:"pending",message:"The transcript is stored when the run finishes."}:{status:"not-found",message:"Transcript unavailable for this run."}:{status:"error",message:a}}}async retryTranscript(){let e=this.runView?.runId||this.runIdInput.trim();if(!e)return;let t=this.loadGeneration;this.cachedTranscript=void 0,this.transcript={status:"loading"};let i=await this.fetchTranscriptState(e,this.runView?.status);t===this.loadGeneration&&(this.cachedTranscript=i,this.transcript=i)}async loadRun(e,t={}){let i=e.trim();if(!this.transport||!i)return;let s=t.inPlace===!0,a=s?this.loadGeneration:++this.loadGeneration;s||(this.loading=!0,this.error=void 0,this.runIdInput=i,this.cachedTranscript=void 0,this.runView=void 0,this.threadView=void 0,this.threadLayout=void 0,this.threadFocus=void 0,this.transcript=void 0,this.rootEventId=void 0,this.runPageId=void 0,this.lineage=void 0,this.collapsed=new Set,this.steerReplyState=void 0,this.selectedThreadNodeId="",this.approvedPlanInfo=void 0);try{let[d,l]=await Promise.all([this.transport.listEvents?.({run_id:i})??Promise.resolve({events:[],has_more:!1}),this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:this.runtimes})):Promise.resolve({runtimes:this.runtimes})]);if(a!==this.loadGeneration)return;this.runtimes=l.runtimes??this.runtimes;let g=d.events.find(D=>D.root_event_id)?.root_event_id??d.events[0]?.event_id;this.rootEventId=g;let u=d.events.find(D=>D.title==="run-started")??d.events[0];this.runPageId=u?.instance_page_id??d.events.find(D=>D.instance_page_id)?.instance_page_id??void 0;let p=g?await this.fetchFullLineage(g):{root_event_id:i,nodes:[]};if(a!==this.loadGeneration)return;let v=this.transport.getRunToolCalls?await this.transport.getRunToolCalls({run_id:i,limit:100}).catch(()=>({run_id:i,calls:[],next_after:null})):{run_id:i,calls:[],next_after:null};if(a!==this.loadGeneration)return;let m=Pd(i,d.events,p.nodes??[],this.runtimes),b=s?this.runView:void 0,y=Xr(b?{...m,calls:b.calls,nextAfter:b.nextAfter}:m,v);this.runView=y;let I=p.nodes??[];this.approvedPlanInfo=en(I).get(i),this.lineage=g&&I.length?{rootEventId:g,nodes:I}:void 0,this.layoutThread(),this.emitCountsChangedIfSettled(I),y.status==="running"||I.some(D=>D.type==="run"&&D.state==="running")?this.ensureLivePolling(!0):this.approvedPlanInfo&&(!this.approvedPlanInfo.executingRunId||I.some(D=>D.id===this.approvedPlanInfo?.executingRunId&&D.state==="running"))?this.ensureLivePolling(!0):s&&this.ensureLivePolling(!1);let E=$s(d.events,i),R=E!=="Run"?E:y.skill??E,P=this.approvedPlanInfo&&y.status.trim().toLowerCase()==="planned"?"approved":he(y.status);if(this.recentRuns=this.recentRuns.map(D=>D.runId===i?{...D,title:R,status:P}:D),s&&this.cachedTranscript?.status==="ready"&&y.status!=="running")return;let H=await this.fetchTranscriptState(i,y.status);if(a!==this.loadGeneration)return;this.cachedTranscript=H,this.transcript=H,this.discovered=!0}catch(d){if(a!==this.loadGeneration||s)return;this.error=Z(d)}finally{a===this.loadGeneration&&(this.loading=!1,!s&&this.pendingPushRefresh&&!this.refreshing&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refreshLive())))}}layoutThread(){let e=this.lineage?Ld(this.lineage.rootEventId,this.lineage.nodes,this.collapsed):void 0;this.threadView=e?.view,this.threadLayout=e?.layout,this.threadFocus=e?.focus}askHost(e,t,i){this.dispatchEvent(new CustomEvent(e,{detail:t,bubbles:!0,composed:!0,cancelable:!0}))&&(this.controlBanner={tone:"warn",text:`This view cannot open it here. ${i}`})}openPage(e){e&&this.askHost("escurel-open-page",{pageId:e},`Page: ${e}`)}openDraft(e){this.askHost("escurel-review-draft",{draftId:e},`Draft: ${e}`)}viewSkill(e){e&&this.askHost("escurel-view-skill",{skill:e},`Skill: ${e}`)}openRunnerLog(e){let t=(e??this.runView?.runId??this.runIdInput).trim();t&&this.askHost("escurel-open-runner-log",{runId:t},`Local runner.log for run ${t}`)}async loadMoreCalls(e){let t=this.runView;if(!t||!this.transport?.getRunToolCalls)return;let i=this.loadGeneration;try{let s=await this.transport.getRunToolCalls({run_id:t.runId,limit:100,after:e});i===this.loadGeneration&&this.runView&&(this.runView=Xr(this.runView,s))}catch(s){if(i!==this.loadGeneration||!this.runView)return;this.controlBanner={tone:"error",text:`Could not load more steps: ${Z(s)}`},this.runView={...this.runView}}}async handleThreadMessage(e){let t="nodeId"in e?this.threadView?.nodes.find(i=>i.id===e.nodeId):void 0;switch(e.type){case"toggle-collapse":this.collapsed.delete(e.nodeId)||this.collapsed.add(e.nodeId),this.layoutThread();return;case"expand-all":this.collapsed.clear(),this.layoutThread();return;case"open-node":if(!t)return;t.target.open==="run"?await this.showRun(t.target.runId):t.target.open==="page"&&t.target.pageId?this.openPage(t.target.pageId):t.target.open==="review"&&t.target.draftId?this.openDraft(t.target.draftId):this.openPage(t.pageId);return;case"select-node":this.selectedThreadNodeId=e.nodeId;return;case"open-link":e.link==="skill"?this.viewSkill(t?.skill):e.link==="page"?this.openPage(t?.pageId):e.link==="run"&&t?.runId?await this.showRun(t.runId):e.link==="review"&&t?.kind==="draft"&&this.openDraft(t.id);return;case"view-skill":this.viewSkill(e.skill);return;case"open-wikilink":this.askHost("escurel-wikilink",{wikilink:e.wikilink},`Link: ${e.wikilink}`);return;case"start-skill":this.triggerOpen=!0;return;case"promote":case"discard":e.draftId&&this.openDraft(e.draftId);return;case"run-control":e.runId&&await this.handleRunMessage({type:"run-control",action:e.action,runId:e.runId});return;case"refresh":await this.refreshLive();return;case"ready":return;default:}}async showRun(e){this.subTab="detail",this.runView?.runId!==e&&await this.loadRun(e)}async dispatchControl(e){return this.transport?this.transport.sendRunControl?this.transport.sendRunControl(e):Et(this.transport,e):{kind:"refused",message:"No transport connected."}}async runTenantControl(e){if(!this.runnerActionPending){this.runnerActionPending=!0,this.controlBanner=void 0;try{let t=await this.dispatchControl({action:e});t.kind==="refused"?this.controlBanner={tone:"error",text:t.message}:t.kind==="result"?(this.runnerPaused=e==="pause",this.controlBanner={tone:"ok",text:lt(t.result)}):t.kind==="timeout"&&(this.runnerPaused=e==="pause",this.controlBanner={tone:"warn",text:t.lookupFailed?"Control sent, but the answer could not be read.":"Control sent. Waiting for runner to act."})}finally{this.runnerActionPending=!1}}}async handleRunMessage(e){if(!(!e||typeof e!="object"))switch(e.type){case"load-transcript":{if(this.cachedTranscript?.status==="ready")this.transcript={...this.cachedTranscript};else if(this.runIdInput.trim()){let t=await this.fetchTranscriptState(this.runIdInput.trim(),this.runView?.status);this.cachedTranscript=t,this.transcript=t}else this.transcript={status:"absent",message:"No run selected."};return}case"open-thread":this.subTab="thread";return;case"open-page":this.openPage(e.pageId);return;case"open-produced":this.openPage(this.runView?.producedPageId);return;case"open-output":{let t=this.runView?.calls.find(i=>i.seq===e.seq)?.output;t?.draftId?this.openDraft(t.draftId):this.openPage(t?.branch?t.basePageId:t?.pageId);return}case"view-skill":this.viewSkill(e.skill);return;case"propose-skill-improvement":{let t=this.runView?.skill;t&&this.askHost("escurel-propose-skill-improvement",{skill:t,runId:this.runView.runId},`Skill: ${t}`);return}case"load-more-calls":await this.loadMoreCalls(e.after);return;case"ready":return;case"refresh":this.runIdInput.trim()?await this.loadRun(this.runIdInput.trim()):await this.discoverRuns();return;case"copy-run-id":this.runIdInput&&await navigator.clipboard?.writeText(this.runIdInput).catch(()=>{});return;case"copy-trace-id":await navigator.clipboard?.writeText(e.traceId).catch(()=>{});return;case"steer":{let t=this.runView?.runId??this.runIdInput.trim();if(!t)return;let i=await this.dispatchControl({action:"inject",runId:t,text:e.text}),s=Bn(i);this.steerReplyState=s,this.controlBanner={tone:s.sent?"ok":"error",text:s.message};return}case"run-control":{let t=e.runId||this.runView?.runId||this.runIdInput.trim();if(e.action==="approve"){if(this.approving)return;if(!this.transport?.captureEvent){this.controlBanner={tone:"error",text:"This transport does not support approving plans."};return}let a=this.runView?.skill;if(!a||a.startsWith("escurel:")){this.controlBanner={tone:"error",text:"Cannot approve plan: skill name is unavailable for this run."};return}if(!t){this.controlBanner={tone:"error",text:"Cannot approve plan: run id is unavailable."};return}this.approving=!0;try{let d=this.lineage?.nodes.find(E=>E.id===this.rootEventId),l=this.lineage?.nodes.find(E=>E.id===t),g=(typeof l?.parent=="string"&&l.parent.trim()?l.parent.trim():void 0)??this.rootEventId,u=typeof d?.title=="string"&&d.title.trim()?d.title.trim():"",p="",v;if(g&&this.transport.listEvents){let R=(await this.transport.listEvents({event_id:g}).catch(()=>({events:[],has_more:!1}))).events[0];R&&(R.title?.trim()&&(u=R.title.trim()),R.body?.trim()&&(p=R.body.trim()),R.instance_page_id?.trim()&&(v=R.instance_page_id.trim()))}let m=this.runView?.targetPageId||this.runPageId||v||(typeof d?.instance_page_id=="string"?d.instance_page_id:void 0),b=u?u.startsWith("Approve:")?u:`Approve: ${u}`:void 0,y=Dn({skill:a,...m?{pageId:m}:{},planRunId:t,...this.runView?.harness?{harness:this.runView.harness}:{},...b?{title:b}:{},...p?{body:p}:{}}),I=await this.transport.captureEvent(y);this.controlBanner={tone:"ok",text:`Plan approved; queued event ${I.event_id}.`,...I.run_id?{newRunId:I.run_id}:{}};let k=await this.fetchRecentEvents();k.length&&(this.recentRuns=Zr(k)),this.runIdInput.trim()&&await this.loadRun(this.runIdInput.trim(),{inPlace:!0}),this.ensureLivePolling(!0),this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"runs-approve",eventId:I.event_id,runId:I.run_id}})),this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0}))}catch(d){this.controlBanner={tone:"error",text:d instanceof Error?d.message:String(d)}}finally{this.approving=!1}return}let i;if(e.action==="cancel"&&t)i={action:"cancel",runId:t};else if(e.action==="retry"&&t)i={action:"retry",runId:t};else if(e.action==="requeue"){let a=this.rootEventId;if(!a){this.controlBanner={tone:"error",text:"Cannot requeue: root event ID is unavailable for this run."};return}i={action:"requeue",eventId:a}}if(!i)return;let s=await this.dispatchControl(i);s.kind==="refused"?this.controlBanner={tone:"error",text:s.message}:s.kind==="result"?(this.controlBanner={tone:s.result.outcome==="refused"?"error":"ok",text:lt(s.result),...s.result.newRunId?{newRunId:s.result.newRunId}:{}},s.result.outcome!=="refused"&&(i.action==="retry"||i.action==="requeue")&&this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:`runs-${i.action}`,runId:s.result.newRunId}})),this.runIdInput.trim()&&await this.loadRun(this.runIdInput.trim())):s.kind==="timeout"&&(this.controlBanner={tone:"warn",text:s.lookupFailed?"Request sent, but the answer could not be read.":"Request sent. The runner acts on it as it polls."});return}default:}}renderThreadSelectionBar(){let e=this.threadView?.nodes.find(i=>i.id===this.selectedThreadNodeId);if(!e)return c;let t=e.chips[0]?bt(e.chips[0].text).text:"";return o`<div class="thread-action-bar" role="region" aria-label="Selected node actions">
       <span class="thread-action-kind">${e.subtitle||e.kind}</span>
       <strong>${e.title}</strong>
       ${t?o`<span class="badge">${t}</span>`:c}
@@ -7357,6 +7869,58 @@ ${t.target_page_id}`}
             Approve Plan
           </button>`:c}
       ${e.skill?o`<button type="button" @click=${()=>this.viewSkill(e.skill)}>View Skill</button>`:c}
+    </div>`}transcriptMetaSummary(){let e=this.transcript?.status==="ready"?this.transcript:void 0,t=this.runView?.transcript,i=e?e.records.length:t?.records,s=e?.bytes??t?.bytes;if(i!==void 0&&i>0){let a=[`${i} ${i===1?"record":"records"}`];return s!==void 0&&s>0&&a.push(Bi(s)),{count:i,text:a.join(" \xB7 ")}}return!this.transcript||this.transcript.status==="loading"?{text:"Loading transcript\u2026"}:this.transcript.status==="pending"?{text:"Stored when run finishes"}:this.transcript.status==="ready"?{count:0,text:"0 records"}:{text:"No stored transcript"}}renderRunLogStrip(){let e=this.runView;if(!e)return c;let t=this.transcriptMetaSummary();return o`<div class="run-log-strip" role="region" aria-label="Run log and transcript">
+      <div class="run-log-strip-info">
+        <span class="run-log-strip-title">Log &amp; Transcript</span>
+        <span class="run-log-strip-meta">${t.text}</span>
+      </div>
+      <div class="run-log-strip-actions">
+        <button
+          type="button"
+          data-action="open-transcript"
+          @click=${()=>{this.subTab="log"}}
+        >
+          View Log &amp; Transcript
+        </button>
+        <button
+          type="button"
+          data-action="open-runner-log"
+          @click=${()=>this.openRunnerLog(e.runId)}
+        >
+          Open local runner.log
+        </button>
+      </div>
+    </div>`}renderLogPane(){let e=this.runView;if(!e)return c;let t=this.transcriptMetaSummary(),i=e.status==="failed"||e.status==="dead_letter"?"bad":e.status==="processed"||e.status==="planned"?"ok":"accent";return o`<div class="runs-detail-measure">
+      <div class="log-pane-header">
+        <div class="log-pane-heading">
+          <h2>${tr(e).title}</h2>
+          <span class=${`badge ${i}`}>${he(e.status)}</span>
+          <span class="run-log-strip-meta">${t.text}</span>
+        </div>
+        <div class="log-pane-actions">
+          <button
+            type="button"
+            data-action="refresh-transcript"
+            @click=${()=>void this.retryTranscript()}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            data-action="open-runner-log"
+            @click=${()=>this.openRunnerLog(e.runId)}
+          >
+            Open local runner.log
+          </button>
+        </div>
+      </div>
+      <escurel-run-transcript
+        .state=${this.transcript}
+        .runId=${e.runId}
+        .showLocalLogAction=${!0}
+        @escurel-transcript-retry=${()=>void this.retryTranscript()}
+        @escurel-open-runner-log=${s=>{s.stopPropagation(),this.openRunnerLog(s.detail?.runId??e.runId)}}
+      ></escurel-run-transcript>
     </div>`}renderInlineLineageStrip(){let e=this.threadView?.nodes??[];if(!e.length)return c;let t=e.length>5,i=t?[e[0],...e.filter(s=>s.id===this.runView?.runId&&s.id!==e[0].id&&s.id!==e.at(-1).id),e.at(-1)]:e;return o`<div class="lineage-strip" aria-label="Lineage">
       <span class="lineage-strip-label">Lineage:</span>
       ${i.map((s,a)=>o`
@@ -7367,7 +7931,7 @@ ${t.target_page_id}`}
             @click=${()=>void this.handleThreadMessage({type:"open-node",nodeId:s.id})}
           >
             <strong>${s.title}</strong>
-            ${s.chips[0]?o`<span class="muted">${gt(s.chips[0].text).text}</span>`:c}
+            ${s.chips[0]?o`<span class="muted">${bt(s.chips[0].text).text}</span>`:c}
           </button>
         `)}
       ${t?o`<button
@@ -7377,8 +7941,8 @@ ${t.target_page_id}`}
           >
             View full graph (${e.length} nodes) →
           </button>`:c}
-    </div>`}render(){let e=!this.loading&&!this.runView&&this.discovered,t=!!(this.threadView&&this.threadLayout&&this.threadFocus),i=ie(this.runtimes),s=i.onlineCount>0,a=this.runFilter.trim().toLowerCase(),d=a?this.recentRuns.filter(h=>h.title.toLowerCase().includes(a)||h.runId.toLowerCase().includes(a)||h.status.toLowerCase().includes(a)):this.recentRuns,l=this.loading||this.runnerActionPending||this.approving,u=this.approving?"Approving plan\u2026":this.runnerActionPending?this.runnerPaused?"Resuming runner\u2026":"Pausing runner\u2026":`Loading run ${this.runIdInput||""}\u2026`.trim();return o`
-      ${l?o`<div class="escurel-progress-bar" role="progressbar" aria-label=${u}></div>`:c}
+    </div>`}render(){let e=!this.loading&&!this.runView&&this.discovered,t=!!(this.threadView&&this.threadLayout&&this.threadFocus),i=oe(this.runtimes),s=i.onlineCount>0,a=this.runFilter.trim().toLowerCase(),d=a?this.recentRuns.filter(u=>u.title.toLowerCase().includes(a)||u.runId.toLowerCase().includes(a)||u.status.toLowerCase().includes(a)):this.recentRuns,l=this.loading||this.runnerActionPending||this.approving,g=this.approving?"Approving plan\u2026":this.runnerActionPending?this.runnerPaused?"Resuming runner\u2026":"Pausing runner\u2026":`Loading run ${this.runIdInput||""}\u2026`.trim();return o`
+      ${l?o`<div class="escurel-progress-bar" role="progressbar" aria-label=${g}></div>`:c}
       ${this.hideHeader?c:o`<header class="runs-header">
             <span class="title">Runs &amp; Harnesses</span>
             <button
@@ -7394,9 +7958,9 @@ ${t.target_page_id}`}
             ${s?`${i.onlineCount} runner${i.onlineCount===1?"":"s"} online (${i.liveRuns}/${i.maxConcurrent||"\u221E"}) \u25BE`:"No runner online \u25BE"}
           </summary>
           <div class="runner-popover">
-            ${i.onlineRunners.length?i.onlineRunners.map(h=>o`<span class="muted">${h.runner_id}</span>`):o`<span class="muted">No active local or external runner connected.</span>`}
+            ${i.onlineRunners.length?i.onlineRunners.map(u=>o`<span class="muted">${u.runner_id}</span>`):o`<span class="muted">No active local or external runner connected.</span>`}
             ${i.harnesses.length?o`<div class="runner-popover-harnesses">
-                  ${i.harnesses.map(h=>o`<span class="badge accent">${h.name}</span>`)}
+                  ${i.harnesses.map(u=>o`<span class="badge accent">${u.name}</span>`)}
                 </div>`:c}
           </div>
         </details>
@@ -7426,9 +7990,17 @@ ${t.target_page_id}`}
           </button>
           <button
             type="button"
+            data-subtab="log"
+            aria-pressed=${this.subTab==="log"?"true":"false"}
+            @click=${()=>{this.subTab="log";let u=this.runIdInput.trim();u&&u!==this.runView?.runId&&!this.loading&&this.loadRun(u)}}
+          >
+            Log &amp; Transcript${(()=>{let u=this.transcriptMetaSummary().count;return u&&u>0?o`<span class="subtab-count">${u}</span>`:c})()}
+          </button>
+          <button
+            type="button"
             data-subtab="thread"
             aria-pressed=${this.subTab==="thread"?"true":"false"}
-            @click=${()=>{this.subTab="thread";let h=this.runIdInput.trim();h&&h!==this.runView?.runId&&!this.loading&&this.loadRun(h)}}
+            @click=${()=>{this.subTab="thread";let u=this.runIdInput.trim();u&&u!==this.runView?.runId&&!this.loading&&this.loadRun(u)}}
           >
             Thread Graph
           </button>
@@ -7449,23 +8021,23 @@ ${t.target_page_id}`}
             aria-label="Filter runs or paste Run ID"
             placeholder="Filter runs or paste ID…"
             .value=${this.runFilter}
-            @input=${h=>{this.runFilter=h.target.value}}
-            @keydown=${h=>{h.key==="Enter"&&this.runFilter.trim()&&this.loadRun(this.runFilter.trim())}}
+            @input=${u=>{this.runFilter=u.target.value}}
+            @keydown=${u=>{u.key==="Enter"&&this.runFilter.trim()&&this.loadRun(this.runFilter.trim())}}
           />
           <div class="run-list">
-            ${d.map(h=>o`<button
+            ${d.map(u=>o`<button
                 type="button"
                 class="run-list-item"
-                data-run-id=${h.runId}
-                title=${h.runId}
-                aria-pressed=${this.runIdInput===h.runId?"true":"false"}
-                @click=${()=>void this.loadRun(h.runId)}
+                data-run-id=${u.runId}
+                title=${u.runId}
+                aria-pressed=${this.runIdInput===u.runId?"true":"false"}
+                @click=${()=>void this.loadRun(u.runId)}
               >
                 <span class="run-list-item-top">
-                  <span class="run-list-title">${h.title}</span>
-                  <span class="badge">${h.status}</span>
+                  <span class="run-list-title">${u.title}</span>
+                  <span class="badge">${u.status}</span>
                 </span>
-                <span class="run-list-meta" title=${h.at?Z(h.at):h.runId}>${h.at?De(h.at):h.shortId}</span>
+                <span class="run-list-meta" title=${u.at?te(u.at):u.runId}>${u.at?Oe(u.at):u.shortId}</span>
               </button>`)}
             ${!d.length&&!this.loading?o`<span class="muted run-list-empty">
                   ${this.runFilter.trim()?"Press Enter to load this Run ID.":"No runs recorded yet."}
@@ -7517,18 +8089,21 @@ ${t.target_page_id}`}
                               </button>`}
                         </div>`:c}
                     ${this.renderInlineLineageStrip()}
+                    ${this.renderRunLogStrip()}
                     <escurel-run-detail
                       .view=${this.runView}
                       .transcript=${this.transcript}
                       .steerReply=${this.steerReplyState}
-                      @escurel-message=${h=>void this.handleRunMessage(h.detail)}
+                      .showLocalLogAction=${!0}
+                      @escurel-message=${u=>void this.handleRunMessage(u.detail)}
+                      @escurel-open-runner-log=${u=>{u.stopPropagation(),this.openRunnerLog(u.detail?.runId??this.runView?.runId)}}
                     ></escurel-run-detail>
-                  </div>`:c:t?o`<div class="thread-pane">
+                  </div>`:c:this.subTab==="log"?this.runView?this.renderLogPane():c:t?o`<div class="thread-pane">
                     <escurel-thread-canvas
                       .view=${this.threadView}
                       .layout=${this.threadLayout}
                       .focus=${this.threadFocus}
-                      @escurel-message=${h=>void this.handleThreadMessage(h.detail)}
+                      @escurel-message=${u=>void this.handleThreadMessage(u.detail)}
                     ></escurel-thread-canvas>
                     ${this.renderThreadSelectionBar()}
                   </div>`:o`<div class="runs-detail-measure">
@@ -7545,9 +8120,9 @@ ${t.target_page_id}`}
         .skills=${this.skills}
         .runtimes=${this.runtimes}
         @escurel-close=${()=>{this.triggerOpen=!1}}
-        @escurel-triggered=${h=>{this.controlBanner={tone:"ok",text:`Queued event ${h.detail.eventId}.`,...h.detail.runId?{newRunId:h.detail.runId}:{}},this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"runs-dialog",eventId:h.detail.eventId,runId:h.detail.runId}}))}}
+        @escurel-triggered=${u=>{this.controlBanner={tone:"ok",text:`Queued event ${u.detail.eventId}.`,...u.detail.runId?{newRunId:u.detail.runId}:{}},this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"runs-dialog",eventId:u.detail.eventId,runId:u.detail.runId}}))}}
       ></escurel-trigger-dialog>
-    `}};p([k({attribute:!1})],N.prototype,"transport",2),p([k({type:String})],N.prototype,"initialRunId",2),p([k({type:Boolean})],N.prototype,"hideHeader",2),p([k({type:Boolean})],N.prototype,"pushActive",2),p([f()],N.prototype,"recentRuns",2),p([f()],N.prototype,"runFilter",2),p([f()],N.prototype,"runnerPaused",2),p([f()],N.prototype,"runView",2),p([f()],N.prototype,"transcript",2),p([f()],N.prototype,"threadView",2),p([f()],N.prototype,"threadLayout",2),p([f()],N.prototype,"threadFocus",2),p([f()],N.prototype,"subTab",2),p([f()],N.prototype,"loading",2),p([f()],N.prototype,"discovered",2),p([f()],N.prototype,"error",2),p([f()],N.prototype,"runIdInput",2),p([f()],N.prototype,"rootEventId",2),p([f()],N.prototype,"runPageId",2),p([f()],N.prototype,"runtimes",2),p([f()],N.prototype,"skills",2),p([f()],N.prototype,"controlBanner",2),p([f()],N.prototype,"steerReplyState",2),p([f()],N.prototype,"triggerOpen",2),p([f()],N.prototype,"runnerActionPending",2),p([f()],N.prototype,"selectedThreadNodeId",2),p([f()],N.prototype,"approving",2),p([f()],N.prototype,"approvedPlanInfo",2);customElements.get("escurel-runs-panel")||customElements.define("escurel-runs-panel",N);function dd(n){return n.map((r,e)=>{let t=r.metadata??{},i=typeof t.run_id=="string"?t.run_id:void 0;return r.role==="assistant"?{kind:"assistant",key:r.msg_id??`row-${e}`,text:r.content,ts:r.ts,status:"ok",...i?{runId:i}:{},drafts:[]}:{kind:"user",key:r.msg_id??`row-${e}`,text:r.content,ts:r.ts}})}var ke=class extends E{constructor(){super(...arguments);this.channel="#supply-chain";this.channels=["#supply-chain","#ops","#general"];this.messages=[];this.sending=!1;this.newChatCounter=1}static{this.styles=[B,A`
+    `}};h([w({attribute:!1})],N.prototype,"transport",2),h([w({type:String})],N.prototype,"initialRunId",2),h([w({type:Boolean})],N.prototype,"hideHeader",2),h([w({type:Boolean})],N.prototype,"pushActive",2),h([f()],N.prototype,"recentRuns",2),h([f()],N.prototype,"runFilter",2),h([f()],N.prototype,"runnerPaused",2),h([f()],N.prototype,"runView",2),h([f()],N.prototype,"transcript",2),h([f()],N.prototype,"threadView",2),h([f()],N.prototype,"threadLayout",2),h([f()],N.prototype,"threadFocus",2),h([f()],N.prototype,"subTab",2),h([f()],N.prototype,"loading",2),h([f()],N.prototype,"discovered",2),h([f()],N.prototype,"error",2),h([f()],N.prototype,"runIdInput",2),h([f()],N.prototype,"rootEventId",2),h([f()],N.prototype,"runPageId",2),h([f()],N.prototype,"runtimes",2),h([f()],N.prototype,"skills",2),h([f()],N.prototype,"controlBanner",2),h([f()],N.prototype,"steerReplyState",2),h([f()],N.prototype,"triggerOpen",2),h([f()],N.prototype,"runnerActionPending",2),h([f()],N.prototype,"selectedThreadNodeId",2),h([f()],N.prototype,"approving",2),h([f()],N.prototype,"approvedPlanInfo",2);customElements.get("escurel-runs-panel")||customElements.define("escurel-runs-panel",N);function Bd(n){return n.map((r,e)=>{let t=r.metadata??{},i=typeof t.run_id=="string"?t.run_id:void 0;return r.role==="assistant"?{kind:"assistant",key:r.msg_id??`row-${e}`,text:r.content,ts:r.ts,status:"ok",...i?{runId:i}:{},drafts:[]}:{kind:"user",key:r.msg_id??`row-${e}`,text:r.content,ts:r.ts}})}var $e=class extends A{constructor(){super(...arguments);this.channel="#supply-chain";this.channels=["#supply-chain","#ops","#general"];this.messages=[];this.sending=!1;this.newChatCounter=1}static{this.styles=[B,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -7585,7 +8160,7 @@ ${t.target_page_id}`}
           margin: 6px 8px 0;
         }
       }
-    `]}updated(e){(e.has("transport")||e.has("channel"))&&this.transport&&queueMicrotask(()=>void this.loadMessages())}async loadMessages(){if(this.transport?.listMessages){this.error=void 0;try{let e=await this.transport.listMessages({chat_group_id:this.channel,limit:100,direction:"asc"});this.messages=e.messages??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}}}async sendMessage(e){let t=e.trim();if(!(!t||!this.transport?.appendMessage||this.sending)){this.sending=!0,this.error=void 0;try{await this.transport.appendMessage({chat_group_id:this.channel,role:"user",content:t}),await this.loadMessages()}catch(i){this.error=i instanceof Error?i.message:String(i)}finally{this.sending=!1}}}async handleChatMessage(e){if(!(!e||typeof e!="object"))switch(e.type){case"send":await this.sendMessage(e.text);return;case"open-conversation":this.channels.includes(e.key)&&(this.channel=e.key);return;case"new-chat":{let t=`#chat-${this.newChatCounter++}`;this.channels=[...this.channels,t],this.messages=[],this.channel=t;return}case"show-run":{let t=this.buildChatState().rows.find(i=>i.key===e.key);t?.kind==="assistant"&&t.runId&&this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:{runId:t.runId},bubbles:!0,composed:!0}));return}case"open-wikilink":this.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:e.wikilink,bubbles:!0,composed:!0}));return;case"review-draft":this.dispatchEvent(new CustomEvent("escurel-review-draft",{detail:{key:e.key,index:e.index},bubbles:!0,composed:!0}));return;default:return}}buildChatState(){return{status:"ready",recent:this.channels.map(e=>({key:e,title:e,when:""})),current:{key:this.channel,title:this.channel},rows:dd(this.messages),focus:[],canSend:!this.sending}}render(){return o`
+    `]}updated(e){(e.has("transport")||e.has("channel"))&&this.transport&&queueMicrotask(()=>void this.loadMessages())}async loadMessages(){if(this.transport?.listMessages){this.error=void 0;try{let e=await this.transport.listMessages({chat_group_id:this.channel,limit:100,direction:"asc"});this.messages=e.messages??[]}catch(e){this.error=e instanceof Error?e.message:String(e)}}}async sendMessage(e){let t=e.trim();if(!(!t||!this.transport?.appendMessage||this.sending)){this.sending=!0,this.error=void 0;try{await this.transport.appendMessage({chat_group_id:this.channel,role:"user",content:t}),await this.loadMessages()}catch(i){this.error=i instanceof Error?i.message:String(i)}finally{this.sending=!1}}}async handleChatMessage(e){if(!(!e||typeof e!="object"))switch(e.type){case"send":await this.sendMessage(e.text);return;case"open-conversation":this.channels.includes(e.key)&&(this.channel=e.key);return;case"new-chat":{let t=`#chat-${this.newChatCounter++}`;this.channels=[...this.channels,t],this.messages=[],this.channel=t;return}case"show-run":{let t=this.buildChatState().rows.find(i=>i.key===e.key);t?.kind==="assistant"&&t.runId&&this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:{runId:t.runId},bubbles:!0,composed:!0}));return}case"open-wikilink":this.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:e.wikilink,bubbles:!0,composed:!0}));return;case"review-draft":this.dispatchEvent(new CustomEvent("escurel-review-draft",{detail:{key:e.key,index:e.index},bubbles:!0,composed:!0}));return;default:return}}buildChatState(){return{status:"ready",recent:this.channels.map(e=>({key:e,title:e,when:""})),current:{key:this.channel,title:this.channel},rows:Bd(this.messages),focus:[],canSend:!this.sending}}render(){return o`
       ${this.error?o`<div class="error-box">${this.error}</div>`:c}
       <div class="chat-host">
         <escurel-chat
@@ -7593,11 +8168,11 @@ ${t.target_page_id}`}
           @escurel-message=${e=>void this.handleChatMessage(e.detail)}
         ></escurel-chat>
       </div>
-    `}};p([k({attribute:!1})],ke.prototype,"transport",2),p([k({type:String})],ke.prototype,"channel",2),p([k({type:Array})],ke.prototype,"channels",2),p([f()],ke.prototype,"messages",2),p([f()],ke.prototype,"sending",2),p([f()],ke.prototype,"error",2);customElements.get("escurel-chat-panel")||customElements.define("escurel-chat-panel",ke);var ds=600;function ue(n){return typeof n=="string"?me(n,ds).trim():""}function Ur(n){let r=(n.body??"").trim();if(n.label_skill!=="escurel:run")return r==="{}"||r==="[]"||r==="null"?"":me(r,ds);let e=Jt(n);switch(n.title){case"run-started":return"Run started.";case"run-attempt":{let t=ue(e.outcome)||"ended",i=Vt(e.started_at,e.ended_at),s=ue(e.error);return`Attempt ${typeof e.attempt=="number"?e.attempt:"?"} ${t}${i?` after ${i}`:""}${s?`: ${s}`:"."}`}case"run-finished":{let t=ue(e.status),i=ue(e.summary)||ue(e.reason)||ue(e.error);return[`Run ${t?xe(t):"finished"}.`,i].filter(Boolean).join(" ")}case"run-progress":{let t=Array.isArray(e.plan)?e.plan:[],i=t.filter(s=>s?.status==="completed").length;return t.length?`Progress: ${i} of ${t.length} steps done.`:"The agent reported progress."}case"run-inject":return ue(e.text)?`Message to the agent: ${ue(e.text)}`:"A message was sent to the agent.";default:return ue(e.summary)||ue(e.reason)}}function Gr(n){let r=(n.body??"").trim();return r.startsWith("{")&&r!=="{}"}var ld=["summary","message","text","body","description","title","reason"];function ft(n){return n.replace(/```[\s\S]*?```/g," ").replace(/^\s*---\s*[\s\S]*?\s*---\s*/," ").replace(/---\s*(?:title|name|id|skill|kind)\s*:[\s\S]*?---\s*/gi," ").replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g,"$1").replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g,(r,e)=>String(e).replace(/[_-]+/g," ").trim()).replace(/`([^`]*)`/g,"$1").replace(/^\s*#{1,6}\s+/gm,"").replace(/[*_~>|]+/g," ").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/\s+/g," ").trim()}function Qr(n){let r=(n.body??"").trim();if(!r)return"";if(n.mime==="application/json"||r.startsWith("{")||r.startsWith("["))try{let t=JSON.parse(r);if(t&&typeof t=="object"&&!Array.isArray(t)){let i=t,s=[];for(let a of ld){let d=i[a];typeof d=="string"&&d.trim()&&s.push(d.trim())}return ft(s.join(" "))}return""}catch{}return ft(r)}function ps(n){let r=ft(n.title??""),e=Qr(n).slice(0,240).trim();return[r,e].filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,320).trim()}function Qe(n,r=280){let e=Qr(n);return e?e.length>r?`${e.slice(0,r-1).trimEnd()}\u2026`:e:""}function Yr(n){let r=[],e=new Set,t=/\[\[([^\]|#]+::[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g,i;for(;(i=t.exec(n))!==null;){let s=i[1].trim();!s||e.has(s)||(e.add(s),r.push(s))}return r}function us(n){if(n.source!=="ingest")return;let r=n.provenance;if(!r||typeof r!="object")return;let e=r.blob_id;if(typeof e!="string")return;let t=e.replace(/^sha256:/i,"").trim().toLowerCase();if(!/^[0-9a-f]{12,}$/.test(t))return;let i=(n.label_skill??"").trim()||"document";if(!i.startsWith("escurel:"))return`markdown/instances/${i}/doc-${t.slice(0,12)}.md`}function ls(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function tr(n){return n.replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,r=>r.toUpperCase())}function cd(n){let r=n.frontmatter_excerpt;if(r&&typeof r=="object"){if(typeof r.title=="string"&&r.title.trim())return r.title.trim();if(typeof r.name=="string"&&r.name.trim())return r.name.trim()}return n.slug&&n.slug.trim()?tr(n.slug):tr(O(n.page_id)||Fe(n.page_id)||n.page_id)}var pd=new Set(["the","and","for","from","with","this","that","into","have","been","will","about","after","before","under","over","between","across","during","until","against","sent","draft","review","check","all","are","but","not","was","were","has","had","can","may","one","two","per","via","new","old","now","our","your","its","their","der","die","das","und","f\xFCr","mit","von","auf","aus","bei","nach","\xFCber","eine","einer","eines","einem","einen","dem","den","des","ist","sind","wurde","wird"]);function er(n){let r=new Set;for(let e of n.toLowerCase().split(/[^a-z0-9äöüß]+/i))e.length<3||pd.has(e)||/^20\d{2}$/.test(e)||/^q[1-4]$/.test(e)||r.add(e);return r}function ud(n,r,e){let t=n.frontmatter_excerpt??{},i=Array.isArray(t.tags)?t.tags.join(" "):typeof t.tags=="string"?t.tags:"",s=typeof t.summary=="string"?t.summary:"",a=typeof t.statement=="string"?t.statement:"",d=typeof t.id=="string"?t.id:"";return[r,n.slug??"",d,i,s,a,e].join(" ")}function cs(n,r){let e=0;for(let t of n)r.has(t)&&e++;return e}function hs(n,r,e){let i=[],s=new Set;for(let w of e?.wikilinkPages??[])!w.pageId||ls(w.skill)||s.has(w.pageId)||(s.add(w.pageId),i.push({pageId:w.pageId,title:w.title.trim()||tr(O(w.pageId)),skill:w.skill,snippet:"",reason:"Referenced in event",confidence:"high",source:"wikilink",score:10}));let a=new Map;for(let w of r){if(!w.page_id||w.page_kind==="skill"||ls(w.skill)||s.has(w.page_id))continue;let M=ft(w.snippet??""),R=a.get(w.page_id);if(!R)a.set(w.page_id,{hit:w,snippet:M});else{let F=w.score>R.hit.score?w:R.hit,H=w.score>R.hit.score?M||R.snippet:R.snippet||M;a.set(w.page_id,{hit:F,snippet:H})}}let d=[...a.values()].sort((w,M)=>M.hit.score-w.hit.score),l=e?.ingestDoc?.pageId,u=`${n.title??""} ${Qr(n)}`,h=er(u),g=er(n.title??""),v=[];for(let{hit:w,snippet:M}of d){let R=cd(w),F=typeof w.similarity=="number"?w.similarity:void 0,H=!!(l&&w.page_id===l),D=er(ud(w,R,M)),Ee=er(`${R} ${w.slug??""}`),P=cs(h,D),he=cs(g,Ee),ge=F!==void 0&&F>=.45;if(!H&&!ge&&P<2&&he<1)continue;let Ye=v.length===0&&i.length===0,Xe=F!==void 0&&F>=.55||P>=3||Ye&&(ge||he>=1||P>=2);v.push({pageId:w.page_id,title:R,skill:w.skill,snippet:M,reason:H?"Uploaded document":Ye&&Xe?"Best match":"Semantic match",confidence:H?"medium":Xe?"high":"medium",source:H?"ingest_doc":"semantic",score:w.score})}let m=e?.ingestDoc,b=!!(m&&v.some(w=>w.pageId===m.pageId)),y=!!(m&&!s.has(m.pageId)&&!b),C=Math.max(0,4-i.length-(y?1:0));for(let w of v){if(i.length>=4)break;s.has(w.pageId)||i.filter(M=>M.source==="semantic").length>=C&&w.source==="semantic"||(s.add(w.pageId),i.push(w))}return m&&!s.has(m.pageId)&&i.length<4&&(s.add(m.pageId),i.push({pageId:m.pageId,title:m.title.trim()||tr(O(m.pageId)),skill:m.skill||"document",snippet:"",reason:"Uploaded document",confidence:i.length===0?"medium":"low",source:"ingest_doc",score:.1})),i.slice(0,4)}function Xr(n){let r=n.provenance?.triage_for_event_id;return typeof r=="string"&&r.trim()?r.trim():void 0}function hd(n){let r=[],e=ft(n),t=e.length>240?`${e.slice(0,237).trimEnd()}\u2026`:e,i=/markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g,s;for(;(s=i.exec(n))!==null;)r.push({pageId:s[0],rationale:t});for(let a of Yr(n))r.push({wikilink:a,rationale:t});return r}function gs(n,r,e){let t={helperEventId:n,...e.runId?{runId:e.runId}:{},mode:e.mode,...e.harness?{harness:e.harness}:{},status:"queued",steps:[],suggestedCandidates:[]},i=r.filter(d=>d.root_event_id===n||e.runId&&d.run_id===e.runId).slice().sort((d,l)=>(d.at??"").localeCompare(l.at??"")),s=new Set,a=d=>{for(let l of hd(d)){let u=l.pageId??l.wikilink??"";!u||s.has(u)||(s.add(u),t.suggestedCandidates.push(l))}};for(let d of i){!t.runId&&d.run_id&&(t.runId=d.run_id);let l;if(d.body&&d.body.trim().startsWith("{"))try{let u=JSON.parse(d.body);u&&typeof u=="object"&&(l=u)}catch{}if(d.title==="run-started")t.status==="queued"&&(t.status="running");else if(d.title==="run-progress"){t.status==="queued"&&(t.status="running");let u=l?.plan;if(Array.isArray(u)){let h=[];for(let g of u){let v=typeof g=="string"?g.trim():g&&typeof g=="object"&&typeof g.step=="string"?g.step.trim():"";v&&(h.push(v),a(v))}h.length&&(t.steps=h)}}else if(d.title==="run-finished"){let u=typeof l?.status=="string"?l.status.trim().toLowerCase():"",h=["failed","dead_letter","cancelled","error"].includes(u),g=v=>{if(!Array.isArray(v)||t.steps.length>0)return;let m=[];for(let b of v){let y=typeof b=="string"?b.trim():b&&typeof b=="object"&&typeof b.step=="string"?b.step.trim():"";y&&(m.push(y),a(y))}m.length&&(t.steps=m)};if(h){t.status="failed";let v=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():"",m=typeof l?.reason=="string"&&l.reason.trim()?l.reason.trim():"";t.summary=v||(m&&m!=="permanent"?m:"Harness run failed. Open run to inspect the transcript.")}else if(t.status="completed",l){g(l.plan);let v=typeof l.summary=="string"&&l.summary.trim()?l.summary.trim():typeof l.note=="string"&&l.note.trim()?l.note.trim():void 0;v&&(t.summary=v,a(v))}else d.body?.trim()&&(t.summary=d.body.trim(),a(t.summary))}else if(d.title==="run-failed"){t.status="failed";let u=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():d.body?.trim()||"Harness run failed.";t.summary=u}}return t}function fs(n,r){let e=r.skillId.trim();if(!e)throw new Error("A skill is required to ask a harness to triage this event.");let t=r.harness?.trim(),i=Qe(n,500),s=[`Triage unassigned inbox event \`${n.event_id}\`.`,n.title?`Title: ${n.title}`:"",`Original skill: ${n.label_skill||"unknown"}`,n.source?`Source: ${n.source}`:"",r.linkedDocPageId?`Linked uploaded document: \`${r.linkedDocPageId}\``:"",i?`Excerpt: ${i}`:"","","Search the knowledge base with `search` and `list_instances` to find the best matching target record.",r.mode==="plan"?"Report the top 1\u20133 candidate `markdown/instances/...md` page IDs and a one-line reason for each via `report_progress`. Do not modify or assign the event yet.":`Call \`assign_event\` with \`event_id: "${n.event_id}"\` and the best matching \`instance_page_id\` (or create a new record first if none exists).`].filter((a,d,l)=>a!==""||d>0&&l[d-1]!=="");return{label_skill:e,source:"workbench",mime:"text/plain",title:`Triage: ${n.title||n.event_id}`,body:s.join(`
-`).trim(),provenance:{manual:{mode:r.mode,...t?{harness:t}:{}},triage_for_event_id:n.event_id}}}function ms(n,r){let e=Qe(n,500);return[`Please triage unassigned Escurel inbox event \`${n.event_id}\`.`,n.title?`- Title: ${n.title}`:"",`- Skill: ${n.label_skill||"unknown"}`,n.source?`- Source: ${n.source}`:"",r?`- Uploaded document: \`${r}\``:"",e?`- Excerpt: ${e}`:"","","Use `search` (and `list_instances` if needed) to find the best matching record, confirm it briefly, and assign it with `assign_event` (`event_id`, `instance_page_id`). If no suitable record exists, suggest creating one first."].filter((i,s,a)=>i!==""||s>0&&a[s-1]!=="").join(`
-`).trim()}function gd(n){return n.toLowerCase().replace(/ä/g,"ae").replace(/ö/g,"oe").replace(/ü/g,"ue").replace(/ß/g,"ss").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,64).replace(/-+$/g,"")||`record-${Date.now()}`}function Kr(n){return/^[a-zA-Z0-9._-]+$/.test(n)?n:JSON.stringify(n)}function vs(n,r){let e=r.title.trim()||r.event.title?.trim()||"Untitled record",t=gd(e),i=`markdown/instances/${n.id}/${t}.md`,s=new Set(n.required_frontmatter??[]),a=new Map((n.fields??[]).map(m=>[m.name,m])),d=r.fieldValues??{},l=["---","kind: instance",`id: ${Kr(t)}`,`skill: ${Kr(n.id)}`],u=new Set(["kind","id","skill"]),h=(m,b)=>{u.has(m)||!b.trim()||(u.add(m),l.push(`${m}: ${Kr(b.trim())}`))};s.has("name")||!s.has("title")&&a.has("name")&&!a.has("title")?h("name",d.name||e):h("title",d.title||e);for(let m of s){if(u.has(m))continue;let b=a.get(m),y=d[m]?.trim();if(y)h(m,y);else if(m==="at"||b?.kind==="date"||b?.kind==="datetime"){let C=(r.event.at??"").trim(),w=b?.kind==="date"?C?C.slice(0,10):new Date().toISOString().slice(0,10):C||new Date().toISOString();h(m,w)}else b?.kind==="enum"&&b.values&&b.values.length>0?h(m,b.values[0]):b?.kind==="bool"?h(m,"false"):(b?.kind==="int"||b?.kind==="float")&&h(m,"0")}for(let[m,b]of Object.entries(d))!u.has(m)&&b.trim()&&h(m,b);l.push("---");let g=["",`# ${e}`,""],v=(r.summary??"").trim()||Qe(r.event,500);if(v&&g.push(v,""),r.linkedDocPageId){let m=O(r.linkedDocPageId),b=r.linkedDocPageId.split("/")[2]||"document";m&&g.push(`Source document: [[${b}::${m}]]`,"")}return g.push(`Created from inbox event \`${r.event.event_id}\`.`,""),{pageId:i,content:l.join(`
-`)+g.join(`
-`)}}var fd=2500,bs=9e4,md=6,vd=2;function rr(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function bd(n){return!rr(n.id)&&n.backend?.kind==="markdown"&&n.capabilities?.writable===!0}function Ie(n,r,e){if(r){if(typeof r.title=="string"&&r.title.trim())return r.title.trim();if(typeof r.name=="string"&&r.name.trim())return r.name.trim()}return(e&&e.trim()||O(n)||Fe(n)||n).replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,i=>i.toUpperCase())}var _=class extends E{constructor(){super(...arguments);this.hideHeader=!1;this.inlinePreview=!1;this.pushActive=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.queueFilter="all";this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.skills=[];this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.candidatesByEvent={};this.candidatesLoadingByEvent={};this.ingestDocByEvent={};this.resolvedTitlesByPage={};this.assignDrafts={};this.canDismiss=!1;this.assistExpandedByEvent={};this.assistMode="search";this.spotlightQuery="";this.spotlightSkill="";this.spotlightResults=[];this.spotlightLoading=!1;this.spotlightTouched=!1;this.harnessChoice="";this.harnessMode="plan";this.harnessTriageByEvent={};this.createSkillId="";this.createTitle="";this.createNotes="";this.createFields={};this.creating=!1;this.previewOpen=!1;this.previewLoading=!1;this.previewError="";this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1;this.triggeringEventKey="";this.triggeredRunByEvent={};this.candidateReqSeq=new Map;this.spotlightReqSeq=0;this.harnessPollStartedAt=new Map;this.isConnectedLive=!1;this.pendingPushRefresh=!1;this.onWindowKeydown=e=>{e.key==="Escape"&&this.previewOpen&&(this.previewOpen=!1)}}static{this.styles=[B,Te,se,A`
+    `}};h([w({attribute:!1})],$e.prototype,"transport",2),h([w({type:String})],$e.prototype,"channel",2),h([w({type:Array})],$e.prototype,"channels",2),h([f()],$e.prototype,"messages",2),h([f()],$e.prototype,"sending",2),h([f()],$e.prototype,"error",2);customElements.get("escurel-chat-panel")||customElements.define("escurel-chat-panel",$e);var Ts=600;function fe(n){return typeof n=="string"?X(n,Ts).trim():""}function tn(n){let r=(n.body??"").trim();if(n.label_skill!=="escurel:run")return r==="{}"||r==="[]"||r==="null"?"":X(r,Ts);let e=ir(n);switch(n.title){case"run-started":return"Run started.";case"run-attempt":{let t=fe(e.outcome)||"ended",i=Gt(e.started_at,e.ended_at),s=fe(e.error);return`Attempt ${typeof e.attempt=="number"?e.attempt:"?"} ${t}${i?` after ${i}`:""}${s?`: ${s}`:"."}`}case"run-finished":{let t=fe(e.status),i=fe(e.summary)||fe(e.reason)||fe(e.error);return[`Run ${t?he(t):"finished"}.`,i].filter(Boolean).join(" ")}case"run-progress":{let t=Array.isArray(e.plan)?e.plan:[],i=t.filter(s=>s?.status==="completed").length;return t.length?`Progress: ${i} of ${t.length} steps done.`:"The agent reported progress."}case"run-inject":return fe(e.text)?`Message to the agent: ${fe(e.text)}`:"A message was sent to the agent.";default:return fe(e.summary)||fe(e.reason)}}function rn(n){let r=(n.body??"").trim();return r.startsWith("{")&&r!=="{}"}var Dd=["summary","message","text","body","description","title","reason"];function xt(n){return n.replace(/```[\s\S]*?```/g," ").replace(/^\s*---\s*[\s\S]*?\s*---\s*/," ").replace(/---\s*(?:title|name|id|skill|kind)\s*:[\s\S]*?---\s*/gi," ").replace(/\[\[[^\]|#]+::[^\]|#]+(?:#[^\]|]*)?\|([^\]]+)\]\]/g,"$1").replace(/\[\[[^\]|#]+::([^\]|#]+)(?:#[^\]|]*)?\]\]/g,(r,e)=>String(e).replace(/[_-]+/g," ").trim()).replace(/`([^`]*)`/g,"$1").replace(/^\s*#{1,6}\s+/gm,"").replace(/[*_~>|]+/g," ").replace(/\[([^\]]+)\]\([^)]*\)/g,"$1").replace(/\s+/g," ").trim()}function sn(n){let r=(n.body??"").trim();if(!r)return"";if(n.mime==="application/json"||r.startsWith("{")||r.startsWith("["))try{let t=JSON.parse(r);if(t&&typeof t=="object"&&!Array.isArray(t)){let i=t,s=[];for(let a of Dd){let d=i[a];typeof d=="string"&&d.trim()&&s.push(d.trim())}return xt(s.join(" "))}return""}catch{}return xt(r)}function Is(n){let r=xt(n.title??""),e=sn(n).slice(0,240).trim();return[r,e].filter(Boolean).join(" ").replace(/\s+/g," ").trim().slice(0,320).trim()}function Je(n,r=280){let e=sn(n);return e?e.length>r?`${e.slice(0,r-1).trimEnd()}\u2026`:e:""}function on(n){let r=[],e=new Set,t=/\[\[([^\]|#]+::[^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g,i;for(;(i=t.exec(n))!==null;){let s=i[1].trim();!s||e.has(s)||(e.add(s),r.push(s))}return r}function Es(n){if(n.source!=="ingest")return;let r=n.provenance;if(!r||typeof r!="object")return;let e=r.blob_id;if(typeof e!="string")return;let t=e.replace(/^sha256:/i,"").trim().toLowerCase();if(!/^[0-9a-f]{12,}$/.test(t))return;let i=(n.label_skill??"").trim()||"document";if(!i.startsWith("escurel:"))return`markdown/instances/${i}/doc-${t.slice(0,12)}.md`}function Ss(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function ar(n){return n.replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,r=>r.toUpperCase())}function zd(n){let r=n.frontmatter_excerpt;if(r&&typeof r=="object"){if(typeof r.title=="string"&&r.title.trim())return r.title.trim();if(typeof r.name=="string"&&r.name.trim())return r.name.trim()}return n.slug&&n.slug.trim()?ar(n.slug):ar(O(n.page_id)||Be(n.page_id)||n.page_id)}var Od=new Set(["the","and","for","from","with","this","that","into","have","been","will","about","after","before","under","over","between","across","during","until","against","sent","draft","review","check","all","are","but","not","was","were","has","had","can","may","one","two","per","via","new","old","now","our","your","its","their","der","die","das","und","f\xFCr","mit","von","auf","aus","bei","nach","\xFCber","eine","einer","eines","einem","einen","dem","den","des","ist","sind","wurde","wird"]);function or(n){let r=new Set;for(let e of n.toLowerCase().split(/[^a-z0-9äöüß]+/i))e.length<3||Od.has(e)||/^20\d{2}$/.test(e)||/^q[1-4]$/.test(e)||r.add(e);return r}function Nd(n,r,e){let t=n.frontmatter_excerpt??{},i=Array.isArray(t.tags)?t.tags.join(" "):typeof t.tags=="string"?t.tags:"",s=typeof t.summary=="string"?t.summary:"",a=typeof t.statement=="string"?t.statement:"",d=typeof t.id=="string"?t.id:"";return[r,n.slug??"",d,i,s,a,e].join(" ")}function Rs(n,r){let e=0;for(let t of n)r.has(t)&&e++;return e}function Cs(n,r,e){let i=[],s=new Set;for(let k of e?.wikilinkPages??[])!k.pageId||Ss(k.skill)||s.has(k.pageId)||(s.add(k.pageId),i.push({pageId:k.pageId,title:k.title.trim()||ar(O(k.pageId)),skill:k.skill,snippet:"",reason:"Referenced in event",confidence:"high",source:"wikilink",score:10}));let a=new Map;for(let k of r){if(!k.page_id||k.page_kind==="skill"||Ss(k.skill)||s.has(k.page_id))continue;let E=xt(k.snippet??""),R=a.get(k.page_id);if(!R)a.set(k.page_id,{hit:k,snippet:E});else{let P=k.score>R.hit.score?k:R.hit,H=k.score>R.hit.score?E||R.snippet:R.snippet||E;a.set(k.page_id,{hit:P,snippet:H})}}let d=[...a.values()].sort((k,E)=>E.hit.score-k.hit.score),l=e?.ingestDoc?.pageId,g=`${n.title??""} ${sn(n)}`,u=or(g),p=or(n.title??""),v=[];for(let{hit:k,snippet:E}of d){let R=zd(k),P=typeof k.similarity=="number"?k.similarity:void 0,H=!!(l&&k.page_id===l),D=or(Nd(k,R,E)),Ae=or(`${R} ${k.slug??""}`),M=Rs(u,D),me=Rs(p,Ae),ve=P!==void 0&&P>=.45;if(!H&&!ve&&M<2&&me<1)continue;let Xe=v.length===0&&i.length===0,Ze=P!==void 0&&P>=.55||M>=3||Xe&&(ve||me>=1||M>=2);v.push({pageId:k.page_id,title:R,skill:k.skill,snippet:E,reason:H?"Uploaded document":Xe&&Ze?"Best match":"Semantic match",confidence:H?"medium":Ze?"high":"medium",source:H?"ingest_doc":"semantic",score:k.score})}let m=e?.ingestDoc,b=!!(m&&v.some(k=>k.pageId===m.pageId)),y=!!(m&&!s.has(m.pageId)&&!b),I=Math.max(0,4-i.length-(y?1:0));for(let k of v){if(i.length>=4)break;s.has(k.pageId)||i.filter(E=>E.source==="semantic").length>=I&&k.source==="semantic"||(s.add(k.pageId),i.push(k))}return m&&!s.has(m.pageId)&&i.length<4&&(s.add(m.pageId),i.push({pageId:m.pageId,title:m.title.trim()||ar(O(m.pageId)),skill:m.skill||"document",snippet:"",reason:"Uploaded document",confidence:i.length===0?"medium":"low",source:"ingest_doc",score:.1})),i.slice(0,4)}function an(n){let r=n.provenance?.triage_for_event_id;return typeof r=="string"&&r.trim()?r.trim():void 0}function Hd(n){let r=[],e=xt(n),t=e.length>240?`${e.slice(0,237).trimEnd()}\u2026`:e,i=/markdown\/instances\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+\.md/g,s;for(;(s=i.exec(n))!==null;)r.push({pageId:s[0],rationale:t});for(let a of on(n))r.push({wikilink:a,rationale:t});return r}function As(n,r,e){let t={helperEventId:n,...e.runId?{runId:e.runId}:{},mode:e.mode,...e.harness?{harness:e.harness}:{},status:"queued",steps:[],suggestedCandidates:[]},i=r.filter(d=>d.root_event_id===n||e.runId&&d.run_id===e.runId).slice().sort((d,l)=>(d.at??"").localeCompare(l.at??"")),s=new Set,a=d=>{for(let l of Hd(d)){let g=l.pageId??l.wikilink??"";!g||s.has(g)||(s.add(g),t.suggestedCandidates.push(l))}};for(let d of i){!t.runId&&d.run_id&&(t.runId=d.run_id);let l;if(d.body&&d.body.trim().startsWith("{"))try{let g=JSON.parse(d.body);g&&typeof g=="object"&&(l=g)}catch{}if(d.title==="run-started")t.status==="queued"&&(t.status="running");else if(d.title==="run-progress"){t.status==="queued"&&(t.status="running");let g=l?.plan;if(Array.isArray(g)){let u=[];for(let p of g){let v=typeof p=="string"?p.trim():p&&typeof p=="object"&&typeof p.step=="string"?p.step.trim():"";v&&(u.push(v),a(v))}u.length&&(t.steps=u)}}else if(d.title==="run-finished"){let g=typeof l?.status=="string"?l.status.trim().toLowerCase():"",u=["failed","dead_letter","cancelled","error"].includes(g),p=v=>{if(!Array.isArray(v)||t.steps.length>0)return;let m=[];for(let b of v){let y=typeof b=="string"?b.trim():b&&typeof b=="object"&&typeof b.step=="string"?b.step.trim():"";y&&(m.push(y),a(y))}m.length&&(t.steps=m)};if(u){t.status="failed";let v=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():"",m=typeof l?.reason=="string"&&l.reason.trim()?l.reason.trim():"";t.summary=v||(m&&m!=="permanent"?m:"Harness run failed. Open run to inspect the transcript.")}else if(t.status="completed",l){p(l.plan);let v=typeof l.summary=="string"&&l.summary.trim()?l.summary.trim():typeof l.note=="string"&&l.note.trim()?l.note.trim():void 0;v&&(t.summary=v,a(v))}else d.body?.trim()&&(t.summary=d.body.trim(),a(t.summary))}else if(d.title==="run-failed"){t.status="failed";let g=typeof l?.error=="string"&&l.error.trim()?l.error.trim():typeof l?.summary=="string"&&l.summary.trim()?l.summary.trim():d.body?.trim()||"Harness run failed.";t.summary=g}}return t}function Ps(n,r){let e=r.skillId.trim();if(!e)throw new Error("A skill is required to ask a harness to triage this event.");let t=r.harness?.trim(),i=Je(n,500),s=[`Triage unassigned inbox event \`${n.event_id}\`.`,n.title?`Title: ${n.title}`:"",`Original skill: ${n.label_skill||"unknown"}`,n.source?`Source: ${n.source}`:"",r.linkedDocPageId?`Linked uploaded document: \`${r.linkedDocPageId}\``:"",i?`Excerpt: ${i}`:"","","Search the knowledge base with `search` and `list_instances` to find the best matching target record.",r.mode==="plan"?"Report the top 1\u20133 candidate `markdown/instances/...md` page IDs and a one-line reason for each via `report_progress`. Do not modify or assign the event yet.":`Call \`assign_event\` with \`event_id: "${n.event_id}"\` and the best matching \`instance_page_id\` (or create a new record first if none exists).`].filter((a,d,l)=>a!==""||d>0&&l[d-1]!=="");return{label_skill:e,source:"workbench",mime:"text/plain",title:`Triage: ${n.title||n.event_id}`,body:s.join(`
+`).trim(),provenance:{manual:{mode:r.mode,...t?{harness:t}:{}},triage_for_event_id:n.event_id}}}function Ms(n,r){let e=Je(n,500);return[`Please triage unassigned Escurel inbox event \`${n.event_id}\`.`,n.title?`- Title: ${n.title}`:"",`- Skill: ${n.label_skill||"unknown"}`,n.source?`- Source: ${n.source}`:"",r?`- Uploaded document: \`${r}\``:"",e?`- Excerpt: ${e}`:"","","Use `search` (and `list_instances` if needed) to find the best matching record, confirm it briefly, and assign it with `assign_event` (`event_id`, `instance_page_id`). If no suitable record exists, suggest creating one first."].filter((i,s,a)=>i!==""||s>0&&a[s-1]!=="").join(`
+`).trim()}function qd(n){return n.toLowerCase().replace(/ä/g,"ae").replace(/ö/g,"oe").replace(/ü/g,"ue").replace(/ß/g,"ss").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,64).replace(/-+$/g,"")||`record-${Date.now()}`}function nn(n){return/^[a-zA-Z0-9._-]+$/.test(n)?n:JSON.stringify(n)}function Fs(n,r){let e=r.title.trim()||r.event.title?.trim()||"Untitled record",t=qd(e),i=`markdown/instances/${n.id}/${t}.md`,s=new Set(n.required_frontmatter??[]),a=new Map((n.fields??[]).map(m=>[m.name,m])),d=r.fieldValues??{},l=["---","kind: instance",`id: ${nn(t)}`,`skill: ${nn(n.id)}`],g=new Set(["kind","id","skill"]),u=(m,b)=>{g.has(m)||!b.trim()||(g.add(m),l.push(`${m}: ${nn(b.trim())}`))};s.has("name")||!s.has("title")&&a.has("name")&&!a.has("title")?u("name",d.name||e):u("title",d.title||e);for(let m of s){if(g.has(m))continue;let b=a.get(m),y=d[m]?.trim();if(y)u(m,y);else if(m==="at"||b?.kind==="date"||b?.kind==="datetime"){let I=(r.event.at??"").trim(),k=b?.kind==="date"?I?I.slice(0,10):new Date().toISOString().slice(0,10):I||new Date().toISOString();u(m,k)}else b?.kind==="enum"&&b.values&&b.values.length>0?u(m,b.values[0]):b?.kind==="bool"?u(m,"false"):(b?.kind==="int"||b?.kind==="float")&&u(m,"0")}for(let[m,b]of Object.entries(d))!g.has(m)&&b.trim()&&u(m,b);l.push("---");let p=["",`# ${e}`,""],v=(r.summary??"").trim()||Je(r.event,500);if(v&&p.push(v,""),r.linkedDocPageId){let m=O(r.linkedDocPageId),b=r.linkedDocPageId.split("/")[2]||"document";m&&p.push(`Source document: [[${b}::${m}]]`,"")}return p.push(`Created from inbox event \`${r.event.event_id}\`.`,""),{pageId:i,content:l.join(`
+`)+p.join(`
+`)}}var Vd=2500,Ls=9e4,Wd=6,jd=2;function dr(n){return n==="escurel"||n.startsWith("escurel:")||n.startsWith("escurel-")}function Ud(n){return!dr(n.id)&&n.backend?.kind==="markdown"&&n.capabilities?.writable===!0}function Ce(n,r,e){if(r){if(typeof r.title=="string"&&r.title.trim())return r.title.trim();if(typeof r.name=="string"&&r.name.trim())return r.name.trim()}return(e&&e.trim()||O(n)||Be(n)||n).replace(/\.md$/i,"").replace(/[_-]+/g," ").replace(/\s+/g," ").trim().replace(/\b\w/g,i=>i.toUpperCase())}var T=class extends A{constructor(){super(...arguments);this.hideHeader=!1;this.inlinePreview=!1;this.pushActive=!1;this.tab="inbox";this.inbox={events:[],hasMore:!1};this.queueFilter="all";this.log={events:[],hasMore:!1};this.logLabelFilter="escurel:run";this.logLabel="";this.skills=[];this.runtimes=[];this.loading=!1;this.errorMessage="";this.statusMessage="";this.candidatesByEvent={};this.candidatesLoadingByEvent={};this.ingestDocByEvent={};this.resolvedTitlesByPage={};this.assignDrafts={};this.canDismiss=!1;this.assistExpandedByEvent={};this.assistMode="search";this.spotlightQuery="";this.spotlightSkill="";this.spotlightResults=[];this.spotlightLoading=!1;this.spotlightTouched=!1;this.harnessChoice="";this.harnessMode="plan";this.harnessTriageByEvent={};this.createSkillId="";this.createTitle="";this.createNotes="";this.createFields={};this.creating=!1;this.previewOpen=!1;this.previewLoading=!1;this.previewError="";this.captureOpen=!1;this.captureSkill="";this.capturePageId="";this.captureTitle="";this.captureBody="";this.captureMode="run";this.captureHarness="";this.capturing=!1;this.triggeringEventKey="";this.triggeredRunByEvent={};this.candidateReqSeq=new Map;this.spotlightReqSeq=0;this.harnessPollStartedAt=new Map;this.isConnectedLive=!1;this.pendingPushRefresh=!1;this.onWindowKeydown=e=>{e.key==="Escape"&&this.previewOpen&&(this.previewOpen=!1)}}static{this.styles=[B,Re,ee,F`
       :host {
         display: flex;
         flex-direction: column;
@@ -8609,8 +9184,8 @@ ${t.target_page_id}`}
           grid-template-columns: 1fr;
         }
       }
-    `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0,window.addEventListener("keydown",this.onWindowKeydown)}disconnectedCallback(){this.isConnectedLive=!1,window.removeEventListener("keydown",this.onWindowKeydown),this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}updated(e){e.has("pushActive")&&(this.pushActive?this.stopHarnessPolling():this.hasActiveHarnessTriage()&&this.startHarnessPolling()),e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),e.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId)}notifyPushEvent(e){if(!this.transport)return;let t=e?.label_skill??"";if(t==="escurel:run"||t==="escurel:triage-helper"){this.hasActiveHarnessTriage()&&this.pollHarnessStates(),this.tab==="log"&&this.loadEventLog(!1);return}if(this.loading){this.pendingPushRefresh=!0;return}this.refresh()}selectEventById(e){let t=e.trim();t&&(this.tab="inbox",this.initialEventId=t,this.queueFilter="all",this.visibleInboxEvents.some(i=>i.event_id===t)?this.selectEvent(t):this.selectedEventId=t)}reportError(e){this.errorMessage=e}get visibleInboxEvents(){return this.inbox.events.filter(e=>!Xr(e))}get filteredQueueEvents(){let e=this.visibleInboxEvents;return this.queueFilter==="unassigned"?e.filter(t=>!t.instance_page_id):this.queueFilter==="assigned"?e.filter(t=>!!t.instance_page_id):e}get selectedEvent(){let e=this.filteredQueueEvents;if(e.length){if(this.selectedEventId){let t=e.find(i=>i.event_id===this.selectedEventId);if(t)return t}return e[0]}}get userSkills(){return this.skills.filter(e=>!rr(e.id))}get writableSkills(){return this.skills.filter(bd)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[e,t,i]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.transport.listTools?this.transport.listTools().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);this.runtimes=e.runtimes??[],this.skills=t??[],this.canDismiss=i.includes("dismiss_event"),this.syncSelection(),this.syncHarnessStatesFromInbox();let s=this.selectedEvent;s&&(this.syncCreateFormForEvent(s),s.instance_page_id?this.ensureTitleForPage(s.instance_page_id):this.ensureCandidates(s)),this.prefetchCandidates()}catch(e){this.errorMessage=e instanceof Error?e.message:String(e)}finally{this.loading=!1,this.pendingPushRefresh&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refresh()))}}}syncSelection(){let e=this.visibleInboxEvents;if(this.initialEventId&&e.some(i=>i.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&e.some(i=>i.event_id===this.selectedEventId))return;let t=e.find(i=>!i.instance_page_id);this.selectedEventId=t?.event_id??e[0]?.event_id}syncHarnessStatesFromInbox(){let e=!1,t={...this.harnessTriageByEvent};for(let i of this.inbox.events){let s=Xr(i);if(s){if(!t[s]){let a=i.provenance?.manual;t[s]={helperEventId:i.event_id,...i.run_id?{runId:i.run_id}:{},mode:a?.mode==="run"?"run":"plan",...a?.harness?{harness:a.harness}:{},status:i.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(t[s].status==="queued"||t[s].status==="running")&&(e=!0,this.harnessPollStartedAt.has(s)||this.harnessPollStartedAt.set(s,Date.now()))}}this.harnessTriageByEvent=t,e&&(this.startHarnessPolling(),this.pollHarnessStates())}async loadRows(e,t,i){let s=await i(t?e.cursor:void 0),a=new Map((t?e.events:[]).map(l=>[l.event_id,l])),d=l=>(l.events??[]).forEach(u=>a.set(u.event_id,u));for(d(s);!t&&a.size<e.events.length&&s.has_more&&s.next_cursor;)s=await i(s.next_cursor),d(s);return{events:[...a.values()],...s.next_cursor?{cursor:s.next_cursor}:{},hasMore:!!(s.has_more&&s.next_cursor)}}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{inbox:this.visibleInboxEvents.length},bubbles:!0,composed:!0}))}async loadInbox(e){if(!this.transport?.listInbox)return;let t=e?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,e,async i=>{let s=await this.transport.listInbox({include_diagnostics:!0,limit:50,...i?{cursor:i}:{}});return s.diagnostics&&(t={...s.diagnostics,events:{...t?.events,...s.diagnostics.events}}),s}),this.diagnostics=t,this.emitCountsChanged()}async loadEventLog(e){if(!this.transport?.listEvents)return;let t=this.logLabelFilter.trim()||"escurel:run",i=t===this.logLabel?this.log:{events:[],hasMore:!1},s=await this.loadRows(i,e,a=>this.transport.listEvents({label_skill:t,newest_first:!0,include_system:!0,limit:50,...a?{cursor:a}:{}}));this.logLabel=t,this.log=s}async ensureTitleForPage(e){if(!(!e||this.resolvedTitlesByPage[e]||!this.transport?.expand))try{let t=await this.transport.expand(e),i=Ie(e,t.frontmatter,t.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[e]:{title:i,skill:t.page?.skill??e.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(e){let t=this.transport;if(!t)return[];let i=[],s=Yr(`${e.title??""}
-${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map(async m=>{try{let b=await t.resolve(`[[${m}]]`);return!b.exists||!b.page?.page_id?null:{pageId:b.page.page_id,title:Ie(b.page.page_id,void 0,b.page.slug),skill:b.page.skill}}catch{return null}}));for(let m of v)m&&i.push(m)}let a,d=us(e);if(d){let v,m=e.label_skill||"document";if(t.expand)try{let b=await t.expand(d);v=Ie(d,b.frontmatter,b.page?.slug),m=b.page?.skill??m}catch{}v&&(a={pageId:d,title:v,skill:m},this.ingestDocByEvent={...this.ingestDocByEvent,[e.event_id]:a},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[d]:{title:v,skill:m}})}let l=[],u=ps(e);if(u&&t.search)try{l=(await t.search(u,{k:8,page_kind:"instance"}))?.hits??[]}catch{l=[]}let h=hs(e,l,{wikilinkPages:i,...a?{ingestDoc:a}:{}}),g={};for(let v of h)this.resolvedTitlesByPage[v.pageId]||(g[v.pageId]={title:v.title,skill:v.skill});return Object.keys(g).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...g}),h}async ensureCandidates(e){if(!this.transport||e.instance_page_id||this.candidatesByEvent[e.event_id]!==void 0||this.candidatesLoadingByEvent[e.event_id])return;let t=(this.candidateReqSeq.get(e.event_id)??0)+1;this.candidateReqSeq.set(e.event_id,t),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!0};try{let i=await this.findCandidatesForEvent(e);if(this.candidateReqSeq.get(e.event_id)!==t)return;this.candidatesByEvent={...this.candidatesByEvent,[e.event_id]:i}}finally{this.candidateReqSeq.get(e.event_id)===t&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!1})}}async prefetchCandidates(){let e=this.visibleInboxEvents.filter(s=>!s.instance_page_id&&this.candidatesByEvent[s.event_id]===void 0).slice(0,md),t=0,i=async()=>{for(;this.isConnectedLive&&t<e.length;){let s=e[t++];await this.ensureCandidates(s)}};await Promise.all(Array.from({length:Math.min(vd,e.length)},()=>i()))}selectEvent(e){if(this.selectedEventId===e)return;this.selectedEventId=e,this.confirmDismissId=void 0,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let t=this.visibleInboxEvents.find(i=>i.event_id===e);t&&(this.syncCreateFormForEvent(t),t.instance_page_id?this.ensureTitleForPage(t.instance_page_id):this.ensureCandidates(t))}onQueueKey(e){if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;let t=this.filteredQueueEvents;if(!t.length)return;let i=Math.max(0,t.findIndex(d=>d.event_id===this.selectedEvent?.event_id)),s=e.key==="ArrowDown"?Math.min(t.length-1,i+1):Math.max(0,i-1),a=t[s];a&&(e.preventDefault(),this.selectEvent(a.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(a.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(e){if(this.createInitEventId===e.event_id)return;this.createInitEventId=e.event_id;let t=this.writableSkills,i=t.find(a=>a.id===e.label_skill)??t.find(a=>a.id==="note")??t[0];this.createSkillId=i?.id??"",this.createTitle=e.title?.trim()??"",this.createNotes=Qe(e,400);let s={};for(let a of i?.fields??[])a.required&&a.kind==="enum"&&a.values?.length&&(s[a.name]=a.values[0]);this.createFields=s}onCreateSkillChange(e){this.createSkillId=e;let t=this.writableSkills.find(s=>s.id===e),i={};for(let s of t?.fields??[])s.required&&s.kind==="enum"&&s.values?.length&&(i[s.name]=this.createFields[s.name]||s.values[0]);this.createFields=i}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let e=++this.spotlightReqSeq,t=this.spotlightQuery.trim(),i=this.spotlightSkill;this.spotlightLoading=!0;try{let s=[];if(t&&this.transport.search?s=((await this.transport.search(t,{k:10,page_kind:"instance",...i?{skill:i}:{}}))?.hits??[]).filter(d=>d.page_kind!=="skill"&&!rr(d.skill)).reduce((d,l)=>(d.some(u=>u.pageId===l.page_id)||d.push({pageId:l.page_id,title:Ie(l.page_id,l.frontmatter_excerpt,l.slug),skill:l.skill,snippet:(l.snippet??"").replace(/\s+/g," ").trim()}),d),[]):i&&this.transport.listInstances&&(s=((await this.transport.listInstances(i))?.instances??[]).slice(0,20).map(d=>({pageId:d.page_id,title:Ie(d.page_id,d.frontmatter),skill:d.skill||i,snippet:typeof d.frontmatter?.summary=="string"?d.frontmatter.summary.trim():""}))),e!==this.spotlightReqSeq)return;this.spotlightResults=s}catch{if(e!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{e===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(e){this.errorMessage="";try{await e()}catch(t){this.errorMessage=X(t)}}async switchTab(e){this.tab=e,e==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(e){let t=this.tab==="inbox"?"log":"inbox",i={ArrowRight:t,ArrowLeft:t,Home:"inbox",End:"log"}[e.key];i&&(e.preventDefault(),this.switchTab(i),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${i}`)?.focus()))}async assignTarget(e,t,i){let s=t.trim();if(!s){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=e,this.errorMessage="";try{await this.transport.assignEvent(e,s);let a=this.harnessTriageByEvent[e];a?.helperEventId&&this.transport.assignEvent(a.helperEventId,s).catch(()=>{}),this.lastCaptured=void 0;let d=i||this.resolveTargetLabel(s);this.statusMessage=`Assigned to ${d}.`,this.statusOpenPageId=s,this.assignDrafts={...this.assignDrafts,[e]:""},await this.loadInbox(!1);let l=this.visibleInboxEvents.find(u=>!u.instance_page_id&&u.event_id!==e);this.selectedEventId=l?.event_id??this.visibleInboxEvents[0]?.event_id,l&&(this.syncCreateFormForEvent(l),this.ensureCandidates(l))}catch(a){this.errorMessage=a instanceof Error?a.message:String(a)}finally{this.assigningId=void 0}}async dismissInboxEvent(e){if(!this.transport?.dismissEvent){this.errorMessage="This transport does not support dismiss_event.";return}this.dismissingId=e.event_id,this.errorMessage="";try{await this.transport.dismissEvent(e.event_id);let t=this.harnessTriageByEvent[e.event_id];t?.helperEventId&&this.transport.dismissEvent(t.helperEventId).catch(()=>{}),this.confirmDismissId=void 0,this.statusMessage=`Dismissed "${e.title||e.event_id}".`,this.statusOpenPageId=void 0,this.lastCaptured=void 0,await this.loadInbox(!1);let i=this.visibleInboxEvents.find(s=>!s.instance_page_id&&s.event_id!==e.event_id);this.selectedEventId=i?.event_id??this.visibleInboxEvents[0]?.event_id,i&&(this.syncCreateFormForEvent(i),this.ensureCandidates(i))}catch(t){this.errorMessage=t instanceof Error?t.message:String(t),this.confirmDismissId=void 0}finally{this.dismissingId=void 0}}async createAndAssign(e){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let t=this.writableSkills.find(s=>s.id===this.createSkillId);if(!t){this.errorMessage="Choose a writable skill first.";return}let i=this.createTitle.trim();if(!i){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let s=this.ingestDocByEvent[e.event_id]?.pageId,a=vs(t,{title:i,summary:this.createNotes,fieldValues:this.createFields,event:e,...s?{linkedDocPageId:s}:{}});await this.transport.updatePage(a.pageId,a.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[a.pageId]:{title:i,skill:t.id}},this.candidatesByEvent={},await this.assignTarget(e.event_id,a.pageId,i)}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}finally{this.creating=!1}}async askHarnessToTriage(e){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let t=this.skills.find(i=>i.id===e.label_skill&&!rr(i.id))?.id||this.userSkills[0]?.id||e.label_skill;if(!t){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=e.event_id,this.errorMessage="";try{let i=this.ingestDocByEvent[e.event_id]?.pageId,s=fs(e,{skillId:t,mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},...i?{linkedDocPageId:i}:{}}),a=await this.transport.captureEvent(s),d={helperEventId:a.event_id,...a.run_id?{runId:a.run_id}:{},mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[e.event_id]:d},this.harnessPollStartedAt.set(e.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates(),this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-triage",eventId:a.event_id,runId:a.run_id}}))}catch(i){this.errorMessage=i instanceof Error?i.message:String(i)}finally{this.harnessStartingFor=void 0}}stopHarnessPolling(){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}hasActiveHarnessTriage(){return Object.values(this.harnessTriageByEvent).some(e=>e.status==="queued"||e.status==="running")}startHarnessPolling(){if(this.pushActive){this.stopHarnessPolling();return}this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{if(this.pushActive){this.stopHarnessPolling();return}this.pollHarnessStates()},fd))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let e=Object.entries(this.harnessTriageByEvent).filter(([,d])=>d.status==="queued"||d.status==="running");if(!e.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let t=Date.now(),i={...this.harnessTriageByEvent},s=!1;for(let[d,l]of e){let u=this.harnessPollStartedAt.get(d)??t;if(!(t-u>bs))try{let h=await this.transport.listEvents({root_event_id:l.helperEventId,include_system:!0,limit:50}),g=gs(l.helperEventId,h.events??[],{mode:l.mode,...l.harness?{harness:l.harness}:{},...l.runId?{runId:l.runId}:{}});for(let v of g.suggestedCandidates)if(!v.pageId&&v.wikilink&&this.transport.resolve)try{let m=await this.transport.resolve(`[[${v.wikilink}]]`);m.exists&&m.page?.page_id&&(v.pageId=m.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[m.page.page_id]:{title:Ie(m.page.page_id,void 0,m.page.slug),skill:m.page.skill}})}catch{}i[d]=g,s=!0}catch{}}s&&(this.harnessTriageByEvent=i),!Object.values(i).some(d=>(d.status==="queued"||d.status==="running")&&t-(this.harnessPollStartedAt.get(d.helperEventId)??t)<=bs)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(e){let t=this.ingestDocByEvent[e.event_id]?.pageId,i=ms(e,t);try{await navigator.clipboard.writeText(i)}catch{}this.copiedForEvent=e.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===e.event_id&&(this.copiedForEvent=void 0)},2500)}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let e=this.captureSkill.trim();if(!e){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let t=_t({skill:e,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),i=await this.transport.captureEvent(t);this.lastCaptured={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{}},this.statusMessage=`Captured event ${i.event_id}.`,this.statusOpenPageId=void 0,this.captureTitle="",this.captureBody="",this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-capture",eventId:i.event_id,runId:i.run_id}})),await this.loadInbox(!1)}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.capturing=!1}}emitOpenPage(e){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(e);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:e},bubbles:!0,composed:!0}))}async openInlinePreview(e){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:e,title:this.resolveTargetLabel(e),skill:e.split("/")[2]||"record",body:""};try{let t=await this.transport.expand(e),i=t.frontmatter??{},s=Ie(e,i,t.page?.slug),a=t.page?.skill??(e.split("/")[2]||"record"),d=typeof i.summary=="string"&&i.summary.trim()?i.summary.trim():void 0,l=(t.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:e,title:s,skill:a,...d?{summary:d}:{},body:l}}catch(t){this.previewError=t instanceof Error?t.message:String(t)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return c;let e=this.previewPage,t=this.selectedEvent,i=!!(t&&!t.instance_page_id&&e?.pageId&&!this.previewLoading&&!this.previewError);return o`
+    `]}connectedCallback(){super.connectedCallback(),this.isConnectedLive=!0,window.addEventListener("keydown",this.onWindowKeydown)}disconnectedCallback(){this.isConnectedLive=!1,window.removeEventListener("keydown",this.onWindowKeydown),this.spotlightTimer&&(clearTimeout(this.spotlightTimer),this.spotlightTimer=void 0),this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0),this.copiedTimer&&(clearTimeout(this.copiedTimer),this.copiedTimer=void 0),super.disconnectedCallback()}updated(e){e.has("pushActive")&&(this.pushActive?this.stopHarnessPolling():this.hasActiveHarnessTriage()&&this.startHarnessPolling()),e.has("transport")&&this.transport&&this.transport!==this.lastTransport&&(this.lastTransport=this.transport,queueMicrotask(()=>void this.refresh())),e.has("initialEventId")&&this.initialEventId&&this.selectEventById(this.initialEventId)}notifyPushEvent(e){if(!this.transport)return;let t=e?.label_skill??"";if(t==="escurel:run"||t==="escurel:triage-helper"){this.hasActiveHarnessTriage()&&this.pollHarnessStates(),this.tab==="log"&&this.loadEventLog(!1);return}if(this.loading){this.pendingPushRefresh=!0;return}this.refresh()}selectEventById(e){let t=e.trim();t&&(this.tab="inbox",this.initialEventId=t,this.queueFilter="all",this.visibleInboxEvents.some(i=>i.event_id===t)?this.selectEvent(t):this.selectedEventId=t)}reportError(e){this.errorMessage=e}get visibleInboxEvents(){return this.inbox.events.filter(e=>!an(e))}get filteredQueueEvents(){let e=this.visibleInboxEvents;return this.queueFilter==="unassigned"?e.filter(t=>!t.instance_page_id):this.queueFilter==="assigned"?e.filter(t=>!!t.instance_page_id):e}get selectedEvent(){let e=this.filteredQueueEvents;if(e.length){if(this.selectedEventId){let t=e.find(i=>i.event_id===this.selectedEventId);if(t)return t}return e[0]}}get userSkills(){return this.skills.filter(e=>!dr(e.id))}get writableSkills(){return this.skills.filter(Ud)}async refresh(){if(this.transport){this.loading=!0,this.errorMessage="",this.candidatesByEvent={},this.ingestDocByEvent={};try{let[e,t,i]=await Promise.all([this.transport.listRuntimes?this.transport.listRuntimes().catch(()=>({runtimes:[]})):Promise.resolve({runtimes:[]}),this.transport.listSkills?this.transport.listSkills().catch(()=>[]):Promise.resolve([]),this.transport.listTools?this.transport.listTools().catch(()=>[]):Promise.resolve([]),this.loadInbox(!1),this.tab==="log"?this.loadEventLog(!1):Promise.resolve()]);this.runtimes=e.runtimes??[],this.skills=t??[],this.canDismiss=i.includes("dismiss_event"),this.syncSelection(),this.syncHarnessStatesFromInbox();let s=this.selectedEvent;s&&(this.syncCreateFormForEvent(s),s.instance_page_id?this.ensureTitleForPage(s.instance_page_id):this.ensureCandidates(s)),this.prefetchCandidates()}catch(e){this.errorMessage=e instanceof Error?e.message:String(e)}finally{this.loading=!1,this.pendingPushRefresh&&(this.pendingPushRefresh=!1,queueMicrotask(()=>void this.refresh()))}}}syncSelection(){let e=this.visibleInboxEvents;if(this.initialEventId&&e.some(i=>i.event_id===this.initialEventId)){this.selectedEventId=this.initialEventId;return}if(this.selectedEventId&&e.some(i=>i.event_id===this.selectedEventId))return;let t=e.find(i=>!i.instance_page_id);this.selectedEventId=t?.event_id??e[0]?.event_id}syncHarnessStatesFromInbox(){let e=!1,t={...this.harnessTriageByEvent};for(let i of this.inbox.events){let s=an(i);if(s){if(!t[s]){let a=i.provenance?.manual;t[s]={helperEventId:i.event_id,...i.run_id?{runId:i.run_id}:{},mode:a?.mode==="run"?"run":"plan",...a?.harness?{harness:a.harness}:{},status:i.status==="processed"?"completed":"queued",steps:[],suggestedCandidates:[]}}(t[s].status==="queued"||t[s].status==="running")&&(e=!0,this.harnessPollStartedAt.has(s)||this.harnessPollStartedAt.set(s,Date.now()))}}this.harnessTriageByEvent=t,e&&(this.startHarnessPolling(),this.pollHarnessStates())}async loadRows(e,t,i){let s=await i(t?e.cursor:void 0),a=new Map((t?e.events:[]).map(l=>[l.event_id,l])),d=l=>(l.events??[]).forEach(g=>a.set(g.event_id,g));for(d(s);!t&&a.size<e.events.length&&s.has_more&&s.next_cursor;)s=await i(s.next_cursor),d(s);return{events:[...a.values()],...s.next_cursor?{cursor:s.next_cursor}:{},hasMore:!!(s.has_more&&s.next_cursor)}}emitCountsChanged(){this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{inbox:this.visibleInboxEvents.length},bubbles:!0,composed:!0}))}async loadInbox(e){if(!this.transport?.listInbox)return;let t=e?this.diagnostics:void 0;this.inbox=await this.loadRows(this.inbox,e,async i=>{let s=await this.transport.listInbox({include_diagnostics:!0,limit:50,...i?{cursor:i}:{}});return s.diagnostics&&(t={...s.diagnostics,events:{...t?.events,...s.diagnostics.events}}),s}),this.diagnostics=t,this.emitCountsChanged()}async loadEventLog(e){if(!this.transport?.listEvents)return;let t=this.logLabelFilter.trim()||"escurel:run",i=t===this.logLabel?this.log:{events:[],hasMore:!1},s=await this.loadRows(i,e,a=>this.transport.listEvents({label_skill:t,newest_first:!0,include_system:!0,limit:50,...a?{cursor:a}:{}}));this.logLabel=t,this.log=s}async ensureTitleForPage(e){if(!(!e||this.resolvedTitlesByPage[e]||!this.transport?.expand))try{let t=await this.transport.expand(e),i=Ce(e,t.frontmatter,t.page?.slug);this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[e]:{title:i,skill:t.page?.skill??e.split("/")[2]??""}}}catch{}}async findCandidatesForEvent(e){let t=this.transport;if(!t)return[];let i=[],s=on(`${e.title??""}
+${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map(async m=>{try{let b=await t.resolve(`[[${m}]]`);return!b.exists||!b.page?.page_id?null:{pageId:b.page.page_id,title:Ce(b.page.page_id,void 0,b.page.slug),skill:b.page.skill}}catch{return null}}));for(let m of v)m&&i.push(m)}let a,d=Es(e);if(d){let v,m=e.label_skill||"document";if(t.expand)try{let b=await t.expand(d);v=Ce(d,b.frontmatter,b.page?.slug),m=b.page?.skill??m}catch{}v&&(a={pageId:d,title:v,skill:m},this.ingestDocByEvent={...this.ingestDocByEvent,[e.event_id]:a},this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[d]:{title:v,skill:m}})}let l=[],g=Is(e);if(g&&t.search)try{l=(await t.search(g,{k:8,page_kind:"instance"}))?.hits??[]}catch{l=[]}let u=Cs(e,l,{wikilinkPages:i,...a?{ingestDoc:a}:{}}),p={};for(let v of u)this.resolvedTitlesByPage[v.pageId]||(p[v.pageId]={title:v.title,skill:v.skill});return Object.keys(p).length&&(this.resolvedTitlesByPage={...this.resolvedTitlesByPage,...p}),u}async ensureCandidates(e){if(!this.transport||e.instance_page_id||this.candidatesByEvent[e.event_id]!==void 0||this.candidatesLoadingByEvent[e.event_id])return;let t=(this.candidateReqSeq.get(e.event_id)??0)+1;this.candidateReqSeq.set(e.event_id,t),this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!0};try{let i=await this.findCandidatesForEvent(e);if(this.candidateReqSeq.get(e.event_id)!==t)return;this.candidatesByEvent={...this.candidatesByEvent,[e.event_id]:i}}finally{this.candidateReqSeq.get(e.event_id)===t&&(this.candidatesLoadingByEvent={...this.candidatesLoadingByEvent,[e.event_id]:!1})}}async prefetchCandidates(){let e=this.visibleInboxEvents.filter(s=>!s.instance_page_id&&this.candidatesByEvent[s.event_id]===void 0).slice(0,Wd),t=0,i=async()=>{for(;this.isConnectedLive&&t<e.length;){let s=e[t++];await this.ensureCandidates(s)}};await Promise.all(Array.from({length:Math.min(jd,e.length)},()=>i()))}selectEvent(e){if(this.selectedEventId===e)return;this.selectedEventId=e,this.confirmDismissId=void 0,this.spotlightQuery="",this.spotlightSkill="",this.spotlightResults=[],this.spotlightTouched=!1,this.copiedForEvent=void 0;let t=this.visibleInboxEvents.find(i=>i.event_id===e);t&&(this.syncCreateFormForEvent(t),t.instance_page_id?this.ensureTitleForPage(t.instance_page_id):this.ensureCandidates(t))}onQueueKey(e){if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;let t=this.filteredQueueEvents;if(!t.length)return;let i=Math.max(0,t.findIndex(d=>d.event_id===this.selectedEvent?.event_id)),s=e.key==="ArrowDown"?Math.min(t.length-1,i+1):Math.max(0,i-1),a=t[s];a&&(e.preventDefault(),this.selectEvent(a.event_id),this.updateComplete.then(()=>{this.renderRoot.querySelector(`.inbox-row[data-event-id="${CSS.escape(a.event_id)}"]`)?.focus()}))}syncCreateFormForEvent(e){if(this.createInitEventId===e.event_id)return;this.createInitEventId=e.event_id;let t=this.writableSkills,i=t.find(a=>a.id===e.label_skill)??t.find(a=>a.id==="note")??t[0];this.createSkillId=i?.id??"",this.createTitle=e.title?.trim()??"",this.createNotes=Je(e,400);let s={};for(let a of i?.fields??[])a.required&&a.kind==="enum"&&a.values?.length&&(s[a.name]=a.values[0]);this.createFields=s}onCreateSkillChange(e){this.createSkillId=e;let t=this.writableSkills.find(s=>s.id===e),i={};for(let s of t?.fields??[])s.required&&s.kind==="enum"&&s.values?.length&&(i[s.name]=this.createFields[s.name]||s.values[0]);this.createFields=i}scheduleSpotlightSearch(){if(this.spotlightTimer&&clearTimeout(this.spotlightTimer),this.spotlightTouched=!0,!this.spotlightQuery.trim()&&!this.spotlightSkill){this.spotlightResults=[],this.spotlightLoading=!1;return}this.spotlightTimer=setTimeout(()=>{this.runSpotlightSearch()},200)}async runSpotlightSearch(){if(!this.transport)return;let e=++this.spotlightReqSeq,t=this.spotlightQuery.trim(),i=this.spotlightSkill;this.spotlightLoading=!0;try{let s=[];if(t&&this.transport.search?s=((await this.transport.search(t,{k:10,page_kind:"instance",...i?{skill:i}:{}}))?.hits??[]).filter(d=>d.page_kind!=="skill"&&!dr(d.skill)).reduce((d,l)=>(d.some(g=>g.pageId===l.page_id)||d.push({pageId:l.page_id,title:Ce(l.page_id,l.frontmatter_excerpt,l.slug),skill:l.skill,snippet:(l.snippet??"").replace(/\s+/g," ").trim()}),d),[]):i&&this.transport.listInstances&&(s=((await this.transport.listInstances(i))?.instances??[]).slice(0,20).map(d=>({pageId:d.page_id,title:Ce(d.page_id,d.frontmatter),skill:d.skill||i,snippet:typeof d.frontmatter?.summary=="string"?d.frontmatter.summary.trim():""}))),e!==this.spotlightReqSeq)return;this.spotlightResults=s}catch{if(e!==this.spotlightReqSeq)return;this.spotlightResults=[]}finally{e===this.spotlightReqSeq&&(this.spotlightLoading=!1)}}async guard(e){this.errorMessage="";try{await e()}catch(t){this.errorMessage=Z(t)}}async switchTab(e){this.tab=e,e==="log"&&await this.guard(()=>this.loadEventLog(!1))}onTabKey(e){let t=this.tab==="inbox"?"log":"inbox",i={ArrowRight:t,ArrowLeft:t,Home:"inbox",End:"log"}[e.key];i&&(e.preventDefault(),this.switchTab(i),this.updateComplete.then(()=>this.renderRoot.querySelector(`#tab-${i}`)?.focus()))}async assignTarget(e,t,i){let s=t.trim();if(!s){this.errorMessage="Choose a record before assigning.";return}if(!this.transport?.assignEvent){this.errorMessage="This transport does not support assign_event.";return}this.assigningId=e,this.errorMessage="";try{await this.transport.assignEvent(e,s);let a=this.harnessTriageByEvent[e];a?.helperEventId&&this.transport.assignEvent(a.helperEventId,s).catch(()=>{}),this.lastCaptured=void 0;let d=i||this.resolveTargetLabel(s);this.statusMessage=`Assigned to ${d}.`,this.statusOpenPageId=s,this.assignDrafts={...this.assignDrafts,[e]:""},await this.loadInbox(!1);let l=this.visibleInboxEvents.find(g=>!g.instance_page_id&&g.event_id!==e);this.selectedEventId=l?.event_id??this.visibleInboxEvents[0]?.event_id,l&&(this.syncCreateFormForEvent(l),this.ensureCandidates(l))}catch(a){this.errorMessage=a instanceof Error?a.message:String(a)}finally{this.assigningId=void 0}}async dismissInboxEvent(e){if(!this.transport?.dismissEvent){this.errorMessage="This transport does not support dismiss_event.";return}this.dismissingId=e.event_id,this.errorMessage="";try{await this.transport.dismissEvent(e.event_id);let t=this.harnessTriageByEvent[e.event_id];t?.helperEventId&&this.transport.dismissEvent(t.helperEventId).catch(()=>{}),this.confirmDismissId=void 0,this.statusMessage=`Dismissed "${e.title||e.event_id}".`,this.statusOpenPageId=void 0,this.lastCaptured=void 0,await this.loadInbox(!1);let i=this.visibleInboxEvents.find(s=>!s.instance_page_id&&s.event_id!==e.event_id);this.selectedEventId=i?.event_id??this.visibleInboxEvents[0]?.event_id,i&&(this.syncCreateFormForEvent(i),this.ensureCandidates(i))}catch(t){this.errorMessage=t instanceof Error?t.message:String(t),this.confirmDismissId=void 0}finally{this.dismissingId=void 0}}async createAndAssign(e){if(!this.transport?.updatePage||!this.transport?.assignEvent){this.errorMessage="This transport does not support creating and assigning records.";return}let t=this.writableSkills.find(s=>s.id===this.createSkillId);if(!t){this.errorMessage="Choose a writable skill first.";return}let i=this.createTitle.trim();if(!i){this.errorMessage="Enter a title for the new record.";return}this.creating=!0,this.errorMessage="";try{let s=this.ingestDocByEvent[e.event_id]?.pageId,a=Fs(t,{title:i,summary:this.createNotes,fieldValues:this.createFields,event:e,...s?{linkedDocPageId:s}:{}});await this.transport.updatePage(a.pageId,a.content,""),this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[a.pageId]:{title:i,skill:t.id}},this.candidatesByEvent={},await this.assignTarget(e.event_id,a.pageId,i)}catch(s){this.errorMessage=s instanceof Error?s.message:String(s)}finally{this.creating=!1}}async askHarnessToTriage(e){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let t=this.skills.find(i=>i.id===e.label_skill&&!dr(i.id))?.id||this.userSkills[0]?.id||e.label_skill;if(!t){this.errorMessage="No skill available to run a triage harness.";return}this.harnessStartingFor=e.event_id,this.errorMessage="";try{let i=this.ingestDocByEvent[e.event_id]?.pageId,s=Ps(e,{skillId:t,mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},...i?{linkedDocPageId:i}:{}}),a=await this.transport.captureEvent(s),d={helperEventId:a.event_id,...a.run_id?{runId:a.run_id}:{},mode:this.harnessMode,...this.harnessChoice?{harness:this.harnessChoice}:{},status:"queued",steps:[],suggestedCandidates:[]};this.harnessTriageByEvent={...this.harnessTriageByEvent,[e.event_id]:d},this.harnessPollStartedAt.set(e.event_id,Date.now()),this.startHarnessPolling(),this.pollHarnessStates(),this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-triage",eventId:a.event_id,runId:a.run_id}}))}catch(i){this.errorMessage=i instanceof Error?i.message:String(i)}finally{this.harnessStartingFor=void 0}}stopHarnessPolling(){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}hasActiveHarnessTriage(){return Object.values(this.harnessTriageByEvent).some(e=>e.status==="queued"||e.status==="running")}startHarnessPolling(){if(this.pushActive){this.stopHarnessPolling();return}this.harnessPollTimer||!this.isConnectedLive||(this.harnessPollTimer=setInterval(()=>{if(this.pushActive){this.stopHarnessPolling();return}this.pollHarnessStates()},Vd))}async pollHarnessStates(){if(!this.transport?.listEvents||!this.isConnectedLive)return;let e=Object.entries(this.harnessTriageByEvent).filter(([,d])=>d.status==="queued"||d.status==="running");if(!e.length){this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0);return}let t=Date.now(),i={...this.harnessTriageByEvent},s=!1;for(let[d,l]of e){let g=this.harnessPollStartedAt.get(d)??t;if(!(t-g>Ls))try{let u=await this.transport.listEvents({root_event_id:l.helperEventId,include_system:!0,limit:50}),p=As(l.helperEventId,u.events??[],{mode:l.mode,...l.harness?{harness:l.harness}:{},...l.runId?{runId:l.runId}:{}});for(let v of p.suggestedCandidates)if(!v.pageId&&v.wikilink&&this.transport.resolve)try{let m=await this.transport.resolve(`[[${v.wikilink}]]`);m.exists&&m.page?.page_id&&(v.pageId=m.page.page_id,this.resolvedTitlesByPage={...this.resolvedTitlesByPage,[m.page.page_id]:{title:Ce(m.page.page_id,void 0,m.page.slug),skill:m.page.skill}})}catch{}i[d]=p,s=!0}catch{}}s&&(this.harnessTriageByEvent=i),!Object.values(i).some(d=>(d.status==="queued"||d.status==="running")&&t-(this.harnessPollStartedAt.get(d.helperEventId)??t)<=Ls)&&this.harnessPollTimer&&(clearInterval(this.harnessPollTimer),this.harnessPollTimer=void 0)}async copyTriagePrompt(e){let t=this.ingestDocByEvent[e.event_id]?.pageId,i=Ms(e,t);try{await navigator.clipboard.writeText(i)}catch{}this.copiedForEvent=e.event_id,this.copiedTimer&&clearTimeout(this.copiedTimer),this.copiedTimer=setTimeout(()=>{this.copiedForEvent===e.event_id&&(this.copiedForEvent=void 0)},2500)}async submitCapture(){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support capture_event.";return}let e=this.captureSkill.trim();if(!e){this.errorMessage="A label_skill is required to capture an event.";return}this.capturing=!0,this.errorMessage="";try{let t=It({skill:e,...this.capturePageId.trim()?{pageId:this.capturePageId.trim()}:{},mode:this.captureMode,...this.captureHarness.trim()?{harness:this.captureHarness.trim()}:{},...this.captureTitle.trim()?{title:this.captureTitle.trim()}:{},...this.captureBody.trim()?{body:this.captureBody.trim()}:{}}),i=await this.transport.captureEvent(t);this.lastCaptured={eventId:i.event_id,...i.run_id?{runId:i.run_id}:{}},this.statusMessage=`Captured event ${i.event_id}.`,this.statusOpenPageId=void 0,this.captureTitle="",this.captureBody="",this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-capture",eventId:i.event_id,runId:i.run_id}})),await this.loadInbox(!1)}catch(t){this.errorMessage=t instanceof Error?t.message:String(t)}finally{this.capturing=!1}}emitOpenPage(e){if(this.inlinePreview&&this.transport?.expand){this.openInlinePreview(e);return}this.dispatchEvent(new CustomEvent("escurel-open-page",{detail:{pageId:e},bubbles:!0,composed:!0}))}async openInlinePreview(e){if(this.transport?.expand){this.previewOpen=!0,this.previewLoading=!0,this.previewError="",this.previewPage={pageId:e,title:this.resolveTargetLabel(e),skill:e.split("/")[2]||"record",body:""};try{let t=await this.transport.expand(e),i=t.frontmatter??{},s=Ce(e,i,t.page?.slug),a=t.page?.skill??(e.split("/")[2]||"record"),d=typeof i.summary=="string"&&i.summary.trim()?i.summary.trim():void 0,l=(t.body??"").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/,"").trim();this.previewPage={pageId:e,title:s,skill:a,...d?{summary:d}:{},body:l}}catch(t){this.previewError=t instanceof Error?t.message:String(t)}finally{this.previewLoading=!1}}}renderInlinePreview(){if(!this.previewOpen)return c;let e=this.previewPage,t=this.selectedEvent,i=!!(t&&!t.instance_page_id&&e?.pageId&&!this.previewLoading&&!this.previewError);return o`
       <div
         class="inline-preview-backdrop"
         role="dialog"
@@ -8652,7 +9227,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
           </div>
         </div>
       </div>
-    `}emitOpenRun(e){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:e,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(e){return e==="eligible"||e==="ready"||e==="processed"?"ok":e==="claimed"?"accent":e==="incomplete"||e==="unavailable"||e==="awaiting_assignment"||e==="queued"?"warn":e==="requirements_unmet"||e==="rejected"||e==="error"||e==="dead_letter"?"bad":"accent"}humanizeSkillLabel(e){return e.replace(/[_-]+/g," ").replace(/\b\w/g,t=>t.toUpperCase())}async triggerAssignedEvent(e,t){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support triggering runs.";return}let i=(e.label_skill??"").trim();if(!i||i.startsWith("escurel:")){this.errorMessage="This event does not have a runnable skill.";return}let s=`${e.event_id}:${t}`;if(!this.triggeringEventKey){this.triggeringEventKey=s,this.errorMessage="";try{let d=ie(this.runtimes).harnesses[0]?.name,l=await this.transport.captureEvent({label_skill:i,...e.instance_page_id?{instance_page_id:e.instance_page_id}:{},source:"workbench",mime:"text/plain",title:e.title?.trim()||`${this.humanizeSkillLabel(i)}`,body:e.body?.trim()||`Triggered from inbox event ${e.event_id}.`,provenance:{manual:{mode:t,...d?{harness:d}:{}},triggered_from_event_id:e.event_id}});this.triggeredRunByEvent={...this.triggeredRunByEvent,[e.event_id]:{eventId:l.event_id,...l.run_id?{runId:l.run_id}:{},mode:t}},this.lastCaptured={eventId:l.event_id,...l.run_id?{runId:l.run_id}:{}},this.statusMessage=`${t==="plan"?"Plan":"Run"} queued (${l.event_id}).`,this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-assigned",eventId:l.event_id,runId:l.run_id}})),this.statusOpenPageId=e.instance_page_id??void 0,this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),await this.loadInbox(!1)}catch(a){this.errorMessage=a instanceof Error?a.message:String(a)}finally{this.triggeringEventKey=""}}}humanizeStatus(e,t,i){let s=t?.state??"";return e.status==="processed"||s==="processed"?{label:"Processed",tone:"ok"}:s==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:s==="recovering"?{label:"Recovering",tone:"warn",hint:t?.reason||"Server recently restarted; waiting for the claim recovery window before picking up pre-restart events."}:s==="dead_letter"||s==="error"||s==="rejected"?{label:"Failed",tone:"bad",...t?.reason?{hint:t.reason}:{}}:!e.instance_page_id&&!e.run_id?i?.hasSuggestedCandidate?{label:"Match suggested",tone:"teal"}:{label:"Needs assignment",tone:"warn"}:s==="eligible"||s==="ready"?{label:"Ready",tone:"ok"}:s==="incomplete"?{label:"Incomplete",tone:"warn",hint:"Waiting for an eligible runner."}:s==="requirements_unmet"||s==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:{label:e.status==="inbox"?"Waiting":e.status,tone:this.diagTone(s||e.status)}}resolveTargetLabel(e){let t=this.resolvedTitlesByPage[e];return t?t.title:Ie(e)}renderCaptureDrawer(){if(!this.captureOpen)return c;let e=ie(this.runtimes);return o`
+    `}emitOpenRun(e){this.dispatchEvent(new CustomEvent("escurel-open-run",{detail:e,bubbles:!0,composed:!0}))}emitStartRunner(){this.dispatchEvent(new CustomEvent("escurel-start-runner",{bubbles:!0,composed:!0}))}diagTone(e){return e==="eligible"||e==="ready"||e==="processed"?"ok":e==="claimed"?"accent":e==="incomplete"||e==="unavailable"||e==="awaiting_assignment"||e==="queued"?"warn":e==="requirements_unmet"||e==="rejected"||e==="error"||e==="dead_letter"?"bad":"accent"}humanizeSkillLabel(e){return e.replace(/[_-]+/g," ").replace(/\b\w/g,t=>t.toUpperCase())}async triggerAssignedEvent(e,t){if(!this.transport?.captureEvent){this.errorMessage="This transport does not support triggering runs.";return}let i=(e.label_skill??"").trim();if(!i||i.startsWith("escurel:")){this.errorMessage="This event does not have a runnable skill.";return}let s=`${e.event_id}:${t}`;if(!this.triggeringEventKey){this.triggeringEventKey=s,this.errorMessage="";try{let d=oe(this.runtimes).harnesses[0]?.name,l=await this.transport.captureEvent({label_skill:i,...e.instance_page_id?{instance_page_id:e.instance_page_id}:{},source:"workbench",mime:"text/plain",title:e.title?.trim()||`${this.humanizeSkillLabel(i)}`,body:e.body?.trim()||`Triggered from inbox event ${e.event_id}.`,provenance:{manual:{mode:t,...d?{harness:d}:{}},triggered_from_event_id:e.event_id}});this.triggeredRunByEvent={...this.triggeredRunByEvent,[e.event_id]:{eventId:l.event_id,...l.run_id?{runId:l.run_id}:{},mode:t}},this.lastCaptured={eventId:l.event_id,...l.run_id?{runId:l.run_id}:{}},this.statusMessage=`${t==="plan"?"Plan":"Run"} queued (${l.event_id}).`,this.dispatchEvent(new CustomEvent("escurel-run-triggered",{bubbles:!0,composed:!0,detail:{source:"inbox-assigned",eventId:l.event_id,runId:l.run_id}})),this.statusOpenPageId=e.instance_page_id??void 0,this.dispatchEvent(new CustomEvent("escurel-counts-changed",{detail:{},bubbles:!0,composed:!0})),await this.loadInbox(!1)}catch(a){this.errorMessage=a instanceof Error?a.message:String(a)}finally{this.triggeringEventKey=""}}}humanizeStatus(e,t,i){let s=t?.state??"";return e.status==="processed"||s==="processed"?{label:"Processed",tone:"ok"}:s==="claimed"?{label:"Agent working",tone:"accent",hint:"Agent working on this now\u2026"}:s==="recovering"?{label:"Recovering",tone:"warn",hint:t?.reason||"Server recently restarted; waiting for the claim recovery window before picking up pre-restart events."}:s==="dead_letter"||s==="error"||s==="rejected"?{label:"Failed",tone:"bad",...t?.reason?{hint:t.reason}:{}}:!e.instance_page_id&&!e.run_id?i?.hasSuggestedCandidate?{label:"Match suggested",tone:"teal"}:{label:"Needs assignment",tone:"warn"}:s==="eligible"||s==="ready"?{label:"Ready",tone:"ok"}:s==="incomplete"?{label:"Incomplete",tone:"warn",hint:"Waiting for an eligible runner."}:s==="requirements_unmet"||s==="unavailable"?{label:"Paused",tone:"warn",hint:"Paused \u2014 start the local runner to process this item."}:{label:e.status==="inbox"?"Waiting":e.status,tone:this.diagTone(s||e.status)}}resolveTargetLabel(e){let t=this.resolvedTitlesByPage[e];return t?t.title:Ce(e)}renderCaptureDrawer(){if(!this.captureOpen)return c;let e=oe(this.runtimes);return o`
       <section class="capture-drawer" aria-label="Capture event or quick trigger">
         <div class="field">
           <label for="capture-skill">Skill (label_skill)</label>
@@ -8769,7 +9344,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                 class="harness-summary markdown-body"
                 @escurel-wikilink=${d=>void this.openWikilink(d.detail)}
               >
-                ${Q(t.summary)}
+                ${U(t.summary)}
               </div>`:c}
         ${t.steps.length?o`<ul class="harness-steps">
               ${t.steps.map(d=>o`<li>${d}</li>`)}
@@ -8806,7 +9381,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                   `)}
             </div>`:c}
       </section>
-    `}renderAssignmentAssistant(e,t){let i=ie(this.runtimes),s=i.onlineCount>0,a=this.assistExpandedByEvent[e.event_id]??!t,d=this.spotlightQuery.trim(),l=d.startsWith("markdown/")||d.startsWith("instances/");if(!a)return o`
+    `}renderAssignmentAssistant(e,t){let i=oe(this.runtimes),s=i.onlineCount>0,a=this.assistExpandedByEvent[e.event_id]??!t,d=this.spotlightQuery.trim(),l=d.startsWith("markdown/")||d.startsWith("instances/");if(!a)return o`
         <button
           type="button"
           class="assist-toggle"
@@ -8815,7 +9390,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
         >
           Find another record, ask a harness, or create new
         </button>
-      `;let h=(this.writableSkills.find(g=>g.id===this.createSkillId)?.fields??[]).filter(g=>g.required&&g.name!=="title"&&g.name!=="name"&&g.name!=="at");return o`
+      `;let u=(this.writableSkills.find(p=>p.id===this.createSkillId)?.fields??[]).filter(p=>p.required&&p.name!=="title"&&p.name!=="name"&&p.name!=="at");return o`
       <section class="assist-box" data-assist-panel=${e.event_id}>
         ${t?o`<div class="candidate-head">
               <span class="section-label">Assignment assistant</span>
@@ -8867,7 +9442,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                 data-spotlight-search=${e.event_id}
                 placeholder="Search records semantically or by keyword…"
                 .value=${this.spotlightQuery}
-                @input=${g=>{this.spotlightQuery=g.target.value,this.scheduleSpotlightSearch()}}
+                @input=${p=>{this.spotlightQuery=p.target.value,this.scheduleSpotlightSearch()}}
               />
               ${this.userSkills.length?o`<div class="pill-row" role="group" aria-label="Filter search by skill">
                     <button
@@ -8878,15 +9453,15 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     >
                       All
                     </button>
-                    ${this.userSkills.slice(0,8).map(g=>o`
+                    ${this.userSkills.slice(0,8).map(p=>o`
                         <button
                           type="button"
                           class="filter-chip"
-                          data-skill-filter=${g.id}
-                          aria-pressed=${this.spotlightSkill===g.id?"true":"false"}
-                          @click=${()=>{this.spotlightSkill=g.id,this.spotlightTouched=!0,this.runSpotlightSearch()}}
+                          data-skill-filter=${p.id}
+                          aria-pressed=${this.spotlightSkill===p.id?"true":"false"}
+                          @click=${()=>{this.spotlightSkill=p.id,this.spotlightTouched=!0,this.runSpotlightSearch()}}
                         >
-                          ${g.title||this.humanizeSkillLabel(g.id)}
+                          ${p.title||this.humanizeSkillLabel(p.id)}
                         </button>
                       `)}
                   </div>`:c}
@@ -8912,28 +9487,28 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                               </div>
                             </div>
                           `:c}
-                      ${this.spotlightResults.map(g=>o`
-                          <div class="match-row" data-search-hit=${g.pageId}>
+                      ${this.spotlightResults.map(p=>o`
+                          <div class="match-row" data-search-hit=${p.pageId}>
                             <div class="match-row-main">
                               <div class="match-row-title">
-                                <span class="match-row-name" title=${g.title}>${g.title}</span>
-                                <span class="skill-pill">${this.humanizeSkillLabel(g.skill)}</span>
+                                <span class="match-row-name" title=${p.title}>${p.title}</span>
+                                <span class="skill-pill">${this.humanizeSkillLabel(p.skill)}</span>
                               </div>
-                              ${g.snippet?o`<span class="match-row-snippet">${g.snippet}</span>`:c}
+                              ${p.snippet?o`<span class="match-row-snippet">${p.snippet}</span>`:c}
                             </div>
                             <div class="match-row-actions">
                               <button
                                 type="button"
                                 class="ghost"
-                                @click=${()=>this.emitOpenPage(g.pageId)}
+                                @click=${()=>this.emitOpenPage(p.pageId)}
                               >
                                 Preview
                               </button>
                               <button
                                 type="button"
-                                data-assign-search-btn=${g.pageId}
+                                data-assign-search-btn=${p.pageId}
                                 ?disabled=${this.assigningId===e.event_id}
-                                @click=${()=>void this.assignTarget(e.event_id,g.pageId,g.title)}
+                                @click=${()=>void this.assignTarget(e.event_id,p.pageId,p.title)}
                               >
                                 Assign
                               </button>
@@ -8958,14 +9533,14 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     >
                       Auto
                     </button>
-                    ${i.harnesses.map(g=>o`
+                    ${i.harnesses.map(p=>o`
                         <button
                           type="button"
                           class="filter-chip"
-                          aria-pressed=${this.harnessChoice===g.name?"true":"false"}
-                          @click=${()=>{this.harnessChoice=g.name}}
+                          aria-pressed=${this.harnessChoice===p.name?"true":"false"}
+                          @click=${()=>{this.harnessChoice=p.name}}
                         >
-                          ${g.name}
+                          ${p.name}
                         </button>
                       `)}
                   </div>
@@ -9039,9 +9614,9 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     <select
                       id="create-skill"
                       .value=${this.createSkillId}
-                      @change=${g=>{this.onCreateSkillChange(g.target.value)}}
+                      @change=${p=>{this.onCreateSkillChange(p.target.value)}}
                     >
-                      ${this.writableSkills.map(g=>o`<option value=${g.id}>${g.title||this.humanizeSkillLabel(g.id)}</option>`)}
+                      ${this.writableSkills.map(p=>o`<option value=${p.id}>${p.title||this.humanizeSkillLabel(p.id)}</option>`)}
                     </select>
                   </div>
                   <div class="field">
@@ -9051,28 +9626,28 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                       type="text"
                       data-create-title=${e.event_id}
                       .value=${this.createTitle}
-                      @input=${g=>{this.createTitle=g.target.value}}
+                      @input=${p=>{this.createTitle=p.target.value}}
                     />
                   </div>
-                  ${h.map(g=>g.kind==="enum"&&g.values?.length?o`
+                  ${u.map(p=>p.kind==="enum"&&p.values?.length?o`
                           <div class="field">
-                            <label for=${`create-field-${g.name}`}>${g.label||this.humanizeSkillLabel(g.name)}</label>
+                            <label for=${`create-field-${p.name}`}>${p.label||this.humanizeSkillLabel(p.name)}</label>
                             <select
-                              id=${`create-field-${g.name}`}
-                              .value=${this.createFields[g.name]??g.values[0]}
-                              @change=${v=>{this.createFields={...this.createFields,[g.name]:v.target.value}}}
+                              id=${`create-field-${p.name}`}
+                              .value=${this.createFields[p.name]??p.values[0]}
+                              @change=${v=>{this.createFields={...this.createFields,[p.name]:v.target.value}}}
                             >
-                              ${g.values.map(v=>o`<option value=${v}>${v}</option>`)}
+                              ${p.values.map(v=>o`<option value=${v}>${v}</option>`)}
                             </select>
                           </div>
                         `:o`
                           <div class="field">
-                            <label for=${`create-field-${g.name}`}>${g.label||this.humanizeSkillLabel(g.name)}</label>
+                            <label for=${`create-field-${p.name}`}>${p.label||this.humanizeSkillLabel(p.name)}</label>
                             <input
-                              id=${`create-field-${g.name}`}
+                              id=${`create-field-${p.name}`}
                               type="text"
-                              .value=${this.createFields[g.name]??""}
-                              @input=${v=>{this.createFields={...this.createFields,[g.name]:v.target.value}}}
+                              .value=${this.createFields[p.name]??""}
+                              @input=${v=>{this.createFields={...this.createFields,[p.name]:v.target.value}}}
                             />
                           </div>
                         `)}
@@ -9081,7 +9656,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     <textarea
                       id="create-notes"
                       .value=${this.createNotes}
-                      @input=${g=>{this.createNotes=g.target.value}}
+                      @input=${p=>{this.createNotes=p.target.value}}
                     ></textarea>
                   </div>
                 </div>
@@ -9098,7 +9673,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                 </div>
               `:o`<p class="helper-note">No writable markdown skills are available in this knowledge base.</p>`:c}
       </section>
-    `}renderDetailPane(e){let t=this.diagnostics?.events?.[e.event_id],i=this.candidatesByEvent[e.event_id],s=!!this.candidatesLoadingByEvent[e.event_id],a=!!(!e.instance_page_id&&i?.some(v=>v.confidence==="high"||v.confidence==="medium")),d=this.humanizeStatus(e,t,{hasSuggestedCandidate:a}),l=Ur(e)||Qe(e,420),u=this.ingestDocByEvent[e.event_id],h=i?.[0],g=i?.slice(1)??[];return o`
+    `}renderDetailPane(e){let t=this.diagnostics?.events?.[e.event_id],i=this.candidatesByEvent[e.event_id],s=!!this.candidatesLoadingByEvent[e.event_id],a=!!(!e.instance_page_id&&i?.some(v=>v.confidence==="high"||v.confidence==="medium")),d=this.humanizeStatus(e,t,{hasSuggestedCandidate:a}),l=tn(e)||Je(e,420),g=this.ingestDocByEvent[e.event_id],u=i?.[0],p=i?.slice(1)??[];return o`
       <div class="detail-inner" data-detail-event-id=${e.event_id}>
         <div class="detail-header">
           <div class="detail-title-row">
@@ -9119,23 +9694,23 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                   </button>`:c}
             </div>
           </div>
-          ${this.confirmDismissId===e.event_id?ce({message:`Dismiss "${e.title||e.event_id}" from Inbox?`,button:"Dismiss",detail:"Removes this item from your Inbox without assigning it to a record."},()=>void this.dismissInboxEvent(e),()=>{this.confirmDismissId=void 0},{busy:this.dismissingId===e.event_id,busyLabel:"Dismissing\u2026"}):c}
+          ${this.confirmDismissId===e.event_id?ue({message:`Dismiss "${e.title||e.event_id}" from Inbox?`,button:"Dismiss",detail:"Removes this item from your Inbox without assigning it to a record."},()=>void this.dismissInboxEvent(e),()=>{this.confirmDismissId=void 0},{busy:this.dismissingId===e.event_id,busyLabel:"Dismissing\u2026"}):c}
           <div class="event-meta">
             <span>${this.humanizeSkillLabel(e.label_skill)}</span>
             ${e.source?o`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:c}
-            ${e.at?o`<span title=${Z(e.at)}>· ${De(e.at)}</span>`:c}
+            ${e.at?o`<span title=${te(e.at)}>· ${Oe(e.at)}</span>`:c}
           </div>
         </div>
 
-        ${l||u&&h?.pageId!==u.pageId?o`
+        ${l||g&&u?.pageId!==g.pageId?o`
               <div class="preview-block">
                 ${l?o`<p class="event-body">${l}</p>`:c}
-                ${u&&h?.pageId!==u.pageId?o`<div class="linked-doc-row">
-                      <span>Uploaded file: <strong>${u.title}</strong></span>
+                ${g&&u?.pageId!==g.pageId?o`<div class="linked-doc-row">
+                      <span>Uploaded file: <strong>${g.title}</strong></span>
                       <button
                         type="button"
                         class="link"
-                        @click=${()=>this.emitOpenPage(u.pageId)}
+                        @click=${()=>this.emitOpenPage(g.pageId)}
                       >
                         Open
                       </button>
@@ -9145,7 +9720,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
 
         ${d.hint?o`<div class="diag-line">${d.hint}</div>`:c}
 
-        ${e.instance_page_id?(()=>{let m=ie(this.runtimes).onlineCount>0,b=this.humanizeSkillLabel(e.label_skill||"Skill"),y=!!this.transport?.captureEvent&&e.status!=="processed"&&!e.run_id&&!!e.label_skill&&!e.label_skill.startsWith("escurel:"),C=this.triggeredRunByEvent[e.event_id],w=this.triggeringEventKey===`${e.event_id}:run`,M=this.triggeringEventKey===`${e.event_id}:plan`,R=!!this.triggeringEventKey;return o`
+        ${e.instance_page_id?(()=>{let m=oe(this.runtimes).onlineCount>0,b=this.humanizeSkillLabel(e.label_skill||"Skill"),y=!!this.transport?.captureEvent&&e.status!=="processed"&&!e.run_id&&!!e.label_skill&&!e.label_skill.startsWith("escurel:"),I=this.triggeredRunByEvent[e.event_id],k=this.triggeringEventKey===`${e.event_id}:run`,E=this.triggeringEventKey===`${e.event_id}:plan`,R=!!this.triggeringEventKey;return o`
                 <section class="assigned-card">
                   <div class="assigned-info">
                     <span class="section-label">Assigned record</span>
@@ -9159,7 +9734,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                             ?disabled=${R}
                             @click=${()=>void this.triggerAssignedEvent(e,"run")}
                           >
-                            ${w?o`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`:`Run ${b}`}
+                            ${k?o`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`:`Run ${b}`}
                           </button>
                           <button
                             type="button"
@@ -9167,7 +9742,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                             ?disabled=${R}
                             @click=${()=>void this.triggerAssignedEvent(e,"plan")}
                           >
-                            ${M?o`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`:`Plan ${b}`}
+                            ${E?o`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`:`Plan ${b}`}
                           </button>`:y&&!m?o`<button
                             type="button"
                             class="primary"
@@ -9190,49 +9765,49 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                           @click=${()=>this.emitOpenRun({runId:e.run_id,eventId:e.event_id,skill:e.label_skill,pageId:e.instance_page_id})}
                         >
                           View run →
-                        </button>`:C?o`<button
+                        </button>`:I?o`<button
                             type="button"
-                            data-open-run=${C.runId??C.eventId}
-                            @click=${()=>this.emitOpenRun({...C.runId?{runId:C.runId}:{},eventId:C.eventId,skill:e.label_skill,pageId:e.instance_page_id})}
+                            data-open-run=${I.runId??I.eventId}
+                            @click=${()=>this.emitOpenRun({...I.runId?{runId:I.runId}:{},eventId:I.eventId,skill:e.label_skill,pageId:e.instance_page_id})}
                           >
                             View run →
                           </button>`:c}
                   </div>
                 </section>
               `})():o`
-              ${s&&!i?o`<div class="loading-card">Searching your knowledge base for matching records…</div>`:h?o`
-                      <section class="candidate-primary" data-top-candidate=${h.pageId}>
+              ${s&&!i?o`<div class="loading-card">Searching your knowledge base for matching records…</div>`:u?o`
+                      <section class="candidate-primary" data-top-candidate=${u.pageId}>
                         <div class="candidate-head">
                           <span class="section-label">Suggested match</span>
-                          <span class="badge teal">${h.reason}</span>
+                          <span class="badge teal">${u.reason}</span>
                         </div>
                         <div class="candidate-title-group">
-                          <span class="candidate-title">${h.title}</span>
-                          <span class="skill-pill">${this.humanizeSkillLabel(h.skill)}</span>
+                          <span class="candidate-title">${u.title}</span>
+                          <span class="skill-pill">${this.humanizeSkillLabel(u.skill)}</span>
                         </div>
-                        ${h.snippet?o`<p class="candidate-snippet">${h.snippet}</p>`:c}
+                        ${u.snippet?o`<p class="candidate-snippet">${u.snippet}</p>`:c}
                         <div class="candidate-actions">
                           <button
                             type="button"
                             class="primary"
-                            data-assign-candidate-btn=${h.pageId}
+                            data-assign-candidate-btn=${u.pageId}
                             ?disabled=${this.assigningId===e.event_id}
-                            @click=${()=>void this.assignTarget(e.event_id,h.pageId,h.title)}
+                            @click=${()=>void this.assignTarget(e.event_id,u.pageId,u.title)}
                           >
-                            ${this.assigningId===e.event_id?o`<span class="escurel-spinner" aria-hidden="true"></span>Assigning…`:`Assign to "${h.title}"`}
+                            ${this.assigningId===e.event_id?o`<span class="escurel-spinner" aria-hidden="true"></span>Assigning…`:`Assign to "${u.title}"`}
                           </button>
                           <button
                             type="button"
-                            @click=${()=>this.emitOpenPage(h.pageId)}
+                            @click=${()=>this.emitOpenPage(u.pageId)}
                           >
                             Preview
                           </button>
                         </div>
                       </section>
-                      ${g.length?o`
+                      ${p.length?o`
                             <span class="section-label">Other close matches</span>
                             <div class="other-matches">
-                              ${g.map(v=>o`
+                              ${p.map(v=>o`
                                   <div class="match-row" data-candidate-row=${v.pageId}>
                                     <div class="match-row-main">
                                       <div class="match-row-title">
@@ -9265,7 +9840,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     `:c}
 
               ${this.renderHarnessCard(e)}
-              ${!s||i?this.renderAssignmentAssistant(e,!!h):c}
+              ${!s||i?this.renderAssignmentAssistant(e,!!u):c}
             `}
 
         <details class="event-details">
@@ -9274,14 +9849,14 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
             <span>Event ID: ${e.event_id}</span>
             ${e.instance_page_id?o`<span>Target path: ${e.instance_page_id}</span>`:c}
             ${t?.reason?o`<span>Diagnostic: ${t.reason}</span>`:c}
-            ${Gr(e)?o`<details class="event-raw">
+            ${rn(e)?o`<details class="event-raw">
                   <summary>Raw event data</summary>
-                  <pre>${ht(e.body??void 0)}</pre>
+                  <pre>${vt(e.body??void 0)}</pre>
                 </details>`:c}
           </div>
         </details>
       </div>
-    `}renderLogEventCard(e){let t=Ur(e),i=this.humanizeStatus(e,void 0);return o`
+    `}renderLogEventCard(e){let t=tn(e),i=this.humanizeStatus(e,void 0);return o`
       <article class="event-card" data-event-id=${e.event_id}>
         <div class="event-top">
           <span class="event-title">${e.title||e.event_id}</span>
@@ -9292,7 +9867,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
         <div class="event-meta">
           <span>${this.humanizeSkillLabel(e.label_skill)}</span>
           ${e.source?o`<span>· ${this.humanizeSkillLabel(e.source)}</span>`:c}
-          ${e.at?o`<span>· ${Z(e.at)}</span>`:c}
+          ${e.at?o`<span>· ${te(e.at)}</span>`:c}
           ${e.instance_page_id?o`<span>· ${this.resolveTargetLabel(e.instance_page_id)}</span>`:o`<span>· Unassigned</span>`}
         </div>
         ${t?o`<p class="event-body">${t}</p>`:c}
@@ -9317,9 +9892,9 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
           <div class="details-grid">
             <span>Event ID: ${e.event_id}</span>
             ${e.instance_page_id?o`<span>Target path: ${e.instance_page_id}</span>`:c}
-            ${Gr(e)?o`<details class="event-raw">
+            ${rn(e)?o`<details class="event-raw">
                   <summary>Raw event data</summary>
-                  <pre>${ht(e.body??void 0)}</pre>
+                  <pre>${vt(e.body??void 0)}</pre>
                 </details>`:c}
           </div>
         </details>
@@ -9363,12 +9938,12 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                 </div>
               `:c}
           <div class="queue-list" @keydown=${this.onQueueKey}>
-            ${a.map(l=>{let u=this.diagnostics?.events?.[l.event_id],h=this.candidatesByEvent[l.event_id],g=!!(!l.instance_page_id&&h?.some(y=>y.confidence==="high"||y.confidence==="medium")),v=this.humanizeStatus(l,u,{hasSuggestedCandidate:g}),m=v.label==="Match suggested"?"Suggested":v.label,b=d?.event_id===l.event_id;return o`
+            ${a.map(l=>{let g=this.diagnostics?.events?.[l.event_id],u=this.candidatesByEvent[l.event_id],p=!!(!l.instance_page_id&&u?.some(y=>y.confidence==="high"||y.confidence==="medium")),v=this.humanizeStatus(l,g,{hasSuggestedCandidate:p}),m=v.label==="Match suggested"?"Suggested":v.label,b=d?.event_id===l.event_id;return o`
                 <button
                   type="button"
                   class="inbox-row"
                   data-event-id=${l.event_id}
-                  data-diag-state=${u?.state??""}
+                  data-diag-state=${g?.state??""}
                   aria-current=${b?"true":"false"}
                   @click=${()=>this.selectEvent(l.event_id)}
                 >
@@ -9376,7 +9951,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
                     <span class="row-title" title=${l.title||l.event_id}>
                       ${l.title||l.event_id}
                     </span>
-                    ${l.at?o`<span class="row-date" title=${Z(l.at)}>${De(l.at)}</span>`:c}
+                    ${l.at?o`<span class="row-date" title=${te(l.at)}>${Oe(l.at)}</span>`:c}
                   </div>
                   <div class="row-bottom">
                     <span class="row-meta">
@@ -9401,7 +9976,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
           ${d?this.renderDetailPane(d):o`<div class="empty-state">Select an inbox item to triage it.</div>`}
         </section>
       </div>
-    `}render(){let e=ie(this.runtimes),t=e.onlineCount>0,i=this.visibleInboxEvents.length,s=o`
+    `}render(){let e=oe(this.runtimes),t=e.onlineCount>0,i=this.visibleInboxEvents.length,s=o`
       <span class=${`runner-pill ${t?"online":"offline"}`}>
         ${t?`${e.onlineCount} runner${e.onlineCount===1?"":"s"} online`:"No runner online"}
       </span>
@@ -9534,7 +10109,7 @@ ${e.body??""}`).slice(0,4);if(s.length&&t.resolve){let v=await Promise.all(s.map
             </div>`}
       </main>
       ${this.renderInlinePreview()}
-    `}};p([k({attribute:!1})],_.prototype,"transport",2),p([k({type:Boolean})],_.prototype,"hideHeader",2),p([k({type:String})],_.prototype,"initialEventId",2),p([k({type:Boolean})],_.prototype,"inlinePreview",2),p([k({type:Boolean})],_.prototype,"pushActive",2),p([f()],_.prototype,"tab",2),p([f()],_.prototype,"inbox",2),p([f()],_.prototype,"diagnostics",2),p([f()],_.prototype,"queueFilter",2),p([f()],_.prototype,"selectedEventId",2),p([f()],_.prototype,"log",2),p([f()],_.prototype,"logLabelFilter",2),p([f()],_.prototype,"skills",2),p([f()],_.prototype,"runtimes",2),p([f()],_.prototype,"loading",2),p([f()],_.prototype,"errorMessage",2),p([f()],_.prototype,"statusMessage",2),p([f()],_.prototype,"statusOpenPageId",2),p([f()],_.prototype,"candidatesByEvent",2),p([f()],_.prototype,"candidatesLoadingByEvent",2),p([f()],_.prototype,"ingestDocByEvent",2),p([f()],_.prototype,"resolvedTitlesByPage",2),p([f()],_.prototype,"assignDrafts",2),p([f()],_.prototype,"assigningId",2),p([f()],_.prototype,"canDismiss",2),p([f()],_.prototype,"confirmDismissId",2),p([f()],_.prototype,"dismissingId",2),p([f()],_.prototype,"assistExpandedByEvent",2),p([f()],_.prototype,"assistMode",2),p([f()],_.prototype,"spotlightQuery",2),p([f()],_.prototype,"spotlightSkill",2),p([f()],_.prototype,"spotlightResults",2),p([f()],_.prototype,"spotlightLoading",2),p([f()],_.prototype,"spotlightTouched",2),p([f()],_.prototype,"harnessChoice",2),p([f()],_.prototype,"harnessMode",2),p([f()],_.prototype,"harnessStartingFor",2),p([f()],_.prototype,"harnessTriageByEvent",2),p([f()],_.prototype,"copiedForEvent",2),p([f()],_.prototype,"createSkillId",2),p([f()],_.prototype,"createTitle",2),p([f()],_.prototype,"createNotes",2),p([f()],_.prototype,"createFields",2),p([f()],_.prototype,"creating",2),p([f()],_.prototype,"previewOpen",2),p([f()],_.prototype,"previewLoading",2),p([f()],_.prototype,"previewError",2),p([f()],_.prototype,"previewPage",2),p([f()],_.prototype,"captureOpen",2),p([f()],_.prototype,"captureSkill",2),p([f()],_.prototype,"capturePageId",2),p([f()],_.prototype,"captureTitle",2),p([f()],_.prototype,"captureBody",2),p([f()],_.prototype,"captureMode",2),p([f()],_.prototype,"captureHarness",2),p([f()],_.prototype,"capturing",2),p([f()],_.prototype,"lastCaptured",2),p([f()],_.prototype,"triggeringEventKey",2),p([f()],_.prototype,"triggeredRunByEvent",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",_);function Bg(n){return new ve({workspace:n})}function Dg(n,r){let e=document.createElement("escurel-knowledge-explorer");return r.initialPageId&&(e.initialPageId=r.initialPageId),e.hostCapabilities=["show-runs","open-run","open-thread"],e.transport=new ve({workspace:r.workspace}),n.replaceChildren(e),e}function zg(n,r){let e=document.createElement("escurel-inspector-shell");return r.activeTab&&(e.activeTab=r.activeTab),r.initialQueryRef&&(e.initialQueryRef=r.initialQueryRef),r.defaultToolProfile&&(e.defaultToolProfile=r.defaultToolProfile),e.transport=new ve({workspace:r.workspace}),n.replaceChildren(e),e}function Og(n,r){let e=document.createElement("escurel-runs-panel");return r.initialRunId&&(e.initialRunId=r.initialRunId),r.pushActive!==void 0&&(e.pushActive=r.pushActive),e.transport=new ve({workspace:r.workspace}),n.replaceChildren(e),e}function Ng(n,r){let e=document.createElement("escurel-chat-panel");return r.channel&&(e.channel=r.channel),r.channels&&(e.channels=r.channels),e.transport=new ve({workspace:r.workspace}),n.replaceChildren(e),e}function Hg(n,r){let e=document.createElement("escurel-inbox-panel");return r.pushActive!==void 0&&(e.pushActive=r.pushActive),e.transport=new ve({workspace:r.workspace}),n.replaceChildren(e),e}export{En as AGENT_SKILL_ID,Or as EscurelChat,ke as EscurelChatPanel,Pr as EscurelDetails,_ as EscurelInboxPanel,z as EscurelInspectorShell,I as EscurelKnowledgeExplorer,je as EscurelOverview,pe as EscurelPageAsUi,Kt as EscurelReviewPreview,ne as EscurelRunDetail,Ke as EscurelRunTranscript,N as EscurelRunsPanel,Ge as EscurelSkillPage,ee as EscurelThreadCanvas,V as EscurelTriggerDialog,Is as KNOWLEDGE_EXTRA_TOOL_NAMES,Es as KNOWLEDGE_PROFILE_TOOL_NAMES,Ps as KNOWLEDGE_PROFILE_TOOL_SET,oh as MAX_ZOOM,sh as MIN_ZOOM,Nd as NIDOREL_LIGHT_CSS,js as NIDOREL_LIGHT_TOKENS,rn as PERSONAL_PROFILE_TOOL_NAMES,Cs as PERSONAL_PROFILE_TOOL_SET,Ys as RUN_CONTROL_LABEL,Xs as RUN_CONTROL_RESULT_LABEL,ve as TauriTransport,In as buildApprovalEvent,An as buildListInstancesArgs,_t as buildManualTriggerEvent,Js as buildRunControlEvent,Pn as buildSearchArgs,ad as buildThreadGraph,ji as clampZoom,Wr as collectRecentRuns,Bg as createTauriTransport,xr as deriveCapabilities,kn as fieldRows,mt as filterToolsByProfile,Ui as fitToBounds,pa as isDuplicateDocumentBody,Ng as mountEscurelChat,Dg as mountEscurelExplorer,Hg as mountEscurelInbox,zg as mountEscurelInspector,Og as mountEscurelRuns,Fn as normalizeNeighbours,yr as normalizeToolDescriptors,Gi as panToReveal,Wi as personIcon,Ln as resolveCapabilities,Tt as sendRunControlViaTransport,wt as splitButton,ie as summarizeOnlineRuntimes,B as theme,Mn as toServerNeighbourDirection,Vi as typeIcon,Cn as unwrapMcpToolResult,Br as zoomAboutPoint};
+    `}};h([w({attribute:!1})],T.prototype,"transport",2),h([w({type:Boolean})],T.prototype,"hideHeader",2),h([w({type:String})],T.prototype,"initialEventId",2),h([w({type:Boolean})],T.prototype,"inlinePreview",2),h([w({type:Boolean})],T.prototype,"pushActive",2),h([f()],T.prototype,"tab",2),h([f()],T.prototype,"inbox",2),h([f()],T.prototype,"diagnostics",2),h([f()],T.prototype,"queueFilter",2),h([f()],T.prototype,"selectedEventId",2),h([f()],T.prototype,"log",2),h([f()],T.prototype,"logLabelFilter",2),h([f()],T.prototype,"skills",2),h([f()],T.prototype,"runtimes",2),h([f()],T.prototype,"loading",2),h([f()],T.prototype,"errorMessage",2),h([f()],T.prototype,"statusMessage",2),h([f()],T.prototype,"statusOpenPageId",2),h([f()],T.prototype,"candidatesByEvent",2),h([f()],T.prototype,"candidatesLoadingByEvent",2),h([f()],T.prototype,"ingestDocByEvent",2),h([f()],T.prototype,"resolvedTitlesByPage",2),h([f()],T.prototype,"assignDrafts",2),h([f()],T.prototype,"assigningId",2),h([f()],T.prototype,"canDismiss",2),h([f()],T.prototype,"confirmDismissId",2),h([f()],T.prototype,"dismissingId",2),h([f()],T.prototype,"assistExpandedByEvent",2),h([f()],T.prototype,"assistMode",2),h([f()],T.prototype,"spotlightQuery",2),h([f()],T.prototype,"spotlightSkill",2),h([f()],T.prototype,"spotlightResults",2),h([f()],T.prototype,"spotlightLoading",2),h([f()],T.prototype,"spotlightTouched",2),h([f()],T.prototype,"harnessChoice",2),h([f()],T.prototype,"harnessMode",2),h([f()],T.prototype,"harnessStartingFor",2),h([f()],T.prototype,"harnessTriageByEvent",2),h([f()],T.prototype,"copiedForEvent",2),h([f()],T.prototype,"createSkillId",2),h([f()],T.prototype,"createTitle",2),h([f()],T.prototype,"createNotes",2),h([f()],T.prototype,"createFields",2),h([f()],T.prototype,"creating",2),h([f()],T.prototype,"previewOpen",2),h([f()],T.prototype,"previewLoading",2),h([f()],T.prototype,"previewError",2),h([f()],T.prototype,"previewPage",2),h([f()],T.prototype,"captureOpen",2),h([f()],T.prototype,"captureSkill",2),h([f()],T.prototype,"capturePageId",2),h([f()],T.prototype,"captureTitle",2),h([f()],T.prototype,"captureBody",2),h([f()],T.prototype,"captureMode",2),h([f()],T.prototype,"captureHarness",2),h([f()],T.prototype,"capturing",2),h([f()],T.prototype,"lastCaptured",2),h([f()],T.prototype,"triggeringEventKey",2),h([f()],T.prototype,"triggeredRunByEvent",2);customElements.get("escurel-inbox-panel")||customElements.define("escurel-inbox-panel",T);function xf(n){return new xe({workspace:n})}function yf(n,r){let e=document.createElement("escurel-knowledge-explorer");return r.initialPageId&&(e.initialPageId=r.initialPageId),e.hostCapabilities=["show-runs","open-run","open-thread"],e.transport=new xe({workspace:r.workspace}),n.replaceChildren(e),e}function kf(n,r){let e=document.createElement("escurel-inspector-shell");return r.activeTab&&(e.activeTab=r.activeTab),r.initialQueryRef&&(e.initialQueryRef=r.initialQueryRef),r.defaultToolProfile&&(e.defaultToolProfile=r.defaultToolProfile),e.transport=new xe({workspace:r.workspace}),n.replaceChildren(e),e}function wf(n,r){let e=document.createElement("escurel-runs-panel");return r.initialRunId&&(e.initialRunId=r.initialRunId),r.pushActive!==void 0&&(e.pushActive=r.pushActive),e.transport=new xe({workspace:r.workspace}),n.replaceChildren(e),e}function $f(n,r){let e=document.createElement("escurel-chat-panel");return r.channel&&(e.channel=r.channel),r.channels&&(e.channels=r.channels),e.transport=new xe({workspace:r.workspace}),n.replaceChildren(e),e}function _f(n,r){let e=document.createElement("escurel-inbox-panel");return r.pushActive!==void 0&&(e.pushActive=r.pushActive),e.transport=new xe({workspace:r.workspace}),n.replaceChildren(e),e}export{zn as AGENT_SKILL_ID,Kr as EscurelChat,$e as EscurelChatPanel,Br as EscurelDetails,T as EscurelInboxPanel,z as EscurelInspectorShell,C as EscurelKnowledgeExplorer,Ke as EscurelOverview,ge as EscurelPageAsUi,Xt as EscurelReviewPreview,re as EscurelRunDetail,ae as EscurelRunTranscript,N as EscurelRunsPanel,Ye as EscurelSkillPage,ne as EscurelThreadCanvas,V as EscurelTriggerDialog,js as KNOWLEDGE_EXTRA_TOOL_NAMES,Us as KNOWLEDGE_PROFILE_TOOL_NAMES,Ks as KNOWLEDGE_PROFILE_TOOL_SET,Oh as MAX_ZOOM,zh as MIN_ZOOM,gl as NIDOREL_LIGHT_CSS,lo as NIDOREL_LIGHT_TOKENS,un as PERSONAL_PROFILE_TOOL_NAMES,Gs as PERSONAL_PROFILE_TOOL_SET,go as RUN_CONTROL_LABEL,fo as RUN_CONTROL_RESULT_LABEL,xe as TauriTransport,Dn as buildApprovalEvent,Hn as buildListInstancesArgs,It as buildManualTriggerEvent,mo as buildRunControlEvent,Nn as buildSearchArgs,Ld as buildThreadGraph,ds as clampZoom,Zr as collectRecentRuns,xf as createTauriTransport,Tr as deriveCapabilities,Cn as fieldRows,yt as filterToolsByProfile,ls as fitToBounds,Ia as isDuplicateDocumentBody,$f as mountEscurelChat,yf as mountEscurelExplorer,_f as mountEscurelInbox,kf as mountEscurelInspector,wf as mountEscurelRuns,Vn as normalizeNeighbours,Sr as normalizeToolDescriptors,cs as panToReveal,as as personIcon,Wn as resolveCapabilities,Et as sendRunControlViaTransport,St as splitButton,oe as summarizeOnlineRuntimes,B as theme,qn as toServerNeighbourDirection,os as typeIcon,On as unwrapMcpToolResult,jr as zoomAboutPoint};
 /*! Bundled license information:
 
 @lit/reactive-element/css-tag.js:

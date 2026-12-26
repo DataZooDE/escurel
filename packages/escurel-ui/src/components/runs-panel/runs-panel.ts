@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import '../run/run-detail';
+import '../run/run-transcript';
 import '../thread/thread-canvas';
 import '../shared/trigger-dialog';
 import { theme } from '../../theme/theme.css';
@@ -13,8 +14,14 @@ import {
 } from '../../transport/types';
 import type { Event as EscurelEvent, LineageNode, Runtime, Skill } from '../../shared/types';
 import { buildRunView, mergeToolCallPage, runStatusOf } from '../../shared/runModel';
+import { runHeading } from '../../shared/runTitle';
 import { statusWord } from '../../shared/runWording';
 import { formatDateTime, formatShortDate, toIsoUtc } from '../../shared/time';
+import {
+  decodeBase64Utf8,
+  formatTranscriptBytes,
+  parseTranscriptJsonl,
+} from '../../shared/transcript';
 import { pageSkill, pageSlug } from '../../shared/pageId';
 import { emphasisOf, needsYouOf } from '../../shared/nodeStyle';
 import { chipWords } from '../../shared/chipWords';
@@ -35,8 +42,6 @@ import type {
   ThreadNodeKind,
   ThreadView,
   ThreadWebviewToHost,
-  TranscriptKind,
-  TranscriptRecord,
   TranscriptState,
   Wire,
 } from '../../shared/protocol';
@@ -120,68 +125,6 @@ export function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEnt
       title: pickRunTitle(group, rid),
       status: statusWord(runStatusOf(group)),
       ...(latest.at ? { at: latest.at } : {}),
-    };
-  });
-}
-
-const VALID_TRANSCRIPT_KINDS = new Set<TranscriptKind>([
-  'tool_call',
-  'tool_result',
-  'message',
-  'error',
-  'command',
-]);
-
-function normalizeTranscriptKind(raw: unknown): TranscriptKind {
-  if (typeof raw === 'string' && VALID_TRANSCRIPT_KINDS.has(raw as TranscriptKind)) {
-    return raw as TranscriptKind;
-  }
-  return 'message';
-}
-
-function decodeBase64Utf8(b64: string): string {
-  const binary = atob(b64);
-  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  return new TextDecoder('utf-8').decode(bytes);
-}
-
-function parseTranscriptJsonl(raw: string): TranscriptRecord[] {
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  let firstAtMs: number | undefined;
-  return lines.map((line, i): TranscriptRecord => {
-    let parsed: Record<string, unknown> = {};
-    try {
-      const val = JSON.parse(line) as unknown;
-      if (val && typeof val === 'object' && !Array.isArray(val)) {
-        parsed = val as Record<string, unknown>;
-      }
-    } catch {
-      return { i, kind: 'message', attempt: 1, summary: line.slice(0, 200) };
-    }
-    const atMs = typeof parsed.at_ms === 'number' ? parsed.at_ms : undefined;
-    if (atMs !== undefined && firstAtMs === undefined) firstAtMs = atMs;
-    const offsetMs =
-      atMs !== undefined && firstAtMs !== undefined ? Math.max(0, atMs - firstAtMs) : undefined;
-    const name =
-      typeof parsed.name === 'string'
-        ? parsed.name
-        : typeof parsed.tool === 'string'
-          ? parsed.tool
-          : undefined;
-    const summary =
-      typeof parsed.summary === 'string'
-        ? parsed.summary
-        : typeof parsed.text === 'string'
-          ? parsed.text
-          : line.slice(0, 200);
-    return {
-      i,
-      kind: normalizeTranscriptKind(parsed.kind),
-      attempt: typeof parsed.attempt === 'number' && parsed.attempt >= 1 ? parsed.attempt : 1,
-      ...(name ? { name } : {}),
-      ...(typeof parsed.digest === 'string' ? { digest: parsed.digest } : {}),
-      summary,
-      ...(offsetMs !== undefined ? { offsetMs } : {}),
     };
   });
 }
@@ -719,7 +662,7 @@ export class EscurelRunsPanel extends LitElement {
   @state() private threadView?: ThreadView;
   @state() private threadLayout?: ThreadLayout;
   @state() private threadFocus?: FocusGraph;
-  @state() private subTab: 'detail' | 'thread' = 'detail';
+  @state() private subTab: 'detail' | 'log' | 'thread' = 'detail';
   @state() private loading = false;
   @state() private discovered = false;
   @state() private error?: string;
@@ -895,6 +838,84 @@ export class EscurelRunsPanel extends LitElement {
         background: var(--vscode-editor-background);
         color: var(--vscode-foreground);
         font-weight: 600;
+      }
+
+      .subtab-count {
+        margin-left: 5px;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .run-log-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        padding: 9px 12px;
+        margin-bottom: 10px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+        font-size: 0.9em;
+      }
+
+      .run-log-strip-info {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 6px 10px;
+        margin-right: auto;
+      }
+
+      .run-log-strip-title {
+        font-weight: 600;
+      }
+
+      .run-log-strip-meta {
+        color: var(--escurel-muted);
+        font-size: 0.92em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .run-log-strip-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .log-pane-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        padding: 10px 14px;
+        margin-bottom: 12px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-sideBar-background);
+      }
+
+      .log-pane-heading {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-right: auto;
+      }
+
+      .log-pane-heading h2 {
+        margin: 0;
+        font-size: 1.05em;
+        font-weight: 600;
+      }
+
+      .log-pane-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
       }
 
       details.runner-info {
@@ -1411,32 +1432,57 @@ export class EscurelRunsPanel extends LitElement {
     }
   }
 
-  private async fetchTranscriptState(runId: string): Promise<TranscriptState> {
+  private async fetchTranscriptState(runId: string, runStatus?: string): Promise<TranscriptState> {
     if (!this.transport?.fetchRunTranscript) {
       return { status: 'absent', message: 'Transcripts are not exposed by this server.' };
     }
+    const isRunning = runStatus?.trim().toLowerCase() === 'running';
     try {
       const res = await this.transport.fetchRunTranscript(runId);
       if (res?.blob?.bytes_base64) {
         const decoded = decodeBase64Utf8(res.blob.bytes_base64);
         const records = parseTranscriptJsonl(decoded);
-        return { status: 'ready', records };
+        return {
+          status: 'ready',
+          records,
+          raw: decoded,
+          ...(typeof res.blob.size === 'number' ? { bytes: res.blob.size } : {}),
+        };
+      }
+      if (isRunning) {
+        return { status: 'pending', message: 'The transcript is stored when the run finishes.' };
       }
       return { status: 'absent', message: 'No transcript stored for this run.' };
     } catch (e) {
       const msg = errorText(e);
       const code = (e instanceof EscurelRpcError ? e.code : undefined) ?? msg;
       if (code.includes('transcript_absent')) {
-        return { status: 'absent', message: 'No transcript stored for this run.' };
+        return isRunning
+          ? { status: 'pending', message: 'The transcript is stored when the run finishes.' }
+          : { status: 'absent', message: 'No transcript stored for this run.' };
       }
       if (code.includes('transcript_expired')) {
         return { status: 'expired', message: 'This run transcript is past its retention window.' };
       }
       if (code.includes('run_not_found')) {
-        return { status: 'not-found', message: 'Transcript unavailable for this run.' };
+        return isRunning
+          ? { status: 'pending', message: 'The transcript is stored when the run finishes.' }
+          : { status: 'not-found', message: 'Transcript unavailable for this run.' };
       }
       return { status: 'error', message: msg };
     }
+  }
+
+  private async retryTranscript(): Promise<void> {
+    const runId = this.runView?.runId || this.runIdInput.trim();
+    if (!runId) return;
+    const gen = this.loadGeneration;
+    this.cachedTranscript = undefined;
+    this.transcript = { status: 'loading' };
+    const tx = await this.fetchTranscriptState(runId, this.runView?.status);
+    if (gen !== this.loadGeneration) return;
+    this.cachedTranscript = tx;
+    this.transcript = tx;
   }
 
   async loadRun(runId: string, options: { inPlace?: boolean } = {}): Promise<void> {
@@ -1538,7 +1584,7 @@ export class EscurelRunsPanel extends LitElement {
       );
 
       if (inPlace && this.cachedTranscript?.status === 'ready' && nextRunView.status !== 'running') return;
-      const tx = await this.fetchTranscriptState(trimmed);
+      const tx = await this.fetchTranscriptState(trimmed, nextRunView.status);
       if (gen !== this.loadGeneration) return;
       this.cachedTranscript = tx;
       this.transcript = tx;
@@ -1589,6 +1635,12 @@ export class EscurelRunsPanel extends LitElement {
 
   private viewSkill(skill: string | undefined): void {
     if (skill) this.askHost('escurel-view-skill', { skill }, `Skill: ${skill}`);
+  }
+
+  private openRunnerLog(runId?: string): void {
+    const id = (runId ?? this.runView?.runId ?? this.runIdInput).trim();
+    if (!id) return;
+    this.askHost('escurel-open-runner-log', { runId: id }, `Local runner.log for run ${id}`);
   }
 
   private async loadMoreCalls(after: number): Promise<void> {
@@ -1703,11 +1755,11 @@ export class EscurelRunsPanel extends LitElement {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
       case 'load-transcript': {
-        if (this.cachedTranscript && this.cachedTranscript.status !== 'error') {
+        if (this.cachedTranscript?.status === 'ready') {
           // Emit a fresh object reference so Lit re-renders even after run-detail set `loading`.
           this.transcript = { ...this.cachedTranscript };
         } else if (this.runIdInput.trim()) {
-          const tx = await this.fetchTranscriptState(this.runIdInput.trim());
+          const tx = await this.fetchTranscriptState(this.runIdInput.trim(), this.runView?.status);
           this.cachedTranscript = tx;
           this.transcript = tx;
         } else {
@@ -1975,6 +2027,105 @@ export class EscurelRunsPanel extends LitElement {
     </div>`;
   }
 
+  private transcriptMetaSummary(): { count?: number; text: string } {
+    const ready = this.transcript?.status === 'ready' ? this.transcript : undefined;
+    const meta = this.runView?.transcript;
+    const count = ready ? ready.records.length : meta?.records;
+    const bytes = ready?.bytes ?? meta?.bytes;
+    if (count !== undefined && count > 0) {
+      const parts = [`${count} ${count === 1 ? 'record' : 'records'}`];
+      if (bytes !== undefined && bytes > 0) parts.push(formatTranscriptBytes(bytes));
+      return { count, text: parts.join(' · ') };
+    }
+    if (!this.transcript || this.transcript.status === 'loading') {
+      return { text: 'Loading transcript…' };
+    }
+    if (this.transcript.status === 'pending') {
+      return { text: 'Stored when run finishes' };
+    }
+    if (this.transcript.status === 'ready') {
+      return { count: 0, text: '0 records' };
+    }
+    return { text: 'No stored transcript' };
+  }
+
+  private renderRunLogStrip() {
+    const run = this.runView;
+    if (!run) return nothing;
+    const summary = this.transcriptMetaSummary();
+    return html`<div class="run-log-strip" role="region" aria-label="Run log and transcript">
+      <div class="run-log-strip-info">
+        <span class="run-log-strip-title">Log &amp; Transcript</span>
+        <span class="run-log-strip-meta">${summary.text}</span>
+      </div>
+      <div class="run-log-strip-actions">
+        <button
+          type="button"
+          data-action="open-transcript"
+          @click=${() => {
+            this.subTab = 'log';
+          }}
+        >
+          View Log &amp; Transcript
+        </button>
+        <button
+          type="button"
+          data-action="open-runner-log"
+          @click=${() => this.openRunnerLog(run.runId)}
+        >
+          Open local runner.log
+        </button>
+      </div>
+    </div>`;
+  }
+
+  private renderLogPane() {
+    const run = this.runView;
+    if (!run) return nothing;
+    const summary = this.transcriptMetaSummary();
+    const statusTone =
+      run.status === 'failed' || run.status === 'dead_letter'
+        ? 'bad'
+        : run.status === 'processed' || run.status === 'planned'
+          ? 'ok'
+          : 'accent';
+    return html`<div class="runs-detail-measure">
+      <div class="log-pane-header">
+        <div class="log-pane-heading">
+          <h2>${runHeading(run).title}</h2>
+          <span class=${`badge ${statusTone}`}>${statusWord(run.status)}</span>
+          <span class="run-log-strip-meta">${summary.text}</span>
+        </div>
+        <div class="log-pane-actions">
+          <button
+            type="button"
+            data-action="refresh-transcript"
+            @click=${() => void this.retryTranscript()}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            data-action="open-runner-log"
+            @click=${() => this.openRunnerLog(run.runId)}
+          >
+            Open local runner.log
+          </button>
+        </div>
+      </div>
+      <escurel-run-transcript
+        .state=${this.transcript}
+        .runId=${run.runId}
+        .showLocalLogAction=${true}
+        @escurel-transcript-retry=${() => void this.retryTranscript()}
+        @escurel-open-runner-log=${(e: CustomEvent<{ runId?: string }>) => {
+          e.stopPropagation();
+          this.openRunnerLog(e.detail?.runId ?? run.runId);
+        }}
+      ></escurel-run-transcript>
+    </div>`;
+  }
+
   private renderInlineLineageStrip() {
     const all = this.threadView?.nodes ?? [];
     if (!all.length) return nothing;
@@ -2101,6 +2252,25 @@ export class EscurelRunsPanel extends LitElement {
             }}
           >
             Detail
+          </button>
+          <button
+            type="button"
+            data-subtab="log"
+            aria-pressed=${this.subTab === 'log' ? 'true' : 'false'}
+            @click=${() => {
+              this.subTab = 'log';
+              const target = this.runIdInput.trim();
+              if (target && target !== this.runView?.runId && !this.loading) {
+                void this.loadRun(target);
+              }
+            }}
+          >
+            Log &amp; Transcript${(() => {
+              const count = this.transcriptMetaSummary().count;
+              return count && count > 0
+                ? html`<span class="subtab-count">${count}</span>`
+                : nothing;
+            })()}
           </button>
           <button
             type="button"
@@ -2233,16 +2403,26 @@ export class EscurelRunsPanel extends LitElement {
                         </div>`
                       : nothing}
                     ${this.renderInlineLineageStrip()}
+                    ${this.renderRunLogStrip()}
                     <escurel-run-detail
                       .view=${this.runView}
                       .transcript=${this.transcript}
                       .steerReply=${this.steerReplyState}
+                      .showLocalLogAction=${true}
                       @escurel-message=${(e: CustomEvent<RunWebviewToHost>) =>
                         void this.handleRunMessage(e.detail)}
+                      @escurel-open-runner-log=${(e: CustomEvent<{ runId?: string }>) => {
+                        e.stopPropagation();
+                        this.openRunnerLog(e.detail?.runId ?? this.runView?.runId);
+                      }}
                     ></escurel-run-detail>
                   </div>`
                 : nothing
-              : hasThread
+              : this.subTab === 'log'
+                ? this.runView
+                  ? this.renderLogPane()
+                  : nothing
+                : hasThread
                 ? html`<div class="thread-pane">
                     <escurel-thread-canvas
                       .view=${this.threadView}

@@ -474,9 +474,19 @@ export interface RunInjection {
   at?: string;
 }
 
-export type TranscriptKind = 'tool_call' | 'tool_result' | 'message' | 'error' | 'command';
+export type TranscriptKind =
+  | 'tool_call'
+  | 'tool_result'
+  | 'message'
+  | 'error'
+  | 'command'
+  | 'thinking'
+  | 'progress'
+  | 'system'
+  | 'result'
+  | 'stderr';
 
-/** One row of a run transcript, cleaned by the host (src/runs/transcript.ts). */
+/** One row of a run transcript, cleaned by the host (src/runs/transcript.ts or shared/transcript.ts). */
 export interface TranscriptRecord {
   /** Position in the replay, from 0. */
   i: number;
@@ -486,6 +496,14 @@ export interface TranscriptRecord {
   /** `sha256:` of the call's arguments: the arguments themselves are never stored. */
   digest?: string;
   summary: string;
+  /** Optional full scrubbed multi-line text (e.g. when backend entry exceeds 200-char `summary`). */
+  text?: string;
+  /** Optional structured detail payload (e.g. formatted JSON args/output or extended text). */
+  detail?: string;
+  /** Original RFC 3339 timestamp when present. */
+  ts?: string;
+  /** Original raw JSONL line when parsed from a transcript blob. */
+  rawLine?: string;
   /** Milliseconds after the first record; absent when the record has no readable time. */
   offsetMs?: number;
 }
@@ -493,7 +511,7 @@ export interface TranscriptRecord {
 /** What the Transcript tab shows. Only `ready` has rows; every other state is said in words. */
 export type TranscriptState =
   | { status: 'loading' }
-  | { status: 'ready'; records: TranscriptRecord[] }
+  | { status: 'ready'; records: TranscriptRecord[]; raw?: string; bytes?: number }
   | {
       status: 'pending' | 'absent' | 'expired' | 'not-found' | 'error';
       message: string;

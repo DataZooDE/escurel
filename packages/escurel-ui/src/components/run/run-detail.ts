@@ -525,12 +525,15 @@ export class EscurelRunDetail extends LitElement {
   @property({ attribute: false }) transcript?: TranscriptState;
   /** The host's answer to the last steer. */
   @property({ attribute: false }) steerReply?: { sent: boolean; message: string };
+  /** Show the "Open local runner.log" host action (Desktop / local workbench). */
+  @property({ type: Boolean }) showLocalLogAction = false;
   @state() private tab: 'details' | 'transcript' = 'details';
   @state() private steerText = '';
   @state() private steerProblem: string | undefined;
   /** A steer was sent and the host has not answered: a second press would send it twice. */
   @state() private steerPending = false;
   private transcriptAsked = false;
+  private lastRunId: string | undefined;
   private loadingMore = false;
   /**
    * A control was sent and the run has not been reported again. The host acts on the click and the
@@ -548,6 +551,11 @@ export class EscurelRunDetail extends LitElement {
       this.loadingMore = false;
       this.confirming = undefined;
       this.releaseControls();
+      const nextRunId = this.view?.runId;
+      if (nextRunId && nextRunId !== this.lastRunId) {
+        this.lastRunId = nextRunId;
+        this.transcriptAsked = false;
+      }
       // The transcript is stored when the run finishes: one that was pending is there now.
       if (
         this.transcriptAsked &&
@@ -561,6 +569,12 @@ export class EscurelRunDetail extends LitElement {
       this.steerPending = false;
       if (this.steerReply.sent) this.steerText = '';
     }
+  }
+
+  private retryTranscript(): void {
+    this.transcriptAsked = true;
+    this.transcript = { status: 'loading' };
+    this.send({ type: 'load-transcript' });
   }
 
   private openTab(tab: 'details' | 'transcript', focus = false): void {
@@ -967,7 +981,12 @@ export class EscurelRunDetail extends LitElement {
       ${
         this.tab === 'transcript'
           ? html`<div role="tabpanel" id="panel-transcript" aria-labelledby="tab-transcript">
-              <escurel-run-transcript .state=${this.transcript}></escurel-run-transcript>
+              <escurel-run-transcript
+                .state=${this.transcript}
+                .runId=${run.runId}
+                .showLocalLogAction=${this.showLocalLogAction}
+                @escurel-transcript-retry=${() => this.retryTranscript()}
+              ></escurel-run-transcript>
             </div>`
           : this.detailsPanel(run)
       }

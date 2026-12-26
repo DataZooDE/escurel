@@ -181,4 +181,85 @@ describe('TauriTransport', () => {
       },
     });
   });
+
+  it('fetchRunTranscript calls fetch_blob with { run_id } and handles JSONL blobs and transcript_absent gracefully', async () => {
+    const jsonl = [
+      JSON.stringify({
+        ts: '2026-12-26T05:00:00.000000Z',
+        attempt: 1,
+        kind: 'message',
+        summary: 'Checked supplier lead time.',
+      }),
+      JSON.stringify({
+        ts: '2026-12-26T05:00:01.200000Z',
+        attempt: 1,
+        kind: 'tool_call',
+        name: 'expand',
+        args_digest: 'sha256:abc123',
+        summary: '{"page_id":"markdown/instances/supplier/sup-04.md"}',
+      }),
+    ].join('\n');
+    const b64 = Buffer.from(jsonl, 'utf8').toString('base64');
+
+    const invoke = vi.fn(async (_cmd: string, payload: Record<string, unknown> = {}) => {
+      const params = payload.params as { name: string; arguments: Record<string, unknown> };
+      expect(params.name).toBe('fetch_blob');
+      const runId = String(params.arguments.run_id);
+      if (runId === 'run-ok') {
+        return {
+          structuredContent: {
+            blob: {
+              run_id: 'run-ok',
+              content_type: 'application/x-ndjson',
+              size: Buffer.byteLength(jsonl, 'utf8'),
+              bytes_base64: b64,
+            },
+          },
+        };
+      }
+      if (runId === 'run-null') {
+        return { structuredContent: { blob: null } };
+      }
+      if (runId === 'run-absent-reject') {
+        throw { message: 'fetch_blob: run `run-absent-reject` finished without a transcript', code: 'transcript_absent' };
+      }
+      if (runId === 'run-absent-mcp-error') {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'fetch_blob: finished without a transcript' }],
+          structuredContent: { code: 'transcript_absent' },
+        };
+      }
+      throw { message: 'fetch_blob: transcript expired', code: 'transcript_expired' };
+    });
+
+    const transport = new TauriTransport({ workspace: 'personal', invoke });
+
+    const ok = await transport.fetchRunTranscript('run-ok');
+    expect(invoke).toHaveBeenCalledWith('mcp_call_cmd', {
+      workspace: 'personal',
+      method: 'tools/call',
+      params: { name: 'fetch_blob', arguments: { run_id: 'run-ok' } },
+    });
+    expect(ok.blob).not.toBeNull();
+    expect(ok.blob?.run_id).toBe('run-ok');
+    expect(ok.blob?.content_type).toBe('application/x-ndjson');
+    expect(Buffer.from(ok.blob!.bytes_base64, 'base64').toString('utf8')).toBe(jsonl);
+
+    // Null blob resolves cleanly without throwing.
+    expect(await transport.fetchRunTranscript('run-null')).toEqual({ blob: null });
+
+    // transcript_absent from either Rust invoke rejection or MCP isError preserves structured code (UI-11).
+    await expect(transport.fetchRunTranscript('run-absent-reject')).rejects.toMatchObject({
+      code: 'transcript_absent',
+    });
+    await expect(transport.fetchRunTranscript('run-absent-mcp-error')).rejects.toMatchObject({
+      code: 'transcript_absent',
+    });
+
+    // Other structured codes (e.g. transcript_expired) remain typed RPC errors so callers can distinguish retention loss.
+    await expect(transport.fetchRunTranscript('run-expired')).rejects.toMatchObject({
+      code: 'transcript_expired',
+    });
+  });
 });

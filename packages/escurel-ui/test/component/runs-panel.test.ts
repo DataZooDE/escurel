@@ -499,3 +499,237 @@ describe('<escurel-runs-panel> push-first mode', () => {
     expect(el.shadowRoot!.querySelector('escurel-run-detail')).to.exist;
   });
 });
+
+describe('<escurel-runs-panel> Log & Transcript access on ALL runs (including successful)', () => {
+  function encodeJsonl(records: Array<Record<string, unknown>>): {
+    raw: string;
+    bytes_base64: string;
+    size: number;
+  } {
+    const raw = records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    const bytes = new TextEncoder().encode(raw);
+    const bytes_base64 = btoa(String.fromCharCode(...bytes));
+    return { raw, bytes_base64, size: bytes.byteLength };
+  }
+
+  it('exposes Log & Transcript for successful processed runs (with & without metadata), filters, search, Pretty|Raw, and Open local runner.log', async () => {
+    const blob = encodeJsonl([
+      {
+        ts: '2026-12-26T05:00:00.000000Z',
+        attempt: 1,
+        kind: 'message',
+        summary: 'Auditing **SUP-04** delivery cadence.',
+      },
+      {
+        ts: '2026-12-26T05:00:00.900000Z',
+        attempt: 1,
+        kind: 'tool_call',
+        name: 'expand',
+        args_digest: 'sha256:beef01',
+        summary: '{"page_id":"markdown/instances/supplier/sup-04.md"}',
+      },
+      {
+        ts: '2026-12-26T05:00:01.300000Z',
+        attempt: 1,
+        kind: 'tool_result',
+        name: 'expand',
+        summary: '{"status":"ok","rows":3}',
+      },
+      {
+        ts: '2026-12-26T05:00:02.000000Z',
+        attempt: 1,
+        kind: 'stderr',
+        summary: 'non-fatal stderr notice',
+      },
+    ]);
+
+    const fetchedRunIds: string[] = [];
+    const { transport } = makeTransport({
+      events: finishedRun(RUN_A, 'processed', {
+        transcript: { records: 4, bytes: blob.size, sha256: 'sha256:deadbeef' },
+      }),
+    });
+    transport.fetchRunTranscript = async (runId: string) => {
+      fetchedRunIds.push(runId);
+      return {
+        blob: {
+          run_id: runId,
+          content_type: 'application/x-ndjson',
+          size: blob.size,
+          bytes_base64: blob.bytes_base64,
+        },
+      };
+    };
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport}></escurel-runs-panel>`,
+    );
+    await settle(el);
+
+    expect(fetchedRunIds).to.include(RUN_A);
+
+    // Prominent Log & Transcript tab is always available on successful runs with record count
+    const logTab = el.shadowRoot!.querySelector<HTMLButtonElement>('[data-subtab="log"]')!;
+    expect(logTab, 'top-level Log & Transcript tab must exist on successful runs').to.exist;
+    expect(logTab.textContent).to.include('Log & Transcript');
+
+    // Quick access bar in Detail view shows transcript metadata and Open local runner.log on successful run
+    const logStrip = el.shadowRoot!.querySelector('.run-log-strip')!;
+    expect(logStrip, 'quick Log & Transcript strip must appear on successful runs').to.exist;
+    expect(logStrip.textContent).to.include('4 records');
+
+    const runnerLogEvents: Array<{ runId: string; bubbles: boolean; composed: boolean }> = [];
+    el.addEventListener('escurel-open-runner-log', (e) => {
+      e.preventDefault();
+      const ce = e as CustomEvent<{ runId: string }>;
+      runnerLogEvents.push({ runId: ce.detail.runId, bubbles: ce.bubbles, composed: ce.composed });
+    });
+
+    const openLogBtn = logStrip.querySelector<HTMLButtonElement>('[data-action="open-runner-log"]')!;
+    expect(openLogBtn).to.exist;
+    openLogBtn.click();
+    expect(runnerLogEvents).to.deep.equal([{ runId: RUN_A, bubbles: true, composed: true }]);
+
+    // Open the prominent Log & Transcript view
+    logTab.click();
+    await settle(el);
+
+    const tx = el.shadowRoot!.querySelector('escurel-run-transcript')!;
+    expect(tx, 'Log & Transcript tab must mount <escurel-run-transcript>').to.exist;
+    const txRoot = tx.shadowRoot!;
+
+    // Renders assistant output, collapsible tool calls, and results cleanly
+    expect(txRoot.querySelector('.record[data-kind="message"] strong')?.textContent).to.equal('SUP-04');
+    expect(txRoot.querySelector('.record[data-kind="tool_call"] details.tool-disclosure')).to.exist;
+    expect(txRoot.querySelector('.record[data-kind="tool_result"]')).to.exist;
+
+    // Filter pills work
+    txRoot.querySelector<HTMLButtonElement>('[data-filter="tools"]')!.click();
+    await settle(el);
+    expect(
+      Array.from(txRoot.querySelectorAll('.record')).map((r) => r.getAttribute('data-kind')),
+    ).to.deep.equal(['tool_call', 'tool_result']);
+
+    txRoot.querySelector<HTMLButtonElement>('[data-filter="errors"]')!.click();
+    await settle(el);
+    expect(
+      Array.from(txRoot.querySelectorAll('.record')).map((r) => r.getAttribute('data-kind')),
+    ).to.deep.equal(['stderr']);
+
+    txRoot.querySelector<HTMLButtonElement>('[data-filter="output"]')!.click();
+    await settle(el);
+    expect(
+      Array.from(txRoot.querySelectorAll('.record')).map((r) => r.getAttribute('data-kind')),
+    ).to.deep.equal(['message']);
+
+    txRoot.querySelector<HTMLButtonElement>('[data-filter="all"]')!.click();
+    await settle(el);
+
+    // Search filter works
+    const search = txRoot.querySelector<HTMLInputElement>('input.tx-search')!;
+    search.value = 'cadence';
+    search.dispatchEvent(new Event('input'));
+    await settle(el);
+    expect(txRoot.querySelectorAll('.record')).to.have.length(1);
+    search.value = '';
+    search.dispatchEvent(new Event('input'));
+    await settle(el);
+
+    // Pretty | Raw toggle works
+    txRoot.querySelector<HTMLButtonElement>('[data-view="raw"]')!.click();
+    await settle(el);
+    expect(txRoot.querySelector('pre.tx-raw')?.textContent).to.include('"kind":"tool_call"');
+  });
+
+  it('exposes Log & Transcript and Open local runner.log on successful planned runs even without run.transcript metadata', async () => {
+    const blob = encodeJsonl([
+      {
+        ts: '2026-12-26T05:05:00.000000Z',
+        attempt: 1,
+        kind: 'message',
+        summary: 'Proposed 2-step plan for SUP-04.',
+      },
+    ]);
+    const fetchedRunIds: string[] = [];
+    const { transport } = makeTransport({
+      events: finishedRun(RUN_A, 'planned'),
+    });
+    transport.fetchRunTranscript = async (runId: string) => {
+      fetchedRunIds.push(runId);
+      return {
+        blob: {
+          run_id: runId,
+          content_type: 'application/x-ndjson',
+          size: blob.size,
+          bytes_base64: blob.bytes_base64,
+        },
+      };
+    };
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport}></escurel-runs-panel>`,
+    );
+    await settle(el);
+
+    expect(fetchedRunIds).to.include(RUN_A);
+    el.shadowRoot!.querySelector<HTMLButtonElement>('[data-subtab="log"]')!.click();
+    await settle(el);
+
+    const txRoot = el.shadowRoot!.querySelector('escurel-run-transcript')!.shadowRoot!;
+    expect(txRoot.textContent).to.include('Proposed 2-step plan for SUP-04.');
+
+    const opened: string[] = [];
+    el.addEventListener('escurel-open-runner-log', (e) => {
+      e.preventDefault();
+      opened.push((e as CustomEvent<{ runId: string }>).detail.runId);
+    });
+    el.shadowRoot!
+      .querySelector<HTMLButtonElement>('.log-pane-header [data-action="open-runner-log"]')!
+      .click();
+    expect(opened).to.deep.equal([RUN_A]);
+  });
+
+  it('supports Retry and Open local runner.log when a run has no stored transcript', async () => {
+    let calls = 0;
+    const { transport } = makeTransport();
+    transport.fetchRunTranscript = async () => {
+      calls += 1;
+      if (calls === 1) return { blob: null };
+      const blob = encodeJsonl([
+        { ts: '2026-12-26T05:10:00Z', attempt: 1, kind: 'message', summary: 'Loaded after retry.' },
+      ]);
+      return {
+        blob: {
+          run_id: RUN_A,
+          content_type: 'application/x-ndjson',
+          size: blob.size,
+          bytes_base64: blob.bytes_base64,
+        },
+      };
+    };
+
+    const el = await fixture<EscurelRunsPanel>(
+      html`<escurel-runs-panel .transport=${transport}></escurel-runs-panel>`,
+    );
+    await settle(el);
+
+    el.shadowRoot!.querySelector<HTMLButtonElement>('[data-subtab="log"]')!.click();
+    await settle(el);
+
+    const txRoot = () => el.shadowRoot!.querySelector('escurel-run-transcript')!.shadowRoot!;
+    expect(txRoot().querySelector('.transcript-empty')?.textContent).to.include('No transcript');
+
+    const opened: string[] = [];
+    el.addEventListener('escurel-open-runner-log', (e) => {
+      e.preventDefault();
+      opened.push((e as CustomEvent<{ runId: string }>).detail.runId);
+    });
+    txRoot().querySelector<HTMLButtonElement>('button.tx-open-runner-log')!.click();
+    expect(opened).to.deep.equal([RUN_A]);
+
+    txRoot().querySelector<HTMLButtonElement>('button.tx-retry')!.click();
+    await settle(el);
+    expect(calls).to.be.greaterThan(1);
+    expect(txRoot().textContent).to.include('Loaded after retry.');
+  });
+});
