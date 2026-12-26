@@ -21,7 +21,7 @@
     search: { title: "Search & Models", subtitle: "Choose offline keyword or hybrid semantic search" },
     health: { title: "Backups & Health", subtitle: "Diagnostics, recovery archives, and conflict checks" },
     settings: { title: "Settings", subtitle: "Startup, local runner, storage paths, updates, and maintenance" },
-    runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and plain output logs" },
+    runtime: { title: "Runtime Details", subtitle: "Running processes, storage, MCP tools, and structured logs" },
   };
 
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "pi", "echo"];
@@ -179,6 +179,7 @@
     busyLabel: "",
     refreshing: false,
     toast: null,
+    notifications: [],
     clientResults: {},
     ingestStatus: null,
     ingestActivity: [],
@@ -279,6 +280,12 @@
       }
     })(),
     runtimeLogs: { server: null, runner: null },
+    runtimeLogParsed: { server: null, runner: null },
+    runtimeLogMode: { server: "formatted", runner: "formatted" },
+    runtimeLogLevel: { server: "all", runner: "all" },
+    runtimeLogQuery: { server: "", runner: "" },
+    runtimeLogRunFilter: { server: "", runner: "" },
+    runtimeLogExpanded: { server: new Set(), runner: new Set() },
     /** Scroll position per log, or null while following the newest line. */
     runtimeLogScroll: { server: null, runner: null },
     explorePending: null,
@@ -612,47 +619,226 @@
   }
 
   // =========================================================
-  // Toast & Notifications
+  // Unified Floating Notifications & Onboarding Inline Toast
   // =========================================================
-  function setToast(kind, message) {
-    state.toast = message ? { kind, message: stripAnsi(message) } : null;
+  const MAX_VISIBLE_NOTIFICATIONS = 3;
+
+  function sanitizeToastText(raw, maxLen = 280) {
+    const cleaned = stripAnsi(String(raw ?? ""))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return "";
+    if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(cleaned);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const picked = parsed.error || parsed.message || parsed.summary;
+          if (typeof picked === "string" && picked.trim()) {
+            return sanitizeToastText(picked, maxLen);
+          }
+        }
+      } catch {
+        // Keep cleaned text if not valid JSON.
+      }
+    }
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  }
+
+  function clearGeneralNotifications() {
+    let changed = false;
+    state.notifications = state.notifications.filter((n) => {
+      if (n.category === "general") {
+        if (n.autoHideTimer) clearTimeout(n.autoHideTimer);
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+    if (state.toast) {
+      state.toast = null;
+      changed = true;
+    }
+    if (changed) renderToasts();
+  }
+
+  function pushNotification(item) {
+    const list = state.notifications;
+    const matchIdx = item.runId
+      ? list.findIndex((n) => n.runId === item.runId)
+      : item.category === "general"
+        ? list.findIndex((n) => n.category === "general")
+        : -1;
+
+    const id =
+      matchIdx >= 0
+        ? list[matchIdx].id
+        : `${item.category || "general"}:${item.runId || "msg"}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+
+    const entry = {
+      id,
+      category: item.category || "general",
+      runId: item.runId || null,
+      kind: item.kind || "info",
+      title: sanitizeToastText(item.title || "", 120),
+      detail: sanitizeToastText(item.detail || "", 260),
+      autoHideMs: Number(item.autoHideMs) || 0,
+      autoHideTimer: null,
+    };
+
+    if (matchIdx >= 0) {
+      const prev = list[matchIdx];
+      if (prev.autoHideTimer) clearTimeout(prev.autoHideTimer);
+      list[matchIdx] = entry;
+    } else {
+      while (list.length >= MAX_VISIBLE_NOTIFICATIONS) {
+        const evictIdx = list.findIndex((n) => n.kind !== "danger");
+        const [evicted] = list.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+        if (evicted?.autoHideTimer) clearTimeout(evicted.autoHideTimer);
+      }
+      list.push(entry);
+    }
+
+    if (entry.autoHideMs > 0) {
+      entry.autoHideTimer = setTimeout(() => dismissNotification(entry.id), entry.autoHideMs);
+    }
     renderToasts();
   }
 
-  function renderToasts() {
-    const slots = [$("toast-slot"), $("ob-toast-slot")];
-    for (const slot of slots) {
-      if (!slot) continue;
-      slot.replaceChildren();
-      if (!state.toast) continue;
-      const failed = state.toast.kind === "danger";
-      const toast = el(
-        "div",
-        { class: `toast toast-${state.toast.kind}`, role: failed ? "alert" : "status" },
-        [
-        el("span", { class: "toast-text", text: state.toast.message }),
-        ...(failed && !isWizardActive()
-          ? [
-              el("button", {
-                type: "button",
-                class: "btn btn-sm toast-action",
-                text: "View server log",
-                onClick: () => openRuntimeDetails("server-log"),
-              }),
-            ]
-          : []),
+  function dismissNotification(id) {
+    const idx = state.notifications.findIndex((n) => n.id === id);
+    if (idx < 0) return;
+    const [removed] = state.notifications.splice(idx, 1);
+    if (removed?.autoHideTimer) clearTimeout(removed.autoHideTimer);
+    if (removed?.category === "general") state.toast = null;
+    renderToasts();
+  }
+
+  function setToast(kind, message) {
+    if (!message) {
+      clearGeneralNotifications();
+      return;
+    }
+    const clean = sanitizeToastText(message, 280);
+    state.toast = { kind: kind || "info", message: clean };
+    if (isWizardActive()) {
+      renderToasts();
+      return;
+    }
+    const autoHideMs = kind === "success" || kind === "info" ? 5500 : 0;
+    pushNotification({
+      category: "general",
+      kind: kind || "info",
+      title: "",
+      detail: clean,
+      autoHideMs,
+    });
+  }
+
+  function buildToastCard(n) {
+    const failed = n.kind === "danger";
+    const isRun = n.category === "run" && Boolean(n.runId);
+    const actions = [];
+
+    if (isRun) {
+      actions.push(
+        el("button", {
+          type: "button",
+          class: "toast-action toast-action-primary",
+          text: "View run",
+          onClick: () => {
+            dismissRunNotificationsForRun(n.runId);
+            clearUnseenFailedRuns();
+            handleOpenRun({ runId: n.runId });
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "toast-action",
+          text: "Log",
+          onClick: () => {
+            dismissRunNotificationsForRun(n.runId);
+            openRuntimeDetails("runner-log", { runId: n.runId });
+          },
+        })
+      );
+    } else if (failed && !isWizardActive()) {
+      actions.push(
+        el("button", {
+          type: "button",
+          class: "toast-action",
+          text: "View server log",
+          onClick: () => {
+            dismissNotification(n.id);
+            openRuntimeDetails("server-log");
+          },
+        })
+      );
+    }
+
+    const bodyChildren = [];
+    if (n.title) {
+      bodyChildren.push(el("div", { class: "toast-title", text: n.title }));
+    }
+    if (n.detail) {
+      bodyChildren.push(
+        el("div", {
+          class: n.title ? "toast-text" : "toast-text toast-text-only",
+          text: n.detail,
+        })
+      );
+    }
+    if (actions.length > 0) {
+      bodyChildren.push(el("div", { class: "toast-actions" }, actions));
+    }
+
+    return el(
+      "div",
+      {
+        class: `toast toast-${n.kind}`,
+        role: failed ? "alert" : "status",
+        ...(n.runId ? { "data-run-id": n.runId } : {}),
+      },
+      [
+        el("span", { class: "toast-indicator", "aria-hidden": "true" }),
+        el("div", { class: "toast-body" }, bodyChildren),
         el(
           "button",
           {
             type: "button",
             class: "toast-close",
             "aria-label": "Dismiss notification",
-            onClick: () => setToast(null, null),
+            onClick: () => dismissNotification(n.id),
           },
-          [makeIcon("x", 13)]
+          [makeIcon("x", 12)]
         ),
-      ]);
-      slot.appendChild(toast);
+      ]
+    );
+  }
+
+  function renderToasts() {
+    const appSlot = $("toast-slot");
+    if (appSlot) {
+      appSlot.replaceChildren();
+      for (const n of state.notifications) {
+        appSlot.appendChild(buildToastCard(n));
+      }
+    }
+
+    const obSlot = $("ob-toast-slot");
+    if (obSlot) {
+      obSlot.replaceChildren();
+      if (state.toast && isWizardActive()) {
+        obSlot.appendChild(
+          buildToastCard({
+            id: "ob-toast",
+            category: "general",
+            runId: null,
+            kind: state.toast.kind,
+            title: "",
+            detail: state.toast.message,
+          })
+        );
+      }
     }
   }
 
@@ -755,7 +941,7 @@
       }
       const cleanedError = cleanRunErrorText(error);
       const hint = /not logged in|\/login/i.test(error)
-        ? "Run `claude /login` in a local Terminal, or restart the runner from Escurel.app."
+        ? "Run claude /login in Terminal, or restart the runner."
         : "";
       summaries.push({
         runId,
@@ -773,43 +959,20 @@
   }
 
   function pushRunNotification(item) {
-    const mon = state.runMonitor;
-    // Deduplicate per runId + kind.
-    const existingIdx = mon.notifications.findIndex(
-      (n) => n.runId === item.runId && n.kind === item.kind
-    );
-    if (existingIdx >= 0) {
-      const existing = mon.notifications[existingIdx];
-      if (existing.autoHideTimer) clearTimeout(existing.autoHideTimer);
-      mon.notifications.splice(existingIdx, 1);
-    }
-    while (mon.notifications.length >= 3) {
-      const oldest = mon.notifications.shift();
-      if (oldest?.autoHideTimer) clearTimeout(oldest.autoHideTimer);
-    }
-    const id = `${item.runId}:${item.kind}:${Date.now()}`;
-    const entry = { ...item, id, autoHideTimer: null };
-    if (item.autoHideMs > 0) {
-      entry.autoHideTimer = setTimeout(() => dismissRunNotification(id), item.autoHideMs);
-    }
-    mon.notifications.push(entry);
-    renderRunToasts();
-  }
-
-  function dismissRunNotification(id) {
-    const mon = state.runMonitor;
-    const idx = mon.notifications.findIndex((n) => n.id === id);
-    if (idx < 0) return;
-    const [removed] = mon.notifications.splice(idx, 1);
-    if (removed?.autoHideTimer) clearTimeout(removed.autoHideTimer);
-    renderRunToasts();
+    pushNotification({
+      category: "run",
+      runId: item.runId,
+      kind: item.kind,
+      title: item.title,
+      detail: item.detail,
+      autoHideMs: item.autoHideMs,
+    });
   }
 
   function dismissRunNotificationsForRun(runId) {
     if (!runId) return;
-    const mon = state.runMonitor;
     let changed = false;
-    mon.notifications = mon.notifications.filter((n) => {
+    state.notifications = state.notifications.filter((n) => {
       if (n.runId === runId) {
         if (n.autoHideTimer) clearTimeout(n.autoHideTimer);
         changed = true;
@@ -817,7 +980,7 @@
       }
       return true;
     });
-    if (changed) renderRunToasts();
+    if (changed) renderToasts();
   }
 
   function clearUnseenFailedRuns() {
@@ -828,7 +991,7 @@
   }
 
   function sendOsNotification(title, body) {
-    if (!hasIpc()) return;
+    if (!hasIpc() || !document.hidden) return;
     void tauriInvoke("notify_desktop_cmd", { title, body }).catch(() => {});
   }
 
@@ -851,9 +1014,8 @@
         if (activeView !== "runs" && !mon.unseenFailedRuns.some((f) => f.runId === s.runId)) {
           mon.unseenFailedRuns.push(s);
         }
-        const detail = [s.error || s.summary || "The background run failed.", s.hint]
-          .filter(Boolean)
-          .join(" ");
+        const baseDetail = (s.error || s.summary || "The background run failed.").replace(/[.·\s]+$/, "");
+        const detail = s.hint ? `${baseDetail}. ${s.hint}` : `${baseDetail}.`;
         pushRunNotification({
           runId: s.runId,
           kind: "danger",
@@ -861,7 +1023,9 @@
           detail,
           autoHideMs: 0,
         });
-        notifyOs("Escurel run failed", `${s.title} — ${s.error || s.summary || "Open Runs for details."}`);
+        if (hidden) {
+          notifyOs("Escurel run failed", `${s.title} — ${s.error || s.summary || "Open Runs for details."}`);
+        }
       } else if (
         (prev && prev.status === "running" && (s.status === "completed" || s.status === "planned")) ||
         (!prev && fastActive && (s.status === "completed" || s.status === "planned"))
@@ -892,64 +1056,6 @@
     mon.activeRuns = Array.from(mon.knownRuns.values()).filter((s) => s.status === "running");
   }
 
-  function renderRunToasts() {
-    const slot = $("run-toast-slot");
-    if (!slot) return;
-    slot.replaceChildren();
-    for (const n of state.runMonitor.notifications) {
-      const actions = [
-        el("button", {
-          type: "button",
-          class: "btn btn-sm",
-          text: "View run",
-          onClick: () => {
-            dismissRunNotificationsForRun(n.runId);
-            handleOpenRun({ runId: n.runId });
-          },
-        }),
-      ];
-      if (n.kind === "danger") {
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "btn btn-sm",
-            text: "Runner log",
-            onClick: () => openRuntimeDetails("runner-log"),
-          })
-        );
-      }
-      actions.push(
-        el(
-          "button",
-          {
-            type: "button",
-            class: "toast-close",
-            "aria-label": "Dismiss run notification",
-            onClick: () => dismissRunNotification(n.id),
-          },
-          [makeIcon("x", 13)]
-        )
-      );
-      slot.appendChild(
-        el(
-          "div",
-          {
-            class: `run-toast run-toast-${n.kind}`,
-            role: n.kind === "danger" ? "alert" : "status",
-            "data-run-id": n.runId,
-          },
-          [
-            el("div", { class: "run-toast-body" }, [
-              el("div", { class: "run-toast-title", text: n.title }),
-              n.detail ? el("div", { class: "run-toast-detail", text: n.detail }) : null,
-            ].filter(Boolean)),
-            el("div", { class: "run-toast-actions" }, actions),
-          ]
-        )
-      );
-    }
-  }
-
   function renderRunIndicators() {
     const mon = state.runMonitor;
     const activeCount = mon.activeRuns.length;
@@ -978,25 +1084,31 @@
 
     if (activeCount > 0) {
       const first = mon.activeRuns[0];
-      const label =
+      const summaryLines =
         activeCount === 1
-          ? first.progressNote || `Running: ${first.title}`
-          : `${activeCount} runs running`;
-      pill.className = "pill pill-run-live";
+          ? [first.title, first.progressNote].filter(Boolean).join(" — ")
+          : mon.activeRuns
+              .slice(0, 3)
+              .map((r) => r.title)
+              .join(", ");
+      const failNote = failCount > 0 ? ` · ${failCount} failed` : "";
+      pill.className = "pill pill-run-live pill-interactive";
       spinner?.classList.remove("hidden");
       dot?.classList.add("hidden");
-      text.textContent = label.length > 42 ? `${label.slice(0, 39)}…` : label;
-      pill.title = failCount > 0
-        ? `${activeCount} running · ${failCount} failed — click to view runs`
-        : "Background run in progress — click to view";
+      text.textContent = activeCount === 1 ? "1 run active" : `${activeCount} runs active`;
+      pill.title = `${summaryLines}${failNote} — click to view runs`;
     } else if (failCount > 0) {
-      pill.className = "pill pill-run-live is-failed";
+      const failedNames = mon.unseenFailedRuns
+        .slice(0, 3)
+        .map((r) => r.title)
+        .join(", ");
+      pill.className = "pill pill-run-live pill-interactive is-failed";
       spinner?.classList.add("hidden");
       dot?.classList.remove("hidden");
       text.textContent = failCount === 1 ? "1 run failed" : `${failCount} runs failed`;
-      pill.title = "Background run failed — click to inspect";
+      pill.title = failedNames ? `${failedNames} — click to inspect` : "Background run failed — click to inspect";
     } else {
-      pill.className = "pill pill-run-live hidden";
+      pill.className = "pill pill-run-live pill-interactive hidden";
     }
   }
 
@@ -1006,9 +1118,13 @@
       clearInterval(mon.fastPollTimer);
       mon.fastPollTimer = null;
     }
-    for (const n of mon.notifications) {
-      if (n.autoHideTimer) clearTimeout(n.autoHideTimer);
-    }
+    state.notifications = state.notifications.filter((n) => {
+      if (n.category === "run") {
+        if (n.autoHideTimer) clearTimeout(n.autoHideTimer);
+        return false;
+      }
+      return true;
+    });
     mon.targetKey = targetKey;
     mon.seeded = false;
     mon.probing = false;
@@ -1017,7 +1133,7 @@
     mon.unseenFailedRuns = [];
     mon.notifications = [];
     mon.fastPollUntil = 0;
-    renderRunToasts();
+    renderToasts();
     renderRunIndicators();
   }
 
@@ -1180,7 +1296,7 @@
       stopRuntimeLogPolling();
     }
     state.activeView = viewId;
-    state.toast = null;
+    clearGeneralNotifications();
     if (viewId === "runs") {
       clearUnseenFailedRuns();
     }
@@ -1193,12 +1309,20 @@
     if (body) body.scrollTop = 0;
   }
 
-  function openRuntimeDetails(tab) {
+  function openRuntimeDetails(tab, opts = {}) {
     if (state.activeView !== "runtime") {
       state.runtimePreviousView = state.activeView || "overview";
     }
     if (tab) {
       state.runtimeTab = tab;
+    }
+    const runId = typeof opts?.runId === "string" ? opts.runId.trim() : "";
+    if (runId && (tab === "runner-log" || tab === "server-log")) {
+      const kind = tab === "runner-log" ? "runner" : "server";
+      state.runtimeLogRunFilter[kind] = runId;
+      state.runtimeLogQuery[kind] = runId;
+      state.runtimeLogLevel[kind] = "all";
+      state.runtimeLogScroll[kind] = null;
     }
     setView("runtime");
     void loadRuntimeDetails();
@@ -1415,15 +1539,14 @@
     const content =
       kind === "runner"
         ? [
-            "2026-12-21T10:02:10Z INFO escurel_runner: runner starting workspace=personal harness=claude",
-            "2026-12-21T10:02:11Z INFO escurel_runner: listening on http://127.0.0.1:18520",
-            "2026-12-21T10:02:12Z INFO escurel_runner: registered with local server auth=Bearer [REDACTED]",
+            JSON.stringify({ ts: "2026-12-21T10:02:10.112Z", level: "info", app: "escurel-runner", env: "prod", version: "1.0.0", target: "escurel_runner", msg: "runner starting", workspace: "personal", harness: "claude" }),
+            JSON.stringify({ ts: "2026-12-21T10:02:11.045Z", level: "info", app: "escurel-runner", env: "prod", version: "1.0.0", target: "escurel_runner::http", msg: "listening on http://127.0.0.1:18520" }),
+            JSON.stringify({ ts: "2026-12-21T10:02:12.388Z", level: "info", app: "escurel-runner", env: "prod", version: "1.0.0", target: "escurel_runner::dispatch", msg: "run.completed", run_id: "run-demo-01", skill: "triage_drift_alarm", duration_ms: 1240 }),
           ].join("\n")
         : [
-            "2026-12-21T10:00:01Z INFO escurel_server: opening workspace=personal db=escurel.duckdb",
-            "2026-12-21T10:00:02Z INFO escurel_server: retrieval_mode=fts_only embedding_provider=zero",
-            "2026-12-21T10:00:02Z INFO escurel_server: listening on http://127.0.0.1:18420",
-            "2026-12-21T10:00:05Z INFO escurel_server: POST /w/personal/mcp 200 OK (tools/list) token=[REDACTED]",
+            JSON.stringify({ ts: "2026-12-21T10:00:01.020Z", level: "info", app: "escurel", env: "prod", version: "1.0.0", target: "escurel_server", msg: "opening workspace", workspace: "personal", db: "escurel.duckdb" }),
+            JSON.stringify({ ts: "2026-12-21T10:00:02.115Z", level: "info", app: "escurel", env: "prod", version: "1.0.0", target: "escurel_server", msg: "listening on http://127.0.0.1:18420", retrieval_mode: "fts_only" }),
+            JSON.stringify({ ts: "2026-12-21T10:00:05.412Z", level: "info", app: "escurel", env: "prod", version: "1.0.0", target: "escurel_server::mcp", msg: "tool.completed", tool: "list_skills", duration_ms: 8, tenant: "personal" }),
           ].join("\n");
     return {
       kind,
@@ -2020,6 +2143,17 @@
         if (rid) dismissRunNotificationsForRun(rid);
         clearUnseenFailedRuns();
         handleOpenRun(detail);
+      },
+      "escurel-open-runner-log": (detail) => {
+        const runId =
+          typeof detail === "string"
+            ? detail.trim()
+            : typeof detail?.runId === "string"
+              ? detail.runId.trim()
+              : typeof detail?.run_id === "string"
+                ? detail.run_id.trim()
+                : "";
+        openRuntimeDetails("runner-log", { runId });
       },
       "escurel-run-triggered": () => {
         state.runMonitor.fastPollUntil = Date.now() + 30_000;
@@ -4207,7 +4341,260 @@
     ]);
   }
 
-  function renderRuntimeLogPanel(kind) {
+  const LOG_BOILERPLATE_KEYS = new Set([
+    "ts",
+    "timestamp",
+    "time",
+    "level",
+    "severity",
+    "msg",
+    "message",
+    "app",
+    "env",
+    "version",
+    "target",
+    "fields",
+    "span",
+    "spans",
+  ]);
+
+  const LOG_PRIORITY_KEYS = [
+    "run_id",
+    "event_id",
+    "skill",
+    "harness",
+    "tool",
+    "status",
+    "duration_ms",
+    "error",
+    "workspace",
+    "tenant",
+    "request_id",
+    "method",
+    "path",
+    "pid",
+  ];
+
+  const MAX_INLINE_LOG_PILLS = 5;
+
+  function normalizeLogLevel(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "error" || s === "err" || s === "fatal" || s === "critical") return "error";
+    if (s === "warn" || s === "warning") return "warn";
+    if (s === "info") return "info";
+    if (s === "debug") return "debug";
+    if (s === "trace") return "trace";
+    return "plain";
+  }
+
+  function formatLogTimestamp(rawTs) {
+    if (!rawTs) return { compact: "", full: "" };
+    const full = stripAnsi(String(rawTs)).trim();
+    const d = new Date(full);
+    if (Number.isNaN(d.getTime())) {
+      const m = /(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(full);
+      return { compact: m ? m[1] : full.slice(0, 12), full };
+    }
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    const ms = String(d.getMilliseconds()).padStart(3, "0");
+    return { compact: `${hh}:${mm}:${ss}.${ms}`, full };
+  }
+
+  function formatLogFieldValue(value, maxLen = 56) {
+    if (value == null) return "null";
+    let str;
+    if (typeof value === "string") {
+      str = stripAnsi(value);
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      str = String(value);
+    } else {
+      try {
+        str = stripAnsi(JSON.stringify(value));
+      } catch {
+        str = String(value);
+      }
+    }
+    return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
+  }
+
+  function parseSingleLogLine(rawLine, lineNo) {
+    const clean = stripAnsi(String(rawLine ?? ""));
+    const trimmed = clean.trim();
+    const rowKey = `${lineNo}:${trimmed.slice(0, 80)}`;
+
+    // 1. JSONL (standard escurel-server / escurel-runner or tracing_subscriber JSON)
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          const flat = {};
+          for (const [k, v] of Object.entries(obj)) {
+            if (k === "fields" && v && typeof v === "object" && !Array.isArray(v)) {
+              for (const [fk, fv] of Object.entries(v)) {
+                flat[fk] = typeof fv === "string" ? stripAnsi(fv) : fv;
+              }
+            } else {
+              flat[k] = typeof v === "string" ? stripAnsi(v) : v;
+            }
+          }
+          const ts = formatLogTimestamp(flat.ts || flat.timestamp || flat.time || "");
+          const level = normalizeLogLevel(flat.level || flat.severity || "info");
+          const msgRaw = flat.msg ?? flat.message ?? flat.event ?? flat.target ?? "";
+          const msg = stripAnsi(String(msgRaw ?? "")).trim();
+
+          const allExtraKeys = Object.keys(flat).filter((k) => !LOG_BOILERPLATE_KEYS.has(k));
+          const orderedKeys = [
+            ...LOG_PRIORITY_KEYS.filter((k) => allExtraKeys.includes(k)),
+            ...allExtraKeys.filter((k) => !LOG_PRIORITY_KEYS.includes(k)).sort(),
+          ];
+          const pills = orderedKeys.map((k) => ({
+            key: k,
+            displayValue: formatLogFieldValue(flat[k]),
+            isError: k === "error" || k === "err",
+          }));
+
+          return {
+            lineNo,
+            rowKey,
+            isJson: true,
+            raw: clean,
+            tsCompact: ts.compact,
+            tsFull: ts.full,
+            level,
+            msg: msg || "(empty)",
+            pills,
+            details: flat,
+            searchable: clean.toLowerCase(),
+          };
+        }
+      } catch {
+        // Fall through to plain-text parsing.
+      }
+    }
+
+    // 2. Plain / tracing formatted text line: `<ISO ts> <LEVEL> [<target>:] <msg> [k=v ...]`
+    const tracingRe =
+      /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(TRACE|DEBUG|INFO|WARN|WARNING|ERROR)\s+(?:([a-zA-Z0-9_.:-]+):\s+)?(.*)$/i;
+    const m = tracingRe.exec(trimmed);
+    if (m) {
+      const ts = formatLogTimestamp(m[1]);
+      const level = normalizeLogLevel(m[2]);
+      const target = m[3] || "";
+      const rest = (m[4] || "").trim();
+      const kvMatches = [];
+      const tokens = rest.split(/\s+/);
+      const msgTokens = [];
+      for (const tok of tokens) {
+        const kv = /^([a-z][a-z0-9_]{1,24})=([^\s]+)$/i.exec(tok);
+        if (kv && !kv[2].startsWith("http://") && !kv[2].startsWith("https://")) {
+          kvMatches.push({ key: kv[1], value: kv[2] });
+        } else {
+          msgTokens.push(tok);
+        }
+      }
+      const msg = msgTokens.length > 0 ? msgTokens.join(" ") : rest;
+      const details = { ts: ts.full, level };
+      if (target) details.target = target;
+      details.msg = msg;
+      for (const kv of kvMatches) details[kv.key] = kv.value;
+      const pills = kvMatches.map((kv) => ({
+        key: kv.key,
+        displayValue: formatLogFieldValue(kv.value),
+        isError: kv.key === "error" || kv.key === "err",
+      }));
+      return {
+        lineNo,
+        rowKey,
+        isJson: false,
+        raw: clean,
+        tsCompact: ts.compact,
+        tsFull: ts.full,
+        level,
+        msg: msg || "(empty)",
+        pills,
+        details,
+        searchable: clean.toLowerCase(),
+      };
+    }
+
+    // 3. Free-form plain line
+    let level = "plain";
+    if (/^(?:\[)?(?:ERROR|FATAL)(?:\])?[:\s]/i.test(trimmed)) level = "error";
+    else if (/^(?:\[)?WARN(?:ING)?(?:\])?[:\s]/i.test(trimmed)) level = "warn";
+    return {
+      lineNo,
+      rowKey,
+      isJson: false,
+      raw: clean,
+      tsCompact: "",
+      tsFull: "",
+      level,
+      msg: clean,
+      pills: [],
+      details: { line: lineNo, raw: clean },
+      searchable: clean.toLowerCase(),
+    };
+  }
+
+  function getParsedLogRows(kind, content) {
+    const cached = state.runtimeLogParsed[kind];
+    if (cached && cached.content === content) return cached.rows;
+    const rawLines = String(content || "").split(/\r?\n/);
+    if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
+    const rows = rawLines.map((line, i) => parseSingleLogLine(line, i + 1));
+    state.runtimeLogParsed[kind] = { content, rows };
+    return rows;
+  }
+
+  function matchesLogLevelFilter(level, filter) {
+    if (filter === "error") return level === "error";
+    if (filter === "warn") return level === "warn" || level === "error";
+    return true;
+  }
+
+  function clearRuntimeLogFilter(kind) {
+    state.runtimeLogLevel[kind] = "all";
+    state.runtimeLogQuery[kind] = "";
+    state.runtimeLogRunFilter[kind] = "";
+    state.runtimeLogScroll[kind] = null;
+    const searchEl = $(`rt-${kind}-log-search`);
+    if (searchEl) searchEl.value = "";
+    renderRuntimeLogPanel(kind);
+  }
+
+  function renderLogDetailDrawer(row) {
+    const gridChildren = [];
+    const entries = Object.entries(row.details || {});
+    for (const [k, v] of entries) {
+      const valText =
+        typeof v === "string"
+          ? v
+          : typeof v === "number" || typeof v === "boolean" || v == null
+            ? String(v)
+            : JSON.stringify(v, null, 2);
+      gridChildren.push(
+        el("span", { class: "log-detail-key", text: k }),
+        el("span", { class: "log-detail-val", text: valText })
+      );
+    }
+    const copyPayload = row.isJson ? JSON.stringify(row.details, null, 2) : row.raw;
+    return el("div", { class: "log-row-detail" }, [
+      el("div", { class: "log-detail-header" }, [
+        el("span", {
+          class: "log-detail-label",
+          text: row.isJson ? `Structured event · line ${row.lineNo}` : `Line ${row.lineNo}`,
+        }),
+        makeCopyButton(copyPayload, row.isJson ? "Copy JSON" : "Copy line"),
+      ]),
+      el("div", { class: "log-detail-grid" }, gridChildren),
+    ]);
+  }
+
+  function renderRuntimeLogPanel(kind, { preserveScroll = false } = {}) {
     const prefix = kind === "runner" ? "rt-runner-log" : "rt-server-log";
     const pathEl = $(`${prefix}-path`);
     const metaEl = $(`${prefix}-meta`);
@@ -4215,18 +4602,50 @@
     const copyBtn = $(`${prefix}-copy`);
     const revealBtn = $(`${prefix}-reveal`);
     const emptyEl = $(`${prefix}-empty`);
+    const viewportEl = $(`${prefix}-viewport`);
     const preEl = $(`${prefix}-pre`);
+    const searchEl = $(`${prefix}-search`);
+    const runChipEl = $(`${prefix}-run-chip`);
+    const runLabelEl = $(`${prefix}-run-label`);
+    const bottomBtn = $(`${prefix}-bottom`);
     if (!pathEl || !metaEl || !preEl || !emptyEl) return;
 
     const log = state.runtimeLogs[kind];
     const err = state.runtimeLogErrors[kind];
     const loading = Boolean(state.runtimeLogLoading[kind]);
     const autoOn = Boolean(state.runtimeAutoRefresh[kind]);
+    const mode = state.runtimeLogMode[kind] || "formatted";
+    const levelFilter = state.runtimeLogLevel[kind] || "all";
+    const query = state.runtimeLogQuery[kind] || "";
+    const runFilter = state.runtimeLogRunFilter[kind] || "";
+
+    for (const btn of document.querySelectorAll(`[data-rt-log-kind="${kind}"][data-rt-log-mode]`)) {
+      const active = btn.dataset.rtLogMode === mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    for (const btn of document.querySelectorAll(`[data-rt-log-kind="${kind}"][data-rt-log-level]`)) {
+      const active = btn.dataset.rtLogLevel === levelFilter;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    if (searchEl && searchEl.value !== query) {
+      searchEl.value = query;
+    }
+    const showRunChip = Boolean(runFilter && query === runFilter);
+    if (runChipEl) {
+      runChipEl.classList.toggle("hidden", !showRunChip);
+      if (showRunChip && runLabelEl) {
+        const shortRun = runFilter.length > 22 ? `${runFilter.slice(0, 19)}…` : runFilter;
+        runLabelEl.textContent = `Run: ${shortRun}`;
+        runChipEl.title = `Filtered to run ${runFilter}`;
+      }
+    }
 
     if (autoBtn) {
       autoBtn.setAttribute("aria-pressed", String(autoOn));
       autoBtn.classList.toggle("is-toggled", autoOn);
-      autoBtn.textContent = autoOn ? "Auto-refresh: On" : "Auto-refresh (3s)";
+      autoBtn.textContent = autoOn ? "Auto-refresh: On" : "Auto-refresh";
     }
 
     if (err) {
@@ -4234,10 +4653,12 @@
       metaEl.textContent = "Error";
       metaEl.className = "chip chip-danger";
       emptyEl.classList.add("hidden");
+      viewportEl?.classList.add("hidden");
       preEl.classList.remove("hidden");
       preEl.textContent = `Could not load ${kind}.log: ${errorText(err)}`;
       if (copyBtn) copyBtn.disabled = true;
       if (revealBtn) revealBtn.disabled = !log?.path;
+      if (bottomBtn) bottomBtn.disabled = true;
       return;
     }
 
@@ -4246,10 +4667,12 @@
       metaEl.textContent = loading ? "Loading…" : "No data";
       metaEl.className = "chip";
       emptyEl.classList.toggle("hidden", loading);
+      viewportEl?.classList.add("hidden");
       preEl.classList.toggle("hidden", !loading);
-      preEl.textContent = loading ? "Loading plain log output…" : "";
+      preEl.textContent = loading ? "Loading log output…" : "";
       if (copyBtn) copyBtn.disabled = true;
       if (revealBtn) revealBtn.disabled = true;
+      if (bottomBtn) bottomBtn.disabled = true;
       return;
     }
 
@@ -4260,23 +4683,155 @@
       metaEl.textContent = log.exists ? "0 bytes" : "Not created yet";
       metaEl.className = "chip";
       emptyEl.classList.remove("hidden");
+      viewportEl?.classList.add("hidden");
       preEl.classList.add("hidden");
       preEl.textContent = "";
       if (copyBtn) copyBtn.disabled = true;
+      if (bottomBtn) bottomBtn.disabled = true;
       return;
     }
 
-    const parts = [formatBytes(log.bytes), `${log.total_lines_returned} lines`];
+    const allRows = getParsedLogRows(kind, log.content);
+    const qLower = query.trim().toLowerCase();
+    const filtered = allRows.filter((row) => {
+      if (!matchesLogLevelFilter(row.level, levelFilter)) return false;
+      if (qLower && !row.searchable.includes(qLower)) return false;
+      return true;
+    });
+
+    const isFiltered = filtered.length !== allRows.length || Boolean(qLower) || levelFilter !== "all";
+    const parts = [
+      isFiltered ? `${filtered.length} of ${allRows.length} lines` : `${allRows.length} lines`,
+      formatBytes(log.bytes),
+    ];
     if (log.truncated) parts.push("tail");
     metaEl.textContent = parts.join(" · ");
     metaEl.className = "chip chip-teal";
     emptyEl.classList.add("hidden");
-    preEl.classList.remove("hidden");
-    preEl.textContent = log.content;
-    requestAnimationFrame(() => {
-      preEl.scrollTop = state.runtimeLogScroll[kind] ?? preEl.scrollHeight;
-    });
     if (copyBtn) copyBtn.disabled = false;
+    if (bottomBtn) bottomBtn.disabled = false;
+
+    if (mode === "raw" || !viewportEl) {
+      viewportEl?.classList.add("hidden");
+      preEl.classList.remove("hidden");
+      preEl.textContent = isFiltered
+        ? filtered.map((r) => r.raw).join("\n")
+        : stripAnsi(log.content);
+      requestAnimationFrame(() => {
+        preEl.scrollTop = state.runtimeLogScroll[kind] ?? preEl.scrollHeight;
+      });
+      return;
+    }
+
+    const prevScrollTop = preserveScroll && viewportEl ? viewportEl.scrollTop : null;
+    preEl.classList.add("hidden");
+    viewportEl.classList.remove("hidden");
+    viewportEl.replaceChildren();
+
+    if (filtered.length === 0) {
+      viewportEl.appendChild(
+        el("div", { class: "runtime-log-filter-empty" }, [
+          el("div", {
+            text: query.trim()
+              ? `No log entries matching "${query.trim()}".`
+              : `No ${levelFilter === "error" ? "error" : "warning or error"} entries in this log tail.`,
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-sm",
+            text: "Show full log",
+            onClick: () => clearRuntimeLogFilter(kind),
+          }),
+        ])
+      );
+      return;
+    }
+
+    const expandedSet = state.runtimeLogExpanded[kind];
+    for (const row of filtered) {
+      const expanded = expandedSet.has(row.rowKey);
+      const toggleExpand = () => {
+        if (expandedSet.has(row.rowKey)) {
+          expandedSet.delete(row.rowKey);
+        } else {
+          expandedSet.add(row.rowKey);
+        }
+        renderRuntimeLogPanel(kind, { preserveScroll: true });
+      };
+
+      const inlinePills = row.pills.slice(0, MAX_INLINE_LOG_PILLS).map((p) =>
+        el(
+          "span",
+          {
+            class: `log-pill${p.isError ? " is-error" : ""}`,
+            title: `${p.key}=${p.displayValue}`,
+          },
+          [
+            el("span", { class: "log-pill-k", text: `${p.key}=` }),
+            el("span", { class: "log-pill-v", text: p.displayValue }),
+          ]
+        )
+      );
+      if (row.pills.length > MAX_INLINE_LOG_PILLS) {
+        inlinePills.push(
+          el("span", {
+            class: "log-pill log-pill-more",
+            text: `+${row.pills.length - MAX_INLINE_LOG_PILLS}`,
+          })
+        );
+      }
+
+      const mainRow = el(
+        "div",
+        {
+          class: "log-row-main",
+          role: "button",
+          tabindex: "0",
+          "aria-expanded": String(expanded),
+          onClick: toggleExpand,
+          onKeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              toggleExpand();
+            }
+          },
+        },
+        [
+          el("span", { class: "log-chevron", "aria-hidden": "true", text: "▸" }),
+          el("span", {
+            class: "log-ts",
+            text: row.tsCompact || "—",
+            ...(row.tsFull ? { title: row.tsFull } : {}),
+          }),
+          el("span", {
+            class: `log-level is-${row.level}`,
+            text: row.level === "plain" ? "LOG" : row.level.toUpperCase(),
+          }),
+          el("div", { class: "log-content" }, [
+            el("span", { class: "log-msg", text: row.msg }),
+            inlinePills.length > 0 ? el("span", { class: "log-pills" }, inlinePills) : null,
+          ]),
+        ]
+      );
+
+      viewportEl.appendChild(
+        el(
+          "div",
+          {
+            class: `log-row is-${row.level}${expanded ? " is-expanded" : ""}`,
+          },
+          [mainRow, expanded ? renderLogDetailDrawer(row) : null]
+        )
+      );
+    }
+
+    requestAnimationFrame(() => {
+      if (preserveScroll && prevScrollTop !== null) {
+        viewportEl.scrollTop = prevScrollTop;
+      } else {
+        viewportEl.scrollTop = state.runtimeLogScroll[kind] ?? viewportEl.scrollHeight;
+      }
+    });
   }
 
   function renderRuntimeToolsTable(details) {
@@ -4984,7 +5539,7 @@
         if (!content) return;
         const btn = $(`${prefix}-copy`);
         try {
-          await copyText(content);
+          await copyText(stripAnsi(content));
           if (btn) {
             btn.textContent = "Copied";
             setTimeout(() => {
@@ -4999,6 +5554,41 @@
         const p = state.runtimeLogs[kind]?.path;
         if (p) revealPath(p);
       });
+      $(`${prefix}-search`)?.addEventListener("input", (e) => {
+        const val = String(e.target.value || "");
+        state.runtimeLogQuery[kind] = val;
+        if (state.runtimeLogRunFilter[kind] && val !== state.runtimeLogRunFilter[kind]) {
+          state.runtimeLogRunFilter[kind] = "";
+        }
+        renderRuntimeLogPanel(kind);
+      });
+      $(`${prefix}-run-clear`)?.addEventListener("click", () => {
+        clearRuntimeLogFilter(kind);
+      });
+      $(`${prefix}-bottom`)?.addEventListener("click", () => {
+        state.runtimeLogScroll[kind] = null;
+        const target =
+          state.runtimeLogMode[kind] === "raw"
+            ? $(`${prefix}-pre`)
+            : $(`${prefix}-viewport`);
+        if (target) target.scrollTop = target.scrollHeight;
+      });
+      for (const btn of document.querySelectorAll(`[data-rt-log-kind="${kind}"][data-rt-log-mode]`)) {
+        btn.addEventListener("click", () => {
+          const nextMode = btn.dataset.rtLogMode;
+          if (!nextMode || state.runtimeLogMode[kind] === nextMode) return;
+          state.runtimeLogMode[kind] = nextMode;
+          renderRuntimeLogPanel(kind);
+        });
+      }
+      for (const btn of document.querySelectorAll(`[data-rt-log-kind="${kind}"][data-rt-log-level]`)) {
+        btn.addEventListener("click", () => {
+          const nextLevel = btn.dataset.rtLogLevel;
+          if (!nextLevel || state.runtimeLogLevel[kind] === nextLevel) return;
+          state.runtimeLogLevel[kind] = nextLevel;
+          renderRuntimeLogPanel(kind);
+        });
+      }
     }
 
     $("sidebar-add-ws-btn").addEventListener("click", openAddWorkspaceModal);
@@ -5246,12 +5836,14 @@
     });
 
     for (const kind of ["server", "runner"]) {
-      const pre = $(`rt-${kind}-log-pre`);
-      pre?.addEventListener("scroll", () => {
-        if (!pre.clientHeight) return;
-        const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
-        state.runtimeLogScroll[kind] = atEnd ? null : pre.scrollTop;
-      });
+      for (const suffix of ["viewport", "pre"]) {
+        const scroller = $(`rt-${kind}-log-${suffix}`);
+        scroller?.addEventListener("scroll", () => {
+          if (!scroller.clientHeight) return;
+          const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+          state.runtimeLogScroll[kind] = atEnd ? null : scroller.scrollTop;
+        });
+      }
     }
 
     // Backups & Health

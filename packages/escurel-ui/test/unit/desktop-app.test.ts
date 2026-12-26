@@ -200,7 +200,8 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     const after = await page.evaluate(() => (window as any).calls.filter((c: any) => c.cmd === 'get_snapshot').length);
     expect(after).toBeGreaterThan(before);
     await toast().getByRole('button', { name: 'View server log' }).click();
-    expect(await page.locator('#rt-server-log-pre').isVisible()).toBe(true);
+    expect(await page.locator('#rt-server-log-viewport').isVisible()).toBe(true);
+    expect(await page.locator('#rt-server-log-pre').isVisible()).toBe(false);
   });
 
   it('reports a rolled-back save as a failure (UI-04)', async () => {
@@ -331,14 +332,16 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       expect(clipped, `clipped names at ${width}px`).toBe(0);
     }
     await page.locator('[data-rt-tab="server-log"]').first().click();
-    const pre = page.locator('#rt-server-log-pre');
-    const distance = () => pre.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
+    const viewport = page.locator('#rt-server-log-viewport');
+    const distance = () => viewport.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
     await expect.poll(distance).toBeLessThan(4);
-    await pre.evaluate((n) => (n.scrollTop = 50));
+    await viewport.evaluate((n) => (n.scrollTop = 50));
     await page.waitForTimeout(50);
     await page.locator('#rt-server-log-refresh').click();
     await page.waitForTimeout(200);
-    expect(await pre.evaluate((n) => n.scrollTop)).toBe(50);
+    expect(await viewport.evaluate((n) => n.scrollTop)).toBe(50);
+    await page.locator('#rt-server-log-bottom').click();
+    await expect.poll(distance).toBeLessThan(4);
   });
 
   it('shows Back to Inbox when previewing a record from Inbox and returns on click', async () => {
@@ -647,13 +650,14 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       }`,
     });
 
-    // Wait for initial seed poll to complete — zero stale alerts for run-old!
+    // Wait for initial seed poll to complete — zero stale alerts for run-old, no inline #run-toast-slot!
     await page.waitForTimeout(250);
-    expect(await page.locator('#run-toast-slot .run-toast').count()).toBe(0);
+    expect(await page.locator('#run-toast-slot').count()).toBe(0);
+    expect(await page.locator('#toast-slot .toast').count()).toBe(0);
     expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
     expect(await page.locator('#topbar-run-pill').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
 
-    // 1. A new background run starts -> running pill + badge appear.
+    // 1. A new background run starts -> compact running pill + badge appear (full detail in title tooltip).
     await page.evaluate(() => {
       (window as any).__runEvents = [
         ...(window as any).__runEvents,
@@ -672,16 +676,18 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
           label_skill: 'escurel:run',
           title: 'run-progress',
           at: '2026-12-24T12:00:05Z',
-          body: JSON.stringify({ note: 'Checking Castings drift' }),
+          body: JSON.stringify({ note: 'Checking Castings drift across all regional supplier schedules' }),
         },
       ];
     });
     await page.locator('#refresh-btn').click();
-    await expect.poll(() => page.locator('#topbar-run-pill').textContent()).toContain('Checking Castings drift');
+    await expect.poll(() => page.locator('#topbar-run-pill-text').textContent()).toBe('1 run active');
+    expect(await page.locator('#topbar-run-pill').getAttribute('title')).toContain('Checking Castings drift');
     await expect.poll(() => page.locator('#nav-runs-badge').textContent()).toBe('1');
     expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('is-running'))).toBe(true);
 
-    // 2. Run fails with Claude login error -> sticky danger run-toast + danger badge + OS notification.
+    // 2. Run fails with Claude login error -> sticky danger toast in unified #toast-slot + danger badge.
+    // While window is visible (document.hidden === false), native OS notification is NOT double-fired!
     await page.evaluate(() => {
       (window as any).__runEvents = [
         ...(window as any).__runEvents,
@@ -699,22 +705,23 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       ];
     });
     await page.locator('#refresh-btn').click();
-    const failToast = page.locator('#run-toast-slot .run-toast-danger');
+    const failToast = page.locator('#toast-slot .toast[data-run-id="run-fail-1"]');
     await failToast.waitFor();
     const failText = await failToast.textContent();
     expect(failText).toContain('claude: Not logged in · Please run /login');
     expect(failText).toContain('claude /login');
-    expect(await failToast.getByRole('button', { name: 'Runner log' }).isVisible()).toBe(true);
+    expect(await failToast.getByRole('button', { name: 'View run' }).isVisible()).toBe(true);
+    expect(await failToast.getByRole('button', { name: 'Log' }).isVisible()).toBe(true);
     expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('is-danger'))).toBe(true);
-    await expect.poll(() => page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(1);
+    expect(await page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(0);
 
     // Clicking "View run" opens Runs view and clears the failure badge.
     await failToast.getByRole('button', { name: 'View run' }).click();
     await expect.poll(() => page.locator('#topbar-title').textContent()).toBe('Runs & Harnesses');
     expect(await page.locator('#nav-runs-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
-    expect(await page.locator('#run-toast-slot .run-toast-danger').count()).toBe(0);
+    expect(await page.locator('#toast-slot .toast[data-run-id="run-fail-1"]').count()).toBe(0);
 
-    // 3. A second run transitions running -> planned -> success "Plan ready" toast.
+    // 3. A second run transitions running -> planned -> success "Plan ready" toast with BOTH View run AND Log!
     await page.evaluate(() => {
       (window as any).__runEvents = [
         ...(window as any).__runEvents,
@@ -746,10 +753,12 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       ];
     });
     await page.locator('#refresh-btn').click();
-    const okToast = page.locator('#run-toast-slot .run-toast-success');
+    const okToast = page.locator('#toast-slot .toast[data-run-id="run-plan-2"]');
     await okToast.waitFor();
     expect(await okToast.textContent()).toContain('Plan ready');
     expect(await okToast.textContent()).toContain('Proposed +2.1 days buffer.');
+    expect(await okToast.getByRole('button', { name: 'View run' }).isVisible()).toBe(true);
+    expect(await okToast.getByRole('button', { name: 'Log' }).isVisible()).toBe(true);
   });
 
   it('renders runner session warning and harness login-required probe errors in Settings', async () => {
@@ -904,7 +913,8 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       });
     });
 
-    await expect.poll(() => page.locator('#topbar-run-pill').textContent()).toContain('Scanning via push');
+    await expect.poll(() => page.locator('#topbar-run-pill-text').textContent()).toBe('1 run active');
+    expect(await page.locator('#topbar-run-pill').getAttribute('title')).toContain('Scanning via push');
     await expect.poll(() => page.locator('#nav-runs-badge').textContent()).toBe('1');
     const runCallsAfter = await page.evaluate(
       () =>
@@ -1162,5 +1172,277 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     );
     expect(intervals).toContain(10_000);
     expect(intervals).not.toContain(60_000);
+  });
+
+  it('renders structured JSONL & plain logs with ANSI stripping, filters, detail drawer, and Formatted/Raw toggle', async () => {
+    const sampleLog = [
+      JSON.stringify({
+        ts: '2026-12-26T04:12:05.123Z',
+        level: 'info',
+        app: 'escurel-runner',
+        env: 'prod',
+        version: '1.4.0',
+        target: 'escurel_runner::dispatch',
+        msg: 'run.completed',
+        run_id: 'run-ok-42',
+        skill: 'triage_drift_alarm',
+        harness: 'claude',
+        duration_ms: 842,
+      }),
+      JSON.stringify({
+        ts: '2026-12-26T04:12:07.456Z',
+        level: 'warn',
+        app: 'escurel-runner',
+        env: 'prod',
+        version: '1.4.0',
+        target: 'escurel_runner::ws_wake',
+        msg: 'ws reconnect backoff',
+        run_id: 'run-ok-42',
+        attempt: 2,
+      }),
+      JSON.stringify({
+        ts: '2026-12-26T04:12:09.789Z',
+        level: 'error',
+        app: 'escurel-runner',
+        env: 'prod',
+        version: '1.4.0',
+        target: 'escurel_runner::exec',
+        msg: '\u001b[31mharness exited\u001b[0m',
+        run_id: 'run-err-99',
+        error: '\u001b[31mexit status 1\u001b[0m',
+      }),
+      '\u001b[2m2026-12-26T04:12:10.000Z\u001b[0m \u001b[32mINFO\u001b[0m escurel_runner: runner listening workspace=personal harness=claude',
+    ].join('\n');
+
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        if (cmd === 'read_log_tail_cmd') {
+          return {
+            kind: args.kind,
+            path: '${DATA}/' + args.kind + '.log',
+            exists: true,
+            bytes: ${JSON.stringify(sampleLog)}.length,
+            total_lines_returned: 4,
+            truncated: false,
+            content: ${JSON.stringify(sampleLog)},
+          };
+        }
+        return undefined;
+      }`,
+    });
+
+    await page.locator('#status-badge').click();
+    await page.locator('[data-rt-tab="runner-log"]').click();
+    const viewport = page.locator('#rt-runner-log-viewport');
+    await viewport.locator('.log-row').first().waitFor();
+
+    // Renders 4 structured rows with zero ANSI escape sequences.
+    expect(await viewport.locator('.log-row').count()).toBe(4);
+    expect(await viewport.textContent()).not.toContain('\u001b');
+
+    // First JSONL row shows compact HH:MM:SS.mmm timestamp with full ISO in title,
+    // semantic level badge, primary message, and interesting key=value pills while hiding noisy boilerplate.
+    const firstRow = viewport.locator('.log-row').nth(0);
+    expect(await firstRow.locator('.log-ts').textContent()).toMatch(/^\d{2}:\d{2}:\d{2}\.\d{3}$/);
+    expect(await firstRow.locator('.log-ts').getAttribute('title')).toBe('2026-12-26T04:12:05.123Z');
+    expect((await firstRow.locator('.log-level').textContent())?.trim()).toBe('INFO');
+    expect(await firstRow.locator('.log-msg').textContent()).toBe('run.completed');
+    const firstRowText = await firstRow.textContent();
+    expect(firstRowText).toContain('run_id=run-ok-42');
+    expect(firstRowText).toContain('skill=triage_drift_alarm');
+    expect(firstRowText).toContain('duration_ms=842');
+    expect(firstRowText).not.toContain('escurel_runner::dispatch');
+    expect(firstRowText).not.toContain('1.4.0');
+
+    // Clicking the row expands the detail drawer containing boilerplate fields (app, env, version, target).
+    await firstRow.locator('.log-row-main').click();
+    const detailText = await firstRow.locator('.log-row-detail').textContent();
+    expect(detailText).toContain('escurel_runner::dispatch');
+    expect(detailText).toContain('1.4.0');
+    expect(detailText).toContain('escurel-runner');
+
+    // Level filter segmented control: Warn+ shows warn + error (2); Error shows only error (1).
+    await page.locator('#rt-panel-runner-log [data-rt-log-level="warn"]').click();
+    expect(await viewport.locator('.log-row').count()).toBe(2);
+    await page.locator('#rt-panel-runner-log [data-rt-log-level="error"]').click();
+    expect(await viewport.locator('.log-row').count()).toBe(1);
+    expect(await viewport.locator('.log-row .log-msg').textContent()).toBe('harness exited');
+    await page.locator('#rt-panel-runner-log [data-rt-log-level="all"]').click();
+    expect(await viewport.locator('.log-row').count()).toBe(4);
+
+    // Client-side search input narrows rows instantly.
+    await page.locator('#rt-runner-log-search').fill('run-ok-42');
+    expect(await viewport.locator('.log-row').count()).toBe(2);
+    await page.locator('#rt-runner-log-search').fill('');
+    expect(await viewport.locator('.log-row').count()).toBe(4);
+
+    // Formatted | Raw segmented toggle preserves clean ANSI-stripped raw output.
+    await page.locator('#rt-panel-runner-log [data-rt-log-mode="raw"]').click();
+    expect(await viewport.isVisible()).toBe(false);
+    const rawPre = page.locator('#rt-runner-log-pre');
+    expect(await rawPre.isVisible()).toBe(true);
+    expect(await rawPre.textContent()).toContain('"run_id":"run-ok-42"');
+    expect(await rawPre.textContent()).not.toContain('\u001b');
+    await page.locator('#rt-panel-runner-log [data-rt-log-mode="formatted"]').click();
+    expect(await viewport.isVisible()).toBe(true);
+    expect(await rawPre.isVisible()).toBe(false);
+  });
+
+  it('handles escurel-open-runner-log from Runs panel for successful runs and pre-filters Runner Log with clear chip', async () => {
+    const runnerLog = [
+      JSON.stringify({ ts: '2026-12-26T04:15:00.000Z', level: 'info', msg: 'run.started', run_id: 'run-other-1', harness: 'claude' }),
+      JSON.stringify({ ts: '2026-12-26T04:15:02.100Z', level: 'info', msg: 'run.started', run_id: 'run-success-77', harness: 'claude', skill: 'summarize' }),
+      JSON.stringify({ ts: '2026-12-26T04:15:08.420Z', level: 'info', msg: 'run.completed', run_id: 'run-success-77', duration_ms: 6320 }),
+    ].join('\n');
+
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        if (cmd === 'read_log_tail_cmd' && args?.kind === 'runner') {
+          return {
+            kind: 'runner',
+            path: '${DATA}/runner.log',
+            exists: true,
+            bytes: ${JSON.stringify(runnerLog)}.length,
+            total_lines_returned: 3,
+            truncated: false,
+            content: ${JSON.stringify(runnerLog)},
+          };
+        }
+        return undefined;
+      }`,
+    });
+
+    await nav('runs');
+    await page.waitForSelector('#runs-mount > *');
+    expect(await emit('#runs-mount', 'escurel-open-runner-log', { runId: 'run-success-77' })).toBe(true);
+
+    const viewport = page.locator('#rt-runner-log-viewport');
+    await viewport.locator('.log-row').first().waitFor();
+    expect(await page.locator('#rt-tab-runner-log').evaluate((el) => el.classList.contains('active'))).toBe(true);
+    expect(await page.locator('#rt-runner-log-search').inputValue()).toBe('run-success-77');
+    expect(await page.locator('#rt-runner-log-run-chip').isVisible()).toBe(true);
+    expect(await viewport.locator('.log-row').count()).toBe(2);
+
+    // Clearing the run filter chip reveals the full log.
+    await page.locator('#rt-runner-log-run-clear').click();
+    expect(await page.locator('#rt-runner-log-run-chip').isVisible()).toBe(false);
+    expect(await page.locator('#rt-runner-log-search').inputValue()).toBe('');
+    expect(await viewport.locator('.log-row').count()).toBe(3);
+  });
+
+  it('uses one fixed bottom-right toast stack with zero layout shift, deduplication, Log access on successful runs, and hidden-only OS alerts', async () => {
+    const runnerLog = [
+      JSON.stringify({ ts: '2026-12-26T04:20:01.000Z', level: 'info', msg: 'run.completed', run_id: 'run-ok-1', harness: 'claude', duration_ms: 410 }),
+      JSON.stringify({ ts: '2026-12-26T04:20:02.000Z', level: 'info', msg: 'run.completed', run_id: 'run-ok-2', harness: 'claude', duration_ms: 520 }),
+    ].join('\n');
+
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        const w = window;
+        if (!w.__notifs) w.__notifs = [];
+        if (!w.__runEvents) w.__runEvents = [];
+        if (cmd === 'notify_desktop_cmd') {
+          w.__notifs.push(args);
+          return null;
+        }
+        if (cmd === 'read_log_tail_cmd' && args?.kind === 'runner') {
+          return {
+            kind: 'runner',
+            path: '${DATA}/runner.log',
+            exists: true,
+            bytes: ${JSON.stringify(runnerLog)}.length,
+            total_lines_returned: 2,
+            truncated: false,
+            content: ${JSON.stringify(runnerLog)},
+          };
+        }
+        if (cmd === 'mcp_call_cmd' && args?.params?.name === 'list_events' && args?.params?.arguments?.label_skill === 'escurel:run') {
+          return { structuredContent: { events: w.__runEvents, has_more: false } };
+        }
+        return undefined;
+      }`,
+    });
+
+    await page.waitForTimeout(200);
+
+    // Measure Overview hero-card Y position before any notifications appear.
+    const heroBeforeY = await page.locator('#view-overview .hero-card').evaluate((el) => el.getBoundingClientRect().top);
+
+    // Start two concurrent runs -> topbar pill shows compact "2 runs active".
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        { event_id: 's1', run_id: 'run-ok-1', label_skill: 'escurel:run', title: 'run-started', at: '2026-12-26T04:20:00Z', provenance: { runner: { harness: 'claude', skill: 'digest' } }, body: '{}' },
+        { event_id: 's2', run_id: 'run-ok-2', label_skill: 'escurel:run', title: 'run-started', at: '2026-12-26T04:20:00Z', provenance: { runner: { harness: 'claude', skill: 'review' } }, body: '{}' },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.locator('#topbar-run-pill-text').textContent()).toBe('2 runs active');
+
+    // Finish run-ok-1 successfully while visible -> floating toast appears with zero layout shift & zero OS alert!
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        { event_id: 'f1', run_id: 'run-ok-1', label_skill: 'escurel:run', title: 'run-finished', at: '2026-12-26T04:20:01Z', body: JSON.stringify({ status: 'completed', summary: 'Updated 3 pages.' }) },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    const okToast = page.locator('#toast-slot .toast[data-run-id="run-ok-1"]');
+    await okToast.waitFor();
+
+    // Check fixed bottom-right positioning, max width <= 360px, and zero layout shift.
+    const slotGeometry = await page.locator('#toast-slot').evaluate((el) => {
+      const s = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return {
+        position: s.position,
+        rightGap: window.innerWidth - r.right,
+        bottomGap: window.innerHeight - r.bottom,
+        width: r.width,
+      };
+    });
+    expect(slotGeometry.position).toBe('fixed');
+    expect(slotGeometry.rightGap).toBeLessThanOrEqual(24);
+    expect(slotGeometry.bottomGap).toBeLessThanOrEqual(24);
+    expect(slotGeometry.width).toBeLessThanOrEqual(365);
+
+    const heroAfterY = await page.locator('#view-overview .hero-card').evaluate((el) => el.getBoundingClientRect().top);
+    expect(heroAfterY).toBe(heroBeforeY);
+
+    // No OS notification fired while app is visible.
+    expect(await page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(0);
+
+    // Successful run toast has BOTH View run and Log; clicking Log jumps directly to filtered Runner Log!
+    expect(await okToast.getByRole('button', { name: 'View run' }).isVisible()).toBe(true);
+    await okToast.getByRole('button', { name: 'Log' }).click();
+    await page.locator('#rt-runner-log-viewport .log-row').first().waitFor();
+    expect(await page.locator('#rt-runner-log-search').inputValue()).toBe('run-ok-1');
+    expect(await page.locator('#rt-runner-log-viewport .log-row').count()).toBe(1);
+
+    // Now simulate window in background (document.hidden === true) and complete run-ok-2 -> OS alert FIRES!
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        { event_id: 'f2', run_id: 'run-ok-2', label_skill: 'escurel:run', title: 'run-finished', at: '2026-12-26T04:20:02Z', body: JSON.stringify({ status: 'completed', summary: 'All checks passed.' }) },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(1);
+
+    // Also verify runId deduplication when a run transitions state or re-notifies: still max 1 card per runId.
+    await page.evaluate(() => {
+      (window as any).__runEvents = [
+        ...(window as any).__runEvents,
+        { event_id: 'f2-dup', run_id: 'run-ok-2', label_skill: 'escurel:run', title: 'run-finished', at: '2026-12-26T04:20:03Z', body: JSON.stringify({ status: 'dead_letter', error: 'post-hook failed' }) },
+      ];
+    });
+    await page.locator('#refresh-btn').click();
+    await expect.poll(() => page.locator('#toast-slot .toast[data-run-id="run-ok-2"]').count()).toBe(1);
+    expect(await page.locator('#toast-slot .toast[data-run-id="run-ok-2"]').textContent()).toContain('post-hook failed');
+    // And since document.hidden is true, failure also fires OS notification!
+    await expect.poll(() => page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(2);
   });
 });

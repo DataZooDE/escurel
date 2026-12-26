@@ -656,6 +656,65 @@ async function runTests() {
     console.log("PASS 5b: wizard recovers cleanly if run_init_cmd hits config already exists race");
   }
 
+  // 6. Unified toast slot (no #run-toast-slot), structured runner log rendering, and OS notifications gated on document.hidden
+  {
+    const osNotifs = [];
+    const sampleRunnerLog = [
+      JSON.stringify({
+        ts: "2026-12-26T04:30:00.123Z",
+        level: "info",
+        app: "escurel-runner",
+        env: "prod",
+        version: "1.0.0",
+        target: "escurel_runner::dispatch",
+        msg: "run.completed",
+        run_id: "run-vm-7",
+        duration_ms: 310,
+      }),
+      JSON.stringify({
+        ts: "2026-12-26T04:30:02.000Z",
+        level: "error",
+        msg: "\u001b[31mboom\u001b[0m",
+        run_id: "run-vm-8",
+      }),
+    ].join("\n");
+    const { byId } = await bootApp(async (cmd, args) => {
+      if (cmd === "get_snapshot") return makeSnapshot({ status: makeStatus({ runner: { running: true } }) });
+      if (cmd === "notify_desktop_cmd") {
+        osNotifs.push(args);
+        return null;
+      }
+      if (cmd === "get_runtime_details_cmd") {
+        return { workspace: "personal", data_dir: "C:\\data", processes: [], databases: [], mcp_endpoints: [], mcp_tools: [], mcp_resources: [] };
+      }
+      if (cmd === "read_log_tail_cmd") {
+        return {
+          kind: args.kind,
+          path: `C:\\data\\${args.kind}.log`,
+          exists: true,
+          bytes: sampleRunnerLog.length,
+          total_lines_returned: 2,
+          truncated: false,
+          content: sampleRunnerLog,
+        };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    assert.equal(byId.get("run-toast-slot"), undefined, "#run-toast-slot must be removed");
+    assert.ok(byId.get("rt-runner-log-viewport"), "structured runner log viewport must exist");
+    assert.ok(byId.get("rt-runner-log-search"), "runner log search input must exist");
+    await byId.get("status-badge").click();
+    await flushMicrotasks();
+    await byId.get("rt-tab-runner-log").click();
+    await flushMicrotasks();
+    const rows = byId.get("rt-runner-log-viewport").querySelectorAll(".log-row");
+    assert.equal(rows.length, 2, "must render 2 structured log rows");
+    assert.doesNotMatch(byId.get("rt-runner-log-viewport").textContent, /\u001b/);
+    assert.equal(osNotifs.length, 0);
+    console.log("PASS 6: unified toast structure and structured log viewer render cleanly in Node DOM harness");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

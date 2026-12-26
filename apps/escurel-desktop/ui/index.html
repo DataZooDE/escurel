@@ -398,7 +398,7 @@
             <button
               type="button"
               id="topbar-run-pill"
-              class="pill pill-run-live hidden"
+              class="pill pill-run-live pill-interactive hidden"
               title="View background runs"
               aria-live="polite"
             >
@@ -444,9 +444,6 @@
         </header>
 
         <div id="view-body" class="view-body">
-          <div id="toast-slot" class="toast-slot"></div>
-          <div id="run-toast-slot" class="run-toast-slot" aria-live="polite"></div>
-
           <!-- View 1: Overview -->
           <section id="view-overview" class="view-panel">
             <div class="hero-card">
@@ -1374,53 +1371,114 @@
 
               <!-- Tab 3: Server Log -->
               <div id="rt-panel-server-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-server-log">
-                <div class="runtime-log-toolbar">
-                  <div class="runtime-log-info">
-                    <span id="rt-server-log-path" class="runtime-log-path">—</span>
-                    <span id="rt-server-log-meta" class="chip">No data</span>
+                <div class="runtime-log-header">
+                  <div class="runtime-log-toolbar">
+                    <div class="runtime-log-info">
+                      <span id="rt-server-log-path" class="runtime-log-path">—</span>
+                      <span id="rt-server-log-meta" class="chip">No data</span>
+                    </div>
+                    <div class="runtime-log-actions">
+                      <div class="segmented runtime-log-segmented" role="group" aria-label="Server log view mode">
+                        <button type="button" class="seg-btn active" data-rt-log-kind="server" data-rt-log-mode="formatted" aria-pressed="true">Formatted</button>
+                        <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-mode="raw" aria-pressed="false">Raw</button>
+                      </div>
+                      <button id="rt-server-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                      <button id="rt-server-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                        Auto-refresh
+                      </button>
+                      <button id="rt-server-log-copy" type="button" class="btn btn-sm">Copy</button>
+                      <button id="rt-server-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                    </div>
                   </div>
-                  <div class="runtime-log-actions">
-                    <button id="rt-server-log-refresh" type="button" class="btn btn-sm">Refresh</button>
-                    <button id="rt-server-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
-                      Auto-refresh (3s)
+                  <div class="runtime-log-controls">
+                    <div class="segmented runtime-log-segmented" role="group" aria-label="Server log level filter">
+                      <button type="button" class="seg-btn active" data-rt-log-kind="server" data-rt-log-level="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-level="warn" aria-pressed="false">Warn+</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-level="error" aria-pressed="false">Error</button>
+                    </div>
+                    <div class="runtime-log-search-wrap">
+                      <input
+                        id="rt-server-log-search"
+                        type="search"
+                        class="input runtime-log-search"
+                        placeholder="Filter by message, tool, request ID, error…"
+                        aria-label="Filter server log"
+                      />
+                    </div>
+                    <span id="rt-server-log-run-chip" class="runtime-log-run-chip hidden">
+                      <span id="rt-server-log-run-label"></span>
+                      <button id="rt-server-log-run-clear" type="button" class="runtime-log-run-clear" aria-label="Clear filter" title="Show full log">×</button>
+                    </span>
+                    <button id="rt-server-log-bottom" type="button" class="btn btn-sm btn-ghost runtime-log-bottom-btn" title="Scroll to bottom">
+                      Scroll to bottom
                     </button>
-                    <button id="rt-server-log-copy" type="button" class="btn btn-sm">Copy</button>
-                    <button id="rt-server-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
                   </div>
                 </div>
                 <div id="rt-server-log-empty" class="runtime-log-empty hidden">
                   <div class="runtime-log-empty-title">No server log output yet</div>
                   <div class="runtime-log-empty-desc">Start the local daemon to begin recording <code>server.log</code>.</div>
                 </div>
-                <pre id="rt-server-log-pre" class="runtime-log-pre"></pre>
+                <div id="rt-server-log-viewport" class="runtime-log-viewport" role="log" aria-label="Server log entries"></div>
+                <pre id="rt-server-log-pre" class="runtime-log-pre hidden"></pre>
               </div>
 
               <!-- Tab 4: Runner Log -->
               <div id="rt-panel-runner-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-runner-log">
-                <div class="runtime-log-toolbar">
-                  <div class="runtime-log-info">
-                    <span id="rt-runner-log-path" class="runtime-log-path">—</span>
-                    <span id="rt-runner-log-meta" class="chip">No data</span>
+                <div class="runtime-log-header">
+                  <div class="runtime-log-toolbar">
+                    <div class="runtime-log-info">
+                      <span id="rt-runner-log-path" class="runtime-log-path">—</span>
+                      <span id="rt-runner-log-meta" class="chip">No data</span>
+                    </div>
+                    <div class="runtime-log-actions">
+                      <div class="segmented runtime-log-segmented" role="group" aria-label="Runner log view mode">
+                        <button type="button" class="seg-btn active" data-rt-log-kind="runner" data-rt-log-mode="formatted" aria-pressed="true">Formatted</button>
+                        <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-mode="raw" aria-pressed="false">Raw</button>
+                      </div>
+                      <button id="rt-runner-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                      <button id="rt-runner-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                        Auto-refresh
+                      </button>
+                      <button id="rt-runner-log-copy" type="button" class="btn btn-sm">Copy</button>
+                      <button id="rt-runner-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                    </div>
                   </div>
-                  <div class="runtime-log-actions">
-                    <button id="rt-runner-log-refresh" type="button" class="btn btn-sm">Refresh</button>
-                    <button id="rt-runner-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
-                      Auto-refresh (3s)
+                  <div class="runtime-log-controls">
+                    <div class="segmented runtime-log-segmented" role="group" aria-label="Runner log level filter">
+                      <button type="button" class="seg-btn active" data-rt-log-kind="runner" data-rt-log-level="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-level="warn" aria-pressed="false">Warn+</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-level="error" aria-pressed="false">Error</button>
+                    </div>
+                    <div class="runtime-log-search-wrap">
+                      <input
+                        id="rt-runner-log-search"
+                        type="search"
+                        class="input runtime-log-search"
+                        placeholder="Filter by run ID, skill, message, error…"
+                        aria-label="Filter runner log"
+                      />
+                    </div>
+                    <span id="rt-runner-log-run-chip" class="runtime-log-run-chip hidden">
+                      <span id="rt-runner-log-run-label"></span>
+                      <button id="rt-runner-log-run-clear" type="button" class="runtime-log-run-clear" aria-label="Clear run filter" title="Show full log">×</button>
+                    </span>
+                    <button id="rt-runner-log-bottom" type="button" class="btn btn-sm btn-ghost runtime-log-bottom-btn" title="Scroll to bottom">
+                      Scroll to bottom
                     </button>
-                    <button id="rt-runner-log-copy" type="button" class="btn btn-sm">Copy</button>
-                    <button id="rt-runner-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
                   </div>
                 </div>
                 <div id="rt-runner-log-empty" class="runtime-log-empty hidden">
                   <div class="runtime-log-empty-title">No runner log output yet</div>
                   <div class="runtime-log-empty-desc">The optional Solo harness runner is off or has not written <code>runner.log</code> yet.</div>
                 </div>
-                <pre id="rt-runner-log-pre" class="runtime-log-pre"></pre>
+                <div id="rt-runner-log-viewport" class="runtime-log-viewport" role="log" aria-label="Runner log entries"></div>
+                <pre id="rt-runner-log-pre" class="runtime-log-pre hidden"></pre>
               </div>
             </div>
           </section>
         </div>
       </main>
+      <div id="toast-slot" class="toast-stack" aria-live="polite" aria-label="Notifications"></div>
     </div>
 
     <!-- Add Knowledge Base Modal Sheet -->
