@@ -837,6 +837,12 @@ pub async fn gc_lake_snapshots(
 pub struct GcOptions {
     /// Snapshots expired per step.
     pub chunk: usize,
+    /// How long a retired Parquet file stays on the object store after its last snapshot expired.
+    /// `None` deletes it at once (`cleanup_all`). With `Some`, expiry still shrinks the catalog at
+    /// once (what every DuckLake read pays for), and the files survive long enough for a catalog
+    /// restored to an earlier point in time (Cloud SQL PITR) to find them; each pass, even one with
+    /// nothing to expire, deletes the files older than that.
+    pub file_retention: Option<std::time::Duration>,
     /// Test seam: runs on the GC's thread after each step, with no lock held.
     #[doc(hidden)]
     pub between_chunks: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -846,6 +852,7 @@ impl Default for GcOptions {
     fn default() -> Self {
         Self {
             chunk: GC_EXPIRE_CHUNK,
+            file_retention: None,
             between_chunks: None,
         }
     }
@@ -880,8 +887,12 @@ pub async fn gc_lake_snapshots_with(
             Ok(rows.collect::<Result<_, _>>()?)
         })
         .await?;
-    // Fewer published snapshots than `keep`: nothing to prune.
+    // Fewer published snapshots than `keep`: nothing to expire, but files retired by earlier passes
+    // may have outlived their retention.
     if times.len() <= keep {
+        if let Some(retention) = opts.file_retention {
+            cleanup_files_older_than(&conn, ix, retention).await?;
+        }
         return Ok(0);
     }
     let expirable = times.len() - keep;
@@ -910,13 +921,18 @@ pub async fn gc_lake_snapshots_with(
         // Deleting the orphaned files is the slow part on a remote store (one
         // request per file, rate-limited on Drive). No snapshot references
         // them any more, so it needs no write guard.
-        conn.run(ix, |c| {
-            c.execute_batch(&format!(
-                "CALL ducklake_cleanup_old_files('{LAKE_ALIAS}', cleanup_all => true);"
-            ))?;
-            Ok(())
-        })
-        .await?;
+        match opts.file_retention {
+            None => {
+                conn.run(ix, |c| {
+                    c.execute_batch(&format!(
+                        "CALL ducklake_cleanup_old_files('{LAKE_ALIAS}', cleanup_all => true);"
+                    ))?;
+                    Ok(())
+                })
+                .await?
+            }
+            Some(retention) => cleanup_files_older_than(&conn, ix, retention).await?,
+        }
         if let Some(hook) = opts.between_chunks.clone() {
             blocking(move || {
                 hook();
@@ -936,6 +952,27 @@ pub async fn gc_lake_snapshots_with(
         })
         .await?;
     Ok(u64::try_from(times.len() as i64 - after).unwrap_or(0))
+}
+
+/// Delete the Parquet files whose last snapshot expired more than `retention` ago.
+async fn cleanup_files_older_than(
+    conn: &GcConn,
+    ix: &Indexer,
+    retention: std::time::Duration,
+) -> Result<(), SnapshotError> {
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::from_std(retention).unwrap_or(chrono::Duration::MAX);
+    let cutoff = cutoff.to_rfc3339();
+    conn.run(ix, move |c| {
+        c.execute(
+            &format!(
+                "CALL ducklake_cleanup_old_files('{LAKE_ALIAS}', older_than => ?::TIMESTAMPTZ)"
+            ),
+            params![cutoff],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 /// The connection a GC pass runs on.
