@@ -996,6 +996,48 @@ fn parse_launchctl_service_pid(stdout: &str) -> Option<u32> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_kickstart_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("service spawned with pid:") {
+            let digits = rest.split_whitespace().next()?;
+            if let Ok(pid) = digits.parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        } else if let Some(rest) = lower.strip_prefix("pid =") {
+            let digits = rest.split_whitespace().next()?;
+            if let Ok(pid) = digits.parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        } else if !trimmed.is_empty()
+            && trimmed.chars().all(|c| c.is_ascii_digit())
+            && let Ok(pid) = trimmed.parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_service_summary(stdout: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("state =") || trimmed.starts_with("last exit code =") {
+            parts.push(trimmed);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 #[cfg(target_os = "macos")]
 fn macos_session_name() -> Option<String> {
     let out = Command::new("launchctl")
@@ -1049,6 +1091,38 @@ fn launchctl_bootout(uid: &str, label: &str) {
 }
 
 #[cfg(target_os = "macos")]
+fn launchctl_service_loaded(uid: &str, label: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+async fn launchctl_bootout_and_wait(uid: &str, label: &str) {
+    launchctl_bootout(uid, label);
+    for _ in 0..20 {
+        if !launchctl_service_loaded(uid, label) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_enable(uid: &str, label: &str) {
+    let _ = Command::new("launchctl")
+        .args(["enable", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
 fn launchctl_service_pid(uid: &str, label: &str) -> Option<u32> {
     let out = Command::new("launchctl")
         .args(["print", &format!("gui/{uid}/{label}")])
@@ -1059,6 +1133,110 @@ fn launchctl_service_pid(uid: &str, label: &str) -> Option<u32> {
         .success()
         .then(|| parse_launchctl_service_pid(&String::from_utf8_lossy(&out.stdout)))
         .flatten()
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_service_summary(uid: &str, label: &str) -> Option<String> {
+    let out = Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_launchctl_service_summary(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
+#[cfg(target_os = "macos")]
+async fn launchctl_bootstrap_and_kickstart(
+    uid: &str,
+    label: &str,
+    plist_path: &Path,
+) -> Result<(Option<u32>, Option<String>), String> {
+    launchctl_bootout_and_wait(uid, label).await;
+    launchctl_enable(uid, label);
+
+    let domain = format!("gui/{uid}");
+    let plist_arg = plist_path.to_string_lossy().into_owned();
+    let mut last_err = String::new();
+    let mut bootstrapped = false;
+    for attempt in 0..3 {
+        let out = Command::new("launchctl")
+            .args(["bootstrap", &domain, &plist_arg])
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(output) if output.status.success() => {
+                bootstrapped = true;
+                break;
+            }
+            Ok(output) => {
+                let stderr = strip_ansi(String::from_utf8_lossy(&output.stderr).trim());
+                let stdout = strip_ansi(String::from_utf8_lossy(&output.stdout).trim());
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                last_err = if detail.is_empty() {
+                    format!("launchctl bootstrap exited with {}", output.status)
+                } else {
+                    format!("launchctl bootstrap failed ({}): {detail}", output.status)
+                };
+            }
+            Err(err) => {
+                last_err = format!("failed to run launchctl bootstrap: {err}");
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    if !bootstrapped {
+        return Err(last_err);
+    }
+
+    // Do NOT pass `-k` here so an already-started RunAtLoad service on an awake
+    // display is left untouched, while a pending-spawn service in on-demand-only
+    // mode starts immediately.
+    let target = format!("gui/{uid}/{label}");
+    match Command::new("launchctl")
+        .args(["kickstart", "-p", &target])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let kickstart_pid = parse_launchctl_kickstart_pid(&stdout);
+            let kickstart_note = if output.status.success() {
+                None
+            } else {
+                let stderr = strip_ansi(String::from_utf8_lossy(&output.stderr).trim());
+                if stderr.is_empty() {
+                    Some(format!("launchctl kickstart exited with {}", output.status))
+                } else {
+                    Some(format!(
+                        "launchctl kickstart failed ({}): {stderr}",
+                        output.status
+                    ))
+                }
+            };
+            Ok((kickstart_pid, kickstart_note))
+        }
+        Err(err) => Ok((
+            None,
+            Some(format!("failed to run launchctl kickstart: {err}")),
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn cleanup_macos_runner_launchd(data_dir: &Path, label_hint: Option<&str>) {
+    let plist_path = runner_plist_path(data_dir);
+    if label_hint.is_some() || plist_path.exists() {
+        let label = label_hint.unwrap_or(RUNNER_LAUNCHD_LABEL);
+        if let Some(uid) = macos_uid() {
+            launchctl_bootout_and_wait(&uid, label).await;
+        }
+        let _ = std::fs::remove_file(&plist_path);
+    }
 }
 
 fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
@@ -1181,13 +1359,23 @@ pub(crate) async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Resu
     let lock_path = runner_lock_path(data_dir);
     let info = match inspect_runner_lock(data_dir) {
         RunnerLockState::NotRunning => {
+            #[cfg(target_os = "macos")]
+            cleanup_macos_runner_launchd(data_dir, None).await;
             return Ok(json!({
                 "status": "stopped",
                 "was_running": false,
             }));
         }
-        RunnerLockState::Stale(_) => {
+        RunnerLockState::Stale(stale_info) => {
             let _ = std::fs::remove_file(&lock_path);
+            #[cfg(target_os = "macos")]
+            cleanup_macos_runner_launchd(
+                data_dir,
+                stale_info.as_ref().and_then(|i| i.launchd_label.as_deref()),
+            )
+            .await;
+            #[cfg(not(target_os = "macos"))]
+            let _ = stale_info;
             return Ok(json!({
                 "status": "stopped",
                 "was_running": false,
@@ -1197,57 +1385,47 @@ pub(crate) async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Resu
         RunnerLockState::Running(info) => info,
     };
 
-    let fallback_force = cfg!(windows);
-    let _ = stop_pid(info.pid, fallback_force);
-    let graceful_deadline = Instant::now() + Duration::from_secs(8);
-    let mut exited = false;
-    while Instant::now() < graceful_deadline {
-        if !matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_)) {
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    if !exited {
-        if !force {
-            bail!(
-                "escurel-runner (pid={}) did not exit within 8s; retry with `--force`",
-                info.pid
-            );
-        }
-        let _ = stop_pid(info.pid, true);
-        let force_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < force_deadline {
+    if info.pid > 0 {
+        let fallback_force = cfg!(windows);
+        let _ = stop_pid(info.pid, fallback_force);
+        let graceful_deadline = Instant::now() + Duration::from_secs(8);
+        let mut exited = false;
+        while Instant::now() < graceful_deadline {
             if !matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_)) {
                 exited = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
         if !exited {
-            bail!(
-                "escurel-runner (pid={}) is still running after --force kill",
-                info.pid
-            );
+            if !force {
+                bail!(
+                    "escurel-runner (pid={}) did not exit within 8s; retry with `--force`",
+                    info.pid
+                );
+            }
+            let _ = stop_pid(info.pid, true);
+            let force_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < force_deadline {
+                if !matches!(inspect_runner_lock(data_dir), RunnerLockState::Running(_)) {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !exited {
+                bail!(
+                    "escurel-runner (pid={}) is still running after --force kill",
+                    info.pid
+                );
+            }
         }
     }
 
     let _ = std::fs::remove_file(&lock_path);
     #[cfg(target_os = "macos")]
-    {
-        let plist_path = runner_plist_path(data_dir);
-        if info.launchd_label.is_some() || plist_path.exists() {
-            let label = info
-                .launchd_label
-                .as_deref()
-                .unwrap_or(RUNNER_LAUNCHD_LABEL);
-            if let Some(uid) = macos_uid() {
-                launchctl_bootout(&uid, label);
-            }
-            let _ = std::fs::remove_file(&plist_path);
-        }
-    }
+    cleanup_macos_runner_launchd(data_dir, info.launchd_label.as_deref()).await;
     Ok(json!({
         "status": "stopped",
         "was_running": true,
@@ -1750,7 +1928,7 @@ async fn cmd_runner_up(
     let health_url = format!("{runner_url}/healthz");
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut launched_via_launchd: Option<(String, String)> = None;
+    let mut launched_via_launchd: Option<(String, String, Option<u32>, Option<String>)> = None;
     #[cfg(target_os = "macos")]
     if std::env::var_os("ESCUREL_RUNNER_NO_LAUNCHCTL").is_none()
         && current_session.as_deref() != Some("Aqua")
@@ -1776,41 +1954,59 @@ async fn cmd_runner_up(
         let plist_xml =
             render_runner_launchd_plist(RUNNER_LAUNCHD_LABEL, &runner_bin, &log_path, &plist_env);
         if write_secret_0600(&plist_path, &plist_xml).is_ok() {
-            launchctl_bootout(&uid, RUNNER_LAUNCHD_LABEL);
-            let boot = Command::new("launchctl")
-                .args([
-                    "bootstrap",
-                    &format!("gui/{uid}"),
-                    &plist_path.to_string_lossy(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if boot.is_ok_and(|s| s.success()) {
-                launched_via_launchd = Some((uid, RUNNER_LAUNCHD_LABEL.to_owned()));
-            } else {
-                let _ = std::fs::remove_file(&plist_path);
+            match launchctl_bootstrap_and_kickstart(&uid, RUNNER_LAUNCHD_LABEL, &plist_path).await {
+                Ok((kickstart_pid, kickstart_note)) => {
+                    launched_via_launchd = Some((
+                        uid,
+                        RUNNER_LAUNCHD_LABEL.to_owned(),
+                        kickstart_pid,
+                        kickstart_note,
+                    ));
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&plist_path);
+                }
             }
         }
     }
 
-    let (pid, macos_session, launchd_label) = if let Some((uid, label)) = launched_via_launchd {
+    let (pid, macos_session, launchd_label) = if let Some((
+        uid,
+        label,
+        kickstart_pid,
+        kickstart_note,
+    )) = launched_via_launchd
+    {
         #[cfg(target_os = "macos")]
         {
             loop {
                 if let Ok(resp) = http.get(&health_url).send().await
                     && resp.status().is_success()
                 {
-                    let resolved_pid = launchctl_service_pid(&uid, &label).unwrap_or(0);
+                    let resolved_pid = launchctl_service_pid(&uid, &label)
+                        .or(kickstart_pid)
+                        .unwrap_or(0);
                     break (resolved_pid, Some("Aqua".to_owned()), Some(label));
                 }
                 if Instant::now() >= deadline {
-                    launchctl_bootout(&uid, &label);
+                    let launchd_state = launchctl_service_summary(&uid, &label);
+                    launchctl_bootout_and_wait(&uid, &label).await;
                     let _ = std::fs::remove_file(runner_plist_path(&data_dir));
                     let tail = read_log_tail(&log_path);
+                    let mut details = Vec::new();
+                    if let Some(state) = launchd_state {
+                        details.push(format!("launchd: {state}"));
+                    }
+                    if let Some(note) = kickstart_note {
+                        details.push(note);
+                    }
+                    let detail_suffix = if details.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", details.join("; "))
+                    };
                     bail!(
-                        "timed out waiting {}s for Aqua launchd escurel-runner /healthz:\n{tail}",
+                        "timed out waiting {}s for Aqua launchd escurel-runner /healthz{detail_suffix}:\n{tail}",
                         args.timeout_secs
                     );
                 }
@@ -1819,7 +2015,7 @@ async fn cmd_runner_up(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (uid, label);
+            let _ = (uid, label, kickstart_pid, kickstart_note);
             unreachable!()
         }
     } else {
@@ -1886,12 +2082,7 @@ async fn cmd_runner_up(
     let body = serde_json::to_string_pretty(&info)? + "\n";
     if let Err(err) = write_secret_0600(&lock_path, &body) {
         #[cfg(target_os = "macos")]
-        if let Some(label) = launchd_label.as_deref()
-            && let Some(uid) = macos_uid()
-        {
-            launchctl_bootout(&uid, label);
-            let _ = std::fs::remove_file(runner_plist_path(&data_dir));
-        }
+        cleanup_macos_runner_launchd(&data_dir, launchd_label.as_deref()).await;
         if info.pid > 0 {
             let _ = stop_pid(info.pid, true);
         }
@@ -2535,6 +2726,9 @@ fn read_log_tail(path: &Path) -> String {
 /// Send a graceful or forced stop signal. The tool's output is captured: on our own
 /// stdout it would corrupt JSON results and the MCP stream.
 fn stop_pid(pid: u32, force: bool) -> Result<()> {
+    if pid == 0 {
+        bail!("refusing to signal pid 0");
+    }
     #[cfg(unix)]
     {
         let sig = if force { "-KILL" } else { "-TERM" };
@@ -3770,6 +3964,7 @@ async fn cmd_mirror_login(
         crate::sync::SyncLoginArgs {
             provider: args.provider,
             client_id: args.client_id,
+            client_secret_file: None,
             folder: args.folder,
             device_name: args.device_name,
             sync_secs: args.sync_secs,
@@ -4676,6 +4871,51 @@ gui/501/io.escurel.runner = {
 "#;
         assert_eq!(parse_launchctl_service_pid(sample), Some(18421));
         assert_eq!(parse_launchctl_service_pid("state = waiting\n"), None);
+    }
+
+    #[test]
+    fn parse_launchctl_kickstart_pid_handles_spawned_and_plain_formats() {
+        assert_eq!(
+            parse_launchctl_kickstart_pid("service spawned with pid: 18421\n"),
+            Some(18421)
+        );
+        assert_eq!(parse_launchctl_kickstart_pid("18421\n"), Some(18421));
+        assert_eq!(parse_launchctl_kickstart_pid("pid = 18421\n"), Some(18421));
+        assert_eq!(
+            parse_launchctl_kickstart_pid(
+                "Could not find service \"io.escurel.runner\" in domain for user gui: 501\n"
+            ),
+            None
+        );
+        assert_eq!(parse_launchctl_kickstart_pid("0\n"), None);
+        assert_eq!(parse_launchctl_kickstart_pid(""), None);
+    }
+
+    #[test]
+    fn parse_launchctl_service_summary_extracts_state_and_exit_code() {
+        let sample = r#"
+gui/501/io.escurel.runner = {
+    active count = 0
+    state = spawn scheduled
+    last exit code = (never exited)
+}
+"#;
+        assert_eq!(
+            parse_launchctl_service_summary(sample).as_deref(),
+            Some("state = spawn scheduled; last exit code = (never exited)")
+        );
+        assert_eq!(parse_launchctl_service_summary("active count = 0\n"), None);
+    }
+
+    #[test]
+    fn stop_pid_refuses_pid_zero() {
+        let err_soft = stop_pid(0, false).unwrap_err().to_string();
+        assert!(err_soft.contains("refusing to signal pid 0"), "{err_soft}");
+        let err_force = stop_pid(0, true).unwrap_err().to_string();
+        assert!(
+            err_force.contains("refusing to signal pid 0"),
+            "{err_force}"
+        );
     }
 
     #[test]

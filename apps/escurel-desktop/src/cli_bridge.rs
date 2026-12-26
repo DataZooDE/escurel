@@ -243,6 +243,8 @@ pub struct SyncLoginArgs {
     #[serde(default)]
     pub client_id: Option<String>,
     #[serde(default)]
+    pub client_secret_file: Option<String>,
+    #[serde(default)]
     pub folder: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
@@ -2258,6 +2260,97 @@ pub fn build_sync_now_args(
     Ok(args)
 }
 
+/// Persist an OAuth client secret strictly in OS app data (`<data_dir>/oauth/<ws>-<provider>.client-secret`, 0600 on Unix).
+pub fn save_oauth_client_secret_file(
+    data_dir: &Path,
+    workspace: &str,
+    provider: &str,
+    secret: &str,
+) -> Result<PathBuf, CliError> {
+    let ws = clean_opt_workspace(Some(workspace))?
+        .ok_or_else(|| CliError::new("workspace name is required for OAuth client secret"))?;
+    let normalized_provider = match provider.trim().to_ascii_lowercase().as_str() {
+        "onedrive" | "graph" => "onedrive",
+        "gdrive" | "google_drive" | "drive" => "gdrive",
+        other => {
+            return Err(CliError::new(format!(
+                "unsupported OAuth sync provider `{other}` (expected `onedrive` or `gdrive`)"
+            )));
+        }
+    };
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return Err(CliError::new("OAuth client secret cannot be empty"));
+    }
+
+    let oauth_dir = data_dir.join("oauth");
+    std::fs::create_dir_all(&oauth_dir)
+        .map_err(|e| CliError::new(format!("failed to create oauth directory: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&oauth_dir)
+            .map_err(|e| CliError::new(format!("failed to stat oauth directory: {e}")))?
+            .permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&oauth_dir, perms)
+            .map_err(|e| CliError::new(format!("failed to chmod oauth directory: {e}")))?;
+    }
+
+    let target_path = oauth_dir.join(format!("{ws}-{normalized_provider}.client-secret"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = oauth_dir.join(format!(
+        ".{ws}-{normalized_provider}.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| CliError::new(format!("failed to create temp OAuth secret file: {e}")))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(trimmed_secret.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::new(format!(
+            "failed to write OAuth secret file: {e}"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(&tmp_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+    }
+
+    if let Err(e) = replace_file_atomic(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::new(format!(
+            "failed to finalize OAuth secret file `{}`: {e}",
+            target_path.display()
+        )));
+    }
+    Ok(target_path)
+}
+
 /// Build CLI arguments for `escurel sync login <onedrive|gdrive> ... --emit-device-code-json`.
 pub fn build_sync_login_args(req: &SyncLoginArgs) -> Result<Vec<String>, CliError> {
     let provider = match req.provider.trim().to_ascii_lowercase().as_str() {
@@ -2282,6 +2375,15 @@ pub fn build_sync_login_args(req: &SyncLoginArgs) -> Result<Vec<String>, CliErro
     {
         args.push("--client-id".to_owned());
         args.push(cid.to_owned());
+    }
+    if let Some(secret_file) = req
+        .client_secret_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--client-secret-file".to_owned());
+        args.push(secret_file.to_owned());
     }
     if let Some(folder) = req
         .folder
@@ -8739,6 +8841,7 @@ echo "{\"args\":\"$*\"}"
             provider: "onedrive".to_owned(),
             workspace: Some("personal".to_owned()),
             client_id: Some("cid-1".to_owned()),
+            client_secret_file: None,
             folder: Some("Escurel/personal".to_owned()),
             device_name: Some("MacBook".to_owned()),
             sync_secs: Some(30),
@@ -8764,6 +8867,40 @@ echo "{\"args\":\"$*\"}"
                 "--emit-device-code-json"
             ]
         );
+        let gd_tmp = tempfile::TempDir::new().unwrap();
+        let saved_secret = save_oauth_client_secret_file(
+            gd_tmp.path(),
+            "personal",
+            "gdrive",
+            "  gd-secret-xyz \n",
+        )
+        .unwrap();
+        assert_eq!(
+            saved_secret,
+            gd_tmp.path().join("oauth/personal-gdrive.client-secret")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&saved_secret).unwrap(),
+            "gd-secret-xyz\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&saved_secret).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let gd_args = build_sync_login_args(&SyncLoginArgs {
+            provider: "gdrive".to_owned(),
+            workspace: Some("personal".to_owned()),
+            client_id: Some("gd-cid".to_owned()),
+            client_secret_file: Some(saved_secret.to_string_lossy().into_owned()),
+            folder: Some("Escurel/personal".to_owned()),
+            device_name: None,
+            sync_secs: Some(30),
+            apply_config: Some(false),
+        })
+        .unwrap();
+        assert!(gd_args.windows(2).any(|w| w == ["--client-secret-file", saved_secret.to_string_lossy().as_ref()]));
         assert!(
             build_sync_login_args(&SyncLoginArgs {
                 provider: "dropbox".to_owned(),

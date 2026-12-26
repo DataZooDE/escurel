@@ -418,6 +418,7 @@ the `escurel` CLI.
 | `ESCUREL_DEFAULT_SYNC_DIR` | — | set to `0` to skip configuring the default visible sync folder (`~/Escurel/<workspace>`, or `$ESCUREL_WORKSPACE_ROOT/<workspace>`) when no explicit sync dir is given |
 | `ESCUREL_ONEDRIVE_CLIENT_ID` | — | optional default Microsoft Entra OAuth client ID used for local OneDrive peer sync (`escurel sync login onedrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset |
 | `ESCUREL_GDRIVE_CLIENT_ID` | — | optional default Google OAuth client ID used for local Google Drive peer sync (`escurel sync login gdrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset |
+| `ESCUREL_GDRIVE_CLIENT_SECRET` | — | optional Google OAuth client secret used for `escurel sync login gdrive` and background Google Drive token refresh when `<data_dir>/oauth/<workspace>-gdrive.client-secret` is absent |
 | `ESCUREL_DESKTOP_BIN` | — | explicit path to the `escurel-desktop` binary launched by `escurel mcp` when auto-starting the local tray app (when unset, searches next to `escurel` and standard OS install paths) |
 | `ESCUREL_NO_TRAY` | — | set to `1` to prevent `escurel mcp` from auto-launching the `escurel-desktop` tray app for local workspaces |
 | `ESCUREL_SERVER_BIN` | — | explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`) |

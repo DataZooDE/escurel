@@ -6279,10 +6279,22 @@ fn build_peer_oauth_provider(
             &peer.client_id,
             token_path,
         ),
-        _ => escurel_storage::remote::device_oauth::DeviceOAuthConfig::google_drive(
-            &peer.client_id,
-            token_path,
-        ),
+        _ => {
+            let mut cfg = escurel_storage::remote::device_oauth::DeviceOAuthConfig::google_drive(
+                &peer.client_id,
+                token_path,
+            );
+            let secret = escurel_local::read_oauth_client_secret_file(
+                &token_path.with_extension("client-secret"),
+            )
+            .or_else(|| {
+                escurel_local::default_oauth_client_secret(
+                    escurel_local::WorkspaceSyncKind::GoogleDrive,
+                )
+            });
+            cfg.client_secret = secret.map(escurel_storage::SecretString::new);
+            cfg
+        }
     };
     if let Some(u) = peer.device_code_url.as_deref() {
         oauth_cfg.device_authorization_url = u.to_owned();

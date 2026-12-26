@@ -2178,6 +2178,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         doc: "optional default Google OAuth client ID used for local Google Drive peer sync (`escurel sync login gdrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset",
     },
     ConfigKey {
+        name: "ESCUREL_GDRIVE_CLIENT_SECRET",
+        component: "Cli",
+        default: "—",
+        doc: "optional Google OAuth client secret used for `escurel sync login gdrive` and background Google Drive token refresh when `<data_dir>/oauth/<workspace>-gdrive.client-secret` is absent",
+    },
+    ConfigKey {
         name: "ESCUREL_DESKTOP_BIN",
         component: "Cli",
         default: "—",

@@ -1857,6 +1857,24 @@
                 </div>
               </div>
 
+              <div id="sync-client-secret-wrap" class="field hidden">
+                <label for="sync-client-secret-input">Client Secret</label>
+                <div class="secret-input-group">
+                  <input
+                    id="sync-client-secret-input"
+                    type="password"
+                    class="input"
+                    autocomplete="off"
+                    placeholder="Google OAuth Client Secret"
+                    spellcheck="false"
+                  />
+                  <button id="sync-client-secret-toggle" type="button" class="btn btn-sm btn-ghost">Show</button>
+                </div>
+                <p class="field-hint">
+                  Stored privately in OS app data (<code>0600</code>) — never in <code>config.toml</code> or your knowledge base.
+                </p>
+              </div>
+
               <details id="sync-oauth-hint" class="disclosure disclosure-compact">
                 <summary id="sync-oauth-hint-summary">How to create a Client ID</summary>
                 <ol id="sync-oauth-hint-steps" class="sync-hint-list"></ol>

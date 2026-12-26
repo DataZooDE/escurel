@@ -404,11 +404,32 @@ impl WorkspaceLayout {
             .join(format!("{}-{provider}.json", self.workspace))
     }
 
+    /// `<data_dir>/oauth/<workspace>-<provider>.client-secret` (strictly device-local, 0600 on Unix).
+    #[must_use]
+    pub fn oauth_provider_client_secret_path(&self, provider: &str) -> PathBuf {
+        self.data_dir
+            .join("oauth")
+            .join(format!("{}-{provider}.client-secret", self.workspace))
+    }
+
     /// `<data_dir>/workspaces/<workspace>/sync-migration.journal.json`
     #[must_use]
     pub fn sync_migration_journal_path(&self) -> PathBuf {
         sync_migration_journal_path(&self.data_dir, &self.workspace)
     }
+}
+
+/// Read a strictly device-local OAuth client secret file (trimmed, non-empty).
+/// Refuses symlinks and returns `None` when missing, empty, or unreadable.
+#[must_use]
+pub fn read_oauth_client_secret_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Filename for the crash-recoverable per-workspace sync migration journal.

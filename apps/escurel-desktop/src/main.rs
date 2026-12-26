@@ -1609,22 +1609,61 @@ async fn sync_login_start_cmd(
     provider: String,
     workspace: Option<String>,
     client_id: Option<String>,
+    client_secret: Option<String>,
     folder: Option<String>,
     device_name: Option<String>,
     sync_secs: Option<u64>,
     apply_config: Option<bool>,
 ) -> Result<Value, String> {
+    let bin = resolve_bin()?;
+    let trimmed_secret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_secret_file = if let Some(secret) = trimmed_secret {
+        let provider_copy = provider.clone();
+        let workspace_copy = workspace.clone();
+        let bin_copy = bin.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            let status = cli_bridge::run_status(&bin_copy).ok();
+            let ws_name = workspace_copy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| status.as_ref().and_then(|st| st.active_workspace.as_deref()))
+                .unwrap_or("personal");
+            let data_dir = status
+                .as_ref()
+                .and_then(|st| st.data_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
+                .or_else(|| cli_bridge::default_data_dir_for(TargetOs::current(), &ProcessEnv))
+                .ok_or_else(|| {
+                    "cannot resolve OS app data directory for OAuth secret storage".to_owned()
+                })?;
+            cli_bridge::save_oauth_client_secret_file(&data_dir, ws_name, &provider_copy, &secret)
+                .map_err(|e| e.message)
+        })
+        .await
+        .map_err(|e| format!("background task failed: {e}"))??;
+        Some(saved.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
     let args = SyncLoginArgs {
         provider,
         workspace,
         client_id,
+        client_secret_file,
         folder,
         device_name,
         sync_secs,
         apply_config,
     };
     let cli_args = cli_bridge::build_sync_login_args(&args).map_err(|e| e.message)?;
-    let bin = resolve_bin()?;
     let provider = args.provider.trim().to_ascii_lowercase();
     let workspace = args.workspace.clone();
 
@@ -1975,10 +2014,23 @@ fn main() {
             recover_sync_migration_cmd,
             open_external_url_cmd,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|err| {
             eprintln!("escurel-desktop: failed to start Tauri runtime: {err}");
             std::process::exit(1);
+        })
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+                && !has_visible_windows
+            {
+                tray::show_main_window(app_handle);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
         });
 }
 

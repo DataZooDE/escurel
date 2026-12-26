@@ -16,6 +16,9 @@ pub const ENV_ONEDRIVE_CLIENT_ID: &str = "ESCUREL_ONEDRIVE_CLIENT_ID";
 /// Optional environment variable providing a default Google Drive OAuth Client ID.
 pub const ENV_GDRIVE_CLIENT_ID: &str = "ESCUREL_GDRIVE_CLIENT_ID";
 
+/// Optional environment variable providing a Google Drive OAuth Client Secret.
+pub const ENV_GDRIVE_CLIENT_SECRET: &str = "ESCUREL_GDRIVE_CLIENT_SECRET";
+
 /// Resolve the optional default OAuth Client ID from the process environment.
 #[must_use]
 pub fn default_oauth_client_id(kind: WorkspaceSyncKind) -> Option<String> {
@@ -32,6 +35,24 @@ pub fn default_oauth_client_id_with_env(
         WorkspaceSyncKind::OneDrive => non_empty_env(env, ENV_ONEDRIVE_CLIENT_ID),
         WorkspaceSyncKind::GoogleDrive => non_empty_env(env, ENV_GDRIVE_CLIENT_ID),
         WorkspaceSyncKind::LocalFolder => None,
+    }
+}
+
+/// Resolve the optional Google Drive OAuth Client Secret from the process environment.
+#[must_use]
+pub fn default_oauth_client_secret(kind: WorkspaceSyncKind) -> Option<String> {
+    default_oauth_client_secret_with_env(kind, &ProcessEnv)
+}
+
+/// Resolve the optional Google Drive OAuth Client Secret from an explicit [`EnvLookup`].
+#[must_use]
+pub fn default_oauth_client_secret_with_env(
+    kind: WorkspaceSyncKind,
+    env: &dyn EnvLookup,
+) -> Option<String> {
+    match kind {
+        WorkspaceSyncKind::GoogleDrive => non_empty_env(env, ENV_GDRIVE_CLIENT_SECRET),
+        WorkspaceSyncKind::OneDrive | WorkspaceSyncKind::LocalFolder => None,
     }
 }
 
@@ -1308,5 +1329,42 @@ pack = "personal-kb"
             validate_sync_section_with_env("personal", &od_sync, dir.path(), true, &empty_env)
                 .unwrap_err();
         assert!(err.contains("client_id"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn env_default_oauth_client_secret_and_file_reader() {
+        let env = |k: &str| match k {
+            "ESCUREL_GDRIVE_CLIENT_SECRET" => Some("gd-secret-env".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            default_oauth_client_secret_with_env(WorkspaceSyncKind::GoogleDrive, &env).as_deref(),
+            Some("gd-secret-env")
+        );
+        assert_eq!(
+            default_oauth_client_secret_with_env(WorkspaceSyncKind::OneDrive, &env),
+            None
+        );
+        assert_eq!(
+            default_oauth_client_secret_with_env(WorkspaceSyncKind::LocalFolder, &env),
+            None
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let secret_path = dir.path().join("personal-gdrive.client-secret");
+        assert_eq!(
+            crate::paths::read_oauth_client_secret_file(&secret_path),
+            None
+        );
+        std::fs::write(&secret_path, "  \n ").unwrap();
+        assert_eq!(
+            crate::paths::read_oauth_client_secret_file(&secret_path),
+            None
+        );
+        std::fs::write(&secret_path, "  gd-file-secret \n").unwrap();
+        assert_eq!(
+            crate::paths::read_oauth_client_secret_file(&secret_path).as_deref(),
+            Some("gd-file-secret")
+        );
     }
 }

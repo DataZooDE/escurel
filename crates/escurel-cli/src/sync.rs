@@ -17,8 +17,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use escurel_local::{
     DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS, LocalConfig, LocalInstanceLock, LockState,
     REBUILD_CORPUS_MARKER, RunnerLockState, ServerLockInfo, SyncSection, WorkspaceLayout,
-    WorkspaceSyncKind, backups_dir, create_dir_0700, default_device_name, expand_tilde,
-    inspect_lock, paths_overlap, process_non_empty_env as non_empty_env, validate_sync_section,
+    WorkspaceSyncKind, backups_dir, create_dir_0700, default_device_name,
+    default_oauth_client_secret, expand_tilde, inspect_lock, paths_overlap,
+    process_non_empty_env as non_empty_env, read_oauth_client_secret_file, validate_sync_section,
     verify_token_permissions, write_file_atomic, write_secret_0600,
 };
 use escurel_storage::remote::device_oauth::{
@@ -27,7 +28,7 @@ use escurel_storage::remote::device_oauth::{
 use escurel_storage::remote::drive::{DriveConfig, DriveStore};
 use escurel_storage::remote::graph::{GraphStore, GraphStoreConfig};
 use escurel_storage::remote::sha256_hex;
-use escurel_storage::{EntryKind, FsStore, Key, LaneStore, RemoteStore, StoreError};
+use escurel_storage::{EntryKind, FsStore, Key, LaneStore, RemoteStore, SecretString, StoreError};
 use escurel_types::ignore::IgnoreRules;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,6 +86,9 @@ pub struct SyncLoginArgs {
     /// OAuth 2.0 public client ID (falls back to config.toml, then ESCUREL_ONEDRIVE_CLIENT_ID / ESCUREL_GDRIVE_CLIENT_ID).
     #[arg(long)]
     pub client_id: Option<String>,
+    /// Optional path to a file containing the OAuth client secret for Google Drive (never pass raw secrets in argv).
+    #[arg(long)]
+    pub client_secret_file: Option<PathBuf>,
     /// Remote folder path in OneDrive or Google Drive (defaults to `Escurel/<workspace>`).
     #[arg(long)]
     pub folder: Option<String>,
@@ -666,8 +670,47 @@ pub(crate) struct OAuthInspection {
     pub has_refresh_token: bool,
     pub client_id_configured: bool,
     pub client_id_source: String,
+    pub client_secret_configured: bool,
+    pub client_secret_source: String,
     #[serde(skip_serializing)]
     pub error_detail: Option<String>,
+}
+
+fn resolve_oauth_client_secret(
+    explicit_file: Option<&Path>,
+    data_dir: &Path,
+    workspace: &str,
+    provider: MirrorProviderArg,
+) -> Result<(Option<String>, &'static str)> {
+    if provider != MirrorProviderArg::Gdrive {
+        return Ok((None, "not_required"));
+    }
+    if let Some(path) = explicit_file {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed to stat --client-secret-file `{}`", path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "--client-secret-file `{}` must be a regular file",
+                path.display()
+            );
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --client-secret-file `{}`", path.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("--client-secret-file `{}` is empty", path.display());
+        }
+        return Ok((Some(trimmed.to_owned()), "file"));
+    }
+    let secret_path =
+        WorkspaceLayout::new(data_dir, workspace).oauth_provider_client_secret_path("gdrive");
+    if let Some(secret) = read_oauth_client_secret_file(&secret_path) {
+        return Ok((Some(secret), "secret_file"));
+    }
+    if let Some(secret) = default_oauth_client_secret(WorkspaceSyncKind::GoogleDrive) {
+        return Ok((Some(secret), "env"));
+    }
+    Ok((None, "none"))
 }
 
 pub(crate) fn inspect_oauth_token(
@@ -682,6 +725,9 @@ pub(crate) fn inspect_oauth_token(
         WorkspaceLayout::new(data_dir, workspace).oauth_provider_token_path(&provider_str);
     let (cid, cid_src) = resolve_client_id(explicit_client_id, existing_sync, provider);
     let client_id_configured = cid.is_some();
+    let (csec, csec_src) =
+        resolve_oauth_client_secret(None, data_dir, workspace, provider).unwrap_or((None, "none"));
+    let client_secret_configured = csec.is_some();
 
     if !token_path.exists() {
         return OAuthInspection {
@@ -693,6 +739,8 @@ pub(crate) fn inspect_oauth_token(
             has_refresh_token: false,
             client_id_configured,
             client_id_source: cid_src.to_owned(),
+            client_secret_configured,
+            client_secret_source: csec_src.to_owned(),
             error_detail: Some(format!(
                 "OAuth token file not found at {}",
                 token_path.display()
@@ -710,6 +758,8 @@ pub(crate) fn inspect_oauth_token(
             has_refresh_token: false,
             client_id_configured,
             client_id_source: cid_src.to_owned(),
+            client_secret_configured,
+            client_secret_source: csec_src.to_owned(),
             error_detail: Some(err.to_string()),
         };
     }
@@ -726,6 +776,8 @@ pub(crate) fn inspect_oauth_token(
                 has_refresh_token: false,
                 client_id_configured,
                 client_id_source: cid_src.to_owned(),
+                client_secret_configured,
+                client_secret_source: csec_src.to_owned(),
                 error_detail: Some(format!("failed to read {}: {e}", token_path.display())),
             };
         }
@@ -743,6 +795,8 @@ pub(crate) fn inspect_oauth_token(
                 has_refresh_token: false,
                 client_id_configured,
                 client_id_source: cid_src.to_owned(),
+                client_secret_configured,
+                client_secret_source: csec_src.to_owned(),
                 error_detail: Some(format!(
                     "invalid OAuth token JSON at {}: {e}",
                     token_path.display()
@@ -761,6 +815,8 @@ pub(crate) fn inspect_oauth_token(
             has_refresh_token: false,
             client_id_configured,
             client_id_source: cid_src.to_owned(),
+            client_secret_configured,
+            client_secret_source: csec_src.to_owned(),
             error_detail: Some(format!(
                 "OAuth token {} has empty access_token",
                 token_path.display()
@@ -786,6 +842,8 @@ pub(crate) fn inspect_oauth_token(
             has_refresh_token: false,
             client_id_configured,
             client_id_source: cid_src.to_owned(),
+            client_secret_configured,
+            client_secret_source: csec_src.to_owned(),
             error_detail: Some("OAuth access token expired and no refresh token is stored".into()),
         };
     }
@@ -799,6 +857,8 @@ pub(crate) fn inspect_oauth_token(
         has_refresh_token: has_refresh,
         client_id_configured,
         client_id_source: cid_src.to_owned(),
+        client_secret_configured,
+        client_secret_source: csec_src.to_owned(),
         error_detail: None,
     }
 }
@@ -1323,7 +1383,12 @@ fn emit_ndjson_line(value: &Value) -> Result<()> {
 
 fn classify_login_error_code(err: &anyhow::Error) -> &'static str {
     let lower = error_text(err).to_ascii_lowercase();
-    if lower.contains("client-id") || lower.contains("client_id") {
+    if lower.contains("client-secret")
+        || lower.contains("client_secret")
+        || lower.contains("client secret")
+    {
+        "missing_client_secret"
+    } else if lower.contains("client-id") || lower.contains("client_id") {
         "missing_client_id"
     } else if lower.contains("access_denied") {
         "auth_denied"
@@ -1421,6 +1486,12 @@ pub(crate) async fn execute_sync_login(
             "sync login requires --client-id <CLIENT_ID>, `[workspaces.{workspace}.sync] client_id` in config.toml, or `{env_key}`"
         )
     })?;
+    let (client_secret, _csec_src) = resolve_oauth_client_secret(
+        args.client_secret_file.as_deref(),
+        &data_dir,
+        &workspace,
+        args.provider,
+    )?;
 
     let mut oauth_cfg = match args.provider {
         MirrorProviderArg::Onedrive => DeviceOAuthConfig::microsoft_graph(&cid, &token_path),
@@ -1431,6 +1502,27 @@ pub(crate) async fn execute_sync_login(
     }
     if let Some(url) = token_url.as_deref() {
         oauth_cfg.token_url = url.to_owned();
+    }
+    if args.provider == MirrorProviderArg::Gdrive {
+        if client_secret.is_none()
+            && oauth_cfg
+                .token_url
+                .starts_with("https://oauth2.googleapis.com")
+        {
+            bail!(
+                "Google Drive OAuth requires a Client Secret alongside Client ID (pass --client-secret-file <PATH>, enter Client Secret in Desktop, or set ESCUREL_GDRIVE_CLIENT_SECRET)"
+            );
+        }
+        if let Some(ref secret) = client_secret {
+            oauth_cfg.client_secret = Some(SecretString::new(secret.clone()));
+            let secret_path = WorkspaceLayout::new(&data_dir, &workspace)
+                .oauth_provider_client_secret_path("gdrive");
+            if let Some(parent) = secret_path.parent() {
+                create_dir_0700(parent)?;
+            }
+            write_secret_0600(&secret_path, &format!("{secret}\n"))
+                .with_context(|| format!("persist {}", secret_path.display()))?;
+        }
     }
 
     let oauth_provider = Arc::new(
@@ -2974,15 +3066,20 @@ async fn restart_services_after_migration(
         restarted_server = true;
         if let Some(url) = up_val["url"].as_str() {
             let http = loopback_http_client(Duration::from_secs(5))?;
-            if let Ok(resp) = http
-                .get(format!(
-                    "{}/w/{workspace}/readyz",
-                    url.trim_end_matches('/')
-                ))
-                .send()
-                .await
-            {
-                readyz_body = resp.json::<Value>().await.ok();
+            let readyz_url = format!("{}/w/{workspace}/readyz", url.trim_end_matches('/'));
+            for attempt in 0..50 {
+                if let Ok(resp) = http.get(&readyz_url).send().await
+                    && let Ok(body) = resp.json::<Value>().await
+                {
+                    let is_syncing = body["sync_health"]["state"].as_str() == Some("syncing");
+                    readyz_body = Some(body);
+                    if !is_syncing {
+                        break;
+                    }
+                }
+                if attempt < 49 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
         }
     }
@@ -3297,6 +3394,11 @@ fn build_oauth_provider_for_snapshot(
     }
     if let Some(url) = snap.token_url.as_deref() {
         oauth_cfg.token_url = url.to_owned();
+    }
+    if provider == MirrorProviderArg::Gdrive
+        && let (Some(secret), _) = resolve_oauth_client_secret(None, data_dir, workspace, provider)?
+    {
+        oauth_cfg.client_secret = Some(SecretString::new(secret));
     }
     Ok(Arc::new(
         DeviceOAuthTokenProvider::new(oauth_cfg).context("invalid OAuth device configuration")?,
@@ -4413,5 +4515,20 @@ mod tests {
         assert!(rendered.contains("OneDrive (Escurel/personal)"));
         assert!(rendered.contains("Synced:     14 item(s)"));
         assert!(!rendered.contains("access_token"));
+    }
+
+    #[test]
+    fn classify_login_error_code_distinguishes_client_secret_from_client_id() {
+        let secret_err = anyhow::anyhow!(
+            "Google Drive OAuth requires a Client Secret (pass --client-secret-file or ESCUREL_GDRIVE_CLIENT_SECRET)"
+        );
+        assert_eq!(
+            classify_login_error_code(&secret_err),
+            "missing_client_secret"
+        );
+        let id_err = anyhow::anyhow!(
+            "sync login requires --client-id <CLIENT_ID>, or ESCUREL_GDRIVE_CLIENT_ID"
+        );
+        assert_eq!(classify_login_error_code(&id_err), "missing_client_id");
     }
 }

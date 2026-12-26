@@ -12,10 +12,11 @@ pub mod token;
 
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,
-    ENV_GDRIVE_CLIENT_ID, ENV_ONEDRIVE_CLIENT_ID, EmbeddingSection, LocalConfig, RunnerSection,
-    ServerSection, SyncSection, ValidatedWorkspaceSync, WorkspaceSection, WorkspaceSyncKind,
-    default_device_name, default_oauth_client_id, default_oauth_client_id_with_env,
-    validate_sync_section, validate_sync_section_with_env,
+    ENV_GDRIVE_CLIENT_ID, ENV_GDRIVE_CLIENT_SECRET, ENV_ONEDRIVE_CLIENT_ID, EmbeddingSection,
+    LocalConfig, RunnerSection, ServerSection, SyncSection, ValidatedWorkspaceSync,
+    WorkspaceSection, WorkspaceSyncKind, default_device_name, default_oauth_client_id,
+    default_oauth_client_id_with_env, default_oauth_client_secret,
+    default_oauth_client_secret_with_env, validate_sync_section, validate_sync_section_with_env,
 };
 pub use fs::{
     atomic_replace_file, create_dir_0700, create_randomized_temp_file, random_hex,
@@ -34,9 +35,10 @@ pub use paths::{
     default_workspace_sync_dir, default_workspace_sync_dir_for, detect_local_harnesses,
     detect_local_harnesses_for, expand_tilde, inspect_runner_lock, is_loopback_host,
     is_loopback_listen, non_empty_env, paths_overlap, pick_free_local_listen,
-    pick_free_runner_listen, process_non_empty_env, rebuild_corpus_marker_path, runner_ledger_path,
-    runner_lock_path, runner_log_path, server_lock_path, server_log_path,
-    sync_migration_journal_path, validate_workspace_name, workspace_dir,
+    pick_free_runner_listen, process_non_empty_env, read_oauth_client_secret_file,
+    rebuild_corpus_marker_path, runner_ledger_path, runner_lock_path, runner_log_path,
+    server_lock_path, server_log_path, sync_migration_journal_path, validate_workspace_name,
+    workspace_dir,
 };
 pub use sync_migration::{
     ConflictPolicy, MigrationPhase, OAuthTokenState, SYNC_MIGRATION_JOURNAL_VERSION, SourcePolicy,

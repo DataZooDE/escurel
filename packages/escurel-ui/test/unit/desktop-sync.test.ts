@@ -54,6 +54,8 @@ afterEach(async () => {
 });
 
 interface OpenOpts {
+  platformOs?: string;
+  defaultRoot?: string | null;
   syncHealth?: Record<string, unknown> | null;
   workspaceOverrides?: Record<string, unknown>;
   maintenanceLock?: Record<string, unknown> | null;
@@ -63,6 +65,8 @@ interface OpenOpts {
 }
 
 async function openDesktop({
+  platformOs = 'macos',
+  defaultRoot = null,
   syncHealth = null,
   workspaceOverrides = {},
   maintenanceLock = null,
@@ -75,7 +79,7 @@ async function openDesktop({
 }: OpenOpts = {}): Promise<void> {
   page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
   await page.addInitScript(
-    ({ syncHealth, workspaceOverrides, maintenanceLock, pendingMigration, detectedFolders, on, DATA }) => {
+    ({ platformOs, defaultRoot, syncHealth, workspaceOverrides, maintenanceLock, pendingMigration, detectedFolders, on, DATA }) => {
       const w = window as any;
       const override = (0, eval)(on);
       w.calls = [];
@@ -111,7 +115,7 @@ async function openDesktop({
             };
             return {
               app_version: '1.0.0',
-              platform_os: 'macos',
+              platform_os: platformOs,
               binary_path: '/usr/local/bin/escurel',
               detected_folders: detectedFolders,
               detected_clients: [],
@@ -119,7 +123,7 @@ async function openDesktop({
               detected_harnesses: [],
               content_counts: { skills: 4, instances: 18 },
               data_dir: DATA,
-              default_root: '/Users/jr/Escurel',
+              default_root: defaultRoot ?? '/Users/jr/Escurel',
               autostart_enabled: false,
               remote_gateways: [],
               active_target: 'local',
@@ -199,7 +203,7 @@ async function openDesktop({
         },
       };
     },
-    { syncHealth, workspaceOverrides, maintenanceLock, pendingMigration, detectedFolders, on, DATA },
+    { platformOs, defaultRoot, syncHealth, workspaceOverrides, maintenanceLock, pendingMigration, detectedFolders, on, DATA },
   );
   await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
   await page.waitForSelector('#shell-app:not(.hidden)');
@@ -753,5 +757,86 @@ describe('Escurel Desktop Per-KB Sync UI', { timeout: 30_000 }, () => {
 
     await page.locator('#modal-sync-config:not(.hidden)').waitFor();
     expect((await page.locator('#sync-config-ws-chip').textContent())?.trim()).toBe('work');
+  });
+
+  it('joins Windows detected cloud folders and placeholders with backslashes only', async () => {
+    await openDesktop({
+      platformOs: 'windows',
+      defaultRoot: 'C:\\Users\\jr\\Escurel',
+      detectedFolders: [{ provider: 'onedrive', label: 'OneDrive', path: 'C:\\Users\\jr\\OneDrive' }],
+      workspaceOverrides: {
+        sync_kind: 'local_folder',
+        sync_path: 'C:\\Users\\jr\\OneDrive\\Escurel\\personal',
+      },
+    });
+
+    await page.locator('#overview-sync-configure-btn').click();
+    await page.locator('#modal-sync-config:not(.hidden)').waitFor();
+
+    const optValues = await page
+      .locator('#sync-folder-select option')
+      .evaluateAll((opts) => opts.map((o) => ({ value: (o as HTMLOptionElement).value, text: o.textContent ?? '' })));
+    const oneDriveOpt = optValues.find((o) => o.text.includes('OneDrive'));
+    expect(oneDriveOpt?.value).toBe('C:\\Users\\jr\\OneDrive\\Escurel\\personal');
+    expect(oneDriveOpt?.text).toBe('OneDrive (C:\\Users\\jr\\OneDrive\\Escurel\\personal)');
+    expect(oneDriveOpt?.value).not.toContain('/');
+    expect(await page.locator('#sync-folder-path-input').getAttribute('placeholder')).toBe(
+      'C:\\Users\\you\\Escurel\\personal',
+    );
+  });
+
+  it('validates Google Drive Client ID + Client Secret cleanly in GUI before invoking CLI and clears secret after start', async () => {
+    await openDesktop({
+      on: `(cmd, args) => {
+        if (cmd === 'sync_login_start_cmd') return { started: true, provider: args.provider, workspace: args.workspace };
+        return undefined;
+      }`,
+    });
+
+    await page.locator('#overview-sync-configure-btn').click();
+    await page.locator('#modal-sync-config:not(.hidden)').waitFor();
+
+    // OneDrive keeps Client Secret hidden
+    await page.locator('#sync-backend-picker [data-sync-kind="onedrive"]').click();
+    expect(await page.locator('#sync-client-secret-wrap').isVisible()).toBe(false);
+
+    // Google Drive reveals Client Secret
+    await page.locator('#sync-backend-picker [data-sync-kind="gdrive"]').click();
+    expect(await page.locator('#sync-client-secret-wrap').isVisible()).toBe(true);
+
+    // Blank Client ID -> friendly guidance, auto-expanded hint, zero CLI invocation
+    await page.locator('#sync-oauth-start-btn').click();
+    const errNoId = (await page.locator('#sync-auth-error').textContent()) ?? '';
+    expect(errNoId).toContain('Google Drive Client ID');
+    expect(errNoId).not.toContain('--client-id');
+    expect(await page.locator('#sync-oauth-hint').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+    expect(await page.evaluate(() => (window as any).calls.some((c: any) => c.cmd === 'sync_login_start_cmd'))).toBe(false);
+
+    // Client ID without Client Secret -> prompts for Client Secret, zero CLI invocation
+    await page.locator('#sync-client-id-input').fill('gd-client-123.apps.googleusercontent.com');
+    await page.locator('#sync-oauth-start-btn').click();
+    const errNoSecret = (await page.locator('#sync-auth-error').textContent()) ?? '';
+    expect(errNoSecret).toContain('Client Secret');
+    expect(await page.evaluate(() => (window as any).calls.some((c: any) => c.cmd === 'sync_login_start_cmd'))).toBe(false);
+
+    // Both filled -> invokes sync_login_start_cmd and immediately clears secret input
+    await page.locator('#sync-client-secret-input').fill('GOCSPX-test-secret');
+    await page.locator('#sync-oauth-start-btn').click();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          (window as any).calls.find((c: any) => c.cmd === 'sync_login_start_cmd'),
+        ),
+      )
+      .toMatchObject({
+        cmd: 'sync_login_start_cmd',
+        args: {
+          provider: 'gdrive',
+          workspace: 'personal',
+          clientId: 'gd-client-123.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-test-secret',
+        },
+      });
+    await expect.poll(() => page.locator('#sync-client-secret-input').inputValue()).toBe('');
   });
 });

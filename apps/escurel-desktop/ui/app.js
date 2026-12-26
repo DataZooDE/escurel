@@ -333,6 +333,7 @@
       folder: "",
       folderId: "",
       clientId: "",
+      clientSecret: "",
       deviceName: "",
       syncSecs: 30,
       sourcePolicy: "keep",
@@ -513,6 +514,17 @@
     return "/home/you/Escurel/personal";
   }
 
+  function joinLocalPath(base, ...segments) {
+    const raw = String(base || "");
+    const sep = raw.includes("\\") || /^[A-Za-z]:/.test(raw) ? "\\" : "/";
+    const trimmed = raw.replace(/[\\/]+$/, "");
+    const cleanSegs = segments
+      .map((s) => String(s || "").replace(/^[\\/]+|[\\/]+$/g, ""))
+      .filter(Boolean);
+    if (!trimmed) return cleanSegs.join(sep);
+    return [trimmed, ...cleanSegs].join(sep);
+  }
+
   function basenameOf(path) {
     if (!path) return "";
     const parts = String(path).replace(/[\\/]+$/, "").split(/[\\/]/);
@@ -616,8 +628,8 @@
       summary: "How to get a Google Drive Client ID",
       steps: [
         "Open Google Cloud Console → APIs & Services → enable the Google Drive API.",
-        "Create Credentials → OAuth client ID → select TVs and Limited Input devices.",
-        "Copy the generated Client ID and paste it above (or set ESCUREL_GDRIVE_CLIENT_ID).",
+        "Create Credentials → OAuth client ID → select TVs and Limited Input devices, then copy both the Client ID and Client Secret.",
+        "Tip: If you already use Google Drive for Desktop, switch to Synced Folder above for zero-config sync.",
       ],
     },
   };
@@ -1252,12 +1264,28 @@
       };
       renderSyncConfigModal(state.snapshot);
     } else if (type === "error") {
+      const errCode = String(ev.code || "");
+      const activeKind = state.syncDraft.kind;
+      let errMsg = sanitizeToastText(ev.error || "Sign-in failed.", 240);
+      if (errCode === "missing_client_id") {
+        errMsg =
+          activeKind === "gdrive"
+            ? "Enter your Google Drive Client ID above to sign in — or switch to Synced Folder if you use Google Drive for Desktop."
+            : "Enter your Microsoft Entra Client ID above to sign in — or switch to Synced Folder if you use the OneDrive desktop app.";
+        const hintEl = $("sync-oauth-hint");
+        if (hintEl) hintEl.open = true;
+      } else if (errCode === "missing_client_secret") {
+        errMsg =
+          "Google Drive also requires the OAuth Client Secret from your Google Cloud TV / Limited Input client.";
+        const hintEl = $("sync-oauth-hint");
+        if (hintEl) hintEl.open = true;
+      }
       state.syncOauth = {
         ...state.syncOauth,
         status: "error",
         userCode: "",
         verificationUri: "",
-        error: sanitizeToastText(ev.error || "Sign-in failed.", 240),
+        error: errMsg,
       };
       renderSyncConfigModal(state.snapshot);
     }
@@ -1291,7 +1319,7 @@
     const defaultLocalPath =
       cached?.config?.path ||
       wsObj?.sync_path ||
-      (snap?.default_root ? `${snap.default_root}/${ws}` : `~/Escurel/${ws}`);
+      (snap?.default_root ? joinLocalPath(snap.default_root, ws) : `~/Escurel/${ws}`);
     const defaultRemoteFolder =
       cached?.config?.folder ||
       wsObj?.sync_folder ||
@@ -1310,6 +1338,7 @@
       folder: defaultRemoteFolder,
       folderId: cached?.config?.folder_id || wsObj?.sync_folder_id || health?.folder_id || "",
       clientId: cached?.config?.client_id || wsObj?.sync_client_id || "",
+      clientSecret: "",
       deviceName: cached?.config?.device_name || wsObj?.sync_device_name || health?.device_name || "",
       syncSecs: Number(cached?.config?.sync_secs || wsObj?.sync_secs || health?.sync_secs || 30),
       sourcePolicy: "keep",
@@ -1350,6 +1379,14 @@
     state.syncModalStage = "config";
     state.syncPreviewPlan = null;
     state.syncConfigError = "";
+    state.syncDraft.clientSecret = "";
+    const secretEl = $("sync-client-secret-input");
+    if (secretEl) {
+      secretEl.value = "";
+      secretEl.type = "password";
+    }
+    const secretToggle = $("sync-client-secret-toggle");
+    if (secretToggle) secretToggle.textContent = "Show";
     state.syncOauth = {
       status: "idle",
       provider: "",
@@ -1375,7 +1412,7 @@
     sel.replaceChildren();
     sel.appendChild(el("option", { value: "", text: "Choose a detected cloud folder…" }));
     for (const f of snap?.detected_folders || []) {
-      const suggested = f.provider === "obsidian" ? f.path : `${f.path}/Escurel/${wsName}`;
+      const suggested = f.provider === "obsidian" ? f.path : joinLocalPath(f.path, "Escurel", wsName);
       sel.appendChild(
         el("option", {
           value: suggested,
@@ -1419,8 +1456,11 @@
       if (kind === "local_folder") {
         populateSyncFolderDropdown(snap, wsName);
         const pathInput = $("sync-folder-path-input");
-        if (pathInput && document.activeElement !== pathInput) {
-          pathInput.value = state.syncDraft.path;
+        if (pathInput) {
+          pathInput.placeholder = osExamplePath(snap?.platform_os);
+          if (document.activeElement !== pathInput) {
+            pathInput.value = state.syncDraft.path;
+          }
         }
         const moveToggle = $("sync-source-move-toggle");
         if (moveToggle) {
@@ -1438,8 +1478,29 @@
           devInput.value = state.syncDraft.deviceName;
         }
         const cidInput = $("sync-client-id-input");
-        if (cidInput && document.activeElement !== cidInput) {
-          cidInput.value = state.syncDraft.clientId;
+        const cached = state.syncStatusByWs.get(wsName) || null;
+        if (cidInput) {
+          cidInput.placeholder =
+            cached?.oauth?.provider === kind && cached?.oauth?.client_id_source === "env"
+              ? "Configured via environment (optional override)"
+              : "Paste OAuth Client ID";
+          if (document.activeElement !== cidInput) {
+            cidInput.value = state.syncDraft.clientId;
+          }
+        }
+        const secretWrap = $("sync-client-secret-wrap");
+        if (secretWrap) {
+          secretWrap.classList.toggle("hidden", kind !== "gdrive");
+        }
+        const secretInput = $("sync-client-secret-input");
+        if (secretInput) {
+          secretInput.placeholder =
+            cached?.oauth?.provider === "gdrive" && cached?.oauth?.client_secret_configured
+              ? "Saved privately in OS app data (leave blank to reuse)"
+              : "Google OAuth Client Secret";
+          if (document.activeElement !== secretInput) {
+            secretInput.value = state.syncDraft.clientSecret || "";
+          }
         }
         const intervalSel = $("sync-interval-select");
         if (intervalSel) {
@@ -1648,6 +1709,50 @@
     const d = state.syncDraft;
     if (d.kind !== "onedrive" && d.kind !== "gdrive") return;
     const ws = state.syncModalWs || getActiveWorkspace(state.snapshot)?.name || "personal";
+    const cached = state.syncStatusByWs.get(ws) || null;
+    const clientId = d.clientId.trim();
+    const clientSecret = (d.clientSecret || "").trim();
+    const hasClientId = Boolean(
+      clientId ||
+        (cached?.oauth?.provider === d.kind && cached?.oauth?.client_id_configured)
+    );
+    if (!hasClientId) {
+      state.syncOauth = {
+        ...state.syncOauth,
+        status: "error",
+        provider: d.kind,
+        error:
+          d.kind === "gdrive"
+            ? "Enter your Google Drive Client ID above to sign in — or switch to Synced Folder if you use Google Drive for Desktop."
+            : "Enter your Microsoft Entra Client ID above to sign in — or switch to Synced Folder if you use the OneDrive desktop app.",
+      };
+      const hintEl = $("sync-oauth-hint");
+      if (hintEl) hintEl.open = true;
+      renderSyncConfigModal(state.snapshot);
+      $("sync-client-id-input")?.focus();
+      return;
+    }
+    if (d.kind === "gdrive") {
+      const hasClientSecret = Boolean(
+        clientSecret ||
+          (cached?.oauth?.provider === "gdrive" && cached?.oauth?.client_secret_configured)
+      );
+      if (!hasClientSecret) {
+        state.syncOauth = {
+          ...state.syncOauth,
+          status: "error",
+          provider: d.kind,
+          error:
+            "Google Drive also requires the OAuth Client Secret from your Google Cloud TV / Limited Input client.",
+        };
+        const hintEl = $("sync-oauth-hint");
+        if (hintEl) hintEl.open = true;
+        renderSyncConfigModal(state.snapshot);
+        $("sync-client-secret-input")?.focus();
+        return;
+      }
+    }
+
     state.syncOauth = {
       status: "starting",
       provider: d.kind,
@@ -1665,12 +1770,18 @@
       await tauriInvoke("sync_login_start_cmd", {
         provider: d.kind,
         workspace: ws,
-        clientId: d.clientId.trim() || null,
+        clientId: clientId || null,
+        clientSecret: d.kind === "gdrive" ? clientSecret || null : null,
         folder: d.folder.trim() || `Escurel/${ws}`,
         deviceName: d.deviceName.trim() || null,
         syncSecs: Number(d.syncSecs) || 30,
         applyConfig: false,
       });
+      if (d.kind === "gdrive" && clientSecret) {
+        state.syncDraft.clientSecret = "";
+        const secretEl = $("sync-client-secret-input");
+        if (secretEl) secretEl.value = "";
+      }
     } catch (err) {
       state.syncOauth = {
         ...state.syncOauth,
@@ -4274,8 +4385,8 @@
     if (custom) return custom;
     const ws = state.workspaceName || "personal";
     if (state.selectedOption.kind === "obsidian") return state.selectedOption.path;
-    if (state.selectedOption.kind === "cloud") return `${state.selectedOption.root}/Escurel/${ws}`;
-    return snap?.default_root ? `${snap.default_root}/${ws}` : `~/Escurel/${ws}`;
+    if (state.selectedOption.kind === "cloud") return joinLocalPath(state.selectedOption.root, "Escurel", ws);
+    return snap?.default_root ? joinLocalPath(snap.default_root, ws) : `~/Escurel/${ws}`;
   }
 
   function computeSelectedSyncDir() {
@@ -4284,7 +4395,7 @@
     const ws = state.workspaceName || "personal";
     if (state.selectedOption.kind === "default") return null;
     if (state.selectedOption.kind === "obsidian") return state.selectedOption.path;
-    if (state.selectedOption.kind === "cloud") return `${state.selectedOption.root}/Escurel/${ws}`;
+    if (state.selectedOption.kind === "cloud") return joinLocalPath(state.selectedOption.root, "Escurel", ws);
     return null;
   }
 
@@ -4341,7 +4452,7 @@
       options.push({
         label: "Default ~/Escurel folder",
         provider: "local",
-        path: `${snap.default_root}/${wsName}`,
+        path: joinLocalPath(snap.default_root, wsName),
         selection: { kind: "default" },
       });
     }
@@ -4349,7 +4460,7 @@
       options.push({
         label: f.label,
         provider: f.provider,
-        path: f.provider === "obsidian" ? f.path : `${f.path}/Escurel/${wsName}`,
+        path: f.provider === "obsidian" ? f.path : joinLocalPath(f.path, "Escurel", wsName),
         selection:
           f.provider === "obsidian"
             ? { kind: "obsidian", path: f.path }
@@ -7745,6 +7856,17 @@
     });
     $("sync-client-id-input")?.addEventListener("input", (e) => {
       state.syncDraft.clientId = String(e.target.value || "");
+    });
+    $("sync-client-secret-input")?.addEventListener("input", (e) => {
+      state.syncDraft.clientSecret = String(e.target.value || "");
+    });
+    $("sync-client-secret-toggle")?.addEventListener("click", () => {
+      const input = $("sync-client-secret-input");
+      const btn = $("sync-client-secret-toggle");
+      if (!input || !btn) return;
+      const reveal = input.type === "password";
+      input.type = reveal ? "text" : "password";
+      btn.textContent = reveal ? "Hide" : "Show";
     });
     $("sync-interval-select")?.addEventListener("change", (e) => {
       state.syncDraft.syncSecs = Number(e.target.value) || 30;

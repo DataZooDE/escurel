@@ -1861,3 +1861,143 @@ fn scopeguard_down<'a>(cli: &'a IsolatedSyncCli, env: &[(&str, &str)]) -> DownGu
         server_bin: env[0].1.to_owned(),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gdrive_sync_login_sends_client_secret_saves_0600_and_never_leaks() {
+    let cli = IsolatedSyncCli::new();
+    cli.init_local("personal");
+    let secret_file = cli.root.path().join("gd-client-secret.txt");
+    let secret_value = "gd-test-secret-42";
+    std::fs::write(&secret_file, format!(" {secret_value} \n")).unwrap();
+
+    let token_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let token_bodies_srv = Arc::clone(&token_bodies);
+    let (addr, task) = spawn_mock_http(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/device/code") => MockResp::json(
+            200,
+            serde_json::json!({
+                "device_code": "dc-gd-1",
+                "user_code": "GD-CODE-1",
+                "verification_uri": "https://www.google.com/device",
+                "expires_in": 300,
+                "interval": 0
+            }),
+        ),
+        ("POST", "/token") => {
+            token_bodies_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body).into_owned());
+            MockResp::json(
+                200,
+                serde_json::json!({
+                    "access_token": "gd-access-token",
+                    "refresh_token": "gd-refresh-token",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }),
+            )
+        }
+        ("GET", p) if p.starts_with("/drive/v3/files") => MockResp::json(
+            200,
+            serde_json::json!({
+                "files": [{
+                    "id": "folder-gd-123",
+                    "name": "Escurel",
+                    "mimeType": "application/vnd.google-apps.folder"
+                }]
+            }),
+        ),
+        ("POST", "/drive/v3/files") => MockResp::json(
+            200,
+            serde_json::json!({
+                "id": "folder-gd-personal",
+                "name": "personal",
+                "mimeType": "application/vnd.google-apps.folder"
+            }),
+        ),
+        _ => MockResp::json(404, serde_json::json!({ "error": "not_found" })),
+    })
+    .await;
+    let origin = format!("http://{addr}");
+
+    let cfg_before = std::fs::read_to_string(cli.config_path()).unwrap();
+    let out = cli.cmd(&[
+        "sync",
+        "login",
+        "gdrive",
+        "--workspace",
+        "personal",
+        "--client-id",
+        "gd-cid-1",
+        "--client-secret-file",
+        secret_file.to_str().unwrap(),
+        "--device-code-url",
+        &format!("{origin}/device/code"),
+        "--token-url",
+        &format!("{origin}/token"),
+        "--api-base",
+        &origin,
+        "--emit-device-code-json",
+    ]);
+    task.abort();
+    assert!(
+        out.status.success(),
+        "gdrive sync login failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout_str.contains(secret_value), "stdout leaked secret!");
+    assert!(!stderr_str.contains(secret_value), "stderr leaked secret!");
+    assert_eq!(
+        std::fs::read_to_string(cli.config_path()).unwrap(),
+        cfg_before,
+        "sync login without --apply-config must not mutate config.toml"
+    );
+
+    let bodies = token_bodies.lock().unwrap();
+    assert!(!bodies.is_empty(), "expected POST /token request");
+    assert!(
+        bodies[0].contains(&format!("client_secret={secret_value}")),
+        "token request missing client_secret: {}",
+        bodies[0]
+    );
+
+    let saved_secret = cli.data_dir().join("oauth/personal-gdrive.client-secret");
+    assert!(
+        saved_secret.is_file(),
+        "expected saved secret at {saved_secret:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&saved_secret)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "secret file mode should be 0600, got {mode:o}");
+    }
+
+    // After configuring the workspace for gdrive, `sync status` reports client_secret_configured
+    // without ever leaking the secret value.
+    let mut cfg_txt = std::fs::read_to_string(cli.config_path()).unwrap();
+    cfg_txt.push_str(
+        "\n[workspaces.personal.sync]\nkind = \"gdrive\"\nfolder = \"Escurel/personal\"\nfolder_id = \"folder-gd-personal\"\nclient_id = \"gd-cid-1\"\n",
+    );
+    std::fs::write(cli.config_path(), cfg_txt).unwrap();
+
+    let status_out = cli.cmd(&["sync", "status", "--workspace", "personal", "--json"]);
+    assert!(status_out.status.success());
+    let status_str = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        !status_str.contains(secret_value),
+        "sync status leaked client_secret!"
+    );
+    let status_json: Value = serde_json::from_str(&status_str).unwrap();
+    assert_eq!(status_json["oauth"]["client_secret_configured"], true);
+    assert_eq!(status_json["oauth"]["client_secret_source"], "secret_file");
+}
