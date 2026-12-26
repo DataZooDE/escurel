@@ -485,6 +485,8 @@ pub struct EventListFilter {
     /// Every event under one label — the runner's subscribers tail a
     /// system label this way (`escurel:review`, `escurel:run-control`).
     pub label_skill: Option<String>,
+    /// Only rows with `source = ?`.
+    pub source: Option<String>,
     pub kind: Option<EventKind>,
     pub include_system: bool,
     /// `inbox` | `processed`; `None` = any status.
@@ -924,12 +926,34 @@ impl Indexer {
         cursor: Option<&str>,
         include_system: bool,
     ) -> Result<EventPage, IndexerError> {
+        self.list_inbox_filtered_page(limit, cursor, include_system, None, None, None, false)
+            .await
+    }
+
+    /// [`Self::list_inbox_page`] with optional scheduled-triage filters:
+    /// `since` (`at_ts >= since`, UTC), `label_skill` equality, `source`
+    /// equality, and `oldest_first` (`asc: true`) for FIFO draining.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_inbox_filtered_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        include_system: bool,
+        since: Option<EventTs>,
+        label_skill: Option<&str>,
+        source: Option<&str>,
+        oldest_first: bool,
+    ) -> Result<EventPage, IndexerError> {
         let filter = EventListFilter {
             status: Some("inbox".to_owned()),
             include_system,
+            since,
+            label_skill: label_skill.map(str::to_owned),
+            source: source.map(str::to_owned),
             ..Default::default()
         };
-        self.paged_events(&filter, false, limit, cursor).await
+        self.paged_events(&filter, oldest_first, limit, cursor)
+            .await
     }
 
     /// [`Self::list_events`] with a resume cursor (oldest first). This
@@ -1025,6 +1049,10 @@ impl Indexer {
             if let Some(label) = &filter.label_skill {
                 where_clauses.push("label_skill = ?".to_owned());
                 bindings.push(Bind::Str(label.clone()));
+            }
+            if let Some(source) = &filter.source {
+                where_clauses.push("source = ?".to_owned());
+                bindings.push(Bind::Str(source.clone()));
             }
             if let Some(status) = &filter.status {
                 where_clauses.push("status = ?".to_owned());
@@ -2327,3 +2355,157 @@ fn parse_status_time(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 #[cfg(test)]
 #[path = "events_read_lock_tests.rs"]
 mod read_lock_tests;
+
+#[cfg(test)]
+mod inbox_filter_tests {
+    use std::sync::Arc;
+
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use super::*;
+    use crate::Migrator;
+
+    async fn test_indexer() -> (Indexer, Vec<tempfile::TempDir>) {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
+        (idx, vec![store_dir, db_dir])
+    }
+
+    #[tokio::test]
+    async fn list_inbox_filtered_page_supports_since_label_source_and_fifo() {
+        let (idx, _dirs) = test_indexer().await;
+
+        let e1 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-1".to_owned()),
+                at: Some("2026-10-01T10:00:00Z".to_owned()),
+                source: "gmail".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: "first".to_owned(),
+                body: "one".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e2 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-2".to_owned()),
+                at: Some("2026-10-01T11:00:00Z".to_owned()),
+                source: "desktop".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "note".to_owned(),
+                title: "second".to_owned(),
+                body: "two".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e3 = idx
+            .capture_event(NewEvent {
+                event_id: Some("ev-3".to_owned()),
+                at: Some("2026-10-01T12:00:00Z".to_owned()),
+                source: "gmail".to_owned(),
+                mime: "text/plain".to_owned(),
+                label_skill: "document".to_owned(),
+                title: "third".to_owned(),
+                body: "three".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Undated event must be excluded when `since` is bounded.
+        idx.capture_event(NewEvent {
+            event_id: Some("ev-undated".to_owned()),
+            at: None,
+            source: "gmail".to_owned(),
+            mime: "text/plain".to_owned(),
+            label_skill: "note".to_owned(),
+            title: "undated".to_owned(),
+            body: "none".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Default list_inbox_page delegates cleanly (newest first, undated last).
+        let default_page = idx.list_inbox_page(10, None, false).await.unwrap();
+        let ids: Vec<&str> = default_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![e3.event_id.as_str(), e2.event_id.as_str(), e1.event_id.as_str(), "ev-undated"]);
+
+        // `oldest_first` drains FIFO (undated last).
+        let fifo = idx
+            .list_inbox_filtered_page(10, None, false, None, None, None, true)
+            .await
+            .unwrap();
+        let fifo_ids: Vec<&str> = fifo.events.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(fifo_ids, vec![e1.event_id.as_str(), e2.event_id.as_str(), e3.event_id.as_str(), "ev-undated"]);
+
+        // `since` filters `at_ts >= since` and excludes undated rows.
+        let since = parse_rfc3339_utc("2026-10-01T11:00:00Z", "since").unwrap();
+        let since_page = idx
+            .list_inbox_filtered_page(10, None, false, Some(since), None, None, true)
+            .await
+            .unwrap();
+        let since_ids: Vec<&str> = since_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(since_ids, vec![e2.event_id.as_str(), e3.event_id.as_str()]);
+
+        // `label_skill` equality.
+        let label_page = idx
+            .list_inbox_filtered_page(10, None, false, None, Some("note"), None, true)
+            .await
+            .unwrap();
+        let label_ids: Vec<&str> = label_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(label_ids, vec![e1.event_id.as_str(), e2.event_id.as_str(), "ev-undated"]);
+
+        // `source` equality.
+        let source_page = idx
+            .list_inbox_filtered_page(10, None, false, Some(since), None, Some("gmail"), false)
+            .await
+            .unwrap();
+        let source_ids: Vec<&str> = source_page
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(source_ids, vec![e3.event_id.as_str()]);
+
+        // Combined `since` + `label_skill` + `source` + `oldest_first`.
+        let combined = idx
+            .list_inbox_filtered_page(
+                10,
+                None,
+                false,
+                Some(parse_rfc3339_utc("2026-10-01T10:00:00Z", "since").unwrap()),
+                Some("note"),
+                Some("desktop"),
+                true,
+            )
+            .await
+            .unwrap();
+        let combined_ids: Vec<&str> = combined
+            .events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect();
+        assert_eq!(combined_ids, vec![e2.event_id.as_str()]);
+    }
+}

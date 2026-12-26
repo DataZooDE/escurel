@@ -64,8 +64,10 @@ use tracing::Instrument;
 
 mod backend_view;
 mod ingest;
+mod notifications;
 mod profile;
 mod schema;
+pub(crate) use notifications::{McpSessionStore, mcp_sse};
 mod tools_admin;
 mod tools_branches;
 mod tools_control;
@@ -263,12 +265,13 @@ pub async fn mcp(
     }
     let profile_res =
         resolve_request_profile(state.mcp_tool_profile, raw_query.as_deref(), &headers);
-    mcp_inner(state, req, auth, profile_res)
+    let session_id = notifications::session_id_from_headers(&headers);
+    mcp_inner(state, req, auth, profile_res, session_id)
         .instrument(span)
         .await
 }
 
-fn decode_query_component(raw: &str) -> Result<String, String> {
+pub(super) fn decode_query_component(raw: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -400,6 +403,7 @@ async fn mcp_inner(
     mut req: JsonRpcRequest,
     auth: Result<Option<escurel_auth::AuthContext>, axum::response::Response>,
     profile_res: Result<ToolProfile, JsonRpcError>,
+    session_id: Option<String>,
 ) -> axum::response::Response {
     let is_routine_poll = req.method == "tools/call"
         && req
@@ -590,11 +594,56 @@ async fn mcp_inner(
         return StatusCode::ACCEPTED.into_response();
     }
 
+    let mut minted_session_id: Option<String> = None;
+    let sess_subject = notifications::session_subject(auth_ctx.as_ref());
     let result = match req.method.as_str() {
-        "initialize" => Ok(initialize_result(&req.params)),
+        "initialize" => {
+            minted_session_id = Some(state.mcp_sessions.create_session(sess_subject, &tenant_id));
+            Ok(initialize_result(&req.params))
+        }
         "ping" => Ok(json!({})),
         "resources/list" => Ok(ui_resources::list_resources()),
-        "resources/read" => ui_resources::read_resource(&req.params),
+        "resources/read" => {
+            let current_indexer = state.indexer.as_ref().map(IndexerHandle::current);
+            let agent_profile = match agent_claim.as_deref() {
+                None => Ok(None),
+                Some(id) => resolve_agent(current_indexer.as_deref(), id, issued_at)
+                    .await
+                    .map(Some),
+            };
+            match agent_profile {
+                Ok(agent_profile) => {
+                    let caller = AclCaller {
+                        subject: &subject,
+                        is_admin: matches!(role, None | Some(Role::Admin)),
+                        token_groups: &token_groups,
+                        actor: actor.as_deref(),
+                        run_id: run.as_ref().map(|r| r.run_id.as_str()),
+                        root_event_id: run.as_ref().and_then(|r| r.root_event_id.as_deref()),
+                        agent_skill: agent_skill.as_deref(),
+                        agent: agent_profile.as_ref(),
+                        service,
+                        same_person: same_person.as_deref(),
+                        verified_identities: verified_identities.as_deref(),
+                        unauthenticated: role.is_none(),
+                    };
+                    ui_resources::read_resource(&state, &caller, &req.params).await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "resources/subscribe" => notifications::handle_subscribe(
+            &state,
+            session_id.as_deref(),
+            sess_subject,
+            &req.params,
+        ),
+        "resources/unsubscribe" => notifications::handle_unsubscribe(
+            &state,
+            session_id.as_deref(),
+            sess_subject,
+            &req.params,
+        ),
         "tools/list" => match agent_claim.as_deref() {
             // An agent token is offered what its `scopes.tools` lets it call,
             // read from the agent's page exactly as `tools/call` reads it — so
@@ -845,15 +894,23 @@ async fn mcp_inner(
     };
 
     match result {
-        Ok(value) => (
-            StatusCode::OK,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": req.id,
-                "result": value,
-            })),
-        )
-            .into_response(),
+        Ok(value) => {
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.id,
+                    "result": value,
+                })),
+            )
+                .into_response();
+            if let Some(sid) = minted_session_id
+                && let Ok(hv) = axum::http::HeaderValue::from_str(&sid)
+            {
+                resp.headers_mut().insert("mcp-session-id", hv);
+            }
+            resp
+        }
         Err(err) => err.into_response(req.id),
     }
 }
@@ -932,7 +989,7 @@ fn initialize_result(params: &Value) -> Value {
         "protocolVersion": protocol_version,
         "capabilities": {
             "tools": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
+            "resources": { "subscribe": true, "listChanged": false },
             "extensions": {
                 ui_resources::UI_EXTENSION_ID: {
                     "mimeTypes": [ui_resources::MCP_APP_MIME],

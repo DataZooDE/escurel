@@ -12,21 +12,21 @@ export const PERSONAL_PROFILE_TOOL_NAMES = [
   'delete_page',
   'ingest_upload',
   'provenance_ancestry',
+  'capture_event',
+  'list_inbox',
+  'assign_event',
+  'dismiss_event',
+  'list_drafts',
+  'diff_draft',
+  'promote_draft',
+  'discard_draft',
 ] as const;
 
 export const KNOWLEDGE_EXTRA_TOOL_NAMES = [
   'fetch_blob',
   'validate',
-  'capture_event',
   'list_events',
-  'list_inbox',
-  'assign_event',
-  'dismiss_event',
   'query_instance',
-  'list_drafts',
-  'diff_draft',
-  'promote_draft',
-  'discard_draft',
 ] as const;
 
 export const KNOWLEDGE_PROFILE_TOOL_NAMES = [

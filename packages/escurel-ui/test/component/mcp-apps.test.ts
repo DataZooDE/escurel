@@ -191,6 +191,255 @@ describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
     h.done();
   });
 
+  it('inbox handles ingest_upload parked in inbox by selecting event_id and refreshing', async () => {
+    let inboxFetches = 0;
+    const h = await host('inbox', {
+      list_runtimes: () => ({ runtimes: [] }),
+      list_skills: () => ({ skills: [] }),
+      list_drafts: () => ({ drafts: [] }),
+      list_inbox: () => {
+        inboxFetches += 1;
+        return {
+          events: [
+            {
+              event_id: 'evt-old',
+              at: '2026-12-26T08:00:00Z',
+              source: 'slack',
+              mime: 'text/plain',
+              label_skill: 'vendor',
+              instance_page_id: null,
+              status: 'inbox',
+              title: 'Earlier capture',
+              body: 'Older message',
+              provenance: null,
+              kind: 'user',
+              root_event_id: null,
+              run_id: null,
+            },
+            {
+              event_id: 'evt-upload-1',
+              at: '2026-12-26T09:00:00Z',
+              source: 'upload',
+              mime: 'text/markdown',
+              label_skill: 'note',
+              instance_page_id: null,
+              status: 'inbox',
+              title: 'Uploaded RFP PDF',
+              body: 'Key requirements summary',
+              provenance: null,
+              kind: 'user',
+              root_event_id: null,
+              run_id: null,
+            },
+          ],
+          has_more: false,
+        };
+      },
+      search: () => ({ hits: [], granularity: 'block' }),
+    });
+    const fetchesBefore = inboxFetches;
+    h.post({
+      method: 'ui/notifications/tool-input',
+      params: { name: 'ingest_upload', arguments: { filename: 'rfp.pdf', park_in_inbox: true } },
+    });
+    await h.result({
+      content: [],
+      structuredContent: {
+        ok: true,
+        status: 'inbox',
+        event_id: 'evt-upload-1',
+        title: 'Uploaded RFP PDF',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const root = h.doc().querySelector('escurel-inbox-panel')!.shadowRoot!;
+    expect(inboxFetches).to.be.greaterThan(fetchesBefore);
+    expect(root.querySelector('.detail-title')?.textContent).to.include('Uploaded RFP PDF');
+    h.done();
+  });
+
+  it('inbox handles ingest_upload materialized directly into page_id with a non-intrusive notice and refresh', async () => {
+    let inboxFetches = 0;
+    const h = await host('inbox', {
+      list_runtimes: () => ({ runtimes: [] }),
+      list_skills: () => ({ skills: [] }),
+      list_drafts: () => ({ drafts: [] }),
+      list_inbox: () => {
+        inboxFetches += 1;
+        return { events: [], has_more: false };
+      },
+    });
+    const fetchesBefore = inboxFetches;
+    h.post({
+      method: 'ui/notifications/tool-input',
+      params: { name: 'ingest_upload', arguments: { filename: 'spec.md', title: 'Architecture Spec' } },
+    });
+    await h.result({
+      content: [],
+      structuredContent: {
+        ok: true,
+        status: 'ingested',
+        event_id: 'evt-direct-1',
+        page_id: 'markdown/instances/document/architecture-spec.md',
+        title: 'Architecture Spec',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const root = h.doc().querySelector('escurel-inbox-panel')!.shadowRoot!;
+    expect(inboxFetches).to.be.greaterThan(fetchesBefore);
+    const statusBanner = root.querySelector('.banner.ok[role="status"]');
+    expect(statusBanner).to.exist;
+    expect(statusBanner!.textContent).to.include('Architecture Spec');
+    expect(statusBanner!.textContent).to.include('markdown/instances/document/architecture-spec.md');
+    expect(root.querySelector('.banner.error')).to.not.exist;
+    h.done();
+  });
+
+  it('inbox handles capture_event, assign_event, dismiss_event, and unified draft approve/edit/discard over McpAppTransport', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let drafts = [
+      {
+        draft_id: 'd-mcp-1',
+        target_page_id: 'markdown/instances/decision/d-mcp-1.md',
+        content: '---\nkind: instance\nskill: decision\nid: d-mcp-1\ntitle: "MCP Decision"\nstatus: proposed\n---\n\nProposed body.',
+        content_sha256: 'sha-1',
+        base_sha256: 'base-1',
+        author: 'runner',
+        event_id: null,
+        status: 'open',
+        reason: 'Needs review',
+        decided_by: null,
+        created_at: '2026-12-26T10:00:00Z',
+        changeset_id: null,
+        base_version: 'v1',
+        run_id: null,
+        root_event_id: null,
+      },
+    ];
+    let events: Array<Record<string, unknown>> = [
+      {
+        event_id: 'evt-a',
+        at: '2026-12-26T09:00:00Z',
+        source: 'slack',
+        mime: 'text/plain',
+        label_skill: 'vendor',
+        instance_page_id: null,
+        status: 'inbox',
+        title: 'First item',
+        body: 'Body A',
+        provenance: null,
+        kind: 'user',
+        root_event_id: null,
+        run_id: null,
+      },
+    ];
+    const h = await host('inbox', {
+      list_runtimes: () => ({ runtimes: [] }),
+      list_skills: () => ({ skills: [] }),
+      list_inbox: () => ({ events, has_more: false }),
+      list_drafts: () => ({ drafts }),
+      diff_draft: (a) => ({
+        ok: true,
+        draft_id: String(a.draft_id),
+        target_page_id: 'markdown/instances/decision/d-mcp-1.md',
+        exists: true,
+        base_moved: false,
+        run_id: null,
+        root_event_id: null,
+        frontmatter_changes: [{ key: 'status', from: 'proposed', to: 'active' }],
+        block_changes: [],
+        issues: [],
+      }),
+      promote_draft: (a) => {
+        calls.push({ name: 'promote_draft', args: a });
+        drafts = drafts.filter((d) => d.draft_id !== a.draft_id);
+        return { ok: true };
+      },
+      discard_draft: (a) => {
+        calls.push({ name: 'discard_draft', args: a });
+        drafts = drafts.filter((d) => d.draft_id !== a.draft_id);
+        return { ok: true };
+      },
+      capture_event: (a) => {
+        calls.push({ name: 'capture_event', args: a });
+        const created = {
+          event_id: 'evt-quick-1',
+          at: '2026-12-26T11:00:00Z',
+          source: String(a.source ?? 'mcp-app'),
+          mime: String(a.mime ?? 'text/plain'),
+          label_skill: String(a.label_skill ?? 'note'),
+          instance_page_id: null,
+          status: 'inbox',
+          title: String(a.title ?? ''),
+          body: String(a.body ?? ''),
+          provenance: null,
+          kind: 'user',
+          root_event_id: null,
+          run_id: null,
+        };
+        events = [created, ...events];
+        return { event_id: created.event_id, status: 'inbox', label_skill: created.label_skill };
+      },
+      ingest_upload: (a) => {
+        calls.push({ name: 'ingest_upload', args: a });
+        return { ok: true, status: 'ingested', page_id: 'markdown/instances/note/quick.md', title: String(a.title ?? 'Quick') };
+      },
+      search: () => ({ hits: [], granularity: 'block' }),
+    });
+
+    // dismiss_event result shows non-intrusive status confirmation
+    h.post({ method: 'ui/notifications/tool-input', params: { name: 'dismiss_event', arguments: { event_id: 'evt-gone' } } });
+    await h.result({ content: [], structuredContent: { event_id: 'evt-gone', status: 'dismissed' } });
+    const root = h.doc().querySelector('escurel-inbox-panel')!.shadowRoot!;
+    expect(root.querySelector('.banner.ok[role="status"]')?.textContent).to.include('Dismissed');
+
+    // assign_event result shows non-intrusive status confirmation
+    h.post({ method: 'ui/notifications/tool-input', params: { name: 'assign_event', arguments: { event_id: 'evt-a' } } });
+    await h.result({
+      content: [],
+      structuredContent: { event_id: 'evt-a', instance_page_id: 'markdown/instances/vendor/acme.md', status: 'processed' },
+    });
+    expect(root.querySelector('.banner.ok[role="status"]')?.textContent).to.include('acme.md');
+
+    // Quick Capture modal works directly in MCP App mode via capture_event
+    root.querySelector<HTMLButtonElement>('button[data-action="quick-capture"]')!.click();
+    await h.settle();
+    const dlg = h.doc().querySelector<HTMLDialogElement>('dialog[data-mcp-quick-capture]');
+    expect(dlg).to.exist;
+    expect(dlg!.open).to.equal(true);
+    dlg!.querySelector<HTMLInputElement>('input[name="title"]')!.value = 'Call supplier';
+    dlg!.querySelector<HTMLTextAreaElement>('textarea[name="body"]')!.value = 'Confirm delivery window';
+    dlg!.querySelector<HTMLInputElement>('input[name="skill"]')!.value = 'vendor';
+    dlg!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(calls.find((c) => c.name === 'capture_event')?.args).to.deep.include({
+      label_skill: 'vendor',
+      title: 'Call supplier',
+      body: 'Confirm delivery window',
+    });
+    expect(dlg!.open).to.equal(false);
+
+    // Unified draft edit + approve works over McpAppTransport
+    root.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]')!.click();
+    await new Promise((r) => setTimeout(r, 80));
+    const reviewEl = root.querySelector('escurel-draft-review')!;
+    expect(reviewEl).to.exist;
+    reviewEl.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="toggle-edit"]')!.click();
+    await h.settle();
+    const statusInput = reviewEl.shadowRoot!.querySelector<HTMLInputElement>('input[data-edit-field="status"]')!;
+    statusInput.value = 'approved';
+    statusInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await h.settle();
+    reviewEl.shadowRoot!.querySelector<HTMLButtonElement>('button.draft-approve')!.click();
+    await new Promise((r) => setTimeout(r, 80));
+    const promoteCall = calls.find((c) => c.name === 'promote_draft');
+    expect(promoteCall?.args.draft_id).to.equal('d-mcp-1');
+    expect(String(promoteCall?.args.content ?? '')).to.include('status: "approved"');
+    h.done();
+  });
+
   it('answers a teardown request', async () => {
     const h = await host('inbox');
     h.post({ id: 'bye', method: 'ui/resource-teardown', params: {} });

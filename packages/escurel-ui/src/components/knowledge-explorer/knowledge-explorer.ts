@@ -26,6 +26,7 @@ import '../review-preview/review-preview';
 import '../shared/run-rail';
 import '../shared/draft-review';
 import type { DraftApproveEventDetail } from '../shared/draft-review';
+import type { EditorPageSummary } from '../shared/markdown-editor';
 import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
 
 const RAIL_PREF_KEY = 'escurel:explorer-rail-open';
@@ -539,6 +540,16 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border-radius: 6px;
         font-size: 12px;
         font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .unsaved-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--vscode-editorWarning-foreground, #F59E0B);
+        flex-shrink: 0;
       }
       .system-skills {
         margin-top: 8px;
@@ -1902,11 +1913,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
                     class="primary save-raw"
                     data-action="save-raw"
                     ?disabled=${this.saving}
+                    title=${this.hasUnsavedRaw ? 'Save unsaved changes (Cmd/Ctrl+S)' : 'Save changes'}
                     @click=${() => void this.saveRaw()}
                   >
                     ${this.saving
                       ? html`<span class="escurel-spinner" aria-hidden="true"></span>Saving…`
-                      : 'Save'}
+                      : html`Save${this.hasUnsavedRaw ? html`<span class="unsaved-dot" aria-label="Unsaved changes"></span>` : nothing}`}
                   </button>
                 `
               : nothing}
@@ -1979,14 +1991,27 @@ export class EscurelKnowledgeExplorer extends LitElement {
         ${this.rawMode
           ? html`
               <div class="raw-wrap">
-                <textarea
-                  class="raw-editor"
-                  aria-label="Raw Markdown editor"
-                  .value=${this.rawContent}
-                  @input=${(e: Event) => {
-                    this.rawContent = (e.target as HTMLTextAreaElement).value;
-                  }}
-                ></textarea>
+                ${customElements.get('escurel-markdown-editor')
+                  ? html`<escurel-markdown-editor
+                      class="raw-editor-enhanced"
+                      .value=${this.rawContent}
+                      .skillSchema=${pageSkillObj}
+                      .skills=${this.skills}
+                      .pages=${this.knownEditorPages()}
+                      .dirty=${this.hasUnsavedRaw}
+                      @escurel-change=${(e: CustomEvent<{ value: string }>) => {
+                        this.rawContent = e.detail.value;
+                      }}
+                      @escurel-save=${() => void this.saveRaw()}
+                    ></escurel-markdown-editor>`
+                  : html`<textarea
+                      class="raw-editor"
+                      aria-label="Raw Markdown editor"
+                      .value=${this.rawContent}
+                      @input=${(e: Event) => {
+                        this.rawContent = (e.target as HTMLTextAreaElement).value;
+                      }}
+                    ></textarea>`}
               </div>
             `
           : this.loadingPage && !this.activePage
@@ -2007,6 +2032,26 @@ export class EscurelKnowledgeExplorer extends LitElement {
             `}
       </main>
     `;
+  }
+
+  private knownEditorPages(): EditorPageSummary[] {
+    const out: EditorPageSummary[] = [];
+    const seen = new Set<string>();
+    for (const [skill, list] of Object.entries(this.instancesBySkill)) {
+      for (const inst of list) {
+        if (seen.has(inst.page_id)) continue;
+        seen.add(inst.page_id);
+        const rawTitle = inst.frontmatter?.title ?? inst.frontmatter?.name;
+        const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : undefined;
+        out.push({
+          pageId: inst.page_id,
+          skill: inst.skill || skill,
+          id: pageSlug(inst.page_id, inst.skill || skill),
+          ...(title ? { title } : {}),
+        });
+      }
+    }
+    return out;
   }
 
   private inferEdgeSkill(edge: NeighbourEdge): string {

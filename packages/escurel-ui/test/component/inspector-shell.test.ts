@@ -211,7 +211,7 @@ describe('<escurel-inspector-shell>', () => {
     expect(el.shadowRoot?.textContent ?? '').to.include('503');
   });
 
-  it('filters Tools tab across Personal (10), Knowledge (21), and All (<N>) profiles', async () => {
+  it('filters Tools tab across Personal (18), Knowledge (22), and All (<N>) profiles', async () => {
     const fullDescriptors: ToolDescriptor[] = [
       { name: 'list_skills', scope: 'agent', description: 'List skills' },
       { name: 'list_instances', scope: 'agent', description: 'List instances' },
@@ -229,6 +229,7 @@ describe('<escurel-inspector-shell>', () => {
       { name: 'list_events', scope: 'agent', description: 'List events' },
       { name: 'list_inbox', scope: 'agent', description: 'List inbox' },
       { name: 'assign_event', scope: 'agent', description: 'Assign event' },
+      { name: 'dismiss_event', scope: 'agent', description: 'Dismiss event' },
       { name: 'query_instance', scope: 'agent', description: 'Query SQL view' },
       { name: 'list_drafts', scope: 'agent', description: 'List drafts' },
       { name: 'diff_draft', scope: 'agent', description: 'Diff draft' },
@@ -267,17 +268,17 @@ describe('<escurel-inspector-shell>', () => {
     expect(personalBtn).to.not.equal(null);
     expect(knowledgeBtn).to.not.equal(null);
     expect(allBtn).to.not.equal(null);
-    expect(personalBtn?.textContent?.trim()).to.equal('Personal (Claude/Codex · 10)');
-    expect(knowledgeBtn?.textContent?.trim()).to.equal('Knowledge (21)');
-    expect(allBtn?.textContent?.trim()).to.equal('All (23)');
+    expect(personalBtn?.textContent?.trim()).to.equal('Personal (Claude/Codex · 18)');
+    expect(knowledgeBtn?.textContent?.trim()).to.equal('Knowledge (22)');
+    expect(allBtn?.textContent?.trim()).to.equal('All (24)');
     // Default without defaultToolProfile is All
     expect(allBtn?.getAttribute('aria-pressed')).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(23);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(24);
 
     personalBtn!.click();
     await el.updateComplete;
     expect(personalBtn?.getAttribute('aria-pressed')).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(10);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(18);
     expect(el.shadowRoot?.textContent ?? '').to.not.include('fetch_blob');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('usage_report');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('Admin Scope Tools');
@@ -285,14 +286,14 @@ describe('<escurel-inspector-shell>', () => {
     knowledgeBtn!.click();
     await el.updateComplete;
     expect(knowledgeBtn?.getAttribute('aria-pressed')).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(21);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(22);
     expect(el.shadowRoot?.textContent ?? '').to.include('fetch_blob');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('whoami');
     expect(el.shadowRoot?.textContent ?? '').to.not.include('usage_report');
 
     allBtn!.click();
     await el.updateComplete;
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(23);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(24);
     expect(el.shadowRoot?.textContent ?? '').to.include('Admin Scope Tools');
   });
 
@@ -340,7 +341,7 @@ describe('<escurel-inspector-shell>', () => {
     expect(
       el.shadowRoot?.querySelector('[data-tool-profile="personal"]')?.getAttribute('aria-pressed'),
     ).to.equal('true');
-    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(10);
+    expect(el.shadowRoot?.querySelectorAll('tbody tr').length).to.equal(11);
 
     const header = el.shadowRoot?.querySelector('header.shell-header') as HTMLElement;
     const meta = el.shadowRoot?.querySelector('.meta') as HTMLElement;

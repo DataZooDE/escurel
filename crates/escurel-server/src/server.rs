@@ -757,6 +757,9 @@ pub(crate) struct AppState {
     /// Claim leases on inbox events (`claim_event` / `renew_claim`, #818):
     /// gateway-local and in memory, released by `assign_event`.
     pub(crate) event_claims: Arc<crate::event_claims::EventClaims>,
+    /// Bounded, TTL-evicting store of Streamable-HTTP MCP sessions and their
+    /// `resources/subscribe` URI sets.
+    pub(crate) mcp_sessions: Arc<crate::mcp::McpSessionStore>,
 }
 
 /// Build the router(s) + bind + spawn the server tasks. Returns
@@ -914,6 +917,7 @@ pub(crate) async fn build_app_state(
         chat_tx: tokio::sync::broadcast::channel(1024).0,
         assigned_tx: tokio::sync::broadcast::channel(1024).0,
         event_claims,
+        mcp_sessions: Arc::new(crate::mcp::McpSessionStore::new()),
     })
 }
 
@@ -937,7 +941,9 @@ pub async fn serve(
         .route("/openapi.json", get(openapi_json))
         .route(
             "/mcp",
-            post(mcp).layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
+            post(mcp)
+                .get(crate::mcp::mcp_sse)
+                .layer(DefaultBodyLimit::max(config.mcp_max_body_bytes)),
         )
         .route("/ingest", post(crate::mcp::ingest))
         .route(

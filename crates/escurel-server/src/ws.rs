@@ -124,48 +124,12 @@ pub async fn ws_upgrade(
         _ => None,
     };
 
-    // Tenant id is needed for the per-op `Writes` quota debit in
-    // session mode. Falls back to the same `"default"` sentinel
-    // the HTTP `mcp.rs` path uses when no verifier is wired.
-    let tenant_id = auth_ctx
-        .as_ref()
-        .map(|c| c.tenant_id.clone())
-        .unwrap_or_else(|| "default".to_owned());
-
-    // The verified principal, carried into the socket task so the session
-    // attach and event-bus pushes can be ACL-gated (#352, #333). Previously
-    // only `tenant_id` survived the upgrade, and `service` was dropped — which
-    // hid other users' inbox/review/control events from `escurel:runner`
-    // credentials under `ESCUREL_EVENT_ACL=enforce`.
-    let caller = WsCaller {
-        subject: auth_ctx
-            .as_ref()
-            .map(|c| c.subject.clone())
-            .unwrap_or_default(),
-        groups: crate::auth_gate::rbac_groups(&state, auth_ctx.as_ref()),
-        // No verifier (dev / on-host mode) → admin bypass, matching the
-        // HTTP and ingest gates exactly.
-        is_admin: auth_ctx
-            .as_ref()
-            .is_none_or(|c| matches!(c.role, Role::Admin)),
-        service: auth_ctx.as_ref().and_then(|c| c.service),
-        actor: auth_ctx.as_ref().and_then(|c| c.actor.clone()),
-        run_id: auth_ctx
-            .as_ref()
-            .and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
-        root_event_id: auth_ctx
-            .as_ref()
-            .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone())),
-        agent_skill: auth_ctx.as_ref().and_then(|c| c.agent_skill.clone()),
-        same_person: auth_ctx.as_ref().and_then(|c| c.same_person.clone()),
-        unauthenticated: auth_ctx.is_none(),
-        tenant_id,
-    };
+    let caller = WsCaller::from_auth_ctx(&state, auth_ctx.as_ref());
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_guard, caller))
 }
 
-/// The verified principal behind a WebSocket connection.
+/// The verified principal behind a WebSocket or SSE connection.
 pub(crate) struct WsCaller {
     pub tenant_id: String,
     subject: String,
@@ -181,13 +145,40 @@ pub(crate) struct WsCaller {
 }
 
 impl WsCaller {
+    /// Build a [`WsCaller`] from an authenticated request context (or an
+    /// unauthenticated dev/on-host fallback when no verifier is wired).
+    pub(crate) fn from_auth_ctx(
+        state: &AppState,
+        auth_ctx: Option<&escurel_auth::AuthContext>,
+    ) -> Self {
+        let tenant_id = auth_ctx
+            .map(|c| c.tenant_id.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        Self {
+            subject: auth_ctx.map(|c| c.subject.clone()).unwrap_or_default(),
+            groups: crate::auth_gate::rbac_groups(state, auth_ctx),
+            // No verifier (dev / on-host mode) → admin bypass, matching the
+            // HTTP and ingest gates exactly.
+            is_admin: auth_ctx.is_none_or(|c| matches!(c.role, Role::Admin)),
+            service: auth_ctx.and_then(|c| c.service),
+            actor: auth_ctx.and_then(|c| c.actor.clone()),
+            run_id: auth_ctx.and_then(|c| c.run.as_ref().map(|r| r.run_id.clone())),
+            root_event_id: auth_ctx
+                .and_then(|c| c.run.as_ref().and_then(|r| r.root_event_id.clone())),
+            agent_skill: auth_ctx.and_then(|c| c.agent_skill.clone()),
+            same_person: auth_ctx.and_then(|c| c.same_person.clone()),
+            unauthenticated: auth_ctx.is_none(),
+            tenant_id,
+        }
+    }
+
     /// The verified subject behind this connection; empty on a gateway with
     /// no verifier wired (dev / on-host mode).
     pub(crate) fn subject(&self) -> &str {
         &self.subject
     }
 
-    fn acl(&self) -> AclCaller<'_> {
+    pub(crate) fn acl(&self) -> AclCaller<'_> {
         AclCaller {
             subject: &self.subject,
             is_admin: self.is_admin,
@@ -923,7 +914,7 @@ async fn chat_subscribe_allowed(state: &AppState, caller: &WsCaller, group: &str
     allowed
 }
 
-async fn event_push_allowed(
+pub(crate) async fn event_push_allowed(
     state: &AppState,
     caller: &WsCaller,
     event: &escurel_index::EventInfo,

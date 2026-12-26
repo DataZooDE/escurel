@@ -24,6 +24,7 @@ export * from './components/inbox-panel/inbox-panel';
 export * from './components/shared/run-target';
 export * from './components/shared/run-rail';
 export * from './components/shared/trigger-dialog';
+export * from './components/shared/markdown-editor';
 
 import { TauriTransport } from './transport/tauri';
 import type { EscurelKnowledgeExplorer } from './components/knowledge-explorer/knowledge-explorer';

@@ -10,6 +10,8 @@ import type {
   FetchRunTranscriptResponse,
   GetRunToolCallsRequest,
   GetRunToolCallsResponse,
+  IngestUploadRequest,
+  IngestUploadResponse,
   Instance,
   ListEventsRequest,
   ListInboxRequest,
@@ -349,6 +351,10 @@ export class McpAppTransport implements EscurelTransport {
 
   captureEvent(req: CaptureEventRequest): Promise<CaptureEventResponse> {
     return this.callTool<CaptureEventResponse>('capture_event', { ...req });
+  }
+
+  ingestUpload(req: IngestUploadRequest): Promise<IngestUploadResponse> {
+    return this.callTool<IngestUploadResponse>('ingest_upload', { ...req });
   }
 
   assignEvent(eventId: string, instancePageId: string): Promise<AssignEventResponse> {

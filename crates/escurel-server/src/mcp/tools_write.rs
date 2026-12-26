@@ -4209,6 +4209,24 @@ pub(super) struct ListInboxArgs {
     /// work queue.
     #[serde(default)]
     include_system: bool,
+    /// Optional RFC 3339 lower bound (`at_ts >= since`, UTC).
+    #[serde(default)]
+    since: Option<String>,
+    /// Optional `label_skill` equality filter.
+    #[serde(default)]
+    label_skill: Option<String>,
+    /// Optional `source` equality filter.
+    #[serde(default)]
+    source: Option<String>,
+    /// Drain oldest first (`asc: true`) for FIFO triage.
+    #[serde(default)]
+    oldest_first: bool,
+    /// Also return ACL-filtered open drafts (`drafts: [...]`) and `summary`.
+    #[serde(default)]
+    include_drafts: bool,
+    /// Return `summary: { inbox_count, draft_count, total_pending, checked_at }`.
+    #[serde(default)]
+    include_summary: bool,
 }
 
 /// Drop the events `caller` may not see (`Indexer::may_read_event`),
@@ -4222,7 +4240,7 @@ pub(super) struct ListInboxArgs {
 /// `limit` is applied by the query, before this filter, exactly as it is
 /// for `list_instances`: a page may come back short, and a caller that
 /// needs N rows pages until it has them.
-async fn acl_filter_events(
+pub(super) async fn acl_filter_events(
     indexer: &Indexer,
     caller: &AclCaller<'_>,
     mode: crate::server::EventAclMode,
@@ -4264,8 +4282,16 @@ pub(super) async fn tool_list_inbox(
     args: Value,
 ) -> Result<Value, JsonRpcError> {
     let a: ListInboxArgs = parse_args(args, "list_inbox")?;
+    let since_ts = match a.since.as_deref() {
+        Some(raw) => Some(
+            escurel_index::parse_rfc3339_utc(raw, "since")
+                .map_err(JsonRpcError::invalid_params)?,
+        ),
+        None => None,
+    };
+    let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let page = indexer
-        .list_inbox_page(
+        .list_inbox_filtered_page(
             a.limit
                 .unwrap_or(escurel_index::EVENTS_MAX_LIMIT)
                 .min(if a.include_diagnostics {
@@ -4275,6 +4301,10 @@ pub(super) async fn tool_list_inbox(
                 }),
             a.cursor.as_deref(),
             a.include_system,
+            since_ts,
+            a.label_skill.as_deref(),
+            a.source.as_deref(),
+            a.oldest_first,
         )
         .await
         .map_err(|e| cursor_aware_error("list_inbox", e))?;
@@ -4284,9 +4314,34 @@ pub(super) async fn tool_list_inbox(
     } else {
         None
     };
+    let inbox_count = events.len();
     let mut result = events_page_json(events, page.next_cursor, page.resume_cursor);
+    result["checked_at"] = json!(checked_at);
     if let Some(diagnostics) = diagnostics {
         result["diagnostics"] = diagnostics;
+    }
+    if a.include_drafts || a.include_summary {
+        let drafts = super::tools_drafts::collect_pending_drafts_for_caller(
+            indexer,
+            &caller,
+            a.since.as_deref(),
+        )
+        .await?;
+        let draft_count = drafts.len();
+        if a.include_drafts {
+            result["drafts"] = Value::Array(
+                drafts
+                    .iter()
+                    .map(super::tools_drafts::draft_to_json)
+                    .collect(),
+            );
+        }
+        result["summary"] = json!({
+            "inbox_count": inbox_count,
+            "draft_count": draft_count,
+            "total_pending": inbox_count + draft_count,
+            "checked_at": checked_at,
+        });
     }
     Ok(result)
 }

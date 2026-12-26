@@ -953,6 +953,8 @@ export class EscurelPageAsUi extends LitElement {
               <escurel-source-preview
                 .preview=${m.preview}
                 .resource=${m.resource}
+                .contentType=${m.preview.kind === 'document' ? m.preview.contentType : undefined}
+                .title=${m.preview.kind === 'document' ? (m.preview.title ?? m.title) : ''}
                 @open-original=${() => this.send({ type: 'open-original' })}
               ></escurel-source-preview>
             </section>`

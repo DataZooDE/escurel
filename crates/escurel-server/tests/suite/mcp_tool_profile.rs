@@ -18,32 +18,27 @@ use serde_json::{Value, json};
 const TENANT: &str = "personal-kb";
 
 const PERSONAL_TOOLS: &[&str] = &[
+    "assign_event",
+    "capture_event",
     "delete_page",
+    "diff_draft",
+    "discard_draft",
+    "dismiss_event",
     "expand",
     "ingest_upload",
+    "list_drafts",
+    "list_inbox",
     "list_instances",
     "list_skills",
     "neighbours",
+    "promote_draft",
     "provenance_ancestry",
     "resolve",
     "search",
     "update_page",
 ];
 
-const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
-    "assign_event",
-    "capture_event",
-    "diff_draft",
-    "discard_draft",
-    "dismiss_event",
-    "fetch_blob",
-    "list_drafts",
-    "list_events",
-    "list_inbox",
-    "promote_draft",
-    "query_instance",
-    "validate",
-];
+const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &["fetch_blob", "list_events", "query_instance", "validate"];
 
 macro_rules! kb_skill_md {
     ($f:literal) => {
@@ -143,7 +138,7 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
         "full surface baseline should be >30 KB, got {full_bytes}"
     );
 
-    // Query param: ?profile=personal -> <= 10 core tools, < 8 KB serialized JSON.
+    // Query param: ?profile=personal -> 18 core tools, < 16 KB serialized JSON.
     let q_url = format!("{}?profile=personal", p.mcp_url());
     let personal_q = tools_list(&q_url, None, None).await;
     let mut got_q = tool_names(&personal_q);
@@ -151,12 +146,12 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
     let mut expected: Vec<String> = PERSONAL_TOOLS.iter().map(|s| (*s).to_owned()).collect();
     expected.sort();
     assert_eq!(got_q, expected, "query ?profile=personal tool set");
-    assert!(got_q.len() <= 10);
+    assert_eq!(got_q.len(), 18);
 
     let q_bytes = serde_json::to_vec(&personal_q).unwrap().len();
     assert!(
-        q_bytes < 8 * 1024,
-        "profile=personal tools/list JSON must be < 8192 bytes, got {q_bytes} bytes"
+        q_bytes < 16 * 1024,
+        "profile=personal tools/list JSON must be < 16384 bytes, got {q_bytes} bytes"
     );
 
     // Header: X-Escurel-Profile: personal -> identical compact surface.
@@ -166,12 +161,12 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
     assert_eq!(got_h, expected, "X-Escurel-Profile: personal tool set");
     let h_bytes = serde_json::to_vec(&personal_h).unwrap().len();
     assert!(
-        h_bytes < 8 * 1024,
-        "X-Escurel-Profile: personal tools/list JSON must be < 8192 bytes, got {h_bytes} bytes"
+        h_bytes < 16 * 1024,
+        "X-Escurel-Profile: personal tools/list JSON must be < 16384 bytes, got {h_bytes} bytes"
     );
 
     // Each personal tool keeps valid MCP metadata + inputSchema, AND retains
-    // call-critical parameter descriptions while staying strictly < 8192 bytes.
+    // call-critical parameter descriptions while staying strictly < 16384 bytes.
     let mut by_name: HashMap<String, Value> = HashMap::new();
     for t in personal_q["result"]["tools"].as_array().unwrap() {
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -195,9 +190,20 @@ async fn personal_profile_exposes_ten_core_tools_under_8kb_via_query_and_header(
         ("list_instances", "skill_id"),
         ("expand", "page_id"),
         ("expand", "full"),
-        ("ingest_upload", "content_type"),
+        ("ingest_upload", "content"),
         ("ingest_upload", "bytes_b64"),
+        ("ingest_upload", "source_uri"),
+        ("ingest_upload", "filename"),
+        ("ingest_upload", "content_type"),
+        ("ingest_upload", "park_in_inbox"),
         ("ingest_upload", "event_id"),
+        ("capture_event", "label_skill"),
+        ("list_inbox", "since"),
+        ("list_inbox", "oldest_first"),
+        ("list_drafts", "since"),
+        ("diff_draft", "draft_id"),
+        ("promote_draft", "draft_id"),
+        ("discard_draft", "draft_id"),
         ("resolve", "wikilink"),
         ("neighbours", "page_id"),
         ("neighbours", "direction"),
@@ -259,7 +265,7 @@ async fn knowledge_and_agent_profiles_and_invalid_profile_handling() {
     })
     .await;
 
-    // Knowledge profile: 22 tools (10 personal + 12 knowledge).
+    // Knowledge profile: 22 tools (18 personal + 4 knowledge).
     let k_resp = tools_list(&format!("{}?profile=knowledge", p.mcp_url()), None, None).await;
     let mut got_k = tool_names(&k_resp);
     got_k.sort();
@@ -352,7 +358,7 @@ async fn tools_call_enforces_profile_and_agent_cannot_escalate_via_profile_full(
         Some(("X-Escurel-Profile", "knowledge")),
     )
     .await;
-    assert_eq!(tool_names(&combined).len(), 10);
+    assert_eq!(tool_names(&combined).len(), 18);
     let refused = tools_call(
         &personal_url,
         Some(&admin),
@@ -436,8 +442,8 @@ async fn server_configured_personal_profile_cannot_be_widened_per_request() {
         Some(("X-Escurel-Profile", "full")),
     )
     .await;
-    assert_eq!(tool_names(&list).len(), 10);
-    assert!(serde_json::to_vec(&list).unwrap().len() < 8 * 1024);
+    assert_eq!(tool_names(&list).len(), 18);
+    assert!(serde_json::to_vec(&list).unwrap().len() < 16 * 1024);
 
     let refused = tools_call(
         &format!("{}?profile=full", p.mcp_url()),
@@ -936,7 +942,7 @@ async fn out_of_profile_call_does_not_burn_tenant_quota() {
         ),
         ("list_events", json!({})),
         ("run_stored_query", json!({ "query_id": "missing" })),
-        ("capture_event", json!({ "kind": "note", "payload": {} })),
+        ("fetch_blob", json!({ "blob_id": "missing" })),
     ] {
         let resp = tools_call(&personal_url, Some(&agent), None, tool, args).await;
         assert_eq!(
@@ -1025,7 +1031,7 @@ async fn profile_aliases_whitespace_mixed_case_and_baselines_non_widening() {
         None,
     )
     .await;
-    assert_eq!(tool_names(&mixed).len(), 10);
+    assert_eq!(tool_names(&mixed).len(), 18);
     let header_ws = tools_list(
         &p.mcp_url(),
         Some(&admin),
@@ -1475,15 +1481,15 @@ async fn local_mode_excludes_cloud_tools_on_list_and_call_while_server_mode_keep
         );
     }
 
-    // 4. ?profile=personal in local mode remains 10 tools, strictly < 8,192 bytes.
+    // 4. ?profile=personal in local mode remains 18 tools, strictly < 16,384 bytes.
     let personal_url = format!("{local_url}?profile=personal");
     let personal_list = tools_list(&personal_url, Some(&token), None).await;
     let personal_names = tool_names(&personal_list);
-    assert_eq!(personal_names.len(), 10);
+    assert_eq!(personal_names.len(), 18);
     let personal_bytes = serde_json::to_vec(&personal_list).unwrap().len();
     assert!(
-        personal_bytes < 8 * 1024,
-        "local mode ?profile=personal must stay < 8192 bytes, got {personal_bytes}"
+        personal_bytes < 16 * 1024,
+        "local mode ?profile=personal must stay < 16384 bytes, got {personal_bytes}"
     );
 
     // Clean shutdown.

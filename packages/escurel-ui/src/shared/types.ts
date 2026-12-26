@@ -447,6 +447,9 @@ export interface EventsPage {
   has_more?: boolean;
   /** `list_events {event_id}` only: the event's live claim lease; absent when nobody holds one. */
   claim?: EventClaim;
+  checked_at?: string;
+  drafts?: Draft[];
+  summary?: { inbox_count: number; draft_count: number; total_pending: number; checked_at: string };
 }
 
 export interface ListInboxRequest {
@@ -454,6 +457,35 @@ export interface ListInboxRequest {
   limit?: number;
   cursor?: string;
   include_system?: boolean;
+  since?: string;
+  label_skill?: string;
+  source?: string;
+  oldest_first?: boolean;
+  include_drafts?: boolean;
+  include_summary?: boolean;
+}
+
+export interface IngestUploadRequest {
+  content?: string;
+  bytes_b64?: string;
+  source_uri?: string;
+  filename?: string;
+  content_type?: string;
+  title?: string;
+  skill?: string;
+  park_in_inbox?: boolean;
+  event_id?: string;
+}
+
+export interface IngestUploadResponse {
+  ok?: boolean;
+  status?: string;
+  event_id?: string;
+  blob_id?: string;
+  page_id?: string;
+  content_type?: string;
+  title?: string;
+  [key: string]: unknown;
 }
 
 export interface CaptureEventRequest {

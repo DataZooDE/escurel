@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ToolProfile {
-    /// Core personal / small-team KB tools (10 tools, compact descriptions, < 8 KB).
+    /// Core personal / small-team KB tools (18 tools: KB + inbox triage + draft review, compact descriptions, < 16 KB).
     Personal,
-    /// Knowledge workspace tools (15 tools: Personal + blob/validate/events/query).
+    /// Knowledge workspace tools (22 tools: Personal + blob/validate/events/query).
     Knowledge,
     /// Full agent-callable surface (all `scope: "agent"` tools).
     Agent,

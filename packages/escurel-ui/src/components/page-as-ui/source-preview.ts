@@ -1,6 +1,7 @@
-import { LitElement, css, html, nothing } from 'lit';
+import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
+import { isMarkdownDocument, stitchDocumentChunks } from '../../shared/chunkStitch';
 import type { PreviewModel } from '../../shared/preview';
-import { lockIcon } from '../shared/icons';
+import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
 import { theme } from '../../theme/theme.css';
 
 const isNumeric = (v: string): boolean => /^-?\d+([.,]\d+)?$/.test(v);
@@ -12,9 +13,16 @@ const isHttp = (s: string | undefined): s is string => !!s && /^https?:\/\/\S+$/
  * alert, not an empty table. The `open-original` event asks the host for a document's original file.
  */
 export class EscurelSourcePreview extends LitElement {
-  static properties = { preview: { attribute: false }, resource: {} };
+  static properties = {
+    preview: { attribute: false },
+    resource: {},
+    contentType: { attribute: false },
+    title: { attribute: false },
+    docView: { state: true },
+  };
   static styles = [
     theme,
+    markdownStyles,
     css`
       :host {
         display: block;
@@ -92,6 +100,39 @@ export class EscurelSourcePreview extends LitElement {
         white-space: pre-wrap;
         overflow-wrap: anywhere;
       }
+      .doc-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        margin-bottom: 8px;
+      }
+      .doc-toggle {
+        display: inline-flex;
+        border: 1px solid var(--escurel-border);
+        border-radius: 4px;
+        overflow: hidden;
+      }
+      .doc-toggle button {
+        border: 0;
+        border-radius: 0;
+        padding: 2px 10px;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        background: transparent;
+      }
+      .doc-toggle button + button {
+        border-left: 1px solid var(--escurel-border);
+      }
+      .doc-toggle button[aria-pressed='true'] {
+        background: var(--vscode-button-secondaryBackground, var(--vscode-editorWidget-background, #F1F5F9));
+        color: var(--vscode-foreground, #0F172A);
+        font-weight: 600;
+      }
+      .doc-rendered {
+        border: 1px solid var(--escurel-border);
+        border-radius: 4px;
+        padding: 12px 14px;
+      }
       .chunk {
         border-left: 2px solid var(--escurel-border);
         padding: 2px 10px;
@@ -112,6 +153,16 @@ export class EscurelSourcePreview extends LitElement {
 
   preview?: PreviewModel;
   resource?: string;
+  contentType?: string;
+  override title = '';
+  private docView: 'rendered' | 'chunks' = 'rendered';
+
+  override updated(changed: PropertyValues): void {
+    super.updated(changed);
+    if (changed.has('preview')) {
+      this.docView = 'rendered';
+    }
+  }
 
   private openOriginal(): void {
     this.dispatchEvent(new CustomEvent('open-original', { bubbles: true, composed: true }));
@@ -168,13 +219,41 @@ export class EscurelSourcePreview extends LitElement {
                   <dd>${f.value}</dd>`,
             )}
           </dl>`;
-      case 'document':
+      case 'document': {
+        const isMd = isMarkdownDocument({
+          contentType: this.contentType || p.contentType,
+          title: this.title || p.title,
+          resource: this.resource,
+        });
         return html`${this.head('')}
-          ${p.chunks.map((c) => html`<div class="chunk" data-anchor=${c.anchor}>${c.text}</div>`)}
+          ${isMd
+            ? html`<div class="doc-toolbar">
+                <span class="doc-toggle" role="group" aria-label="Document view">
+                  <button
+                    type="button"
+                    aria-pressed=${this.docView === 'rendered' ? 'true' : 'false'}
+                    @click=${() => (this.docView = 'rendered')}
+                  >
+                    Rendered
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed=${this.docView === 'chunks' ? 'true' : 'false'}
+                    @click=${() => (this.docView = 'chunks')}
+                  >
+                    Chunks (${p.chunks.length})
+                  </button>
+                </span>
+              </div>`
+            : nothing}
+          ${isMd && this.docView === 'rendered'
+            ? html`<div class="md doc-rendered">${renderMarkdown(stitchDocumentChunks(p.chunks))}</div>`
+            : p.chunks.map((c) => html`<div class="chunk" data-anchor=${c.anchor}>${c.text}</div>`)}
           <p class="note">
             Showing ${p.chunks.length} of ${p.total} chunks.
             <button class="open-original" @click=${this.openOriginal}>Open original</button>
           </p>`;
+      }
       case 'issue':
         return html`${this.head(p.source)}
           <div role="alert" title=${p.code}>The source could not be read: ${p.message}</div>`;

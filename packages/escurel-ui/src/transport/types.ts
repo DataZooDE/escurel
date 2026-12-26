@@ -10,6 +10,8 @@ import type {
   FetchRunTranscriptResponse,
   GetRunToolCallsRequest,
   GetRunToolCallsResponse,
+  IngestUploadRequest,
+  IngestUploadResponse,
   Instance,
   ListEventsRequest,
   ListInboxRequest,
@@ -491,6 +493,7 @@ export interface EscurelTransport {
   listEvents?(req: ListEventsRequest): Promise<EventsPage>;
   listInbox?(req?: ListInboxRequest): Promise<EventsPage>;
   captureEvent?(req: CaptureEventRequest): Promise<CaptureEventResponse>;
+  ingestUpload?(req: IngestUploadRequest): Promise<IngestUploadResponse>;
   assignEvent?(eventId: string, instancePageId: string): Promise<AssignEventResponse>;
   dismissEvent?(eventId: string): Promise<DismissEventResponse>;
   sendRunControl?(

@@ -19,32 +19,32 @@ const EXPECTED_PERSONAL = [
   'delete_page',
   'ingest_upload',
   'provenance_ancestry',
-];
-
-const EXPECTED_KNOWLEDGE_EXTRA = [
-  'fetch_blob',
-  'validate',
   'capture_event',
-  'list_events',
   'list_inbox',
   'assign_event',
   'dismiss_event',
-  'query_instance',
   'list_drafts',
   'diff_draft',
   'promote_draft',
   'discard_draft',
 ];
 
+const EXPECTED_KNOWLEDGE_EXTRA = [
+  'fetch_blob',
+  'validate',
+  'list_events',
+  'query_instance',
+];
+
 describe('canonical MCP tool profiles', () => {
-  it('exports the exact 10 personal and 21 knowledge tool names', () => {
+  it('exports the exact 18 personal and 22 knowledge tool names', () => {
     expect([...PERSONAL_PROFILE_TOOL_NAMES]).toEqual(EXPECTED_PERSONAL);
     expect([...KNOWLEDGE_EXTRA_TOOL_NAMES]).toEqual(EXPECTED_KNOWLEDGE_EXTRA);
     expect([...KNOWLEDGE_PROFILE_TOOL_NAMES]).toEqual([
       ...EXPECTED_PERSONAL,
       ...EXPECTED_KNOWLEDGE_EXTRA,
     ]);
-    expect(new Set(PERSONAL_PROFILE_TOOL_NAMES).size).toBe(10);
+    expect(new Set(PERSONAL_PROFILE_TOOL_NAMES).size).toBe(18);
     expect(new Set(KNOWLEDGE_PROFILE_TOOL_NAMES).size).toBe(22);
   });
 
