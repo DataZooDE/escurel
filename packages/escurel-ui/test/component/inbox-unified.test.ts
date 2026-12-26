@@ -366,4 +366,118 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
     expect(el.shadowRoot!.querySelector('[data-tab="inbox"]')?.textContent?.trim()).to.equal('Inbox (2)');
     expect(el.shadowRoot!.querySelector('button[data-inbox-filter="all"]')?.textContent).to.include('2 open');
   });
+
+  it('keeps narrow mobile Inbox panes bounded, independently scrollable, and non-overlapping', async () => {
+    const events = Array.from({ length: 8 }, (_, idx) =>
+      makeEvent(`e-${idx + 1}`, `Capture item ${idx + 1}`, undefined, `2026-12-26T10:0${idx}:00Z`),
+    );
+    const transport = createUnifiedTransport({ drafts: [], events });
+
+    const wrapper = await fixture<HTMLDivElement>(html`
+      <div style="width: 390px; height: 640px; display: flex; flex-direction: column;">
+        <escurel-inbox-panel style="width: 100%; height: 100%;"></escurel-inbox-panel>
+      </div>
+    `);
+    const el = wrapper.querySelector<EscurelInboxPanel>('escurel-inbox-panel')!;
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    const sheetText = (el.constructor as typeof HTMLElement & { styles: unknown[] }).styles
+      .map((s) => String((s as { cssText?: string }).cssText ?? s))
+      .join('\n');
+    const containerIdx = sheetText.indexOf('@container (max-width: 780px)');
+    expect(containerIdx).to.be.greaterThan(-1);
+    const narrowBlock = sheetText.slice(containerIdx, containerIdx + 700);
+    expect(narrowBlock).to.include('overflow: hidden');
+    expect(narrowBlock).to.include('overflow-y: auto');
+    expect(narrowBlock).to.include('overflow-x: hidden');
+    expect(narrowBlock).to.include('border-bottom: 1px solid var(--escurel-border)');
+    expect(narrowBlock).to.include('background: var(--escurel-surface, var(--vscode-editor-background, #fff))');
+
+    const root = el.shadowRoot!;
+    const queuePane = root.querySelector<HTMLElement>('.queue-pane')!;
+    const detailPane = root.querySelector<HTMLElement>('.detail-pane')!;
+    const queueStyle = getComputedStyle(queuePane);
+    const detailStyle = getComputedStyle(detailPane);
+    expect(queueStyle.overflowY).to.equal('auto');
+    expect(queueStyle.overflowX).to.equal('hidden');
+    expect(detailStyle.overflowY).to.equal('auto');
+    expect(detailStyle.backgroundColor).to.not.equal('rgba(0, 0, 0, 0)');
+    expect(queuePane.getBoundingClientRect().bottom).to.be.at.most(
+      detailPane.getBoundingClientRect().top + 1,
+    );
+  });
+
+  it('shows conversation message count/peers and "Dismiss N events" confirm for grouped captures', async () => {
+    const e1 = makeEvent('e-1', 'Kickoff question', 'conv-grp', '2026-12-26T10:01:00Z');
+    const e2 = makeEvent('e-2', 'Follow-up details', 'conv-grp', '2026-12-26T10:05:00Z');
+    const e3 = makeEvent('e-3', 'Final confirmation', 'conv-grp', '2026-12-26T10:09:00Z');
+    const transport = createUnifiedTransport({ drafts: [], events: [e1, e2, e3] });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const convPanel = root.querySelector('[data-conversation-group]');
+    expect(convPanel).to.exist;
+    expect(convPanel!.textContent).to.include('3 messages in conversation');
+    expect(convPanel!.textContent).to.include('Kickoff question');
+    expect(convPanel!.textContent).to.include('Follow-up details');
+    expect(convPanel!.textContent).to.include('Final confirmation');
+
+    root.querySelector<HTMLButtonElement>('button[data-action="dismiss-event"]')!.click();
+    await el.updateComplete;
+
+    const confirmBtn = root.querySelector<HTMLButtonElement>('button.confirm-yes');
+    expect(confirmBtn?.textContent?.trim()).to.equal('Dismiss 3 events');
+    expect(root.textContent).to.include('3 events');
+  });
+
+  it('syncs detail pane selection when switching All, Approvals, and Captures filter pills', async () => {
+    const d1 = makeDraft('d-sync-1', 'Pending approval draft');
+    const e1 = makeEvent('e-sync-1', 'Incoming capture event');
+    const transport = createUnifiedTransport({ drafts: [d1], events: [e1] });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    // Initially on All, capture e-sync-1 is selected
+    expect(root.querySelector('[data-detail-event-id="e-sync-1"]')).to.exist;
+
+    // Switch All -> Approvals: stale capture must close and draft d-sync-1 opens
+    root.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]')!.click();
+    await wait();
+    await el.updateComplete;
+    expect(root.querySelector('[data-detail-event-id]')).to.not.exist;
+    expect(root.querySelector('escurel-draft-review')).to.exist;
+
+    // Switch Approvals -> Captures: draft closes and capture e-sync-1 opens
+    root.querySelector<HTMLButtonElement>('button[data-inbox-filter="captures"]')!.click();
+    await wait();
+    await el.updateComplete;
+    expect(root.querySelector('escurel-draft-review')).to.not.exist;
+    expect(root.querySelector('[data-detail-event-id="e-sync-1"]')).to.exist;
+
+    // With 0 approvals, switching to Approvals clears stale capture and shows empty state
+    const emptyApprovalsTransport = createUnifiedTransport({ drafts: [], events: [e1] });
+    el.transport = emptyApprovalsTransport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+    expect(root.querySelector('[data-detail-event-id="e-sync-1"]')).to.exist;
+    root.querySelector<HTMLButtonElement>('button[data-inbox-filter="approvals"]')!.click();
+    await el.updateComplete;
+    expect(root.querySelector('[data-detail-event-id]')).to.not.exist;
+    expect(root.querySelector('escurel-draft-review')).to.not.exist;
+    expect(root.querySelector('.detail-pane')?.textContent).to.include('No pending approvals');
+  });
 });

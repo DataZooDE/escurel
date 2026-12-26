@@ -132,4 +132,80 @@ describe('knowledge-explorer UX polish for data feeds and human labels', () => {
     await el.updateComplete;
     expect(listedSkills).to.include('po_history');
   });
+
+  it('deduplicates bidirectional neighbours into a single CONNECTIONS row with ↔', async () => {
+    const skills: Skill[] = [makeSkill({ id: 'note', title: 'Notes' })];
+    const transport = {
+      listTools: async () => ['list_skills', 'list_instances', 'expand', 'neighbours', 'search'],
+      listSkills: async () => skills,
+      listInstances: async () => ({
+        instances: [
+          {
+            page_id: 'markdown/instances/note/alpha.md',
+            skill: 'note',
+            frontmatter: { title: 'Alpha Note' },
+            at: null,
+          },
+        ],
+        next_cursor: null,
+      }),
+      expand: async (pageId: string) => ({
+        page: { page_id: pageId, slug: 'alpha', skill: 'note', page_kind: 'instance' },
+        frontmatter: { title: 'Alpha Note' },
+        body: 'Body text linking [[beta]]',
+        blocks: [],
+        wikilinks_out: [],
+      }),
+      neighbours: async (pageId: string) => ({
+        page_id: pageId,
+        inbound: [
+          { page_id: 'markdown/instances/note/beta.md', direction: 'inbound', title: 'Beta Note' },
+          { page_id: 'markdown/instances/note/gamma.md', direction: 'inbound', title: 'Gamma Note' },
+        ],
+        outbound: [
+          { page_id: 'markdown/instances/note/beta.md', direction: 'outbound', title: 'Beta Note' },
+          { page_id: 'markdown/instances/note/delta.md', direction: 'outbound', title: 'Delta Note' },
+        ],
+      }),
+      listDrafts: async () => [],
+      search: async () => ({ hits: [] }),
+    } as unknown as EscurelTransport;
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await el.bootstrap();
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const noteRow = [...root.querySelectorAll('.skill-row')].find((b) =>
+      b.textContent?.includes('Notes'),
+    ) as HTMLButtonElement;
+    noteRow.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
+
+    const alphaRow = [...root.querySelectorAll('.instance-row')].find((b) =>
+      b.textContent?.includes('Alpha Note'),
+    ) as HTMLButtonElement;
+    alphaRow.click();
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    const section = root.querySelector('[data-connections-section]')!;
+    expect(section).to.exist;
+    // 3 unique peers: beta (↔), gamma (←), delta (→)
+    expect(section.querySelector('.section-heading .count-badge')?.textContent?.trim()).to.equal('3');
+    expect(section.querySelector('.connection-group-head .count-badge')?.textContent?.trim()).to.equal('3');
+
+    const betaLinks = section.querySelectorAll('[data-connection-page="markdown/instances/note/beta.md"]');
+    expect(betaLinks).to.have.length(1);
+    expect(betaLinks[0]!.querySelector('.connection-dir')?.textContent?.trim()).to.equal('↔');
+
+    const gammaLink = section.querySelector('[data-connection-page="markdown/instances/note/gamma.md"]')!;
+    expect(gammaLink.querySelector('.connection-dir')?.textContent?.trim()).to.equal('←');
+
+    const deltaLink = section.querySelector('[data-connection-page="markdown/instances/note/delta.md"]')!;
+    expect(deltaLink.querySelector('.connection-dir')?.textContent?.trim()).to.equal('→');
+  });
 });

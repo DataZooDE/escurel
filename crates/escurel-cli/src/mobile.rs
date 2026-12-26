@@ -623,6 +623,7 @@ mod qr {
     ];
 
     pub(crate) struct QrCode {
+        #[cfg(test)]
         version: usize,
         size: usize,
         modules: Vec<bool>,
@@ -661,16 +662,19 @@ mod qr {
             }
             let _ = best_mask;
             Ok(Self {
+                #[cfg(test)]
                 version: spec.version,
                 size,
                 modules: best_matrix,
             })
         }
 
+        #[cfg(test)]
         pub(crate) fn version(&self) -> usize {
             self.version
         }
 
+        #[cfg(test)]
         pub(crate) fn size(&self) -> usize {
             self.size
         }

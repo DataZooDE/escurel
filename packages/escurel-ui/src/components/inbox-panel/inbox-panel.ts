@@ -508,6 +508,7 @@ export class EscurelInboxPanel extends LitElement {
       .triage-split {
         flex: 1;
         min-height: 0;
+        overflow: hidden;
         display: grid;
         grid-template-columns: 300px minmax(0, 1fr);
       }
@@ -1272,12 +1273,20 @@ export class EscurelInboxPanel extends LitElement {
         .triage-split {
           grid-template-columns: 1fr;
           grid-template-rows: minmax(150px, 34%) minmax(0, 1fr);
+          overflow: hidden;
+          min-height: 0;
         }
         .queue-pane {
           border-right: 0;
           border-bottom: 1px solid var(--escurel-border);
+          min-height: 0;
+          overflow-y: auto;
+          overflow-x: hidden;
         }
         .detail-pane {
+          min-height: 0;
+          overflow-y: auto;
+          background: var(--escurel-surface, var(--vscode-editor-background, #fff));
           padding: 14px 14px 20px;
         }
         .match-row {
@@ -1359,6 +1368,56 @@ export class EscurelInboxPanel extends LitElement {
         font-variant-numeric: tabular-nums;
         background: color-mix(in srgb, #0b6b63 14%, transparent);
         color: #084c46;
+        flex: none;
+      }
+
+      .conversation-group-panel {
+        border: 1px solid var(--escurel-border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        background: var(--vscode-sideBar-background, #f8fafc);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .conversation-group-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.82em;
+        font-weight: 600;
+        color: var(--vscode-foreground, #0f172a);
+      }
+
+      .conversation-peer-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .conversation-peer-item {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 0.84em;
+        color: var(--escurel-muted);
+      }
+
+      .conversation-peer-title {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+
+      .conversation-peer-time {
+        font-size: 0.88em;
+        white-space: nowrap;
         flex: none;
       }
 
@@ -1799,7 +1858,79 @@ export class EscurelInboxPanel extends LitElement {
   private selectDraft(draftId: string): void {
     this.selectedDraftId = draftId;
     this.selectedEventId = undefined;
+    this.confirmDismissId = undefined;
     void this.ensureDraftDiff(draftId);
+  }
+
+  private setInboxFilter(next: InboxFilter): void {
+    this.inboxFilter = next;
+    this.confirmDismissId = undefined;
+    const drafts = this.visibleDrafts;
+    const groups = this.filteredGroups;
+    if (next === 'approvals') {
+      this.selectedEventId = undefined;
+      if (this.selectedDraftId && drafts.some((d) => d.draft_id === this.selectedDraftId)) {
+        return;
+      }
+      if (drafts[0]) {
+        this.selectDraft(drafts[0].draft_id);
+      } else {
+        this.selectedDraftId = undefined;
+      }
+      return;
+    }
+    if (next === 'captures') {
+      this.selectedDraftId = undefined;
+      if (
+        this.selectedEventId &&
+        groups.some((g) => g.eventIds.includes(this.selectedEventId!))
+      ) {
+        return;
+      }
+      const firstEv = groups[0]?.events[0];
+      if (firstEv) {
+        this.selectEvent(firstEv.event_id);
+      } else {
+        this.selectedEventId = undefined;
+      }
+      return;
+    }
+    if (this.selectedDraftId && drafts.some((d) => d.draft_id === this.selectedDraftId)) {
+      return;
+    }
+    if (this.selectedEventId && groups.some((g) => g.eventIds.includes(this.selectedEventId!))) {
+      this.selectedDraftId = undefined;
+      return;
+    }
+    const firstEv = groups[0]?.events[0];
+    if (firstEv) {
+      this.selectEvent(firstEv.event_id);
+    } else if (drafts[0]) {
+      this.selectDraft(drafts[0].draft_id);
+    } else {
+      this.selectedDraftId = undefined;
+      this.selectedEventId = undefined;
+    }
+  }
+
+  private setQueueFilter(next: QueueFilter): void {
+    this.queueFilter = next;
+    this.confirmDismissId = undefined;
+    const groups = this.filteredGroups;
+    if (
+      this.selectedEventId &&
+      groups.some((g) => g.eventIds.includes(this.selectedEventId!))
+    ) {
+      return;
+    }
+    if (!this.selectedDraftId) {
+      const firstEv = groups[0]?.events[0];
+      if (firstEv) {
+        this.selectEvent(firstEv.event_id);
+      } else {
+        this.selectedEventId = undefined;
+      }
+    }
   }
 
   private async decideDraftDirect(
@@ -3431,7 +3562,7 @@ export class EscurelInboxPanel extends LitElement {
     `;
   }
 
-  private renderDetailPane(ev: EscurelEvent) {
+  private renderDetailPane(ev: EscurelEvent, group?: InboxGroup) {
     const diag = this.diagnostics?.events?.[ev.event_id];
     const candidates = this.candidatesByEvent[ev.event_id];
     const loadingCandidates = Boolean(this.candidatesLoadingByEvent[ev.event_id]);
@@ -3443,6 +3574,9 @@ export class EscurelInboxPanel extends LitElement {
     const ingestDoc = this.ingestDocByEvent[ev.event_id];
     const topCandidate = candidates?.[0];
     const otherCandidates = candidates?.slice(1) ?? [];
+    const eventGroup = group ?? this.groupedCaptures.find((g) => g.eventIds.includes(ev.event_id));
+    const groupCount = eventGroup?.count ?? 1;
+    const isGrouped = Boolean(eventGroup && groupCount > 1);
 
     return html`
       <div class="detail-inner" data-detail-event-id=${ev.event_id}>
@@ -3472,11 +3606,17 @@ export class EscurelInboxPanel extends LitElement {
           </div>
           ${this.confirmDismissId === ev.event_id
             ? confirmRow(
-                {
-                  message: `Dismiss "${ev.title || ev.event_id}" from Inbox?`,
-                  button: 'Dismiss',
-                  detail: 'Removes this item from your Inbox without assigning it to a record.',
-                },
+                isGrouped
+                  ? {
+                      message: `Dismiss all ${groupCount} events in "${ev.title || ev.event_id}" from Inbox?`,
+                      button: `Dismiss ${groupCount} events`,
+                      detail: `Removes all ${groupCount} messages in this conversation from your Inbox without assigning them to a record.`,
+                    }
+                  : {
+                      message: `Dismiss "${ev.title || ev.event_id}" from Inbox?`,
+                      button: 'Dismiss',
+                      detail: 'Removes this item from your Inbox without assigning it to a record.',
+                    },
                 () => void this.dismissInboxEvent(ev),
                 () => {
                   this.confirmDismissId = undefined;
@@ -3493,6 +3633,32 @@ export class EscurelInboxPanel extends LitElement {
             ${ev.at ? html`<span title=${formatDateTime(ev.at)}>· ${formatShortDate(ev.at)}</span>` : nothing}
           </div>
         </div>
+
+        ${isGrouped && eventGroup
+          ? html`
+              <div class="conversation-group-panel" data-conversation-group=${groupCount}>
+                <div class="conversation-group-head">
+                  <span class="group-count-badge">${groupCount} messages in conversation</span>
+                </div>
+                <ul class="conversation-peer-list">
+                  ${eventGroup.events.map(
+                    (peer) => html`
+                      <li class="conversation-peer-item">
+                        <span class="conversation-peer-title" title=${peer.title || peer.event_id}>
+                          ${peer.title || peer.event_id}
+                        </span>
+                        ${peer.at
+                          ? html`<span class="conversation-peer-time" title=${formatDateTime(peer.at)}>
+                              ${formatShortDate(peer.at)}
+                            </span>`
+                          : nothing}
+                      </li>
+                    `,
+                  )}
+                </ul>
+              </div>
+            `
+          : nothing}
 
         ${excerpt || (ingestDoc && topCandidate?.pageId !== ingestDoc.pageId)
           ? html`
@@ -3952,9 +4118,7 @@ export class EscurelInboxPanel extends LitElement {
                 class="filter-chip"
                 data-inbox-filter="all"
                 aria-pressed=${this.inboxFilter === 'all' ? 'true' : 'false'}
-                @click=${() => {
-                  this.inboxFilter = 'all';
-                }}
+                @click=${() => this.setInboxFilter('all')}
               >
                 ${allPillLabel}
               </button>
@@ -3963,10 +4127,7 @@ export class EscurelInboxPanel extends LitElement {
                 class="filter-chip"
                 data-inbox-filter="approvals"
                 aria-pressed=${this.inboxFilter === 'approvals' ? 'true' : 'false'}
-                @click=${() => {
-                  this.inboxFilter = 'approvals';
-                  if (drafts[0]) this.selectDraft(drafts[0].draft_id);
-                }}
+                @click=${() => this.setInboxFilter('approvals')}
               >
                 Approvals (${drafts.length})
               </button>
@@ -3975,10 +4136,7 @@ export class EscurelInboxPanel extends LitElement {
                 class="filter-chip"
                 data-inbox-filter="captures"
                 aria-pressed=${this.inboxFilter === 'captures' ? 'true' : 'false'}
-                @click=${() => {
-                  this.inboxFilter = 'captures';
-                  this.selectedDraftId = undefined;
-                }}
+                @click=${() => this.setInboxFilter('captures')}
               >
                 Captures (${allGroups.length})
               </button>
@@ -4032,9 +4190,7 @@ export class EscurelInboxPanel extends LitElement {
                     class="filter-chip"
                     data-queue-filter="all"
                     aria-pressed=${this.queueFilter === 'all' ? 'true' : 'false'}
-                    @click=${() => {
-                      this.queueFilter = 'all';
-                    }}
+                    @click=${() => this.setQueueFilter('all')}
                   >
                     All (${allGroups.length})
                   </button>
@@ -4043,9 +4199,7 @@ export class EscurelInboxPanel extends LitElement {
                     class="filter-chip"
                     data-queue-filter="unassigned"
                     aria-pressed=${this.queueFilter === 'unassigned' ? 'true' : 'false'}
-                    @click=${() => {
-                      this.queueFilter = 'unassigned';
-                    }}
+                    @click=${() => this.setQueueFilter('unassigned')}
                   >
                     Needs assignment (${unassignedCount})
                   </button>
@@ -4054,9 +4208,7 @@ export class EscurelInboxPanel extends LitElement {
                     class="filter-chip"
                     data-queue-filter="assigned"
                     aria-pressed=${this.queueFilter === 'assigned' ? 'true' : 'false'}
-                    @click=${() => {
-                      this.queueFilter = 'assigned';
-                    }}
+                    @click=${() => this.setQueueFilter('assigned')}
                   >
                     Assigned (${assignedCount})
                   </button>
@@ -4159,8 +4311,12 @@ export class EscurelInboxPanel extends LitElement {
                 ></escurel-draft-review>
               </div>`
             : selected
-              ? this.renderDetailPane(selected)
-              : html`<div class="empty-state">Select an inbox item to triage it.</div>`}
+              ? this.renderDetailPane(selected, selectedGroup)
+              : this.inboxFilter === 'approvals'
+                ? html`<div class="empty-state">No pending approvals.</div>`
+                : this.inboxFilter === 'captures'
+                  ? html`<div class="empty-state">No captures match this filter.</div>`
+                  : html`<div class="empty-state">Select an inbox item to triage it.</div>`}
         </section>
       </div>
     `;
