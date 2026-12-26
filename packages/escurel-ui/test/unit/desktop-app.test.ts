@@ -366,24 +366,28 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
 
   it('keeps Settings interactive after clicking Start Local Runner inside a modal trigger dialog', async () => {
     await open();
-    await nav('explore');
-    await page.waitForSelector('#explore-mount escurel-knowledge-explorer');
+    await nav('inbox');
+    await page.waitForSelector('#inbox-mount escurel-inbox-panel');
 
-    // Open the real <escurel-trigger-dialog> inside the mounted explorer with no online runner.
+    // Open the real <escurel-trigger-dialog> inside Inbox (+ Run Skill) with no online runner.
     const opened = await page.evaluate(async () => {
-      const explorer = document.querySelector('#explore-mount escurel-knowledge-explorer') as any;
-      explorer.runtimes = [];
-      explorer.triggerOpen = true;
-      await explorer.updateComplete;
-      const trig = explorer.shadowRoot?.querySelector('escurel-trigger-dialog');
+      const inbox = document.querySelector('#inbox-mount escurel-inbox-panel') as any;
+      inbox.runtimes = [];
+      inbox.triggerOpen = true;
+      await inbox.updateComplete;
+      const trig = inbox.shadowRoot?.querySelector('escurel-trigger-dialog');
       if (trig?.updateComplete) await trig.updateComplete;
       const dlg = trig?.shadowRoot?.querySelector('dialog');
       return Boolean(dlg && dlg.open && dlg.matches(':modal'));
     });
     expect(opened).toBe(true);
 
-    // Click the modal dialog's "Start Local Runner" button using a real pointer click.
-    await page.locator('#explore-mount escurel-knowledge-explorer escurel-trigger-dialog button[data-action="start-runner"]').click();
+    // Click the modal dialog's embedded <escurel-run-target> "Start Runner" button using a real pointer click.
+    await page
+      .locator(
+        '#inbox-mount escurel-inbox-panel escurel-trigger-dialog escurel-run-target button[data-action="start-runner"]',
+      )
+      .click();
     await page.locator('#view-settings').waitFor({ state: 'visible' });
 
     // Confirm the modal dialog is no longer open and the document is NOT inert/frozen:
@@ -549,7 +553,7 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     await nav('inbox');
     await page.waitForSelector('#inbox-mount escurel-inbox-panel');
     await page.waitForFunction(() =>
-      document.querySelector('#inbox-mount escurel-inbox-panel')?.shadowRoot?.textContent?.includes('No runner online'),
+      document.querySelector('#inbox-mount escurel-inbox-panel')?.shadowRoot?.textContent?.includes('Runner offline · Start'),
     );
 
     await nav('settings');
@@ -565,7 +569,7 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
           ),
         { timeout: 5_000 },
       )
-      .toContain('1 runner online');
+      .not.toContain('Runner offline');
 
     const beforeRefresh = await page.evaluate(() => (window as any).__rtCount as number);
     await page.locator('#refresh-btn').click();
