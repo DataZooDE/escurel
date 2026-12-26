@@ -9,6 +9,22 @@ re-cuts append `.N`), matching the DataZoo release scheme (cf. erpl).
 
 ## Unreleased
 
+## v2026.11.23.1
+
+Hotfix on top of v2026.11.23 (the lab's running build), nothing else from main.
+
+Fixed:
+- **The periodic publish task collects garbage on every tick.** GC ran only after a corpus publish or an
+  append-table compaction. The runner-status heartbeat on a lake-backed events table causes neither (the corpus
+  stays clean, each overwrite retires the old file), so in the lab GC never ran from 2026-11-21: the catalog kept
+  10,964 snapshots and 9,384 retired files, and each DuckLake read pulled their statistics from Cloud SQL
+  (~500 GB/day of egress). GC now runs on every tick, also after a failed publish.
+
+Added:
+- **`ESCUREL_LAKE_FILE_RETENTION_SECS`** (default 604800, a week): retired Parquet files stay this long after their
+  last snapshot expired, so a catalog restored by PITR still finds them, while expiry keeps the catalog small.
+  `ESCUREL_SNAPSHOT_KEEP` can therefore be small (the lab uses 12). `0` deletes files with their last snapshot.
+
 ## v2026.11.23
 
 Changed:
