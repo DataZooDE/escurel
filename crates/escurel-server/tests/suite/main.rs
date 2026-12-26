@@ -95,6 +95,7 @@ mod instance_immutable_removal;
 mod instance_protected;
 mod instance_scoped_acl;
 mod instances_pagination;
+mod lake_gc_live;
 mod lake_upgrade_cmd;
 mod layer_read_only;
 mod lineage_replies;
