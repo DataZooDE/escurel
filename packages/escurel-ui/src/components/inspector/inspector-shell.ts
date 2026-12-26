@@ -7,6 +7,7 @@ import {
   type ToolProfileFilter,
 } from '../../shared/toolProfiles';
 import { renderMarkdown, markdownStyles } from '../shared/markdown-view';
+import type { EditorPageSummary } from '../shared/markdown-editor';
 import { theme } from '../../theme/theme.css';
 import {
   resolveCapabilities,
@@ -747,15 +748,26 @@ export class EscurelInspectorShell extends LitElement {
               Validate wikilinks (${wikilinks.length})
             </button>
           </h2>
-          <textarea
-            class="md-input"
-            aria-label="Markdown source"
-            placeholder="Paste a page's Markdown here to check its frontmatter and wikilinks."
-            .value=${this.markdownSource}
-            @input=${(e: Event) => {
-              this.markdownSource = (e.target as HTMLTextAreaElement).value;
-            }}
-          ></textarea>
+          ${customElements.get('escurel-markdown-editor')
+            ? html`<escurel-markdown-editor
+                class="md-input-enhanced"
+                .value=${this.markdownSource}
+                .hidePreviewToggle=${true}
+                .pages=${[] as EditorPageSummary[]}
+                .placeholder=${"Paste a page's Markdown here to check its frontmatter and wikilinks."}
+                @escurel-change=${(e: CustomEvent<{ value: string }>) => {
+                  this.markdownSource = e.detail.value;
+                }}
+              ></escurel-markdown-editor>`
+            : html`<textarea
+                class="md-input"
+                aria-label="Markdown source"
+                placeholder="Paste a page's Markdown here to check its frontmatter and wikilinks."
+                .value=${this.markdownSource}
+                @input=${(e: Event) => {
+                  this.markdownSource = (e.target as HTMLTextAreaElement).value;
+                }}
+              ></textarea>`}
         </div>
         <div>
           <div class="card">
