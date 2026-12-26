@@ -1706,4 +1706,95 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     });
     await expect.poll(() => page.locator('#toast-slot').textContent()).toContain('50 MB');
   });
+
+  it('renders all 7 AI client cards, connects Antigravity/AGY/ChatGPT, and shows next_steps + copyable STDIO command', async () => {
+    await open({
+      on: `(cmd, args) => {
+        if (cmd === 'run_connect_cmd') {
+          if (args?.client === 'antigravity-desktop') {
+            return {
+              status: 'connected',
+              target: 'antigravity-desktop',
+              restart_required: true,
+              next_steps: ['Restart Antigravity Desktop to reload mcp_config.json.'],
+            };
+          }
+          if (args?.client === 'agy-cli') {
+            return {
+              status: 'connected',
+              target: 'agy-cli',
+              restart_required: false,
+              next_steps: ['Run agy to pick up the escurel MCP server.'],
+            };
+          }
+          if (args?.client === 'chatgpt-desktop') {
+            return {
+              status: 'connected',
+              target: 'chatgpt-desktop',
+              restart_required: true,
+              manual_setup: {
+                server_name: 'escurel-personal',
+                transport: 'stdio',
+                command: '/usr/local/bin/escurel',
+                args: ['mcp', '--workspace', 'personal', '--profile', 'personal'],
+              },
+              next_steps: [
+                'Quit and reopen ChatGPT Desktop so it reloads config.toml.',
+                'Or add manually in Settings -> MCP Servers -> Add server (STDIO).',
+              ],
+            };
+          }
+        }
+        return undefined;
+      }`,
+    });
+
+    await nav('clients');
+    expect(await page.locator('#nav-clients-count').textContent()).toBe('0/7');
+    const cards = page.locator('#clients-grid .client-card');
+    expect(await cards.count()).toBe(7);
+
+    // Connect Antigravity Desktop
+    const agCard = cards.filter({ hasText: 'Antigravity Desktop' });
+    await agCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => agCard.locator('.client-callout').textContent()).toContain(
+      'Restart Antigravity Desktop to reload mcp_config.json.',
+    );
+
+    // Connect AGY CLI
+    const agyCard = cards.filter({ hasText: 'AGY CLI' });
+    await agyCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => agyCard.getByRole('button', { name: 'Reconnect' }).isVisible()).toBe(true);
+
+    // Connect ChatGPT Desktop -> next_steps callout + copyable STDIO command in Technical details
+    const gptCard = cards.filter({ hasText: 'ChatGPT Desktop' });
+    await gptCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => gptCard.locator('.client-callout').textContent()).toContain(
+      'Quit and reopen ChatGPT Desktop so it reloads config.toml.',
+    );
+    await gptCard.locator('details.disclosure > summary').click();
+    const copyBtn = gptCard.getByRole('button', { name: 'Copy STDIO command' });
+    expect(await copyBtn.isVisible()).toBe(true);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            (window as any).__copied = text;
+          },
+        },
+      });
+    });
+    await copyBtn.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__copied)).toBe(
+      '/usr/local/bin/escurel mcp --workspace personal --profile personal',
+    );
+
+    const connectCalls = await page.evaluate(() =>
+      (window as any).calls
+        .filter((c: any) => c.cmd === 'run_connect_cmd')
+        .map((c: any) => c.args?.client),
+    );
+    expect(connectCalls).toEqual(['antigravity-desktop', 'agy-cli', 'chatgpt-desktop']);
+  });
 });

@@ -1,5 +1,5 @@
-//! `escurel connect <claude-code|claude-desktop|codex|vscode>` — one-command client
-//! wiring with embedded `.vsix` support.
+//! `escurel connect <claude-code|claude-desktop|antigravity-desktop|agy-cli|chatgpt-desktop|codex|vscode>`
+//! — one-command client wiring with embedded `.vsix` support.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,12 @@ pub enum ConnectCmd {
     ClaudeCode(ClaudeCodeArgs),
     /// Backup and merge an `escurel-<workspace>` stdio MCP entry into `claude_desktop_config.json`.
     ClaudeDesktop(ClaudeDesktopArgs),
+    /// Backup and merge an `escurel-<workspace>` stdio MCP entry into Antigravity `mcp_config.json`.
+    AntigravityDesktop(AntigravityDesktopArgs),
+    /// Register an `escurel-<workspace>` stdio MCP entry (and optional `escurel-kb` skill) for AGY CLI.
+    AgyCli(AgyCliArgs),
+    /// Wire OpenAI local runtime `config.toml` and emit a manual STDIO snippet for ChatGPT Desktop.
+    ChatgptDesktop(ChatgptDesktopArgs),
     /// Backup and merge an `[mcp_servers.escurel-<workspace>]` stdio MCP entry into Codex `config.toml`.
     Codex(CodexArgs),
     /// Install the embedded (or specified) `.vsix` extension and configure VS Code `settings.json`.
@@ -78,6 +84,57 @@ pub struct ClaudeDesktopArgs {
     #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
     pub profile: ToolProfile,
     /// Override path to `claude_desktop_config.json`.
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Preview changes without modifying any files.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AntigravityDesktopArgs {
+    /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
+    /// Override path to `~/.gemini/config/mcp_config.json`.
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Preview changes without modifying any files.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AgyCliArgs {
+    /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
+    /// Override path to `~/.gemini/config/mcp_config.json`.
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Preview changes without modifying any files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Write a concise `escurel-kb` skill snippet (`SKILL.md`).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub skill: bool,
+    /// Skip writing the `escurel-kb` skill snippet.
+    #[arg(long)]
+    pub no_skill: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ChatgptDesktopArgs {
+    /// MCP tool profile (`personal`, `knowledge`, `agent`, `full`).
+    #[arg(long, value_parser = profile_value_parser(), default_value_t = ToolProfile::Personal)]
+    pub profile: ToolProfile,
+    /// Override path to `config.toml` (defaults to `$CODEX_HOME/config.toml` or `~/.codex/config.toml`).
     #[arg(long)]
     pub config_path: Option<PathBuf>,
     /// Preview changes without modifying any files.
@@ -427,10 +484,10 @@ fn merge_mcp_server_entry(
     Ok(())
 }
 
-fn claude_code_skill_snippet(workspace: &str, server_name: &str) -> String {
+fn client_skill_snippet(skill_name: &str, workspace: &str, server_name: &str) -> String {
     format!(
         "---\n\
-name: escurel-kb-{workspace}\n\
+name: {skill_name}\n\
 description: Query and update the Escurel knowledge base (`{workspace}`) before reading large Office or Markdown files.\n\
 ---\n\n\
 # Escurel Knowledge Base (`{server_name}`)\n\n\
@@ -439,6 +496,24 @@ Use the `{server_name}` MCP tools instead of loading entire PDF, DOCX, PPTX, or 
 2. Follow `[[skill::id]]` links with `resolve` and read only needed sections with `expand` / `neighbours`.\n\
 3. Record or update knowledge via `update_page` (or `ingest_upload` for binary Office/PDF files).\n"
     )
+}
+
+fn write_skill_snippet(
+    skill_path: &Path,
+    skill_name: &str,
+    workspace: &str,
+    server_name: &str,
+) -> Result<String> {
+    if let Some(parent) = skill_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create skill dir {}", parent.display()))?;
+    }
+    let snippet = client_skill_snippet(skill_name, workspace, server_name);
+    if std::fs::read_to_string(skill_path).ok().as_deref() != Some(snippet.as_str()) {
+        std::fs::write(skill_path, snippet)
+            .with_context(|| format!("write {}", skill_path.display()))?;
+    }
+    Ok(skill_path.display().to_string())
 }
 
 fn run_claude_code(
@@ -495,16 +570,12 @@ fn run_claude_code(
     let write_res = backup_and_write_json(&config_path, &root, original_obj.as_ref())?;
 
     let written_skill = if write_skill {
-        if let Some(parent) = skill_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create skill dir {}", parent.display()))?;
-        }
-        let snippet = claude_code_skill_snippet(&workspace, &server_name);
-        if std::fs::read_to_string(&skill_path).ok().as_deref() != Some(snippet.as_str()) {
-            std::fs::write(&skill_path, snippet)
-                .with_context(|| format!("write {}", skill_path.display()))?;
-        }
-        Some(skill_path.display().to_string())
+        Some(write_skill_snippet(
+            &skill_path,
+            &format!("escurel-kb-{workspace}"),
+            &workspace,
+            &server_name,
+        )?)
     } else {
         None
     };
@@ -697,20 +768,227 @@ fn backup_and_write_toml(
     })
 }
 
-fn run_codex(
-    args: CodexArgs,
+fn antigravity_mcp_config_path_for(home: Option<&str>) -> Result<PathBuf> {
+    let h = home.context("cannot resolve HOME or USERPROFILE for Antigravity mcp_config.json")?;
+    Ok(PathBuf::from(h)
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json"))
+}
+
+fn read_valid_nonempty_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+}
+
+struct CliConnectContext<'a> {
+    server: Option<&'a str>,
+    workspace: Option<&'a str>,
+    config: Option<&'a Path>,
+}
+
+struct AntigravityConnectSpec {
+    target: &'static str,
+    profile: ToolProfile,
+    explicit_config_path: Option<PathBuf>,
+    dry_run: bool,
+    check_legacy_fallback: bool,
+    write_skill: bool,
+    restart_required: bool,
+    next_steps: Vec<&'static str>,
+}
+
+fn run_antigravity_mcp(spec: AntigravityConnectSpec, ctx: CliConnectContext<'_>) -> Result<Value> {
+    let EntryWorkspace {
+        label: workspace,
+        pinned,
+    } = resolve_workspace_name(ctx.server, ctx.workspace, ctx.config)?;
+    let server_name = format!("escurel-{workspace}");
+    let escurel_cmd = resolve_escurel_command();
+
+    let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"));
+    let use_default_path = spec.explicit_config_path.is_none();
+    let config_path = match spec.explicit_config_path {
+        Some(p) => p,
+        None => antigravity_mcp_config_path_for(home.as_deref())?,
+    };
+
+    let (mut root, existed) = read_json_object(&config_path, false)?;
+    let original_obj = existed.then(|| root.clone());
+    let mcp_args = build_mcp_args(ctx.server, ctx.config, pinned.as_deref(), spec.profile)?;
+    let entry = json!({
+        "command": escurel_cmd,
+        "args": mcp_args,
+    });
+    merge_mcp_server_entry(&mut root, &server_name, entry.clone())?;
+
+    let legacy_candidate = if spec.check_legacy_fallback && use_default_path {
+        home.as_deref().and_then(|h| {
+            let home_path = Path::new(h);
+            let migrated_marker = home_path.join(".gemini").join("config").join(".migrated");
+            if migrated_marker.exists() {
+                return None;
+            }
+            let legacy_path = home_path
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json");
+            read_valid_nonempty_json_object(&legacy_path).map(|obj| (legacy_path, obj))
+        })
+    } else {
+        None
+    };
+
+    let skill_path = if spec.write_skill {
+        let h = home_dir()?;
+        Some(
+            h.join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("escurel-kb")
+                .join("SKILL.md"),
+        )
+    } else {
+        None
+    };
+
+    if spec.dry_run {
+        let mut out = json!({
+            "status": "dry_run",
+            "dry_run": true,
+            "target": spec.target,
+            "workspace": pinned,
+            "profile": spec.profile.as_str(),
+            "server_name": server_name,
+            "config_path": config_path.display().to_string(),
+            "entry": entry,
+            "restart_required": spec.restart_required,
+            "next_steps": spec.next_steps,
+        });
+        if let Some((ref legacy_path, _)) = legacy_candidate {
+            out["legacy_config_path"] = json!(legacy_path.display().to_string());
+        }
+        if let Some(ref sp) = skill_path {
+            out["skill_path"] = json!(sp.display().to_string());
+        }
+        return Ok(out);
+    }
+
+    let write_res = backup_and_write_json(&config_path, &root, original_obj.as_ref())?;
+
+    let written_legacy = if let Some((legacy_path, legacy_orig)) = legacy_candidate {
+        let mut legacy_merged = legacy_orig.clone();
+        merge_mcp_server_entry(&mut legacy_merged, &server_name, entry)?;
+        backup_and_write_json(&legacy_path, &legacy_merged, Some(&legacy_orig))?;
+        Some(legacy_path.display().to_string())
+    } else {
+        None
+    };
+
+    let written_skill = match skill_path {
+        Some(ref sp) => Some(write_skill_snippet(
+            sp,
+            "escurel-kb",
+            &workspace,
+            &server_name,
+        )?),
+        None => None,
+    };
+
+    let mut out = json!({
+        "status": "connected",
+        "target": spec.target,
+        "workspace": pinned,
+        "profile": spec.profile.as_str(),
+        "server_name": server_name,
+        "config_path": config_path.display().to_string(),
+        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
+        "restart_required": spec.restart_required,
+        "next_steps": spec.next_steps,
+    });
+    if let Some(lp) = written_legacy {
+        out["legacy_config_path"] = json!(lp);
+    }
+    if spec.write_skill || spec.target == "agy-cli" {
+        out["skill_path"] = json!(written_skill);
+    }
+    Ok(out)
+}
+
+fn run_antigravity_desktop(
+    args: AntigravityDesktopArgs,
     cli_server: Option<&str>,
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
+    run_antigravity_mcp(
+        AntigravityConnectSpec {
+            target: "antigravity-desktop",
+            profile: args.profile,
+            explicit_config_path: args.config_path,
+            dry_run: args.dry_run,
+            check_legacy_fallback: true,
+            write_skill: false,
+            restart_required: true,
+            next_steps: vec!["Restart Antigravity Desktop so it reloads mcp_config.json."],
+        },
+        CliConnectContext {
+            server: cli_server,
+            workspace: cli_workspace,
+            config: cli_config,
+        },
+    )
+}
+
+fn run_agy_cli(
+    args: AgyCliArgs,
+    cli_server: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    run_antigravity_mcp(
+        AntigravityConnectSpec {
+            target: "agy-cli",
+            profile: args.profile,
+            explicit_config_path: args.config_path,
+            dry_run: args.dry_run,
+            check_legacy_fallback: false,
+            write_skill: args.skill && !args.no_skill,
+            restart_required: false,
+            next_steps: vec!["Run `agy` to pick up the registered Escurel MCP server."],
+        },
+        CliConnectContext {
+            server: cli_server,
+            workspace: cli_workspace,
+            config: cli_config,
+        },
+    )
+}
+
+fn run_codex_toml_connect(
+    target: &'static str,
+    profile: ToolProfile,
+    explicit_config_path: Option<PathBuf>,
+    dry_run: bool,
+    include_manual_setup: bool,
+    ctx: CliConnectContext<'_>,
+) -> Result<Value> {
     let EntryWorkspace {
         label: workspace,
         pinned,
-    } = resolve_workspace_name(cli_server, cli_workspace, cli_config)?;
+    } = resolve_workspace_name(ctx.server, ctx.workspace, ctx.config)?;
     let server_name = format!("escurel-{workspace}");
     let escurel_cmd = resolve_escurel_command();
 
-    let config_path = match args.config_path {
+    let config_path = match explicit_config_path {
         Some(p) => p,
         None => {
             let codex_home = non_empty_env("CODEX_HOME");
@@ -721,7 +999,7 @@ fn run_codex(
 
     let (mut root, existed) = read_toml_table(&config_path)?;
     let original_table = existed.then(|| root.clone());
-    let mcp_args = build_mcp_args(cli_server, cli_config, pinned.as_deref(), args.profile)?;
+    let mcp_args = build_mcp_args(ctx.server, ctx.config, pinned.as_deref(), profile)?;
 
     let mut entry_table = toml::Table::new();
     entry_table.insert(
@@ -739,29 +1017,85 @@ fn run_codex(
         "args": mcp_args,
     });
 
-    if args.dry_run {
-        return Ok(json!({
+    let mut out = if dry_run {
+        json!({
             "status": "dry_run",
             "dry_run": true,
-            "target": "codex",
+            "target": target,
             "workspace": pinned,
-            "profile": args.profile.as_str(),
+            "profile": profile.as_str(),
             "server_name": server_name,
             "config_path": config_path.display().to_string(),
             "entry": entry_json,
-        }));
+        })
+    } else {
+        let write_res = backup_and_write_toml(&config_path, &root, original_table.as_ref())?;
+        json!({
+            "status": "connected",
+            "target": target,
+            "workspace": pinned,
+            "profile": profile.as_str(),
+            "server_name": server_name,
+            "config_path": config_path.display().to_string(),
+            "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
+        })
+    };
+
+    if include_manual_setup {
+        out["manual_setup"] = json!({
+            "server_name": server_name,
+            "transport": "stdio",
+            "command": escurel_cmd,
+            "args": mcp_args,
+        });
+        out["restart_required"] = json!(true);
+        out["next_steps"] = json!([
+            "Quit and reopen ChatGPT Desktop so it reloads OpenAI local runtime config.toml.",
+            "Or configure manually in Settings -> MCP Servers -> Add server (STDIO) using manual_setup."
+        ]);
     }
 
-    let write_res = backup_and_write_toml(&config_path, &root, original_table.as_ref())?;
-    Ok(json!({
-        "status": "connected",
-        "target": "codex",
-        "workspace": pinned,
-        "profile": args.profile.as_str(),
-        "server_name": server_name,
-        "config_path": config_path.display().to_string(),
-        "backup_path": write_res.backup_path.map(|p| p.display().to_string()),
-    }))
+    Ok(out)
+}
+
+fn run_codex(
+    args: CodexArgs,
+    cli_server: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    run_codex_toml_connect(
+        "codex",
+        args.profile,
+        args.config_path,
+        args.dry_run,
+        false,
+        CliConnectContext {
+            server: cli_server,
+            workspace: cli_workspace,
+            config: cli_config,
+        },
+    )
+}
+
+fn run_chatgpt_desktop(
+    args: ChatgptDesktopArgs,
+    cli_server: Option<&str>,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    run_codex_toml_connect(
+        "chatgpt-desktop",
+        args.profile,
+        args.config_path,
+        args.dry_run,
+        true,
+        CliConnectContext {
+            server: cli_server,
+            workspace: cli_workspace,
+            config: cli_config,
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -1003,6 +1337,13 @@ pub fn run(
         ConnectCmd::ClaudeDesktop(args) => {
             run_claude_desktop(args, cli_server, cli_workspace, cli_config)
         }
+        ConnectCmd::AntigravityDesktop(args) => {
+            run_antigravity_desktop(args, cli_server, cli_workspace, cli_config)
+        }
+        ConnectCmd::AgyCli(args) => run_agy_cli(args, cli_server, cli_workspace, cli_config),
+        ConnectCmd::ChatgptDesktop(args) => {
+            run_chatgpt_desktop(args, cli_server, cli_workspace, cli_config)
+        }
         ConnectCmd::Codex(args) => run_codex(args, cli_server, cli_workspace, cli_config),
         ConnectCmd::Vscode(args) => run_vscode(args, cli_server, cli_workspace, cli_config),
     }
@@ -1112,6 +1453,15 @@ mod tests {
         let r3 = resolve_vsix_bytes(None, None, &search).unwrap();
         assert_eq!(r3.bytes, b"PK-discovered");
         assert!(r3.source.starts_with("discovered:"));
+    }
+
+    #[test]
+    fn antigravity_mcp_config_path_uses_dot_gemini_config() {
+        assert_eq!(
+            antigravity_mcp_config_path_for(Some("/home/alice")).unwrap(),
+            PathBuf::from("/home/alice/.gemini/config/mcp_config.json")
+        );
+        assert!(antigravity_mcp_config_path_for(None).is_err());
     }
 
     #[test]

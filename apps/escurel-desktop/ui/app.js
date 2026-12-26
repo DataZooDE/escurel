@@ -96,6 +96,21 @@
       desc: "Registers user-scoped MCP server",
     },
     {
+      id: "antigravity-desktop",
+      name: "Antigravity Desktop",
+      desc: "Updates ~/.gemini/config/mcp_config.json",
+    },
+    {
+      id: "agy-cli",
+      name: "AGY CLI",
+      desc: "Registers agy MCP server & escurel-kb skill",
+    },
+    {
+      id: "chatgpt-desktop",
+      name: "ChatGPT Desktop",
+      desc: "Wires OpenAI local config.toml & STDIO snippet",
+    },
+    {
       id: "codex",
       name: "Codex",
       desc: "Wires Codex CLI MCP configuration",
@@ -498,6 +513,28 @@
         svgEl("rect", { x: 3, y: 4, width: 18, height: 16, rx: 2.5 }),
         svgEl("path", { d: "m8 10 3 2.5L8 15" }),
         svgEl("path", { d: "M13.5 15H16.5" }),
+      ]);
+    }
+    if (clientId === "antigravity-desktop") {
+      return svgEl("svg", base, [
+        svgEl("circle", { cx: 12, cy: 12, r: 8.5 }),
+        svgEl("path", { d: "m12 6.5 3.5 8-3.5-2-3.5 2z" }),
+      ]);
+    }
+    if (clientId === "agy-cli") {
+      return svgEl("svg", base, [
+        svgEl("rect", { x: 3, y: 4, width: 18, height: 16, rx: 2.5 }),
+        svgEl("path", { d: "m7.5 14 2.5-5.5 2.5 5.5" }),
+        svgEl("path", { d: "M8.3 12.4h3.4" }),
+        svgEl("path", { d: "M14.5 14.5h3" }),
+      ]);
+    }
+    if (clientId === "chatgpt-desktop") {
+      return svgEl("svg", base, [
+        svgEl("circle", { cx: 12, cy: 12, r: 8.5 }),
+        svgEl("path", { d: "M12 7.5a3 3 0 0 1 2.6 4.5" }),
+        svgEl("path", { d: "M15.9 14.2a3 3 0 0 1-5.2 0" }),
+        svgEl("path", { d: "M8.1 14.2a3 3 0 0 1 2.6-4.5" }),
       ]);
     }
     if (clientId === "codex") {
@@ -4399,6 +4436,16 @@
     }
   }
 
+  function formatStdioCommand(manualSetup) {
+    if (!manualSetup || !manualSetup.command) return "";
+    const quote = (s) => {
+      const str = String(s);
+      return /\s/.test(str) ? JSON.stringify(str) : str;
+    };
+    const args = Array.isArray(manualSetup.args) ? manualSetup.args : [];
+    return [manualSetup.command, ...args].map(quote).join(" ");
+  }
+
   async function connectClient(client) {
     if (state.busy || !hasIpc()) return;
     state.busy = true;
@@ -4407,14 +4454,25 @@
     render();
     try {
       const res = await tauriInvoke("run_connect_cmd", { client: client.id });
+      const nextStep =
+        Array.isArray(res?.next_steps) && res.next_steps[0]
+          ? String(res.next_steps[0])
+          : "";
       const needsRestart = Boolean(res?.restart_required) || client.id === "claude-desktop";
-      const message = needsRestart
-        ? res?.next_steps?.[0] || "Quit and reopen Claude Desktop so it loads Escurel."
-        : `${client.name} connected.`;
+      const message =
+        nextStep ||
+        (needsRestart
+          ? `Quit and reopen ${client.name} so it loads Escurel.`
+          : `${client.name} connected.`);
+      const manualSetup =
+        res?.manual_setup && typeof res.manual_setup === "object"
+          ? res.manual_setup
+          : null;
       state.clientResults[client.id] = {
         kind: "ok",
         needsRestart,
         message,
+        manualSetup,
         raw: JSON.stringify(res, null, 2),
       };
       setToast("success", needsRestart ? message : `${client.name} connected.`);
@@ -4424,6 +4482,7 @@
         kind: "err",
         needsRestart: false,
         message: `Could not connect ${client.name}. Expand Technical details to inspect.`,
+        manualSetup: null,
         raw: errorText(err),
       };
       setToast("warning", `Could not connect ${client.name}: ${errorText(err)}`);
@@ -5497,14 +5556,16 @@
         session?.kind === "ok" && session.needsRestart
           ? el("div", {
               class: "client-callout",
-              text: session.message || "Quit and reopen Claude Desktop so it loads Escurel.",
+              text:
+                session.message ||
+                `Quit and reopen ${client.name} so it loads Escurel.`,
             })
           : session?.kind === "err"
             ? el("div", { class: "client-callout is-err", text: session.message })
             : null;
 
-      const techDetails = el("details", { class: "disclosure" }, [
-        el("summary", { text: "Technical details" }),
+      const stdioCmd = formatStdioCommand(session?.manualSetup);
+      const techBody = [
         el("pre", {
           class: "code-panel",
           text: session?.raw
@@ -5513,6 +5574,26 @@
               ? `${client.id}: ${detected.detail}`
               : `No connection output yet for ${client.id}.`,
         }),
+      ];
+      if (stdioCmd) {
+        techBody.push(
+          el("div", { class: "disclosure-row" }, [
+            el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              text: "Copy STDIO command",
+              onClick: async () => {
+                await copyText(stdioCmd);
+                setToast("success", "Copied STDIO command.");
+              },
+            }),
+          ])
+        );
+      }
+
+      const techDetails = el("details", { class: "disclosure" }, [
+        el("summary", { text: "Technical details" }),
+        ...techBody,
       ]);
 
       const btn = el("button", {
