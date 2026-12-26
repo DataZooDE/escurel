@@ -33,3 +33,4 @@ mod mirror_login_e2e;
 #[cfg(unix)]
 mod plugin_contract;
 mod skill_md_roundtrip;
+mod sync_migration;

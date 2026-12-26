@@ -331,37 +331,24 @@ pub(crate) fn resolve_content_root(
     )
 }
 
-pub fn cmd_backup(
-    args: BackupArgs,
-    cli_workspace: Option<&str>,
-    cli_config: Option<&Path>,
+pub(crate) fn create_backup_archive_at(
+    config_path: &Path,
+    cfg: &escurel_local::LocalConfig,
+    data_dir: &Path,
+    workspace: &str,
+    archive_path: &Path,
 ) -> Result<Value> {
-    let config_path = resolve_config_path(cli_config)?;
-    let cfg = load_config(&config_path)?;
-    let data_dir = resolve_data_dir(Some(&cfg))?;
-
-    let workspace = match cli_workspace {
-        Some(ws) => ws.to_owned(),
-        None => cfg
-            .server
-            .default_workspace
-            .clone()
-            .or_else(|| cfg.workspaces.keys().next().cloned())
-            .context("no workspace specified and no default_workspace in config.toml")?,
-    };
-    validate_workspace_name(&workspace)?;
-    if !cfg.workspaces.is_empty() && !cfg.workspaces.contains_key(&workspace) {
-        bail!("workspace `{workspace}` is not declared in config.toml");
+    if let Some(parent) = archive_path.parent() {
+        create_dir_0700(parent)?;
     }
+    let (file, tmp_path) = create_randomized_temp_file(archive_path, true).with_context(|| {
+        format!(
+            "create temp backup in {}",
+            archive_path.parent().unwrap_or(data_dir).display()
+        )
+    })?;
 
-    let out_dir = args.out.unwrap_or_else(|| backups_dir(&data_dir));
-    create_dir_0700(&out_dir)?;
-
-    let archive_path = unique_backup_path(&out_dir, &workspace);
-    let (file, tmp_path) = create_randomized_temp_file(&archive_path, true)
-        .with_context(|| format!("create temp backup in {}", out_dir.display()))?;
-
-    let (content_root, _is_sync_dir) = resolve_content_root(Some(&cfg), &data_dir, &workspace);
+    let (content_root, _is_sync_dir) = resolve_content_root(Some(cfg), data_dir, workspace);
     let markdown_dir = content_root.join("markdown");
     let blobs_dir = content_root.join("blobs");
 
@@ -403,7 +390,7 @@ pub fn cmd_backup(
 
         if has_config {
             builder
-                .append_path_with_name(&config_path, "config.toml")
+                .append_path_with_name(config_path, "config.toml")
                 .with_context(|| format!("archive {}", config_path.display()))?;
         }
         for (full, archive_rel) in md_entries.into_iter().chain(blob_entries) {
@@ -421,26 +408,58 @@ pub fn cmd_backup(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = atomic_replace_file(&tmp_path, &archive_path) {
+    if let Err(err) = atomic_replace_file(&tmp_path, archive_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| format!("save backup {}", archive_path.display()));
     }
 
-    let bytes = std::fs::metadata(&archive_path)?.len();
-    let pruned = prune_old_backups(&out_dir, &workspace, args.keep, &archive_path)?;
-
+    let bytes = std::fs::metadata(archive_path)?.len();
     Ok(json!({
         "status": "backed_up",
         "scope": "canonical_corpus",
         "workspace": workspace,
         "archive": archive_path.display().to_string(),
+        "canonical_files": canonical_files,
         "files_included": files_included,
         "excluded_count": excluded.len(),
         "excluded": excluded,
         "bytes": bytes,
-        "kept": args.keep,
-        "pruned": pruned,
     }))
+}
+
+pub fn cmd_backup(
+    args: BackupArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+) -> Result<Value> {
+    let config_path = resolve_config_path(cli_config)?;
+    let cfg = load_config(&config_path)?;
+    let data_dir = resolve_data_dir(Some(&cfg))?;
+
+    let workspace = match cli_workspace {
+        Some(ws) => ws.to_owned(),
+        None => cfg
+            .server
+            .default_workspace
+            .clone()
+            .or_else(|| cfg.workspaces.keys().next().cloned())
+            .context("no workspace specified and no default_workspace in config.toml")?,
+    };
+    validate_workspace_name(&workspace)?;
+    if !cfg.workspaces.is_empty() && !cfg.workspaces.contains_key(&workspace) {
+        bail!("workspace `{workspace}` is not declared in config.toml");
+    }
+
+    let out_dir = args.out.unwrap_or_else(|| backups_dir(&data_dir));
+    create_dir_0700(&out_dir)?;
+
+    let archive_path = unique_backup_path(&out_dir, &workspace);
+    let mut result =
+        create_backup_archive_at(&config_path, &cfg, &data_dir, &workspace, &archive_path)?;
+    let pruned = prune_old_backups(&out_dir, &workspace, args.keep, &archive_path)?;
+    result["kept"] = json!(args.keep);
+    result["pruned"] = json!(pruned);
+    Ok(result)
 }
 
 fn validate_archive_rel_path(raw_bytes: &[u8], parsed: &Path) -> Result<PathBuf> {
@@ -699,6 +718,48 @@ fn restore_with_limits_and_data_dir(
     data_dir_override: Option<&Path>,
     limits: RestoreLimits,
 ) -> Result<Value> {
+    restore_impl(
+        args,
+        cli_workspace,
+        cli_config,
+        data_dir_override,
+        limits,
+        true,
+        false,
+    )
+}
+
+/// Restore canonical files from `archive` while the caller ALREADY holds an
+/// exclusive maintenance lock (used by `escurel sync recover --rollback`).
+pub(crate) fn restore_archive_without_lock(
+    archive: &Path,
+    cli_workspace: &str,
+    cli_config: Option<&Path>,
+    data_dir: &Path,
+) -> Result<Value> {
+    restore_impl(
+        RestoreArgs {
+            archive: archive.to_path_buf(),
+            force: true,
+        },
+        Some(cli_workspace),
+        cli_config,
+        Some(data_dir),
+        RestoreLimits::default(),
+        false,
+        true,
+    )
+}
+
+fn restore_impl(
+    args: RestoreArgs,
+    cli_workspace: Option<&str>,
+    cli_config: Option<&Path>,
+    data_dir_override: Option<&Path>,
+    limits: RestoreLimits,
+    acquire_lock: bool,
+    allow_empty_canonical: bool,
+) -> Result<Value> {
     if !args.archive.is_file() {
         bail!("backup archive does not exist: {}", args.archive.display());
     }
@@ -727,12 +788,18 @@ fn restore_with_limits_and_data_dir(
     validate_workspace_name(&workspace)?;
 
     create_dir_0700(&data_dir)?;
-    let _lock = LocalInstanceLock::acquire_maintenance(
-        &data_dir,
-        "restore",
-        std::slice::from_ref(&workspace),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _lock = if acquire_lock {
+        Some(
+            LocalInstanceLock::acquire_maintenance(
+                &data_dir,
+                "restore",
+                std::slice::from_ref(&workspace),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )
+    } else {
+        None
+    };
 
     let layout = WorkspaceLayout::new(&data_dir, &workspace);
     let ws_dir = layout.ws_dir();
@@ -845,7 +912,7 @@ fn restore_with_limits_and_data_dir(
         }
     }
 
-    if canonical_files == 0 {
+    if canonical_files == 0 && !allow_empty_canonical {
         bail!(
             "backup archive contains 0 canonical files under markdown/ or blobs/; refusing restore"
         );

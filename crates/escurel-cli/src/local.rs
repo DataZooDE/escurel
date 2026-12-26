@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -21,19 +20,16 @@ use escurel_local::config::{
     validate_runner_thinking,
 };
 pub(crate) use escurel_local::{
-    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_SECS, DetectedHarness,
-    EmbeddingSection, LocalConfig, LocalInstanceLock, LockState, ProcessEnv, RunnerLockInfo,
-    RunnerLockState, RunnerSection, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout,
-    WorkspaceSection, WorkspaceSyncKind, default_token_path, detect_local_harnesses,
-    generate_hex_token, inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap,
-    pick_free_runner_listen, process_non_empty_env as non_empty_env, runner_ledger_path,
-    runner_lock_path, runner_log_path, server_log_path, validate_sync_section,
-    verify_token_permissions, write_file_atomic, write_secret_0600, write_secret_0600_if_absent,
+    AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DetectedHarness, EmbeddingSection, LocalConfig,
+    LocalInstanceLock, LockState, ProcessEnv, RunnerLockInfo, RunnerLockState, RunnerSection,
+    ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout, WorkspaceSection,
+    WorkspaceSyncKind, default_token_path, detect_local_harnesses, generate_hex_token,
+    inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap, pick_free_runner_listen,
+    process_non_empty_env as non_empty_env, runner_ledger_path, runner_lock_path, runner_log_path,
+    server_log_path, validate_sync_section, verify_token_permissions, write_file_atomic,
+    write_secret_0600, write_secret_0600_if_absent,
 };
-use escurel_storage::remote::device_oauth::{
-    DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
-};
-use escurel_storage::remote::drive::{DriveConfig, DriveStore};
+use escurel_storage::remote::device_oauth::StoredToken;
 use serde_json::{Value, json};
 
 use crate::backup::resolve_content_root;
@@ -145,14 +141,14 @@ pub enum MirrorProviderArg {
 }
 
 impl MirrorProviderArg {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Onedrive => "onedrive",
             Self::Gdrive => "gdrive",
         }
     }
 
-    const fn sync_kind(self) -> WorkspaceSyncKind {
+    pub(crate) const fn sync_kind(self) -> WorkspaceSyncKind {
         match self {
             Self::Onedrive => WorkspaceSyncKind::OneDrive,
             Self::Gdrive => WorkspaceSyncKind::GoogleDrive,
@@ -439,7 +435,7 @@ fn resolve_default_sync_dir(explicit: Option<PathBuf>, workspace: &str) -> Optio
     escurel_local::default_workspace_sync_dir(&ProcessEnv, workspace)
 }
 
-fn ensure_visible_workspace_dirs(sync_dir: &Path) -> Result<()> {
+pub(crate) fn ensure_visible_workspace_dirs(sync_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(sync_dir.join("markdown"))
         .with_context(|| format!("create {}", sync_dir.join("markdown").display()))?;
     std::fs::create_dir_all(sync_dir.join("blobs"))
@@ -457,7 +453,7 @@ fn local_token_path(cfg: Option<&LocalConfig>, data_dir: &Path) -> PathBuf {
     default_token_path(data_dir)
 }
 
-fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String> {
+pub(crate) fn read_local_token(cfg: Option<&LocalConfig>, data_dir: &Path) -> Option<String> {
     let p = local_token_path(cfg, data_dir);
     let raw = std::fs::read_to_string(p).ok()?;
     let trimmed = raw.trim();
@@ -558,11 +554,12 @@ pub(crate) fn maintenance_operation(info: &ServerLockInfo) -> Option<&str> {
     info.url.strip_prefix("maintenance://")
 }
 
-fn refuse_during_maintenance(info: &ServerLockInfo) -> Result<()> {
+pub(crate) fn refuse_during_maintenance(info: &ServerLockInfo) -> Result<()> {
     if let Some(op) = maintenance_operation(info) {
         bail!(
-            "maintenance operation \"{op}\" in progress (pid={}); retry once it has finished",
-            info.pid
+            "maintenance operation \"{op}\" in progress (pid={}) [{}]; retry once it has finished",
+            info.pid,
+            info.url
         );
     }
     Ok(())
@@ -607,7 +604,7 @@ fn pid_is_runner(pid: u32) -> bool {
 
 /// [`escurel_local::inspect_runner_lock`] plus the identity check: a live PID that
 /// is not an `escurel-runner` is a stale lock.
-fn inspect_runner_lock(data_dir: &Path) -> RunnerLockState {
+pub(crate) fn inspect_runner_lock(data_dir: &Path) -> RunnerLockState {
     match escurel_local::inspect_runner_lock(data_dir) {
         RunnerLockState::Running(info) if !pid_is_runner(info.pid) => {
             RunnerLockState::Stale(Some(info))
@@ -616,7 +613,7 @@ fn inspect_runner_lock(data_dir: &Path) -> RunnerLockState {
     }
 }
 
-fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
+pub(crate) fn save_config(path: &Path, cfg: &LocalConfig) -> Result<()> {
     let body = cfg.to_toml_pretty().context("serialize config.toml")?;
     write_file_atomic(path, body.as_bytes()).with_context(|| format!("save {}", path.display()))?;
     Ok(())
@@ -1180,7 +1177,7 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
     }
 }
 
-async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Result<Value> {
+pub(crate) async fn stop_runner_if_running(data_dir: &Path, force: bool) -> Result<Value> {
     let lock_path = runner_lock_path(data_dir);
     let info = match inspect_runner_lock(data_dir) {
         RunnerLockState::NotRunning => {
@@ -1532,10 +1529,23 @@ pub async fn cmd_runner(
                 .then(|| load_config(&config_path))
                 .transpose()?;
             let data_dir = resolve_data_dir(cfg.as_ref())?;
+            if let LockState::Running(info) = inspect_lock(&data_dir)? {
+                refuse_during_maintenance(&info)?;
+            }
             stop_runner_if_running(&data_dir, args.force).await
         }
         RunnerCmd::Up(args) => cmd_runner_up(args, cli_workspace, cli_config).await,
-        RunnerCmd::Config(args) => cmd_runner_config(args, cli_config),
+        RunnerCmd::Config(args) => {
+            let config_path = resolve_config_path(cli_config)?;
+            if config_path.exists()
+                && let Ok(cfg) = load_config(&config_path)
+                && let Ok(data_dir) = resolve_data_dir(Some(&cfg))
+                && let Ok(LockState::Running(info)) = inspect_lock(&data_dir)
+            {
+                refuse_during_maintenance(&info)?;
+            }
+            cmd_runner_config(args, cli_config)
+        }
     }
 }
 
@@ -2646,6 +2656,30 @@ where
     .await
 }
 
+pub(crate) async fn stop_daemon_for_maintenance(
+    data_dir: &Path,
+    cfg: Option<&LocalConfig>,
+    force: bool,
+) -> Result<bool> {
+    let info = match inspect_lock(data_dir)? {
+        LockState::NotRunning | LockState::Stale => return Ok(false),
+        LockState::Running(info) => info,
+    };
+    refuse_during_maintenance(&info)?;
+    let token = read_local_token(cfg, data_dir);
+    stop_daemon_with_timeouts(
+        data_dir,
+        &info,
+        token.as_deref(),
+        force,
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        stop_pid,
+    )
+    .await?;
+    Ok(true)
+}
+
 pub async fn cmd_down(args: DownArgs, cli_config: Option<&Path>) -> Result<Value> {
     let config_path = resolve_config_path(cli_config)?;
     let cfg = config_path
@@ -3381,11 +3415,13 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
             let mut embedding_degraded = false;
             let mut fix_hint: Option<String> = None;
 
+            let mut readyz_body_for_sync: Option<Value> = None;
             if let Some(base) = running_url.as_deref() {
                 match http.get(format!("{base}/w/{name}/readyz")).send().await {
                     Ok(resp) => {
                         let ready = resp.status().is_success();
                         let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        readyz_body_for_sync = Some(body.clone());
                         // Reported on a degraded (503) workspace too.
                         if let Some(check) = sync_conflicts_check(name, &body) {
                             all_ok = false;
@@ -3443,6 +3479,81 @@ pub async fn cmd_doctor(args: DoctorArgs, cli_config: Option<&Path>) -> Result<V
                     }
                 }
             }
+
+            let pending_migration = match crate::sync::read_migration_journal(&data_dir, name) {
+                Ok(Some(j)) if j.phase.is_unfinished() => {
+                    all_ok = false;
+                    let fix = format!(
+                        "escurel sync recover --workspace {name} --resume  (or --rollback)"
+                    );
+                    checks.push(json!({
+                        "name": format!("workspace:{name}:sync_migration"),
+                        "ok": false,
+                        "status": "migration_pending",
+                        "detail": format!(
+                            "unfinished sync migration (phase={}, {} -> {}); run `{fix}`",
+                            j.phase.as_str(),
+                            j.from_sync.kind,
+                            j.to_sync.kind
+                        ),
+                        "phase": j.phase.as_str(),
+                        "backup_archive": j.backup_archive,
+                        "fix_hint": fix,
+                    }));
+                    Some(j)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    all_ok = false;
+                    checks.push(json!({
+                        "name": format!("workspace:{name}:sync_migration"),
+                        "ok": false,
+                        "status": "corrupt_journal",
+                        "detail": error_text(&e),
+                    }));
+                    None
+                }
+            };
+
+            let maint_status = match &lock {
+                LockState::Running(info) => crate::sync::inspect_maintenance_status(&data_dir)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        maintenance_operation(info).map(|op| crate::sync::MaintenanceLockStatus {
+                            active: true,
+                            purpose: op.to_owned(),
+                            pid: info.pid,
+                            url: info.url.clone(),
+                            workspaces: info.workspaces.clone(),
+                            started_at: info.started_at.clone(),
+                        })
+                    }),
+                _ => None,
+            };
+            let sync_health = crate::sync::evaluate_workspace_sync_health(
+                c,
+                &data_dir,
+                name,
+                readyz_body_for_sync.as_ref(),
+                maint_status.as_ref(),
+                pending_migration.as_ref(),
+            );
+            let sync_health_ok = matches!(
+                sync_health.state,
+                crate::sync::SyncHealthState::LocalOnly
+                    | crate::sync::SyncHealthState::Healthy
+                    | crate::sync::SyncHealthState::Syncing
+            );
+            if !sync_health_ok {
+                all_ok = false;
+            }
+            checks.push(json!({
+                "name": format!("workspace:{name}:sync_health"),
+                "ok": sync_health_ok,
+                "status": sync_health.state.as_str(),
+                "detail": sync_health,
+            }));
 
             let workspace_dir = ws
                 .sync
@@ -3655,146 +3766,31 @@ async fn cmd_mirror_login(
     cli_workspace: Option<&str>,
     cli_config: Option<&Path>,
 ) -> Result<Value> {
-    let config_path = resolve_config_path(cli_config)?;
-    let mut cfg = load_config(&config_path)?;
-    let data_dir = resolve_data_dir(Some(&cfg))?;
-
-    let workspace = match cli_workspace {
-        Some(ws) => ws.to_owned(),
-        None => cfg
-            .server
-            .default_workspace
-            .clone()
-            .or_else(|| cfg.workspaces.keys().next().cloned())
-            .context("no workspace specified and no default_workspace in config.toml")?,
-    };
-    validate_workspace_name(&workspace)?;
-    let existing_sync = cfg
-        .workspaces
-        .get(&workspace)
-        .with_context(|| format!("workspace `{workspace}` is not declared in config.toml"))?
-        .sync
-        .clone();
-
-    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let same_provider = existing_sync
-        .as_ref()
-        .and_then(|s| s.kind.as_deref())
-        .is_some_and(|k| WorkspaceSyncKind::parse(k).ok() == Some(args.provider.sync_kind()));
-    let prev = existing_sync.as_ref().filter(|_| same_provider);
-
-    let folder = clean_opt(args.folder)
-        .or_else(|| prev.and_then(|s| clean_opt(s.folder.clone())))
-        .unwrap_or_else(|| format!("Escurel/{workspace}"));
-    let client_id =
-        clean_opt(args.client_id).or_else(|| prev.and_then(|s| clean_opt(s.client_id.clone())));
-    let device_name =
-        clean_opt(args.device_name).or_else(|| prev.and_then(|s| clean_opt(s.device_name.clone())));
-    let sync_secs = args
-        .sync_secs
-        .or_else(|| prev.and_then(|s| s.sync_secs))
-        .unwrap_or(DEFAULT_PEER_SYNC_SECS);
-    let device_code_url = clean_opt(args.device_code_url)
-        .or_else(|| prev.and_then(|s| clean_opt(s.device_code_url.clone())));
-    let token_url =
-        clean_opt(args.token_url).or_else(|| prev.and_then(|s| clean_opt(s.token_url.clone())));
-    let api_base =
-        clean_opt(args.api_base).or_else(|| prev.and_then(|s| clean_opt(s.api_base.clone())));
-
-    let provider_str = args.provider.as_str();
-    let mut sync = SyncSection {
-        kind: Some(provider_str.to_owned()),
-        path: None,
-        folder: Some(folder.clone()),
-        folder_id: None,
-        mode: Some("peer".to_owned()),
-        client_id: client_id.clone(),
-        device_name,
-        sync_secs: Some(sync_secs),
-        device_code_url: device_code_url.clone(),
-        token_url: token_url.clone(),
-        api_base: api_base.clone(),
-        ..Default::default()
-    };
-
-    validate_sync_section(&workspace, &sync, &data_dir, false)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let token_path =
-        WorkspaceLayout::new(&data_dir, &workspace).oauth_provider_token_path(provider_str);
-    if args.dry_run {
-        return Ok(json!({
-            "status": "dry_run",
-            "workspace": workspace,
-            "config_path": config_path.display().to_string(),
-            "token_path": token_path.display().to_string(),
-            "sync": sync,
-        }));
-    }
-
-    let cid = client_id.context(
-        "mirror login requires --client-id <CLIENT_ID> (or `[workspaces.<ws>.sync] client_id` in config.toml)",
-    )?;
-    let mut oauth_cfg = match args.provider {
-        MirrorProviderArg::Onedrive => DeviceOAuthConfig::microsoft_graph(&cid, &token_path),
-        MirrorProviderArg::Gdrive => DeviceOAuthConfig::google_drive(&cid, &token_path),
-    };
-    if let Some(url) = device_code_url.as_deref() {
-        oauth_cfg.device_authorization_url = url.to_owned();
-    }
-    if let Some(url) = token_url.as_deref() {
-        oauth_cfg.token_url = url.to_owned();
-    }
-
-    let oauth_provider = Arc::new(
-        DeviceOAuthTokenProvider::new(oauth_cfg)
-            .context("invalid OAuth device flow configuration")?,
-    );
-    let flow = oauth_provider
-        .start_device_flow()
-        .await
-        .context("failed to start RFC 8628 device authorization flow")?;
-
-    eprintln!(
-        "To authorize workspace `{workspace}` ({provider_str}), open:\n  {}\nand enter code: {}",
-        flow.verification_uri, flow.user_code
-    );
-    if let Some(complete) = flow.verification_uri_complete.as_deref() {
-        eprintln!("Or open directly:\n  {complete}");
-    }
-
-    oauth_provider
-        .poll_for_token(&flow)
-        .await
-        .context("OAuth device flow did not complete")?;
-
-    if args.provider == MirrorProviderArg::Gdrive {
-        let mut drive_cfg = DriveConfig::my_drive("", Arc::clone(&oauth_provider), "drive");
-        if let Some(base) = api_base.as_deref() {
-            drive_cfg.api_base = base.trim_end_matches('/').to_owned();
-        }
-        let drive_store =
-            DriveStore::open(drive_cfg).context("failed to open Google Drive client")?;
-        let resolved_id = drive_store
-            .resolve_or_create_folder_path(&folder)
-            .await
-            .with_context(|| format!("failed to resolve/create Google Drive folder `{folder}`"))?;
-        sync.folder_id = Some(resolved_id);
-    }
-
-    let ws = cfg
-        .workspaces
-        .get_mut(&workspace)
-        .with_context(|| format!("workspace `{workspace}` is not declared in config.toml"))?;
-    ws.sync = Some(sync.clone());
-    save_config(&config_path, &cfg)?;
+    let res = crate::sync::execute_sync_login(
+        crate::sync::SyncLoginArgs {
+            provider: args.provider,
+            client_id: args.client_id,
+            folder: args.folder,
+            device_name: args.device_name,
+            sync_secs: args.sync_secs,
+            device_code_url: args.device_code_url,
+            token_url: args.token_url,
+            api_base: args.api_base,
+            emit_device_code_json: false,
+            apply_config: true,
+            dry_run: args.dry_run,
+        },
+        cli_workspace,
+        cli_config,
+    )
+    .await?;
 
     Ok(json!({
-        "status": "logged_in",
-        "workspace": workspace,
-        "config_path": config_path.display().to_string(),
-        "token_path": token_path.display().to_string(),
-        "sync": sync,
+        "status": if res.dry_run { "dry_run" } else { "logged_in" },
+        "workspace": res.workspace,
+        "config_path": res.config_path.display().to_string(),
+        "token_path": res.token_path.display().to_string(),
+        "sync": res.sync,
     }))
 }
 

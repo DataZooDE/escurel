@@ -37,6 +37,7 @@ mod local;
 mod mcp_stdio;
 mod output;
 mod skill_io;
+mod sync;
 mod workflow;
 
 use std::path::PathBuf;
@@ -62,9 +63,9 @@ struct Cli {
     /// Path to `config.toml`.
     #[arg(long, env = "ESCUREL_CONFIG", global = true)]
     config: Option<PathBuf>,
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = Format::Json, global = true)]
-    format: Format,
+    /// Output format (`json` for gateway commands; `sync` defaults to clean human text unless `--json` or `--format json` is passed).
+    #[arg(long, value_enum, global = true)]
+    format: Option<Format>,
     /// Shorthand for `--format json`.
     #[arg(long, global = true)]
     json: bool,
@@ -82,6 +83,9 @@ enum CliCommand {
     /// Manage the opt-in local Solo `escurel-runner` (`up | down | status | detect`).
     #[command(subcommand)]
     Runner(local::RunnerCmd),
+    /// Manage per-workspace sync configuration, health, login, migration, and crash recovery.
+    #[command(subcommand)]
+    Sync(sync::SyncCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -181,22 +185,52 @@ enum Command {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let fmt = if cli.json { Format::Json } else { cli.format };
+    let is_sync_cmd = matches!(&cli.cmd, CliCommand::Sync(_));
+    let sync_streams_ndjson = matches!(
+        &cli.cmd,
+        CliCommand::Sync(
+            sync::SyncCmd::Login(sync::SyncLoginArgs {
+                emit_device_code_json: true,
+                ..
+            }) | sync::SyncCmd::Set(sync::SyncSetArgs {
+                emit_progress_json: true,
+                ..
+            }) | sync::SyncCmd::Recover(sync::SyncRecoverArgs {
+                emit_progress_json: true,
+                ..
+            })
+        )
+    );
+    let json_explicit = cli.json || cli.format == Some(Format::Json);
+    let fmt = if cli.json {
+        Format::Json
+    } else {
+        cli.format.unwrap_or(Format::Json)
+    };
     if let Err(e) = run(cli).await {
         // JSON-on-stderr error contract: an agent parses this; a human
         // still reads it. Always non-zero exit.
         let msg = output::error_text(&e);
-        let body = json!({ "error": msg });
-        match fmt {
-            Format::Json => eprintln!("{}", serde_json::to_string_pretty(&body).unwrap()),
-            Format::Table => eprintln!("error: {msg}"),
+        if is_sync_cmd && !json_explicit && !sync_streams_ndjson {
+            eprintln!("error: {msg}");
+        } else {
+            let body = json!({ "error": msg });
+            match fmt {
+                Format::Json => eprintln!("{}", serde_json::to_string_pretty(&body).unwrap()),
+                Format::Table => eprintln!("error: {msg}"),
+            }
         }
         std::process::exit(1);
     }
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let fmt = if cli.json { Format::Json } else { cli.format };
+    let json_explicit = cli.json || cli.format == Some(Format::Json);
+    let fmt = if cli.json {
+        Format::Json
+    } else {
+        cli.format.unwrap_or(Format::Json)
+    };
     let config_path = cli.config.as_deref();
 
     let cmd = match cli.cmd {
@@ -223,6 +257,10 @@ async fn run(cli: Cli) -> Result<()> {
         CliCommand::Runner(cmd) => {
             let value = local::cmd_runner(cmd, cli.workspace.as_deref(), config_path).await?;
             output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        CliCommand::Sync(cmd) => {
+            sync::cmd_sync(cmd, cli.workspace.as_deref(), config_path, json_explicit).await?;
             return Ok(());
         }
         CliCommand::Core(cmd) => cmd,
