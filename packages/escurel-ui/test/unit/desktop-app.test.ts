@@ -597,13 +597,15 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       }`,
     });
 
-    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
-    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('3');
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('0');
+    expect(await page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('5');
 
     await nav('explore');
     await page.waitForSelector('#explore-mount > *');
     await emit('#explore-mount', 'escurel-counts-changed', { drafts: 1 });
-    expect(await page.locator('#nav-explore-badge').textContent()).toBe('1');
+    expect(await page.locator('#nav-explore-badge').textContent()).toBe('0');
+    expect(await page.locator('#nav-inbox-badge').textContent()).toBe('4');
 
     await nav('inbox');
     await page.waitForSelector('#inbox-mount > *');
@@ -1094,8 +1096,9 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
         workspace: 'personal',
       });
     });
-    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('1');
-    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('2');
+    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('0');
+    expect(await page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('3');
 
     // Mount Runs panel while push is connected -> pushActive=true and zero 2.5s timers.
     await nav('runs');
@@ -1162,7 +1165,8 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
       (window as any).__drafts = [{ draft_id: 'd-missed-1' }, { draft_id: 'd-missed-2' }];
       (window as any).__emitTauriEvent('escurel://push-state', { connected: true, workspace: 'personal' });
     });
-    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('2');
+    expect(await page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
     await expect
       .poll(() => page.evaluate(() => Array.from((window as any).__activeIntervals.values())))
       .toContain(60_000);
@@ -1237,9 +1241,10 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     // Wait past the 250ms debounce so flushPendingPushEvents calls probeLiveCounts({ force: true }) while probing is still true.
     await page.waitForTimeout(350);
 
-    // Release the first (stale empty) probe; the queued follow-up probe must drain immediately and show badge "2".
+    // Release the first (stale empty) probe; the queued follow-up probe must drain immediately and show unified inbox badge "2".
     await page.evaluate(() => (window as any).__releaseDraftProbe());
-    await expect.poll(() => page.locator('#nav-explore-badge').textContent()).toBe('2');
+    await expect.poll(() => page.locator('#nav-inbox-badge').textContent()).toBe('2');
+    expect(await page.locator('#nav-explore-badge').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
   });
 
   it('does not let a stale subscribe_push_cmd response clobber an earlier live push-state event', async () => {
@@ -1600,5 +1605,105 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(await page.locator('#toast-slot .toast[data-run-id="run-ok-2"]').textContent()).toContain('post-hook failed');
     // And since document.hidden is true, failure also fires OS notification!
     await expect.poll(() => page.evaluate(() => ((window as any).__notifs as unknown[]).length)).toBe(2);
+  });
+
+  it('boots cleanly into mobile shell without CLI and uses camelCase IPC keys + share-error toast', async () => {
+    await open({
+      running: false,
+      on: `(cmd, args) => {
+        if (cmd === 'platform_info_cmd') return { os: 'android', mobile: true };
+        if (cmd === 'get_snapshot') {
+          return {
+            app_version: '1.0.0',
+            platform_os: 'android',
+            binary_path: null,
+            status: null,
+            detected_folders: [],
+            detected_clients: [],
+            detected_env_keys: [],
+            detected_harnesses: [],
+            content_counts: { skills: 0, drafts: 0, docs: 0, total: 0 },
+            data_dir: '/data/user/0/io.escurel.desktop/files',
+            default_root: null,
+            autostart_enabled: false,
+            remote_gateways: [
+              { name: 'desk', url: 'https://desk.ts.net', workspace: 'personal', has_token_file: true },
+              { name: 'work', url: 'https://work.ts.net', workspace: 'team', has_token_file: true },
+            ],
+            active_target: 'remote:desk',
+            sync_health: null,
+            maintenance_lock: null,
+            pending_migration: null,
+            error: null,
+          };
+        }
+        if (cmd === 'outbox_list_cmd') return [];
+        if (cmd === 'outbox_enqueue_text_cmd') return { event_id: 'evt-t1', queued_count: 1 };
+        if (cmd === 'outbox_enqueue_file_cmd') return { event_id: 'evt-f1', queued_count: 1 };
+        if (cmd === 'outbox_flush_cmd') return { delivered: 1, failed: 0, remaining: 0, errors: [] };
+        if (cmd === 'set_active_target_cmd') return { active_target: 'remote:work' };
+        if (cmd === 'mcp_call_cmd') {
+          const name = args?.params?.name;
+          if (name === 'list_drafts') return { structuredContent: { drafts: [{ draft_id: 'm1' }] } };
+          if (name === 'list_inbox') return { structuredContent: { events: [{ event_id: 'e1', label_skill: 'note' }], has_more: false } };
+          if (name === 'list_skills') return { structuredContent: { skills: [{ id: 'note', title: 'Note' }] } };
+          if (name === 'list_instances') return { structuredContent: { instances: [] } };
+        }
+        return undefined;
+      }`,
+    });
+
+    // Must NOT render "Escurel CLI not found" shell; must show mobile shell + unified badge from reachable remote target.
+    expect(await page.locator('#shell-missing').evaluate((el) => el.classList.contains('hidden'))).toBe(true);
+    expect(await page.locator('#shell-app').evaluate((el) => el.classList.contains('hidden'))).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.dataset.platform)).toBe('android');
+    await expect.poll(() => page.locator('#mobile-inbox-badge').textContent()).toBe('2');
+
+    // Quick Capture text sends camelCase labelSkill (not label_skill).
+    await page.locator('#mobile-capture-pill').click();
+    await page.locator('#qc-body').fill('Hello from Android');
+    await page.locator('#qc-skill').fill('note');
+    await page.locator('#qc-submit-btn').click();
+    await expect.poll(() => page.locator('#qc-receipt-title').textContent()).toContain('Captured');
+
+    // Quick Capture file sends camelCase bytesB64 and labelSkill (not bytes_b64 / label_skill).
+    await page.locator('#qc-cancel-btn').click();
+    await page.locator('#mobile-capture-pill').click();
+    await page.locator('#qc-file-input').setInputFiles({
+      name: 'photo.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from('PNGDATA'),
+    });
+    await page.locator('#qc-skill').fill('photos');
+    await page.locator('#qc-submit-btn').click();
+    await expect.poll(() => page.locator('#qc-receipt-title').textContent()).toContain('Captured');
+    await page.locator('#qc-cancel-btn').click();
+
+    // Mobile target switcher sends camelCase targetId (not target_id) and never calls run_workspace_use_cmd.
+    await page.locator('#mobile-target-select').selectOption('remote:work::team');
+    await expect.poll(() =>
+      page.evaluate(() => (window as any).calls.some((c: any) => c.cmd === 'set_active_target_cmd')),
+    ).toBe(true);
+
+    const calls = await page.evaluate(() => (window as any).calls as Array<{ cmd: string; args: any }>);
+    const textCall = calls.find((c) => c.cmd === 'outbox_enqueue_text_cmd');
+    expect(textCall?.args).toMatchObject({ workspace: 'personal', labelSkill: 'note' });
+    expect('label_skill' in (textCall?.args ?? {})).toBe(false);
+
+    const fileCall = calls.find((c) => c.cmd === 'outbox_enqueue_file_cmd');
+    expect(fileCall?.args).toMatchObject({ workspace: 'personal', bytesB64: 'UE5HREFUQQ==', labelSkill: 'photos' });
+    expect('bytes_b64' in (fileCall?.args ?? {})).toBe(false);
+    expect('label_skill' in (fileCall?.args ?? {})).toBe(false);
+
+    const targetCall = calls.find((c) => c.cmd === 'set_active_target_cmd');
+    expect(targetCall?.args).toEqual({ targetId: 'remote:work' });
+    expect('target_id' in (targetCall?.args ?? {})).toBe(false);
+    expect(calls.some((c) => c.cmd === 'run_workspace_use_cmd')).toBe(false);
+
+    // Share error event surfaces user-visible toast feedback.
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('escurel://share-error', { detail: 'Shared file exceeds 50 MB limit.' }));
+    });
+    await expect.poll(() => page.locator('#toast-slot').textContent()).toContain('50 MB');
   });
 });
