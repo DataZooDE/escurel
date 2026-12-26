@@ -1,7 +1,7 @@
 import { expect, fixture, html } from '@open-wc/testing';
 import '../../src/components/knowledge-explorer/knowledge-explorer';
 import type { EscurelKnowledgeExplorer } from '../../src/components/knowledge-explorer/knowledge-explorer';
-import type { EscurelTransport } from '../../src/transport/types';
+import { normalizeNeighbours, type EscurelTransport } from '../../src/transport/types';
 import type { Instance, Skill } from '../../src/shared/types';
 
 function makeSkill(partial: Partial<Skill> & Pick<Skill, 'id'>): Skill {
@@ -207,5 +207,104 @@ describe('knowledge-explorer UX polish for data feeds and human labels', () => {
 
     const deltaLink = section.querySelector('[data-connection-page="markdown/instances/note/delta.md"]')!;
     expect(deltaLink.querySelector('.connection-dir')?.textContent?.trim()).to.equal('→');
+  });
+
+  it('deduplicates real escurel-server neighbours where inbound is a full path and outbound is a slug', async () => {
+    const skills: Skill[] = [
+      makeSkill({ id: 'note', title: 'Notes' }),
+      makeSkill({ id: 'decision', title: 'Decisions' }),
+    ];
+    const alphaPageId = 'markdown/instances/note/alpha.md';
+    const transport = {
+      listTools: async () => ['list_skills', 'list_instances', 'expand', 'neighbours', 'search'],
+      listSkills: async () => skills,
+      listInstances: async (skillId: string) => ({
+        instances:
+          skillId === 'note'
+            ? [
+                {
+                  page_id: alphaPageId,
+                  skill: 'note',
+                  frontmatter: { title: 'Alpha Note' },
+                  at: null,
+                },
+              ]
+            : [],
+        next_cursor: null,
+      }),
+      expand: async (pageId: string) => ({
+        page: { page_id: pageId, slug: 'alpha', skill: 'note', page_kind: 'instance' },
+        frontmatter: { title: 'Alpha Note' },
+        body: 'Links to [[beta-architecture]] and [[decision::adr-01]]',
+        blocks: [],
+        wikilinks_out: [],
+      }),
+      neighbours: async (pageId: string) =>
+        normalizeNeighbours(pageId, {
+          edges: [
+            {
+              src_page: 'markdown/instances/note/beta-architecture.md',
+              dst_page: pageId,
+              link_skill: 'note',
+            },
+            {
+              src_page: pageId,
+              dst_page: 'beta-architecture',
+              link_skill: 'note',
+            },
+            {
+              src_page: 'markdown/instances/decision/adr-01.md',
+              dst_page: pageId,
+              link_skill: 'note',
+            },
+            {
+              src_page: pageId,
+              dst_page: 'adr-01',
+              link_skill: 'decision',
+            },
+          ],
+        }),
+      listDrafts: async () => [],
+      search: async () => ({ hits: [] }),
+    } as unknown as EscurelTransport;
+
+    const el = await fixture<EscurelKnowledgeExplorer>(
+      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+    );
+    await el.bootstrap();
+    await el.updateComplete;
+
+    const root = el.shadowRoot!;
+    const noteRow = [...root.querySelectorAll('.skill-row')].find((b) =>
+      b.textContent?.includes('Notes'),
+    ) as HTMLButtonElement;
+    noteRow.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await el.updateComplete;
+
+    const alphaRow = [...root.querySelectorAll('.instance-row')].find((b) =>
+      b.textContent?.includes('Alpha Note'),
+    ) as HTMLButtonElement;
+    alphaRow.click();
+    await new Promise((r) => setTimeout(r, 40));
+    await el.updateComplete;
+
+    const section = root.querySelector('[data-connections-section]')!;
+    expect(section).to.exist;
+    expect(section.querySelector('.section-heading .count-badge')?.textContent?.trim()).to.equal('2');
+
+    const betaLinks = section.querySelectorAll(
+      '[data-connection-page="markdown/instances/note/beta-architecture.md"]',
+    );
+    expect(betaLinks).to.have.length(1);
+    expect(betaLinks[0]!.querySelector('.connection-dir')?.textContent?.trim()).to.equal('↔');
+    expect(section.querySelector('[data-connection-page="beta-architecture"]')).to.be.null;
+
+    const adrLinks = section.querySelectorAll(
+      '[data-connection-page="markdown/instances/decision/adr-01.md"]',
+    );
+    expect(adrLinks).to.have.length(1);
+    expect(adrLinks[0]!.querySelector('.connection-dir')?.textContent?.trim()).to.equal('↔');
+    expect(section.querySelector('[data-connection-page="adr-01"]')).to.be.null;
   });
 });

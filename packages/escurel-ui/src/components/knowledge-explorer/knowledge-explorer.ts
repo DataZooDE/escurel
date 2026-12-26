@@ -14,7 +14,7 @@ import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, Searc
 import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
 import { errorText } from '../../transport/errors';
 import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
-import { pageFile, pageSlug } from '../../shared/pageId';
+import { pageFile, pageSkill, pageSlug } from '../../shared/pageId';
 import { formatDateTime, formatShortDate } from '../../shared/time';
 import { confirmRow, confirmStyles } from '../shared/confirm';
 import type { NeighbourEdge } from '../../transport/types';
@@ -2010,11 +2010,21 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   private inferEdgeSkill(edge: NeighbourEdge): string {
+    const normPath = edge.page_id.trim().replace(/\\/g, '/');
+    const fromPath = pageSkill(normPath);
+    if (fromPath) return fromPath;
     if (edge.skill && edge.skill.trim()) return edge.skill.trim();
-    const parts = edge.page_id.replace(/\\/g, '/').split('/').filter(Boolean);
+    const parts = normPath.split('/').filter(Boolean);
     const instIdx = parts.indexOf('instances');
     if (instIdx >= 0 && parts[instIdx + 1]) return parts[instIdx + 1]!;
     return 'other';
+  }
+
+  private connectionDedupKey(edge: NeighbourEdge): string {
+    const normPath = edge.page_id.trim().replace(/\\/g, '/');
+    const skill = this.inferEdgeSkill(edge);
+    const slug = pageSlug(normPath.replace(/\.md$/i, ''), skill);
+    return `${skill}::${slug}`.toLowerCase().trim();
   }
 
   private renderPageDraftBanner(pageId: string) {
@@ -2055,28 +2065,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
       hasInbound: boolean;
       hasOutbound: boolean;
     };
-    const byPageId = new Map<string, ConnectionEntry>();
+    const pathRank = (pageId: string): number => {
+      const norm = pageId.trim().replace(/\\/g, '/');
+      if (norm.startsWith('markdown/')) return 2;
+      if (norm.includes('/')) return 1;
+      return 0;
+    };
+    const mergeEdge = (current: NeighbourEdge, incoming: NeighbourEdge): NeighbourEdge => {
+      const preferred = pathRank(incoming.page_id) > pathRank(current.page_id) ? incoming : current;
+      const other = preferred === incoming ? current : incoming;
+      const title = preferred.title || other.title;
+      const skill = pageSkill(preferred.page_id.trim().replace(/\\/g, '/')) ?? preferred.skill ?? other.skill;
+      if (preferred === current && title === current.title && skill === current.skill) {
+        return current;
+      }
+      return { ...preferred, title, skill };
+    };
+
+    const byKey = new Map<string, ConnectionEntry>();
     for (const edge of inbound) {
-      const existing = byPageId.get(edge.page_id);
+      const key = this.connectionDedupKey(edge);
+      const existing = byKey.get(key);
       if (existing) {
         existing.hasInbound = true;
+        existing.edge = mergeEdge(existing.edge, edge);
       } else {
-        byPageId.set(edge.page_id, { edge, hasInbound: true, hasOutbound: false });
+        byKey.set(key, { edge, hasInbound: true, hasOutbound: false });
       }
     }
     for (const edge of outbound) {
-      const existing = byPageId.get(edge.page_id);
+      const key = this.connectionDedupKey(edge);
+      const existing = byKey.get(key);
       if (existing) {
         existing.hasOutbound = true;
-        if (!existing.edge.title && edge.title) {
-          existing.edge = edge;
-        }
+        existing.edge = mergeEdge(existing.edge, edge);
       } else {
-        byPageId.set(edge.page_id, { edge, hasInbound: false, hasOutbound: true });
+        byKey.set(key, { edge, hasInbound: false, hasOutbound: true });
       }
     }
 
-    const deduped = [...byPageId.values()];
+    const deduped = [...byKey.values()];
     const bySkill = new Map<string, ConnectionEntry[]>();
     for (const entry of deduped) {
       const skill = this.inferEdgeSkill(entry.edge);
