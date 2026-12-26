@@ -2048,15 +2048,41 @@ export class EscurelKnowledgeExplorer extends LitElement {
   private renderConnectionsSection() {
     const inbound = this.neighbours?.inbound ?? [];
     const outbound = this.neighbours?.outbound ?? [];
-    const allEdges = [...inbound, ...outbound];
-    if (!allEdges.length) return nothing;
+    if (!inbound.length && !outbound.length) return nothing;
 
-    const bySkill = new Map<string, NeighbourEdge[]>();
-    for (const edge of allEdges) {
-      const skill = this.inferEdgeSkill(edge);
+    type ConnectionEntry = {
+      edge: NeighbourEdge;
+      hasInbound: boolean;
+      hasOutbound: boolean;
+    };
+    const byPageId = new Map<string, ConnectionEntry>();
+    for (const edge of inbound) {
+      const existing = byPageId.get(edge.page_id);
+      if (existing) {
+        existing.hasInbound = true;
+      } else {
+        byPageId.set(edge.page_id, { edge, hasInbound: true, hasOutbound: false });
+      }
+    }
+    for (const edge of outbound) {
+      const existing = byPageId.get(edge.page_id);
+      if (existing) {
+        existing.hasOutbound = true;
+        if (!existing.edge.title && edge.title) {
+          existing.edge = edge;
+        }
+      } else {
+        byPageId.set(edge.page_id, { edge, hasInbound: false, hasOutbound: true });
+      }
+    }
+
+    const deduped = [...byPageId.values()];
+    const bySkill = new Map<string, ConnectionEntry[]>();
+    for (const entry of deduped) {
+      const skill = this.inferEdgeSkill(entry.edge);
       const bucket = bySkill.get(skill);
-      if (bucket) bucket.push(edge);
-      else bySkill.set(skill, [edge]);
+      if (bucket) bucket.push(entry);
+      else bySkill.set(skill, [entry]);
     }
 
     const sortedGroups = [...bySkill.entries()].sort((a, b) => {
@@ -2068,20 +2094,27 @@ export class EscurelKnowledgeExplorer extends LitElement {
       <section class="connections-section" data-connections-section aria-label="Connections">
         <div class="section-heading">
           <span>Connections</span>
-          <span class="count-badge">${allEdges.length}</span>
+          <span class="count-badge">${deduped.length}</span>
         </div>
         <div class="connections-groups">
-          ${sortedGroups.map(([skill, edges]) => {
+          ${sortedGroups.map(([skill, entries]) => {
             const skillObj = this.skills.find((s) => s.id === skill);
             const label = skillObj?.title ?? skill;
             return html`
               <div class="connection-group" data-connection-skill=${skill}>
                 <div class="connection-group-head">
                   <span class="row-ellipsis">${label}</span>
-                  <span class="count-badge">${edges.length}</span>
+                  <span class="count-badge">${entries.length}</span>
                 </div>
-                ${edges.map(
-                  (edge) => html`
+                ${entries.map(({ edge, hasInbound, hasOutbound }) => {
+                  const glyph = hasInbound && hasOutbound ? '↔' : hasInbound ? '←' : '→';
+                  const dirLabel =
+                    hasInbound && hasOutbound
+                      ? 'Bidirectional link'
+                      : hasInbound
+                        ? 'Incoming link'
+                        : 'Outgoing link';
+                  return html`
                     <button
                       type="button"
                       class="connection-link"
@@ -2089,10 +2122,10 @@ export class EscurelKnowledgeExplorer extends LitElement {
                       @click=${() => void this.openEdge(edge)}
                     >
                       <span class="row-ellipsis">${this.edgeTitle(edge)}</span>
-                      <span class="connection-dir">${edge.direction === 'inbound' ? '←' : '→'}</span>
+                      <span class="connection-dir" title=${dirLabel} aria-label=${dirLabel}>${glyph}</span>
                     </button>
-                  `,
-                )}
+                  `;
+                })}
               </div>
             `;
           })}
