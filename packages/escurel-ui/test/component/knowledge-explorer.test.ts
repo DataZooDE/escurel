@@ -102,7 +102,7 @@ describe('<escurel-knowledge-explorer>', () => {
   it('renders 3 panes, loads skills tree + pending drafts when capability-gated', async () => {
     const transport = createFakeTransport({ includeDrafts: true });
     const el = await fixture<EscurelKnowledgeExplorer>(
-      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+      html`<escurel-knowledge-explorer .transport=${transport} .showDraftsInSidebar=${true}></escurel-knowledge-explorer>`,
     );
     await el.updateComplete;
     await new Promise((r) => setTimeout(r, 20));
@@ -237,7 +237,7 @@ describe('<escurel-knowledge-explorer>', () => {
   it('opens held-for-review draft with Approve & Discard actions', async () => {
     const transport = createFakeTransport();
     const el = await fixture<EscurelKnowledgeExplorer>(
-      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+      html`<escurel-knowledge-explorer .transport=${transport} .showDraftsInSidebar=${true}></escurel-knowledge-explorer>`,
     );
     await new Promise((r) => setTimeout(r, 30));
     await el.updateComplete;
@@ -389,7 +389,7 @@ describe('<escurel-knowledge-explorer>', () => {
     };
 
     const el = await fixture<EscurelKnowledgeExplorer>(
-      html`<escurel-knowledge-explorer .transport=${transport}></escurel-knowledge-explorer>`,
+      html`<escurel-knowledge-explorer .transport=${transport} .showDraftsInSidebar=${true}></escurel-knowledge-explorer>`,
     );
     await new Promise((r) => setTimeout(r, 30));
     await el.updateComplete;

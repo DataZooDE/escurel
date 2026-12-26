@@ -2,6 +2,8 @@ import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { theme } from '../../theme/theme.css';
 import type {
+  DiffDraftResponse,
+  Draft,
   Event as EscurelEvent,
   EventsPage,
   InboxDiagnostics,
@@ -20,6 +22,15 @@ import {
 } from '../../shared/routing';
 import '../shared/run-target';
 import '../shared/trigger-dialog';
+import '../shared/draft-review';
+import type {
+  DraftApproveEventDetail,
+  DraftDiscardEventDetail,
+  EscurelDraftReview,
+} from '../shared/draft-review';
+import { buildApprovalBrief } from '../../shared/draftSummary';
+import { HeldDecisionQueue, type HeldDecisionEntry } from '../../shared/heldDecisionQueue';
+import { groupInboxEvents, type InboxGroup } from '../../shared/inboxGrouping';
 import type { RunTargetChangeDetail } from '../shared/run-target';
 import { formatDateTime, formatShortDate } from '../../shared/time';
 import { describeRunEvent, hasRawBody } from '../../shared/runEventText';
@@ -58,7 +69,23 @@ interface SearchRow {
 }
 
 type QueueFilter = 'all' | 'unassigned' | 'assigned';
+type InboxFilter = 'all' | 'approvals' | 'captures';
 type AssistMode = 'search' | 'harness' | 'create';
+
+export interface InboxOutboxItem {
+  event_id: string;
+  title: string;
+  mime: string;
+  status: string;
+  error?: string;
+}
+
+interface HeldDraftDecision {
+  draft: Draft;
+  action: 'approve' | 'discard';
+  editedContent?: string;
+  title: string;
+}
 
 const HARNESS_POLL_MS = 2500;
 const HARNESS_POLL_MAX_MS = 90_000;
@@ -109,6 +136,9 @@ export class EscurelInboxPanel extends LitElement {
   @property({ attribute: false }) transport?: EscurelTransport;
   @property({ type: Boolean }) hideHeader = false;
   @property({ type: String }) initialEventId?: string;
+  @property({ type: String }) initialDraftId?: string;
+  @property({ attribute: false }) outboxItems?: InboxOutboxItem[];
+  @property({ type: Number }) holdMs = 8000;
   @property({ type: Boolean }) inlinePreview = false;
   @property({ type: Boolean }) pushActive = false;
 
@@ -116,7 +146,23 @@ export class EscurelInboxPanel extends LitElement {
   @state() private inbox: PagedRows = { events: [], hasMore: false };
   @state() private diagnostics?: InboxDiagnostics;
   @state() private queueFilter: QueueFilter = 'all';
+  @state() private inboxFilter: InboxFilter = 'all';
   @state() private selectedEventId?: string;
+  @state() private selectedDraftId?: string;
+
+  @state() private drafts: Draft[] = [];
+  @state() private canListDrafts = false;
+  @state() private draftDiffsById: Record<string, DiffDraftResponse> = {};
+  @state() private draftDiffErrorsById: Record<string, string> = {};
+  @state() private decidingDraftId?: string;
+  @state() private decidingDraftAction?: 'approve' | 'discard';
+
+  @state() private stackMode = false;
+  @state() private stackQueueIds: string[] = [];
+  @state() private stackSkippedIds: string[] = [];
+  @state() private stackTotal = 0;
+  @state() private heldDecisions: readonly HeldDecisionEntry<HeldDraftDecision>[] = [];
+  @state() private lastHeldId?: string;
 
   @state() private log: PagedRows = { events: [], hasMore: false };
   @state() private logLabelFilter = 'escurel:run';
@@ -181,6 +227,33 @@ export class EscurelInboxPanel extends LitElement {
   private copiedTimer?: ReturnType<typeof setTimeout>;
   private isConnectedLive = false;
   private pendingPushRefresh = false;
+  private decisionQueue = this.createDecisionQueue();
+
+  private createDecisionQueue(): HeldDecisionQueue<HeldDraftDecision> {
+    return new HeldDecisionQueue<HeldDraftDecision>({
+      holdMs: this.holdMs,
+      onChange: (entries) => {
+        this.heldDecisions = entries;
+        if (!entries.length) {
+          this.lastHeldId = undefined;
+        } else if (!this.lastHeldId || !entries.some((e) => e.id === this.lastHeldId)) {
+          this.lastHeldId = entries[entries.length - 1]!.id;
+        }
+        this.emitCountsChanged();
+      },
+      onCommitted: (_id, decision) => {
+        this.drafts = this.drafts.filter((d) => d.draft_id !== decision.draft.draft_id);
+        this.emitCountsChanged();
+      },
+      onCommitError: (_id, decision, err) => {
+        if (!this.drafts.some((d) => d.draft_id === decision.draft.draft_id)) {
+          this.drafts = [decision.draft, ...this.drafts];
+        }
+        this.errorMessage = `Failed to ${decision.action} "${decision.title}": ${errorText(err)}`;
+        this.emitCountsChanged();
+      },
+    });
+  }
 
   static override styles = [
     theme,
@@ -1214,12 +1287,233 @@ export class EscurelInboxPanel extends LitElement {
           grid-template-columns: 1fr;
         }
       }
+
+      /* ── Unified Inbox: Top Filter Pills, Stack Mode, Undo Bar, Outbox Banner ── */
+      .inbox-top-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #f8fafc);
+        flex: none;
+      }
+
+      .inbox-filter-pills {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .stack-launch-btn {
+        font-size: 0.84em;
+        font-weight: 600;
+        padding: 4px 11px;
+        border-radius: 999px;
+        border-color: color-mix(in srgb, #0b6b63 38%, transparent);
+        color: #084c46;
+        background: color-mix(in srgb, #0b6b63 9%, transparent);
+      }
+
+      .stack-launch-btn:hover {
+        background: color-mix(in srgb, #0b6b63 16%, transparent);
+      }
+
+      .outbox-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 8px 14px 0;
+        padding: 7px 11px;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, #b45309 38%, transparent);
+        background: #fffbeb;
+        color: #92400e;
+        font-size: 0.86em;
+        flex: none;
+      }
+
+      .outbox-banner-text {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .group-count-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 999px;
+        font-size: 0.72em;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        background: color-mix(in srgb, #0b6b63 14%, transparent);
+        color: #084c46;
+        flex: none;
+      }
+
+      .draft-row-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-size: 0.7em;
+        font-weight: 700;
+        border: 1px solid color-mix(in srgb, #0b6b63 32%, transparent);
+        background: #e6f4f1;
+        color: #084c46;
+        flex: none;
+      }
+
+      .undo-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 14px;
+        border-radius: 8px;
+        background: #0f172a;
+        color: #f8fafc;
+        font-size: 0.88em;
+        margin: 8px 14px 0;
+        flex: none;
+      }
+
+      .undo-bar button {
+        background: #ffffff;
+        color: #0f172a;
+        border-color: transparent;
+        font-weight: 600;
+        padding: 3px 10px;
+      }
+
+      .stack-shell {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 16px 20px 28px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        max-width: 820px;
+        width: 100%;
+        margin-inline: auto;
+        box-sizing: border-box;
+      }
+
+      .stack-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .stack-progress-track {
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--vscode-sideBar-background, #e2e8f0);
+        overflow: hidden;
+      }
+
+      .stack-progress-fill {
+        height: 100%;
+        background: #0b6b63;
+        transition: width 160ms ease;
+      }
+
+      .stack-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: 8px;
+        border-top: 1px solid var(--escurel-border);
+      }
+
+      .stack-shortcuts {
+        font-size: 0.8em;
+        color: var(--escurel-muted);
+      }
+
+      .stack-shortcuts kbd {
+        display: inline-block;
+        padding: 1px 5px;
+        border-radius: 4px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #f8fafc);
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 0.92em;
+        margin: 0 2px;
+      }
+
+      .stack-complete {
+        border: 1px solid var(--escurel-border);
+        border-radius: 12px;
+        padding: 28px 20px;
+        text-align: center;
+        background: var(--vscode-sideBar-background, #f8fafc);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
     `,
   ];
 
   private readonly onWindowKeydown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.previewOpen) {
-      this.previewOpen = false;
+    if (e.key === 'Escape') {
+      if (this.previewOpen) {
+        this.previewOpen = false;
+      } else if (this.stackMode) {
+        this.stackMode = false;
+      }
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+    const inEditable = path.some(
+      (n) =>
+        n instanceof HTMLElement &&
+        (n.tagName === 'INPUT' ||
+          n.tagName === 'TEXTAREA' ||
+          n.tagName === 'SELECT' ||
+          n.isContentEditable),
+    );
+    if (inEditable) return;
+
+    const k = e.key.toLowerCase();
+    if (k === 'z' && this.heldDecisions.length > 0) {
+      e.preventDefault();
+      this.undoLastDecision();
+      return;
+    }
+    if (!this.stackMode) return;
+    const current = this.currentStackDraft;
+    if (!current) return;
+    if (k === 'a') {
+      e.preventDefault();
+      const reviewEl = this.renderRoot.querySelector<EscurelDraftReview>('escurel-draft-review');
+      this.decideDraftInStack(current, 'approve', reviewEl?.getEditedContent());
+    } else if (k === 'r') {
+      e.preventDefault();
+      this.decideDraftInStack(current, 'discard');
+    } else if (k === 's') {
+      e.preventDefault();
+      this.skipCurrentStackDraft();
     }
   };
 
@@ -1232,6 +1526,7 @@ export class EscurelInboxPanel extends LitElement {
   override disconnectedCallback(): void {
     this.isConnectedLive = false;
     window.removeEventListener('keydown', this.onWindowKeydown);
+    void this.decisionQueue.flushNow();
     if (this.spotlightTimer) {
       clearTimeout(this.spotlightTimer);
       this.spotlightTimer = undefined;
@@ -1245,6 +1540,22 @@ export class EscurelInboxPanel extends LitElement {
       this.copiedTimer = undefined;
     }
     super.disconnectedCallback();
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('holdMs') && this.decisionQueue.size === 0) {
+      this.decisionQueue = this.createDecisionQueue();
+    }
+    if (changed.has('initialDraftId') && this.initialDraftId) {
+      const id = this.initialDraftId.trim();
+      if (id) {
+        this.tab = 'inbox';
+        this.stackMode = false;
+        if (this.inboxFilter === 'captures') this.inboxFilter = 'all';
+        this.selectedDraftId = id;
+        this.selectedEventId = undefined;
+      }
+    }
   }
 
   protected override updated(changed: PropertyValues<this>): void {
@@ -1261,6 +1572,10 @@ export class EscurelInboxPanel extends LitElement {
     }
     if (changed.has('initialEventId') && this.initialEventId) {
       this.selectEventById(this.initialEventId);
+    }
+    if (changed.has('initialDraftId') && this.initialDraftId) {
+      const id = this.initialDraftId.trim();
+      if (id) void this.ensureDraftDiff(id);
     }
   }
 
@@ -1295,13 +1610,29 @@ export class EscurelInboxPanel extends LitElement {
     const id = eventId.trim();
     if (!id) return;
     this.tab = 'inbox';
+    this.stackMode = false;
     this.initialEventId = id;
+    this.inboxFilter = this.inboxFilter === 'approvals' ? 'all' : this.inboxFilter;
     this.queueFilter = 'all';
+    this.selectedDraftId = undefined;
     if (this.visibleInboxEvents.some((ev) => ev.event_id === id)) {
       this.selectEvent(id);
     } else {
       this.selectedEventId = id;
     }
+  }
+
+  /** Programmatically focus a specific pending draft inside Inbox. */
+  selectDraftById(draftId: string): void {
+    const id = draftId.trim();
+    if (!id) return;
+    this.tab = 'inbox';
+    this.stackMode = false;
+    this.initialDraftId = id;
+    if (this.inboxFilter === 'captures') this.inboxFilter = 'all';
+    this.selectedDraftId = id;
+    this.selectedEventId = undefined;
+    void this.ensureDraftDiff(id);
   }
 
   /** Surface an external host or tool-result error inside the panel banner. */
@@ -1314,25 +1645,65 @@ export class EscurelInboxPanel extends LitElement {
     return this.inbox.events.filter((ev) => !extractTriageParentId(ev));
   }
 
-  private get filteredQueueEvents(): EscurelEvent[] {
-    const items = this.visibleInboxEvents;
+  private get visibleDrafts(): Draft[] {
+    const heldIds = new Set(this.heldDecisions.map((e) => e.id));
+    return this.drafts.filter((d) => !heldIds.has(d.draft_id));
+  }
+
+  private get groupedCaptures(): InboxGroup[] {
+    return groupInboxEvents(this.visibleInboxEvents);
+  }
+
+  private get filteredGroups(): InboxGroup[] {
+    const groups = this.groupedCaptures;
     if (this.queueFilter === 'unassigned') {
-      return items.filter((ev) => !ev.instance_page_id);
+      return groups.filter((g) => g.events.some((ev) => !ev.instance_page_id));
     }
     if (this.queueFilter === 'assigned') {
-      return items.filter((ev) => Boolean(ev.instance_page_id));
+      return groups.filter((g) => g.events.every((ev) => Boolean(ev.instance_page_id)));
     }
-    return items;
+    return groups;
+  }
+
+  private get filteredQueueEvents(): EscurelEvent[] {
+    return this.filteredGroups.map((g) => g.events[0]!);
+  }
+
+  private get selectedDraft(): Draft | undefined {
+    const drafts = this.visibleDrafts;
+    if (!drafts.length) return undefined;
+    if (this.selectedDraftId) {
+      const hit = drafts.find((d) => d.draft_id === this.selectedDraftId);
+      if (hit) return hit;
+    }
+    if (this.inboxFilter === 'approvals') return drafts[0];
+    if (this.inboxFilter === 'all' && !this.selectedEventId && this.filteredGroups.length === 0) {
+      return drafts[0];
+    }
+    return undefined;
+  }
+
+  private get selectedGroup(): InboxGroup | undefined {
+    const groups = this.filteredGroups;
+    if (!groups.length) return undefined;
+    if (this.selectedEventId) {
+      const hit = groups.find((g) => g.eventIds.includes(this.selectedEventId!));
+      if (hit) return hit;
+    }
+    return groups[0];
   }
 
   private get selectedEvent(): EscurelEvent | undefined {
-    const filtered = this.filteredQueueEvents;
-    if (!filtered.length) return undefined;
-    if (this.selectedEventId) {
-      const hit = filtered.find((ev) => ev.event_id === this.selectedEventId);
-      if (hit) return hit;
+    return this.selectedGroup?.events[0];
+  }
+
+  private get currentStackDraft(): Draft | undefined {
+    const visibleMap = new Map(this.visibleDrafts.map((d) => [d.draft_id, d]));
+    for (const id of this.stackQueueIds) {
+      const d = visibleMap.get(id);
+      if (d) return d;
     }
-    return filtered[0];
+    return undefined;
   }
 
   private get userSkills(): Skill[] {
@@ -1367,18 +1738,31 @@ export class EscurelInboxPanel extends LitElement {
       this.runtimes = rtRes.runtimes ?? [];
       this.skills = skillsRes ?? [];
       this.canDismiss = toolsRes.includes('dismiss_event');
+      this.canListDrafts =
+        Boolean(this.transport.listDrafts) &&
+        (toolsRes.length === 0 || toolsRes.includes('list_drafts'));
+      if (this.canListDrafts) {
+        await this.loadDrafts();
+      } else {
+        this.drafts = [];
+      }
       this.syncSelection();
       this.syncHarnessStatesFromInbox();
-      const selected = this.selectedEvent;
-      if (selected) {
-        this.syncCreateFormForEvent(selected);
-        if (!selected.instance_page_id) {
-          void this.ensureCandidates(selected);
-        } else {
-          void this.ensureTitleForPage(selected.instance_page_id);
+      if (this.selectedDraft) {
+        void this.ensureDraftDiff(this.selectedDraft.draft_id);
+      } else {
+        const selected = this.selectedEvent;
+        if (selected) {
+          this.syncCreateFormForEvent(selected);
+          if (!selected.instance_page_id) {
+            void this.ensureCandidates(selected);
+          } else {
+            void this.ensureTitleForPage(selected.instance_page_id);
+          }
         }
       }
       void this.prefetchCandidates();
+      this.emitCountsChanged();
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1390,7 +1774,146 @@ export class EscurelInboxPanel extends LitElement {
     }
   }
 
+  private async loadDrafts(): Promise<void> {
+    if (!this.transport?.listDrafts) return;
+    try {
+      const list = await this.transport.listDrafts();
+      const openOnly = (list ?? []).filter((d) => !d.status || d.status === 'open');
+      this.drafts = openOnly;
+    } catch {
+      // Leave existing drafts intact on transient error.
+    }
+  }
+
+  private async ensureDraftDiff(draftId: string): Promise<void> {
+    if (!this.transport?.diffDraft || !draftId) return;
+    if (this.draftDiffsById[draftId] || this.draftDiffErrorsById[draftId]) return;
+    try {
+      const diff = await this.transport.diffDraft(draftId);
+      this.draftDiffsById = { ...this.draftDiffsById, [draftId]: diff };
+    } catch (err) {
+      this.draftDiffErrorsById = { ...this.draftDiffErrorsById, [draftId]: errorText(err) };
+    }
+  }
+
+  private selectDraft(draftId: string): void {
+    this.selectedDraftId = draftId;
+    this.selectedEventId = undefined;
+    void this.ensureDraftDiff(draftId);
+  }
+
+  private async decideDraftDirect(
+    draft: Draft,
+    decision: 'approve' | 'discard',
+    editedContent?: string,
+  ): Promise<void> {
+    if (!this.transport || this.decidingDraftId) return;
+    const title = buildApprovalBrief(draft).headline;
+    this.decidingDraftId = draft.draft_id;
+    this.decidingDraftAction = decision;
+    this.errorMessage = '';
+    try {
+      const res =
+        decision === 'approve'
+          ? await this.transport.promoteDraft(
+              draft.draft_id,
+              editedContent ? { content: editedContent } : undefined,
+            )
+          : await this.transport.discardDraft(draft.draft_id);
+      if ((res as { ok?: boolean } | undefined)?.ok === false) {
+        throw new Error(`The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`);
+      }
+      this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
+      this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
+      this.statusOpenPageId = undefined;
+      this.syncSelection();
+      this.emitCountsChanged();
+    } catch (err) {
+      this.errorMessage = errorText(err);
+    } finally {
+      this.decidingDraftId = undefined;
+      this.decidingDraftAction = undefined;
+    }
+  }
+
+  private startReviewStack(): void {
+    const ids = this.visibleDrafts.map((d) => d.draft_id);
+    if (!ids.length) return;
+    this.stackQueueIds = ids;
+    this.stackSkippedIds = [];
+    this.stackTotal = ids.length;
+    this.stackMode = true;
+    this.tab = 'inbox';
+    void this.ensureDraftDiff(ids[0]!);
+  }
+
+  private decideDraftInStack(
+    draft: Draft,
+    action: 'approve' | 'discard',
+    editedContent?: string,
+  ): void {
+    const title = buildApprovalBrief(draft).headline;
+    this.stackQueueIds = this.stackQueueIds.filter((id) => id !== draft.draft_id);
+    this.stackSkippedIds = this.stackSkippedIds.filter((id) => id !== draft.draft_id);
+    this.lastHeldId = draft.draft_id;
+    this.decisionQueue.enqueue(
+      draft.draft_id,
+      { draft, action, ...(editedContent ? { editedContent } : {}), title },
+      async () => {
+        if (!this.transport) return;
+        const res =
+          action === 'approve'
+            ? await this.transport.promoteDraft(
+                draft.draft_id,
+                editedContent ? { content: editedContent } : undefined,
+              )
+            : await this.transport.discardDraft(draft.draft_id);
+        if ((res as { ok?: boolean } | undefined)?.ok === false) {
+          throw new Error(`The draft could not be ${action === 'approve' ? 'approved' : 'discarded'}.`);
+        }
+      },
+    );
+    const next = this.currentStackDraft;
+    if (next) void this.ensureDraftDiff(next.draft_id);
+  }
+
+  private skipCurrentStackDraft(): void {
+    const current = this.currentStackDraft;
+    if (!current) return;
+    const rest = this.stackQueueIds.filter((id) => id !== current.draft_id);
+    this.stackQueueIds = rest;
+    if (!this.stackSkippedIds.includes(current.draft_id)) {
+      this.stackSkippedIds = [...this.stackSkippedIds, current.draft_id];
+    }
+    const next = this.currentStackDraft;
+    if (next) void this.ensureDraftDiff(next.draft_id);
+  }
+
+  private undoLastDecision(): void {
+    const id = this.lastHeldId ?? this.heldDecisions[this.heldDecisions.length - 1]?.id;
+    if (!id) return;
+    const undone = this.decisionQueue.undo(id);
+    if (!undone) return;
+    if (this.stackMode) {
+      this.stackQueueIds = [id, ...this.stackQueueIds.filter((x) => x !== id)];
+    } else {
+      this.selectedDraftId = id;
+    }
+    void this.ensureDraftDiff(id);
+  }
+
   private syncSelection(): void {
+    const drafts = this.visibleDrafts;
+    if (this.initialDraftId && drafts.some((d) => d.draft_id === this.initialDraftId)) {
+      this.selectedDraftId = this.initialDraftId;
+      this.selectedEventId = undefined;
+      if (this.inboxFilter === 'captures') this.inboxFilter = 'all';
+      return;
+    }
+    if (this.selectedDraftId && drafts.some((d) => d.draft_id === this.selectedDraftId)) {
+      return;
+    }
+    this.selectedDraftId = undefined;
     const visible = this.visibleInboxEvents;
     if (this.initialEventId && visible.some((e) => e.event_id === this.initialEventId)) {
       this.selectedEventId = this.initialEventId;
@@ -1401,6 +1924,9 @@ export class EscurelInboxPanel extends LitElement {
     }
     const nextUnassigned = visible.find((e) => !e.instance_page_id);
     this.selectedEventId = nextUnassigned?.event_id ?? visible[0]?.event_id;
+    if (!this.selectedEventId && drafts.length > 0 && this.inboxFilter !== 'captures') {
+      this.selectedDraftId = drafts[0]!.draft_id;
+    }
   }
 
   private syncHarnessStatesFromInbox(): void {
@@ -1456,9 +1982,17 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   private emitCountsChanged(): void {
+    const groupedUnassignedCount = groupInboxEvents(
+      this.visibleInboxEvents.filter((ev) => !ev.instance_page_id),
+    ).length;
+    const draftCount = this.visibleDrafts.length;
     this.dispatchEvent(
-      new CustomEvent<{ inbox: number }>('escurel-counts-changed', {
-        detail: { inbox: this.visibleInboxEvents.length },
+      new CustomEvent<{ inbox: number; drafts: number; captures: number }>('escurel-counts-changed', {
+        detail: {
+          inbox: groupedUnassignedCount + draftCount,
+          drafts: draftCount,
+          captures: groupedUnassignedCount,
+        },
         bubbles: true,
         composed: true,
       }),
@@ -1626,7 +2160,8 @@ export class EscurelInboxPanel extends LitElement {
   }
 
   private selectEvent(eventId: string): void {
-    if (this.selectedEventId === eventId) return;
+    if (this.selectedEventId === eventId && !this.selectedDraftId) return;
+    this.selectedDraftId = undefined;
     this.selectedEventId = eventId;
     this.confirmDismissId = undefined;
     this.spotlightQuery = '';
@@ -1797,24 +2332,50 @@ export class EscurelInboxPanel extends LitElement {
       this.errorMessage = 'This transport does not support assign_event.';
       return;
     }
+    const group = this.groupedCaptures.find((g) => g.eventIds.includes(eventId));
+    const eventIds = group ? group.eventIds : [eventId];
     this.assigningId = eventId;
     this.errorMessage = '';
     try {
-      await this.transport.assignEvent(eventId, target);
+      const results = await Promise.allSettled(
+        eventIds.map((id) => this.transport!.assignEvent!(id, target)),
+      );
+      const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+      const failures = results
+        .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+        .map((r) => errorText(r.reason));
+
+      if (succeeded === 0) {
+        this.errorMessage = failures[0] || 'Could not assign event.';
+        return;
+      }
+
       // Best-effort settle any attached triage helper event so no orphan stays in Inbox.
-      const helper = this.harnessTriageByEvent[eventId];
-      if (helper?.helperEventId) {
-        void this.transport.assignEvent(helper.helperEventId, target).catch(() => {});
+      for (const id of eventIds) {
+        const helper = this.harnessTriageByEvent[id];
+        if (helper?.helperEventId) {
+          void this.transport.assignEvent(helper.helperEventId, target).catch(() => {});
+        }
       }
       this.lastCaptured = undefined;
       const display = labelHint || this.resolveTargetLabel(target);
-      this.statusMessage = `Assigned to ${display}.`;
+      if (failures.length > 0) {
+        this.errorMessage = `Assigned ${succeeded} of ${eventIds.length}; ${failures.length} failed: ${failures[0]}`;
+        this.statusMessage = '';
+      } else {
+        this.statusMessage =
+          eventIds.length > 1
+            ? `Assigned ${succeeded} events to ${display}.`
+            : `Assigned to ${display}.`;
+      }
       this.statusOpenPageId = target;
-      this.assignDrafts = { ...this.assignDrafts, [eventId]: '' };
+      const nextDrafts = { ...this.assignDrafts };
+      for (const id of eventIds) nextDrafts[id] = '';
+      this.assignDrafts = nextDrafts;
       await this.loadInbox(false);
       // Auto-advance to the next unassigned Inbox item.
       const next = this.visibleInboxEvents.find(
-        (ev) => !ev.instance_page_id && ev.event_id !== eventId,
+        (ev) => !ev.instance_page_id && !eventIds.includes(ev.event_id),
       );
       this.selectedEventId = next?.event_id ?? this.visibleInboxEvents[0]?.event_id;
       if (next) {
@@ -1833,21 +2394,45 @@ export class EscurelInboxPanel extends LitElement {
       this.errorMessage = 'This transport does not support dismiss_event.';
       return;
     }
+    const group = this.groupedCaptures.find((g) => g.eventIds.includes(ev.event_id));
+    const eventIds = group ? group.eventIds : [ev.event_id];
     this.dismissingId = ev.event_id;
     this.errorMessage = '';
     try {
-      await this.transport.dismissEvent(ev.event_id);
-      const helper = this.harnessTriageByEvent[ev.event_id];
-      if (helper?.helperEventId) {
-        void this.transport.dismissEvent(helper.helperEventId).catch(() => {});
-      }
+      const results = await Promise.allSettled(
+        eventIds.map((id) => this.transport!.dismissEvent!(id)),
+      );
+      const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+      const failures = results
+        .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+        .map((r) => errorText(r.reason));
+
       this.confirmDismissId = undefined;
-      this.statusMessage = `Dismissed "${ev.title || ev.event_id}".`;
+      if (succeeded === 0) {
+        this.errorMessage = failures[0] || 'Could not dismiss event.';
+        return;
+      }
+
+      for (const id of eventIds) {
+        const helper = this.harnessTriageByEvent[id];
+        if (helper?.helperEventId) {
+          void this.transport.dismissEvent(helper.helperEventId).catch(() => {});
+        }
+      }
+      if (failures.length > 0) {
+        this.errorMessage = `Dismissed ${succeeded} of ${eventIds.length}; ${failures.length} failed: ${failures[0]}`;
+        this.statusMessage = '';
+      } else {
+        this.statusMessage =
+          eventIds.length > 1
+            ? `Dismissed ${succeeded} events from "${ev.title || ev.event_id}".`
+            : `Dismissed "${ev.title || ev.event_id}".`;
+      }
       this.statusOpenPageId = undefined;
       this.lastCaptured = undefined;
       await this.loadInbox(false);
       const next = this.visibleInboxEvents.find(
-        (item) => !item.instance_page_id && item.event_id !== ev.event_id,
+        (item) => !item.instance_page_id && !eventIds.includes(item.event_id),
       );
       this.selectedEventId = next?.event_id ?? this.visibleInboxEvents[0]?.event_id;
       if (next) {
@@ -2280,13 +2865,7 @@ export class EscurelInboxPanel extends LitElement {
         }),
       );
       this.statusOpenPageId = ev.instance_page_id ?? undefined;
-      this.dispatchEvent(
-        new CustomEvent('escurel-counts-changed', {
-          detail: {},
-          bubbles: true,
-          composed: true,
-        }),
-      );
+      this.emitCountsChanged();
       await this.loadInbox(false);
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -3191,26 +3770,239 @@ export class EscurelInboxPanel extends LitElement {
     `;
   }
 
+  private renderOutboxBanner() {
+    const items = this.outboxItems ?? [];
+    if (!items.length) return nothing;
+    const summary = items
+      .slice(0, 2)
+      .map((item) => item.title || item.event_id)
+      .join(', ');
+    const more = items.length > 2 ? ` +${items.length - 2} more` : '';
+    const firstErr = items.find((item) => item.error)?.error;
+    return html`
+      <div class="outbox-banner" data-outbox-banner role="status">
+        <span class="outbox-banner-text">
+          <strong>Offline outbox (${items.length}):</strong>
+          <span>${summary}${more}</span>
+          ${firstErr ? html`<span class="muted">(${firstErr})</span>` : nothing}
+        </span>
+        <button
+          type="button"
+          data-action="retry-outbox"
+          @click=${() =>
+            this.dispatchEvent(
+              new CustomEvent('escurel-outbox-flush', { bubbles: true, composed: true }),
+            )}
+        >
+          Retry
+        </button>
+      </div>
+    `;
+  }
+
+  private renderUndoBar() {
+    if (!this.heldDecisions.length) return nothing;
+    const latest =
+      this.heldDecisions.find((e) => e.id === this.lastHeldId) ??
+      this.heldDecisions[this.heldDecisions.length - 1]!;
+    const verb = latest.item.action === 'approve' ? 'Approved' : 'Discarded';
+    const extra = this.heldDecisions.length > 1 ? ` (+${this.heldDecisions.length - 1} more queued)` : '';
+    return html`
+      <div class="undo-bar" data-undo-bar role="status">
+        <span>${verb} "${latest.item.title}"${extra} — committing shortly</span>
+        <button type="button" data-action="undo-decision" @click=${() => this.undoLastDecision()}>
+          Undo (Z)
+        </button>
+      </div>
+    `;
+  }
+
+  private renderStackMode() {
+    const current = this.currentStackDraft;
+    const remaining = this.stackQueueIds.filter((id) =>
+      this.visibleDrafts.some((d) => d.draft_id === id),
+    ).length;
+    const total = Math.max(this.stackTotal, remaining);
+    const done = Math.max(0, total - remaining);
+    const step = current ? done + 1 : total;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+
+    return html`
+      <div class="stack-shell" data-stack-mode>
+        <div class="stack-header">
+          <div>
+            <strong>Review stack</strong>
+            <span class="muted"> · ${current ? `${step} of ${total}` : `${total} of ${total} complete`}</span>
+          </div>
+          <button
+            type="button"
+            data-action="exit-stack"
+            @click=${() => {
+              this.stackMode = false;
+            }}
+          >
+            Exit stack
+          </button>
+        </div>
+        <div class="stack-progress-track" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100">
+          <div class="stack-progress-fill" style=${`width:${pct}%`}></div>
+        </div>
+        ${this.renderUndoBar()}
+        ${current
+          ? html`
+              <escurel-draft-review
+                .draft=${current}
+                .diff=${this.draftDiffsById[current.draft_id]}
+                .diffError=${this.draftDiffErrorsById[current.draft_id] ?? ''}
+                @draft-approve=${(e: CustomEvent<DraftApproveEventDetail>) =>
+                  this.decideDraftInStack(e.detail.draft, 'approve', e.detail.editedContent)}
+                @draft-discard=${(e: CustomEvent<DraftDiscardEventDetail>) =>
+                  this.decideDraftInStack(e.detail.draft, 'discard')}
+              ></escurel-draft-review>
+              <div class="stack-actions">
+                <span class="stack-shortcuts">
+                  Shortcuts: <kbd>A</kbd> Approve · <kbd>R</kbd> Discard · <kbd>S</kbd> Skip · <kbd>Z</kbd> Undo
+                </span>
+                <div class="candidate-actions">
+                  <button
+                    type="button"
+                    data-action="stack-skip"
+                    @click=${() => this.skipCurrentStackDraft()}
+                  >
+                    Skip (S)
+                  </button>
+                </div>
+              </div>
+            `
+          : html`
+              <div class="stack-complete" data-stack-complete>
+                <strong>All caught up</strong>
+                <span class="muted">
+                  ${this.stackSkippedIds.length
+                    ? `${this.stackSkippedIds.length} draft${this.stackSkippedIds.length === 1 ? '' : 's'} skipped for later.`
+                    : 'Every draft in this stack has been decided.'}
+                </span>
+                <div class="candidate-actions">
+                  ${this.stackSkippedIds.length
+                    ? html`<button
+                        type="button"
+                        @click=${() => {
+                          this.stackQueueIds = [...this.stackSkippedIds];
+                          this.stackSkippedIds = [];
+                        }}
+                      >
+                        Review skipped (${this.stackSkippedIds.length})
+                      </button>`
+                    : nothing}
+                  <button
+                    type="button"
+                    class="primary"
+                    @click=${() => {
+                      this.stackMode = false;
+                    }}
+                  >
+                    Back to Inbox
+                  </button>
+                </div>
+              </div>
+            `}
+      </div>
+    `;
+  }
+
   private renderInboxView() {
-    const visible = this.visibleInboxEvents;
-    if (!visible.length) {
+    if (this.stackMode) {
+      return this.renderStackMode();
+    }
+
+    const drafts = this.visibleDrafts;
+    const allGroups = this.groupedCaptures;
+    const showTopPills = true;
+
+    const topBar = showTopPills
+      ? html`
+          <div class="inbox-top-bar">
+            <div class="inbox-filter-pills" role="group" aria-label="Filter inbox category">
+              <button
+                type="button"
+                class="filter-chip"
+                data-inbox-filter="all"
+                aria-pressed=${this.inboxFilter === 'all' ? 'true' : 'false'}
+                @click=${() => {
+                  this.inboxFilter = 'all';
+                }}
+              >
+                All (${drafts.length + allGroups.length})
+              </button>
+              <button
+                type="button"
+                class="filter-chip"
+                data-inbox-filter="approvals"
+                aria-pressed=${this.inboxFilter === 'approvals' ? 'true' : 'false'}
+                @click=${() => {
+                  this.inboxFilter = 'approvals';
+                  if (drafts[0]) this.selectDraft(drafts[0].draft_id);
+                }}
+              >
+                Approvals (${drafts.length})
+              </button>
+              <button
+                type="button"
+                class="filter-chip"
+                data-inbox-filter="captures"
+                aria-pressed=${this.inboxFilter === 'captures' ? 'true' : 'false'}
+                @click=${() => {
+                  this.inboxFilter = 'captures';
+                  this.selectedDraftId = undefined;
+                }}
+              >
+                Captures (${allGroups.length})
+              </button>
+            </div>
+            ${drafts.length > 0
+              ? html`<button
+                  type="button"
+                  class="stack-launch-btn"
+                  data-action="review-stack"
+                  @click=${() => this.startReviewStack()}
+                >
+                  Review stack (${drafts.length})
+                </button>`
+              : nothing}
+          </div>
+        `
+      : nothing;
+
+    const showDrafts = this.inboxFilter !== 'captures';
+    const showCaptures = this.inboxFilter !== 'approvals';
+    const visibleDraftList = showDrafts ? drafts : [];
+    const filteredGroups = showCaptures ? this.filteredGroups : [];
+
+    if (!visibleDraftList.length && !filteredGroups.length && !allGroups.length && !drafts.length) {
       return html`
+        ${topBar}
+        ${this.renderOutboxBanner()}
+        ${this.renderUndoBar()}
         <div class="empty-state empty-state-margin" role="status">
           ${this.loading ? 'Loading inbox…' : 'Inbox is clear. Capture an event to trigger a run.'}
         </div>
       `;
     }
 
-    const unassignedCount = visible.filter((ev) => !ev.instance_page_id).length;
-    const assignedCount = visible.length - unassignedCount;
-    const showFilters = unassignedCount > 0 && assignedCount > 0;
-    const filtered = this.filteredQueueEvents;
-    const selected = this.selectedEvent;
+    const unassignedCount = allGroups.filter((g) => g.events.some((ev) => !ev.instance_page_id)).length;
+    const assignedCount = allGroups.length - unassignedCount;
+    const showSubFilters = showCaptures && unassignedCount > 0 && assignedCount > 0;
+    const selectedDraft = showDrafts ? this.selectedDraft : undefined;
+    const selectedGroup = !selectedDraft && showCaptures ? this.selectedGroup : undefined;
+    const selected = selectedGroup?.events[0];
 
     return html`
+      ${topBar}
+      ${this.renderOutboxBanner()}
+      ${this.renderUndoBar()}
       <div class="triage-split">
         <aside class="queue-pane" aria-label="Inbox queue">
-          ${showFilters
+          ${showSubFilters
             ? html`
                 <div class="queue-filters" role="group" aria-label="Filter inbox items">
                   <button
@@ -3222,7 +4014,7 @@ export class EscurelInboxPanel extends LitElement {
                       this.queueFilter = 'all';
                     }}
                   >
-                    All (${visible.length})
+                    All (${allGroups.length})
                   </button>
                   <button
                     type="button"
@@ -3250,7 +4042,32 @@ export class EscurelInboxPanel extends LitElement {
               `
             : nothing}
           <div class="queue-list" @keydown=${this.onQueueKey}>
-            ${filtered.map((ev) => {
+            ${visibleDraftList.map((d) => {
+              const brief = buildApprovalBrief(d, this.draftDiffsById[d.draft_id]);
+              const isSelected = selectedDraft?.draft_id === d.draft_id;
+              return html`
+                <button
+                  type="button"
+                  class="inbox-row draft-queue-row"
+                  data-draft-id=${d.draft_id}
+                  aria-current=${isSelected ? 'true' : 'false'}
+                  @click=${() => this.selectDraft(d.draft_id)}
+                >
+                  <div class="row-top">
+                    <span class="row-title" title=${brief.headline}>${brief.headline}</span>
+                    ${d.created_at
+                      ? html`<span class="row-date" title=${formatDateTime(d.created_at)}>${formatShortDate(d.created_at)}</span>`
+                      : nothing}
+                  </div>
+                  <div class="row-bottom">
+                    <span class="row-meta">${brief.skillLabel}</span>
+                    <span class="draft-row-tag">${brief.isNewPage ? 'New draft' : 'Approval'}</span>
+                  </div>
+                </button>
+              `;
+            })}
+            ${filteredGroups.map((group) => {
+              const ev = group.events[0]!;
               const diag = this.diagnostics?.events?.[ev.event_id];
               const cands = this.candidatesByEvent[ev.event_id];
               const hasSuggested = Boolean(
@@ -3259,7 +4076,7 @@ export class EscurelInboxPanel extends LitElement {
               const status = this.humanizeStatus(ev, diag, { hasSuggestedCandidate: hasSuggested });
               const rowStatusLabel =
                 status.label === 'Match suggested' ? 'Suggested' : status.label;
-              const isSelected = selected?.event_id === ev.event_id;
+              const isSelected = !selectedDraft && selected?.event_id === ev.event_id;
               return html`
                 <button
                   type="button"
@@ -3270,11 +4087,14 @@ export class EscurelInboxPanel extends LitElement {
                   @click=${() => this.selectEvent(ev.event_id)}
                 >
                   <div class="row-top">
-                    <span class="row-title" title=${ev.title || ev.event_id}>
-                      ${ev.title || ev.event_id}
+                    <span class="row-title" title=${group.representativeTitle}>
+                      ${group.representativeTitle}
                     </span>
-                    ${ev.at
-                      ? html`<span class="row-date" title=${formatDateTime(ev.at)}>${formatShortDate(ev.at)}</span>`
+                    ${group.count > 1
+                      ? html`<span class="group-count-badge" data-group-count=${group.count}>${group.count}</span>`
+                      : nothing}
+                    ${group.latestTimestamp
+                      ? html`<span class="row-date" title=${formatDateTime(group.latestTimestamp)}>${formatShortDate(group.latestTimestamp)}</span>`
                       : nothing}
                   </div>
                   <div class="row-bottom">
@@ -3288,7 +4108,7 @@ export class EscurelInboxPanel extends LitElement {
                 </button>
               `;
             })}
-            ${this.inbox.hasMore
+            ${showCaptures && this.inbox.hasMore
               ? html`<button
                   type="button"
                   class="queue-more"
@@ -3300,9 +4120,25 @@ export class EscurelInboxPanel extends LitElement {
           </div>
         </aside>
         <section class="detail-pane" aria-label="Selected inbox item">
-          ${selected
-            ? this.renderDetailPane(selected)
-            : html`<div class="empty-state">Select an inbox item to triage it.</div>`}
+          ${selectedDraft
+            ? html`<div class="detail-inner">
+                <escurel-draft-review
+                  .draft=${selectedDraft}
+                  .diff=${this.draftDiffsById[selectedDraft.draft_id]}
+                  .diffError=${this.draftDiffErrorsById[selectedDraft.draft_id] ?? ''}
+                  .busy=${this.decidingDraftId === selectedDraft.draft_id}
+                  .busyAction=${this.decidingDraftId === selectedDraft.draft_id
+                    ? this.decidingDraftAction
+                    : undefined}
+                  @draft-approve=${(e: CustomEvent<DraftApproveEventDetail>) =>
+                    void this.decideDraftDirect(e.detail.draft, 'approve', e.detail.editedContent)}
+                  @draft-discard=${(e: CustomEvent<DraftDiscardEventDetail>) =>
+                    void this.decideDraftDirect(e.detail.draft, 'discard')}
+                ></escurel-draft-review>
+              </div>`
+            : selected
+              ? this.renderDetailPane(selected)
+              : html`<div class="empty-state">Select an inbox item to triage it.</div>`}
         </section>
       </div>
     `;
@@ -3311,7 +4147,7 @@ export class EscurelInboxPanel extends LitElement {
   override render() {
     const summary = summarizeOnlineRuntimes(this.runtimes);
     const hasOnline = summary.onlineCount > 0;
-    const inboxCount = this.visibleInboxEvents.length;
+    const inboxCount = this.visibleDrafts.length + this.groupedCaptures.length;
     const statusAndActions = html`
       ${hasOnline
         ? nothing
@@ -3323,6 +4159,16 @@ export class EscurelInboxPanel extends LitElement {
           >
             Runner offline · Start
           </button>`}
+      <button
+        type="button"
+        data-action="quick-capture"
+        @click=${() =>
+          this.dispatchEvent(
+            new CustomEvent('escurel-quick-capture', { bubbles: true, composed: true }),
+          )}
+      >
+        + Capture
+      </button>
       <button
         type="button"
         class="primary"

@@ -310,8 +310,11 @@ export class McpAppTransport implements EscurelTransport {
     return this.callTool<DiffDraftResponse>('diff_draft', { draft_id: draftId });
   }
 
-  promoteDraft(draftId: string): Promise<PromoteDraftResponse> {
-    return this.callTool<PromoteDraftResponse>('promote_draft', { draft_id: draftId });
+  promoteDraft(draftId: string, opts?: { content?: string }): Promise<PromoteDraftResponse> {
+    return this.callTool<PromoteDraftResponse>('promote_draft', {
+      draft_id: draftId,
+      ...(opts?.content ? { content: opts.content } : {}),
+    });
   }
 
   discardDraft(draftId: string): Promise<DiscardDraftResponse> {

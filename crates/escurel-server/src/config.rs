@@ -4721,6 +4721,20 @@ impl EscurelConfig {
             None
         };
 
+        let companion_tokens = if self.auth.is_none() {
+            let parent_dir = self
+                .local_token_file
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(self.data_dir.as_path());
+            Some(Arc::new(escurel_local::CompanionTokenVerifier::new(
+                escurel_local::default_companion_tokens_path(parent_dir),
+            )))
+        } else {
+            None
+        };
+
         let embedder = Arc::new(self.build_embedder().await?);
         // Before any workspace is indexed: a key the provider rejects would
         // otherwise end the boot at the first page.
@@ -5024,6 +5038,7 @@ impl EscurelConfig {
             watch_configs,
             peer_sync_configs,
             local_token,
+            companion_tokens,
             recovery_notices: preflight.recovery_notices,
             reembed_outcomes,
             fts_refresh: self.fts_refresh,

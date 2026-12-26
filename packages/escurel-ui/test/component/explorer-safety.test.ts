@@ -159,7 +159,9 @@ describe('<escurel-knowledge-explorer> navigation (UI-14, UI-16)', () => {
 
 describe('<escurel-knowledge-explorer> draft decisions (UI-15, UI-17, UI-34)', () => {
   it('tells drafts apart by proposed title and new/update', async () => {
-    const { root } = await mount();
+    const { el, root } = await mount();
+    el.showDraftsInSidebar = true;
+    await el.updateComplete;
     const names = [...root.querySelectorAll('.draft-item')].map((b) => b.textContent!.replace(/\s+/g, ' ').trim());
     expect(names[0]).to.include('Order 200 cases').and.include('Update');
     expect(names[1]).to.include('Order 90 cases').and.include('New');
@@ -275,6 +277,8 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
   it('picks up new drafts live but leaves an edited page alone', async () => {
     let drafts = [draft('01DRAFTONE', 'Order 200 cases')];
     const { el, root } = await mount({ listDrafts: async () => drafts });
+    el.showDraftsInSidebar = true;
+    await el.updateComplete;
     drafts = [...drafts, draft('01DRAFTTWO', 'Order 90 cases')];
     await el.refreshLive();
     await settle(el);

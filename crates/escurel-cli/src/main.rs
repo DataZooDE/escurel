@@ -35,6 +35,7 @@ mod json_file;
 mod kindfix;
 mod local;
 mod mcp_stdio;
+mod mobile;
 mod output;
 mod skill_io;
 mod sync;
@@ -86,6 +87,9 @@ enum CliCommand {
     /// Manage per-workspace sync configuration, health, login, migration, and crash recovery.
     #[command(subcommand)]
     Sync(sync::SyncCmd),
+    /// Pair and manage mobile companion devices (`pair | status | unpair`).
+    #[command(subcommand)]
+    Mobile(mobile::MobileCmd),
     /// Core CLI commands.
     #[command(flatten)]
     Core(Command),
@@ -261,6 +265,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         CliCommand::Sync(cmd) => {
             sync::cmd_sync(cmd, cli.workspace.as_deref(), config_path, json_explicit).await?;
+            return Ok(());
+        }
+        CliCommand::Mobile(cmd) => {
+            mobile::cmd_mobile(cmd, cli.workspace.as_deref(), config_path, json_explicit)?;
             return Ok(());
         }
         CliCommand::Core(cmd) => cmd,

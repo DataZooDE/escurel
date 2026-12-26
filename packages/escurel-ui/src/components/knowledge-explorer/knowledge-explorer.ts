@@ -57,6 +57,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
     initialSkillId: { type: String },
     initialDraftId: { type: String },
     hostCapabilities: { attribute: false },
+    showDraftsInSidebar: { type: Boolean },
   };
 
   /**
@@ -64,6 +65,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
    * sent as an `escurel-<name>` event. Without them those actions are not offered.
    */
   @property({ attribute: false }) hostCapabilities: HostCapabilities = [];
+  @property({ type: Boolean }) showDraftsInSidebar = false;
 
   @property({ attribute: false }) transport: EscurelTransport | undefined;
   @property({ type: String }) initialPageId: string | undefined;
@@ -887,6 +889,91 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .confirm-wrap {
         padding: 8px 16px;
       }
+      .page-draft-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 8px 16px 0;
+        padding: 7px 12px;
+        border-radius: 7px;
+        border: 1px solid #fcd34d;
+        background: #fffbeb;
+        color: #92400e;
+        font-size: 0.88em;
+      }
+      .page-draft-banner button {
+        border: 1px solid #f59e0b;
+        background: #ffffff;
+        color: #92400e;
+        font-weight: 600;
+        font-size: 0.9em;
+        padding: 3px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .page-draft-banner button:hover {
+        background: #fef3c7;
+      }
+      .connections-section {
+        margin: 12px 16px 24px;
+        padding: 14px 16px;
+        border: 1px solid var(--escurel-border);
+        border-radius: 10px;
+        background: var(--vscode-sideBar-background, #f8fafc);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .connections-groups {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 10px;
+      }
+      .connection-group {
+        border: 1px solid var(--escurel-border);
+        border-radius: 8px;
+        background: var(--vscode-editor-background, #ffffff);
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .connection-group-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 0.8em;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        color: var(--escurel-muted);
+      }
+      .connection-link {
+        width: 100%;
+        text-align: left;
+        border: none;
+        border-radius: 6px;
+        padding: 4px 6px;
+        background: transparent;
+        color: var(--vscode-foreground, #0f172a);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 0.88em;
+        cursor: pointer;
+      }
+      .connection-link:hover {
+        background: var(--vscode-list-hoverBackground, #f1f5f9);
+      }
+      .connection-dir {
+        font-size: 0.74em;
+        color: var(--escurel-muted);
+        flex-shrink: 0;
+      }
     `,
   ];
 
@@ -1648,7 +1735,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
   }
 
   private renderDraftsSection(urgent = false) {
-    if (!this.canListDrafts) return nothing;
+    if (!this.showDraftsInSidebar || !this.canListDrafts) return nothing;
     return html`
       <section class=${`drafts-section${urgent ? ' is-urgent' : ''}`}>
         <div class="section-heading">
@@ -1702,7 +1789,8 @@ export class EscurelKnowledgeExplorer extends LitElement {
       dataFeedSkills.some((s) => s.id === (this.activeView as { skillId: string }).skillId);
     const activeIsSystem =
       this.activeView.kind === 'skill' && isSystemSkillId(this.activeView.skillId);
-    const hasPendingDrafts = this.canListDrafts && this.drafts.length > 0;
+    const hasPendingDrafts =
+      this.showDraftsInSidebar && this.canListDrafts && this.drafts.length > 0;
     return html`
       <aside class="pane-catalogue" aria-label="Knowledge catalogue">
         <div class="brand-row">
@@ -2276,6 +2364,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
             </div>`
           : nothing}
         ${banners}
+        ${this.renderPageDraftBanner(view.pageId)}
         ${this.rawMode
           ? html`
               <div class="raw-wrap">
@@ -2302,9 +2391,102 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   .hasSideRail=${true}
                   @escurel-message=${this.onPageMessage}
                 ></escurel-page-as-ui>
+                ${this.renderConnectionsSection()}
               </div>
             `}
       </main>
+    `;
+  }
+
+  private inferEdgeSkill(edge: NeighbourEdge): string {
+    if (edge.skill && edge.skill.trim()) return edge.skill.trim();
+    const parts = edge.page_id.replace(/\\/g, '/').split('/').filter(Boolean);
+    const instIdx = parts.indexOf('instances');
+    if (instIdx >= 0 && parts[instIdx + 1]) return parts[instIdx + 1]!;
+    return 'other';
+  }
+
+  private renderPageDraftBanner(pageId: string) {
+    const matching = this.drafts.filter((d) => d.target_page_id === pageId);
+    if (!matching.length) return nothing;
+    const count = matching.length;
+    const targetDraft = matching[0]!;
+    return html`
+      <div class="page-draft-banner" data-page-draft-banner role="status">
+        <span>
+          ${count} pending draft${count === 1 ? '' : 's'} for this page — Review in Inbox
+        </span>
+        <button
+          type="button"
+          data-action="open-inbox-draft"
+          @click=${() =>
+            this.dispatchEvent(
+              new CustomEvent<{ draftId: string }>('escurel-open-inbox-draft', {
+                detail: { draftId: targetDraft.draft_id },
+                bubbles: true,
+                composed: true,
+              }),
+            )}
+        >
+          Review in Inbox
+        </button>
+      </div>
+    `;
+  }
+
+  private renderConnectionsSection() {
+    const inbound = this.neighbours?.inbound ?? [];
+    const outbound = this.neighbours?.outbound ?? [];
+    const allEdges = [...inbound, ...outbound];
+    if (!allEdges.length) return nothing;
+
+    const bySkill = new Map<string, NeighbourEdge[]>();
+    for (const edge of allEdges) {
+      const skill = this.inferEdgeSkill(edge);
+      const bucket = bySkill.get(skill);
+      if (bucket) bucket.push(edge);
+      else bySkill.set(skill, [edge]);
+    }
+
+    const sortedGroups = [...bySkill.entries()].sort((a, b) => {
+      if (a[1].length !== b[1].length) return b[1].length - a[1].length;
+      return a[0].localeCompare(b[0]);
+    });
+
+    return html`
+      <section class="connections-section" data-connections-section aria-label="Connections">
+        <div class="section-heading">
+          <span>Connections</span>
+          <span class="count-badge">${allEdges.length}</span>
+        </div>
+        <div class="connections-groups">
+          ${sortedGroups.map(([skill, edges]) => {
+            const skillObj = this.skills.find((s) => s.id === skill);
+            const label = skillObj?.title ?? skill;
+            return html`
+              <div class="connection-group" data-connection-skill=${skill}>
+                <div class="connection-group-head">
+                  <span class="row-ellipsis">${label}</span>
+                  <span class="count-badge">${edges.length}</span>
+                </div>
+                ${edges.map(
+                  (edge) => html`
+                    <button
+                      type="button"
+                      class="connection-link"
+                      data-connection-page=${edge.page_id}
+                      @click=${() => void this.openEdge(edge)}
+                    >
+                      <span class="row-ellipsis">${this.edgeTitle(edge)}</span>
+                      <span class="connection-dir">${edge.direction === 'inbound' ? '←' : '→'}</span>
+                    </button>
+                  `,
+                )}
+              </div>
+            `;
+          })}
+        </div>
+      </section>
     `;
   }
 

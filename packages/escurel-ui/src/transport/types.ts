@@ -479,7 +479,7 @@ export interface EscurelTransport {
   listDrafts(): Promise<Draft[]>;
   getDraft(draftId: string): Promise<Draft>;
   diffDraft?(draftId: string): Promise<DiffDraftResponse>;
-  promoteDraft(draftId: string): Promise<PromoteDraftResponse>;
+  promoteDraft(draftId: string, opts?: { content?: string }): Promise<PromoteDraftResponse>;
   discardDraft(draftId: string): Promise<DiscardDraftResponse>;
 
   // Phase 2 capability-aware methods (all 3 concrete adapters implement these).
