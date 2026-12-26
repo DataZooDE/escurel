@@ -157,8 +157,8 @@ export class SkillPageEditor implements vscode.CustomReadonlyEditorProvider {
     );
     const nonce = newNonce();
     return `<!doctype html><html><head><meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
-<style>body{margin:0}</style></head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+<style nonce="${nonce}">body{margin:0}</style></head>
 <body><escurel-skill-page></escurel-skill-page><script type="module" nonce="${nonce}" src="${script}"></script></body></html>`;
   }
 }

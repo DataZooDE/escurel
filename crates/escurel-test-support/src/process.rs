@@ -145,6 +145,8 @@ pub struct ConfigOverrides {
     pub demo_dir: Option<std::path::PathBuf>,
     /// Request-body limit of `POST /mcp` in bytes; `None` keeps the 16 MiB default.
     pub mcp_max_body_bytes: Option<usize>,
+    /// Default MCP tool profile (`ESCUREL_MCP_TOOL_PROFILE`); `None` keeps `Full`.
+    pub mcp_tool_profile: Option<escurel_server::ToolProfile>,
     /// Request-body limit of `POST /ingest/upload` in bytes; `None` keeps the 16 MiB default.
     pub ingest_max_body_bytes: Option<usize>,
     /// Outbound capture webhook URL. `Some` exercises the
@@ -604,6 +606,7 @@ impl EscurelProcess {
             mcp_max_body_bytes: overrides
                 .mcp_max_body_bytes
                 .unwrap_or(escurel_server::DEFAULT_MAX_BODY_BYTES),
+            mcp_tool_profile: overrides.mcp_tool_profile.unwrap_or_default(),
             ingest_max_body_bytes: overrides
                 .ingest_max_body_bytes
                 .unwrap_or(escurel_server::DEFAULT_MAX_BODY_BYTES),

@@ -20,7 +20,7 @@ pub mod document;
 pub mod remote;
 pub mod rows;
 pub mod rows_write;
-mod sql_view;
+pub(crate) mod sql_view;
 mod sql_view_search;
 pub use sql_view_search::ProjectionRefresh;
 
@@ -436,6 +436,38 @@ impl Indexer {
             "skill `{skill}` is a read-only `{kind}` backend; its instances are managed by \
              {how}, not update_page (the binding is server-managed and immutable)"
         )))
+    }
+
+    /// Guard for `delete_page` (soft-delete/archive): allows removing uploaded
+    /// `document` instances while keeping `sql_view`/`openapi`/`mcp` projections
+    /// protected. `update_page` and `move_page` continue using
+    /// [`Self::backend_read_only_rejection`].
+    pub async fn backend_delete_rejection(
+        &self,
+        page_id: &str,
+        content: &str,
+    ) -> Result<Option<String>, IndexerError> {
+        let Ok(parsed) = parse(content) else {
+            return Ok(None);
+        };
+        if parsed.frontmatter.page_kind != PageKind::Instance {
+            return Ok(None);
+        }
+        let skill = parsed
+            .frontmatter
+            .fields
+            .get("skill")
+            .and_then(escurel_md::YamlValue::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if skill.is_empty() {
+            return Ok(None);
+        }
+        let binding = self.skill_backend(&skill).await?;
+        if binding.kind == BackendKind::Document {
+            return Ok(None);
+        }
+        self.backend_read_only_rejection(page_id, content).await
     }
 
     /// The stored page's `layer` frontmatter, or `None` when the page does

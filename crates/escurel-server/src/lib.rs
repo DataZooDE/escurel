@@ -45,10 +45,13 @@ pub mod config_keys;
 mod config_probe;
 pub mod credential_policy;
 pub mod egress;
+pub mod embedding_probe;
 mod event_claims;
 pub mod group_directory;
 mod health;
 mod live_dispatch;
+pub mod local_mode;
+pub mod local_watch;
 mod mcp;
 mod mirror_write;
 pub mod pack;
@@ -74,7 +77,13 @@ mod write_back_sql;
 mod ws;
 
 pub use config::{BootedServer, ConfigError, EscurelConfig};
-pub use health::{AlwaysReady, ReadinessProbe, ReadinessReport};
+pub use health::{
+    AlwaysReady, PeerSyncStatus, ReadinessProbe, ReadinessReport, WatchConflict, WatchError,
+    WatchStatus,
+};
+pub use mcp::ToolProfile;
+#[doc(hidden)]
+pub use mirror_write::IndexerWorkingCopy;
 pub use server::{
     AutonomyLintMode, DEFAULT_EVENT_CLAIM_BOOT_GRACE, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_SHUTDOWN_DRAIN, EmbedderFactory, EventAclMode, ServerConfig, ServerError, ServerHandle,

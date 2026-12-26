@@ -4,7 +4,7 @@
   "description": "Skills, instances, events and runs of an escurel gateway, inside VS Code.",
   "version": "0.1.0",
   "publisher": "datazoo",
-  "license": "SEE LICENSE IN ../../LICENSE",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/DataZooDE/escurel",
@@ -23,6 +23,8 @@
     "onCommand:escurel.focusMode.enter",
     "onCommand:escurel.focusMode.exit",
     "onCommand:escurel.focusMode.toggle",
+    "onCommand:escurel.openInbox",
+    "onCommand:escurel.openInspector",
     "onCommand:escurel.openOverview",
     "onCommand:escurel.search",
     "onCommand:escurel.showDetails",
@@ -46,6 +48,12 @@
           "default": "http://127.0.0.1:8080",
           "description": "The one escurel gateway this window talks to (its /mcp and /ws live under this origin)."
         },
+        "escurel.workspace": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional workspace name on a local multi-workspace escurel gateway (e.g. \"personal\" or \"acme-team\"). Leave empty to use the gateway's default /mcp endpoint."
+        },
         "escurel.evolveEndpoint": {
           "type": "string",
           "scope": "application",
@@ -57,6 +65,12 @@
           "scope": "application",
           "default": "",
           "description": "OIDC issuer URL for signing in (the gateway trusts it). Leave empty for a gateway that runs without a verifier (dev / on-host): no token is sent."
+        },
+        "escurel.auth.localTokenFile": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Path to a local bearer token file (supports ~/ expansion) used when escurel.auth.issuer is empty (for local mode)."
         },
         "escurel.auth.clientId": {
           "type": "string",
@@ -125,6 +139,30 @@
       {
         "command": "escurel.signOut",
         "title": "Sign out",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.switchWorkspace",
+        "title": "Switch workspace…",
+        "icon": "$(layers)",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.openConflict",
+        "title": "Open sync conflict",
+        "icon": "$(warning)",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.openBaseFile",
+        "title": "Open base file",
+        "icon": "$(go-to-file)",
+        "category": "Escurel"
+      },
+      {
+        "command": "escurel.compareConflictWithBase",
+        "title": "Compare with base",
+        "icon": "$(diff)",
         "category": "Escurel"
       },
       {
@@ -562,6 +600,18 @@
         "icon": "$(home)"
       },
       {
+        "command": "escurel.openInspector",
+        "title": "Open inspector",
+        "category": "Escurel",
+        "icon": "$(inspect)"
+      },
+      {
+        "command": "escurel.openInbox",
+        "title": "Open inbox",
+        "category": "Escurel",
+        "icon": "$(inbox)"
+      },
+      {
         "command": "escurel.focusMode.enter",
         "title": "Switch to focus view",
         "category": "Escurel",
@@ -830,6 +880,18 @@
           "when": "false"
         },
         {
+          "command": "escurel.openConflict",
+          "when": "false"
+        },
+        {
+          "command": "escurel.openBaseFile",
+          "when": "false"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "false"
+        },
+        {
           "command": "escurel.viewSkill",
           "when": "false"
         },
@@ -980,6 +1042,11 @@
           "group": "navigation@1"
         },
         {
+          "command": "escurel.openInbox",
+          "when": "view == escurel.inbox",
+          "group": "navigation@0"
+        },
+        {
           "command": "escurel.refresh",
           "when": "view == escurel.inbox",
           "group": "navigation@1"
@@ -998,6 +1065,11 @@
           "command": "escurel.filterKnowledge",
           "when": "view == escurel.knowledge",
           "group": "navigation@4"
+        },
+        {
+          "command": "escurel.switchWorkspace",
+          "when": "view == escurel.knowledge",
+          "group": "navigation@6"
         },
         {
           "command": "escurel.clearKnowledgeFilter",
@@ -1147,6 +1219,36 @@
           "group": "inline"
         },
         {
+          "command": "escurel.openConflict",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "inline@1"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "inline@2"
+        },
+        {
+          "command": "escurel.openBaseFile",
+          "when": "view == escurel.knowledge && viewItem == knowledge.syncConflict",
+          "group": "navigation"
+        },
+        {
+          "command": "escurel.openConflict",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "inline@1"
+        },
+        {
+          "command": "escurel.compareConflictWithBase",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "inline@2"
+        },
+        {
+          "command": "escurel.openBaseFile",
+          "when": "view == escurel.awaiting && viewItem == awaiting.syncConflict",
+          "group": "navigation"
+        },
+        {
           "command": "escurel.chat.addToFocus",
           "when": "view == escurel.knowledge && viewItem == instance",
           "group": "3_chat@1"
@@ -1175,6 +1277,11 @@
           "command": "escurel.startSkill",
           "when": "view == escurel.knowledge && viewItem =~ /^(instance|skill)/",
           "group": "2_run@1"
+        },
+        {
+          "command": "escurel.openInbox",
+          "when": "view == escurel.inbox && viewItem == event",
+          "group": "inline"
         },
         {
           "command": "escurel.openInstance",
@@ -1539,6 +1646,7 @@
   },
   "scripts": {
     "build": "node esbuild.mjs --production",
+    "vscode:prepublish": "npm run build",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.webview.json",
     "lint": "eslint . && node scripts/lint-hex.mjs && node scripts/gen-calm-tokens.mjs --check",
@@ -1549,7 +1657,7 @@
     "test:visual": "scripts/visual.sh",
     "test:integration": "node esbuild.mjs --production && node ./dist/test/integration/runTests.js",
     "test": "npm run typecheck && npm run lint && npm run test:unit && npm run test:component",
-    "package": "npm run build && vsce package -o escurel-$npm_package_version.vsix",
+    "package": "vsce package --no-dependencies -o escurel-$npm_package_version.vsix",
     "test:visual:update": "scripts/visual.sh --update-snapshots=all",
     "test:e2e": "playwright test -c test/e2e/playwright.config.ts"
   },
@@ -1561,6 +1669,7 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@escurel/ui": "file:../../packages/escurel-ui",
     "@eslint/js": "^9.39.5",
     "@open-wc/testing": "^4.0.0",
     "@playwright/test": "1.63.0",
@@ -1589,8 +1698,10 @@
       "description": "The extension only talks to the configured escurel gateway. In a Restricted Mode window the gateway and sign-in settings come from your user settings, never from the folder.",
       "restrictedConfigurations": [
         "escurel.gatewayUrl",
+        "escurel.workspace",
         "escurel.evolveEndpoint",
         "escurel.auth.issuer",
+        "escurel.auth.localTokenFile",
         "escurel.auth.clientId",
         "escurel.auth.scopes",
         "escurel.shellHarness",

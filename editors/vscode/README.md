@@ -4,6 +4,25 @@ Skills, instances, events and runs of one escurel gateway, inside VS Code.
 The binding spec is `docs/SPEC.md`; backend prerequisites and their
 degradations are tracked in `docs/BACKEND_GAPS.md`.
 
+## Quick install & local mode
+
+Release builds of the `escurel` CLI embed this extension's `.vsix` directly inside the binary:
+
+```sh
+escurel connect vscode                # installs embedded .vsix + writes user settings.json
+escurel connect vscode --code-bin cursor
+```
+
+When connected to a local multi-workspace daemon (`ESCUREL_MODE=local`, `http://127.0.0.1:8080`):
+
+- **Loopback local bearer auth (`escurel.auth.localTokenFile`):** Automatically authenticates
+  against the `0600` local bearer token file. For security, `localTokenFile` is strictly refused on
+  non-loopback gateway URLs (and `escurel connect vscode --server https://...` omits/removes it).
+- **Workspace switcher (`/w/<name>/mcp`):** Switch between configured local workspaces (`personal`,
+  `work`, `team`, …) directly from VS Code.
+- **Sync Conflicts view:** Lists OS cloud-sync conflict copies and `PeerMirror` conflict files
+  surfaced by `/w/<name>/readyz` so you can diff, merge, and clean them up without losing edits.
+
 ## What you can do
 
 - **Browse and read** skills and their instances (Knowledge), search, follow wikilinks; an instance opens as a

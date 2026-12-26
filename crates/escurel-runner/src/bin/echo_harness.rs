@@ -13,7 +13,9 @@
 //!   With [`ECHO_STDIN_TURNS_ENV`] set, stdin is a conversation instead
 //!   (#820): the task on the first line, then one JSON string per message a
 //!   human injected into the run; the fold note carries them.
-//! - **stdout**: a JSON [`escurel_runner_harness::HarnessOutcome`]
+//! - **stdout**: one `{"transcript": …}` line per step (each `/mcp` call, its
+//!   answer, a closing message), then on the LAST line a JSON
+//!   [`escurel_runner_harness::HarnessOutcome`]
 //!   (`{ ok, status, summary, tool_calls, produced_instance? }`).
 //! - exit `0` on a clean run; non-zero with a stderr message on failure.
 //!
@@ -39,6 +41,7 @@ use std::sync::Mutex;
 use escurel_runner_harness::{
     ECHO_STDIN_TURNS_ENV, ECHO_TRANSCRIPT_ENV, HarnessOutcome, HarnessStatus, HarnessTask, Usage,
 };
+use escurel_types::redact::scrub;
 use serde_json::{Value, json};
 
 /// The messages injected into this run so far, in arrival order.
@@ -112,8 +115,14 @@ fn main() -> ExitCode {
         eprintln!("echo-harness: {e}");
         return ExitCode::FAILURE;
     }
-    match run(&task) {
+    let result = run(&task);
+    match &result {
+        Ok(outcome) => transcribe(&task.token, "message", None, None, &outcome.summary),
+        Err(e) => transcribe(&task.token, "error", None, None, e),
+    }
+    match result {
         Ok(outcome) => match serde_json::to_string(&outcome) {
+            // The outcome is the LAST line: the adapter reads it there.
             Ok(s) => {
                 println!("{s}");
                 ExitCode::SUCCESS
@@ -146,6 +155,41 @@ fn print_scripted_transcript(task: &HarnessTask) -> Result<(), String> {
     Ok(())
 }
 
+/// The most text one transcript line carries.
+const TRANSCRIPT_TEXT_CHARS: usize = 2000;
+
+/// Print one step of the run as a `{"transcript": …}` line, which the adapter
+/// turns into the run's stored transcript. A scripted run
+/// ([`ECHO_TRANSCRIPT_ENV`]) prints its script and nothing else.
+fn transcribe(token: &str, kind: &str, name: Option<&str>, args: Option<&Value>, text: &str) {
+    if std::env::var_os(ECHO_TRANSCRIPT_ENV).is_some() {
+        return;
+    }
+    println!("{}", transcript_line(token, kind, name, args, text));
+}
+
+fn transcript_line(
+    token: &str,
+    kind: &str,
+    name: Option<&str>,
+    args: Option<&Value>,
+    text: &str,
+) -> String {
+    let text: String = scrub(text, &[token])
+        .chars()
+        .take(TRANSCRIPT_TEXT_CHARS)
+        .collect();
+    let mut entry = json!({ "kind": kind, "text": text });
+    if let Some(name) = name {
+        entry["name"] = json!(name);
+    }
+    if let Some(args) = args {
+        entry["args"] = args.clone();
+    }
+    // Once more over the whole line, for the arguments.
+    scrub(&json!({ "transcript": entry }).to_string(), &[token])
+}
+
 /// A blocking MCP-over-HTTP tool call against the packaged endpoint.
 struct Mcp {
     endpoint: String,
@@ -164,6 +208,16 @@ impl Mcp {
 
     /// Call one tool, returning its `result` object (or a flattened error).
     fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        transcribe(&self.token, "tool_call", Some(name), Some(&args), "");
+        let result = self.request(name, args);
+        match &result {
+            Ok(v) => transcribe(&self.token, "tool_result", Some(name), None, &v.to_string()),
+            Err(e) => transcribe(&self.token, "error", Some(name), None, e),
+        }
+        result
+    }
+
+    fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         let resp = self
             .http
             .post(&self.endpoint)
@@ -211,7 +265,13 @@ fn render_frontmatter(value: Option<&Value>) -> String {
     let mut out = String::from("---\n");
     for (key, val) in obj {
         let rendered = match val {
-            Value::String(s) => s.clone(),
+            Value::String(s) => {
+                if needs_yaml_quoting(s) {
+                    yaml_quote(s)
+                } else {
+                    s.clone()
+                }
+            }
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => n.to_string(),
             Value::Null => String::new(),
@@ -223,6 +283,52 @@ fn render_frontmatter(value: Option<&Value>) -> String {
     }
     out.push_str("---\n");
     out
+}
+
+/// Whether a string frontmatter value must be double-quoted so YAML parsers
+/// and Escurel's `frontmatter_wikilink_unquoted` lint preserve it as a string.
+fn needs_yaml_quoting(s: &str) -> bool {
+    if s.is_empty() || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return true;
+    }
+    if s.contains("[[") || s.contains("]]") || s.contains(": ") || s.contains(" #") {
+        return true;
+    }
+    if s.chars().any(|c| {
+        matches!(
+            c,
+            '\n' | '\r'
+                | '\t'
+                | '"'
+                | '\\'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | ','
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '%'
+                | '@'
+                | '`'
+        )
+    }) {
+        return true;
+    }
+    if s.starts_with(['-', '?', ':']) {
+        return true;
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+    ) {
+        return true;
+    }
+    s.parse::<f64>().is_ok()
 }
 
 /// The page's frontmatter without the row's source columns: for a `rows` instance, `expand` merges
@@ -1581,6 +1687,35 @@ mod tests {
         ];
         let picked = pick_event(&inbox, Some("NEW")).expect("an event");
         assert_eq!(picked["event_id"], "NEW");
+    }
+
+    #[test]
+    fn render_frontmatter_quotes_wikilinks_and_yaml_specials() {
+        let fm = json!({
+            "kind": "instance",
+            "skill": "claim",
+            "id": "fnol-24902",
+            "policy": "[[triage-policy::fnol-default]]",
+            "note": "has: colon",
+            "flag": "true"
+        });
+        let rendered = render_frontmatter(Some(&fm));
+        assert!(
+            rendered.contains("policy: \"[[triage-policy::fnol-default]]\"\n"),
+            "wikilink must be double-quoted to avoid frontmatter_wikilink_unquoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("note: \"has: colon\"\n"),
+            "colon-space scalar must be quoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("flag: \"true\"\n"),
+            "boolean-like string must be quoted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("kind: instance\n"),
+            "plain scalar stays unquoted:\n{rendered}"
+        );
     }
 
     #[test]

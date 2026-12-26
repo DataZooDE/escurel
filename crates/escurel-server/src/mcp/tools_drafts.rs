@@ -985,7 +985,15 @@ pub(super) async fn tool_create_draft(
     // refusing on the byte CAS — which made the review path worse at merging
     // than the unreviewed one. `None` with no CRDT backend: there is then no
     // base snapshot to merge against, and promotion keeps the byte CAS.
+    //
+    // Also `None` for a draft BORN stale (its hash names another head): the live
+    // version is not the one it was written against, and recording it would let
+    // promotion swap a guard that conflicts for one that passes, and overwrite
+    // the head. A draft that names no base keeps the version, its only guard.
+    let born_stale = a.base_sha256.as_deref().is_some_and(|b| !b.is_empty())
+        && escurel_index::drafts::base_moved(head_sha256.as_deref(), a.base_sha256.as_deref());
     let base_version = match state.crdt_backend.as_ref() {
+        Some(_) if born_stale => None,
         Some(backend) => {
             let hlc =
                 u64::try_from(backend.max_hlc(&a.target_page_id).await.unwrap_or(0)).unwrap_or(0);
@@ -1040,6 +1048,21 @@ pub(super) async fn tool_create_draft(
     .await;
 
     Ok(json!({ "ok": true, "draft": draft_to_json(&stored) }))
+}
+
+/// Count open drafts visible to `caller` (best-effort summary hint for
+/// `list_skills`, so even narrow tool profiles surface pending held drafts).
+pub(super) async fn open_draft_count(indexer: &Indexer, caller: &AclCaller<'_>) -> usize {
+    let Ok(drafts) = indexer.list_drafts(None).await else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for d in drafts {
+        if may_see(indexer, caller, &d).await.unwrap_or(false) {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Everything still waiting, newest first.

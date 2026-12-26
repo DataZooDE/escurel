@@ -69,7 +69,7 @@ google-cloud-auth = { version = "1.14.0", optional = true }
 serde_json = "1.0.151"
 # DuckDB VFS backend (feature `duckvfs`). Same pinned build as
 # escurel-index — see that crate's note on DUCKDB_DOWNLOAD_LIB.
-duckdb = { version = "1", default-features = false, optional = true }
+duckdb = { version = "1", default-features = false, features = ["download-lib"], optional = true }
 # `GenericImage` for the S3 test server (feature `test-s3-server`).
 testcontainers-modules = { version = "0.15", features = ["http_wait"], optional = true }
 
@@ -89,6 +89,9 @@ rand = { version = "0.8", optional = true }
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

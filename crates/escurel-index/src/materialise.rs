@@ -54,6 +54,7 @@ pub(crate) fn upsert_page_row(
     scenario: Option<&str>,
     last_written_by: Option<&str>,
 ) -> Result<(), duckdb::Error> {
+    let at_ts = at_ts.map(crate::events::utc_param);
     let carried: Option<String> = match last_written_by {
         Some(_) => None,
         None => tx
@@ -135,6 +136,7 @@ pub(crate) fn replace_blocks(
     blocks: &[BlockRow<'_>],
 ) -> Result<(), duckdb::Error> {
     tx.execute("DELETE FROM blocks WHERE page_id = ?", params![page_id])?;
+    let at_ts = at_ts.map(crate::events::utc_param);
     for b in blocks {
         let block_id = format!("{page_id}:{}", b.anchor);
         let sql = format!(

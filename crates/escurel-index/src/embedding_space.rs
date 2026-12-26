@@ -44,7 +44,7 @@ const EMBED_TEXT_SQL: &str =
     "CASE WHEN b.context IS NULL THEN b.body ELSE b.context || chr(10) || b.body END";
 /// A row whose vector is absent or all zeros (a degraded write).
 const ZERO_VECTOR_SQL: &str = "(b.dense_vec IS NULL OR \
-     list_max(list_transform(b.dense_vec::FLOAT[], x -> abs(x))) = 0)";
+     list_max(list_transform(b.dense_vec::FLOAT[], lambda x: abs(x))) = 0)";
 
 /// What a reconcile did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +129,7 @@ impl Indexer {
         let _write = self.write_guard().await;
         let live = target.model_id();
         let recorded = self.recorded_embedding_space().await?.map(|(m, _)| m);
-        let outcome = if live == DEGRADED_MODEL_ID {
+        let outcome = if !target.is_semantic() {
             // A degraded target never rewrites vectors: it would replace good
             // ones with nothing. An unrecorded index is recorded as `zero`, so
             // the first real model re-embeds it.

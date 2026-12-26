@@ -228,7 +228,11 @@ export class RunnerTree implements vscode.TreeDataProvider<RunsNode>, vscode.Dis
         item.iconPath = new vscode.ThemeIcon('debug-step-over');
         // There is no run to open: the skill is where its schedule and budget are set.
         if (node.skill)
-          item.command = { command: 'escurel.viewSkill', title: 'View skill', arguments: [node.skill] };
+          item.command = {
+            command: 'escurel.viewSkill',
+            title: 'View skill',
+            arguments: [node.skill],
+          };
         item.accessibilityInformation = {
           label: `${node.label}. ${node.description ?? ''}`,
           role: 'treeitem',
@@ -465,7 +469,8 @@ export class RunnerTree implements vscode.TreeDataProvider<RunsNode>, vscode.Dis
     // starting or ending reaches the panel as it happens. The runner's heartbeat is polled instead.
     this.socket = new EventSocket({
       gatewayUrl: this.services.gatewayUrl,
-      tokens: this.services.auth.refresher,
+      workspace: this.services.workspace,
+      tokens: this.services.tokens ?? this.services.auth.refresher,
       filters: { label_skill: 'escurel:run' },
       onEvent: (_e: Event) => this.scheduleRefresh(),
       onConnect: () => void this.refresh(),

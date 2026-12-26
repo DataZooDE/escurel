@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "escurel": {
+      "type": "stdio",
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/escurel-launcher",
+      "args": [
+        "mcp",
+        "--autostart",
+        "--auto-init"
+      ]
+    }
+  }
+}

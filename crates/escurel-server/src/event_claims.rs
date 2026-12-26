@@ -103,6 +103,12 @@ impl EventClaims {
         self.grace.is_some_and(|g| now < g.until_ms)
     }
 
+    /// Whether a pre-boot event with no live lease row would currently be withheld by boot grace.
+    pub(crate) fn would_withhold_in_grace(&self, now: i64, seq: Option<i64>) -> bool {
+        self.grace
+            .is_some_and(|g| now < g.until_ms && seq.is_none_or(|s| s <= g.watermark_seq))
+    }
+
     /// Take `event_id` for `holder` unless someone else holds a live lease.
     /// A holder re-claiming its own lease extends it. `seq` is the event's
     /// capture position: during the boot grace an event captured before the
@@ -162,6 +168,18 @@ impl EventClaims {
         conn.execute(
             "INSERT OR REPLACE INTO event_claims (event_id, holder, expires_ms) VALUES (?, ?, ?)",
             params![event_id, PROCESSED, now.saturating_add(TOMBSTONE_MS)],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a live lease on `event_id` when a runner finishes its run
+    /// (processed/no-op, planned, or dead-lettered) without assigning the
+    /// event. Never removes an `assign_event` [`PROCESSED`] tombstone.
+    pub(crate) fn unclaim(&self, event_id: &str) -> Result<(), duckdb::Error> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM event_claims WHERE event_id = ? AND holder <> ?",
+            params![event_id, PROCESSED],
         )?;
         Ok(())
     }
@@ -267,12 +285,40 @@ mod tests {
     }
 
     #[test]
+    fn unclaim_clears_live_lease_without_erasing_processed_tombstone() {
+        let c = EventClaims::open(None).unwrap();
+        assert!(
+            c.claim("e_live", "runner-1", 60_000, 100, None)
+                .unwrap()
+                .won
+        );
+        assert!(c.live("e_live", 200).unwrap().is_some());
+        c.unclaim("e_live").unwrap();
+        assert_eq!(c.live("e_live", 200).unwrap(), None);
+
+        // An assign tombstone must survive unclaim.
+        assert!(
+            c.claim("e_done", "runner-1", 60_000, 100, None)
+                .unwrap()
+                .won
+        );
+        c.release("e_done", 200).unwrap();
+        c.unclaim("e_done").unwrap();
+        let lost = c.claim("e_done", "runner-2", 60_000, 300, None).unwrap();
+        assert!(!lost.won);
+        assert_eq!(lost.lease.holder, PROCESSED);
+    }
+
+    #[test]
     fn after_a_restart_only_the_holders_renew_recreates_a_pre_boot_lease() {
         let grace = BootGrace {
             until_ms: 10_000,
             watermark_seq: 5,
         };
         let c = EventClaims::open(Some(grace)).unwrap();
+        assert!(c.would_withhold_in_grace(100, Some(5)));
+        assert!(!c.would_withhold_in_grace(100, Some(6)));
+        assert!(!c.would_withhold_in_grace(10_000, Some(1)));
         let held = c.claim("old", "b", 1_000, 100, Some(5)).unwrap();
         assert!(!held.won, "a pre-boot event with no row is withheld");
         assert_eq!(held.lease.holder, RECOVERING);

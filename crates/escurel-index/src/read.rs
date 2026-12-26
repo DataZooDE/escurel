@@ -82,6 +82,12 @@ pub struct SkillInfo {
     /// `harness:` — the adapter this skill asks to run on. Advisory here;
     /// the runner honours it within its allow-list.
     pub harness: Option<String>,
+    /// `model:` — the model id this skill asks to run on. Advisory here; the
+    /// runner honours it within `ESCUREL_RUNNER_MODEL_ALLOW`.
+    pub model: Option<String>,
+    /// `thinking:` — canonical thinking level (`low` | `medium` | `high` | `max`).
+    /// `None` when undeclared or unrecognised (`validate` reports the latter).
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// `schedule:` — the cron expression the runner fires this skill on (#819), as written.
     /// `None` when undeclared. Shape is `check_schedule`'s concern, not this projection's.
     pub schedule: Option<String>,
@@ -931,6 +937,16 @@ impl Indexer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                model: fm
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                thinking: fm
+                    .get("thinking")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(escurel_types::runtime::ThinkingLevel::parse),
                 schedule: schedule.0,
                 schedule_invalid: schedule.1,
                 schedule_budget: parse_schedule_budget(&fm),
@@ -1083,7 +1099,7 @@ impl Indexer {
             binds.push(value.to_owned());
         }
         if let Some(ts) = as_of {
-            binds.push(ts.to_owned());
+            binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             binds.push(sc.to_owned());
@@ -1234,7 +1250,7 @@ impl Indexer {
             binds.push(value.to_owned());
         }
         if let Some(ts) = as_of {
-            binds.push(ts.to_owned());
+            binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             binds.push(sc.to_owned());
@@ -1548,7 +1564,7 @@ impl Indexer {
         );
         let mut page_binds: Vec<String> = vec![page_id.to_owned()];
         if let Some(ts) = as_of {
-            page_binds.push(ts.to_owned());
+            page_binds.push(crate::events::utc_param(ts));
         }
         if let Some(sc) = scenario {
             page_binds.push(sc.to_owned());
@@ -1747,7 +1763,7 @@ impl Indexer {
             }
             if let Some(ts) = as_of {
                 sql.push_str(as_of_exists);
-                binds.push(ts.to_owned());
+                binds.push(crate::events::utc_param(ts));
             }
             sql.push_str(scenario_exists);
             if let Some(sc) = scenario {
@@ -1775,7 +1791,7 @@ impl Indexer {
             }
             if let Some(ts) = as_of {
                 sql.push_str(as_of_exists);
-                binds.push(ts.to_owned());
+                binds.push(crate::events::utc_param(ts));
             }
             sql.push_str(scenario_exists);
             if let Some(sc) = scenario {

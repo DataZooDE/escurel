@@ -79,6 +79,34 @@ impl Granularity {
     }
 }
 
+/// Active retrieval mode for a search call, surfaced so callers know whether
+/// semantic vector retrieval participated (`"hybrid"`) or was skipped because
+/// the active embedder is `ZeroEmbedder` (`"fts_only"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrievalMode {
+    Hybrid,
+    FtsOnly,
+}
+
+impl RetrievalMode {
+    /// Wire string (`"hybrid"` or `"fts_only"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::FtsOnly => "fts_only",
+        }
+    }
+}
+
+/// Output of [`Indexer::search_with_mode`], pairing the ranked hits with the
+/// [`RetrievalMode`] used to compute them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>,
+    pub retrieval_mode: RetrievalMode,
+}
+
 /// One block-granularity hit. Shape mirrors `Hit` in
 /// `docs/spec/protocol.md §Shared types`.
 #[derive(Debug, Clone, PartialEq)]
@@ -462,8 +490,20 @@ impl Indexer {
         .await
     }
 
-    /// Hybrid block/page search. Returns up to `k` [`SearchHit`]s
-    /// ordered by RRF-fused score descending.
+    /// Active retrieval mode for this indexer's current embedder:
+    /// [`RetrievalMode::FtsOnly`] when [`Embedder::is_semantic`] is `false`,
+    /// [`RetrievalMode::Hybrid`] otherwise.
+    #[must_use]
+    pub fn retrieval_mode(&self) -> RetrievalMode {
+        if self.embedder.is_semantic() {
+            RetrievalMode::Hybrid
+        } else {
+            RetrievalMode::FtsOnly
+        }
+    }
+
+    /// Hybrid (or FTS-only) block/page search returning [`SearchHit`]s ordered
+    /// by RRF-fused (or pure BM25) score descending.
     ///
     /// SQL-pushed filters narrow both the vector and FTS sides before
     /// fusion (`page_kind`, `skill`, `as_of`, `scenario`). The
@@ -489,25 +529,83 @@ impl Indexer {
         page_id: Option<&str>,
         hidden_skills: &[&str],
     ) -> Result<Vec<SearchHit>, IndexerError> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
+        self.search_with_mode(
+            q,
+            k,
+            page_kind,
+            skill,
+            as_of,
+            scenario,
+            granularity,
+            filter,
+            page_id,
+            hidden_skills,
+        )
+        .await
+        .map(|res| res.hits)
+    }
 
-        // 1. Embed query (outside the mutex — read-only, no
-        // ordering hazard like the update_page write path had).
-        let q_embeddings = self.embedder.embed(&[q]).await?;
-        let q_vec = q_embeddings.into_iter().next().ok_or_else(|| {
-            IndexerError::Embed(escurel_embed::EmbedError::Backend(
-                "embedder returned no vectors for the query".to_owned(),
-            ))
-        })?;
-        if q_vec.len() != BLOCKS_DENSE_VEC_DIM {
-            return Err(IndexerError::EmbedderDimMismatch {
-                expected: BLOCKS_DENSE_VEC_DIM,
-                got: q_vec.len(),
+    /// Like [`Self::search_with`], but also returns the [`RetrievalMode`]
+    /// (`"hybrid"` vs `"fts_only"`).
+    ///
+    /// When the active embedder is `ZeroEmbedder` (`model_id == "zero"`), the
+    /// vector RRF arm is skipped completely so constant/zero vectors never
+    /// pollute BM25 rankings or fabricate cosine similarities.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_with_mode(
+        &self,
+        q: &str,
+        k: usize,
+        page_kind: Option<PageKind>,
+        skill: Option<&str>,
+        as_of: Option<&str>,
+        scenario: Option<&str>,
+        granularity: Granularity,
+        filter: Option<&serde_json::Value>,
+        page_id: Option<&str>,
+        hidden_skills: &[&str],
+    ) -> Result<SearchResult, IndexerError> {
+        let mut retrieval_mode = self.retrieval_mode();
+        if k == 0 {
+            return Ok(SearchResult {
+                hits: Vec::new(),
+                retrieval_mode,
             });
         }
-        let q_lit = crate::indexer::format_vector_literal(&q_vec);
+
+        // 1. Embed query only when semantic retrieval is active (outside the
+        // mutex — read-only, no ordering hazard like the write path had).
+        // If query embedding fails (rate limit, outage), warn and degrade to
+        // FTS-only so lexical retrieval stays available.
+        let q_vec = if retrieval_mode == RetrievalMode::Hybrid {
+            match self.embedder.embed(&[q]).await {
+                Ok(q_embeddings) => {
+                    let q_vec = q_embeddings.into_iter().next().ok_or_else(|| {
+                        IndexerError::Embed(escurel_embed::EmbedError::Backend(
+                            "embedder returned no vectors for the query".to_owned(),
+                        ))
+                    })?;
+                    if q_vec.len() != BLOCKS_DENSE_VEC_DIM {
+                        return Err(IndexerError::EmbedderDimMismatch {
+                            expected: BLOCKS_DENSE_VEC_DIM,
+                            got: q_vec.len(),
+                        });
+                    }
+                    Some(q_vec)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        model_id = %self.embedder.model_id(),
+                        "query embedding failed; degrading search to FTS-only"
+                    );
+                    retrieval_mode = RetrievalMode::FtsOnly;
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // 2. Build filter SQL + params shared by both halves.
         let (filter_sql, filter_params) =
@@ -516,66 +614,52 @@ impl Indexer {
 
         let conn = self.conn.lock().await;
 
-        // 3. Vector candidates — keep the cosine distance so we can expose an
-        // absolute similarity and drop weak (off-topic) neighbours below the
-        // configured floor before they earn an RRF rank.
-        //
-        // A page-scoped search drops the `LIMIT`, forcing a brute-force scan of
-        // that one page's (few) blocks. The `vss` HNSW index does approximate,
-        // query-biased traversal: `ORDER BY <distance> LIMIT k` over a filtered
-        // set only surfaces page blocks that are *globally* near the query — so
-        // a relevance heatmap would be blank whenever the document isn't a top
-        // global match. The unbounded scan scores every block exactly.
-        let vec_limit = if page_id.is_some() {
-            String::new()
-        } else {
-            format!(" LIMIT {n_candidates}")
-        };
-        let vec_sql = format!(
-            "SELECT block_id, \
-                    array_cosine_distance(dense_vec, {q_lit}::FLOAT[{BLOCKS_DENSE_VEC_DIM}]) AS dist \
-             FROM blocks \
-             WHERE 1=1{filter_sql} \
-             ORDER BY dist{vec_limit}",
-        );
-        // The floor trims off-topic neighbours from a *global* search; a
-        // page-scoped search (relevance heatmap) wants every block's cosine, so
-        // it bypasses the floor.
-        let floor = if page_id.is_some() {
-            f64::NEG_INFINITY
-        } else {
-            min_similarity()
-        };
-        // Matryoshka two-pass (issue #218): when enabled (and not page-scoped),
-        // first shortlist `coarse_candidates` blocks by cosine distance on the
-        // truncated `coarse_dim` prefix of the stored vector, then rescore that
-        // shortlist EXACTLY at the full dimension. The final ranking is the
-        // full-dim ranking restricted to the shortlist — identical to
-        // single-pass whenever the shortlist covers the relevant set, so
-        // `two_pass = false` (the default) is byte-for-byte today's behaviour.
-        let vec_pairs = if self.retrieval.two_pass() && page_id.is_none() {
-            two_pass_vec_ranking(
-                &conn,
-                &q_vec,
-                &filter_sql,
-                &filter_params,
-                self.retrieval.coarse_dim(),
-                self.retrieval.coarse_candidates(),
-                n_candidates,
-            )?
-        } else {
-            run_vec_ranking(&conn, &vec_sql, &filter_params)?
-        };
-
+        // 3. Vector candidates (skipped in FTS-only mode). Keep cosine distance
+        // so we can expose absolute similarity and drop weak neighbours below
+        // the configured floor before they earn an RRF rank.
         let mut sim_by_block: HashMap<String, f64> = HashMap::new();
         let mut vec_ranked: Vec<String> = Vec::new();
-        for (block_id, dist) in vec_pairs {
-            let sim = 1.0 - dist;
-            if sim < floor {
-                continue;
+        if let Some(q_vec) = q_vec.as_deref() {
+            let q_lit = crate::indexer::format_vector_literal(q_vec);
+            let vec_limit = if page_id.is_some() {
+                String::new()
+            } else {
+                format!(" LIMIT {n_candidates}")
+            };
+            let vec_sql = format!(
+                "SELECT block_id, \
+                        array_cosine_distance(dense_vec, {q_lit}::FLOAT[{BLOCKS_DENSE_VEC_DIM}]) AS dist \
+                 FROM blocks \
+                 WHERE 1=1{filter_sql} \
+                 ORDER BY dist{vec_limit}",
+            );
+            let floor = if page_id.is_some() {
+                f64::NEG_INFINITY
+            } else {
+                min_similarity()
+            };
+            let vec_pairs = if self.retrieval.two_pass() && page_id.is_none() {
+                two_pass_vec_ranking(
+                    &conn,
+                    q_vec,
+                    &filter_sql,
+                    &filter_params,
+                    self.retrieval.coarse_dim(),
+                    self.retrieval.coarse_candidates(),
+                    n_candidates,
+                )?
+            } else {
+                run_vec_ranking(&conn, &vec_sql, &filter_params)?
+            };
+
+            for (block_id, dist) in vec_pairs {
+                let sim = 1.0 - dist;
+                if sim < floor {
+                    continue;
+                }
+                sim_by_block.insert(block_id.clone(), sim);
+                vec_ranked.push(block_id);
             }
-            sim_by_block.insert(block_id.clone(), sim);
-            vec_ranked.push(block_id);
         }
 
         // 4. FTS candidates.
@@ -587,7 +671,7 @@ impl Indexer {
         );
         let fts_ranked = run_fts_ranking(&conn, &fts_sql, q, &filter_params)?;
 
-        // 5. RRF fusion.
+        // 5. RRF fusion (pure BM25 rank order when `vec_ranked` is empty).
         let mut scores: HashMap<String, f64> = HashMap::new();
         accumulate_rrf(&mut scores, &vec_ranked);
         accumulate_rrf(&mut scores, &fts_ranked);
@@ -636,7 +720,10 @@ impl Indexer {
                 }
             }
         }
-        Ok(hits)
+        Ok(SearchResult {
+            hits,
+            retrieval_mode,
+        })
     }
 }
 
@@ -733,10 +820,10 @@ fn run_vec_ranking(
     filter_params: &[String],
 ) -> Result<Vec<(String, f64)>, IndexerError> {
     let mut stmt = conn.prepare(sql)?;
-    Ok(collect(stmt.query_map(
-        duckdb::params_from_iter(filter_params.iter()),
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-    )?))
+    let rows = stmt.query_map(duckdb::params_from_iter(filter_params.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Matryoshka two-pass vector ranking (issue #218, truncate-on-read variant).
@@ -816,17 +903,8 @@ fn run_fts_ranking(
     binds.extend_from_slice(filter_params);
     binds.push(q.to_owned());
     let mut stmt = conn.prepare(sql)?;
-    Ok(collect(stmt.query_map(
-        duckdb::params_from_iter(binds.iter()),
-        |r| r.get(0),
-    )?))
-}
-
-fn collect<I, T>(rows: I) -> Vec<T>
-where
-    I: Iterator<Item = duckdb::Result<T>>,
-{
-    rows.filter_map(std::result::Result::ok).collect()
+    let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |r| r.get(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn accumulate_rrf(scores: &mut HashMap<String, f64>, ranked: &[String]) {
@@ -954,5 +1032,26 @@ mod tests {
     #[test]
     fn snippet_short_body_returned_verbatim() {
         assert_eq!(snippet_from_body("  hi there  "), "hi there");
+    }
+
+    #[test]
+    fn run_vec_ranking_propagates_row_type_mismatch_error() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let err = super::run_vec_ranking(&conn, "SELECT 'b1', 'not-a-float'", &[])
+            .expect_err("type mismatch row error must propagate, not be swallowed");
+        assert!(matches!(err, crate::IndexerError::Duckdb(_)), "{err:?}");
+    }
+
+    #[test]
+    fn run_fts_ranking_propagates_row_type_mismatch_error() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let err = super::run_fts_ranking(
+            &conn,
+            "SELECT NULL::VARCHAR WHERE ? IS NOT NULL AND ? IS NOT NULL",
+            "q",
+            &[],
+        )
+        .expect_err("NULL non-null string row error must propagate, not be swallowed");
+        assert!(matches!(err, crate::IndexerError::Duckdb(_)), "{err:?}");
     }
 }

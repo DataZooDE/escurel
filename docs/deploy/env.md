@@ -13,6 +13,9 @@ escurel-server.
 | var | default | meaning |
 |---|---|---|
 | `ESCUREL_CONFIG` | — | path to a TOML base file; env vars override it |
+| `ESCUREL_MODE` | server | `server` (enterprise single-tenant, `/data`, `0.0.0.0:8080`, JSON logs, refuses multi-workspace config) or `local` (cross-platform OS data dir, `127.0.0.1:8080`, metrics off, `fts_refresh_secs=2`, pretty logs, multi-workspace `/w/<name>/*` router, `server.lock`) |
+| `ESCUREL_LOG_FORMAT` | auto | `auto` (`json` in `ESCUREL_MODE=server`, `pretty` in `ESCUREL_MODE=local`), `pretty`, or `json` |
+| `ESCUREL_LOCAL_TOKEN_FILE` | <data_dir>/token | path to the `0600` local shared bearer token file used by server and CLI when `ESCUREL_MODE=local` and `ESCUREL_AUTH_OIDC_ISSUER` is unset (refused in `ESCUREL_MODE=server`) |
 | `VERSION` | 0.0.0-dev | body of `GET /version` (alias of `ESCUREL_VERSION`) |
 | `ESCUREL_VERSION` | 0.0.0-dev | body of `GET /version` |
 | `ENV` | dev | log field `env` (alias of `ESCUREL_ENV`) |
@@ -26,6 +29,7 @@ escurel-server.
 | `ESCUREL_TENANT` | default | single-tenant indexer's tenant id |
 | `ESCUREL_REBUILD_INDEX_ON_BOOT` | if-missing | derived-index boot policy: `if-missing` (reuse an existing DuckDB; rebuild only when absent, and the default everywhere including the container) or `always` (drop + rebuild from the markdown LaneStore each start — re-embeds the whole corpus, so expect minutes) |
 | `ESCUREL_STORAGE_BACKEND` | fs | `fs`, `s3`, `gcs` or `duckvfs` |
+| `ESCUREL_MIRROR_MODE` | four-eyes | mirror concurrency and approval mode: `four-eyes` (enterprise single-owner marker + store proposals, default) or `peer` (ownerless multi-peer sync with optimistic CAS and surfaced conflict files; permitted ONLY when `ESCUREL_MODE=local`, refused at boot when `ESCUREL_MODE=server`) |
 | `ESCUREL_MIRROR_REMOTE` | — | remote store the accepted pages of `ESCUREL_MIRROR_KINDS` are mirrored to (see `docs/spec/storage.md` §Remote store mirror); unset mirrors nothing. `fake` (tests), `graph` (a document library through Microsoft Graph, `ESCUREL_MIRROR_GRAPH_*`; a build with `--features graph-store`) or `drive` (a shared drive through the Google Drive API, `ESCUREL_MIRROR_DRIVE_*`; a build with `--features drive-store`). Needs `ESCUREL_STORAGE_BACKEND=fs`, the single-file index, `ESCUREL_REBUILD_INDEX_ON_BOOT=if-missing`, a token verifier (`ESCUREL_AUTH_OIDC_ISSUER`) and `ESCUREL_WRITE_ACL=enforce` (the default); start is refused otherwise. Before a deployment switches to a folder, `escurel-server store-check` checks it with the same `ESCUREL_MIRROR_*` settings (and `ESCUREL_MIRROR_INSTANCE_FILE`) without claiming it: one JSON line `{ok, target, folder, foreign_files, probe, code, message}`, exit 0 usable, 1 not, 2 usage or configuration error |
 | `ESCUREL_MIRROR_KINDS` | — | comma-separated instance kinds (skill ids) whose pages are mirrored; required with `ESCUREL_MIRROR_REMOTE` |
 | `ESCUREL_MIRROR_ORIGINAL_KINDS` | — | comma-separated document kinds (skill ids) whose uploaded original files are written to the remote store's `originals/` folder before the gateway keeps them (`ESCUREL_MIRROR_REMOTE`); empty writes no original; a kind may not also be in `ESCUREL_MIRROR_KINDS`. Only originals uploaded after the switch go to the store; changes to them in the store are notices in `store_status`, never proposals |
@@ -145,12 +149,16 @@ escurel-server.
 | `ESCUREL_AUTH_OKTA_GROUP_MAP_FILE` | — | `okta`: a JSON object, Okta group id → escurel group |
 | `ESCUREL_AUTH_OKTA_INCLUDE_APP_GROUPS` | false | `okta`: `true` lets the prefix rule read `APP_GROUP`s (groups an app such as an AD import names) as well as `OKTA_GROUP`s; `BUILT_IN` groups never count. The map file counts any group it names |
 | `ESCUREL_AUTH_BRIDGE_CHAT_SKILL` | chat | the only `label_skill` a bridge token may `capture_event` under (= the bridge's `ESCUREL_BRIDGE_CHAT_SKILL`). A bridge token may call only `whoami`, `update_page` (create-if-absent of a `chat: {page_bound: true}` instance), `append_message` (`role: user`, page-bound groups), `list_messages` (page-bound groups), `capture_event` (this label) and `ingest_upload`; everything else is `-32003`, and `/ingest`, `/blob` and `/ws` answer `403` |
-| `ESCUREL_EMBEDDING_PROVIDER` | gemini | `zero`, `gemini`, `alibaba`, `openai-compatible`, or `embeddinggemma` (a candle BERT-family sentence-transformer; ONLY in a binary built with `--features embeddinggemma`: the default build and the image refuse to boot with it). `gemini` with no key falls back to zero; `alibaba`/`openai-compatible` without a key file is a load failure. `hetzner` is refused: it serves no embeddings. Changing the provider or model re-embeds the corpus at the next boot |
-| `ESCUREL_EMBEDDING_OPENAI_BASE_URL` | alibaba: https://dashscope.aliyuncs.com/compatible-mode/v1 | `…/v1` base of the OpenAI-compatible embeddings endpoint (`alibaba`, `openai-compatible`); https, or plain http to loopback only |
-| `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | — (required) | file holding the embeddings API key (a mounted secret); the key itself is never an env var |
+| `ESCUREL_EMBEDDING_PROVIDER` | gemini | `zero`, `gemini`, `openai`, `openrouter`, `alibaba`, `openai-compatible`, or `embeddinggemma` (a candle BERT-family sentence-transformer; ONLY in a binary built with `--features embeddinggemma`: the default build and the image refuse to boot with it). `gemini` with no key falls back to zero; `openai`, `openrouter`, `alibaba`, and `openai-compatible` without a key are a load failure. `hetzner` is refused: it serves no embeddings. Changing the provider or model re-embeds the corpus at the next boot |
+| `ESCUREL_EMBEDDING_OPENAI_BASE_URL` | openai: https://api.openai.com/v1; openrouter: https://openrouter.ai/api/v1; alibaba: https://dashscope.aliyuncs.com/compatible-mode/v1 | `…/v1` base of the OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, `alibaba`, `openai-compatible`); https, or plain http to literal loopback (`127.0.0.1` / `[::1]`) only |
+| `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE` | — | file holding the Gemini embeddings API key; takes precedence over `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY` and falls back to `[embedding] api_key_file` in `ESCUREL_CONFIG` when unset. Must live outside synced workspace folders |
+| `ESCUREL_EMBEDDING_API_KEY_FILE` | — | diagnostic error label (not read directly from env) reported when `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE`, `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`, or `[embedding] api_key_file` points inside a synced workspace folder |
+| `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` | — (required for alibaba/openai-compatible; optional precedence override for openai/openrouter) | file holding the embeddings API key (a mounted secret); takes precedence over `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` and `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` when set |
+| `ESCUREL_OPENAI_API_KEY` | — | OpenAI API key for `ESCUREL_EMBEDDING_PROVIDER=openai` (also reads `OPENAI_API_KEY`; overridden by `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` if set) |
+| `ESCUREL_OPENROUTER_API_KEY` | — | OpenRouter API key for `ESCUREL_EMBEDDING_PROVIDER=openrouter` (also reads `OPENROUTER_API_KEY`; overridden by `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE` if set) |
 | `ESCUREL_EMBEDDING_OPENAI_BATCH` | alibaba 10, else 16 | texts per `/embeddings` request |
 | `ESCUREL_EMBEDDING_OPENAI_SEND_DIMENSIONS` | true | send `dimensions` (= `ESCUREL_EMBEDDING_DIM`); turn off for a model that rejects it — the returned length is checked either way |
-| `ESCUREL_EMBEDDING_MODEL` | provider default | model id (alibaba default: `text-embedding-v4`; candle default: `BAAI/bge-base-en-v1.5`, a BERT sentence-transformer — the candle backend has no Gemma3 path yet, see #299) |
+| `ESCUREL_EMBEDDING_MODEL` | provider default | model id (openai default: `text-embedding-3-small`; openrouter default: `openai/text-embedding-3-small`; alibaba default: `text-embedding-v4`; candle default: `BAAI/bge-base-en-v1.5`, a BERT sentence-transformer — the candle backend has no Gemma3 path yet, see #299) |
 | `ESCUREL_EMBEDDING_DEVICE` | cpu | candle device (informational; CPU only today) |
 | `ESCUREL_EMBEDDING_DIM` | 768 | vector dimension |
 | `ESCUREL_EMBEDDER_REQUIRED` | false | when `true`, a failed real-embedder load aborts boot instead of silently degrading to zero-vector (FTS-only) retrieval (#299) |
@@ -196,6 +204,7 @@ escurel-server.
 | `ESCUREL_SQL_VIEW_CAPTURE_TIMEOUT_SECS` | 300 | Budget of one sql_view search-projection capture (a scan of the whole source into the local search cache). Past it the scan is interrupted and rolled back, the view's previous projection stays searchable, and the boot log counts it under `failed`. The post-boot warm-up captures 3 views at once. Whole number of seconds ≥ 1 |
 | `ESCUREL_QUERY_TIMEOUT_MS` | see `escurel_index::DEFAULT_QUERY_TIMEOUT_MS` | per-query wall-clock bound on retrieval queries (#455); `0` disables the bound |
 | `ESCUREL_MCP_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /mcp` in bytes; a larger body is refused with 413 |
+| `ESCUREL_MCP_TOOL_PROFILE` | full | default MCP tool profile served on `POST /mcp`: `full` \\| `agent` \\| `knowledge` \\| `personal`. Per-request `?profile=` or `X-Escurel-Profile` may narrow this profile further, never widen it |
 | `ESCUREL_INGEST_MAX_BODY_BYTES` | 16777216 (16 MiB) | request-body limit of `POST /ingest/upload` in bytes; the body is base64 JSON, so the file limit is about three quarters of it. The per-tenant `max_blob_bytes` quota still applies after decoding |
 | `ESCUREL_EVENT_ACL` | off | per-event ACL on the event bus: `off` \\| `log` \\| `enforce` |
 | `ESCUREL_TOOLCALL_DETAIL` | summary | what a run's recorded tool calls keep beyond sizes: `summary` (a bounded, redacted summary of each call's arguments and result, readable only by whoever may read the run) \\| `off` (sizes and timing only). An unrecognised value means `off` |
@@ -220,7 +229,8 @@ escurel-server.
 | `ESCUREL_AUTH_GROUPS_CLAIM` | `roles` | JWT claim listing the caller's groups |
 | `ESCUREL_AUTH_IDENTITIES_CLAIM` | `verified_identities` | JWT claim carrying the caller's verified identities in the remote store (an array of at most 32 ids `<namespace>:<value>`, compared in canonical form; malformed is an invalid token, an entry that is not an identity drops the claim, a machine token never carries it). Asserted by the primary issuer and the issuers listed in `ESCUREL_AUTH_IDENTITIES_ISSUERS`. Accepting a store proposal needs one in `ESCUREL_MIRROR_IDENTITY_NAMESPACE`, and none may be an editor of the edit. A claim the gateway reads for something else (`sub`, `roles`, `same_person`, the tenant or groups claim, ...) is refused at start |
 | `ESCUREL_AUTH_IDENTITIES_ISSUERS` | — | comma-separated additional trusted issuers (`ESCUREL_AUTH_OIDC_ISSUER_<N>`) that may assert the verified-identities claim; the primary issuer always may, any other issuer's claim is ignored. Naming an issuer that is not trusted is refused at start |
-| `ESCUREL_INDEX_HNSW` | false | build the `vss` HNSW indexes (`true`/`1`/`yes`/`on`); off by default (large, slow to rebuild) |
+| `ESCUREL_INDEX_HNSW` | false | deprecated: `vss` HNSW was replaced by DuckIR (`ESCUREL_INDEX_VECTOR`); logs a boot deprecation warning if set |
+| `ESCUREL_INDEX_VECTOR` | `duckir` | vector index backend on `blocks` and `chat_messages` (`duckir` \| `none`); DuckIR (`DUCKIR_VSS`) is enabled by default with transactional persistence and predicate pushdown |
 | `ESCUREL_INDEX_EXTENSIONS` | — | comma-separated absolute paths of pre-built `.duckdb_extension` files to `LOAD` (the image bakes them) |
 
 ## Server / Runner
@@ -242,7 +252,7 @@ read by several binaries.
 
 | var | default | meaning |
 |---|---|---|
-| `ESCUREL_GEMINI_API_KEY` | — | Gemini API key (provider=gemini; unset → zero fallback) |
+| `ESCUREL_GEMINI_API_KEY` | — | Gemini API key (provider=gemini; falls back to `GEMINI_API_KEY` on server/loader; unset → zero fallback) |
 
 ## Runner
 
@@ -271,16 +281,18 @@ tenant/token can process `/trigger` but deliberately report unready at
 | `ESCUREL_RUNNER_POLL_INTERVAL` | 30s | interval between inbox polls (`30s`, `1500ms`, `2m`) |
 | `ESCUREL_RUNNER_TAIL_MAX_AGE` | 10m | how old a request on a tailed label may be and still be acted on after a restart |
 | `ESCUREL_RUNNER_STATUS_INTERVAL` | 5m | how often the runner refreshes its status record (`runner-status:<runner_id>`) when nothing changed; it travels in the record as `status_interval_s` |
-| `ESCUREL_RUNNER_LABELS` | (none) | comma-separated labels this runner carries (`site:muc,has:sap-gui`); work whose `requires: {labels}` it lacks is left in the inbox for a runner that has them, and the labels are advertised on its `runtime` page. Like every runner, its credential needs `escurel:runner` or `escurel:admin` to claim (an error is logged at boot otherwise, and it takes no inbox work); a webhook trigger it cannot route or claim at once is left to the poller |
-| `ESCUREL_RUNNER_EXCLUSIVE` | false | take only inbox work whose SKILL page's `requires:` names one of this runner's labels or a harness it offers besides its default; recommended for laptop and on-prem runners, so they do not race the central runner for the whole inbox and an event's `provenance.requires` cannot steer arbitrary work onto them |
+| `ESCUREL_RUNNER_LABELS` | (none) | comma-separated labels this runner carries (`site:muc,has:sap-gui`); reserved prefixes `runner:*` and `ledger:*` are rejected because the runner manages them automatically. Work whose `requires: {labels}` it lacks is left in the inbox for a runner that has them, and the labels are advertised on its `runtime` page. Like every runner, its credential needs `escurel:runner` or `escurel:admin` to claim (an error is logged at boot otherwise, and it takes no inbox work); a webhook trigger it cannot route or claim at once is left to the poller |
+| `ESCUREL_RUNNER_EXCLUSIVE` | false | take only inbox work whose SKILL page's `requires:` names one of this runner's labels or a harness it offers besides its default, or a direct human manual trigger explicitly pinned to this runner's `runner:<slug>` identity label (while still enforcing `skill.requires`); recommended for laptop and on-prem runners, so they do not race the central runner for the whole inbox and non-manual events cannot steer arbitrary work onto them |
 | `ESCUREL_RUNNER_DISPATCH` | all | which inbox events this runner dispatches: `all` = every `user` event; `agent` = only those an agent profile (`escurel-agent` page) is declared for (the skill's `agent:`, or an event's `provenance.agent` naming an agent that lists the skill), plus chat turns, workflow steps and manual starts. Everything else is left in the inbox, unclaimed and unprocessed, for its own consumer, and a requeue does not run it. Any other value refuses to start |
 | `ESCUREL_RUNNER_PROBE_INTERVAL` | 10m | how often the runner re-probes its harness CLIs (`<cli> --version`) and rewrites its `runtime` page when a version or availability changed, without a restart. A CLI whose probe fails is `available: false` and gets no work that `requires:` its harness |
 | `ESCUREL_RUNNER_CLAIM_LEASE` | max(60s, 4 x poll interval), capped at 60m | how long a `claim_event` lease on an inbox event lasts: 1s to 60m (the gateway's bound) and at least two poll intervals, or the runner refuses to start naming this key. A renewal task renews held leases every third of the lease, independent of the inbox poll; a dead runner's events become claimable this long after it stopped |
 | `ESCUREL_RUNNER_ADMIT_CONCURRENCY` | 8 | how many inbox events one poll admits at once (routing plus a `claim_event` call each), 1..=64; the answers are taken in inbox order, so what is enqueued keeps that order. `1` is the old one-at-a-time admission |
 | `ESCUREL_RUNNER_HARNESS_ALLOW` | the configured harness | comma-separated harnesses a manual start may ask for by name; others fail closed |
-| `ESCUREL_RUNNER_MODEL_ALLOW` | — | comma-separated models a skill page's `model:` may pick instead of the runner's configured one; others fail the run closed |
+| `ESCUREL_RUNNER_MODEL_ALLOW` | — | comma-separated models (or `*` for any model) that a manual start, agent profile, or skill page's `model:` may pick instead of the runner's configured one; others fail the run closed |
+| `ESCUREL_RUNNER_THINKING` | — | default canonical thinking / reasoning effort level (`low`, `medium`, `high`, or `max`) applied to thinking-capable harnesses when no manual, agent, or skill override is set; ignored by non-thinking harnesses (`echo`, `muse`, `delegate`) |
 | `ESCUREL_RUNNER_CHAT_MODEL` | — | the model chat runs use instead of the runner's configured one, unless the skill page names its own `model:` |
 | `ESCUREL_RUNNER_ID` | <HOSTNAME>:<pid> | this runner's name in its status reports |
+| `ESCUREL_RUNNER_NAME` | — | optional human-friendly display name advertised as `display_name` on this runner's `escurel-runtime` registration |
 | `ESCUREL_RUNNER_CANCEL_GRACE` | 5s | time a cancelled run's subprocess gets between SIGTERM and SIGKILL |
 | `ESCUREL_RUNNER_LINT_INTERVAL` | disabled | how often the runner fires the `lint` skill (the scheduled semantic-health pass); a synthetic entry in the schedule loop, kept for compatibility |
 | `ESCUREL_RUNNER_SCHEDULE_TICK` | 30s | how often the runner looks for skills whose `schedule:` window has opened (the worst-case lateness of a scheduled trigger; zero is refused) |
@@ -401,6 +413,18 @@ the `escurel` CLI.
 |---|---|---|
 | `ESCUREL_SERVER` | http://127.0.0.1:8080 | HTTP endpoint the `escurel` CLI talks to (`--server`) |
 | `ESCUREL_TOKEN` | — | bearer token the `escurel` CLI presents (`--token`); unset against an unauthenticated server |
+| `ESCUREL_WORKSPACE` | — | target workspace name in local multi-workspace mode (`--workspace`, routing to `/w/<name>`) |
+| `ESCUREL_WORKSPACE_ROOT` | ~/Escurel (%USERPROFILE%\Escurel on Windows) | overrides the default visible root folder for local workspaces (`<root>/<workspace>`); leading `~` is expanded |
+| `ESCUREL_DEFAULT_SYNC_DIR` | — | set to `0` to skip configuring the default visible sync folder (`~/Escurel/<workspace>`, or `$ESCUREL_WORKSPACE_ROOT/<workspace>`) when no explicit sync dir is given |
+| `ESCUREL_ONEDRIVE_CLIENT_ID` | — | optional default Microsoft Entra OAuth client ID used for local OneDrive peer sync (`escurel sync login onedrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset |
+| `ESCUREL_GDRIVE_CLIENT_ID` | — | optional default Google OAuth client ID used for local Google Drive peer sync (`escurel sync login gdrive` and `[workspaces.<name>.sync]`) when `--client-id` / `sync.client_id` is unset |
+| `ESCUREL_GDRIVE_CLIENT_SECRET` | — | optional Google OAuth client secret used for `escurel sync login gdrive` and background Google Drive token refresh when `<data_dir>/oauth/<workspace>-gdrive.client-secret` is absent |
+| `ESCUREL_DESKTOP_BIN` | — | explicit path to the `escurel-desktop` binary launched by `escurel mcp` when auto-starting the local tray app (when unset, searches next to `escurel` and standard OS install paths) |
+| `ESCUREL_NO_TRAY` | — | set to `1` to prevent `escurel mcp` from auto-launching the `escurel-desktop` tray app for local workspaces |
+| `ESCUREL_SERVER_BIN` | — | explicit path to the `escurel-server` binary used by `escurel up` / `escurel doctor` (`--server-bin`) |
+| `ESCUREL_ECHO_HARNESS_BIN` | — | explicit path to the built-in `escurel-echo-harness` binary detected by `escurel runner detect` / `escurel status` (when unset, searches next to `escurel` / `escurel-runner` and `PATH`) |
+| `ESCUREL_RUNNER_NO_LAUNCHCTL` | unset | when set to any value on macOS, disables bootstrapping the Solo `escurel-runner` into `gui/<uid>` (`Aqua`) via `launchctl` and spawns it directly in the current session |
+| `ESCUREL_EMBED_VSIX` | — | build-time path to a packaged `.vsix` archive embedded into the `escurel` CLI binary for offline `escurel connect vscode` |
 
 ## Harness
 

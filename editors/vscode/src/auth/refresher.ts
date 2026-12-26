@@ -45,6 +45,10 @@ export class TokenRefresher implements TokenSource {
     this.notify(token);
   }
 
+  hasStaticToken(): boolean {
+    return this.fixed !== undefined;
+  }
+
   /** The stored session's subject; `undefined` in the no-verifier mode. */
   async subject(): Promise<string | undefined> {
     if (this.fixed) return this.fixed.subject;

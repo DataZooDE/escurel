@@ -28,15 +28,23 @@
 
 mod admin;
 mod agent;
+mod backup;
+mod connect;
 mod convert;
+mod json_file;
 mod kindfix;
+mod local;
+mod mcp_stdio;
 mod output;
 mod skill_io;
+mod sync;
 mod workflow;
+
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use escurel_client::{AdminClient, Client, SecretString};
+use escurel_client::{AdminClient, Client};
 use output::Format;
 use serde_json::json;
 
@@ -44,21 +52,72 @@ use serde_json::json;
 #[command(name = "escurel", about = "CLI for the Escurel gateway", version)]
 struct Cli {
     /// HTTP endpoint URL, e.g. `http://127.0.0.1:8080`.
-    #[arg(long, env = "ESCUREL_SERVER", default_value = "http://127.0.0.1:8080")]
-    server: String,
-    /// OIDC bearer token. Required unless the server runs
-    /// unauthenticated (dev only).
+    #[arg(long, env = "ESCUREL_SERVER")]
+    server: Option<String>,
+    /// OIDC or local bearer token.
     #[arg(long, env = "ESCUREL_TOKEN", hide_env_values = true)]
     token: Option<String>,
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = Format::Json, global = true)]
-    format: Format,
+    /// Target workspace name in local multi-workspace mode (`/w/<name>`).
+    #[arg(long, env = "ESCUREL_WORKSPACE", global = true)]
+    workspace: Option<String>,
+    /// Path to `config.toml`.
+    #[arg(long, env = "ESCUREL_CONFIG", global = true)]
+    config: Option<PathBuf>,
+    /// Output format (`json` for gateway commands; `sync` defaults to clean human text unless `--json` or `--format json` is passed).
+    #[arg(long, value_enum, global = true)]
+    format: Option<Format>,
+    /// Shorthand for `--format json`.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
-    cmd: Command,
+    cmd: CliCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CliCommand {
+    /// Run an MCP JSON-RPC 2.0 stdio bridge over stdin/stdout (for Claude Desktop, Claude Code, etc.).
+    Mcp(mcp_stdio::McpArgs),
+    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `codex`, `vscode`).
+    #[command(subcommand)]
+    Connect(connect::ConnectCmd),
+    /// Manage the opt-in local Solo `escurel-runner` (`up | down | status | detect`).
+    #[command(subcommand)]
+    Runner(local::RunnerCmd),
+    /// Manage per-workspace sync configuration, health, login, migration, and crash recovery.
+    #[command(subcommand)]
+    Sync(sync::SyncCmd),
+    /// Core CLI commands.
+    #[command(flatten)]
+    Core(Command),
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Initialize local multi-workspace configuration and bearer token.
+    Init(local::InitArgs),
+    /// Manage named local workspaces (`list | add | use | remove`).
+    #[command(subcommand)]
+    Workspace(local::WorkspaceCmd),
+    /// Start the local `escurel-server` daemon.
+    Up(local::UpArgs),
+    /// Stop the local `escurel-server` daemon.
+    Down(local::DownArgs),
+    /// Show local daemon and per-workspace status.
+    Status,
+    /// Manage the configured embedding provider (`status | set`).
+    #[command(subcommand)]
+    Embedding(local::EmbeddingCmd),
+    /// Remove local Escurel configuration and runtime data (preserves workspace folders by default).
+    Uninstall(local::UninstallArgs),
+    /// Run local environment and workspace diagnostics.
+    Doctor(local::DoctorArgs),
+    /// Create a timestamped `.tar.gz` backup of canonical workspace files (`markdown/`, `blobs/`, `config.toml`).
+    Backup(backup::BackupArgs),
+    /// Restore canonical workspace files (`markdown/`, `blobs/`) from a `.tar.gz` backup archive.
+    Restore(backup::RestoreArgs),
+    /// Configure ownerless peer cloud sync (`onedrive` or `gdrive`) in `config.toml`.
+    #[command(subcommand)]
+    Mirror(local::MirrorCmd),
     /// Hybrid vector + FTS search.
     Search(agent::SearchArgs),
     /// Parse a `[[wikilink]]` and look up its target page.
@@ -126,44 +185,176 @@ enum Command {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let fmt = cli.format;
+    let is_sync_cmd = matches!(&cli.cmd, CliCommand::Sync(_));
+    let sync_streams_ndjson = matches!(
+        &cli.cmd,
+        CliCommand::Sync(
+            sync::SyncCmd::Login(sync::SyncLoginArgs {
+                emit_device_code_json: true,
+                ..
+            }) | sync::SyncCmd::Set(sync::SyncSetArgs {
+                emit_progress_json: true,
+                ..
+            }) | sync::SyncCmd::Recover(sync::SyncRecoverArgs {
+                emit_progress_json: true,
+                ..
+            })
+        )
+    );
+    let json_explicit = cli.json || cli.format == Some(Format::Json);
+    let fmt = if cli.json {
+        Format::Json
+    } else {
+        cli.format.unwrap_or(Format::Json)
+    };
     if let Err(e) = run(cli).await {
         // JSON-on-stderr error contract: an agent parses this; a human
         // still reads it. Always non-zero exit.
-        let body = json!({ "error": e.to_string() });
-        match fmt {
-            Format::Json => eprintln!("{}", serde_json::to_string_pretty(&body).unwrap()),
-            Format::Table => eprintln!("error: {e}"),
+        let msg = output::error_text(&e);
+        if is_sync_cmd && !json_explicit && !sync_streams_ndjson {
+            eprintln!("error: {msg}");
+        } else {
+            let body = json!({ "error": msg });
+            match fmt {
+                Format::Json => eprintln!("{}", serde_json::to_string_pretty(&body).unwrap()),
+                Format::Table => eprintln!("error: {msg}"),
+            }
         }
         std::process::exit(1);
     }
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let token = SecretString::from(cli.token.unwrap_or_default());
-    let fmt = cli.format;
+    let json_explicit = cli.json || cli.format == Some(Format::Json);
+    let fmt = if cli.json {
+        Format::Json
+    } else {
+        cli.format.unwrap_or(Format::Json)
+    };
+    let config_path = cli.config.as_deref();
+
+    let cmd = match cli.cmd {
+        CliCommand::Mcp(args) => {
+            return mcp_stdio::run(
+                args,
+                cli.server.as_deref(),
+                cli.token.as_deref(),
+                cli.workspace.as_deref(),
+                config_path,
+            )
+            .await;
+        }
+        CliCommand::Connect(cmd) => {
+            let value = connect::run(
+                cmd,
+                cli.server.as_deref(),
+                cli.workspace.as_deref(),
+                config_path,
+            )?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        CliCommand::Runner(cmd) => {
+            let value = local::cmd_runner(cmd, cli.workspace.as_deref(), config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        CliCommand::Sync(cmd) => {
+            sync::cmd_sync(cmd, cli.workspace.as_deref(), config_path, json_explicit).await?;
+            return Ok(());
+        }
+        CliCommand::Core(cmd) => cmd,
+    };
+
+    match cmd {
+        Command::Init(args) => {
+            let value = local::cmd_init(args, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Workspace(cmd) => {
+            let value = local::cmd_workspace(cmd, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Up(args) => {
+            let value = local::cmd_up(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Down(args) => {
+            let value = local::cmd_down(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Status => {
+            let value = local::cmd_status(config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Embedding(cmd) => {
+            let value = local::cmd_embedding(cmd, config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Uninstall(args) => {
+            let value = local::cmd_uninstall(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Doctor(args) => {
+            let value = local::cmd_doctor(args, config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Backup(args) => {
+            let value = backup::cmd_backup(args, cli.workspace.as_deref(), config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Restore(args) => {
+            let value = backup::cmd_restore(args, cli.workspace.as_deref(), config_path)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        Command::Mirror(cmd) => {
+            let value = local::cmd_mirror(cmd, cli.workspace.as_deref(), config_path).await?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        // `pack verify` is purely LOCAL — dispatched before any client is
+        // constructed, so a bogus ESCUREL_SERVER or a malformed
+        // ESCUREL_TOKEN cannot block an offline verification.
+        Command::Admin(admin::AdminCmd::Pack(admin::PackCmd::Verify { input, manifest })) => {
+            let value = admin::verify_pack_local(&input, manifest)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        // `migrate-kind-files` is purely LOCAL too (a file tree, no gateway).
+        Command::Admin(admin::AdminCmd::MigrateKindFiles(args)) => {
+            let value = kindfix::run(args)?;
+            output::emit(&value, fmt)?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let (server, token) = local::resolve_client_target(
+        cli.server.as_deref(),
+        cli.token.as_deref(),
+        cli.workspace.as_deref(),
+        config_path,
+    )?;
 
     // The admin group dials the admin service; the `ui` subcommand takes
     // over the terminal (raw mode + alternate screen) and never emits
     // JSON; everything else dials the agent service and renders a value.
     // Dial lazily so a bad URL surfaces the same way for every path.
-    let value = match cli.cmd {
+    let value = match cmd {
         // `ui` returns directly: it owns the terminal and produces no value.
-        Command::Ui => return escurel_tui::run(&cli.server, token).await,
-        // `pack verify` is purely LOCAL — dispatched before any client is
-        // constructed, so a bogus ESCUREL_SERVER or a malformed
-        // ESCUREL_TOKEN cannot block an offline verification.
-        Command::Admin(admin::AdminCmd::Pack(admin::PackCmd::Verify { input, manifest })) => {
-            admin::verify_pack_local(&input, manifest)?
-        }
-        // `migrate-kind-files` is purely LOCAL too (a file tree, no gateway).
-        Command::Admin(admin::AdminCmd::MigrateKindFiles(args)) => kindfix::run(args)?,
+        Command::Ui => return escurel_tui::run(&server, token).await,
         Command::Admin(cmd) => {
-            let mut client = AdminClient::connect(&cli.server, token).await?;
-            // `migrate-kind` can legitimately run for minutes on a big tenant: no default total
-            // deadline (the 60 s default cut an 8,000-page migration mid-way); `--timeout-secs`
-            // opts back in.
-            // `rebuild` the same: the 60 s default gave up mid-rebuild on a big tenant.
+            let mut client = AdminClient::connect(&server, token).await?;
             if let admin::AdminCmd::MigrateKind { timeout_secs, .. }
             | admin::AdminCmd::Rebuild { timeout_secs, .. } = &cmd
             {
@@ -172,26 +363,134 @@ async fn run(cli: Cli) -> Result<()> {
             admin::run(&client, cmd).await?
         }
         Command::Run(agent::RunCmd::Usage(args)) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::usage(&client, args).await?
         }
         Command::Agent(agent::AgentCmd::Token(agent::AgentTokenCmd::Issue { agent, ttl })) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::issue_agent_token(&client, agent, ttl).await?
         }
         Command::Agent(agent::AgentCmd::Token(agent::AgentTokenCmd::Revoke { agent })) => {
-            let client = AdminClient::connect(&cli.server, token).await?;
+            let client = AdminClient::connect(&server, token).await?;
             agent::revoke_agent_tokens(&client, &agent).await?
         }
         Command::Workflow(cmd) => {
-            let client = Client::connect(&cli.server, token).await?;
+            let client = Client::connect(&server, token).await?;
             workflow::run(&client, cmd).await?
         }
         other => {
-            let client = Client::connect(&cli.server, token).await?;
-            agent::run(&client, other).await?
+            let fail_on_error = matches!(&other, Command::Ingest(a) if a.fail_on_error);
+            let compact_draft_table = matches!(
+                (&other, fmt),
+                (
+                    Command::Draft(agent::DraftCmd::List { full: false, .. }),
+                    Format::Table
+                )
+            );
+            let client = Client::connect(&server, token).await?;
+            let mut value = agent::run(&client, other).await?;
+            if compact_draft_table
+                && let Some(drafts) = value
+                    .get_mut("drafts")
+                    .and_then(serde_json::Value::as_array_mut)
+            {
+                for d in drafts {
+                    if let Some(raw) = d.get("content").and_then(serde_json::Value::as_str) {
+                        d["content"] = json!(agent::draft_preview(raw));
+                    }
+                }
+            }
+            output::emit(&value, fmt)?;
+            if fail_on_error && let Some(msg) = ingest_error_message(&value) {
+                anyhow::bail!("{msg}");
+            }
+            return Ok(());
         }
     };
     output::emit(&value, fmt)?;
     Ok(())
+}
+
+/// Inspect an `ingest` response (batch summary or single-file result) and
+/// return an error message when `--fail-on-error` should exit non-zero.
+fn ingest_error_message(value: &serde_json::Value) -> Option<String> {
+    if let Some(failed) = value.get("failed").and_then(serde_json::Value::as_u64)
+        && failed > 0
+    {
+        return Some(format!("{failed} file(s) failed during ingest"));
+    }
+    let status = value.get("status").and_then(serde_json::Value::as_str);
+    let issue = value.get("issue").filter(|v| !v.is_null());
+    if matches!(status, Some("no_handler" | "failed" | "error")) || issue.is_some() {
+        let status_label = status.unwrap_or("error");
+        let detail = issue
+            .and_then(|i| {
+                let code = i.get("code").and_then(serde_json::Value::as_str);
+                let msg = i.get("message").and_then(serde_json::Value::as_str);
+                match (code, msg) {
+                    (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+                    (Some(c), None) => Some(c.to_owned()),
+                    (None, Some(m)) => Some(m.to_owned()),
+                    (None, None) => None,
+                }
+            })
+            .unwrap_or_default();
+        return if detail.is_empty() {
+            Some(format!("ingest failed with status `{status_label}`"))
+        } else {
+            Some(format!(
+                "ingest failed with status `{status_label}` ({detail})"
+            ))
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ingest_error_message;
+
+    #[test]
+    fn ingest_error_message_detects_batch_and_single_file_failures() {
+        assert!(
+            ingest_error_message(&json!({ "indexed": 1, "failed": 1 }))
+                .unwrap()
+                .contains("1 file(s) failed")
+        );
+        assert_eq!(
+            ingest_error_message(&json!({ "indexed": 2, "failed": 0 })),
+            None
+        );
+
+        let no_handler = json!({
+            "event_id": "01TEST",
+            "status": "no_handler",
+            "issue": {
+                "code": "no_handler_skill",
+                "message": "no document skill accepts content type 'text/markdown'"
+            }
+        });
+        let msg = ingest_error_message(&no_handler).unwrap();
+        assert!(msg.contains("no_handler"), "{msg}");
+        assert!(msg.contains("no_handler_skill"), "{msg}");
+
+        assert!(ingest_error_message(&json!({ "status": "failed" })).is_some());
+        assert!(ingest_error_message(&json!({ "status": "error" })).is_some());
+        assert!(
+            ingest_error_message(&json!({
+                "status": "materialised",
+                "issue": { "code": "truncated", "message": "partial extract" }
+            }))
+            .is_some()
+        );
+        assert_eq!(
+            ingest_error_message(&json!({
+                "status": "materialised",
+                "issue": null
+            })),
+            None
+        );
+    }
 }

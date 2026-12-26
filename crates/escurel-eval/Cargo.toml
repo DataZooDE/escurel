@@ -26,7 +26,6 @@ path = "src/main.rs"
 escurel-index = { path = "../escurel-index" }
 escurel-storage = { path = "../escurel-storage" }
 escurel-embed = { path = "../escurel-embed" }
-duckdb = { version = "1", default-features = false }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,6 +37,12 @@ tracing = "0.1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 async-trait = "0.1"
+
+[target.'cfg(not(windows))'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["download-lib"] }
+
+[target.'cfg(windows)'.dependencies]
+duckdb = { version = "1", default-features = false, features = ["bundled", "json", "parquet", "bundled-icu"] }
 
 [lints]
 workspace = true

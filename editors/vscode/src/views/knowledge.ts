@@ -11,6 +11,7 @@ import { log } from '../log';
 import { connectionStateOf, describeError } from '../errors';
 import { instanceRow, type InstanceRow, type SkillRow } from './knowledgeModel';
 import { CHAT_CHANNEL_SKILL } from './chatChannelModel';
+import { isConflictPageName, type SyncConflict } from './syncConflicts';
 import {
   ROLE_ICONS,
   buildSkillTree,
@@ -27,6 +28,8 @@ type Node =
   | FolderRow
   | SkillRow
   | InstanceRow
+  | { kind: 'conflicts'; conflicts: SyncConflict[] }
+  | { kind: 'sync_conflict'; conflict: SyncConflict }
   | { kind: 'more'; skill: string; cursor: string }
   | { kind: 'error'; message: string; detail?: string };
 
@@ -46,9 +49,14 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
   private filter: SkillFilter = {};
   /** The skills of the last load: the tag picker offers the tags in use without another round trip. */
   private skills: Skill[] = [];
+  private loadedSiblingIds = new Set<string>();
   private view: vscode.TreeView<Node> | undefined;
 
-  constructor(private readonly client: () => EscurelClient) {
+  constructor(
+    private readonly client: () => EscurelClient,
+    private readonly loadConflicts?: () => Promise<SyncConflict[]>,
+    private readonly epoch: () => number = () => 0,
+  ) {
     this.pager = new InstancePager<InstanceRow>(
       async (skill, cursor) => {
         const res = await this.client().listInstancesPage({ skill_id: skill, limit: PAGE, cursor });
@@ -58,8 +66,13 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
     );
   }
 
-  static register(context: vscode.ExtensionContext, client: () => EscurelClient): KnowledgeTree {
-    const tree = new KnowledgeTree(client);
+  static register(
+    context: vscode.ExtensionContext,
+    client: () => EscurelClient,
+    loadConflicts?: () => Promise<SyncConflict[]>,
+    epoch: () => number = () => 0,
+  ): KnowledgeTree {
+    const tree = new KnowledgeTree(client, loadConflicts, epoch);
     tree.view = vscode.window.createTreeView('escurel.knowledge', {
       treeDataProvider: tree,
       showCollapseAll: true,
@@ -88,7 +101,12 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
   }
 
   private async pickTag(): Promise<void> {
-    if (this.skills.length === 0) this.skills = await this.client().listSkills();
+    const opEpoch = this.epoch();
+    if (this.skills.length === 0) {
+      const loaded = await this.client().listSkills();
+      if (opEpoch !== this.epoch()) return;
+      this.skills = loaded;
+    }
     const tags = knownTags(this.skills);
     if (tags.length === 0) {
       void vscode.window.showInformationMessage(
@@ -118,6 +136,7 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
 
   refresh(): void {
     // Retires every fetch in flight: a slow old result must not repopulate the cache.
+    this.loadedSiblingIds.clear();
     this.pager.reset();
     this.changed.fire(undefined);
   }
@@ -183,11 +202,43 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
         };
         return item;
       }
+      case 'conflicts': {
+        const count = n.conflicts.length;
+        const item = new vscode.TreeItem(
+          'Sync conflicts',
+          vscode.TreeItemCollapsibleState.Expanded,
+        );
+        item.id = 'knowledge:conflicts';
+        item.description = `${count} ${count === 1 ? 'file' : 'files'}`;
+        item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'));
+        item.tooltip = `${count} sync conflict file(s) need attention`;
+        item.contextValue = 'conflicts';
+        return item;
+      }
+      case 'sync_conflict': {
+        const item = new vscode.TreeItem(n.conflict.label, vscode.TreeItemCollapsibleState.None);
+        item.id = `knowledge:conflict:${n.conflict.id}`;
+        item.description = n.conflict.kindLabel ?? 'sync conflict';
+        item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'));
+        item.tooltip = n.conflict.localPath ?? n.conflict.pageId ?? n.conflict.label;
+        item.contextValue = 'knowledge.syncConflict';
+        item.command = {
+          command: 'escurel.openConflict',
+          title: 'Open sync conflict',
+          arguments: [n.conflict],
+        };
+        return item;
+      }
       case 'instance': {
+        const isConflict = isConflictPageName(n.pageId, this.loadedSiblingIds);
         const item = new vscode.TreeItem(n.label, vscode.TreeItemCollapsibleState.None);
         item.id = `instance:${n.pageId}`;
-        item.description = n.description;
-        item.iconPath = new vscode.ThemeIcon('symbol-field', new vscode.ThemeColor('charts.blue'));
+        item.description = isConflict
+          ? ['sync conflict', n.description].filter(Boolean).join(' · ')
+          : n.description;
+        item.iconPath = isConflict
+          ? new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'))
+          : new vscode.ThemeIcon('symbol-field', new vscode.ThemeColor('charts.blue'));
         // A query page is a method, not a record: it gets its own menu (Preview with parameters).
         item.contextValue = n.pageId.includes('/instances/query/') ? 'instance.query' : 'instance';
         item.resourceUri = uriForPage(n.pageId);
@@ -221,21 +272,46 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
   }
 
   async getChildren(n?: Node): Promise<Node[]> {
+    const opEpoch = this.epoch();
     try {
       if (!n) {
-        const skills = await this.client().listSkills();
+        const [skills, conflicts] = await Promise.all([
+          this.client().listSkills(),
+          this.loadConflicts ? this.loadConflicts().catch(() => []) : Promise.resolve([]),
+        ]);
+        if (opEpoch !== this.epoch()) return [];
         await vscode.commands.executeCommand('setContext', 'escurel.connected', true);
         await vscode.commands.executeCommand('setContext', 'escurel.connectionState', 'ok');
         this.skills = skills;
         const shown = filterSkills(skills, this.filter);
-        if (this.view) this.view.message = describeFilter(this.filter, shown.length);
-        return buildSkillTree(shown);
+        if (this.view) {
+          this.view.message = describeFilter(this.filter, shown.length);
+          this.view.badge =
+            conflicts.length > 0
+              ? {
+                  value: conflicts.length,
+                  tooltip: `${conflicts.length} sync conflict(s)`,
+                }
+              : undefined;
+        }
+        const tree = buildSkillTree(shown);
+        if (conflicts.length > 0) {
+          return [{ kind: 'conflicts', conflicts }, ...tree];
+        }
+        return tree;
+      }
+      if (n.kind === 'conflicts') {
+        return n.conflicts.map((conflict) => ({ kind: 'sync_conflict' as const, conflict }));
       }
       if (n.kind === 'folder') return n.children;
       if (n.kind === 'skill') {
         try {
-          return this.rows(await this.pager.first(n.skill.id));
+          const page = await this.pager.first(n.skill.id);
+          if (opEpoch !== this.epoch()) return [];
+          for (const row of page.rows) this.loadedSiblingIds.add(row.pageId);
+          return this.rows(page);
         } catch (e) {
+          if (opEpoch !== this.epoch()) return [];
           // A failure to list ONE skill's rows is a row under that skill, not the whole tree's failure.
           log().warn(`escurel: knowledge tree: instances of ${n.skill.id}: ${describeError(e)}`);
           return [{ kind: 'error', message: "Couldn't load instances.", detail: describeError(e) }];
@@ -243,8 +319,10 @@ export class KnowledgeTree implements vscode.TreeDataProvider<Node> {
       }
       return [];
     } catch (e) {
+      if (opEpoch !== this.epoch()) return [];
       log().warn(`escurel: knowledge tree: ${describeError(e)}`);
       if (!n) {
+        if (this.view) this.view.badge = undefined;
         await vscode.commands.executeCommand('setContext', 'escurel.connected', false);
         // WHY it is not connected decides which welcome text the empty views show.
         await vscode.commands.executeCommand(

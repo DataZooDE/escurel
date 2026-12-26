@@ -51,6 +51,7 @@ pub struct AgentProfile {
     pub id: String,
     pub harness: Option<String>,
     pub model: Option<String>,
+    pub thinking: Option<crate::runtime::ThinkingLevel>,
     /// The skills this agent may run.
     pub skills: Vec<String>,
     /// `scopes.tools`: `None` = no tool restriction.
@@ -85,6 +86,10 @@ impl AgentProfile {
             id: id.to_owned(),
             harness: text("harness"),
             model: text("model"),
+            thinking: fm
+                .get("thinking")
+                .and_then(Value::as_str)
+                .and_then(crate::runtime::ThinkingLevel::parse),
             skills: link_ids(fm.get("skills"), "skill"),
             tools: scopes.and_then(|s| s.get("tools")).map(strings_or_nothing),
             write: scopes.and_then(|s| s.get("write")).map(strings_or_nothing),
@@ -366,12 +371,14 @@ mod tests {
     #[test]
     fn a_profile_reads_its_fields() {
         let fm = json!({
-            "harness": "echo", "model": "m1", "skills": ["[[skill::note]]"],
+            "harness": "echo", "model": "m1", "thinking": "high", "skills": ["[[skill::note]]"],
             "scopes": {"tools": ["expand", "update_page"], "write": ["markdown/instances/note/*"]},
             "max_concurrent": 2,
         });
         let p = AgentProfile::from_frontmatter("r", &fm);
         assert_eq!(p.harness.as_deref(), Some("echo"));
+        assert_eq!(p.model.as_deref(), Some("m1"));
+        assert_eq!(p.thinking, Some(crate::runtime::ThinkingLevel::High));
         assert_eq!(p.max_concurrent, Some(2));
         assert!(p.lists_skill("note") && !p.lists_skill("customer"));
         assert!(p.allows_tool("expand") && !p.allows_tool("search"));

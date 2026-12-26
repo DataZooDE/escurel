@@ -35,13 +35,24 @@ const EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// plus optional [`GeminiEmbedder::with_base_url`] /
 /// [`GeminiEmbedder::with_model`] / [`GeminiEmbedder::with_dim`].
 /// `base_url` lets tests point at a mock server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeminiEmbedder {
     api_key: String,
     base_url: String,
     model: String,
     dim: usize,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for GeminiEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiEmbedder")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GeminiEmbedder {
@@ -205,28 +216,40 @@ impl GeminiEmbedder {
         let body = json!({ "requests": requests });
 
         let url = format!(
-            "{}/v1beta/models/{}:batchEmbedContents?key={}",
-            self.base_url, self.model, self.api_key,
+            "{}/v1beta/models/{}:batchEmbedContents",
+            self.base_url, self.model,
         );
 
         let resp = self
             .client
             .post(&url)
+            .header("x-goog-api-key", &self.api_key)
             .json(&body)
             .send()
             .await
-            .map_err(|e| EmbedError::Backend(format!("gemini HTTP send: {e}")))?;
+            .map_err(|e| EmbedError::Backend(format!("gemini HTTP send: {}", e.without_url())))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(EmbedError::Backend(format!("gemini HTTP {status}: {body}")));
+            let sanitized = body.replace(&self.api_key, "<redacted>");
+            return Err(EmbedError::Backend(format!(
+                "gemini HTTP {status}: {sanitized}"
+            )));
         }
 
         let parsed: BatchResponse = resp
             .json()
             .await
-            .map_err(|e| EmbedError::Backend(format!("gemini JSON parse: {e}")))?;
+            .map_err(|e| EmbedError::Backend(format!("gemini JSON parse: {}", e.without_url())))?;
+
+        if parsed.embeddings.len() != texts.len() {
+            return Err(EmbedError::Backend(format!(
+                "gemini returned {} embeddings for {} texts",
+                parsed.embeddings.len(),
+                texts.len()
+            )));
+        }
 
         // Validate every returned vector has the configured dim
         // before handing off to the indexer (which would otherwise

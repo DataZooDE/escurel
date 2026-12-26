@@ -7,7 +7,7 @@
 //!
 //! Real gateway over HTTP with a real verifier (test issuer), real DuckDB, real tokens.
 
-use escurel_test_support::{AuthMode, EscurelProcess, FixtureBuilder, Opts, Role};
+use escurel_test_support::{AuthMode, ConfigOverrides, EscurelProcess, FixtureBuilder, Opts, Role};
 use serde_json::{Value, json};
 
 const TENANT: &str = "acme";
@@ -24,8 +24,22 @@ fn instance(skill: &str, id: &str, note: &str) -> String {
 }
 
 async fn start() -> EscurelProcess {
+    start_with(ConfigOverrides::default()).await
+}
+
+/// With the CRDT backend a deployment has, so pages carry real versions.
+async fn start_versioned() -> EscurelProcess {
+    start_with(ConfigOverrides {
+        live_crdt: true,
+        ..Default::default()
+    })
+    .await
+}
+
+async fn start_with(config_overrides: ConfigOverrides) -> EscurelProcess {
     let p = EscurelProcess::spawn(Opts {
         auth: AuthMode::TestIssuer,
+        config_overrides,
         fixtures: Some(
             FixtureBuilder::new()
                 .tenant(TENANT)
@@ -41,7 +55,6 @@ async fn start() -> EscurelProcess {
                 )
                 .done(),
         ),
-        ..Default::default()
     })
     .await;
     // The run tokens these tests mint name these roots (`run_root_unavailable` otherwise).
@@ -254,4 +267,112 @@ async fn a_machine_cannot_move_or_delete_a_review_page_but_a_person_can() {
     )
     .await;
     assert_eq!(gone["ok"], true, "{gone}");
+}
+
+async fn t0(p: &EscurelProcess, token: &str) -> Value {
+    call(
+        p,
+        token,
+        "expand",
+        json!({ "page_id": page("triage", "t0"), "raw": true }),
+    )
+    .await
+}
+
+/// The agent reads t0, then a person's edit lands on it. Returns (what the agent read, the head).
+async fn read_then_moved(p: &EscurelProcess) -> (Value, Value) {
+    let person = human(p);
+    // A write first, so the version the agent reads has a snapshot behind it.
+    let first = call(
+        p,
+        &person,
+        "update_page",
+        json!({ "page_id": page("triage", "t0"), "content": instance("triage", "t0", "AS READ") }),
+    )
+    .await;
+    assert_eq!(first["ok"], true, "{first}");
+    let read = t0(p, &person).await;
+    let edit = call(
+        p,
+        &person,
+        "update_page",
+        json!({ "page_id": page("triage", "t0"), "content": instance("triage", "t0", "HUMAN EDIT") }),
+    )
+    .await;
+    assert_eq!(edit["ok"], true, "{edit}");
+    (read, t0(p, &person).await)
+}
+
+async fn held_stale(p: &EscurelProcess, base: Value) -> Value {
+    let mut args = json!({ "page_id": page("triage", "t0"),
+                           "content": instance("triage", "t0", "AGENT EDIT") });
+    for (k, v) in base.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    call(p, &machine(p), "update_page", args).await
+}
+
+#[tokio::test]
+async fn held_update_preserves_callers_stale_base_sha256() {
+    let p = start_versioned().await;
+    let (read, head) = read_then_moved(&p).await;
+    let held = held_stale(&p, json!({ "base_sha256": read["content_sha256"] })).await;
+    assert_eq!(held["held_for_review"], true, "{held}");
+    assert_eq!(
+        held["draft"]["base_sha256"], read["content_sha256"],
+        "{held}"
+    );
+    let id = held["draft"]["draft_id"].clone();
+    let diff = call(&p, &human(&p), "diff_draft", json!({ "draft_id": id })).await;
+    assert_eq!(diff["base_moved"], true, "{diff}");
+    let done = call(&p, &human(&p), "promote_draft", json!({ "draft_id": id })).await;
+    assert_eq!(done["ok"], false, "{done}");
+    assert_eq!(done["issues"][0]["code"], "conflict", "{done}");
+    assert_eq!(t0(&p, &human(&p)).await["content"], head["content"]);
+}
+
+#[tokio::test]
+async fn held_update_with_a_stale_base_version_records_the_bytes_it_names() {
+    let p = start_versioned().await;
+    let (read, head) = read_then_moved(&p).await;
+    let held = held_stale(&p, json!({ "base_version": read["version"] })).await;
+    assert_eq!(held["held_for_review"], true, "{held}");
+    assert_eq!(
+        held["draft"]["base_sha256"], read["content_sha256"],
+        "{held}"
+    );
+    let id = held["draft"]["draft_id"].clone();
+    let done = call(&p, &human(&p), "promote_draft", json!({ "draft_id": id })).await;
+    assert_eq!(done["issues"][0]["code"], "conflict", "{done}");
+    assert_eq!(t0(&p, &human(&p)).await["content"], head["content"]);
+
+    // A version nothing is stored for cannot say what the caller read.
+    call(&p, &human(&p), "discard_draft", json!({ "draft_id": id })).await;
+    let gone = held_stale(&p, json!({ "base_version": "v999" })).await;
+    assert_eq!(gone["ok"], false, "{gone}");
+    assert_eq!(gone["issues"][0]["code"], "conflict", "{gone}");
+}
+
+#[tokio::test]
+async fn held_update_with_require_exact_base_conflicts_immediately() {
+    let p = start_versioned().await;
+    let (read, head) = read_then_moved(&p).await;
+    let r = held_stale(
+        &p,
+        json!({ "base_version": read["version"], "require_exact_base": true }),
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["issues"][0]["code"], "conflict", "{r}");
+    assert_eq!(r["head_sha256"], head["content_sha256"], "{r}");
+    let drafts = call(&p, &human(&p), "list_drafts", json!({})).await;
+    assert!(drafts["drafts"].as_array().unwrap().is_empty(), "{drafts}");
+    // A current base is held as usual.
+    let ok = held_stale(
+        &p,
+        json!({ "base_version": head["version"], "require_exact_base": true }),
+    )
+    .await;
+    assert_eq!(ok["held_for_review"], true, "{ok}");
+    assert_eq!(ok["draft"]["base_sha256"], head["content_sha256"], "{ok}");
 }

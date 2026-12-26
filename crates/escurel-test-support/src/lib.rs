@@ -86,6 +86,7 @@ pub use escurel_client::{
 /// A fixture directory suitable for runner ledgers containing private policy snapshots.
 /// Explicit permissions keep tests independent of the invoking shell's umask.
 pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

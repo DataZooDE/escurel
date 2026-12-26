@@ -345,6 +345,35 @@ fn check_model(page_kind: PageKind, fields: &YamlMapping) -> Option<Issue> {
     }
 }
 
+/// `thinking:` on a skill page names a canonical thinking level
+/// (`low` | `medium` | `high` | `max`).
+fn check_thinking(page_kind: PageKind, fields: &YamlMapping) -> Option<Issue> {
+    if page_kind != PageKind::Skill {
+        return None;
+    }
+    let raw = fields.get("thinking")?;
+    let suggestion = "use one of: low | medium | high | max";
+    match raw.as_str().map(str::trim) {
+        Some(level) if escurel_types::runtime::ThinkingLevel::parse(level).is_some() => None,
+        Some(level) => Some(
+            Issue::error(
+                "thinking_invalid",
+                "frontmatter.thinking",
+                format!("`thinking: {level}` is not a recognised thinking level"),
+            )
+            .with_suggestion(suggestion),
+        ),
+        None => Some(
+            Issue::error(
+                "thinking_invalid",
+                "frontmatter.thinking",
+                "`thinking:` must be a string naming the thinking level",
+            )
+            .with_suggestion(suggestion),
+        ),
+    }
+}
+
 /// `schedule:` and `schedule_budget:` on a skill page (#819). Both are ERRORS when malformed: the
 /// runner fires what the page says, so a schedule it cannot read must not be written. The grammar is
 /// [`escurel_types::schedule::CronSchedule`]'s, the one the runner parses with.
@@ -814,6 +843,20 @@ fn check_agent_keys(page_kind: PageKind, fields: &YamlMapping) -> Vec<Issue> {
             "model",
             "`model:` must be a non-empty model id",
         ));
+    }
+    if let Some(thinking) = fields.get("thinking")
+        && thinking
+            .as_str()
+            .is_none_or(|s| escurel_types::runtime::ThinkingLevel::parse(s).is_none())
+    {
+        issues.push(
+            error(
+                "agent_thinking_invalid",
+                "thinking",
+                "`thinking:` must be one of `low`, `medium`, `high`, or `max`",
+            )
+            .with_suggestion("use one of: low | medium | high | max"),
+        );
     }
     if let Some(skills) = fields.get("skills") {
         let entries = skills.as_sequence().map_or(0, Vec::len);
@@ -1696,6 +1739,7 @@ impl Indexer {
         issues.extend(check_summary(parsed.frontmatter.page_kind, fields));
         issues.extend(check_harness(parsed.frontmatter.page_kind, fields));
         issues.extend(check_model(parsed.frontmatter.page_kind, fields));
+        issues.extend(check_thinking(parsed.frontmatter.page_kind, fields));
         // Where a skill sits and what it is (OKF-aligned tree vocabulary), then the optional OKF keys.
         issues.extend(check_folder(parsed.frontmatter.page_kind, fields));
         issues.extend(check_role(parsed.frontmatter.page_kind, fields));
@@ -2667,5 +2711,44 @@ mod schedule_tests {
     #[test]
     fn only_skill_pages_are_checked() {
         assert!(codes(PageKind::Instance, "schedule: \"nonsense\"").is_empty());
+    }
+
+    #[test]
+    fn thinking_is_validated_on_skills_and_agents() {
+        use super::{Severity, check_agent_keys, check_thinking, parse};
+        for valid in ["low", "medium", "high", "max", " HIGH "] {
+            let doc = format!("---\nkind: skill\nid: s\nthinking: \"{valid}\"\n---\n");
+            let parsed = parse(&doc).unwrap();
+            assert!(
+                check_thinking(PageKind::Skill, &parsed.frontmatter.fields).is_none(),
+                "{valid}"
+            );
+        }
+        for bad in [
+            "thinking: off",
+            "thinking: xhigh",
+            "thinking: \"\"",
+            "thinking: 3",
+        ] {
+            let doc = format!("---\nkind: skill\nid: s\n{bad}\n---\n");
+            let parsed = parse(&doc).unwrap();
+            let issue = check_thinking(PageKind::Skill, &parsed.frontmatter.fields)
+                .expect("invalid thinking must emit an issue");
+            assert_eq!(issue.severity, Severity::Error);
+            assert_eq!(issue.code, "thinking_invalid");
+            assert_eq!(issue.location, "frontmatter.thinking");
+        }
+        let ok_agent =
+            parse("---\nkind: instance\nskill: escurel-agent\nid: a\nthinking: high\n---\n")
+                .unwrap();
+        assert!(check_agent_keys(PageKind::Instance, &ok_agent.frontmatter.fields).is_empty());
+        let bad_agent =
+            parse("---\nkind: instance\nskill: escurel-agent\nid: a\nthinking: turbo\n---\n")
+                .unwrap();
+        let issues = check_agent_keys(PageKind::Instance, &bad_agent.frontmatter.fields);
+        assert!(
+            issues.iter().any(|i| i.code == "agent_thinking_invalid"),
+            "{issues:?}"
+        );
     }
 }

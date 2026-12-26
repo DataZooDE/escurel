@@ -1,0 +1,14 @@
+Prüfbericht Ofen-Neuzustellung & Übermaß — Castings (SUP-04)
+
+Werk: Schwärzweg 1, Donauwörth / Lieferantenzone EU
+Datum: 2026-05-20
+Bezug: SKU-401 Pumpengehäuse, SKU-402 Laufraddeckel, SKU-403 Lagerbock
+
+Zusammenfassung:
+Während der Ofen-Neuzustellung läuft nur eine von zwei Gießlinien. Die durchschnittliche
+Wiederbeschaffungszeit stieg von 13,5 auf über 18 Tage. Bei einzelnen Chargen wurde in der
+Dreherei ein Übermaß von +0,18 mm festgestellt, was zusätzliche Nacharbeit erfordert.
+
+Kostenauswirkung Sicherheitsbestand: ca. 12.400 € (bei 95 % Lieferbereitschaft).
+Empfehlung: Geplante Wiederbeschaffungszeit auf 18,1 Tage erhöhen und Sicherheitsbestand
+nach King-Formel anpassen. Freigabe durch Einkaufsleitung erforderlich.

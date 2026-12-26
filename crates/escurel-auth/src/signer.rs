@@ -210,6 +210,22 @@ impl Signer {
         &self.kid
     }
 
+    /// Generate a fresh 2048-bit RSA private key encoded as PKCS#1 PEM.
+    ///
+    /// Used by `ServerMode::Local` when no explicit `ESCUREL_AUTH_SIGNING_KEY`
+    /// is configured so run-scoped JWTs work out of the box.
+    ///
+    /// # Errors
+    /// Returns [`SignError::KeyEncode`] if PEM encoding fails.
+    pub fn generate_rsa_pkcs1_pem() -> Result<String, SignError> {
+        let mut rng = rand::rngs::OsRng;
+        let private = RsaPrivateKey::new(&mut rng, 2048).map_err(|_| SignError::KeyParse)?;
+        let pem = private
+            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+            .map_err(SignError::KeyEncode)?;
+        Ok(pem.to_string())
+    }
+
     /// Mint a **per-run, caller-scoped** bearer (async-ops Phase 2c-i): the
     /// verified requester's `subject` and their RBAC `groups` as the `roles`
     /// claim — deliberately NOT `escurel:admin`. A background run's harness

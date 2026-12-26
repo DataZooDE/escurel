@@ -312,13 +312,20 @@ async fn prepare_source(
     allow_unsigned: bool,
 ) -> Result<String, SqlViewError> {
     match binding.connector {
-        SqlConnector::JsonDir | SqlConnector::ParquetDir => {
+        SqlConnector::JsonDir | SqlConnector::ParquetDir | SqlConnector::CsvDir => {
             if !is_safe_sql_fragment(&binding.relation) {
                 return Err(SqlViewError::InvalidBinding(
                     "relation/glob contains an unsafe character".to_owned(),
                 ));
             }
-            let glob = directory_glob(binding.connector, &binding.relation);
+            let resolved_relation =
+                resolve_data_relation(&binding.relation, indexer.workspace_data_root().as_deref())?;
+            let glob = directory_glob(binding.connector, &resolved_relation);
+            if !is_safe_sql_fragment(&glob) {
+                return Err(SqlViewError::InvalidBinding(
+                    "resolved relation/glob contains an unsafe character".to_owned(),
+                ));
+            }
             // A directory connector reads whatever DuckDB can. The server policy confines local
             // paths to SQL_FILE_DIRS and object URLs to SQL_OBJECT_PREFIXES before interpolation.
             if let Some(resolver) = indexer.credential_resolver() {
@@ -331,6 +338,7 @@ async fn prepare_source(
             let func = match binding.connector {
                 SqlConnector::JsonDir => "read_json_auto",
                 SqlConnector::ParquetDir => "read_parquet",
+                SqlConnector::CsvDir => "read_csv_auto",
                 _ => unreachable!(),
             };
             Ok(format!("{func}('{glob}')"))
@@ -611,7 +619,7 @@ pub fn attach_sql(connector: SqlConnector, alias: &str, secret: &str) -> String 
         SqlConnector::Mysql => "mysql",
         SqlConnector::Sqlite => "sqlite",
         SqlConnector::Erpl => "erpl",
-        SqlConnector::JsonDir | SqlConnector::ParquetDir => "",
+        SqlConnector::JsonDir | SqlConnector::ParquetDir | SqlConnector::CsvDir => "",
     };
     // `IF NOT EXISTS`: the Indexer holds a *persistent* DuckDB connection, so
     // an alias attached at `create_instance` is still attached when
@@ -638,23 +646,56 @@ pub(crate) fn install_load(connector: SqlConnector) -> &'static [&'static str] {
         SqlConnector::Mysql => &["INSTALL mysql;", "LOAD mysql;"],
         SqlConnector::Sqlite => &["INSTALL sqlite;", "LOAD sqlite;"],
         SqlConnector::Erpl => &["LOAD erpl;"],
-        SqlConnector::JsonDir | SqlConnector::ParquetDir => &[],
+        SqlConnector::JsonDir | SqlConnector::ParquetDir | SqlConnector::CsvDir => &[],
     }
 }
 
+/// Resolve a workspace-relative `data/<rest>` directory-connector relation against
+/// `workspace_data_root` (normalizing `\` to `/` so DuckDB paths work on Windows too).
+/// Rejects parent traversal (`..`) inside `data/...`.
+fn resolve_data_relation(
+    relation: &str,
+    data_root: Option<&std::path::Path>,
+) -> Result<String, SqlViewError> {
+    let trimmed = relation.trim();
+    if let Some(rel) = trimmed.strip_prefix("data/") {
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(SqlViewError::InvalidBinding(
+                "relative data/ relation must stay inside data/ without `..`".to_owned(),
+            ));
+        }
+        if let Some(root) = data_root {
+            let joined = root.join(rel);
+            return Ok(joined.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(relation.to_owned())
+}
+
 /// Form the directory glob for a directory connector. A `relation` that
-/// already contains a `*` glob is used verbatim; otherwise the appropriate
-/// `*.json` / `*.parquet` glob is appended.
+/// already contains a `*` glob or ends with the connector's file extension
+/// (`.json`, `.parquet`, `.csv`) is used verbatim; otherwise `/*.<ext>` is appended.
 fn directory_glob(connector: SqlConnector, relation: &str) -> String {
     if relation.contains('*') {
         return relation.to_owned();
     }
-    let trimmed = relation.trim_end_matches('/');
     let ext = match connector {
         SqlConnector::JsonDir => "json",
         SqlConnector::ParquetDir => "parquet",
+        SqlConnector::CsvDir => "csv",
         _ => "*",
     };
+    let suffix = format!(".{ext}");
+    if relation.len() >= suffix.len()
+        && relation[relation.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        return relation.to_owned();
+    }
+    let trimmed = relation.trim_end_matches('/');
     format!("{trimmed}/*.{ext}")
 }
 
@@ -1442,6 +1483,85 @@ mod tests {
             directory_glob(SqlConnector::JsonDir, "/data/**/*.json"),
             "/data/**/*.json"
         );
+        assert_eq!(
+            directory_glob(SqlConnector::CsvDir, "/data/suppliers"),
+            "/data/suppliers/*.csv"
+        );
+        assert_eq!(
+            directory_glob(SqlConnector::CsvDir, "/data/suppliers.csv"),
+            "/data/suppliers.csv"
+        );
+        assert_eq!(
+            directory_glob(SqlConnector::CsvDir, "/data/SUPPLIERS.CSV"),
+            "/data/SUPPLIERS.CSV"
+        );
+        assert_eq!(
+            directory_glob(SqlConnector::JsonDir, "/data/orders.json"),
+            "/data/orders.json"
+        );
+        assert_eq!(
+            directory_glob(SqlConnector::ParquetDir, "/data/orders.parquet"),
+            "/data/orders.parquet"
+        );
+    }
+
+    #[test]
+    fn resolve_data_relation_maps_relative_and_rejects_escape() {
+        let root = std::path::Path::new("/ws/data");
+        assert_eq!(
+            resolve_data_relation("data/suppliers.csv", Some(root)).unwrap(),
+            "/ws/data/suppliers.csv"
+        );
+        assert_eq!(
+            resolve_data_relation("data/sub/*.csv", Some(root)).unwrap(),
+            "/ws/data/sub/*.csv"
+        );
+        assert_eq!(
+            resolve_data_relation("data/suppliers.csv", None).unwrap(),
+            "data/suppliers.csv"
+        );
+        assert!(resolve_data_relation("data/../secret.csv", Some(root)).is_err());
+        assert!(resolve_data_relation("data/./suppliers.csv", Some(root)).is_err());
+        assert!(resolve_data_relation("data/", Some(root)).is_err());
+    }
+
+    #[tokio::test]
+    async fn csv_dir_reads_single_csv_and_relative_data_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            data_dir.join("suppliers.csv"),
+            "supplier_id,name,region,promised_days\nSUP-01,Fasteners,domestic,7\nSUP-04,Castings,EU,14\n",
+        )
+        .unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn escurel_storage::LaneStore> = Arc::new(escurel_storage::FsStore::new(
+            store_dir.path().to_path_buf(),
+        ));
+        let embedder: Arc<dyn escurel_embed::Embedder> =
+            Arc::new(escurel_embed::ZeroEmbedder::default());
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        crate::Migrator::up(&conn).unwrap();
+        let idx = Arc::new(crate::Indexer::new(store, embedder, conn, "acme").unwrap());
+        idx.set_workspace_data_root(data_dir.clone());
+        let backend = SqlViewBackend::new(std::sync::Arc::clone(&idx));
+        let binding = SqlViewBinding {
+            connector: SqlConnector::CsvDir,
+            attach: None,
+            relation: "data/suppliers.csv".to_owned(),
+            filter: None,
+            project: std::collections::BTreeMap::new(),
+            search_text: Vec::new(),
+        };
+        let mat = backend
+            .create_instance("supplier", &binding, "rows", "Suppliers feed")
+            .await
+            .unwrap();
+        let rows = backend.project_rows(&mat.view, 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["supplier_id"], serde_json::json!("SUP-01"));
+        assert_eq!(rows[1]["name"], serde_json::json!("Castings"));
     }
 
     #[test]

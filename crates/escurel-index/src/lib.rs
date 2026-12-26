@@ -63,6 +63,7 @@ mod tool_calls;
 mod traversal;
 pub mod usage;
 pub mod validate;
+pub mod viz;
 
 pub use acl::{
     AclCaller, AclContext, CAPTURED_BY_FIELD, CAPTURED_VIA_FIELD, captured_by, is_page_chat,
@@ -108,7 +109,7 @@ pub use relation_guard::{RELATION_IN_USE, RELATION_REFERRER_LIMIT, Referrer, Rel
 pub use retrieval::RetrievalConfig;
 pub use run_transcripts::StoredTranscript;
 pub use schema::Migrator;
-pub use search::{Granularity, SearchHit};
+pub use search::{Granularity, RetrievalMode, SearchHit, SearchResult};
 pub use search_visibility::{ExactScope, SearchSetting};
 pub use skill_pages::SkillWritePolicy;
 pub use snapshot::{

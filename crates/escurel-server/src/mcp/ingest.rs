@@ -316,6 +316,128 @@ pub(super) async fn tool_ingest_upload(
     }))
 }
 
+/// Outcome of an in-process local-watcher file ingest.
+pub(crate) struct LocalIngestOutcome {
+    pub(crate) page_id: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+/// Deposit raw bytes from a local watched folder and run the workspace's
+/// `document` extraction/indexing pipeline without touching the source file.
+pub(crate) async fn ingest_local_bytes(
+    indexer: &std::sync::Arc<Indexer>,
+    events_tx: &tokio::sync::broadcast::Sender<std::sync::Arc<escurel_index::EventInfo>>,
+    bytes: Vec<u8>,
+    content_type: &str,
+    title: Option<String>,
+) -> LocalIngestOutcome {
+    let size = bytes.len() as u64;
+    let blob_id = escurel_storage::BlobId::of(&bytes);
+
+    // If a previously deleted/archived document with identical bytes is re-added
+    // to the watched folder, clear the archived husk first so re-ingestion
+    // materialises its chunks cleanly into the search index.
+    if let Ok(Some(skill)) = resolve_handler(indexer, None, content_type).await
+        && let Some(page_id) = document_page_id(&skill, blob_id.as_str())
+        && let Ok(Some(existing)) = indexer.read_page_markdown(&page_id).await
+        && escurel_md::parse(&existing).is_ok_and(|p| {
+            p.frontmatter
+                .fields
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        })
+        && let Err(e) = indexer.purge_page(&page_id).await
+    {
+        return LocalIngestOutcome {
+            page_id: None,
+            error: Some(format!("unarchive document `{page_id}`: {e}")),
+        };
+    }
+
+    let blob = match indexer
+        .lane_store()
+        .put_inbox_blob(indexer.tenant(), bytes::Bytes::from(bytes), None)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            return LocalIngestOutcome {
+                page_id: None,
+                error: Some(format!("deposit inbox blob: {e}")),
+            };
+        }
+    };
+
+    let caller = IngestCaller {
+        subject: "local-watcher".to_owned(),
+        groups: Vec::new(),
+        is_admin: true,
+        actor: None,
+        run_id: None,
+        root_event_id: None,
+        agent_skill: None,
+        agent: None,
+    };
+    let response = record_and_dispatch_ingest(
+        indexer,
+        events_tx,
+        None,
+        None,
+        IngestJob {
+            caller_event_id: None,
+            size: Some(size),
+            blob_id: blob.as_str(),
+            content_type,
+            title,
+            target_skill: None,
+        },
+        &caller,
+    )
+    .await;
+
+    let http_status = response.status();
+    let body = match axum::body::to_bytes(response.into_body(), 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return LocalIngestOutcome {
+                page_id: None,
+                error: Some(format!("read ingest response: {e}")),
+            };
+        }
+    };
+    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let doc_status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+    let page_id = payload
+        .get("page_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if http_status.is_success()
+        && matches!(
+            doc_status,
+            "materialised" | "existing_document" | "duplicate"
+        )
+    {
+        return LocalIngestOutcome {
+            page_id,
+            error: None,
+        };
+    }
+
+    let detail = payload
+        .get("issue")
+        .and_then(|i| i.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("message").and_then(Value::as_str))
+        .or_else(|| payload.get("error").and_then(Value::as_str))
+        .unwrap_or("document ingest failed");
+    LocalIngestOutcome {
+        page_id,
+        error: Some(format!("{doc_status}: {detail}")),
+    }
+}
+
 async fn deposit_and_ingest(
     state: &crate::server::AppState,
     indexer: &std::sync::Arc<Indexer>,

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is the harness wire contract — the same JSON shape every adapter
 /// hands every harness, so a harness binary stays adapter-agnostic.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HarnessTask {
     /// The agent's instructions (skill body + task framing + event).
     pub instructions: String,
@@ -40,5 +40,40 @@ impl HarnessTask {
             allowed_tools: ctx.allowed_tools.clone(),
             token: ctx.token_str().to_owned(),
         }
+    }
+}
+
+/// Everything but the bearer, which must not reach a log.
+impl std::fmt::Debug for HarnessTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessTask")
+            .field("instructions", &self.instructions)
+            .field("input", &self.input)
+            .field("mcp_endpoint", &self.mcp_endpoint)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("token", &escurel_types::redact::REDACTED)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_the_task_but_not_its_token() {
+        let task = HarnessTask {
+            instructions: "fold it".to_owned(),
+            input: String::new(),
+            mcp_endpoint: "http://gw/mcp".to_owned(),
+            allowed_tools: Vec::new(),
+            token: "run-bearer-0123456789".to_owned(),
+        };
+        let text = format!("{task:?}");
+        assert!(
+            text.contains("fold it") && !text.contains("run-bearer"),
+            "{text}"
+        );
+        assert!(serde_json::to_string(&task).unwrap().contains("run-bearer"));
     }
 }

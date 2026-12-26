@@ -16,7 +16,7 @@
 # The DuckDB release the image bakes extensions for. It must be the one libduckdb-sys links (Cargo.lock):
 # extensions resolve under <version>/<platform>, so a mismatch is a silent 137 MB download at boot, or an
 # extension that refuses to load. The builder stage asserts the two agree.
-ARG DUCKDB_VERSION=v1.5.6
+ARG DUCKDB_VERSION=v2.0.1
 
 # ---- builder -------------------------------------------------------------
 # Pinned to the workspace toolchain (rust-toolchain.toml: 1.91.0).
@@ -34,7 +34,7 @@ ARG DUCKDB_VERSION
 RUN set -eu; \
     n="$(grep -A1 '^name = "libduckdb-sys"$' Cargo.lock | sed -n 's/^version = "1\.\([0-9]*\)\..*/\1/p' | head -n1)"; \
     [ -n "$n" ] || { echo "libduckdb-sys not found in Cargo.lock"; exit 1; }; \
-    want="v1.$((n / 100 % 100)).$((n % 100))"; \
+    want="v$((n / 10000)).$((n / 100 % 100)).$((n % 100))"; \
     [ "$want" = "${DUCKDB_VERSION}" ] || { echo "DUCKDB_VERSION=${DUCKDB_VERSION} but Cargo.lock links libduckdb-sys for DuckDB ${want}: bump the ARG (the baked extensions would not match)"; exit 1; }
 # Serialise codegen/link: linking the release binary against libduckdb is
 # memory-hungry and OOMs a default-parallelism release+LTO build on a 7 GB CI
@@ -93,11 +93,11 @@ ARG GDRIVE_SHA256=
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
-RUN curl -sSfL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip" \
-      -o /tmp/duckdb.zip \
- && unzip -q /tmp/duckdb.zip -d /usr/local/bin \
+RUN curl -sSfL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-cli-linux-amd64.tar.gz" \
+      -o /tmp/duckdb.tar.gz \
+ && tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin \
  && chmod +x /usr/local/bin/duckdb \
- && rm /tmp/duckdb.zip
+ && rm /tmp/duckdb.tar.gz
 ENV HOME=/opt/escurel
 RUN if [ -n "${GDRIVE_SHA256}" ]; then \
       echo "${GDRIVE_SHA256}  -" > /tmp/gdrive.sha256 \
@@ -110,7 +110,7 @@ RUN if [ -n "${GDRIVE_SHA256}" ]; then \
 # unavailable in such an image. Set REQUIRE_GDRIVE=1 to make a missing artifact fail the build instead.
 ARG REQUIRE_GDRIVE=0
 RUN mkdir -p /opt/escurel \
- && duckdb -unsigned -c "INSTALL ducklake; INSTALL postgres; INSTALL sqlite; INSTALL httpfs; INSTALL fts; INSTALL vss;" \
+ && duckdb -unsigned -c "INSTALL ducklake; INSTALL postgres; INSTALL sqlite; INSTALL httpfs; INSTALL fts; INSTALL duckir FROM community;" \
  && if curl -sfI "${GDRIVE_REPO}/${DUCKDB_VERSION}/linux_amd64/gdrive.duckdb_extension.gz" >/dev/null; then \
       duckdb -unsigned -c "INSTALL gdrive FROM '${GDRIVE_REPO}';"; \
     else \
@@ -132,7 +132,7 @@ RUN set -eu; \
     # postgres_scanner, not postgres: `INSTALL postgres` is an ALIAS and the
     # artifact it lands is postgres_scanner.duckdb_extension. Checking the
     # alias name failed the build while all six were present (now seven, eight with gdrive).
-    want="ducklake postgres_scanner sqlite_scanner httpfs fts vss anofox_optimize"; \
+    want="ducklake postgres_scanner sqlite_scanner httpfs fts duckir anofox_optimize"; \
     # gdrive is expected only when the mirror had it (see the install step above); a REQUIRE_GDRIVE build never gets here without it.
     if curl -sfI "${GDRIVE_REPO}/${DUCKDB_VERSION}/linux_amd64/gdrive.duckdb_extension.gz" >/dev/null; then want="$want gdrive"; fi; \
     for e in $want; do \

@@ -1,0 +1,325 @@
+import { toRpcError } from './errors';
+import type {
+  AppendMessageRequest,
+  AppendMessageResponse,
+  CaptureEventRequest,
+  DiffDraftResponse,
+  Draft,
+  EventsPage,
+  ExpandResponse,
+  FetchRunTranscriptResponse,
+  GetRunToolCallsRequest,
+  GetRunToolCallsResponse,
+  Instance,
+  ListEventsRequest,
+  ListInboxRequest,
+  ListInstancesResponse,
+  ListLineageRequest,
+  ListLineageResponse,
+  ListMessagesRequest,
+  ListMessagesResponse,
+  ListRuntimesResponse,
+  PromoteDraftResponse,
+  QueryInstanceRequest,
+  QueryInstanceResponse,
+  ResolveResponse,
+  SearchRequest,
+  SearchResponse,
+  Skill,
+  UpdatePageResponse,
+  UsageReportRequest,
+  UsageReportResponse,
+} from '../shared/types';
+import {
+  AGENT_SKILL_ID,
+  buildListInstancesArgs,
+  buildSearchArgs,
+  deriveCapabilities,
+  normalizeNeighbours,
+  normalizeToolDescriptors,
+  sendRunControlViaTransport,
+  toServerNeighbourDirection,
+  unwrapMcpToolResult,
+  type AssignEventResponse,
+  type CaptureEventResponse,
+  type DeletePageResponse,
+  type DiscardDraftResponse,
+  type DismissEventResponse,
+  type EscurelCapabilities,
+  type EscurelTransport,
+  type ListCredentialsResponse,
+  type ListEndpointsResponse,
+  type ListPacksResponse,
+  type NeighboursResponse,
+  type RunControlInput,
+  type SendRunControlOptions,
+  type ToolDescriptor,
+  type ValidateBindingsResponse,
+  type ValidateEndpointsResponse,
+  type WebhookDeliveriesResponse,
+  type WhoAmI,
+} from './types';
+import type { ControlResult } from '../shared/controlResult';
+import type { SendOutcome } from '../shared/controlWait';
+
+export type TauriInvokeFn = (
+  cmd: string,
+  args?: Record<string, unknown>,
+) => Promise<unknown>;
+
+export interface TauriTransportOptions {
+  workspace: string;
+  invoke?: TauriInvokeFn;
+}
+
+function defaultTauriInvoke(): TauriInvokeFn {
+  const g = globalThis as unknown as {
+    __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
+  };
+  const fn = g.__TAURI__?.core?.invoke;
+  if (!fn) {
+    throw new Error('window.__TAURI__.core.invoke is not available');
+  }
+  return fn;
+}
+
+/**
+ * Transport adapter for Tauri Desktop.
+ * Routes every call through Rust's `mcp_call_cmd` command so ZERO bearer tokens ever enter WebView JS.
+ */
+export class TauriTransport implements EscurelTransport {
+  private readonly workspace: string;
+  private readonly invoke: TauriInvokeFn;
+
+  constructor(options: TauriTransportOptions) {
+    this.workspace = options.workspace;
+    this.invoke = options.invoke ?? defaultTauriInvoke();
+  }
+
+  /** Rust rejects with `{message, code}`; a view needs the code, never `[object Object]`. */
+  private async rpc(args: Record<string, unknown>): Promise<unknown> {
+    try {
+      return await this.invoke('mcp_call_cmd', args);
+    } catch (err) {
+      throw toRpcError(err, 'The Escurel daemon did not answer.');
+    }
+  }
+
+  private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    const raw = await this.rpc({
+      workspace: this.workspace,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    return unwrapMcpToolResult<T>(raw);
+  }
+
+  whoami(): Promise<WhoAmI> {
+    return this.callTool<WhoAmI>('whoami');
+  }
+
+  async listTools(): Promise<string[]> {
+    return (await this.listToolDescriptors()).map((t) => t.name);
+  }
+
+  async listToolDescriptors(): Promise<ToolDescriptor[]> {
+    const raw = await this.rpc({
+      workspace: this.workspace,
+      method: 'tools/list',
+      params: {},
+    });
+    return normalizeToolDescriptors(raw);
+  }
+
+  async getCapabilities(): Promise<EscurelCapabilities> {
+    const [me, tools] = await Promise.all([
+      this.whoami().catch(() => ({ subject: 'local', is_admin: false })),
+      this.listTools().catch(() => [] as string[]),
+    ]);
+    return deriveCapabilities(me, tools);
+  }
+
+  async listSkills(): Promise<Skill[]> {
+    const res = await this.callTool<Skill[] | { skills?: Skill[] }>('list_skills');
+    return Array.isArray(res) ? res : (res?.skills ?? []);
+  }
+
+  listInstances(
+    skillId: string,
+    cursor?: string,
+    filter?: Record<string, string>,
+  ): Promise<ListInstancesResponse> {
+    return this.callTool<ListInstancesResponse>(
+      'list_instances',
+      buildListInstancesArgs(skillId, cursor, filter),
+    );
+  }
+
+  expand(pageId: string, full?: boolean, raw?: boolean, renderViz?: boolean): Promise<ExpandResponse> {
+    const args: Record<string, unknown> = { page_id: pageId };
+    if (full !== undefined) args.full = full;
+    if (raw !== undefined) args.raw = raw;
+    if (renderViz) args.render_viz = true;
+    return this.callTool<ExpandResponse>('expand', args);
+  }
+
+  search(query: string, opts?: Omit<SearchRequest, 'q'>): Promise<SearchResponse> {
+    return this.callTool<SearchResponse>('search', buildSearchArgs(query, opts));
+  }
+
+  resolve(wikilink: string): Promise<ResolveResponse> {
+    return this.callTool<ResolveResponse>('resolve', { wikilink });
+  }
+
+  async neighbours(
+    pageId: string,
+    direction: 'inbound' | 'outbound' | 'both' | 'in' | 'out' = 'both',
+  ): Promise<NeighboursResponse> {
+    const raw = await this.callTool<unknown>('neighbours', {
+      page_id: pageId,
+      direction: toServerNeighbourDirection(direction),
+    });
+    return normalizeNeighbours(pageId, raw);
+  }
+
+  updatePage(
+    pageId: string,
+    content: string,
+    baseSha256: string,
+    _autonomy?: string,
+  ): Promise<UpdatePageResponse> {
+    return this.callTool<UpdatePageResponse>('update_page', {
+      page_id: pageId,
+      content,
+      base_sha256: baseSha256,
+    });
+  }
+
+  deletePage(pageId: string): Promise<DeletePageResponse> {
+    return this.callTool<DeletePageResponse>('delete_page', { page_id: pageId });
+  }
+
+  async listDrafts(): Promise<Draft[]> {
+    const res = await this.callTool<Draft[] | { drafts?: Draft[] }>('list_drafts');
+    return Array.isArray(res) ? res : (res?.drafts ?? []);
+  }
+
+  async getDraft(draftId: string): Promise<Draft> {
+    const res = await this.callTool<Draft | { draft: Draft }>('get_draft', { draft_id: draftId });
+    return 'draft' in res ? res.draft : res;
+  }
+
+  diffDraft(draftId: string): Promise<DiffDraftResponse> {
+    return this.callTool<DiffDraftResponse>('diff_draft', { draft_id: draftId });
+  }
+
+  promoteDraft(draftId: string): Promise<PromoteDraftResponse> {
+    return this.callTool<PromoteDraftResponse>('promote_draft', { draft_id: draftId });
+  }
+
+  discardDraft(draftId: string): Promise<DiscardDraftResponse> {
+    return this.callTool<DiscardDraftResponse>('discard_draft', { draft_id: draftId });
+  }
+
+  // ── Phase 2 wire methods (exact escurel-server contracts) ────────────────
+
+  async listAgents(): Promise<Instance[]> {
+    const res = await this.callTool<ListInstancesResponse>('list_instances', {
+      skill_id: AGENT_SKILL_ID,
+      limit: 100,
+    });
+    return res?.instances ?? [];
+  }
+
+  usageReport(req: UsageReportRequest): Promise<UsageReportResponse> {
+    return this.callTool<UsageReportResponse>('usage_report', { ...req });
+  }
+
+  listRuntimes(): Promise<ListRuntimesResponse> {
+    return this.callTool<ListRuntimesResponse>('list_runtimes', {});
+  }
+
+  listEvents(req: ListEventsRequest): Promise<EventsPage> {
+    return this.callTool<EventsPage>('list_events', { ...req });
+  }
+
+  listInbox(req: ListInboxRequest = {}): Promise<EventsPage> {
+    return this.callTool<EventsPage>('list_inbox', { ...req });
+  }
+
+  captureEvent(req: CaptureEventRequest): Promise<CaptureEventResponse> {
+    return this.callTool<CaptureEventResponse>('capture_event', { ...req });
+  }
+
+  assignEvent(eventId: string, instancePageId: string): Promise<AssignEventResponse> {
+    return this.callTool<AssignEventResponse>('assign_event', {
+      event_id: eventId,
+      instance_page_id: instancePageId,
+    });
+  }
+
+  dismissEvent(eventId: string): Promise<DismissEventResponse> {
+    return this.callTool<DismissEventResponse>('dismiss_event', {
+      event_id: eventId,
+    });
+  }
+
+  sendRunControl(
+    req: RunControlInput,
+    opts?: SendRunControlOptions,
+  ): Promise<SendOutcome<ControlResult>> {
+    return sendRunControlViaTransport(this, req, opts);
+  }
+
+  listLineage(req: ListLineageRequest): Promise<ListLineageResponse> {
+    return this.callTool<ListLineageResponse>('list_lineage', { ...req });
+  }
+
+  getRunToolCalls(req: GetRunToolCallsRequest): Promise<GetRunToolCallsResponse> {
+    return this.callTool<GetRunToolCallsResponse>('get_run_tool_calls', { ...req });
+  }
+
+  async fetchRunTranscript(runId: string): Promise<FetchRunTranscriptResponse> {
+    const res = await this.callTool<FetchRunTranscriptResponse>('fetch_blob', { run_id: runId });
+    return res && typeof res === 'object' && 'blob' in res ? res : { blob: null };
+  }
+
+  listMessages(req: ListMessagesRequest): Promise<ListMessagesResponse> {
+    return this.callTool<ListMessagesResponse>('list_messages', { ...req });
+  }
+
+  appendMessage(req: AppendMessageRequest): Promise<AppendMessageResponse> {
+    return this.callTool<AppendMessageResponse>('append_message', { ...req });
+  }
+
+  listCredentials(): Promise<ListCredentialsResponse> {
+    return this.callTool<ListCredentialsResponse>('list_credentials', {});
+  }
+
+  listEndpoints(): Promise<ListEndpointsResponse> {
+    return this.callTool<ListEndpointsResponse>('list_endpoints', {});
+  }
+
+  validateEndpoints(): Promise<ValidateEndpointsResponse> {
+    return this.callTool<ValidateEndpointsResponse>('validate_endpoints', {});
+  }
+
+  validateBindings(): Promise<ValidateBindingsResponse> {
+    return this.callTool<ValidateBindingsResponse>('validate_bindings', {});
+  }
+
+  queryInstance(req: QueryInstanceRequest): Promise<QueryInstanceResponse> {
+    return this.callTool<QueryInstanceResponse>('query_instance', { ...req });
+  }
+
+  listPacks(): Promise<ListPacksResponse> {
+    return this.callTool<ListPacksResponse>('list_packs', {});
+  }
+
+  listWebhookDeliveries(limit?: number): Promise<WebhookDeliveriesResponse> {
+    return this.callTool<WebhookDeliveriesResponse>(
+      'admin_webhook_deliveries',
+      limit !== undefined ? { limit } : {},
+    );
+  }
+}

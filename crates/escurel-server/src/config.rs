@@ -49,7 +49,6 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::config_probe::DependencyProbe;
-use crate::server::install_telemetry;
 use crate::snapshot_refresh::SharedAttaches;
 use crate::{EmbedderFactory, ServerConfig, serve};
 
@@ -171,6 +170,10 @@ pub enum EmbeddingProvider {
     Gemini,
     /// Local candle EmbeddingGemma (feature `embeddinggemma`).
     EmbeddingGemma,
+    /// OpenAI `/embeddings` (`text-embedding-3-small`; feature `openai-embeddings`).
+    OpenAi,
+    /// OpenRouter `/embeddings` (`openai/text-embedding-3-small`; feature `openai-embeddings`).
+    OpenRouter,
     /// Alibaba Cloud Model Studio, OpenAI-compatible `/embeddings`
     /// (`text-embedding-v4`; feature `openai-embeddings`).
     Alibaba,
@@ -180,11 +183,14 @@ pub enum EmbeddingProvider {
 
 impl EmbeddingProvider {
     /// The selector value (`ESCUREL_EMBEDDING_PROVIDER`).
-    fn name(self) -> &'static str {
+    #[must_use]
+    pub fn name(self) -> &'static str {
         match self {
             Self::Zero => "zero",
             Self::Gemini => "gemini",
             Self::EmbeddingGemma => "embeddinggemma",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
             Self::Alibaba => "alibaba",
             Self::OpenAiCompatible => "openai-compatible",
         }
@@ -253,6 +259,8 @@ pub(crate) fn parse_embedding_provider(s: &str) -> Option<EmbeddingProvider> {
         "zero" => Some(EmbeddingProvider::Zero),
         "gemini" => Some(EmbeddingProvider::Gemini),
         "embeddinggemma" => Some(EmbeddingProvider::EmbeddingGemma),
+        "openai" => Some(EmbeddingProvider::OpenAi),
+        "openrouter" => Some(EmbeddingProvider::OpenRouter),
         "alibaba" => Some(EmbeddingProvider::Alibaba),
         "openai-compatible" => Some(EmbeddingProvider::OpenAiCompatible),
         _ => None,
@@ -367,6 +375,8 @@ pub enum ConfigError {
         provider: &'static str,
         var: &'static str,
     },
+    #[error("local server lock {path} held: {detail}")]
+    LocalLockHeld { path: String, detail: String },
     #[error("creating data dir {path} (ESCUREL_SERVER_DATA_DIR / HOME): {source}")]
     DataDir {
         path: String,
@@ -488,16 +498,87 @@ struct TomlConfig {
     observability: TomlObservability,
     #[serde(default)]
     ingest: TomlIngest,
+    #[serde(default)]
+    mirror: TomlMirror,
+    #[serde(default)]
+    workspaces: std::collections::BTreeMap<String, TomlWorkspace>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlMirror {
+    mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct TomlServer {
+    mode: Option<String>,
+    log_format: Option<String>,
     data_dir: Option<String>,
+    #[serde(alias = "listen")]
     listen_http: Option<String>,
+    listen_explicit: Option<bool>,
+    allow_non_loopback: Option<bool>,
     tenant: Option<String>,
+    default_workspace: Option<String>,
     version: Option<String>,
     env: Option<String>,
     rebuild_index_on_boot: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlWorkspace {
+    pack: Option<String>,
+    seed_dir: Option<String>,
+    sync: Option<TomlWorkspaceSync>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlWorkspaceSync {
+    kind: Option<String>,
+    path: Option<String>,
+    folder: Option<String>,
+    folder_id: Option<String>,
+    mode: Option<String>,
+    client_id: Option<String>,
+    device_name: Option<String>,
+    sync_secs: Option<u64>,
+    kinds: Option<Vec<String>>,
+    device_code_url: Option<String>,
+    token_url: Option<String>,
+    api_base: Option<String>,
+    debounce_ms: Option<u64>,
+    ignore: Option<Vec<String>>,
+}
+
+impl From<&TomlWorkspaceSync> for escurel_local::SyncSection {
+    fn from(s: &TomlWorkspaceSync) -> Self {
+        Self {
+            kind: s.kind.clone(),
+            path: s.path.clone(),
+            folder: s.folder.clone(),
+            folder_id: s.folder_id.clone(),
+            mode: s.mode.clone(),
+            client_id: s.client_id.clone(),
+            device_name: s.device_name.clone(),
+            sync_secs: s.sync_secs,
+            kinds: s.kinds.clone(),
+            device_code_url: s.device_code_url.clone(),
+            token_url: s.token_url.clone(),
+            api_base: s.api_base.clone(),
+            debounce_ms: s.debounce_ms,
+            ignore: s.ignore.clone(),
+            extra: toml::Table::new(),
+        }
+    }
+}
+
+struct ConfigEnvLookup<'a>(&'a dyn EnvSource);
+
+impl escurel_local::EnvLookup for ConfigEnvLookup<'_> {
+    fn get_env(&self, key: &str) -> Option<String> {
+        self.0.get(key)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -514,6 +595,7 @@ struct TomlAuth {
     identities_claim: Option<String>,
     jwks_refresh_secs: Option<u64>,
     jwks_uri: Option<String>,
+    local_token_file: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -529,6 +611,7 @@ struct TomlStorage {
 struct TomlEmbedding {
     provider: Option<String>,
     model: Option<String>,
+    api_key_file: Option<String>,
     device: Option<String>,
     dim: Option<usize>,
 }
@@ -709,10 +792,36 @@ pub struct DuckVfsConfig {
     pub sharepoint: Option<escurel_storage::SharepointCredentials>,
 }
 
+/// Concurrency and approval mode for the remote store mirror
+/// (`ESCUREL_MIRROR_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MirrorMode {
+    /// Enterprise single-owner mode with store proposals and four-eyes approval
+    /// (default, 100% backwards-compatible).
+    #[default]
+    FourEyes,
+    /// Ownerless multi-peer sync with optimistic CAS and surfaced conflict files.
+    /// Permitted ONLY when `ESCUREL_MODE=local`.
+    Peer,
+}
+
+impl MirrorMode {
+    /// Parse `ESCUREL_MIRROR_MODE` (`four-eyes` | `peer`).
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "four-eyes" | "four_eyes" => Ok(Self::FourEyes),
+            "peer" => Ok(Self::Peer),
+            _ => Err("expected `four-eyes` or `peer`"),
+        }
+    }
+}
+
 /// The remote store mirror (`ESCUREL_MIRROR_*`). Absent: the gateway keeps
 /// every page in its own lane only, exactly as before.
 #[derive(Debug, Clone)]
 pub struct MirrorConfig {
+    /// Mirror concurrency and approval mode (`ESCUREL_MIRROR_MODE`).
+    pub mode: MirrorMode,
     /// The remote store client.
     pub remote: MirrorRemote,
     /// The instance kinds (skill ids) whose pages are mirrored
@@ -842,12 +951,21 @@ pub const MIRROR_HOLD_STEPS: [&str; 13] = [
 ];
 
 /// Resolved, validated configuration for the server binary.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EscurelConfig {
+    pub mode: crate::local_mode::ServerMode,
+    pub log_format: crate::local_mode::LogFormat,
+    pub local_token_file: Option<PathBuf>,
+    pub local_config_path: Option<PathBuf>,
+    pub local_confirm_reembed: bool,
+    pub default_workspace: Option<String>,
+    pub workspaces: Vec<crate::local_mode::WorkspaceConfig>,
+    pub fts_refresh: Option<std::time::Duration>,
     pub version: String,
     pub env: String,
     pub data_dir: PathBuf,
     pub listen_http: String,
+    pub listen_explicit: bool,
     pub tenant: String,
     pub storage_backend: StorageBackend,
     pub s3: Option<S3Config>,
@@ -872,13 +990,21 @@ pub struct EscurelConfig {
     /// keep working. See #299.
     pub embedder_required: bool,
     pub gemini_api_key: Option<String>,
+    /// `ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE` (or `[embedding] api_key_file`):
+    /// file holding the Gemini API key. Takes precedence over env-var keys.
+    pub gemini_api_key_file: Option<String>,
     /// `ESCUREL_EMBEDDING_OPENAI_BASE_URL`: the `…/v1` base of an
-    /// OpenAI-compatible embeddings endpoint (alibaba has a default).
+    /// OpenAI-compatible embeddings endpoint (`openai`, `openrouter`, and
+    /// `alibaba` each have a default).
     pub embedding_openai_base_url: Option<String>,
-    /// `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`: the file holding its key. The
-    /// key itself is read where the embedder is built, never held here.
+    /// `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`: the file holding its key.
+    /// Takes precedence over env-var keys when set.
     pub embedding_openai_api_key_file: Option<String>,
-    /// `ESCUREL_EMBEDDING_OPENAI_BATCH`: texts per request (alibaba 10).
+    /// `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` for `provider=openai` (redacted in `Debug`).
+    pub embedding_openai_api_key: Option<secrecy::SecretString>,
+    /// `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` for `provider=openrouter` (redacted in `Debug`).
+    pub embedding_openrouter_api_key: Option<secrecy::SecretString>,
+    /// `ESCUREL_EMBEDDING_OPENAI_BATCH`: texts per request (alibaba 10, others 16).
     pub embedding_openai_batch: Option<usize>,
     /// `ESCUREL_EMBEDDING_OPENAI_SEND_DIMENSIONS`: send `dimensions` (default on).
     pub embedding_openai_send_dimensions: bool,
@@ -910,6 +1036,8 @@ pub struct EscurelConfig {
     pub query_timeout_ms: u64,
     /// Request-body limit of `POST /mcp` in bytes. Source: `ESCUREL_MCP_MAX_BODY_BYTES`.
     pub mcp_max_body_bytes: usize,
+    /// Default MCP tool profile served on `POST /mcp` (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub mcp_tool_profile: crate::ToolProfile,
     /// Request-body limit of `POST /ingest/upload` in bytes (the base64 JSON body, so about a
     /// third above the file size). Source: `ESCUREL_INGEST_MAX_BODY_BYTES`.
     pub ingest_max_body_bytes: usize,
@@ -989,6 +1117,8 @@ pub struct EscurelConfig {
     pub index_backend: IndexBackend,
     /// This instance's role (`ESCUREL_ROLE`, default `writer`).
     pub role: ServerRole,
+    /// Mirror concurrency and approval mode (`ESCUREL_MIRROR_MODE`, default `four-eyes`).
+    pub mirror_mode: MirrorMode,
     /// The remote store mirror; `None` (the default) mirrors nothing.
     pub mirror: Option<MirrorConfig>,
     /// The DuckLake this instance attaches to/adopts from. `Some` iff
@@ -1041,6 +1171,170 @@ pub struct EscurelConfig {
     /// acknowledged writes (#371). Ignored by readers, the single-file
     /// backend, and non-Postgres (dev/test) catalogs.
     pub writer_lease: bool,
+}
+
+impl std::fmt::Debug for EscurelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            mode,
+            log_format,
+            local_token_file,
+            local_config_path,
+            local_confirm_reembed,
+            default_workspace,
+            workspaces,
+            fts_refresh,
+            version,
+            env,
+            data_dir,
+            listen_http,
+            listen_explicit,
+            tenant,
+            storage_backend,
+            s3,
+            gcs,
+            duckvfs,
+            auth,
+            signing,
+            bridge_mint,
+            embedding_provider,
+            embedding_model,
+            embedding_device,
+            embedding_dim,
+            embedder_required,
+            gemini_api_key,
+            gemini_api_key_file,
+            embedding_openai_base_url,
+            embedding_openai_api_key_file,
+            embedding_openai_api_key,
+            embedding_openrouter_api_key,
+            embedding_openai_batch,
+            embedding_openai_send_dimensions,
+            rerank_mode,
+            rerank_candidates,
+            rerank_model,
+            rerank_device,
+            two_pass,
+            coarse_dim,
+            coarse_candidates,
+            query_timeout_ms,
+            mcp_max_body_bytes,
+            mcp_tool_profile,
+            ingest_max_body_bytes,
+            demo_dir,
+            seed_dir,
+            webhook_url,
+            webhook_secret,
+            schedule_webhook_secret,
+            pack_secret,
+            operation_slug_secret,
+            metrics_listen,
+            ingest_contextualize,
+            write_acl,
+            skill_write_policy,
+            egress,
+            rows_query_timeout,
+            sql_connect_timeout,
+            sql_view_capture_timeout,
+            rebuild_index_on_boot,
+            index_backend,
+            role,
+            mirror_mode,
+            mirror,
+            lake,
+            crdt_pg_dsn,
+            chat_backend,
+            events_backend,
+            snapshot_refresh_secs,
+            snapshot_publish_secs,
+            snapshot_keep,
+            append_compact_min_files,
+            writer_lease,
+        } = self;
+        let redacted_gemini = gemini_api_key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("EscurelConfig")
+            .field("mode", mode)
+            .field("log_format", log_format)
+            .field("local_token_file", local_token_file)
+            .field("local_config_path", local_config_path)
+            .field("local_confirm_reembed", local_confirm_reembed)
+            .field("default_workspace", default_workspace)
+            .field("workspaces", workspaces)
+            .field("fts_refresh", fts_refresh)
+            .field("version", version)
+            .field("env", env)
+            .field("data_dir", data_dir)
+            .field("listen_http", listen_http)
+            .field("listen_explicit", listen_explicit)
+            .field("tenant", tenant)
+            .field("storage_backend", storage_backend)
+            .field("s3", s3)
+            .field("gcs", gcs)
+            .field("duckvfs", duckvfs)
+            .field("auth", auth)
+            .field("signing", signing)
+            .field("bridge_mint", bridge_mint)
+            .field("embedding_provider", embedding_provider)
+            .field("embedding_model", embedding_model)
+            .field("embedding_device", embedding_device)
+            .field("embedding_dim", embedding_dim)
+            .field("embedder_required", embedder_required)
+            .field("gemini_api_key", &redacted_gemini)
+            .field("gemini_api_key_file", gemini_api_key_file)
+            .field("embedding_openai_base_url", embedding_openai_base_url)
+            .field(
+                "embedding_openai_api_key_file",
+                embedding_openai_api_key_file,
+            )
+            .field("embedding_openai_api_key", embedding_openai_api_key)
+            .field("embedding_openrouter_api_key", embedding_openrouter_api_key)
+            .field("embedding_openai_batch", embedding_openai_batch)
+            .field(
+                "embedding_openai_send_dimensions",
+                embedding_openai_send_dimensions,
+            )
+            .field("rerank_mode", rerank_mode)
+            .field("rerank_candidates", rerank_candidates)
+            .field("rerank_model", rerank_model)
+            .field("rerank_device", rerank_device)
+            .field("two_pass", two_pass)
+            .field("coarse_dim", coarse_dim)
+            .field("coarse_candidates", coarse_candidates)
+            .field("query_timeout_ms", query_timeout_ms)
+            .field("mcp_max_body_bytes", mcp_max_body_bytes)
+            .field("mcp_tool_profile", mcp_tool_profile)
+            .field("ingest_max_body_bytes", ingest_max_body_bytes)
+            .field("demo_dir", demo_dir)
+            .field("seed_dir", seed_dir)
+            .field("webhook_url", webhook_url)
+            .field("webhook_secret", webhook_secret)
+            .field("schedule_webhook_secret", schedule_webhook_secret)
+            .field("pack_secret", pack_secret)
+            .field("operation_slug_secret", operation_slug_secret)
+            .field("metrics_listen", metrics_listen)
+            .field("ingest_contextualize", ingest_contextualize)
+            .field("write_acl", write_acl)
+            .field("skill_write_policy", skill_write_policy)
+            .field("egress", egress)
+            .field("rows_query_timeout", rows_query_timeout)
+            .field("sql_connect_timeout", sql_connect_timeout)
+            .field("sql_view_capture_timeout", sql_view_capture_timeout)
+            .field("rebuild_index_on_boot", rebuild_index_on_boot)
+            .field("index_backend", index_backend)
+            .field("role", role)
+            .field("mirror_mode", mirror_mode)
+            .field("mirror", mirror)
+            .field("lake", lake)
+            .field("crdt_pg_dsn", crdt_pg_dsn)
+            .field("chat_backend", chat_backend)
+            .field("events_backend", events_backend)
+            .field("snapshot_refresh_secs", snapshot_refresh_secs)
+            .field("snapshot_publish_secs", snapshot_publish_secs)
+            .field("snapshot_keep", snapshot_keep)
+            .field("append_compact_min_files", append_compact_min_files)
+            .field("writer_lease", writer_lease)
+            .finish()
+    }
 }
 
 /// Source of an environment lookup — abstracted so `from_env` is
@@ -1233,18 +1527,25 @@ impl EscurelConfig {
     ///
     /// See [`from_env`](Self::from_env).
     pub fn from_source(env: &dyn EnvSource) -> Result<Self, ConfigError> {
-        let toml_cfg = match env.get("ESCUREL_CONFIG") {
-            Some(path) if !path.is_empty() => {
+        let local_config_path = env
+            .get("ESCUREL_CONFIG")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let toml_cfg = match local_config_path.as_ref() {
+            Some(path) => {
                 let raw =
-                    std::fs::read_to_string(&path).map_err(|source| ConfigError::ReadFile {
-                        path: path.clone(),
+                    std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+                        path: path.display().to_string(),
                         source,
                     })?;
-                toml::from_str::<TomlConfig>(&raw)
-                    .map_err(|source| ConfigError::ParseToml { path, source })?
+                toml::from_str::<TomlConfig>(&raw).map_err(|source| ConfigError::ParseToml {
+                    path: path.display().to_string(),
+                    source,
+                })?
             }
-            _ => TomlConfig::default(),
+            None => TomlConfig::default(),
         };
+        let local_confirm_reembed = false;
 
         // Helper: env var, then TOML fallback, then literal default.
         let pick = |var: &str, toml_val: Option<String>, default: &str| -> String {
@@ -1252,6 +1553,61 @@ impl EscurelConfig {
                 .or(toml_val)
                 .unwrap_or_else(|| default.to_owned())
         };
+
+        let mode_raw = pick("ESCUREL_MODE", toml_cfg.server.mode, "server");
+        let mode = crate::local_mode::ServerMode::parse(&mode_raw).map_err(|reason| {
+            ConfigError::InvalidValue {
+                var: "ESCUREL_MODE",
+                value: mode_raw.clone(),
+                reason,
+            }
+        })?;
+        let mirror_mode_raw = pick("ESCUREL_MIRROR_MODE", toml_cfg.mirror.mode, "four-eyes");
+        let mirror_mode =
+            MirrorMode::parse(&mirror_mode_raw).map_err(|reason| ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_MODE",
+                value: mirror_mode_raw.clone(),
+                reason,
+            })?;
+        if mirror_mode == MirrorMode::Peer && mode == crate::local_mode::ServerMode::Server {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_MIRROR_MODE",
+                value: "peer".to_owned(),
+                reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+            });
+        }
+        let log_format_raw = pick("ESCUREL_LOG_FORMAT", toml_cfg.server.log_format, "auto");
+        let log_format =
+            crate::local_mode::LogFormat::parse(&log_format_raw).map_err(|reason| {
+                ConfigError::InvalidValue {
+                    var: "ESCUREL_LOG_FORMAT",
+                    value: log_format_raw.clone(),
+                    reason,
+                }
+            })?;
+
+        let local_token_file = env
+            .get("ESCUREL_LOCAL_TOKEN_FILE")
+            .filter(|s| !s.trim().is_empty())
+            .or(toml_cfg.auth.local_token_file)
+            .map(|p| crate::local_mode::expand_tilde(&p, env));
+
+        if mode == crate::local_mode::ServerMode::Server {
+            if !toml_cfg.workspaces.is_empty() || toml_cfg.server.default_workspace.is_some() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_MODE",
+                    value: "server".to_owned(),
+                    reason: "multi-workspace `[workspaces.*]` config is only permitted when ESCUREL_MODE=local",
+                });
+            }
+            if let Some(tok_path) = local_token_file.as_ref() {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_LOCAL_TOKEN_FILE",
+                    value: tok_path.display().to_string(),
+                    reason: "local bearer token file is only supported when ESCUREL_MODE=local",
+                });
+            }
+        }
 
         let version = env
             .get("VERSION")
@@ -1264,11 +1620,17 @@ impl EscurelConfig {
             .or(toml_cfg.server.env)
             .unwrap_or_else(|| "dev".to_owned());
 
-        let data_dir = PathBuf::from(pick(
-            "ESCUREL_SERVER_DATA_DIR",
-            toml_cfg.server.data_dir,
-            "/data",
-        ));
+        let data_dir = match env
+            .get("ESCUREL_SERVER_DATA_DIR")
+            .filter(|s| !s.trim().is_empty())
+            .or(toml_cfg.server.data_dir)
+        {
+            Some(p) => crate::local_mode::expand_tilde(&p, env),
+            None => match mode {
+                crate::local_mode::ServerMode::Server => PathBuf::from("/data"),
+                crate::local_mode::ServerMode::Local => crate::local_mode::default_data_dir(env),
+            },
+        };
         // Optional static demo bundle served at `/`. Empty / unset →
         // no static serving (the gateway stays bare-API).
         let demo_dir = env
@@ -1304,17 +1666,24 @@ impl EscurelConfig {
         let operation_slug_secret = env
             .get("ESCUREL_OPERATION_SLUG_SECRET")
             .filter(|s| !s.trim().is_empty());
-        // Dedicated Prometheus `/metrics` listener. Default
-        // `0.0.0.0:9090`; an explicitly-empty value disables scraping.
-        let metrics_listen_raw = pick(
-            "ESCUREL_OBSERVABILITY_METRICS_LISTEN",
-            toml_cfg.observability.metrics_listen,
-            "0.0.0.0:9090",
-        );
-        let metrics_listen = if metrics_listen_raw.trim().is_empty() {
-            None
-        } else {
-            Some(metrics_listen_raw)
+        // Dedicated Prometheus `/metrics` listener. Default `0.0.0.0:9090` in
+        // server mode; disabled (`None`) by default in local mode unless
+        // explicitly set non-empty.
+        let metrics_listen = match env
+            .get("ESCUREL_OBSERVABILITY_METRICS_LISTEN")
+            .or(toml_cfg.observability.metrics_listen)
+        {
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw)
+                }
+            }
+            None => match mode {
+                crate::local_mode::ServerMode::Server => Some("0.0.0.0:9090".to_owned()),
+                crate::local_mode::ServerMode::Local => None,
+            },
         };
         // Derived-index boot policy. `if-missing` (default) reuses an existing
         // DuckDB; `always` drops it and rebuilds from the LaneStore (the
@@ -1335,12 +1704,156 @@ impl EscurelConfig {
                 });
             }
         };
-        let listen_http = pick(
-            "ESCUREL_SERVER_LISTEN_HTTP",
-            toml_cfg.server.listen_http,
-            "0.0.0.0:8080",
-        );
+        let default_listen = match mode {
+            crate::local_mode::ServerMode::Server => "0.0.0.0:8080",
+            crate::local_mode::ServerMode::Local => crate::local_mode::DEFAULT_LOCAL_LISTEN_HTTP,
+        };
+        let env_listen_http = env
+            .get("ESCUREL_SERVER_LISTEN_HTTP")
+            .filter(|v| !v.trim().is_empty());
+        let listen_explicit =
+            env_listen_http.is_some() || toml_cfg.server.listen_explicit.unwrap_or(false);
+        let listen_http = env_listen_http
+            .or(toml_cfg.server.listen_http)
+            .unwrap_or_else(|| default_listen.to_owned());
+        if mode == crate::local_mode::ServerMode::Local
+            && !crate::local_mode::local_listen_is_allowed(
+                &listen_http,
+                toml_cfg.server.allow_non_loopback,
+            )
+        {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_LISTEN_HTTP",
+                value: listen_http,
+                reason: "ESCUREL_MODE=local requires a loopback listen address (127.0.0.1, [::1], or localhost) unless `[server] allow_non_loopback = true` is explicitly set in config.toml",
+            });
+        }
         let tenant = pick("ESCUREL_TENANT", toml_cfg.server.tenant, "default");
+
+        let fts_refresh = fts_refresh_with_default(
+            env.get("ESCUREL_FTS_REFRESH_SECS"),
+            match mode {
+                crate::local_mode::ServerMode::Server => DEFAULT_FTS_REFRESH_SECS,
+                crate::local_mode::ServerMode::Local => {
+                    crate::local_mode::DEFAULT_LOCAL_FTS_REFRESH_SECS
+                }
+            },
+        )?;
+
+        let (default_workspace, workspaces) = if mode == crate::local_mode::ServerMode::Local {
+            let mut parsed = Vec::new();
+            let env_lookup = ConfigEnvLookup(env);
+            for (name, ws) in &toml_cfg.workspaces {
+                escurel_admin::validate_tenant_id(name).map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_TENANT",
+                    value: name.clone(),
+                    reason: "invalid workspace name (must be lowercase ascii / digit / '-' / '_', 1-64 chars)",
+                })?;
+
+                let (sync_kind, sync_path, sync_debounce_ms, sync_ignore, peer_sync) =
+                    if let Some(raw_sync) = ws.sync.as_ref() {
+                        let sync_section = escurel_local::SyncSection::from(raw_sync);
+                        let validated = escurel_local::validate_sync_section_with_env(
+                            name,
+                            &sync_section,
+                            &data_dir,
+                            true,
+                            &env_lookup,
+                        )
+                        .map_err(|err| ConfigError::InvalidValue {
+                            var: "ESCUREL_CONFIG",
+                            value: format!("{name}: {err}"),
+                            reason: "invalid `[workspaces.<name>.sync]` configuration",
+                        })?;
+
+                        let sync_path = validated
+                            .path
+                            .as_deref()
+                            .map(|p| crate::local_mode::expand_tilde(p, env));
+                        let peer_sync = validated.kind.provider_name().map(|provider| {
+                            crate::local_mode::WorkspacePeerConfig {
+                                provider: provider.to_owned(),
+                                folder: validated.folder.clone(),
+                                folder_id: validated.folder_id.clone(),
+                                client_id: validated.client_id.clone().unwrap_or_default(),
+                                device_name: validated.device_name.clone(),
+                                sync_secs: validated.sync_secs,
+                                kinds: validated.kinds.clone(),
+                                device_code_url: validated.device_code_url.clone(),
+                                token_url: validated.token_url.clone(),
+                                api_base: validated.api_base.clone(),
+                            }
+                        });
+                        (
+                            Some(validated.kind.canonical().to_owned()),
+                            sync_path,
+                            validated
+                                .debounce_ms
+                                .unwrap_or(crate::local_watch::DEFAULT_DEBOUNCE_MS),
+                            validated.ignore,
+                            peer_sync,
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            crate::local_watch::DEFAULT_DEBOUNCE_MS,
+                            Vec::new(),
+                            None,
+                        )
+                    };
+
+                parsed.push(crate::local_mode::WorkspaceConfig {
+                    name: name.clone(),
+                    pack: ws.pack.clone(),
+                    seed_dir: ws
+                        .seed_dir
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| crate::local_mode::expand_tilde(p, env)),
+                    sync_kind,
+                    sync_path,
+                    sync_debounce_ms,
+                    sync_ignore,
+                    peer_sync,
+                });
+            }
+            if parsed.is_empty() {
+                let name = toml_cfg
+                    .server
+                    .default_workspace
+                    .clone()
+                    .unwrap_or_else(|| tenant.clone());
+                parsed.push(crate::local_mode::WorkspaceConfig {
+                    name: name.clone(),
+                    pack: None,
+                    seed_dir: None,
+                    sync_kind: None,
+                    sync_path: None,
+                    sync_debounce_ms: crate::local_watch::DEFAULT_DEBOUNCE_MS,
+                    sync_ignore: Vec::new(),
+                    peer_sync: None,
+                });
+                (Some(name), parsed)
+            } else {
+                let dw = match toml_cfg.server.default_workspace {
+                    Some(dw) => {
+                        if !parsed.iter().any(|w| w.name == dw) {
+                            return Err(ConfigError::InvalidValue {
+                                var: "ESCUREL_CONFIG",
+                                value: dw,
+                                reason: "default_workspace does not match any `[workspaces.<name>]` entry",
+                            });
+                        }
+                        dw
+                    }
+                    None => parsed[0].name.clone(),
+                };
+                (Some(dw), parsed)
+            }
+        } else {
+            (None, Vec::new())
+        };
 
         // --- storage ---
         let backend_str = pick("ESCUREL_STORAGE_BACKEND", toml_cfg.storage.backend, "fs");
@@ -1678,16 +2191,16 @@ impl EscurelConfig {
                     var: "ESCUREL_EMBEDDING_PROVIDER",
                     value: provider_str,
                     reason: "the Hetzner inference API has no embeddings endpoint; embed with \
-                             `alibaba`, `gemini`, `openai-compatible` or `embeddinggemma` while \
-                             the runner uses `hetzner`",
+                             `openai`, `openrouter`, `alibaba`, `gemini`, `openai-compatible` or \
+                             `embeddinggemma` while the runner uses `hetzner`",
                 });
             }
             None => {
                 return Err(ConfigError::InvalidValue {
                     var: "ESCUREL_EMBEDDING_PROVIDER",
                     value: provider_str,
-                    reason: "expected `zero`, `gemini`, `embeddinggemma`, `alibaba` or \
-                             `openai-compatible`",
+                    reason: "expected `zero`, `gemini`, `openai`, `openrouter`, \
+                             `embeddinggemma`, `alibaba` or `openai-compatible`",
                 });
             }
         };
@@ -1696,22 +2209,45 @@ impl EscurelConfig {
             .or(toml_cfg.embedding.model);
         let embedding_device = pick("ESCUREL_EMBEDDING_DEVICE", toml_cfg.embedding.device, "cpu");
         let embedding_dim = match env.get("ESCUREL_EMBEDDING_DIM") {
-            Some(raw) => raw
-                .parse::<usize>()
-                .map_err(|_| ConfigError::InvalidValue {
-                    var: "ESCUREL_EMBEDDING_DIM",
-                    value: raw,
-                    reason: "expected a positive integer",
-                })?,
+            Some(raw) => {
+                let dim = raw
+                    .parse::<usize>()
+                    .map_err(|_| ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_DIM",
+                        value: raw.clone(),
+                        reason: "expected a positive integer",
+                    })?;
+                if dim == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_DIM",
+                        value: raw,
+                        reason: "expected a positive integer",
+                    });
+                }
+                dim
+            }
             None => toml_cfg.embedding.dim.unwrap_or(DEFAULT_DIM),
         };
-        let gemini_api_key = env.get("ESCUREL_GEMINI_API_KEY");
-        let embedding_openai_base_url = env
-            .get("ESCUREL_EMBEDDING_OPENAI_BASE_URL")
-            .filter(|v| !v.trim().is_empty());
-        let embedding_openai_api_key_file = env
-            .get("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE")
-            .filter(|v| !v.trim().is_empty());
+        let non_empty = |var: &str| env.get(var).filter(|v| !v.trim().is_empty());
+        let toml_embedding_api_key_file = toml_cfg
+            .embedding
+            .api_key_file
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned);
+        let gemini_api_key =
+            non_empty("ESCUREL_GEMINI_API_KEY").or_else(|| non_empty("GEMINI_API_KEY"));
+        let gemini_api_key_file = non_empty("ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE")
+            .or_else(|| toml_embedding_api_key_file.clone());
+        let embedding_openai_base_url = non_empty("ESCUREL_EMBEDDING_OPENAI_BASE_URL");
+        let embedding_openai_api_key_file =
+            non_empty("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE").or(toml_embedding_api_key_file);
+        let embedding_openai_api_key = non_empty("ESCUREL_OPENAI_API_KEY")
+            .or_else(|| non_empty("OPENAI_API_KEY"))
+            .map(secrecy::SecretString::from);
+        let embedding_openrouter_api_key = non_empty("ESCUREL_OPENROUTER_API_KEY")
+            .or_else(|| non_empty("OPENROUTER_API_KEY"))
+            .map(secrecy::SecretString::from);
         let embedding_openai_batch = match env.get("ESCUREL_EMBEDDING_OPENAI_BATCH") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
                 Ok(n) if n > 0 => Some(n),
@@ -1889,6 +2425,16 @@ impl EscurelConfig {
             }
         };
         let mcp_max_body_bytes = body_limit("ESCUREL_MCP_MAX_BODY_BYTES")?;
+        let mcp_tool_profile = match env.get("ESCUREL_MCP_TOOL_PROFILE") {
+            Some(raw) if !raw.trim().is_empty() => {
+                crate::ToolProfile::parse(&raw).map_err(|_| ConfigError::InvalidValue {
+                    var: "ESCUREL_MCP_TOOL_PROFILE",
+                    value: raw,
+                    reason: "expected `full`, `agent`, `knowledge`, or `personal`",
+                })?
+            }
+            _ => crate::ToolProfile::Full,
+        };
         let ingest_max_body_bytes = body_limit("ESCUREL_INGEST_MAX_BODY_BYTES")?;
 
         // --- DuckLake backend / role (PR 6) ---
@@ -1939,6 +2485,8 @@ impl EscurelConfig {
         let mirror = mirror_config(
             env,
             MirrorPreconditions {
+                server_mode: mode,
+                mirror_mode,
                 storage_backend,
                 index_backend,
                 rebuild_index_on_boot,
@@ -2025,10 +2573,19 @@ impl EscurelConfig {
         };
 
         Ok(Self {
+            mode,
+            log_format,
+            local_token_file,
+            local_config_path,
+            local_confirm_reembed,
+            default_workspace,
+            workspaces,
+            fts_refresh,
             version,
             env: server_env,
             data_dir,
             listen_http,
+            listen_explicit,
             tenant,
             storage_backend,
             s3,
@@ -2043,8 +2600,11 @@ impl EscurelConfig {
             embedding_dim,
             embedder_required,
             gemini_api_key,
+            gemini_api_key_file,
             embedding_openai_base_url,
             embedding_openai_api_key_file,
+            embedding_openai_api_key,
+            embedding_openrouter_api_key,
             embedding_openai_batch,
             embedding_openai_send_dimensions,
             rerank_mode,
@@ -2056,6 +2616,7 @@ impl EscurelConfig {
             coarse_candidates,
             query_timeout_ms,
             mcp_max_body_bytes,
+            mcp_tool_profile,
             ingest_max_body_bytes,
             demo_dir,
             seed_dir,
@@ -2075,6 +2636,7 @@ impl EscurelConfig {
             rebuild_index_on_boot,
             index_backend,
             role,
+            mirror_mode,
             mirror,
             lake,
             crdt_pg_dsn,
@@ -2466,6 +3028,8 @@ fn build_drive_mirror(
 
 /// The rest of the configuration a remote store mirror depends on.
 struct MirrorPreconditions {
+    server_mode: crate::local_mode::ServerMode,
+    mirror_mode: MirrorMode,
     storage_backend: StorageBackend,
     index_backend: IndexBackend,
     rebuild_index_on_boot: RebuildIndexOnBoot,
@@ -2477,20 +3041,29 @@ struct MirrorPreconditions {
 /// `ESCUREL_MIRROR_*`, with the combinations the mirror cannot work with
 /// refused: a lane that is not the local filesystem (the older remote lanes
 /// write unconditionally), the DuckLake index, dropping the index on every
-/// boot, and a gateway that does not verify tokens or does not enforce the
-/// write ACL (pages written by anyone would land in a store other people
-/// read and edit).
+/// boot, and (in `four-eyes` mode) a gateway that does not verify tokens or
+/// does not enforce the write ACL (pages written by anyone would land in a
+/// store other people read and edit).
 fn mirror_config(
     env: &dyn EnvSource,
     pre: MirrorPreconditions,
 ) -> Result<Option<MirrorConfig>, ConfigError> {
     let MirrorPreconditions {
+        server_mode,
+        mirror_mode,
         storage_backend,
         index_backend,
         rebuild_index_on_boot,
         verifier,
         write_acl,
     } = pre;
+    if mirror_mode == MirrorMode::Peer && server_mode == crate::local_mode::ServerMode::Server {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: "peer".to_owned(),
+            reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+        });
+    }
     let Some(remote) = env
         .get("ESCUREL_MIRROR_REMOTE")
         .map(|v| v.trim().to_ascii_lowercase())
@@ -2518,17 +3091,19 @@ fn mirror_config(
             "a remote store mirror cannot run with ESCUREL_REBUILD_INDEX_ON_BOOT=always",
         ));
     }
-    if !verifier {
-        return Err(refuse(
-            "a remote store mirror needs a token verifier (ESCUREL_AUTH_OIDC_ISSUER)",
-        ));
+    if mirror_mode == MirrorMode::FourEyes {
+        if !verifier {
+            return Err(refuse(
+                "a remote store mirror needs a token verifier (ESCUREL_AUTH_OIDC_ISSUER)",
+            ));
+        }
+        if write_acl != crate::WriteAclMode::Enforce {
+            return Err(refuse(
+                "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
+            ));
+        }
     }
-    if write_acl != crate::WriteAclMode::Enforce {
-        return Err(refuse(
-            "a remote store mirror needs ESCUREL_WRITE_ACL=enforce",
-        ));
-    }
-    mirror_settings(env, &remote).map(Some)
+    mirror_settings(env, &remote, mirror_mode).map(Some)
 }
 
 /// `ESCUREL_MIRROR_*` alone, without the rest of the gateway's configuration
@@ -2539,18 +3114,48 @@ fn mirror_config(
 ///
 /// A `ESCUREL_MIRROR_*` value is refused.
 pub fn mirror_config_alone(env: &dyn EnvSource) -> Result<Option<MirrorConfig>, ConfigError> {
+    let server_mode_raw = env
+        .get("ESCUREL_MODE")
+        .unwrap_or_else(|| "server".to_owned());
+    let server_mode = crate::local_mode::ServerMode::parse(&server_mode_raw).map_err(|reason| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_MODE",
+            value: server_mode_raw,
+            reason,
+        }
+    })?;
+    let mirror_mode_raw = env
+        .get("ESCUREL_MIRROR_MODE")
+        .unwrap_or_else(|| "four-eyes".to_owned());
+    let mirror_mode =
+        MirrorMode::parse(&mirror_mode_raw).map_err(|reason| ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: mirror_mode_raw,
+            reason,
+        })?;
+    if mirror_mode == MirrorMode::Peer && server_mode == crate::local_mode::ServerMode::Server {
+        return Err(ConfigError::InvalidValue {
+            var: "ESCUREL_MIRROR_MODE",
+            value: "peer".to_owned(),
+            reason: "peer mirror mode is only permitted when ESCUREL_MODE=local (refused in ESCUREL_MODE=server)",
+        });
+    }
     match env
         .get("ESCUREL_MIRROR_REMOTE")
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty() && v != "none")
     {
-        Some(remote) => mirror_settings(env, &remote).map(Some),
+        Some(remote) => mirror_settings(env, &remote, mirror_mode).map(Some),
         None => Ok(None),
     }
 }
 
 /// The `ESCUREL_MIRROR_*` settings of the remote store `remote`.
-fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, ConfigError> {
+fn mirror_settings(
+    env: &dyn EnvSource,
+    remote: &str,
+    mode: MirrorMode,
+) -> Result<MirrorConfig, ConfigError> {
     let refuse = |reason: &'static str| ConfigError::InvalidValue {
         var: "ESCUREL_MIRROR_REMOTE",
         value: remote.to_owned(),
@@ -2692,7 +3297,8 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
         }
         other => other,
     };
-    if identity_namespace.is_none()
+    if mode == MirrorMode::FourEyes
+        && identity_namespace.is_none()
         && matches!(remote, MirrorRemote::Graph(_) | MirrorRemote::Drive { .. })
     {
         // Every editor would be nameless: no direct edit could be accepted.
@@ -2731,6 +3337,7 @@ fn mirror_settings(env: &dyn EnvSource, remote: &str) -> Result<MirrorConfig, Co
         .map(PathBuf::from);
     let directory = mirror_directory(env)?;
     Ok(MirrorConfig {
+        mode,
         remote,
         kinds,
         original_kinds,
@@ -3071,6 +3678,8 @@ pub struct BootedServer {
     /// process lifetime: dropping it ends the catalog session and
     /// releases the advisory lock for a successor.
     pub writer_lease: Option<WriterLease>,
+    /// Single-instance advisory lock on `<data_dir>/server.lock` in `ESCUREL_MODE=local`.
+    pub local_lock: Option<crate::local_mode::LocalInstanceLock>,
 }
 
 /// The five backend handles `EscurelConfig::build`'s (index_backend,
@@ -3126,6 +3735,12 @@ impl EscurelConfig {
     /// data dir, DuckDB open/migrate failure, S3 / Gemini config that
     /// the build's features can't satisfy). Embedder *load* failure is
     /// recoverable and does not error here.
+    /// Whether this config emits structured JSON logs (vs pretty logs).
+    #[must_use]
+    pub fn resolve_json_logs(&self) -> bool {
+        self.log_format.resolve_json_logs(self.mode)
+    }
+
     pub async fn build(&self) -> Result<BootedServer, ConfigError> {
         // List cursors are signed. Unset, the key is random per process (a cursor does not survive a
         // restart and answers `invalid_cursor`); replicas of one deployment share it through this.
@@ -3149,8 +3764,15 @@ impl EscurelConfig {
         // this boot computes), so there's no reason it can't run
         // first. The guard is threaded through to `serve` at the end
         // of this fn instead of installed a second time there.
-        let telemetry_guard = install_telemetry(&self.version);
-        warn_if_cursor_key_unset();
+        let telemetry_guard =
+            crate::server::install_telemetry_with_format(&self.version, self.resolve_json_logs());
+        if self.mode != crate::local_mode::ServerMode::Local {
+            warn_if_cursor_key_unset();
+        }
+
+        if self.mode == crate::local_mode::ServerMode::Local {
+            return self.build_local(telemetry_guard).await;
+        }
 
         // 1. Data dir on the host volume (and the DuckDB home).
         self.ensure_data_dir()?;
@@ -3803,15 +4425,6 @@ impl EscurelConfig {
         // 7. Readiness probe over the live dependencies.
         // Zero-vector embeddings (explicit `zero`, or `gemini` without a key) leave lexical search
         // working and semantic search inert: say so on /readyz and /metrics instead of only in a
-        // boot log line.
-        let semantic_search = match self.embedding_provider {
-            EmbeddingProvider::Zero => false,
-            EmbeddingProvider::Gemini => self
-                .gemini_api_key
-                .as_deref()
-                .is_some_and(|k| !k.is_empty()),
-            _ => true,
-        };
         let unauthenticated_exposed =
             self.auth.is_none() && !listener_is_loopback(&self.listen_http);
         if unauthenticated_exposed {
@@ -3830,7 +4443,7 @@ impl EscurelConfig {
                 self.tenant.clone(),
             )
             .with_indexer(indexer_handle.clone())
-            .with_semantic_search(semantic_search)
+            .with_embedding_provider(embed_cfg.embedding_provider.name())
             .with_unauthenticated_exposed(unauthenticated_exposed),
         );
 
@@ -3918,7 +4531,7 @@ impl EscurelConfig {
             run_transcript_retention: run_transcript_retention(
                 std::env::var("ESCUREL_RUN_TRANSCRIPT_RETENTION_DAYS").ok(),
             )?,
-            fts_refresh: fts_refresh(std::env::var("ESCUREL_FTS_REFRESH_SECS").ok())?,
+            fts_refresh: self.fts_refresh,
             shutdown_drain: match std::env::var("ESCUREL_SHUTDOWN_DRAIN_SECS") {
                 Ok(raw) if !raw.trim().is_empty() => std::time::Duration::from_secs(
                     raw.trim().parse::<u64>().ok().filter(|n| *n >= 1).ok_or(
@@ -3945,6 +4558,7 @@ impl EscurelConfig {
             },
             demo_dir: self.demo_dir.clone(),
             mcp_max_body_bytes: self.mcp_max_body_bytes,
+            mcp_tool_profile: self.mcp_tool_profile,
             ingest_max_body_bytes: self.ingest_max_body_bytes,
             webhook_url: self.webhook_url.clone(),
             webhook_secret: self.webhook_secret.clone(),
@@ -3976,6 +4590,486 @@ impl EscurelConfig {
             refresh_handle,
             publish_handle,
             writer_lease: writer_lease_guard,
+            local_lock: None,
+        })
+    }
+
+    async fn build_local(
+        &self,
+        telemetry_guard: Option<escurel_obs::TelemetryGuard>,
+    ) -> Result<BootedServer, ConfigError> {
+        self.ensure_data_dir()?;
+
+        let ws_names: Vec<String> = self.workspaces.iter().map(|w| w.name.clone()).collect();
+        let lock_path = self.data_dir.join("server.lock");
+        // Acquire with placeholder `:0` so a foreign process squatting on
+        // `self.listen_http` can never fool `escurel up` / `mcp --autostart`.
+        let mut local_lock = crate::local_mode::LocalInstanceLock::acquire(
+            &lock_path,
+            "http://127.0.0.1:0",
+            &ws_names,
+        )?;
+
+        // Bind the HTTP listener BEFORE opening DuckDB/watchers so port
+        // conflicts fail fast and `server.lock` never advertises an unbound port.
+        // When using an auto-managed local port (neither `listen_explicit = true`
+        // nor an `ESCUREL_SERVER_LISTEN_HTTP` env override) and another process
+        // already owns it, fall back cleanly to a free loopback port in
+        // `FALLBACK_LOCAL_PORT_RANGE` (skipping the occupied port, then `:0`)
+        // and persist the healed port back to `config.toml`.
+        let explicit_listen_env = std::env::var("ESCUREL_SERVER_LISTEN_HTTP")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let (listener, actual_listen, fell_back) = match tokio::net::TcpListener::bind(
+            &self.listen_http,
+        )
+        .await
+        {
+            Ok(l) => (l, self.listen_http.clone(), false),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && !self.listen_explicit
+                    && !explicit_listen_env =>
+            {
+                let busy_port = self
+                    .listen_http
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok());
+                let mut bound = None;
+                for port in escurel_local::FALLBACK_LOCAL_PORT_RANGE {
+                    if busy_port == Some(port) {
+                        continue;
+                    }
+                    let cand = format!("127.0.0.1:{port}");
+                    if let Ok(l) = tokio::net::TcpListener::bind(&cand).await {
+                        bound = Some((l, cand));
+                        break;
+                    }
+                }
+                let (l, chosen) = match bound {
+                    Some(pair) => pair,
+                    None => {
+                        let l =
+                            tokio::net::TcpListener::bind("127.0.0.1:0")
+                                .await
+                                .map_err(|err| ConfigError::InvalidValue {
+                                    var: "ESCUREL_SERVER_LISTEN_HTTP",
+                                    value: format!("127.0.0.1:0: {err}"),
+                                    reason: "failed to bind fallback local HTTP listener",
+                                })?;
+                        let addr = l.local_addr().map_err(|err| ConfigError::InvalidValue {
+                            var: "ESCUREL_SERVER_LISTEN_HTTP",
+                            value: format!("127.0.0.1:0: {err}"),
+                            reason: "failed to inspect bound fallback local HTTP listener",
+                        })?;
+                        (l, addr.to_string())
+                    }
+                };
+                tracing::warn!(
+                    requested = %self.listen_http,
+                    bound = %chosen,
+                    "managed local port is in use by another process; bound on fallback loopback port"
+                );
+                (l, chosen, true)
+            }
+            Err(e) => {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_SERVER_LISTEN_HTTP",
+                    value: format!("{}: {e}", self.listen_http),
+                    reason: "failed to bind local HTTP listener (is another process using this port?)",
+                });
+            }
+        };
+
+        // Refuse API key files placed inside any synced workspace folder.
+        for key_file in [
+            self.gemini_api_key_file.as_deref(),
+            self.embedding_openai_api_key_file.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key_path = std::path::Path::new(key_file);
+            for ws in &self.workspaces {
+                if let Some(sync_path) = ws.sync_path.as_deref()
+                    && escurel_local::paths_overlap(key_path, sync_path)
+                {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_API_KEY_FILE",
+                        value: key_file.to_owned(),
+                        reason: "API key file must live in OS app data, never inside a synced workspace folder",
+                    });
+                }
+            }
+        }
+
+        let preflight = crate::local_mode::preflight_local_workspaces(
+            self,
+            self.local_config_path.as_deref(),
+            self.local_confirm_reembed,
+        )?;
+
+        let local_token = if self.auth.is_none() {
+            let default_tok = self.data_dir.join("token");
+            Some(Arc::new(
+                crate::local_mode::LocalBearerToken::load_or_generate(
+                    self.local_token_file.as_deref(),
+                    &default_tok,
+                )?,
+            ))
+        } else {
+            None
+        };
+
+        let embedder = Arc::new(self.build_embedder().await?);
+        // Before any workspace is indexed: a key the provider rejects would
+        // otherwise end the boot at the first page.
+        let provider = self.embedding_provider.name();
+        let embedding_diagnostic =
+            match crate::embedding_probe::probe(provider, embedder.as_ref()).await {
+                Ok(()) => None,
+                Err(d) => {
+                    tracing::error!(
+                        target: "escurel",
+                        code = d.code,
+                        provider = %d.provider,
+                        http_status = d.http_status,
+                        required = self.embedder_required,
+                        "{}", d.hint()
+                    );
+                    if self.embedder_required {
+                        return Err(ConfigError::InvalidValue {
+                            var: "ESCUREL_EMBEDDER_REQUIRED",
+                            value: format!("{} ({})", d.code, d.provider),
+                            reason: "the required embedder failed its boot probe",
+                        });
+                    }
+                    embedder.degrade(self.embedding_dim);
+                    Some(d)
+                }
+            };
+        let verifier = self.build_verifier();
+        let signer = self.build_signer()?;
+        let local_signing_pem = if signer.is_none() {
+            let signing_key_path = self.data_dir.join("signing.key");
+            Some(load_or_generate_local_signing_key(&signing_key_path)?)
+        } else {
+            None
+        };
+        let default_ws = self
+            .default_workspace
+            .clone()
+            .or_else(|| ws_names.first().cloned())
+            .unwrap_or_else(|| self.tenant.clone());
+
+        let mut ws_configs = std::collections::BTreeMap::new();
+        let mut watch_configs = Vec::new();
+        let mut peer_sync_configs = Vec::new();
+        let mut reembed_outcomes = std::collections::BTreeMap::new();
+        for ws in &self.workspaces {
+            escurel_admin::validate_tenant_id(&ws.name).map_err(|_| ConfigError::InvalidValue {
+                var: "ESCUREL_TENANT",
+                value: ws.name.clone(),
+                reason: "invalid workspace id (must be lowercase ascii / digit / '-' / '_', 1-64 chars)",
+            })?;
+
+            let ws_dir = self.data_dir.join("workspaces").join(&ws.name);
+            let mut db_builder = std::fs::DirBuilder::new();
+            db_builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db_builder.mode(0o700);
+            }
+            db_builder
+                .create(&ws_dir)
+                .map_err(|source| ConfigError::DataDir {
+                    path: ws_dir.display().to_string(),
+                    source,
+                })?;
+
+            let fs_store = if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                FsStore::new_direct_with_internal(sync_path.clone(), ws_dir.join("internal"))
+            } else {
+                FsStore::new(ws_dir.clone())
+            };
+            let _ = fs_store.sweep_orphan_temp_files(&ws.name);
+            let store: Arc<dyn LaneStore> = Arc::new(fs_store);
+
+            let attach_cfg = self.clone();
+            let ws_name_for_attach = ws.name.clone();
+            let ws_data_root = if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                sync_path.join("data")
+            } else {
+                ws_dir.join("data")
+            };
+            let ws_extra_data_dir = ws_dir.join("data");
+            let mut ws_server_egress = self.egress.clone();
+            ws_server_egress.sql_file_dirs.push(ws_data_root.clone());
+            if ws_extra_data_dir != ws_data_root {
+                ws_server_egress
+                    .sql_file_dirs
+                    .push(ws_extra_data_dir.clone());
+            }
+            let attach: AttachRetrievalFn = Arc::new(move |base: Indexer| {
+                let cfg = attach_cfg.clone();
+                let ws_name = ws_name_for_attach.clone();
+                let data_root = ws_data_root.clone();
+                let extra_dir = ws_extra_data_dir.clone();
+                Box::pin(async move {
+                    let base = base
+                        .with_rows_query_timeout(cfg.rows_query_timeout)
+                        .with_sql_connect_timeout(cfg.sql_connect_timeout);
+                    let mut ws_egress = cfg.egress.clone();
+                    ws_egress.sql_file_dirs.push(data_root.clone());
+                    if extra_dir != data_root {
+                        ws_egress.sql_file_dirs.push(extra_dir);
+                    }
+                    base.set_workspace_data_root(data_root);
+                    base.set_credential_resolver(Arc::new(
+                        crate::credential_policy::ServerCredentialPolicy::new(ws_egress, &ws_name),
+                    ));
+                    cfg.attach_retrieval(base).await
+                })
+            });
+
+            let seed_dir = resolve_or_materialize_workspace_seed_dir(
+                ws,
+                self.seed_dir.as_ref(),
+                &self.data_dir,
+            );
+            let single_file = SingleFileStore {
+                tenant_dir: ws_dir.clone(),
+                rebuild_on_boot: self.rebuild_index_on_boot == RebuildIndexOnBoot::Always,
+                store: Arc::clone(&store),
+                embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+                tenant: ws.name.clone(),
+                contextualize: self.ingest_contextualize,
+                attach_retrieval: Some(attach),
+                seed_dir: seed_dir.clone(),
+            };
+
+            let opened = crate::boot_progress::open_index(&single_file).await?;
+            let indexer = opened.indexer;
+            let rebuild_marker = ws_dir.join(escurel_local::REBUILD_CORPUS_MARKER);
+            if rebuild_marker.exists() {
+                indexer.rebuild().await?;
+                let _ = indexer.refresh_fts_if_stale().await;
+                std::fs::remove_file(&rebuild_marker).map_err(|source| ConfigError::ReadFile {
+                    path: rebuild_marker.display().to_string(),
+                    source,
+                })?;
+            }
+            if indexer.legacy_quarantine().is_none() {
+                match indexer.reconcile_embedding_space().await {
+                    Ok(outcome) => {
+                        log_embedding_space(&indexer, &outcome);
+                        reembed_outcomes.insert(ws.name.clone(), outcome);
+                    }
+                    Err(error) => {
+                        if self.embedder_required {
+                            return Err(error.into());
+                        }
+                        embedder.degrade(self.embedding_dim);
+                        tracing::error!(
+                            target: "escurel",
+                            workspace = %ws.name,
+                            %error,
+                            "re-embedding into the configured model failed; embedder is DEGRADED"
+                        );
+                    }
+                }
+            }
+            let crdt_conn = opened
+                .crdt_conn
+                .expect("SingleFileStore::open always returns a CRDT connection");
+            let crdt_backend: Arc<dyn CrdtBackend> =
+                Arc::new(DuckdbCrdtBackend::new(Arc::new(Mutex::new(crdt_conn))));
+
+            let indexer_handle = IndexerHandle::fixed(indexer);
+            let quota = Some(Arc::new(QuotaManager::new(QuotaConfig::defaults())));
+            let tenant_store = Arc::new(FsTenantStore::new(ws_dir.join("tenants")));
+            let tenant_suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let readiness = Arc::new(
+                DependencyProbe::new(Arc::clone(&store), Arc::clone(&embedder), ws.name.clone())
+                    .with_indexer(indexer_handle.clone())
+                    .with_embedding_provider(self.embedding_provider.name())
+                    .with_embedding_diagnostic(embedding_diagnostic.clone())
+                    .with_unauthenticated_exposed(false),
+            );
+
+            let ws_server_cfg = ServerConfig {
+                write_acl: self.write_acl,
+                skill_write_policy: self.skill_write_policy.clone(),
+                event_acl: crate::EventAclMode::from_env(),
+                role_tools: self
+                    .auth
+                    .as_ref()
+                    .map(|a| a.role_tools.clone())
+                    .unwrap_or_default(),
+                bridge_chat_skill: self.auth.as_ref().map_or_else(
+                    || escurel_types::bridge::DEFAULT_CHAT_SKILL.to_owned(),
+                    |a| a.bridge_chat_skill.clone(),
+                ),
+                toolcall_detail: crate::ToolcallDetailMode::from_env(),
+                autonomy_lint: crate::AutonomyLintMode::from_env(),
+                egress: ws_server_egress,
+                listen: actual_listen.clone(),
+                version: self.version.clone(),
+                readiness,
+                served_tenant: Some(ws.name.clone()),
+                indexer: Some(indexer_handle),
+                mirror: None,
+                mirror_sync: None,
+                mirror_directory: None,
+                verifier: verifier.clone(),
+                signer: match (&signer, &local_signing_pem) {
+                    (Some(s), _) => Some(Arc::clone(s)),
+                    (None, Some(pem)) => {
+                        let ws_signer = escurel_auth::Signer::build(
+                            "escurel-local".to_owned(),
+                            "escurel".to_owned(),
+                            ws.name.clone(),
+                            None,
+                            pem,
+                        )
+                        .map_err(|_| ConfigError::InvalidValue {
+                            var: "ESCUREL_AUTH_SIGNING_KEY",
+                            value: "<redacted>".to_owned(),
+                            reason: "failed to build local signing identity",
+                        })?;
+                        tracing::debug!(workspace = %ws.name, reason = "auto-provisioned", "local signing identity ready");
+                        Some(Arc::new(ws_signer))
+                    }
+                    (None, None) => None,
+                },
+                bridge_mint: self.bridge_mint.clone(),
+                minted_run_sweep: None,
+                quota,
+                tenant_store: Some(tenant_store),
+                crdt_backend: Some(crdt_backend),
+                reader_mode: false,
+                lake: None,
+                snapshot_keep: self.snapshot_keep,
+                last_published_epoch: Arc::new(std::sync::Mutex::new(None)),
+                embedder_reload: Some(Arc::clone(&embedder)),
+                embedder_factory: Some(self.embedder_factory()),
+                tenant_suspended,
+                emit_edit_events: false,
+                run_progress_keep: crate::mcp::DEFAULT_RUN_PROGRESS_KEEP,
+                run_transcript_retention: None,
+                fts_refresh: self.fts_refresh,
+                shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
+                event_claim_boot_grace: match std::env::var("ESCUREL_EVENT_CLAIM_BOOT_GRACE_SECS") {
+                    Ok(raw) if !raw.trim().is_empty() => {
+                        std::time::Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
+                            ConfigError::InvalidValue {
+                                var: "ESCUREL_EVENT_CLAIM_BOOT_GRACE_SECS",
+                                value: raw,
+                                reason: "expected a whole number of seconds (0 = off)",
+                            }
+                        })?)
+                    }
+                    // Solo local mode runs a single local daemon with a durable ledger;
+                    // withholding pre-restart inbox events for an hour freezes the user's inbox.
+                    _ => std::time::Duration::ZERO,
+                },
+                demo_dir: self.demo_dir.clone(),
+                mcp_max_body_bytes: self.mcp_max_body_bytes,
+                mcp_tool_profile: self.mcp_tool_profile,
+                ingest_max_body_bytes: self.ingest_max_body_bytes,
+                webhook_url: self.webhook_url.clone(),
+                webhook_secret: self.webhook_secret.clone(),
+                schedule_webhook_secret: self.schedule_webhook_secret.clone(),
+                pack_secret: self.pack_secret.clone(),
+                operation_slug_secret: self.operation_slug_secret.clone(),
+                metrics_listen: None,
+            };
+            ws_configs.insert(ws.name.clone(), ws_server_cfg);
+            if ws.sync_kind.as_deref() == Some("local_folder")
+                && let Some(sync_path) = ws.sync_path.as_ref()
+            {
+                watch_configs.push(crate::local_watch::LocalWatchConfig {
+                    workspace: ws.name.clone(),
+                    ws_dir,
+                    sync_path: sync_path.clone(),
+                    debounce_ms: ws.sync_debounce_ms,
+                    ignore: ws.sync_ignore.clone(),
+                    seed_dir,
+                });
+            } else if let Some(peer_cfg) = ws.peer_sync.as_ref() {
+                let peer_mirror =
+                    build_workspace_peer_mirror(&self.data_dir, &ws_dir, ws, peer_cfg)?;
+                let status = crate::local_mode::initial_peer_sync_status(peer_cfg, &peer_mirror);
+                peer_sync_configs.push(crate::local_mode::PeerSyncWorkerConfig {
+                    workspace: ws.name.clone(),
+                    provider: peer_cfg.provider.clone(),
+                    sync_secs: peer_cfg.sync_secs,
+                    peer_mirror,
+                    status,
+                });
+            }
+        }
+
+        let local_serve_cfg = crate::local_mode::LocalServeConfig {
+            listen: actual_listen,
+            prebound_listener: Some(listener),
+            version: self.version.clone(),
+            default_workspace: default_ws,
+            workspaces: ws_configs,
+            watch_configs,
+            peer_sync_configs,
+            local_token,
+            recovery_notices: preflight.recovery_notices,
+            reembed_outcomes,
+            fts_refresh: self.fts_refresh,
+            shutdown_drain: crate::server::DEFAULT_SHUTDOWN_DRAIN,
+            mcp_max_body_bytes: self.mcp_max_body_bytes,
+            ingest_max_body_bytes: self.ingest_max_body_bytes,
+            metrics_listen: self.metrics_listen.clone(),
+            demo_dir: self.demo_dir.clone(),
+        };
+
+        let handle = crate::local_mode::serve_local(
+            local_serve_cfg,
+            telemetry_guard,
+            self.resolve_json_logs(),
+        )
+        .await
+        .map_err(|e| ConfigError::InvalidValue {
+            var: match &e {
+                crate::ServerError::MetricsBind { .. } => "ESCUREL_OBSERVABILITY_METRICS_LISTEN",
+                _ => "ESCUREL_SERVER_LISTEN_HTTP",
+            },
+            value: e.to_string(),
+            reason: "failed to bind / serve",
+        })?;
+
+        if fell_back
+            && let Some(cfg_path) = self.local_config_path.as_deref()
+            && let Err(err) = persist_healed_listen_http(cfg_path, &handle.local_addr.to_string())
+        {
+            tracing::warn!(
+                path = %cfg_path.display(),
+                listen = %handle.local_addr,
+                error = %err,
+                "failed to persist healed listen_http to config.toml"
+            );
+        }
+
+        local_lock.update_url(&format!("http://{}", handle.local_addr))?;
+
+        Ok(BootedServer {
+            handle,
+            embedder,
+            refresh_handle: None,
+            publish_handle: None,
+            writer_lease: None,
+            local_lock: Some(local_lock),
         })
     }
 
@@ -4184,7 +5278,12 @@ impl EscurelConfig {
             // (no fallback to a provider default such as Model Studio Beijing).
             if matches!(
                 p,
-                Some(EmbeddingProvider::Alibaba | EmbeddingProvider::OpenAiCompatible)
+                Some(
+                    EmbeddingProvider::OpenAi
+                        | EmbeddingProvider::OpenRouter
+                        | EmbeddingProvider::Alibaba
+                        | EmbeddingProvider::OpenAiCompatible
+                )
             ) && self.embedding_openai_base_url.is_none()
             {
                 tracing::warn!(
@@ -4226,79 +5325,139 @@ impl EscurelConfig {
             EmbeddingProvider::Zero => Ok(Arc::new(ZeroEmbedder::new(self.embedding_dim))),
             EmbeddingProvider::Gemini => self.load_gemini(),
             EmbeddingProvider::EmbeddingGemma => self.load_embeddinggemma().await,
-            EmbeddingProvider::Alibaba | EmbeddingProvider::OpenAiCompatible => self.load_openai(),
+            EmbeddingProvider::OpenAi
+            | EmbeddingProvider::OpenRouter
+            | EmbeddingProvider::Alibaba
+            | EmbeddingProvider::OpenAiCompatible => self.load_openai(),
         }
     }
 
-    /// An OpenAI-compatible embedder. Unlike the keyless Gemini default, a
-    /// missing key FILE is a load error (degraded start, or a refused boot
-    /// under `ESCUREL_EMBEDDER_REQUIRED`): this provider is chosen on
-    /// purpose, and silently embedding zeros would hide that it is broken.
+    /// An OpenAI-compatible embedder (`openai`, `openrouter`, `alibaba`, or
+    /// `openai-compatible`). Unlike the keyless Gemini default, a missing key
+    /// is a load error (degraded start, or a refused boot under
+    /// `ESCUREL_EMBEDDER_REQUIRED`): this provider is chosen on purpose, and
+    /// silently embedding zeros would hide that it is broken.
     #[cfg(feature = "openai-embeddings")]
     fn load_openai(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
-        let alibaba = self.embedding_provider == EmbeddingProvider::Alibaba;
+        use escurel_embed::{OpenAiEmbedder, OpenAiPreset};
+        use secrecy::ExposeSecret as _;
+
+        if self.embedding_dim == 0 {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_EMBEDDING_DIM",
+                value: "0".to_owned(),
+                reason: "expected a positive integer",
+            });
+        }
+
+        struct OpenAiPresetSpec<'a> {
+            default_base_url: Option<&'static str>,
+            default_model: Option<&'static str>,
+            default_batch: usize,
+            env_key: Option<&'a secrecy::SecretString>,
+            missing_key_var: &'static str,
+        }
+
+        fn from_meta<'a>(
+            preset: OpenAiPreset,
+            env_key: Option<&'a secrecy::SecretString>,
+            missing_key_var: &'static str,
+        ) -> OpenAiPresetSpec<'a> {
+            let meta = preset.meta();
+            OpenAiPresetSpec {
+                default_base_url: Some(meta.base_url),
+                default_model: Some(meta.default_model),
+                default_batch: meta.default_batch,
+                env_key,
+                missing_key_var,
+            }
+        }
+
+        let spec = match self.embedding_provider {
+            EmbeddingProvider::OpenAi => from_meta(
+                OpenAiPreset::OpenAi,
+                self.embedding_openai_api_key.as_ref(),
+                "ESCUREL_OPENAI_API_KEY / OPENAI_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
+            EmbeddingProvider::OpenRouter => from_meta(
+                OpenAiPreset::OpenRouter,
+                self.embedding_openrouter_api_key.as_ref(),
+                "ESCUREL_OPENROUTER_API_KEY / OPENROUTER_API_KEY or ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
+            EmbeddingProvider::Alibaba => from_meta(
+                OpenAiPreset::Alibaba,
+                None,
+                "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            ),
+            EmbeddingProvider::OpenAiCompatible => OpenAiPresetSpec {
+                default_base_url: None,
+                default_model: None,
+                default_batch: 16,
+                env_key: None,
+                missing_key_var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+            },
+            EmbeddingProvider::Zero
+            | EmbeddingProvider::Gemini
+            | EmbeddingProvider::EmbeddingGemma => unreachable!(),
+        };
+
         let provider = self.embedding_provider.name();
         let missing = |var: &'static str| ConfigError::MissingEmbedderField { provider, var };
         let base_url = self
             .embedding_openai_base_url
             .clone()
-            .or_else(|| {
-                alibaba.then(|| "https://dashscope.aliyuncs.com/compatible-mode/v1".to_owned())
-            })
+            .or_else(|| spec.default_base_url.map(str::to_owned))
             .ok_or_else(|| missing("ESCUREL_EMBEDDING_OPENAI_BASE_URL"))?;
         let model = self
             .embedding_model
             .clone()
             .filter(|m| !m.trim().is_empty())
-            .or_else(|| alibaba.then(|| "text-embedding-v4".to_owned()))
+            .or_else(|| spec.default_model.map(str::to_owned))
             .ok_or_else(|| missing("ESCUREL_EMBEDDING_MODEL"))?;
-        let path = self
-            .embedding_openai_api_key_file
-            .as_deref()
-            .ok_or_else(|| missing("ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE"))?;
+        // Key file always takes precedence if set; otherwise presets may use
+        // their configured env-var key.
+        let (key_str, key_source_var) = match self.embedding_openai_api_key_file.as_deref() {
+            Some(path) => {
+                // The error names the path, never the content.
+                let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::InvalidValue {
+                    var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
+                    value: format!("{path} ({})", e.kind()),
+                    reason: "cannot read the API key file",
+                })?;
+                (raw, "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE")
+            }
+            None => {
+                let secret = spec.env_key.ok_or_else(|| missing(spec.missing_key_var))?;
+                (secret.expose_secret().to_owned(), spec.missing_key_var)
+            }
+        };
+        let key = key_str.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err(ConfigError::InvalidValue {
+                var: key_source_var,
+                value: self
+                    .embedding_openai_api_key_file
+                    .clone()
+                    .unwrap_or_else(|| "<redacted>".to_owned()),
+                reason: "the API key is empty or holds whitespace",
+            });
+        }
+
         // The identity names the endpoint for a generic provider: the same
         // model name at two hosts is not promised to be the same model.
-        let label = if alibaba {
-            provider.to_owned()
-        } else {
+        let label = if self.embedding_provider == EmbeddingProvider::OpenAiCompatible {
             let host = reqwest::Url::parse(base_url.trim())
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_default();
             format!("{provider}@{host}")
+        } else {
+            provider.to_owned()
         };
-        let invalid = |reason: &'static str, value: String| ConfigError::InvalidValue {
-            var: "ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE",
-            value,
-            reason,
-        };
-        // The error names the path, never the content.
-        let key = std::fs::read_to_string(path).map_err(|e| {
-            invalid(
-                "cannot read the API key file",
-                format!("{path} ({})", e.kind()),
-            )
-        })?;
-        let key = key.trim();
-        if key.is_empty() || key.contains(char::is_whitespace) {
-            return Err(invalid(
-                "the API key file is empty or holds more than one token",
-                path.to_owned(),
-            ));
-        }
-        let e =
-            escurel_embed::OpenAiEmbedder::new(label, &base_url, key, model, self.embedding_dim)
-                .map_err(|e| ConfigError::InvalidValue {
-                    var: "ESCUREL_EMBEDDING_OPENAI_BASE_URL",
-                    value: e.to_string(),
-                    reason: "cannot build the OpenAI-compatible embedder",
-                })?
-                .with_max_batch(self.embedding_openai_batch.unwrap_or(if alibaba {
-                    10
-                } else {
-                    16
-                }))
-                .with_send_dimensions(self.embedding_openai_send_dimensions);
+        let e = OpenAiEmbedder::new(label, &base_url, key, model, self.embedding_dim)
+            .map_err(|e| map_openai_embedder_error(e, key_source_var))?
+            .with_max_batch(self.embedding_openai_batch.unwrap_or(spec.default_batch))
+            .with_send_dimensions(self.embedding_openai_send_dimensions);
         Ok(Arc::new(e))
     }
 
@@ -4312,16 +5471,33 @@ impl EscurelConfig {
 
     #[cfg(feature = "gemini")]
     fn load_gemini(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
-        // Gemini is the default provider, but a key is not always present
-        // (keyless dev, CI, air-gapped). Rather than fail the boot, fall back
-        // to a ZeroEmbedder of the configured dimension and log a warning — the
-        // server stays healthy (lexical search works); semantic search is inert
-        // until a key is set + `embedding_reload` is called.
-        let Some(key) = self.gemini_api_key.clone().filter(|k| !k.is_empty()) else {
+        // Key file always takes precedence over env vars so GUI/daemon launches
+        // that do not inherit shell profiles can still run hybrid search.
+        let key_opt = match self.gemini_api_key_file.as_deref() {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::InvalidValue {
+                    var: "ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE",
+                    value: format!("{path} ({})", e.kind()),
+                    reason: "cannot read the API key file",
+                })?;
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+                    return Err(ConfigError::InvalidValue {
+                        var: "ESCUREL_EMBEDDING_GEMINI_API_KEY_FILE",
+                        value: path.to_owned(),
+                        reason: "the API key is empty or holds whitespace",
+                    });
+                }
+                Some(trimmed)
+            }
+            None => self.gemini_api_key.clone().filter(|k| !k.is_empty()),
+        };
+        let Some(key) = key_opt else {
             tracing::warn!(
-                "ESCUREL_EMBEDDING_PROVIDER=gemini but ESCUREL_GEMINI_API_KEY is unset; \
-                 falling back to zero-vector embeddings (semantic search disabled). Set a key \
-                 (or ESCUREL_EMBEDDING_PROVIDER=embeddinggemma/zero) to silence this."
+                "ESCUREL_EMBEDDING_PROVIDER=gemini but no Gemini API key is set; \
+                 falling back to zero-vector embeddings (semantic search disabled). Set \
+                 `[embedding] api_key_file` (in OS app data) or GEMINI_API_KEY (or \
+                 ESCUREL_EMBEDDING_PROVIDER=embeddinggemma/zero) to silence this."
             );
             return Ok(Arc::new(ZeroEmbedder::new(self.embedding_dim)));
         };
@@ -4592,6 +5768,44 @@ fn validate_bridge_trust(a: &AuthConfig, served_tenant: &str) -> Result<(), Stri
     }
 }
 
+#[cfg(feature = "openai-embeddings")]
+fn map_openai_embedder_error(
+    err: escurel_embed::EmbedError,
+    key_source_var: &'static str,
+) -> ConfigError {
+    let msg = err.to_string();
+    let var = if msg.contains("base URL") {
+        "ESCUREL_EMBEDDING_OPENAI_BASE_URL"
+    } else if msg.contains("dimension") {
+        "ESCUREL_EMBEDDING_DIM"
+    } else if msg.contains("API key") {
+        key_source_var
+    } else if msg.contains("model") {
+        "ESCUREL_EMBEDDING_MODEL"
+    } else {
+        "ESCUREL_EMBEDDING_PROVIDER"
+    };
+    ConfigError::InvalidValue {
+        var,
+        value: msg,
+        reason: "cannot build the OpenAI-compatible embedder",
+    }
+}
+
+fn persist_healed_listen_http(path: &std::path::Path, new_listen: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut cfg = escurel_local::LocalConfig::from_toml_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    cfg.server.listen_http = Some(new_listen.to_owned());
+    cfg.server.listen_explicit = None;
+    let body = cfg
+        .to_toml_pretty()
+        .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    escurel_local::write_file_atomic(path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4609,6 +5823,77 @@ mod tests {
     fn ingest_contextualize_defaults_to_structural() {
         let cfg = cfg_from(&[]);
         assert_eq!(cfg.ingest_contextualize, ContextualizeMode::Structural);
+    }
+
+    #[test]
+    fn listen_explicit_tracks_toml_flag_and_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let managed_path = dir.path().join("managed.toml");
+        std::fs::write(
+            &managed_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten_http = \"127.0.0.1:18420\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let managed = cfg_from(&[("ESCUREL_CONFIG", managed_path.to_str().unwrap())]);
+        assert!(!managed.listen_explicit);
+
+        // Non-empty env override marks listen_explicit = true even when TOML omits it.
+        let env_override = cfg_from(&[
+            ("ESCUREL_CONFIG", managed_path.to_str().unwrap()),
+            ("ESCUREL_SERVER_LISTEN_HTTP", "127.0.0.1:18450"),
+        ]);
+        assert!(env_override.listen_explicit);
+        assert_eq!(env_override.listen_http, "127.0.0.1:18450");
+
+        // Whitespace-only env override is treated as unset.
+        let blank_env = cfg_from(&[
+            ("ESCUREL_CONFIG", managed_path.to_str().unwrap()),
+            ("ESCUREL_SERVER_LISTEN_HTTP", "   "),
+        ]);
+        assert!(!blank_env.listen_explicit);
+
+        let explicit_path = dir.path().join("explicit.toml");
+        std::fs::write(
+            &explicit_path,
+            format!(
+                "[server]\nmode = \"local\"\ndata_dir = \"{}\"\nlisten_http = \"127.0.0.1:18420\"\nlisten_explicit = true\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let explicit = cfg_from(&[("ESCUREL_CONFIG", explicit_path.to_str().unwrap())]);
+        assert!(explicit.listen_explicit);
+    }
+
+    #[test]
+    fn persist_healed_listen_http_updates_port_and_preserves_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[server]\nmode = \"local\"\nlisten_http = \"127.0.0.1:18420\"\nrebuild_index_on_boot = \"if-missing\"\n\n[storage]\nbackend = \"fs\"\n",
+        )
+        .unwrap();
+
+        persist_healed_listen_http(&cfg_path, "127.0.0.1:18421").unwrap();
+        let updated = std::fs::read_to_string(&cfg_path).unwrap();
+        let parsed: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed["server"]["listen_http"].as_str(),
+            Some("127.0.0.1:18421")
+        );
+        assert!(parsed["server"].get("listen_explicit").is_none());
+        assert_eq!(
+            parsed["server"]["rebuild_index_on_boot"].as_str(),
+            Some("if-missing")
+        );
+        assert_eq!(parsed["storage"]["backend"].as_str(), Some("fs"));
     }
 
     #[test]
@@ -4962,9 +6247,12 @@ fn run_transcript_retention(
 pub const DEFAULT_FTS_REFRESH_SECS: u64 = 30;
 
 /// `ESCUREL_FTS_REFRESH_SECS` (#868), as read: how often the BM25 index is rebuilt when pages
-/// changed since its last build; `0` = only at boot and rebuild (`None`), unset or blank is
-/// [`DEFAULT_FTS_REFRESH_SECS`], anything else refuses to start.
-fn fts_refresh(raw: Option<String>) -> Result<Option<std::time::Duration>, ConfigError> {
+/// changed since its last build; `0` = only at boot and rebuild (`None`), unset or blank uses
+/// `default_secs`, anything else refuses to start.
+fn fts_refresh_with_default(
+    raw: Option<String>,
+    default_secs: u64,
+) -> Result<Option<std::time::Duration>, ConfigError> {
     let secs = match raw {
         Some(raw) if !raw.trim().is_empty() => {
             raw.trim()
@@ -4975,9 +6263,397 @@ fn fts_refresh(raw: Option<String>) -> Result<Option<std::time::Duration>, Confi
                     reason: "expected a whole number of seconds (0 = only at boot and rebuild)",
                 })?
         }
-        _ => DEFAULT_FTS_REFRESH_SECS,
+        _ => default_secs,
     };
     Ok((secs > 0).then(|| std::time::Duration::from_secs(secs)))
+}
+
+#[cfg(any(feature = "graph-store", feature = "drive-store"))]
+fn build_peer_oauth_provider(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<escurel_storage::remote::device_oauth::DeviceOAuthTokenProvider>, ConfigError> {
+    let mut oauth_cfg = match peer.provider.as_str() {
+        "onedrive" => escurel_storage::remote::device_oauth::DeviceOAuthConfig::microsoft_graph(
+            &peer.client_id,
+            token_path,
+        ),
+        _ => {
+            let mut cfg = escurel_storage::remote::device_oauth::DeviceOAuthConfig::google_drive(
+                &peer.client_id,
+                token_path,
+            );
+            let secret = escurel_local::read_oauth_client_secret_file(
+                &token_path.with_extension("client-secret"),
+            )
+            .or_else(|| {
+                escurel_local::default_oauth_client_secret(
+                    escurel_local::WorkspaceSyncKind::GoogleDrive,
+                )
+            });
+            cfg.client_secret = secret.map(escurel_storage::SecretString::new);
+            cfg
+        }
+    };
+    if let Some(u) = peer.device_code_url.as_deref() {
+        oauth_cfg.device_authorization_url = u.to_owned();
+    }
+    if let Some(u) = peer.token_url.as_deref() {
+        oauth_cfg.token_url = u.to_owned();
+    }
+    escurel_storage::remote::device_oauth::DeviceOAuthTokenProvider::new(oauth_cfg)
+        .map(Arc::new)
+        .map_err(|e| ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "invalid cloud peer OAuth configuration",
+        })
+}
+
+#[cfg(feature = "graph-store")]
+fn build_onedrive_peer_remote(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    let provider = build_peer_oauth_provider(workspace, peer, token_path)?;
+    let mut graph_cfg =
+        escurel_storage::remote::graph::GraphStoreConfig::personal_onedrive(provider, &peer.folder);
+    if let Some(base) = peer.api_base.as_deref() {
+        graph_cfg.graph_url = base.trim_end_matches('/').to_owned();
+    }
+    let store = escurel_storage::remote::graph::GraphStore::new(graph_cfg).map_err(|e| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "failed to initialize OneDrive GraphStore",
+        }
+    })?;
+    Ok(Arc::new(store))
+}
+
+#[cfg(not(feature = "graph-store"))]
+fn build_onedrive_peer_remote(
+    workspace: &str,
+    _peer: &crate::local_mode::WorkspacePeerConfig,
+    _token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: workspace.to_owned(),
+        reason: "this build has no Graph client (build escurel-server with --features graph-store)",
+    })
+}
+
+#[cfg(feature = "drive-store")]
+fn build_gdrive_peer_remote(
+    workspace: &str,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+    token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    let provider = build_peer_oauth_provider(workspace, peer, token_path)?;
+    let folder_id = peer.folder_id.as_deref().unwrap_or("");
+    let mut drive_cfg =
+        escurel_storage::remote::drive::DriveConfig::my_drive(folder_id, provider, "drive");
+    if let Some(base) = peer.api_base.as_deref() {
+        drive_cfg.api_base = base.trim_end_matches('/').to_owned();
+    }
+    let store = escurel_storage::remote::drive::DriveStore::open(drive_cfg).map_err(|e| {
+        ConfigError::InvalidValue {
+            var: "ESCUREL_CONFIG",
+            value: format!("{workspace}: {e}"),
+            reason: "failed to initialize Google Drive DriveStore",
+        }
+    })?;
+    Ok(Arc::new(store))
+}
+
+#[cfg(not(feature = "drive-store"))]
+fn build_gdrive_peer_remote(
+    workspace: &str,
+    _peer: &crate::local_mode::WorkspacePeerConfig,
+    _token_path: &std::path::Path,
+) -> Result<Arc<dyn escurel_storage::RemoteStore>, ConfigError> {
+    Err(ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: workspace.to_owned(),
+        reason: "this build has no Drive client (build escurel-server with --features drive-store)",
+    })
+}
+
+fn build_workspace_peer_mirror(
+    data_dir: &std::path::Path,
+    ws_dir: &std::path::Path,
+    ws: &crate::local_mode::WorkspaceConfig,
+    peer: &crate::local_mode::WorkspacePeerConfig,
+) -> Result<Arc<escurel_mirror::PeerMirror>, ConfigError> {
+    let token_path = escurel_local::WorkspaceLayout::new(data_dir, &ws.name)
+        .oauth_provider_token_path(&peer.provider);
+    let remote = match peer.provider.as_str() {
+        "onedrive" => build_onedrive_peer_remote(&ws.name, peer, &token_path)?,
+        "gdrive" => build_gdrive_peer_remote(&ws.name, peer, &token_path)?,
+        other => {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_CONFIG",
+                value: format!("{}: unsupported peer provider `{other}`", ws.name),
+                reason: "invalid `[workspaces.<name>.sync]` configuration",
+            });
+        }
+    };
+    let scope = escurel_mirror::MirrorScope::new(peer.kinds.iter().cloned());
+    let peer_mirror = escurel_mirror::PeerMirror::open(
+        ws_dir,
+        &ws.name,
+        &peer.device_name,
+        scope,
+        remote,
+        escurel_mirror::PeerOptions {
+            sync_path: ws.sync_path.clone(),
+            ..escurel_mirror::PeerOptions::default()
+        },
+    )
+    .map_err(|e| ConfigError::InvalidValue {
+        var: "ESCUREL_CONFIG",
+        value: format!("{}: {e}", ws.name),
+        reason: "failed to open workspace PeerMirror",
+    })?;
+    Ok(Arc::new(peer_mirror))
+}
+
+/// Embedded files for the built-in `personal-kb` starter pack so local
+/// `--auto-init` works outside the repository without `<exe_dir>/packs/personal-kb`.
+const EMBEDDED_PERSONAL_KB_FILES: &[(&str, &str)] = &[
+    (
+        "README.md",
+        include_str!("../../../examples/personal-kb/README.md"),
+    ),
+    (
+        "skills/decision.md",
+        include_str!("../../../examples/personal-kb/skills/decision.md"),
+    ),
+    (
+        "skills/document.md",
+        include_str!("../../../examples/personal-kb/skills/document.md"),
+    ),
+    (
+        "skills/note.md",
+        include_str!("../../../examples/personal-kb/skills/note.md"),
+    ),
+    (
+        "skills/person.md",
+        include_str!("../../../examples/personal-kb/skills/person.md"),
+    ),
+    (
+        "skills/project.md",
+        include_str!("../../../examples/personal-kb/skills/project.md"),
+    ),
+];
+
+/// Materialize the embedded `personal-kb` starter pack under
+/// `<data_dir>/embedded-packs/personal-kb` (idempotent; only rewrites files
+/// whose bytes differ).
+fn materialize_embedded_personal_kb(data_dir: &std::path::Path) -> Result<PathBuf, std::io::Error> {
+    let root = data_dir.join("embedded-packs").join("personal-kb");
+    for (rel, contents) in EMBEDDED_PERSONAL_KB_FILES {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let current = std::fs::read_to_string(&dest).ok();
+        if current.as_deref() != Some(*contents) {
+            std::fs::write(&dest, contents)?;
+        }
+    }
+    Ok(root)
+}
+
+fn resolve_or_materialize_workspace_seed_dir(
+    ws: &crate::local_mode::WorkspaceConfig,
+    global_seed: Option<&PathBuf>,
+    data_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = resolve_workspace_seed_dir(ws, global_seed) {
+        return Some(dir);
+    }
+    match ws.pack.as_deref() {
+        Some("personal-kb") => match materialize_embedded_personal_kb(data_dir) {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %ws.name,
+                    %error,
+                    "failed to materialize embedded personal-kb starter pack"
+                );
+                None
+            }
+        },
+        Some(pack) => {
+            tracing::warn!(
+                workspace = %ws.name,
+                pack,
+                "configured starter pack directory was not found and no built-in fallback exists"
+            );
+            None
+        }
+        None => None,
+    }
+}
+
+/// Make sure no other user can replace files in the directory holding the
+/// signing key. A directory of ours that is group- or world-writable (a loose
+/// umask) is closed; one we may not change, or a shared sticky one such as
+/// `/tmp`, is refused.
+fn close_key_directory(dir: &std::path::Path) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data_dir = |source| ConfigError::DataDir {
+            path: dir.display().to_string(),
+            source,
+        };
+        let mode = std::fs::metadata(dir)
+            .map_err(data_dir)?
+            .permissions()
+            .mode();
+        if mode & 0o022 == 0 {
+            return Ok(());
+        }
+        let sticky = mode & 0o1000 != 0;
+        if sticky || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_SERVER_DATA_DIR",
+                value: format!("{} (mode {:04o})", dir.display(), mode & 0o7777),
+                reason: "the directory holding the local signing key must not be writable by others",
+            });
+        }
+        tracing::warn!(path = %dir.display(), "data directory was writable by others; set to 0700");
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Load or generate a persistent `0600` RSA signing key under `path` for
+/// `ServerMode::Local` when `ESCUREL_AUTH_SIGNING_KEY` is unset.
+fn load_or_generate_local_signing_key(path: &std::path::Path) -> Result<String, ConfigError> {
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .map_err(|source| ConfigError::DataDir {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        close_key_directory(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::InvalidValue {
+                var: "ESCUREL_AUTH_SIGNING_KEY",
+                value: path.display().to_string(),
+                reason: "local signing key path must not be a symlink",
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(ConfigError::InvalidValue {
+                    var: "ESCUREL_AUTH_SIGNING_KEY",
+                    value: format!("{} (mode {mode:04o})", path.display()),
+                    reason: "local signing key file must have 0600 permissions on Unix",
+                });
+            }
+        }
+        let pem = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !pem.trim().is_empty() {
+            return Ok(pem);
+        }
+    }
+    let pem =
+        escurel_auth::Signer::generate_rsa_pkcs1_pem().map_err(|_| ConfigError::InvalidValue {
+            var: "ESCUREL_AUTH_SIGNING_KEY",
+            value: "<redacted>".to_owned(),
+            reason: "failed to generate local RSA signing key",
+        })?;
+    // An unguessable name, created by this call or not at all: a file or link
+    // waiting at the name would receive the key with its own permissions.
+    let tmp = path.with_extension(format!("key.tmp.{:032x}", rand::random::<u128>()));
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|source| ConfigError::ReadFile {
+            path: tmp.display().to_string(),
+            source,
+        })?;
+        file.write_all(pem.as_bytes())
+            .map_err(|source| ConfigError::ReadFile {
+                path: tmp.display().to_string(),
+                source,
+            })?;
+        let _ = file.sync_all();
+    }
+    std::fs::rename(&tmp, path).map_err(|source| {
+        let _ = std::fs::remove_file(&tmp);
+        ConfigError::ReadFile {
+            path: path.display().to_string(),
+            source,
+        }
+    })?;
+    Ok(pem)
+}
+
+fn resolve_workspace_seed_dir(
+    ws: &crate::local_mode::WorkspaceConfig,
+    global_seed: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = ws.seed_dir.as_ref() {
+        return Some(dir.clone());
+    }
+    if let Some(pack) = ws.pack.as_deref() {
+        let pack_path = std::path::Path::new(pack);
+        if pack_path.is_dir() {
+            return Some(pack_path.to_path_buf());
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let bundled = exe_dir.join("packs").join(pack);
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
+        }
+        if let Ok(mut cur) = std::env::current_dir() {
+            for _ in 0..5 {
+                let candidate = cur.join("examples").join(pack);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+                if !cur.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    global_seed.cloned()
 }
 
 /// Whether the listen address (`host:port`) only accepts connections from this machine.
@@ -5904,6 +7580,7 @@ mod mirror_config_tests {
         let dir = tempfile::tempdir().unwrap();
         let client = graph.config(dir.path());
         let cfg = MirrorConfig {
+            mode: MirrorMode::FourEyes,
             remote: MirrorRemote::Graph(GraphRemote {
                 tenant_id: mock::TENANT_ID.to_owned(),
                 client_id: mock::CLIENT_ID.to_owned(),
@@ -6221,5 +7898,72 @@ mod mirror_config_tests {
                 .mirror
                 .is_some()
         );
+    }
+
+    #[test]
+    fn embedded_personal_kb_materializes_with_document_title() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seed = materialize_embedded_personal_kb(dir.path()).unwrap();
+        for skill in ["document", "note", "decision", "person", "project"] {
+            let p = seed.join("skills").join(format!("{skill}.md"));
+            assert!(p.is_file(), "missing embedded skill {}", p.display());
+            let title = format!("\ntitle: {}{}\n", skill[..1].to_uppercase(), &skill[1..]);
+            let page = std::fs::read_to_string(&p).unwrap();
+            assert!(
+                page.contains(&title),
+                "{skill}.md should declare{title}{page}"
+            );
+        }
+        // Second call is idempotent.
+        let seed2 = materialize_embedded_personal_kb(dir.path()).unwrap();
+        assert_eq!(seed, seed2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_signing_key_directory_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+        let set = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        set(dir.path(), 0o775);
+        load_or_generate_local_signing_key(&dir.path().join("signing.key")).unwrap();
+        assert_eq!(mode(dir.path()) & 0o777, 0o700);
+        // Nothing but the key is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A shared directory like /tmp is refused, not changed.
+        let shared = tempfile::TempDir::new().unwrap();
+        set(shared.path(), 0o1777);
+        assert!(load_or_generate_local_signing_key(&shared.path().join("signing.key")).is_err());
+        assert_eq!(mode(shared.path()) & 0o7777, 0o1777);
+    }
+
+    #[test]
+    fn local_signing_key_is_0600_persists_and_rejects_symlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key_path = dir.path().join("signing.key");
+        let pem1 = load_or_generate_local_signing_key(&key_path).unwrap();
+        assert!(pem1.contains("BEGIN RSA PRIVATE KEY"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "signing.key must be 0600, got {mode:04o}");
+        }
+        let pem2 = load_or_generate_local_signing_key(&key_path).unwrap();
+        assert_eq!(pem1, pem2, "existing signing.key must be reused");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("signing-link.key");
+            std::os::unix::fs::symlink(&key_path, &link).unwrap();
+            assert!(
+                load_or_generate_local_signing_key(&link).is_err(),
+                "symlink signing key must be rejected"
+            );
+        }
     }
 }

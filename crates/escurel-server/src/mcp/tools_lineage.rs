@@ -182,6 +182,16 @@ pub(super) async fn tool_list_lineage(
             match e.title.as_str() {
                 "run-started" => {
                     agg.attrs.insert("started_at".to_owned(), json!(e.at));
+                    if let Some(m) = runner["manual"]["mode"].as_str().filter(|s| !s.is_empty()) {
+                        agg.attrs.insert("manual_mode".to_owned(), json!(m));
+                    }
+                    if let Some(a) = runner["manual"]["approved_plan_run_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        agg.attrs
+                            .insert("approved_plan_run_id".to_owned(), json!(a));
+                    }
                 }
                 "run-attempt" => {
                     if let Some(n) = body["attempt"].as_u64() {
@@ -263,6 +273,8 @@ pub(super) async fn tool_list_lineage(
                 },
                 "parent_event_id": runner["parent_event_id"],
                 "depth": runner["depth"],
+                "manual_mode": e.provenance["manual"]["mode"],
+                "approved_plan_run_id": e.provenance["manual"]["approved_plan_run_id"],
             }),
         });
     }

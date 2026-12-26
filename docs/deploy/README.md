@@ -11,6 +11,8 @@ agnostic; the files here bind it to concrete targets.
 | [`web-workbench.md`](web-workbench.md) | VS Code in the browser (code-server) with the Escurel extension, locked down behind a password, plus a one-command demo stack. |
 | [`chat-bridge.md`](chat-bridge.md) | `escurel-chat-bridge`: answer 1:1 Microsoft Teams chats from escurel — Entra app + Azure Bot registration, the messaging endpoint, the `ESCUREL_BRIDGE_*` env. |
 | [`../../deny.toml`](../../deny.toml) | `cargo-deny` config — the machine-enforced license + advisory + source gate. See [§ License + advisory audit](#license--advisory-audit-cargo-deny). |
+| [`../../deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) | Homebrew formula for macOS (`arm64`) and Linux (`amd64`), including a `brew services` entry for `escurel-server --local`. |
+| [`../../deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) | Windows Scoop manifest pointing at the `windows-amd64.zip` GitHub Release archive. |
 
 > **Deployment is the DataZoo substrate (ADR-0013): Kamal on Hetzner cattle
 > hosts + OpenTofu + private ghcr + a GCP backplane**, two-actor PR model. The
@@ -44,7 +46,7 @@ runnable.
 |---|---|
 | `GET /healthz` | liveness, dependency-free, always `200 OK` |
 | `GET /version` | the build version (`ESCUREL_VERSION`) |
-| `GET /readyz` | **503** + `{"ready":false,"components":{…}}` when the lane store, indexer, embedder or index snapshot is down. **200** otherwise, with plain `OK` when there is nothing to report, or `{"ready":true,"notices":[…],"components":{…}}` when there is. A **quarantined** tenant (legacy `type:` pages) is *ready* — the one-shot migration must be able to run against it — and says so with the notice `quarantined`, `components.quarantined: true` and the header `x-escurel-quarantined: 1`. `semantic_search_disabled` is the notice for the zero-vector embedder (`ESCUREL_EMBEDDING_PROVIDER=zero`, or `gemini` without `ESCUREL_GEMINI_API_KEY`). `unauthenticated_exposed` means **no OIDC issuer is configured and the listener is not loopback**: every caller who can reach the port is a tenant admin (the boot log carries the same WARN); set `ESCUREL_AUTH_OIDC_ISSUER`, or bind `127.0.0.1` behind an authenticating proxy. `pages_skipped` lists pages a boot-time index rebuild could not parse (left untouched in the lane, not served); fix or remove them and run `escurel admin rebuild`. |
+| `GET /readyz` | **503** + `{"ready":false,"components":{…}}` when the lane store, indexer, embedder or index snapshot is down. **200** + `{"ready":true,"notices":[…],"components":{…}}` otherwise; `components.embedding_provider` names the active provider (`"openai"`, `"openrouter"`, `"gemini"`, `"alibaba"`, `"openai-compatible"`, `"embeddinggemma"`, or `"zero"`). A **quarantined** tenant (legacy `type:` pages) is *ready* — the one-shot migration must be able to run against it — and says so with the notice `quarantined`, `components.quarantined: true` and the header `x-escurel-quarantined: 1`. `semantic_search_disabled` is the notice for the zero-vector embedder (`ESCUREL_EMBEDDING_PROVIDER=zero`, or `gemini` without `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY`, where `components.embedding_provider` reports `"zero"`). `unauthenticated_exposed` means **no OIDC issuer is configured and the listener is not loopback**: every caller who can reach the port is a tenant admin (the boot log carries the same WARN); set `ESCUREL_AUTH_OIDC_ISSUER`, or bind `127.0.0.1` behind an authenticating proxy. `pages_skipped` lists pages a boot-time index rebuild could not parse (left untouched in the lane, not served); fix or remove them and run `escurel admin rebuild`. |
 | `GET /metrics` (dedicated listener, `ESCUREL_OBSERVABILITY_METRICS_LISTEN`, default `:9090`) | `escurel_up`, `escurel_requests_total`, `escurel_tool_calls`, … plus the operator gauges `escurel_tenant_quarantined{tenant}` (0 or 1), `escurel_migration_pending`, `escurel_semantic_search_enabled`, and the connector counters `escurel_egress_total{outcome}`, `escurel_write_back_total{outcome}`, `escurel_source_unavailable_total{kind}` |
 
 > **Gate on the body, not just the status code.** A proxy or readiness probe that only looks at `/readyz`'s status
@@ -141,9 +143,11 @@ the volume (stop first: DuckDB is single-writer; a restore point of the tenant i
 `tar -C /data -czf … tenants/<t>` with the server stopped). The logical `tenant_export` admin tool is
 refused while a tenant is quarantined — see [Upgrading across a BREAKING release](#upgrading-across-a-breaking-release).
 
-### Target A — single binary on a laptop (FS backend, no OTLP)
+### Target A — single binary on a laptop (local mode or manual server mode)
 
-The inner-loop / demo shape. Local filesystem LaneStore, no
+> **Personal / small-team laptop users:** use local multi-workspace mode (`escurel init --pack personal-kb && escurel up`) instead of hand-exporting server env vars — it manages `config.toml`, a `0600` local bearer token, `/w/<name>/mcp`, OneDrive/Google Drive sync, and clean FTS-only / hosted embeddings automatically. See [`../guides/getting-started.md`](../guides/getting-started.md) and Target D below.
+
+To run `escurel-server` directly in **server mode** (`ESCUREL_MODE=server`) for local operator testing: Local filesystem LaneStore, no
 observability backend, no auth issuer (use the test issuer or a local
 OIDC stub; for a no-auth smoke run, point at a dev issuer). The model
 loads from the HuggingFace cache on first start (the one target where
@@ -300,6 +304,19 @@ Distinctive behaviours of this target (vs A/B):
 - **Backups** are the substrate's Volume backup (`backup-data.yml`, restic→GCS)
   with a verified `restore-dryrun`; escurel's `tenant_export` remains the
   logical per-tenant export.
+
+### Target D — Desktop / Local-Mode Releases (Homebrew, Scoop, Cross-Platform Archives)
+
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds self-contained desktop release archives for `linux-amd64` (`.tar.gz`), `windows-amd64` (`.zip`), and `macos-arm64` (`.tar.gz` — macOS Apple Silicon only; Intel macOS and Linux `arm64` are not prebuilt):
+
+- **Embedded VS Code extension:** `vsix` runs before `build` and passes the built `escurel-<ver>.vsix` via `ESCUREL_EMBED_VSIX` on all three platforms so `escurel connect vscode` works offline without a separate download.
+- **Bundled starter packs & DuckDB:** Every platform archive (including macOS, packed with `COPYFILE_DISABLE=1`) ships `escurel`, `escurel-server`, `escurel-runner`, `escurel-echo-harness`, and plain data directories `packs/personal-kb/` and `packs/project-memory/`. Linux and macOS archives also bundle the shared `libduckdb` (`libduckdb.so` / `libduckdb.dylib` with `@rpath` / `$ORIGIN` configured); Windows binaries link DuckDB statically (`bundled` + `json`, `parquet`, `bundled-icu`) so no `duckdb.dll` is shipped or required.
+- **Gated macOS signing & notarization:** Tagged releases (`refs/tags/v*`) **fail** unless `APPLE_SIGNING_CERT_B64` and `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` are configured and `xcrun notarytool submit --wait` returns `Accepted`; `release.yml` signs `libduckdb.dylib`, `escurel`, and `escurel-server` with hardened runtime (`codesign --options runtime --timestamp`). Only `workflow_dispatch` dry-runs may skip signing/notarization when secrets are absent.
+- **Homebrew (`macOS arm64` / `Linux amd64`):** [`deploy/homebrew/escurel.rb`](../../deploy/homebrew/escurel.rb) is the formula template (`macos-arm64` + `linux-amd64` only) installing binaries and `libduckdb` into `libexec`, starter packs into `pkgshare/packs` (symlinked into `libexec/packs`), wrapper scripts into `bin/`, and a `brew services` unit (`escurel-server --local`).
+- **Scoop (`Windows amd64`):** [`deploy/scoop/escurel.json`](../../deploy/scoop/escurel.json) is the Scoop manifest template for `windows-amd64.zip` with `checkver` and `autoupdate`.
+- **Rendered release manifests:** `create-release` invokes `scripts/render-package-manifests.sh` against the release `VERSION` and `SHA256SUMS` (rejecting any `0000...0` placeholders) and attaches the populated `escurel.rb` and `escurel.json` directly to the GitHub Release.
+
+Validate the workflow, manifests, and dry-run starter-pack archive staging locally with `bash scripts/test-packaging.sh`.
 
 ## License + advisory audit (`cargo deny`)
 

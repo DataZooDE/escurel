@@ -98,6 +98,21 @@ impl RefusingHarness {
             declared: model,
         }
     }
+
+    /// A refusing harness for an explicit `thinking` override (`manual`, `agent`,
+    /// or `skill`) while the resolved `harness` does not support thinking levels.
+    pub fn thinking_unsupported(
+        harness: &str,
+        level: escurel_types::runtime::ThinkingLevel,
+    ) -> Self {
+        Self {
+            reason: Some(format!(
+                "the run asks for thinking level `{level}`, but harness `{harness}` does not \
+                 support thinking levels; refusing rather than silently ignoring the override"
+            )),
+            declared: format!("{harness}:{level}"),
+        }
+    }
 }
 
 #[async_trait]
@@ -123,5 +138,27 @@ impl Harness for RefusingHarness {
                 declared = self.declared
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use escurel_types::runtime::ThinkingLevel;
+
+    #[tokio::test]
+    async fn thinking_unsupported_fails_closed_naming_harness_and_level() {
+        let h = RefusingHarness::thinking_unsupported("echo", ThinkingLevel::High);
+        let task = TaskContext::for_test(
+            "inst".into(),
+            "in".into(),
+            "http://127.0.0.1:1/mcp".into(),
+            vec![],
+            escurel_runner_core::SecretString::from("tok".to_owned()),
+        );
+        let err = h.run(&task).await.expect_err("must fail closed");
+        let msg = err.to_string();
+        assert!(matches!(err, HarnessError::Unsupported { .. }), "{err:?}");
+        assert!(msg.contains("echo") && msg.contains("high"), "{msg}");
     }
 }

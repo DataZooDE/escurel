@@ -173,18 +173,27 @@ pub struct SessionApplyArgs {
 
 #[derive(Args, Debug)]
 pub struct IngestArgs {
-    /// Path to the file to ingest; its bytes are uploaded verbatim.
-    pub file: std::path::PathBuf,
-    /// MIME type of the file, e.g. `text/plain` or `application/pdf`.
+    /// One or more file or directory paths to ingest.
+    #[arg(required = true)]
+    pub paths: Vec<std::path::PathBuf>,
+    /// MIME type override (e.g. `text/plain` or `application/pdf`). When
+    /// omitted, inferred from each file's extension.
     #[arg(long)]
-    pub content_type: String,
-    /// Optional display title for the resulting document instance.
+    pub content_type: Option<String>,
+    /// Recursively walk directories passed as input paths.
+    #[arg(long, short = 'r')]
+    pub recursive: bool,
+    /// Optional display title for the resulting document instance (in
+    /// multi-file mode, defaults to each file's name).
     #[arg(long)]
     pub title: Option<String>,
     /// Pin the handling `document`-backend skill. Omit to resolve it
     /// from the MIME.
     #[arg(long)]
     pub skill: Option<String>,
+    /// Exit non-zero if any file fails during batch ingest (summary is still emitted).
+    #[arg(long)]
+    pub fail_on_error: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -763,7 +772,18 @@ pub async fn run(client: &Client, cmd: Command) -> Result<Value> {
         Command::Chat(ChatCmd::List(a)) => chat_list(client, a).await,
         Command::Session(c) => session_cmd(client, c).await,
         Command::Ingest(a) => ingest(client, a).await,
-        // Admin / Ui are dispatched in main before reaching here.
+        // Local lifecycle / Admin / Ui are dispatched in main before reaching here.
+        Command::Init(_)
+        | Command::Workspace(_)
+        | Command::Up(_)
+        | Command::Down(_)
+        | Command::Status
+        | Command::Embedding(_)
+        | Command::Uninstall(_)
+        | Command::Doctor(_)
+        | Command::Backup(_)
+        | Command::Restore(_)
+        | Command::Mirror(_) => unreachable!("local lifecycle commands handled in main"),
         Command::Admin(_) => unreachable!("admin handled by admin::run"),
         Command::Workflow(_) => unreachable!("workflow handled by workflow::run"),
         Command::Ui => unreachable!("ui handled by escurel_tui::run"),
@@ -953,6 +973,10 @@ async fn expand(client: &Client, page_id: String) -> Result<Value> {
             ..Default::default()
         })
         .await?;
+    Ok(expand_json(resp))
+}
+
+fn expand_json(resp: escurel_client::ExpandResponse) -> Value {
     let mut out = json!({
         "page": resp.page.map(page_ref),
         "frontmatter": json_or_null(&resp.frontmatter),
@@ -969,12 +993,18 @@ async fn expand(client: &Client, page_id: String) -> Result<Value> {
             "alias": opt(&w.alias),
         })).collect::<Vec<_>>(),
     });
+    if let Some(sha) = resp.content_sha256 {
+        out["content_sha256"] = json!(sha);
+    }
+    if let Some(version) = resp.version {
+        out["version"] = json!(version);
+    }
     // Shadowed-base drift object (REQ-LAYER-03): printed only when the
     // server reports one (a tenant overlay shadowing a pack base skill).
     if let Some(shadow) = resp.shadow {
         out["shadow"] = shadow;
     }
-    Ok(out)
+    out
 }
 
 /// Parse an optional CLI string argument as JSON; empty/absent → `null`.
@@ -1139,11 +1169,302 @@ async fn session_cmd(client: &Client, cmd: SessionCmd) -> Result<Value> {
     Ok(client.call_raw(tool, args).await?)
 }
 
+/// Infer a standard MIME type from a file extension.
+fn infer_mime_from_path(path: &std::path::Path) -> Option<&'static str> {
+    escurel_types::mime::infer_mime_from_path(path)
+}
+
+/// Resolve the content type for `path` using the explicit override when
+/// provided, or falling back to extension inference.
+fn resolve_mime<'a>(path: &std::path::Path, explicit: Option<&'a str>) -> Result<&'a str> {
+    if let Some(mime) = explicit.map(str::trim).filter(|m| !m.is_empty()) {
+        return Ok(mime);
+    }
+    infer_mime_from_path(path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot infer content type for `{}` (unknown or missing extension); \
+             pass `--content-type <mime>` explicitly \
+             (supported extensions: {})",
+            path.display(),
+            escurel_types::mime::SUPPORTED_EXTENSIONS_LABEL
+        )
+    })
+}
+
+/// Return true for OS metadata and Office lock/temp files skipped by default.
+fn is_ignored_temp_file(path: &std::path::Path) -> bool {
+    escurel_types::ignore::is_ignored_temp_file(path)
+}
+
+/// Collect candidate files from `paths`, walking directories deterministically
+/// without following symlinks.
+fn collect_ingest_entries(
+    paths: &[std::path::PathBuf],
+    recursive: bool,
+) -> Result<Vec<(std::path::PathBuf, bool)>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("path does not exist: {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to follow symlink input path: {}", path.display());
+        }
+        if meta.is_dir() {
+            walk_dir_entries(path, recursive, &mut out)?;
+        } else {
+            out.push((path.clone(), false));
+        }
+    }
+    Ok(out)
+}
+
+fn walk_dir_entries(
+    dir: &std::path::Path,
+    recursive: bool,
+    out: &mut Vec<(std::path::PathBuf, bool)>,
+) -> Result<()> {
+    let max_depth = if recursive { usize::MAX } else { 1 };
+    let walker = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .max_depth(max_depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_symlink() {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !escurel_types::ignore::is_ignored_dir_name(&name);
+            }
+            true
+        });
+
+    for entry in walker {
+        let entry = entry.with_context(|| format!("walk directory {}", dir.display()))?;
+        if entry.depth() > 0 && entry.file_type().is_file() {
+            out.push((entry.into_path(), true));
+        }
+    }
+    Ok(())
+}
+
+/// Check if bytes with `sha256` (`sha256:<hex>`) are already indexed with `status == "ok"`
+/// on the server so we can skip uploading identical file bytes.
+async fn check_already_indexed(
+    client: &Client,
+    sha256: &str,
+    skill: Option<&str>,
+) -> Option<String> {
+    let hex = sha256.strip_prefix("sha256:")?;
+    let slug = format!("doc-{}", &hex[..12.min(hex.len())]);
+    let wikilink = match skill {
+        Some(sk) => format!("[[{sk}::{slug}]]"),
+        None => format!("[[{slug}]]"),
+    };
+    let resolved = client
+        .resolve(ResolveRequest {
+            wikilink,
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    if !resolved.exists {
+        return None;
+    }
+    let page_id = resolved.page?.page_id;
+    let expanded = client
+        .expand(ExpandRequest {
+            page_id: page_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    let backend = expanded.frontmatter.get("backend_ref")?;
+    let matches_blob = backend.get("blob_id").and_then(Value::as_str) == Some(sha256);
+    let status_ok = backend.get("status").and_then(Value::as_str) == Some("ok");
+    (matches_blob && status_ok).then_some(page_id)
+}
+
+/// The `title:` a Markdown file declares in its frontmatter. Anything unusable
+/// (other type, not UTF-8, no or malformed frontmatter, blank or non-string
+/// title) is `None`: a title is never a reason to refuse an upload.
+fn markdown_title(path: &std::path::Path, mime: &str, bytes: &[u8]) -> Option<String> {
+    let markdown =
+        mime.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/markdown"))
+            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown")
+            });
+    if !markdown {
+        return None;
+    }
+    let (fields, _body) = escurel_md::split_frontmatter(std::str::from_utf8(bytes).ok()?).ok()?;
+    let title = fields.get("title")?.as_str()?.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
 async fn ingest(client: &Client, a: IngestArgs) -> Result<Value> {
-    let bytes = std::fs::read(&a.file).with_context(|| format!("read {}", a.file.display()))?;
-    Ok(client
-        .ingest_upload(&a.content_type, &bytes, a.title, a.skill)
-        .await?)
+    let batch_mode =
+        a.recursive || a.paths.len() > 1 || a.paths.first().is_some_and(|p| p.is_dir());
+
+    if !batch_mode {
+        let file = &a.paths[0];
+        let mime = resolve_mime(file, a.content_type.as_deref())?;
+        let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+        let title = a.title.or_else(|| markdown_title(file, mime, &bytes));
+        return Ok(client.ingest_upload(mime, &bytes, title, a.skill).await?);
+    }
+
+    let entries = collect_ingest_entries(&a.paths, a.recursive)?;
+    let mut indexed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut files = Vec::with_capacity(entries.len());
+
+    for (path, from_dir) in entries {
+        let path_str = path.display().to_string();
+        if is_ignored_temp_file(&path) {
+            skipped += 1;
+            files.push(json!({
+                "path": path_str,
+                "status": "skipped",
+                "reason": "ignored_temp_file",
+            }));
+            continue;
+        }
+        let mime = match resolve_mime(&path, a.content_type.as_deref()) {
+            Ok(m) => m,
+            Err(e) => {
+                if from_dir {
+                    skipped += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "skipped",
+                        "reason": "unsupported_type",
+                    }));
+                } else {
+                    failed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "reason": e.to_string(),
+                    }));
+                }
+                continue;
+            }
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                failed += 1;
+                files.push(json!({
+                    "path": path_str,
+                    "status": "failed",
+                    "content_type": mime,
+                    "reason": format!("read failed: {e}"),
+                }));
+                continue;
+            }
+        };
+        let sha256 = escurel_types::pack::content_hash(&bytes);
+        if let Some(existing_page_id) =
+            check_already_indexed(client, &sha256, a.skill.as_deref()).await
+        {
+            skipped += 1;
+            files.push(json!({
+                "path": path_str,
+                "status": "skipped",
+                "reason": "unchanged",
+                "content_type": mime,
+                "sha256": sha256,
+                "page_id": existing_page_id,
+            }));
+            continue;
+        }
+
+        let title = a
+            .title
+            .clone()
+            .or_else(|| markdown_title(&path, mime, &bytes))
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+        match client
+            .ingest_upload(mime, &bytes, title, a.skill.clone())
+            .await
+        {
+            Ok(resp) => match resp.get("status").and_then(Value::as_str) {
+                Some("existing_document" | "duplicate") => {
+                    skipped += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "skipped",
+                        "reason": "already_indexed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "page_id": resp.get("page_id").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("materialised") => {
+                    indexed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "indexed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "page_id": resp.get("page_id").cloned().unwrap_or(Value::Null),
+                        "chunk_count": resp.get("chunk_count").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some(other) => {
+                    failed += 1;
+                    let reason = resp
+                        .get("issue")
+                        .and_then(|i| i.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(other);
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "reason": reason,
+                    }));
+                }
+                None => {
+                    failed += 1;
+                    files.push(json!({
+                        "path": path_str,
+                        "status": "failed",
+                        "content_type": mime,
+                        "sha256": sha256,
+                        "reason": "unexpected response from server",
+                    }));
+                }
+            },
+            Err(e) => {
+                failed += 1;
+                files.push(json!({
+                    "path": path_str,
+                    "status": "failed",
+                    "content_type": mime,
+                    "sha256": sha256,
+                    "reason": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "indexed": indexed,
+        "skipped": skipped,
+        "failed": failed,
+        "files": files,
+    }))
 }
 
 async fn neighbours(client: &Client, a: NeighboursArgs) -> Result<Value> {
@@ -1414,14 +1735,67 @@ async fn event_cmd(client: &Client, cmd: EventCmd) -> Result<Value> {
     }
 }
 
-/// Render one draft. The proposed markdown is elided by default: a review
-/// queue printed in full is unreadable, and `--full` (or `draft promote`'s
-/// own conflict output) is where the bytes belong.
+/// Extract a readable single-line title or body preview from draft markdown
+/// for `--format table` output (skipping YAML frontmatter delimiters so tables
+/// never display bare `---`).
+pub(crate) fn draft_preview(content: &str) -> String {
+    let mut fm_title: Option<&str> = None;
+    let body = if let Some(rest) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    {
+        if let Some((fm, after)) = rest
+            .split_once("\n---\n")
+            .or_else(|| rest.split_once("\n---\r\n"))
+        {
+            for line in fm.lines() {
+                if let Some(val) = line.strip_prefix("title:") {
+                    let trimmed = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !trimmed.is_empty() {
+                        fm_title = Some(trimmed);
+                        break;
+                    }
+                }
+            }
+            after
+        } else {
+            rest
+        }
+    } else {
+        content
+    };
+
+    let candidate = fm_title
+        .or_else(|| {
+            body.lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+        })
+        .or_else(|| {
+            content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && *l != "---")
+        })
+        .unwrap_or("");
+
+    const MAX_CHARS: usize = 80;
+    if candidate.chars().count() > MAX_CHARS {
+        let mut s: String = candidate.chars().take(MAX_CHARS - 1).collect();
+        s.push('…');
+        s
+    } else {
+        candidate.to_owned()
+    }
+}
+
+/// Render one draft. JSON output always carries the full proposed markdown;
+/// table mode swaps `content` for [`draft_preview`] unless `--full` is passed.
 pub(crate) fn draft_json(d: escurel_client::Draft, full: bool) -> Value {
     let content = if full {
         json!(d.content)
     } else {
-        json!(d.content.lines().take(1).collect::<String>())
+        json!(draft_preview(&d.content))
     };
     json!({
         "draft_id": d.draft_id,
@@ -1532,13 +1906,13 @@ async fn draft_cmd(client: &Client, cmd: DraftCmd) -> Result<Value> {
                 "issues": resp.issues,
             }))
         }
-        DraftCmd::List { limit, full } => {
+        DraftCmd::List { limit, full: _ } => {
             let resp = client.list_drafts(ListDraftsRequest { limit }).await?;
             Ok(json!({
                 "drafts": resp
                     .drafts
                     .into_iter()
-                    .map(|d| draft_json(d, full))
+                    .map(|d| draft_json(d, true))
                     .collect::<Vec<_>>(),
             }))
         }
@@ -1643,4 +2017,125 @@ async fn chat_list(client: &Client, a: ChatListArgs) -> Result<Value> {
         })).collect::<Vec<_>>(),
         "next_cursor": opt(resp.next_cursor.as_deref().unwrap_or("")),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{infer_mime_from_path, is_ignored_temp_file, markdown_title, resolve_mime};
+
+    #[test]
+    fn infer_mime_covers_standard_extensions_case_insensitively() {
+        let cases = [
+            ("report.pdf", "application/pdf"),
+            (
+                "MEMO.DOCX",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "deck.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+            (
+                "budget.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("readme.md", "text/markdown"),
+            ("notes.markdown", "text/markdown"),
+            ("plain.txt", "text/plain"),
+            ("data.csv", "text/csv"),
+            ("config.json", "application/json"),
+        ];
+        for (file, expected) in cases {
+            assert_eq!(
+                infer_mime_from_path(Path::new(file)),
+                Some(expected),
+                "extension mismatch for {file}"
+            );
+        }
+        assert_eq!(infer_mime_from_path(Path::new("archive.bin")), None);
+        assert_eq!(infer_mime_from_path(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn markdown_title_reads_frontmatter_and_never_fails() {
+        let md = |raw: &[u8]| markdown_title(Path::new("n.md"), "text/markdown", raw);
+        for (raw, want) in [
+            ("---\ntitle: Plain\n---\nx", Some("Plain")),
+            ("---\ntitle: \"Q4: Plan\"\n---\nx", Some("Q4: Plan")),
+            ("---\r\ntitle: Crlf\r\n---\r\nx", Some("Crlf")),
+            ("\u{feff}---\ntitle: Bom\n---\nx", Some("Bom")),
+            ("---\ntitle: \"  \"\n---\nx", None),
+            ("---\ntitle: 42\n---\nx", None),
+            ("---\ntitle: [unclosed\n---\nx", None),
+            ("---\ntitle: Unterminated\n", None),
+            ("# title: none\n", None),
+        ] {
+            assert_eq!(md(raw.as_bytes()).as_deref(), want, "{raw:?}");
+        }
+        assert_eq!(md(b"---\ntitle: \xff\n---\n"), None);
+        let raw = b"---\ntitle: T\n---\n";
+        assert_eq!(markdown_title(Path::new("n.txt"), "text/plain", raw), None);
+        assert!(markdown_title(Path::new("n.markdown"), "text/plain", raw).is_some());
+        assert!(markdown_title(Path::new("n"), "text/markdown; charset=utf-8", raw).is_some());
+    }
+
+    #[test]
+    fn resolve_mime_prefers_explicit_override() {
+        assert_eq!(
+            resolve_mime(Path::new("unknown.xyz"), Some("text/plain")).unwrap(),
+            "text/plain"
+        );
+        assert_eq!(
+            resolve_mime(Path::new("notes.md"), Some("text/plain")).unwrap(),
+            "text/plain"
+        );
+        assert!(resolve_mime(Path::new("unknown.xyz"), None).is_err());
+    }
+
+    #[test]
+    fn ignored_temp_file_patterns() {
+        assert!(is_ignored_temp_file(Path::new("docs/~$draft.docx")));
+        assert!(is_ignored_temp_file(Path::new(".DS_Store")));
+        assert!(is_ignored_temp_file(Path::new("folder/Thumbs.db")));
+        assert!(is_ignored_temp_file(Path::new("folder/thumbs.db")));
+        assert!(is_ignored_temp_file(Path::new("scratch.tmp")));
+        assert!(is_ignored_temp_file(Path::new("SCRATCH.TMP")));
+        assert!(!is_ignored_temp_file(Path::new("draft.docx")));
+        assert!(!is_ignored_temp_file(Path::new("notes.md")));
+    }
+
+    #[test]
+    fn expand_json_preserves_content_sha256_and_version_when_present() {
+        let resp = escurel_client::ExpandResponse {
+            content_sha256: Some("a".repeat(64)),
+            version: Some("v42".to_owned()),
+            ..Default::default()
+        };
+        let with_guard = super::expand_json(resp);
+        assert_eq!(with_guard["content_sha256"], "a".repeat(64));
+        assert_eq!(with_guard["version"], "v42");
+
+        let empty = super::expand_json(escurel_client::ExpandResponse::default());
+        assert!(empty.get("content_sha256").is_none());
+        assert!(empty.get("version").is_none());
+    }
+
+    #[test]
+    fn draft_preview_prefers_frontmatter_title_or_first_body_line() {
+        let with_title = "---\nkind: instance\ntitle: \"Q3 Supplier Review\"\n---\n\nBody text.\n";
+        assert_eq!(super::draft_preview(with_title), "Q3 Supplier Review");
+
+        let without_title = "---\nkind: instance\nid: note-1\n---\n\n# Heading Preview\n\nMore.\n";
+        assert_eq!(super::draft_preview(without_title), "Heading Preview");
+
+        let plain = "Plain draft body line\nSecond line";
+        assert_eq!(super::draft_preview(plain), "Plain draft body line");
+
+        let long = format!("---\nid: x\n---\n\n{}", "a".repeat(120));
+        let preview = super::draft_preview(&long);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with('…'));
+    }
 }

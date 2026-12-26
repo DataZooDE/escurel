@@ -62,11 +62,17 @@ Leaving `ESCUREL_AUTH_OIDC_ISSUER` unset runs the gateway **unauthenticated**
 
 Three traps worth knowing up front:
 
-- **`ESCUREL_EMBEDDING_PROVIDER=zero` disables retrieval, silently.** Every
-  vector is identical, so `search` ranking is meaningless and nothing is
-  findable *by meaning* — pages still write, `list_instances` still works,
-  and only search is dead, which is the last thing you look at. Fine for a
-  keyless first boot; set `gemini` (+ `ESCUREL_GEMINI_API_KEY`), `alibaba`
+- **`ESCUREL_EMBEDDING_PROVIDER=zero` runs clean FTS-only fallback (no semantic search).**
+  The vector RRF arm is skipped completely (pure BM25 lexical ranking with
+  zero constant-vector pollution), and `search` surfaces
+  `retrieval_mode: "fts_only"` (vs `"hybrid"` when a real embedder is active).
+  Fine for a keyless first boot (`/readyz` reports `semantic_search_disabled`
+  and `components.embedding_provider: "zero"`); set `gemini`
+  (+ `ESCUREL_GEMINI_API_KEY` / `GEMINI_API_KEY`), `openai`
+  (+ `ESCUREL_OPENAI_API_KEY` / `OPENAI_API_KEY` or `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`,
+  default `text-embedding-3-small`), `openrouter`
+  (+ `ESCUREL_OPENROUTER_API_KEY` / `OPENROUTER_API_KEY` or `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`,
+  default `openai/text-embedding-3-small`), `alibaba`
   (+ `ESCUREL_EMBEDDING_OPENAI_API_KEY_FILE`, model `text-embedding-v4`),
   `openai-compatible` (+ `ESCUREL_EMBEDDING_OPENAI_BASE_URL`, `…_API_KEY_FILE`,
   `ESCUREL_EMBEDDING_MODEL`) or `embeddinggemma` the moment you care about
@@ -84,6 +90,46 @@ Three traps worth knowing up front:
   `cargo build`/`cargo test` overwrites the binary with one that lacks them,
   and you find out at boot: *"ESCUREL_STORAGE_BACKEND=… requires the `…`
   cargo feature; this binary was built without it."*
+
+### D. Multi-workspace local daemon (`ESCUREL_MODE=local` / `--local`)
+
+For a local personal or small-team multi-workspace setup (isolating
+multiple workspaces such as `personal` and `acme-team` on one machine
+while keeping `escurel.duckdb` strictly in OS-local app-data directories
+and out of any synced folder):
+
+```sh
+escurel init --workspace personal --provider zero --pack project-memory
+escurel workspace add acme-team --pack project-memory
+escurel up                 # spawns escurel-server --local --config <os-config>
+escurel status
+escurel doctor
+escurel --workspace acme-team skill list
+escurel down
+```
+
+In `ESCUREL_MODE=local` (or `escurel-server --local [--config <path>]`):
+- `listen_http` defaults to `127.0.0.1:8080`, `/metrics` is disabled by
+  default, `ESCUREL_FTS_REFRESH_SECS` defaults to `2`, and
+  `ESCUREL_LOG_FORMAT=auto` selects `pretty` logs (override with
+  `ESCUREL_LOG_FORMAT=json|pretty`).
+- When `ESCUREL_AUTH_OIDC_ISSUER` is unset, requests require the `0600`
+  local shared bearer token (`ESCUREL_LOCAL_TOKEN_FILE`, default
+  `<data_dir>/token`).
+- An exclusive advisory `<data_dir>/server.lock` prevents duplicate
+  daemon starts against the same data directory.
+- Named workspaces are mounted at `/w/<name>/mcp`, `/w/<name>/readyz`,
+  `/w/<name>/ingest/upload`, `/w/<name>/ingest`, `/w/<name>/blob/*`, and
+  `/w/<name>/ws`, with root `/mcp` aliasing `default_workspace`. Default
+  `ESCUREL_MODE=server` refuses multi-workspace configs and leaves `/w/*`
+  unmounted.
+- `ESCUREL_MIRROR_MODE=four-eyes|peer` (or `[mirror] mode = "peer"` in
+  `config.toml`, default `four-eyes`): `peer` enables ownerless multi-peer
+  cloud sync (`escurel_mirror::peer::PeerMirror`, optimistic CAS without an
+  exclusive remote owner marker, keeping `peer-state.json` strictly local
+  and surfacing concurrent edits as `<kind>/<id>.conflict-<device>-<ts>.md`).
+  `ESCUREL_MIRROR_MODE=peer` is **only** permitted when `ESCUREL_MODE=local`
+  and is strictly refused at boot when `ESCUREL_MODE=server`.
 
 ## The routes (once a gateway is up)
 
@@ -144,7 +190,9 @@ honest. Also there: `escurel_tool_calls`, `escurel_tool_latency_ms`,
   `ESCUREL_ENDPOINT`, `ESCUREL_TOKEN` (`examples/echo-app/src/lib.rs`).
 - **The server** (`docs/deploy/`, and option C above):
   `ESCUREL_SERVER_DATA_DIR`, `ESCUREL_SERVER_LISTEN_HTTP`, `ESCUREL_CONFIG`,
-  `ESCUREL_TENANT`, `ESCUREL_SEED_DIR`, `ESCUREL_AUTH_*`,
+  `ESCUREL_TENANT`, `ESCUREL_SEED_DIR` (e.g. `examples/personal-kb` or
+  `examples/crm-demo`), `ESCUREL_MCP_TOOL_PROFILE` (`full` \| `agent` \|
+  `knowledge` \| `personal`), `ESCUREL_AUTH_*`,
   `ESCUREL_EMBEDDING_*`, `ESCUREL_STORAGE_*` (`_S3_*` / `_GCS_*` /
   `_DUCKVFS_*`; a `sharepoint://` root adds `_DUCKVFS_SHAREPOINT_*`, see
   `docs/deploy/sharepoint-lanes.md`), `ESCUREL_INDEX_BACKEND` + `ESCUREL_DUCKLAKE_*`. In

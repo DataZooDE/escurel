@@ -5,7 +5,7 @@
 //! rather than a progress stream.
 
 use anyhow::{Context, Result};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use escurel_client::{
     AdminClient, AttachExternalRequest, AuditRequest, CompactLanesRequest,
     DeleteChatHistoryRequest, EmbeddingReloadRequest, ExportPackRequest, HealthRequest,
@@ -230,6 +230,13 @@ pub enum PackCmd {
     },
 }
 
+/// Tenant lifecycle status. A closed set, so a typo cannot reactivate a tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TenantStatusArg {
+    Active,
+    Suspended,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum TenantCmd {
     Create {
@@ -249,9 +256,9 @@ pub enum TenantCmd {
         /// New display name (optional — partial update, #247).
         #[arg(long)]
         name: Option<String>,
-        /// Lifecycle status: `active` | `suspended` (#247).
-        #[arg(long)]
-        status: Option<String>,
+        /// Lifecycle status (#247).
+        #[arg(long, value_enum)]
+        status: Option<TenantStatusArg>,
         /// Embedding provider override: `zero` | `gemini` | `embeddinggemma`
         /// (#247). Changing it requires a `rebuild` to re-embed.
         #[arg(long)]
@@ -681,9 +688,9 @@ async fn tenant(client: &AdminClient, cmd: TenantCmd) -> Result<Value> {
                 spec.display_name = n;
             }
             if let Some(s) = status {
-                spec.status = match s.as_str() {
-                    "suspended" => escurel_client::TenantStatus::Suspended,
-                    _ => escurel_client::TenantStatus::Active,
+                spec.status = match s {
+                    TenantStatusArg::Suspended => escurel_client::TenantStatus::Suspended,
+                    TenantStatusArg::Active => escurel_client::TenantStatus::Active,
                 };
             }
             if let Some(p) = embedding_provider {

@@ -5,9 +5,20 @@ import type {
 } from '../../src/shared/protocol';
 import type { SkillPageToHost } from '../../src/shared/skillPage';
 
+export type InboxWebviewToHost =
+  | { type: 'escurel-open-page'; pageId: string }
+  | { type: 'escurel-open-run'; detail?: { runId?: string; eventId?: string } }
+  | { type: 'escurel-start-runner' }
+  | { type: 'escurel-inbox-ready' };
+
 interface VsCodeApi {
   postMessage(
-    message: WebviewToHost | SkillPageToHost | OverviewWebviewToHost | ReviewPreviewWebviewToHost,
+    message:
+      | WebviewToHost
+      | SkillPageToHost
+      | OverviewWebviewToHost
+      | ReviewPreviewWebviewToHost
+      | InboxWebviewToHost,
   ): void;
   getState(): unknown;
   setState(state: unknown): void;

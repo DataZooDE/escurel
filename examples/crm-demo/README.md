@@ -29,8 +29,8 @@ instance.
 The [`attachment`](skills/attachment.md) skill demonstrates an **external
 instance backend** (`backend: kind: document`): rather than authoring a
 markdown page, you upload a file to `POST /ingest/upload` and escurel extracts,
-chunks, and embeds it into a read-only page-with-chunks. `scripts/verify-demo.sh`
-ingests a real PDF through it. See
+chunks, and embeds it into a read-only page-with-chunks (see
+`POST /ingest/upload` in the server integration tests). See
 [the meta-skill](skills/escurel.md#instance-backends) for the backend concept.
 
 ## External instance backends (`scripts/demo-setup.sh`)
@@ -98,15 +98,14 @@ opportunity::hoffmann-pilot
 | [`opportunity__hoffmann-pilot`](instances/opportunity__hoffmann-pilot.md) | three-month pilot, €60k, mid-stage |
 
 Scenarios B (PharmCo Schweiz) and C (Müller Maschinenbau) from the
-brief layer in once the `escurel-explore` editor's scrubber surface
-calls for them — likely in a later PR once live mode lands.
+brief are left out of this minimal seed corpus.
 
 ## Loading this tenant
 
-- Today: the `FixtureEscurelClient` in `apps/escurel-explore/` reads
-  these files via `rootBundle` (PR-3 wires that up).
-- M3+: `escurel admin seed examples/crm-demo/` uploads every page
-  into a live LaneStore.
+- Seed into a running server: `ESCUREL_SEED_DIR=examples/crm-demo cargo run -p escurel-server`
+  (or `escurel admin seed examples/crm-demo/` against a live server).
+- Regression gate: `cargo test -p escurel-md --test examples_crm_demo`
+  verifies every page parses cleanly.
 
 ## Conventions
 

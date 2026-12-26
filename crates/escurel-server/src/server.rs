@@ -375,6 +375,8 @@ pub struct ServerConfig {
     pub demo_dir: Option<std::path::PathBuf>,
     /// Request-body limit of `POST /mcp`, in bytes (`ESCUREL_MCP_MAX_BODY_BYTES`).
     pub mcp_max_body_bytes: usize,
+    /// Default MCP tool profile served on `POST /mcp` (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub mcp_tool_profile: crate::ToolProfile,
     /// Request-body limit of `POST /ingest/upload`, in bytes (`ESCUREL_INGEST_MAX_BODY_BYTES`).
     pub ingest_max_body_bytes: usize,
     /// Opt-in outbound capture webhook URL (`ESCUREL_WEBHOOK_URL`).
@@ -472,7 +474,7 @@ pub enum ServerError {
 /// Handle to a running [`serve`]. Drops cleanly: callers signal
 /// shutdown via [`ServerHandle::shutdown`].
 /// How often the background sweep checks for idle sessions to evict.
-const EVICT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const EVICT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
@@ -486,6 +488,9 @@ pub struct ServerHandle {
     shutdown_drain: std::time::Duration,
     metrics_join: Option<JoinHandle<()>>,
     evict_join: Option<JoinHandle<()>>,
+    watch_handles: Vec<crate::local_watch::WatcherHandle>,
+    peer_sync_handles: Vec<crate::local_mode::PeerSyncHandle>,
+    shutdown_requested: Option<tokio::sync::watch::Receiver<bool>>,
     /// Telemetry guard. `Some` when this `serve()` call was the
     /// one that installed the global subscriber; `None` when a
     /// pre-existing subscriber (e.g. a test's) was already
@@ -503,10 +508,70 @@ impl std::fmt::Debug for ServerHandle {
 }
 
 impl ServerHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        local_addr: SocketAddr,
+        metrics_addr: Option<SocketAddr>,
+        shutdown_tx: oneshot::Sender<()>,
+        metrics_shutdown_tx: Option<oneshot::Sender<()>>,
+        evict_shutdown_tx: oneshot::Sender<()>,
+        join: JoinHandle<()>,
+        shutdown_drain: std::time::Duration,
+        metrics_join: Option<JoinHandle<()>>,
+        evict_join: JoinHandle<()>,
+        telemetry: Option<escurel_obs::TelemetryGuard>,
+    ) -> Self {
+        Self {
+            local_addr,
+            metrics_addr,
+            shutdown_tx: Some(shutdown_tx),
+            metrics_shutdown_tx,
+            evict_shutdown_tx: Some(evict_shutdown_tx),
+            join,
+            shutdown_drain,
+            metrics_join,
+            evict_join: Some(evict_join),
+            watch_handles: Vec::new(),
+            peer_sync_handles: Vec::new(),
+            shutdown_requested: None,
+            _telemetry: telemetry,
+        }
+    }
+
+    pub(crate) fn set_watch_handles(&mut self, handles: Vec<crate::local_watch::WatcherHandle>) {
+        self.watch_handles = handles;
+    }
+
+    pub(crate) fn set_peer_sync_handles(
+        &mut self,
+        handles: Vec<crate::local_mode::PeerSyncHandle>,
+    ) {
+        self.peer_sync_handles = handles;
+    }
+
+    pub(crate) fn set_shutdown_requested(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
+        self.shutdown_requested = Some(rx);
+    }
+
+    /// Resolves when an authenticated local `POST /shutdown` triggers graceful stop.
+    pub async fn wait_for_shutdown_request(&mut self) {
+        if let Some(rx) = self.shutdown_requested.as_mut() {
+            let _ = rx.wait_for(|v| *v).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Signal graceful shutdown on both listeners and await the
     /// server tasks. `Ok(())` on clean stop; cancelled join is
     /// silenced (tests often abort).
     pub async fn shutdown(mut self) {
+        for watcher in std::mem::take(&mut self.watch_handles) {
+            watcher.shutdown().await;
+        }
+        for peer_sync in std::mem::take(&mut self.peer_sync_handles) {
+            peer_sync.shutdown().await;
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -583,7 +648,19 @@ pub(crate) struct AppState {
     pub(crate) mirror_directory: Option<Arc<dyn crate::store_directory::MembershipDirectory>>,
     /// `true` while the sweep's mirror recovery task runs (one at a time).
     pub(crate) mirror_sweep: Arc<std::sync::atomic::AtomicBool>,
+    /// Ownerless multi-peer cloud sync (`ESCUREL_MODE=local`).
+    pub(crate) peer_mirror: Option<Arc<escurel_mirror::PeerMirror>>,
+    /// Live peer sync readiness summary for `/w/<ws>/readyz` and `/readyz`.
+    pub(crate) peer_sync_status: Option<crate::local_mode::SharedPeerSyncStatus>,
     pub(crate) verifier: Option<Arc<OidcVerifier>>,
+    /// Static-JWK verifier for tokens minted by the local gateway's own
+    /// signing key (only active in `ServerMode::Local` when OIDC is unset).
+    pub(crate) local_verifier: Option<Arc<OidcVerifier>>,
+    /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
+    pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
+    /// `true` when serving in `ServerMode::Local` (`ESCUREL_MODE=local`, Solo Local Mode).
+    /// Controls hiding and refusing cloud/multi-tenant-only MCP tools.
+    pub(crate) local_mode: bool,
     /// The gateway's signing identity for `mint_agent_token` (P2-6).
     pub(crate) signer: Option<Arc<escurel_auth::Signer>>,
     /// `mint_user_token`'s template and group directories (#830).
@@ -602,6 +679,7 @@ pub(crate) struct AppState {
     pub(crate) emit_edit_events: bool,
     pub(crate) run_progress_keep: usize,
     pub(crate) run_transcript_retention: Option<std::time::Duration>,
+    pub(crate) fts_refresh_enabled: bool,
     pub(crate) crdt_backend: Option<Arc<dyn CrdtBackend>>,
     /// #246 follow-up: serializes the whole optimistic-concurrency
     /// section of `update_page` (head-version read → staleness check /
@@ -646,6 +724,8 @@ pub(crate) struct AppState {
     pub(crate) operation_slug_secret: Option<String>,
     /// See [`ServerConfig::reader_mode`].
     pub(crate) reader_mode: bool,
+    /// Default MCP tool profile (`ESCUREL_MCP_TOOL_PROFILE`).
+    pub(crate) mcp_tool_profile: crate::ToolProfile,
     /// See [`ServerConfig::lake`].
     pub(crate) lake: Option<LakeConfig>,
     /// See [`ServerConfig::snapshot_keep`].
@@ -715,31 +795,17 @@ async fn boot_grace(
     })
 }
 
-pub async fn serve(
-    config: ServerConfig,
-    telemetry_guard: Option<escurel_obs::TelemetryGuard>,
-) -> Result<ServerHandle, ServerError> {
-    let telemetry_guard = telemetry_guard.or_else(|| install_telemetry(&config.version));
-    let metrics_registry = Arc::new(Metrics::new());
-    // The gateway is "up" the moment we build state — flip the
-    // liveness gauge before binding the listener so a /metrics
-    // scrape that races the first request still sees `escurel_up
-    // 1` as soon as the route is wired.
-    metrics_registry.set_up(true);
-    // The served tenant drives the hard tenant boundary. Prefer the
-    // explicit config value (always set in production); fall back to the
-    // indexer's tenant so a caller that only wires an indexer still gets
-    // the boundary. `None` only when neither is set (unconfigured dev).
+pub(crate) async fn build_app_state(
+    config: &ServerConfig,
+    metrics_registry: Arc<Metrics>,
+) -> Result<AppState, ServerError> {
     let served_tenant = config.served_tenant.clone().or_else(|| {
         config
             .indexer
             .as_ref()
             .map(|h| h.current().tenant().to_owned())
     });
-    // The operator's credential policy (secret references, attach-target checks) for every SQL source
-    // this gateway opens. Installed on the served indexer; `IndexerHandle::swap` carries it over.
     if let Some(h) = config.indexer.as_ref() {
-        // Who may write skill pages; `IndexerHandle::swap` carries it over, as the resolver.
         h.current()
             .set_skill_write_policy(config.skill_write_policy.clone());
         h.current().set_credential_resolver(Arc::new(
@@ -776,7 +842,6 @@ pub async fn serve(
     let bridge_mint = match config.bridge_mint.as_ref() {
         None => None,
         Some(cfg) => {
-            // A directory group may never be named after one of this deployment's privilege markers.
             let reserved = config.verifier.as_ref().map_or_else(Vec::new, |v| {
                 let c = v.config();
                 vec![
@@ -793,7 +858,7 @@ pub async fn serve(
             ))
         }
     };
-    let state = AppState {
+    Ok(AppState {
         write_acl: config.write_acl,
         event_acl: config.event_acl,
         role_tools: Arc::new(config.role_tools.clone()),
@@ -808,7 +873,12 @@ pub async fn serve(
         mirror: config.mirror.clone(),
         mirror_directory: config.mirror_directory.clone(),
         mirror_sweep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        peer_mirror: None,
+        peer_sync_status: None,
         verifier: config.verifier.clone(),
+        local_verifier: None,
+        local_token: None,
+        local_mode: false,
         signer: config.signer.clone(),
         bridge_mint,
         quota: config.quota.clone(),
@@ -816,6 +886,7 @@ pub async fn serve(
         emit_edit_events: config.emit_edit_events,
         run_progress_keep: config.run_progress_keep,
         run_transcript_retention: config.run_transcript_retention,
+        fts_refresh_enabled: config.fts_refresh.is_some(),
         tenant_store: config.tenant_store.clone(),
         crdt_backend: config.crdt_backend.clone(),
         update_page_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -832,16 +903,29 @@ pub async fn serve(
         schedule_webhook_secret: config.schedule_webhook_secret.clone(),
         operation_slug_secret: config.operation_slug_secret.clone(),
         reader_mode: config.reader_mode,
+        mcp_tool_profile: config.mcp_tool_profile,
         lake: config.lake.clone(),
         snapshot_keep: config.snapshot_keep,
         last_published_epoch: Arc::clone(&config.last_published_epoch),
-        // 256 in-flight events per lagging subscriber before it is told
-        // to resync — same order as the session dispatcher's buffer.
         events_tx: tokio::sync::broadcast::channel(1024).0,
         chat_tx: tokio::sync::broadcast::channel(1024).0,
         assigned_tx: tokio::sync::broadcast::channel(1024).0,
         event_claims,
-    };
+    })
+}
+
+pub async fn serve(
+    config: ServerConfig,
+    telemetry_guard: Option<escurel_obs::TelemetryGuard>,
+) -> Result<ServerHandle, ServerError> {
+    let telemetry_guard = telemetry_guard.or_else(|| install_telemetry(&config.version));
+    let metrics_registry = Arc::new(Metrics::new());
+    // The gateway is "up" the moment we build state — flip the
+    // liveness gauge before binding the listener so a /metrics
+    // scrape that races the first request still sees `escurel_up
+    // 1` as soon as the route is wired.
+    metrics_registry.set_up(true);
+    let state = build_app_state(&config, metrics_registry).await?;
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
@@ -1011,6 +1095,9 @@ pub async fn serve(
         shutdown_drain: config.shutdown_drain,
         metrics_join,
         evict_join: Some(evict_join),
+        watch_handles: Vec::new(),
+        peer_sync_handles: Vec::new(),
+        shutdown_requested: None,
         _telemetry: telemetry_guard,
     })
 }
@@ -1018,7 +1105,7 @@ pub async fn serve(
 /// Bind a minimal axum app exposing only `GET /metrics` on `addr` and
 /// spawn it with graceful shutdown. Returns the bound address, a
 /// shutdown sender, and the join handle.
-async fn spawn_metrics(
+pub(crate) async fn spawn_metrics(
     addr: &str,
     state: AppState,
 ) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), ServerError> {
@@ -1072,7 +1159,10 @@ pub(crate) fn quarantine_refusal(
     )
 }
 
-pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryGuard> {
+pub(crate) fn install_telemetry_with_format(
+    version: &str,
+    json_logs: bool,
+) -> Option<escurel_obs::TelemetryGuard> {
     let env = std::env::var("ESCUREL_ENV").unwrap_or_else(|_| "dev".to_owned());
     let cfg = TelemetryConfig {
         app: "escurel".to_owned(),
@@ -1084,14 +1174,18 @@ pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryG
         otlp_endpoint: std::env::var("ESCUREL_OBSERVABILITY_OTLP_ENDPOINT")
             .or_else(|_| std::env::var("ESCUREL_OTLP_ENDPOINT"))
             .ok(),
-        json_logs: true,
+        json_logs,
     };
     init_telemetry(cfg).ok()
 }
 
+pub(crate) fn install_telemetry(version: &str) -> Option<escurel_obs::TelemetryGuard> {
+    install_telemetry_with_format(version, crate::local_mode::resolve_json_logs_from_env())
+}
+
 // --- handlers ---------------------------------------------------
 
-async fn healthz() -> impl IntoResponse {
+pub(crate) async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "OK")
 }
 
@@ -1099,12 +1193,8 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let report: ReadinessReport = state.readiness.probe().await;
     if report.all_up() {
         let notices = report.notices();
-        if notices.is_empty() {
-            return (StatusCode::OK, "OK").into_response();
-        }
-        // Ready, but something an operator must know: 200 so a one-shot `migrate-kind` can still run
-        // against a quarantined tenant, with the state in the body and a header orchestrators and
-        // load-balancer rules can match on.
+        // Always return JSON so callers can inspect `components.embedding_provider`
+        // and `components.semantic_search` alongside any `notices`.
         let body = json!({ "ready": true, "notices": notices, "components": report });
         let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
         if report.quarantined {
@@ -1123,7 +1213,7 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn version(State(state): State<AppState>) -> impl IntoResponse {
+pub(crate) async fn version(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, state.version.clone())
 }
 
@@ -1131,7 +1221,7 @@ async fn version(State(state): State<AppState>) -> impl IntoResponse {
 /// escurel's own agent + admin tool surface as an OpenAPI 3.1 document (built
 /// from the same tool schemas `tools/list` serves), so non-MCP HTTP clients
 /// can discover it. Dependency-free and unauthenticated (schema only, no data).
-async fn openapi_json(State(state): State<AppState>) -> impl IntoResponse {
+pub(crate) async fn openapi_json(State(state): State<AppState>) -> impl IntoResponse {
     (
         StatusCode::OK,
         axum::Json(crate::mcp::openapi_document(&state.version)),

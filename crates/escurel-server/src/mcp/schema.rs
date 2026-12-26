@@ -124,7 +124,10 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                     "scenario": { "type": "string", "description": "What-if overlay to read against; absent = base only." },
                     "full": { "type": "boolean", "description": "Return ALL chunks of a document instance instead of the bounded lead (REQ-DOC-05)." },
                     "include_schema": { "type": "boolean", "description": "Row pages (`instances: rows`): also return the column schema (`backend_projection.columns`) and the raw source row (`rows`). Default off: the values are in `backend_projection.source` and the frontmatter." },
-                    "raw": { "type": "boolean", "description": "Also return the STORED markdown verbatim as `content` — the bytes behind `content_sha256` — for an editor that must show and re-save the author's own text. Plain reads only (never under as_of/scenario)." }
+                    "raw": { "type": "boolean", "description": "Also return the STORED markdown verbatim as `content` — the bytes behind `content_sha256` — for an editor that must show and re-save the author's own text. Plain reads only (never under as_of/scenario)." },
+                    "render_viz": { "type": "boolean", "description": "Execute embedded anofox-visualization blocks ({sql}, viz, anofox-viz) in a read-only sandbox and return drawing-only SVG data URIs under `rendered_viz`. Default false (UI clients opt in; keeps agent context compact)." },
+                    "viz_theme": { "type": "string", "enum": ["light", "dark"], "description": "Theme variant for rendered visualizations (default: light)." },
+                    "viz_width": { "type": "integer", "minimum": 240, "maximum": 1600, "description": "Target pixel width for rendered visualizations (default: 760)." }
                 }
             }),
         ),
@@ -262,7 +265,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "q": { "type": "string", "description": "Single query string. Provide this OR `queries`." },
-                    "queries": { "type": "array", "items": { "type": "string" }, "description": "Multiple query variants fused into one ranking (RRF across all variants × lanes). Provide this OR `q`." },
+                    "queries": { "type": "array", "maxItems": 8, "items": { "type": "string" }, "description": "Multiple query variants fused into one ranking (RRF across all variants × lanes). Provide this OR `q`." },
                     "k": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "granularity": { "type": "string", "enum": ["block", "page"], "description": "Result granularity; `page` collapses block hits to one per page. Default `block`." },
                     "page_kind": { "type": "string", "enum": ["skill", "instance", "any"], "description": "Default `any`; `instance` when `skill` is given." },
@@ -1322,6 +1325,22 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
             }),
         ),
         tool_entry(
+            "dismiss_event",
+            Execution::Orchestration,
+            Scope::Agent,
+            Touches::shared(Surface::Events),
+            "Dismiss a single non-system inbox event without assigning it to a \
+                 record. Idempotent if already dismissed; refuses system events \
+                 and events already assigned (`processed`).",
+            json!({
+                "type": "object",
+                "required": ["event_id"],
+                "properties": {
+                    "event_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool_entry(
             "open_session",
             Execution::Orchestration,
             Scope::Agent,
@@ -1845,7 +1864,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
                         "type": "object",
                         "required": ["provider"],
                         "properties": {
-                            "provider": { "type": "string", "enum": ["zero", "gemini", "embeddinggemma"] },
+                            "provider": { "type": "string", "enum": ["zero", "gemini", "embeddinggemma", "openai", "openrouter", "alibaba", "openai_compatible"] },
                             "model": { "type": "string" },
                             "dim": { "type": "integer" }
                         }
@@ -2353,7 +2372,8 @@ fn group_of(name: &str, scope: Scope) -> &'static str {
             "[SESSION]"
         }
         "update_page" | "delete_page" | "move_page" | "append_message" | "capture_event"
-        | "assign_event" | "write_instance" | "create_draft" | "ingest_upload" => "[WRITE]",
+        | "assign_event" | "dismiss_event" | "write_instance" | "create_draft"
+        | "ingest_upload" => "[WRITE]",
         _ => "[READ]",
     }
 }
@@ -2416,6 +2436,7 @@ fn annotations_of(name: &str) -> Value {
         && matches!(
             name,
             "delete_page"
+                | "dismiss_event"
                 | "purge_page"
                 | "store_detach"
                 | "store_take_over"
@@ -2463,53 +2484,71 @@ fn annotations_of(name: &str) -> Value {
     })
 }
 
-/// `(min, max)` of a declared `limit`; either bound may be absent.
-type LimitBounds = (Option<i64>, Option<i64>);
+/// `(key, min, max)` of a declared bounded integer arg (`limit` or `k`).
+type LimitBoundEntry = (&'static str, Option<i64>, Option<i64>);
 
-/// The `limit` bounds a tool's input schema declares, when it declares a `limit` at all.
-fn limit_bounds(name: &str) -> Option<LimitBounds> {
-    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, LimitBounds>> =
+const BOUNDED_COUNT_KEYS: &[&str] = &["limit", "k"];
+
+/// The `limit` / `k` bounds a tool's input schema declares.
+fn limit_bounds(name: &str) -> &'static [LimitBoundEntry] {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, Vec<LimitBoundEntry>>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| {
         tool_defs()
             .iter()
             .filter_map(|d| {
-                let l = d.value["inputSchema"]["properties"].get("limit")?;
-                Some((d.name, (l["minimum"].as_i64(), l["maximum"].as_i64())))
+                let props = d.value["inputSchema"]["properties"].as_object()?;
+                let entries: Vec<LimitBoundEntry> = BOUNDED_COUNT_KEYS
+                    .iter()
+                    .filter_map(|&key| {
+                        let l = props.get(key)?;
+                        Some((key, l["minimum"].as_i64(), l["maximum"].as_i64()))
+                    })
+                    .collect();
+                (!entries.is_empty()).then_some((d.name, entries))
             })
             .collect()
     })
     .get(name)
-    .copied()
+    .map_or(&[], Vec::as_slice)
 }
 
-/// A worded refusal when a call's `limit` is not an integer inside the range the tool's schema
-/// declares; `None` when it is fine (or absent).
+/// A worded refusal when a call's `limit` or `k` is not an integer inside the range the tool's
+/// schema declares; `None` when it is fine (or absent).
 pub(crate) fn limit_refusal(name: &str, args: &Value) -> Option<Value> {
-    let (min, max) = limit_bounds(name)?;
-    let v = args.get("limit").filter(|v| !v.is_null())?;
-    let ok = v
-        .as_i64()
-        .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m));
-    if ok {
-        return None;
+    for &(key, min, max) in limit_bounds(name) {
+        let Some(v) = args.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let ok = v
+            .as_i64()
+            .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m));
+        if ok {
+            continue;
+        }
+        let range = match (min, max) {
+            (Some(a), Some(b)) => format!("an integer from {a} to {b}"),
+            (Some(a), None) => format!("an integer of at least {a}"),
+            (None, Some(b)) => format!("an integer of at most {b}"),
+            (None, None) => "an integer".to_owned(),
+        };
+        let suggestion = if key == "k" {
+            "omit `k` for the default (10) or pass an integer from 0 to 1000"
+        } else {
+            "omit `limit` for the default page size and page on with `next_cursor`"
+        };
+        return Some(json!({
+            "ok": false,
+            "issues": [{
+                "severity": "error",
+                "code": "invalid_limit",
+                "location": key,
+                "message": format!("`{key}` must be {range}; got {v}"),
+                "suggestion": suggestion,
+            }],
+        }));
     }
-    let range = match (min, max) {
-        (Some(a), Some(b)) => format!("an integer from {a} to {b}"),
-        (Some(a), None) => format!("an integer of at least {a}"),
-        (None, Some(b)) => format!("an integer of at most {b}"),
-        (None, None) => "an integer".to_owned(),
-    };
-    Some(json!({
-        "ok": false,
-        "issues": [{
-            "severity": "error",
-            "code": "invalid_limit",
-            "location": "limit",
-            "message": format!("`limit` must be {range}; got {v}"),
-            "suggestion": "omit `limit` for the default page size and page on with `next_cursor`",
-        }],
-    }))
+    None
 }
 
 /// Argument spellings a tool still accepts besides its schema's: the sibling tool's spelling of the
@@ -2787,7 +2826,8 @@ fn output_schema_for(name: &str) -> Option<Value> {
         "validate" => obj(json!({ "issues": { "type": "array" } })),
         "search" => obj(json!({
             "hits": { "type": "array" },
-            "granularity": { "type": "string" }
+            "granularity": { "type": "string" },
+            "retrieval_mode": { "type": "string", "enum": ["hybrid", "fts_only"] }
         })),
         "list_skills" => obj(json!({ "skills": { "type": "array" } })),
         "whoami" => obj(json!({
@@ -2864,6 +2904,10 @@ fn output_schema_for(name: &str) -> Option<Value> {
         })),
         "capture_event" | "assign_event" => obj(json!({
             "event_id": { "type": "string" }
+        })),
+        "dismiss_event" => obj(json!({
+            "event_id": { "type": "string" },
+            "status": { "type": "string" }
         })),
         "claim_event" | "renew_claim" => obj(json!({
             "event_id": { "type": "string" },
@@ -3042,6 +3086,10 @@ fn tool_entry(
     input_schema: Value,
 ) -> ToolDef {
     let description = describe(name, scope, description);
+    let mut meta = json!({ "escurel": { "execution": execution.as_str() } });
+    if let Some(uri) = super::ui_resources::tool_ui_resource_uri(name) {
+        meta["ui"] = json!({ "resourceUri": uri });
+    }
     let mut entry = json!({
         "name": name,
         "description": description,
@@ -3054,7 +3102,8 @@ fn tool_entry(
         // It lives under `_meta.escurel`, NOT in the top-level `execution` field: the MCP spec's
         // `Tool.execution` is an object (`{taskSupport}`) and the official SDK's `listTools()`
         // rejects a string there (BACKEND_GAPS PR-6).
-        "_meta": { "escurel": { "execution": execution.as_str() } },
+        // SEP-1865 MCP Apps attach `_meta.ui.resourceUri` alongside it.
+        "_meta": meta,
         // Additive scope label (2026-08-14 API review): which role can
         // actually call this tool. Declared at the definition site like
         // `execution` — and ratcheted against the dispatch arms by
@@ -3073,34 +3122,7 @@ fn tool_entry(
     }
 }
 
-/// [`tools_list_payload`] filtered for the caller's role: an agent-role
-/// token sees only `scope: "agent"` entries — the tools it can actually
-/// call. Admin — and verifier-less dev mode (`role: None`, treated as
-/// admin everywhere else) — sees the whole surface.
-pub(crate) fn tools_list_payload_for(
-    role: Option<escurel_auth::Role>,
-    service: Option<escurel_auth::ServiceRole>,
-) -> Value {
-    let payload = tools_list_payload();
-    if !matches!(role, Some(escurel_auth::Role::Agent)) {
-        return payload;
-    }
-    let tools: Vec<Value> = payload["tools"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| {
-            t["scope"] == json!("agent")
-                || t["name"]
-                    .as_str()
-                    .is_some_and(|n| service_grants(service, n))
-        })
-        .collect();
-    json!({ "tools": tools })
-}
-
-/// The admin-scope tools the RUNNER service role (`escurel:runner`, #828) may call too: its claim
+/// The admin-scope tool names the RUNNER service role (`escurel:runner`, #828) may call too: its claim
 /// protocol and per-run token minting. Each handler still decides with `AclCaller::may_keep_books`.
 /// A grant by name, not a ceiling: `ESCUREL_AUTH_ROLE_TOOLS` can only take tools away, so a role
 /// that must reach an admin tool needs a list of its own (see

@@ -84,6 +84,32 @@ describe('libduckdb_dir', () => {
     );
   });
 
+  it('decodes DuckDB 2.x packed versions (1.20001.0 -> v2.0.1) and ignores stale 1.5.x copies', () => {
+    const root = tmp();
+    writeFileSync(
+      join(root, 'Cargo.lock'),
+      '[[package]]\nname = "libduckdb-sys"\nversion = "1.20001.0"\n',
+    );
+    mkdirSync(join(root, 'target/release'), { recursive: true });
+    for (const v of ['1.5.6', 'v2.0.1']) {
+      mkdirSync(join(root, 'target/duckdb-download/x86_64-unknown-linux-gnu', v), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(root, 'target/duckdb-download/x86_64-unknown-linux-gnu', v, 'libduckdb.so'),
+        '',
+      );
+    }
+    const env = {
+      HERE: demo,
+      REPO: root,
+      GATEWAY_BIN: join(root, 'target/release/escurel-test-gateway'),
+    };
+    expect(resolve(sh('libduckdb_dir', env).out)).toBe(
+      join(root, 'target/duckdb-download/x86_64-unknown-linux-gnu/v2.0.1'),
+    );
+  });
+
   it('returns nothing when the pinned copy is missing, instead of the newest stale one', () => {
     const { env } = repo(['1.5.5']);
     expect(sh('libduckdb_dir', env).out).toBe('');

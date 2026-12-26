@@ -311,7 +311,7 @@ fn select_cols(table: &str) -> String {
     format!(
         "SELECT draft_id, target_page_id, content, content_sha256, base_sha256, \
          author, event_id, status, reason, decided_by, \
-         strftime(created_at, '%Y-%m-%dT%H:%M:%SZ'), changeset_id, base_version, \
+         strftime(timezone('UTC', CAST(created_at AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ'), changeset_id, base_version, \
          run_id, root_event_id, minted_by, requested_by, \
          origin, editors, editors_complete, filed_by, authors, notices \
          FROM {table}"
@@ -729,7 +729,7 @@ impl Indexer {
                     COUNT(*) FILTER (WHERE status = 'promoted'), \
                     COUNT(*) FILTER (WHERE status = 'discarded'), \
                     MIN(author), \
-                    strftime(MIN(created_at), '%Y-%m-%dT%H:%M:%SZ') AS created, \
+                    strftime(timezone('UTC', CAST(MIN(created_at) AS TIMESTAMPTZ)), '%Y-%m-%dT%H:%M:%SZ') AS created, \
                     MIN(run_id), MIN(root_event_id) \
              FROM {table} {where_tenant} \
              GROUP BY changeset_id ORDER BY created DESC{cap}"
@@ -990,5 +990,82 @@ mod id_list_tests {
         );
         assert!(filed_by_column(20, None).unwrap().is_empty());
         assert!(filed_by_column(20, Some("[broken".to_owned())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod utc_timestamp_tests {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
+    use escurel_embed::{Embedder, ZeroEmbedder};
+    use escurel_storage::{FsStore, LaneStore};
+
+    use super::NewDraft;
+    use crate::{Indexer, Migrator};
+
+    #[tokio::test]
+    async fn draft_and_changeset_created_at_are_real_utc() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn LaneStore> = Arc::new(FsStore::new(store_dir.path().to_path_buf()));
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder::default());
+        let conn = duckdb::Connection::open(db_dir.path().join("escurel.duckdb")).unwrap();
+        Migrator::up(&conn).unwrap();
+        let idx = Indexer::new(store, embedder, conn, "acme").unwrap();
+
+        let before = Utc::now();
+        let draft = idx
+            .create_draft(NewDraft {
+                target_page_id: "markdown/instances/note/utc.md".to_owned(),
+                content: "---\nkind: instance\nskill: note\nid: utc\ntitle: UTC\n---\n\nbody\n"
+                    .to_owned(),
+                base_sha256: None,
+                author: "tester".to_owned(),
+                event_id: None,
+                changeset_id: Some("cs-utc".to_owned()),
+                base_version: None,
+                run_id: None,
+                root_event_id: None,
+                minted_by: None,
+                requested_by: None,
+                origin: None,
+                editors: Vec::new(),
+                editors_complete: true,
+                filed_by: Vec::new(),
+                authors: Vec::new(),
+                notices: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let after = Utc::now();
+
+        let parsed_draft = DateTime::parse_from_rfc3339(&draft.created_at)
+            .expect("draft.created_at must be valid RFC3339 UTC")
+            .with_timezone(&Utc);
+        let delta_draft = (parsed_draft - before).num_seconds();
+        assert!(
+            delta_draft >= -2 && parsed_draft <= after + chrono::Duration::seconds(2),
+            "draft.created_at ({}) is not real UTC (expected between {} and {}, delta={}s)",
+            draft.created_at,
+            before.to_rfc3339(),
+            after.to_rfc3339(),
+            delta_draft
+        );
+
+        let changesets = idx.list_changesets(None).await.unwrap();
+        assert_eq!(changesets.len(), 1);
+        let parsed_cs = DateTime::parse_from_rfc3339(&changesets[0].created_at)
+            .expect("changeset.created_at must be valid RFC3339 UTC")
+            .with_timezone(&Utc);
+        let delta_cs = (parsed_cs - before).num_seconds();
+        assert!(
+            delta_cs >= -2 && parsed_cs <= after + chrono::Duration::seconds(2),
+            "changeset.created_at ({}) is not real UTC (expected between {} and {}, delta={}s)",
+            changesets[0].created_at,
+            before.to_rfc3339(),
+            after.to_rfc3339(),
+            delta_cs
+        );
     }
 }

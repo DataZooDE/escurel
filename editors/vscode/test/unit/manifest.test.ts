@@ -117,7 +117,9 @@ describe('settings that decide where a credential goes or what runs', () => {
   // case. They are user-level (application) settings only.
   it.each([
     'escurel.gatewayUrl',
+    'escurel.workspace',
     'escurel.auth.issuer',
+    'escurel.auth.localTokenFile',
     'escurel.auth.clientId',
     'escurel.auth.scopes',
     'escurel.shellHarness',

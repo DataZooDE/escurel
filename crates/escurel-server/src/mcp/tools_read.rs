@@ -55,6 +55,10 @@ pub(super) async fn tool_list_skills(
     value["evolve_source_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_candidate_revision_binding"] = json!("gateway-owned-v1");
     value["evolve_comparison_revision_binding"] = json!("gateway-owned-v1");
+    let open_draft_count = super::tools_drafts::open_draft_count(indexer, &caller).await;
+    if open_draft_count > 0 {
+        value["open_draft_count"] = json!(open_draft_count);
+    }
     Ok(value)
 }
 
@@ -142,6 +146,8 @@ fn skill_to_wire(s: escurel_index::SkillInfo, is_admin: bool) -> TypesSkill {
         autonomy: s.autonomy.map(|a| a.as_str().to_owned()),
         summary: s.summary,
         harness: s.harness,
+        model: s.model,
+        thinking: s.thinking,
         schedule: s.schedule,
         schedule_invalid: s.schedule_invalid,
         schedule_budget: s.schedule_budget,
@@ -600,6 +606,16 @@ pub(super) struct ExpandArgs {
     /// comments intact — under the same CAS. Plain reads only.
     #[serde(default)]
     raw: bool,
+    /// Render embedded `anofox-visualization` blocks into SVG data URIs under `rendered_viz`.
+    /// Default false so agent tool calls stay compact; UI hosts opt in.
+    #[serde(default)]
+    render_viz: bool,
+    /// Theme variant for `render_viz` (`"light"` or `"dark"`).
+    #[serde(default)]
+    viz_theme: Option<String>,
+    /// Target pixel width for `render_viz` (clamped 240..=1600).
+    #[serde(default)]
+    viz_width: Option<u32>,
 }
 
 pub(super) async fn tool_expand(
@@ -800,6 +816,21 @@ async fn tool_expand_stored(
                     e.page.slug.as_deref(),
                 )
                 .await;
+            }
+            if a.render_viz && escurel_index::viz::has_viz_blocks(&e.body) {
+                let viz_opts = escurel_index::viz::VizRenderOptions {
+                    width: a
+                        .viz_width
+                        .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+                        .clamp(240, 1600),
+                    theme: escurel_index::viz::VizTheme::from_wire(a.viz_theme.as_deref()),
+                };
+                let rendered = indexer
+                    .render_page_viz(&e.body, &e.frontmatter, &caller, &viz_opts)
+                    .await;
+                if !rendered.is_empty() {
+                    page["rendered_viz"] = json!(rendered);
+                }
             }
             Ok(page)
         }
@@ -1336,13 +1367,14 @@ async fn expand_remote_row(
         // human-gated `write_back` draft. Said in the data so it does not read as a contradiction.
         projection["writable_via"] = json!("write_back");
     }
-    Ok(compose_row_page(
+    let out = compose_row_page(
         stored,
         has_stored && src.cfg.linked,
         (&page_id, id, &src.skill),
         &fields,
         projection,
-    ))
+    );
+    Ok(out)
 }
 
 /// ONE instance from a live row and its linked notes: the companion's own page when it is used (else
@@ -1399,7 +1431,16 @@ async fn expand_row(
 ) -> Result<Value, JsonRpcError> {
     let page_id = instance_page_id(&src.skill, id);
     let include_schema = args["include_schema"].as_bool().unwrap_or(false);
-    let stored = tool_expand_stored(state, indexer, caller, args).await?;
+    let render_viz = args["render_viz"].as_bool().unwrap_or(false);
+    let viz_theme = args["viz_theme"].as_str().map(str::to_owned);
+    let viz_width = args["viz_width"].as_u64().map(|w| w as u32);
+    // Render viz after merging the live row fields into frontmatter so `getvariable(...)`
+    // sees row keys like `supplier_id` / `name` on linked pages (e.g. `supplier/SUP-04.md`).
+    let mut inner_args = args;
+    if let Some(obj) = inner_args.as_object_mut() {
+        obj.insert("render_viz".to_owned(), Value::Bool(false));
+    }
+    let stored = tool_expand_stored(state, indexer, caller, inner_args).await?;
     let has_stored = !stored["page"].is_null();
     let row = indexer
         .rows_get(src, id)
@@ -1465,13 +1506,30 @@ async fn expand_row(
         projection["writable_columns"] = json!(src.cfg.writable_columns);
         projection["writable_via"] = json!("write_back");
     }
-    Ok(compose_row_page(
+    let mut out = compose_row_page(
         stored,
         has_stored && src.cfg.linked,
         (&page_id, id, &src.skill),
         &fields,
         projection,
-    ))
+    );
+    if render_viz
+        && let Some(body) = out["body"].as_str()
+        && escurel_index::viz::has_viz_blocks(body)
+    {
+        let viz_opts = escurel_index::viz::VizRenderOptions {
+            width: viz_width
+                .unwrap_or(escurel_index::viz::DEFAULT_VIZ_WIDTH)
+                .clamp(240, 1600),
+            theme: escurel_index::viz::VizTheme::from_wire(viz_theme.as_deref()),
+        };
+        let fm = out["frontmatter"].clone();
+        let rendered = indexer.render_page_viz(body, &fm, &caller, &viz_opts).await;
+        if !rendered.is_empty() {
+            out["rendered_viz"] = json!(rendered);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1858,6 +1916,7 @@ pub(super) const MAX_QUERY_VARIANTS: usize = 8;
 /// when neither yields a non-empty string. Capped at
 /// [`MAX_QUERY_VARIANTS`].
 pub(super) fn effective_queries(a: &SearchArgs) -> Result<Vec<String>, JsonRpcError> {
+    let q = a.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut variants: Vec<String> = a
         .queries
         .clone()
@@ -1866,8 +1925,13 @@ pub(super) fn effective_queries(a: &SearchArgs) -> Result<Vec<String>, JsonRpcEr
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    if q.is_some() && !variants.is_empty() {
+        return Err(JsonRpcError::invalid_params(
+            "search: provide either `q` or `queries`, not both",
+        ));
+    }
     if variants.is_empty()
-        && let Some(q) = a.q.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(q) = q
     {
         variants.push(q.to_owned());
     }
@@ -1897,6 +1961,12 @@ pub(crate) async fn tool_search(
         ));
     }
     let a: SearchArgs = parse_args(args, "search")?;
+    if a.k > 1000 {
+        return Err(JsonRpcError::invalid_params(format!(
+            "search: `k` must be an integer from 0 to 1000; got {}",
+            a.k
+        )));
+    }
     let pt = match a.page_kind.as_deref() {
         // Searching WITHIN a skill means its instances: the skill's own page matches its name and
         // fields and used to come back as a hit (`any` still asks for both).
@@ -2077,6 +2147,7 @@ pub(crate) async fn tool_search(
     let mut result = json!({
         "hits": out,
         "granularity": granularity.as_str(),
+        "retrieval_mode": indexer.retrieval_mode().as_str(),
     });
     // Skills whose rows live in a REST/MCP source are not searched (the source is not ours to scan).
     // Say so: silent emptiness reads as "no such record".

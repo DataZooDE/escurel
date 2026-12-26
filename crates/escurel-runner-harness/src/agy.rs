@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use escurel_runner_core::{ALLOWED_TOOLS, TaskContext};
+use escurel_runner_core::{ALLOWED_TOOLS, TaskContext, TranscriptEntry, TranscriptKind};
 
 use crate::harness::{Harness, HarnessError, HarnessOutcome, HarnessStatus};
 
@@ -65,6 +65,8 @@ pub struct AgyHarness {
     /// which for `agy` means whatever `/model` last selected interactively,
     /// so a deployment should pin it.
     model: Option<String>,
+    /// Optional canonical thinking level passed as `--effort`.
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// The home directory holding `agy`'s credentials (`~/.gemini`). Every
     /// run links its own `HOME` over this one.
     real_home: Option<PathBuf>,
@@ -78,6 +80,7 @@ impl AgyHarness {
         Self {
             bin_path: bin_path.into(),
             model: None,
+            thinking: None,
             real_home: std::env::var_os("HOME").map(PathBuf::from),
             timeout: DEFAULT_TIMEOUT,
         }
@@ -86,6 +89,15 @@ impl AgyHarness {
     /// Set the `--model` passed to `agy`. An empty/absent value is ignored.
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model.filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Set the `--effort` passed to `agy` (`low` | `medium` | `high` | `max`).
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        self.thinking = thinking;
         self
     }
 
@@ -169,6 +181,10 @@ impl AgyHarness {
         if let Some(model) = &self.model {
             args.push("--model".to_owned());
             args.push(model.clone());
+        }
+        if let Some(thinking) = self.thinking {
+            args.push("--effort".to_owned());
+            args.push(thinking.as_str().to_owned());
         }
         // MUST be one token and last: `--print` is a Go string flag, so
         // `--print --output-format` would make `--output-format` the prompt.
@@ -259,6 +275,8 @@ impl Harness for AgyHarness {
             },
         )?;
 
+        let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -266,14 +284,63 @@ impl Harness for AgyHarness {
             envs: vec![("HOME", home.path().into())],
             // EOF, or `agy` waits for a second turn until the run times out.
             stdin: Some(Self::stdin_message(task).as_bytes()),
-            stdout_lines: None,
+            stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })
-        .await?;
+        .await;
+        lines.transcribe(task, transcript_entries);
+        stderr_lines.transcribe_stderr(task);
 
-        parse_outcome(&output.stdout)
+        parse_outcome(&output?.stdout)
+    }
+}
+
+/// One `agy --output-format stream-json` line as transcript entries:
+/// `step_update` text deltas become `"progress"` messages, and the terminal
+/// `result` frame becomes a `"result"` message on `SUCCESS` or an `error`
+/// otherwise.
+pub(crate) fn transcript_entries(line: &str) -> Vec<TranscriptEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    match v.get("event").and_then(serde_json::Value::as_str) {
+        Some("step_update") => {
+            let text = v["step_update"]["text_delta"]
+                .as_str()
+                .or_else(|| v["step_update"]["message"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match text {
+                Some(t) => vec![TranscriptEntry::new(TranscriptKind::Message, t).named("progress")],
+                None => Vec::new(),
+            }
+        }
+        Some("result") => {
+            let result = &v["result"];
+            let status = result["status"].as_str().unwrap_or("");
+            if status == "SUCCESS" {
+                let text = result["response"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("agy run: {status}"));
+                vec![TranscriptEntry::new(TranscriptKind::Message, text).named("result")]
+            } else {
+                let text = result["error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("agy run: {status}"));
+                vec![TranscriptEntry::new(TranscriptKind::Error, text)]
+            }
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -496,6 +563,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn thinking_passes_effort_flag_before_print_and_omits_when_unset() {
+        use escurel_types::runtime::ThinkingLevel;
+        assert!(
+            !AgyHarness::new("agy")
+                .build_args()
+                .iter()
+                .any(|a| a == "--effort")
+        );
+        for (level, want) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            let args = AgyHarness::new("agy")
+                .with_thinking(Some(level))
+                .build_args();
+            let idx = args
+                .iter()
+                .position(|a| a == "--effort")
+                .expect("--effort present");
+            assert_eq!(args[idx + 1], want);
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some("--print="),
+                "--print= must stay last"
+            );
+        }
+    }
+
     /// The run's `HOME` must carry this run's MCP config and the real home's
     /// credentials, and must NOT write into the real home.
     #[test]
@@ -596,5 +694,64 @@ mod tests {
 {"event":"result","result":{"status":"SUCCESS","response":"done","num_turns":1}}
 "#;
         assert!(parse_outcome(whole).expect("parse").ok);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_stream_records_progress_final_result_and_scrubbed_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "agy-secret-token-55555";
+        let bin = dir.path().join("agy-stub");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 echo 'agy diag: Bearer {token}' >&2\n\
+                 echo '{{\"event\":\"init\",\"init\":{{\"model\":\"m\"}}}}'\n\
+                 echo '{{\"event\":\"step_update\",\"step_update\":{{\"state\":\"ACTIVE\",\"text_delta\":\"inspecting page\"}}}}'\n\
+                 echo '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"folded via agy\",\"num_turns\":2}}}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        let mut t = TaskContext::for_test(
+            "INSTRUCT".to_owned(),
+            "INPUT".to_owned(),
+            "http://127.0.0.1:8080/mcp".to_owned(),
+            ALLOWED_TOOLS.iter().map(|s| (*s).to_owned()).collect(),
+            SecretString::from(token.to_owned()),
+        );
+        t.transcript = Some(sink.clone());
+
+        let outcome = AgyHarness::new(bin.to_string_lossy().into_owned())
+            .with_home(Some(dir.path().to_string_lossy().into_owned()))
+            .with_timeout(Duration::from_secs(10))
+            .run(&t)
+            .await
+            .expect("agy stub succeeds");
+        assert!(outcome.ok);
+        let records = sink.take();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == escurel_runner_core::TranscriptKind::Message
+                    && r.name.as_deref() == Some("result")
+                    && r.summary.contains("folded via agy")),
+            "agy result missing from transcript: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == escurel_runner_core::TranscriptKind::Error
+                    && r.name.as_deref() == Some("stderr")
+                    && r.summary.contains("agy diag: Bearer [redacted]")),
+            "agy stderr missing from transcript: {records:?}"
+        );
+        assert!(!serde_json::to_string(&records).unwrap().contains(token));
     }
 }

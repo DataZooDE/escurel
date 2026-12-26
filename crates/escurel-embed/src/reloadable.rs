@@ -113,6 +113,10 @@ impl Embedder for ReloadableEmbedder {
         self.inner.load().0.model_id()
     }
 
+    fn is_semantic(&self) -> bool {
+        self.inner.load().0.is_semantic()
+    }
+
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         // Pin the current inner for the duration of the call so a
         // concurrent `reload` cannot drop it mid-`embed`. Cloning the
@@ -150,6 +154,38 @@ mod tests {
     async fn loaded_constructor_reports_loaded() {
         let r = ReloadableEmbedder::loaded(Arc::new(ZeroEmbedder::new(256)));
         assert!(r.is_loaded());
+        assert!(!r.is_semantic());
         assert_eq!(r.dim(), 256);
+    }
+
+    #[tokio::test]
+    async fn is_semantic_delegates_across_reload() {
+        struct CustomNonSemantic;
+        #[async_trait]
+        impl Embedder for CustomNonSemantic {
+            fn dim(&self) -> usize {
+                768
+            }
+            fn model_id(&self) -> String {
+                "custom-non-semantic".to_owned()
+            }
+            fn is_semantic(&self) -> bool {
+                false
+            }
+            async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+                Ok(vec![vec![0.0_f32; 768]; texts.len()])
+            }
+        }
+
+        let r = ReloadableEmbedder::degraded(768);
+        assert!(!r.is_semantic());
+
+        r.reload(Arc::new(crate::HashEmbedder::new(768)));
+        assert!(r.is_semantic());
+
+        // Proves ReloadableEmbedder delegates `is_semantic()` rather than falling
+        // back to `self.model_id() != "zero"`.
+        r.reload(Arc::new(CustomNonSemantic));
+        assert!(!r.is_semantic());
     }
 }

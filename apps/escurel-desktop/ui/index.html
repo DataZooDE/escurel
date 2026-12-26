@@ -1,0 +1,1998 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Escurel Desktop</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="stylesheet" href="vendor/escurel-explorer.css" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- Missing CLI Full-Bleed Shell -->
+    <div id="shell-missing" class="centered-shell hidden">
+      <div class="onboarding-card">
+        <div class="brand-row">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+              <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
+              <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
+              <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
+              <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
+              <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
+              <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
+            </svg>
+          </div>
+          <span class="brand-name">Escurel</span>
+          <span class="solo-pill">Solo</span>
+        </div>
+        <h1 id="missing-cli-title" class="onboarding-title">Escurel CLI not found</h1>
+        <p id="missing-cli-detail" class="onboarding-desc"></p>
+        <div class="onboarding-actions">
+          <button id="missing-refresh-btn" type="button" class="btn btn-primary">
+            Check Again
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Onboarding Full-Bleed Shell -->
+    <div id="shell-onboarding" class="centered-shell hidden">
+      <div class="onboarding-card">
+        <div class="onboarding-header">
+          <div class="brand-row">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+                <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
+                <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
+                <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
+                <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
+                <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
+                <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
+              </svg>
+            </div>
+            <span class="brand-name">Escurel</span>
+            <span class="solo-pill">Solo</span>
+          </div>
+          <div class="stepper-dots" role="tablist" aria-label="Setup steps">
+            <span id="ob-dot-1" class="step-dot active" aria-label="Step 1"></span>
+            <span id="ob-dot-2" class="step-dot" aria-label="Step 2"></span>
+            <span id="ob-dot-3" class="step-dot" aria-label="Step 3"></span>
+          </div>
+        </div>
+
+        <div id="ob-toast-slot" class="toast-slot"></div>
+
+        <!-- Step 1: Folder -->
+        <div id="wizard-step-1" class="wizard-step">
+          <h1 class="onboarding-title">Choose your knowledge base folder</h1>
+          <p class="onboarding-desc">
+            Plain Markdown notes and files live here so you always own them. Indexes, cache, and
+            access tokens stay strictly inside OS app data.
+          </p>
+          <div id="wizard-folder-list" class="folder-option-list"></div>
+          <div class="wizard-picker-bar">
+            <button id="wizard-pick-folder-btn" type="button" class="btn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+              <span>Choose Folder…</span>
+            </button>
+            <span id="wizard-selected-path" class="path-inline">—</span>
+          </div>
+          <details class="disclosure disclosure-compact">
+            <summary>Or enter a path manually</summary>
+            <div class="disclosure-body">
+              <input
+                id="wizard-custom-folder"
+                type="text"
+                class="input"
+                placeholder="/path/to/Escurel/personal"
+                aria-label="Custom folder path"
+              />
+            </div>
+          </details>
+          <div class="onboarding-actions">
+            <span class="step-caption">Step 1 of 3</span>
+            <button id="wizard-next-1" type="button" class="btn btn-primary">Continue</button>
+          </div>
+        </div>
+
+        <!-- Step 2: Knowledge Base & Starter Pack -->
+        <div id="wizard-step-2" class="wizard-step hidden">
+          <h1 class="onboarding-title">Name your knowledge base</h1>
+          <p class="onboarding-desc">
+            Escurel creates your local knowledge base, seeds starter templates, and starts its private
+            loopback daemon.
+          </p>
+          <div class="field">
+            <label for="wizard-workspace-input">Knowledge base name</label>
+            <input
+              id="wizard-workspace-input"
+              type="text"
+              class="input"
+              value="personal"
+              spellcheck="false"
+            />
+          </div>
+          <div class="field">
+            <label>Starter pack</label>
+            <div id="wizard-pack-cards" class="choice-card-grid">
+              <button
+                type="button"
+                class="choice-card selected"
+                data-pack="personal-kb"
+                aria-pressed="true"
+              >
+                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-desc">Notes, projects, decisions, people, and documents</div>
+              </button>
+              <button
+                type="button"
+                class="choice-card"
+                data-pack="project-memory"
+                aria-pressed="false"
+              >
+                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-desc">Engineering specs, ADRs, and architecture notes</div>
+              </button>
+            </div>
+          </div>
+          <div class="summary-strip">
+            <div class="summary-cell">
+              <div class="summary-label">Knowledge Base</div>
+              <div id="wizard-summary-ws" class="summary-value">personal</div>
+            </div>
+            <div class="summary-cell">
+              <div class="summary-label">Starter pack</div>
+              <div id="wizard-summary-pack" class="summary-value">personal-kb</div>
+            </div>
+            <div class="summary-cell summary-cell-wide">
+              <div class="summary-label">Folder</div>
+              <div id="wizard-summary-path" class="summary-value">~/Escurel/personal</div>
+            </div>
+          </div>
+          <div class="onboarding-actions">
+            <button id="wizard-back-2" type="button" class="btn">Back</button>
+            <button id="wizard-init-btn" type="button" class="btn btn-primary">
+              Initialize &amp; Start
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 3: Connect Clients -->
+        <div id="wizard-step-3" class="wizard-step hidden">
+          <h1 class="onboarding-title">Connect your AI clients</h1>
+          <p class="onboarding-desc">
+            Wire local MCP access in one click. You can connect or reconnect additional clients
+            anytime from the sidebar.
+          </p>
+          <div id="wizard-connectors" class="client-mini-grid"></div>
+          <div class="inset-panel ob-prompts-panel">
+            <div class="inset-panel-label">Try asking Claude</div>
+            <div id="wizard-starter-prompts" class="prompt-list"></div>
+          </div>
+          <div class="onboarding-actions">
+            <span class="step-caption">Step 3 of 3</span>
+            <button id="wizard-finish-btn" type="button" class="btn btn-primary">
+              Open Dashboard
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Full-Bleed Desktop Shell -->
+    <div id="shell-app" class="app-shell hidden">
+      <!-- Left Source-List Sidebar -->
+      <aside class="sidebar" aria-label="Navigation">
+        <div class="sidebar-top" data-tauri-drag-region>
+          <div class="sidebar-top-row" data-tauri-drag-region>
+            <div class="brand-row" data-tauri-drag-region>
+              <div class="brand-mark" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+                  <rect x="2" y="2" width="13" height="13" rx="3" fill="#003a42" />
+                  <rect x="17" y="2" width="13" height="13" rx="3" fill="#0a5c63" />
+                  <rect x="2" y="17" width="13" height="13" rx="3" fill="#1b8a86" />
+                  <rect x="17" y="17" width="13" height="13" rx="3" fill="#003a42" />
+                  <path d="M12.5 8.5h7M8.5 12.5v7M23.5 12.5v7M12.5 23.5h7" stroke="#bfe9ee" stroke-width="1.6" stroke-linecap="round" />
+                  <circle cx="23.5" cy="23.5" r="3" fill="#8fe3d8" />
+                </svg>
+              </div>
+              <span class="brand-name">Escurel</span>
+              <span class="solo-pill">Solo</span>
+            </div>
+            <button
+              type="button"
+              id="sidebar-toggle-btn"
+              class="icon-btn icon-btn-xs"
+              title="Collapse sidebar (Ctrl/Cmd+\\)"
+              aria-label="Collapse sidebar"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-scroll">
+          <div id="sidebar-knowledge-bases-section" class="sidebar-section sidebar-kb-switcher">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Knowledge Bases</span>
+              <button
+                type="button"
+                id="sidebar-add-ws-btn"
+                class="icon-btn icon-btn-xs"
+                title="Add knowledge base"
+                aria-label="Add knowledge base"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+              </button>
+            </div>
+            <div id="sidebar-workspaces-list" class="ws-list"></div>
+          </div>
+
+          <div class="sidebar-section sidebar-pin-home">
+            <nav class="nav-list" aria-label="Home">
+              <button type="button" id="nav-overview" class="nav-item active" data-view="overview" title="Overview (Ctrl/Cmd+1)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                </svg>
+                <span class="nav-label">Overview</span>
+              </button>
+            </nav>
+          </div>
+
+          <div id="sidebar-workbench-section" class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Workbench</span>
+            </div>
+            <nav class="nav-list" aria-label="Workbench views">
+              <button type="button" id="nav-explore" class="nav-item" data-view="explore" title="Explore (Ctrl/Cmd+2)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+                  <path d="M8 7h8" />
+                  <path d="M8 11h6" />
+                </svg>
+                <span class="nav-label">Explore</span>
+                <span id="nav-explore-badge" class="nav-count-badge hidden" aria-label="Pending drafts">0</span>
+              </button>
+
+              <button type="button" id="nav-inbox" class="nav-item" data-view="inbox" title="Inbox &amp; Events (Ctrl/Cmd+3)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                  <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                </svg>
+                <span class="nav-label">Inbox &amp; Events</span>
+                <span id="nav-inbox-badge" class="nav-count-badge hidden" aria-label="Inbox items">0</span>
+              </button>
+
+              <button type="button" id="nav-runs" class="nav-item" data-view="runs" title="Runs &amp; Harnesses (Ctrl/Cmd+4)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                </svg>
+                <span class="nav-label">Runs &amp; Harnesses</span>
+                <span id="nav-runs-badge" class="nav-count-badge hidden" aria-label="Background runs">0</span>
+                <span id="nav-runs-dot" class="nav-runner-dot" title="Runner status"></span>
+              </button>
+
+              <button type="button" id="nav-chat" class="nav-item hidden" data-view="chat">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+                <span class="nav-label">Chat</span>
+              </button>
+
+              <button type="button" id="nav-inspector" class="nav-item hidden" data-view="inspector">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                </svg>
+                <span class="nav-label">Inspector</span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-label">Manage</span>
+            </div>
+            <nav class="nav-list" aria-label="Manage knowledge base">
+              <button type="button" id="nav-ingest" class="nav-item" data-view="ingest" title="Ingest (Ctrl/Cmd+5)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M5 19h14a2 2 0 0 0 2-2v-3" />
+                  <path d="M3 14v3a2 2 0 0 0 2 2" />
+                </svg>
+                <span class="nav-label">Ingest</span>
+              </button>
+
+              <button type="button" id="nav-clients" class="nav-item" data-view="clients" title="AI Clients (Ctrl/Cmd+6)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22v-5" />
+                  <path d="M9 8V2" />
+                  <path d="M15 8V2" />
+                  <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
+                </svg>
+                <span class="nav-label">AI Clients</span>
+                <span id="nav-clients-count" class="nav-pill">0/4</span>
+              </button>
+
+              <button type="button" id="nav-search" class="nav-item" data-view="search" title="Search &amp; Models (Ctrl/Cmd+7)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" />
+                </svg>
+                <span class="nav-label">Search &amp; Models</span>
+              </button>
+
+              <button type="button" id="nav-health" class="nav-item" data-view="health" title="Backups &amp; Health (Ctrl/Cmd+8)">
+                <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+                <span class="nav-label">Backups &amp; Health</span>
+                <span id="nav-health-dot" class="nav-alert-dot hidden" aria-label="Attention needed"></span>
+              </button>
+            </nav>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" id="nav-settings" class="nav-item" data-view="settings" title="Settings (Ctrl/Cmd+,)">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span class="nav-label">Settings</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Right Detail Pane -->
+      <main class="detail-pane">
+        <header class="topbar" data-tauri-drag-region>
+          <div class="topbar-left" data-tauri-drag-region>
+            <button
+              type="button"
+              id="topbar-sidebar-expand-btn"
+              class="icon-btn hidden"
+              title="Expand sidebar (Ctrl/Cmd+\\)"
+              aria-label="Expand sidebar"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="runtime-back-btn"
+              class="btn btn-sm btn-ghost hidden"
+              aria-label="Back"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+              <span>Back</span>
+            </button>
+            <div class="topbar-title-group" data-tauri-drag-region>
+              <h1 id="topbar-title" class="topbar-title">Overview</h1>
+              <p id="topbar-subtitle" class="topbar-subtitle">—</p>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <div id="topbar-activity" class="topbar-activity hidden" role="status" aria-live="polite">
+              <span class="inline-spinner" aria-hidden="true"></span>
+              <span id="topbar-activity-text">Working…</span>
+            </div>
+            <button
+              type="button"
+              id="topbar-run-pill"
+              class="pill pill-run-live pill-interactive hidden"
+              title="View background runs"
+              aria-live="polite"
+            >
+              <span id="topbar-run-pill-spinner" class="inline-spinner hidden" aria-hidden="true"></span>
+              <span id="topbar-run-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+              <span id="topbar-run-pill-text"></span>
+            </button>
+            <button
+              type="button"
+              id="status-badge"
+              class="pill pill-stopped pill-interactive"
+              title="Inspect running processes, databases, MCP tools, and logs"
+              aria-label="Inspect running processes, databases, MCP tools, and logs"
+            >
+              <span class="pill-dot"></span>
+              <span id="status-badge-text">Loading</span>
+            </button>
+            <button id="toggle-daemon-btn" type="button" class="btn btn-sm btn-primary">
+              Start
+            </button>
+            <button
+              id="refresh-btn"
+              type="button"
+              class="icon-btn"
+              title="Refresh (Cmd/Ctrl+R)"
+              aria-label="Refresh status"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </div>
+          <div
+            id="topbar-progress-bar"
+            class="topbar-progress hidden"
+            role="progressbar"
+            aria-label="Task in progress"
+            aria-hidden="true"
+          >
+            <div class="topbar-progress-indeterminate"></div>
+          </div>
+        </header>
+
+        <div id="view-body" class="view-body">
+          <!-- Interrupted Sync Migration Recovery Banner -->
+          <div id="sync-recovery-banner" class="recovery-banner hidden" role="alert">
+            <div class="recovery-banner-body">
+              <div id="sync-recovery-title" class="recovery-banner-title">Interrupted sync migration detected</div>
+              <div id="sync-recovery-detail" class="recovery-banner-detail"></div>
+            </div>
+            <div class="recovery-banner-actions">
+              <button id="sync-recover-resume-btn" type="button" class="btn btn-sm btn-primary">
+                Resume Migration
+              </button>
+              <button id="sync-recover-rollback-btn" type="button" class="btn btn-sm btn-danger">
+                Roll Back to Backup
+              </button>
+            </div>
+          </div>
+
+          <!-- View 1: Overview -->
+          <section id="view-overview" class="view-panel">
+            <div class="hero-card">
+              <div class="hero-top">
+                <div class="hero-identity">
+                  <div class="hero-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                    </svg>
+                  </div>
+                  <div class="hero-title-stack">
+                    <div class="hero-title-row">
+                      <h2 id="overview-ws-name" class="hero-title">personal</h2>
+                      <span id="overview-pack-pill" class="chip chip-muted hidden"></span>
+                      <button
+                        type="button"
+                        id="overview-sync-pill"
+                        class="pill pill-stopped pill-interactive"
+                        title="Configure sync for this knowledge base"
+                      >
+                        <span id="overview-sync-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+                        <span id="overview-sync-pill-spinner" class="inline-spinner hidden" aria-hidden="true"></span>
+                        <span id="overview-sync-pill-text">Local</span>
+                      </button>
+                    </div>
+                    <div id="overview-endpoint" class="hero-meta">Local daemon</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="path-bar">
+                <span id="overview-folder-path" class="path-bar-text">—</span>
+                <div class="path-bar-actions">
+                  <button id="overview-open-explore-btn" type="button" class="btn btn-sm btn-primary">
+                    Open in Explore
+                  </button>
+                  <button id="overview-copy-path-btn" type="button" class="btn btn-sm btn-ghost">
+                    Copy Path
+                  </button>
+                  <button id="overview-reveal-btn" type="button" class="btn btn-sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                      <path d="M15 3h6v6" />
+                      <path d="M10 14 21 3" />
+                    </svg>
+                    <span id="overview-reveal-label">Reveal in Finder</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="overview-sync-strip" class="sync-strip">
+                <div class="sync-strip-info">
+                  <span id="overview-sync-dot" class="status-dot dot-stopped" aria-hidden="true"></span>
+                  <span class="sync-strip-label">Sync</span>
+                  <span id="overview-sync-summary" class="sync-strip-detail">Local only — notes stay on this device</span>
+                </div>
+                <div class="sync-strip-actions">
+                  <button id="overview-sync-remediate-btn" type="button" class="btn btn-sm hidden"></button>
+                  <button id="overview-sync-now-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                    Sync Now
+                  </button>
+                  <button id="overview-sync-configure-btn" type="button" class="btn btn-sm">
+                    Configure Sync…
+                  </button>
+                </div>
+              </div>
+
+              <div class="metrics-strip">
+                <div class="metric-cell">
+                  <div id="metric-skills-label" class="metric-label">Skills</div>
+                  <div id="metric-skills" class="metric-value tabular">0</div>
+                </div>
+                <div class="metric-cell">
+                  <div id="metric-pages-label" class="metric-label">Records</div>
+                  <div id="metric-pages" class="metric-value tabular">0</div>
+                </div>
+                <div class="metric-cell">
+                  <div id="metric-drafts-label" class="metric-label">Pending Drafts</div>
+                  <div id="metric-drafts" class="metric-value tabular">0</div>
+                </div>
+                <div class="metric-cell">
+                  <div id="metric-search-label" class="metric-label">Search</div>
+                  <div id="metric-search" class="metric-value metric-value-sm">Offline keyword</div>
+                </div>
+              </div>
+
+              <div id="overview-runner-strip" class="runner-strip">
+                <div class="runner-strip-info">
+                  <span id="overview-runner-pill" class="pill pill-stopped">
+                    <span class="pill-dot"></span>
+                    <span id="overview-runner-pill-text">Runner Off</span>
+                  </span>
+                  <span id="overview-runner-detail" class="runner-strip-detail">
+                    Opt-in local harness runner (off by default)
+                  </span>
+                </div>
+                <div class="runner-strip-actions">
+                  <button id="overview-runner-configure-btn" type="button" class="btn btn-sm btn-ghost">
+                    Configure
+                  </button>
+                  <button id="overview-runner-toggle-btn" type="button" class="btn btn-sm">
+                    Start Runner
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="conflict-strip" class="conflict-card hidden">
+              <div class="conflict-card-header">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                  <path d="M12 9v4" />
+                  <path d="M12 17h.01" />
+                </svg>
+                <span id="conflict-summary">Sync conflicts detected</span>
+              </div>
+              <ul id="conflict-list" class="conflict-list"></ul>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="panel-card">
+                <div class="panel-card-header">
+                  <h3 class="panel-title">Quick Actions</h3>
+                </div>
+                <div class="action-rows">
+                  <button type="button" id="qa-ingest" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <path d="M14 2v6h6" />
+                        <path d="M12 18v-6" />
+                        <path d="m9 15 3-3 3 3" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Ingest Files…</span>
+                      <span class="action-row-desc">Index PDF, Office, or Markdown files</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-clients" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22v-5" />
+                        <path d="M9 8V2" />
+                        <path d="M15 8V2" />
+                        <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Connect AI Client</span>
+                      <span class="action-row-desc">Claude, Codex &amp; VS Code MCP setup</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-backup" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 8v13H3V8" />
+                        <path d="M1 3h22v5H1z" />
+                        <path d="M10 12h4" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Create Backup</span>
+                      <span class="action-row-desc">Export a portable knowledge base archive</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+
+                  <button type="button" id="qa-doctor" class="action-row">
+                    <span class="action-row-icon" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        <path d="m9 12 2 2 4-4" />
+                      </svg>
+                    </span>
+                    <span class="action-row-body">
+                      <span class="action-row-title">Run Health Check</span>
+                      <span class="action-row-desc">Verify config, tokens, and sync</span>
+                    </span>
+                    <svg class="action-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <details class="panel-card prompts-disclosure">
+                <summary>
+                  <span>Suggested Prompts</span>
+                  <span class="chip">Optional</span>
+                </summary>
+                <div id="overview-starter-prompts" class="prompt-list"></div>
+              </details>
+            </div>
+          </section>
+
+          <!-- View 2: Explore (Full-bleed shared <escurel-knowledge-explorer>) -->
+          <section id="view-explore" class="view-panel view-panel-fullbleed hidden">
+            <div id="explore-stopped-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <div class="explore-empty-icon" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+                    <path d="M8 7h8" />
+                    <path d="M8 11h6" />
+                  </svg>
+                </div>
+                <h2 class="explore-empty-title">Start Escurel to browse your knowledge base</h2>
+                <p id="explore-stopped-desc" class="explore-empty-desc">
+                  The local background daemon is stopped. Start it to browse skills, pages, links,
+                  and pending drafts for your active workspace.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="explore-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="explore-mount" class="explore-mount hidden"></div>
+          </section>
+
+          <!-- View: Inbox & Events (Full-bleed shared <escurel-inbox-panel>) -->
+          <section id="view-inbox" class="view-panel view-panel-fullbleed hidden">
+            <div id="inbox-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="inbox-unavailable-desc" class="explore-empty-desc">
+                  Inbox &amp; Events needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="inbox-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="inbox-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Runs & Harnesses (Full-bleed shared <escurel-runs-panel>) -->
+          <section id="view-runs" class="view-panel view-panel-fullbleed hidden">
+            <div id="runs-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="runs-unavailable-desc" class="explore-empty-desc">
+                  Runs &amp; Harnesses needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="runs-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="runs-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Chat (Full-bleed shared <escurel-chat-panel>) -->
+          <section id="view-chat" class="view-panel view-panel-fullbleed hidden">
+            <div id="chat-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="chat-unavailable-desc" class="explore-empty-desc">
+                  Chat needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="chat-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="chat-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View: Inspector (Full-bleed shared <escurel-inspector-shell>) -->
+          <section id="view-inspector" class="view-panel view-panel-fullbleed hidden">
+            <div id="inspector-unavailable-state" class="explore-empty-state hidden">
+              <div class="explore-empty-card">
+                <h2 class="explore-empty-title">Start Escurel or connect a gateway</h2>
+                <p id="inspector-unavailable-desc" class="explore-empty-desc">
+                  Inspector needs an active local daemon or remote Team/Org gateway.
+                </p>
+                <div class="explore-empty-actions">
+                  <button id="inspector-start-daemon-btn" type="button" class="btn btn-primary">
+                    Start Daemon
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="inspector-mount" class="workbench-mount hidden"></div>
+          </section>
+
+          <!-- View 3: Ingest -->
+          <section id="view-ingest" class="view-panel hidden">
+            <div id="ingest-dropzone" class="dropzone" tabindex="0">
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                </svg>
+              </div>
+              <h2 class="dropzone-title">Add documents to <span id="ingest-ws-title">your knowledge base</span></h2>
+              <p class="dropzone-sub">
+                Drop PDFs, Word/Excel files, or Markdown notes. Files become searchable Document
+                pages in Explore for <strong id="ingest-ws-target">personal</strong>.
+              </p>
+              <div class="dropzone-actions">
+                <button id="ingest-pick-files-btn" type="button" class="btn btn-primary">
+                  Choose Files…
+                </button>
+                <button id="ingest-pick-folder-btn" type="button" class="btn">
+                  Choose Folder…
+                </button>
+              </div>
+            </div>
+
+            <div id="ingest-status" class="inline-feedback hidden"></div>
+
+            <details class="disclosure">
+              <summary>Or paste a path manually</summary>
+              <div class="disclosure-body disclosure-row">
+                <input
+                  id="ingest-path-input"
+                  type="text"
+                  class="input"
+                  placeholder="/path/to/file.pdf or folder"
+                  aria-label="Manual path to ingest"
+                />
+                <button id="ingest-path-btn" type="button" class="btn">Ingest Path</button>
+              </div>
+            </details>
+
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <h3 class="panel-title">Recent Ingest Activity</h3>
+                <button id="ingest-clear-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                  Clear
+                </button>
+              </div>
+              <div id="ingest-activity-list" class="activity-list"></div>
+            </div>
+          </section>
+
+          <!-- View 3: AI Clients -->
+          <section id="view-clients" class="view-panel hidden">
+            <p class="view-lead">
+              Connect local MCP access in one click without editing JSON configuration files.
+            </p>
+            <div id="clients-grid" class="clients-grid"></div>
+          </section>
+
+          <!-- View 4: Search & Models -->
+          <section id="view-search" class="view-panel hidden">
+            <div class="mode-selector-grid" role="radiogroup" aria-label="Search mode">
+              <button
+                type="button"
+                id="mode-card-zero"
+                class="mode-card selected"
+                role="radio"
+                aria-checked="true"
+              >
+                <div class="mode-card-top">
+                  <span class="mode-card-title">Offline Keyword Search</span>
+                  <span class="chip">keyword only</span>
+                </div>
+                <p class="mode-card-desc">
+                  Fast local BM25 ranking inside DuckDB. Requires no API keys and keeps all text on
+                  this computer.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                id="mode-card-hybrid"
+                class="mode-card"
+                role="radio"
+                aria-checked="false"
+              >
+                <div class="mode-card-top">
+                  <span class="mode-card-title">Hybrid Semantic Search</span>
+                  <span class="chip chip-teal">vector + keyword</span>
+                </div>
+                <p class="mode-card-desc">
+                  Blends keyword matching with dense embeddings from Gemini, OpenAI, or OpenRouter
+                  for conceptual recall.
+                </p>
+              </button>
+            </div>
+
+            <div id="hybrid-config-panel" class="panel-card hidden">
+              <div class="panel-card-header">
+                <h3 class="panel-title">Embedding Provider</h3>
+                <span id="embedding-current-chip" class="chip">keyword only</span>
+              </div>
+
+              <div class="field">
+                <label>Provider</label>
+                <div class="segmented" role="radiogroup" aria-label="Embedding provider">
+                  <button type="button" class="seg-btn active" data-provider="gemini" role="radio" aria-checked="true">
+                    <span>Gemini</span>
+                    <span class="seg-env-dot hidden" data-env-dot="gemini" title="API key found in environment" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="seg-btn" data-provider="openai" role="radio" aria-checked="false">
+                    <span>OpenAI</span>
+                    <span class="seg-env-dot hidden" data-env-dot="openai" title="API key found in environment" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="seg-btn" data-provider="openrouter" role="radio" aria-checked="false">
+                    <span>OpenRouter</span>
+                    <span class="seg-env-dot hidden" data-env-dot="openrouter" title="API key found in environment" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="embedding-env-banner" class="env-proposal hidden">
+                <div class="env-proposal-body">
+                  <div class="env-proposal-head">
+                    <span id="embedding-env-title" class="env-proposal-title"></span>
+                    <span id="embedding-env-preview" class="chip chip-teal env-preview-chip"></span>
+                  </div>
+                  <div id="embedding-env-note" class="env-proposal-note"></div>
+                </div>
+                <button id="embedding-env-action-btn" type="button" class="btn btn-sm"></button>
+              </div>
+
+              <div class="field">
+                <label for="embedding-api-key-input">API Key</label>
+                <div class="secret-input-group">
+                  <input
+                    id="embedding-api-key-input"
+                    type="password"
+                    class="input"
+                    placeholder="Paste API key (stored privately in OS app data)"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button
+                    id="embedding-key-toggle-btn"
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    aria-label="Show API key"
+                    aria-pressed="false"
+                  >
+                    Show
+                  </button>
+                </div>
+                <p id="embedding-key-hint" class="field-hint">
+                  Saved strictly inside OS app data with owner-only permissions (<code>0600</code>).
+                  Keys are never written into <code>~/Escurel/</code>.
+                </p>
+              </div>
+
+              <details class="advanced-fields">
+                <summary>Advanced embedding options</summary>
+                <div class="field">
+                  <label>Or use an existing key file</label>
+                  <div class="picker-inline">
+                    <button id="embedding-pick-key-btn" type="button" class="btn btn-sm">
+                      Choose Key File…
+                    </button>
+                    <span id="embedding-key-file-path" class="path-inline">None selected</span>
+                    <button id="embedding-clear-key-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="embedding-model-input">Model override (optional)</label>
+                  <input
+                    id="embedding-model-input"
+                    type="text"
+                    class="input"
+                    placeholder="Default for provider"
+                    spellcheck="false"
+                  />
+                </div>
+              </details>
+            </div>
+
+            <div class="save-bar">
+              <div class="save-bar-left">
+                <span id="embedding-dirty-chip" class="chip chip-amber hidden">Unsaved changes</span>
+                <span id="embedding-status" class="inline-feedback-text"></span>
+              </div>
+              <button id="embedding-apply-btn" type="button" class="btn btn-primary">
+                Save &amp; Restart Daemon
+              </button>
+            </div>
+          </section>
+
+          <!-- View 5: Backups & Health -->
+          <section id="view-health" class="view-panel hidden">
+            <div id="health-sync-card" class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">Sync Health</h3>
+                  <span id="health-sync-pill" class="pill pill-stopped">
+                    <span id="health-sync-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+                    <span id="health-sync-pill-text">Local</span>
+                  </span>
+                </div>
+                <div class="header-btn-group">
+                  <button id="health-sync-now-btn" type="button" class="btn btn-sm hidden">
+                    Sync Now
+                  </button>
+                  <button id="health-sync-configure-btn" type="button" class="btn btn-sm">
+                    Configure Sync…
+                  </button>
+                </div>
+              </div>
+
+              <div id="health-sync-kv" class="sync-health-kv">
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Target</div>
+                  <div id="health-sync-target" class="sync-kv-value">Local only</div>
+                </div>
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Last Sync</div>
+                  <div id="health-sync-last" class="sync-kv-value">—</div>
+                </div>
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Synced Items</div>
+                  <div id="health-sync-count" class="sync-kv-value tabular">0</div>
+                </div>
+              </div>
+
+              <div id="health-sync-conflicts" class="sync-sublist hidden"></div>
+              <div id="health-sync-errors" class="sync-sublist hidden"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">System Health</h3>
+                  <span id="doctor-status-pill" class="pill pill-stopped">Not checked</span>
+                </div>
+                <button id="doctor-btn" type="button" class="btn btn-sm btn-primary">
+                  Run Health Check
+                </button>
+              </div>
+              <div id="doctor-checklist" class="check-list"></div>
+              <details id="doctor-details" class="disclosure hidden">
+                <summary>Technical details</summary>
+                <pre id="doctor-raw" class="code-panel"></pre>
+              </details>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">Backups &amp; Recovery</h3>
+                </div>
+                <div class="header-btn-group">
+                  <button id="restore-pick-btn" type="button" class="btn btn-sm">
+                    Restore from Backup…
+                  </button>
+                  <button id="backup-btn" type="button" class="btn btn-sm btn-primary">
+                    Create Backup
+                  </button>
+                </div>
+              </div>
+              <p class="panel-desc">
+                Archives capture canonical Markdown and blobs from your active knowledge base. Indexes
+                rebuild automatically on restore.
+              </p>
+
+              <div id="backup-result-row" class="result-strip hidden">
+                <div class="result-strip-body">
+                  <div class="result-strip-label">Latest backup archive</div>
+                  <div id="backup-archive-path" class="result-strip-path">—</div>
+                </div>
+                <button id="backup-reveal-btn" type="button" class="btn btn-sm">
+                  Reveal in Finder
+                </button>
+              </div>
+
+              <div id="restore-confirm-bar" class="confirm-bar hidden">
+                <div class="confirm-bar-body">
+                  <div class="confirm-bar-title">Restore backup into active knowledge base?</div>
+                  <div id="restore-archive-path" class="confirm-bar-path">—</div>
+                  <div class="confirm-bar-warn">
+                    Matching canonical Markdown and blob files in this knowledge base will be overwritten.
+                  </div>
+                </div>
+                <div class="confirm-bar-actions">
+                  <button id="restore-cancel-btn" type="button" class="btn btn-sm">Cancel</button>
+                  <button id="restore-confirm-btn" type="button" class="btn btn-sm btn-danger">
+                    Restore Backup
+                  </button>
+                </div>
+              </div>
+
+              <details id="backup-details" class="disclosure hidden">
+                <summary>Technical details</summary>
+                <pre id="backup-raw" class="code-panel"></pre>
+              </details>
+            </div>
+          </section>
+
+          <!-- View 6: Settings -->
+          <section id="view-settings" class="view-panel hidden">
+            <div class="pref-group">
+              <div class="pref-group-label">Startup</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Launch Escurel at login</div>
+                    <div class="pref-row-desc">
+                      Automatically start Escurel Desktop and your local daemon when you sign in.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="autostart-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Launch Escurel at login"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Diagnostics &amp; Version</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Runtime Details &amp; Paths</div>
+                    <div class="pref-row-desc">
+                      Inspect running processes, OS app data, databases, MCP tools, and live logs.
+                    </div>
+                  </div>
+                  <button id="settings-open-runtime-btn" type="button" class="btn btn-sm">
+                    Inspect Runtime ›
+                  </button>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Desktop Version</div>
+                    <div class="pref-row-desc">
+                      <span id="settings-version">—</span>
+                      <span id="update-status" class="update-status hidden"></span>
+                    </div>
+                  </div>
+                  <button id="check-update-btn" type="button" class="btn btn-sm">
+                    Check for updates
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Developer Tools</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Developer Inspector</div>
+                    <div class="pref-row-desc">
+                      Show the Inspector view in Solo mode (Markdown preview and MCP Tools catalog).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="dev-inspector-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Developer Inspector"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="settings-runner-card" class="pref-group">
+              <div class="pref-group-label">Local Runner (Opt-In)</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title-row">
+                      <span class="pref-row-title">Solo Harness Runner</span>
+                      <span id="runner-status-pill" class="pill pill-stopped">
+                        <span class="pill-dot"></span>
+                        <span id="runner-status-pill-text">Off</span>
+                      </span>
+                    </div>
+                    <div id="runner-status-desc" class="pref-row-desc">
+                      Runs local agent CLIs against captured events in this knowledge base. Stays off by default and binds strictly to loopback.
+                    </div>
+                  </div>
+                  <div class="header-btn-group">
+                    <button id="runner-switch-ws-btn" type="button" class="btn btn-sm btn-primary hidden">
+                      Switch Knowledge Base
+                    </button>
+                    <button id="runner-toggle-btn" type="button" class="btn btn-sm btn-primary">
+                      Start Local Runner
+                    </button>
+                  </div>
+                </div>
+
+                <div id="runner-health-warning" class="runner-warning-banner hidden" role="alert"></div>
+
+                <div class="runner-controls-body">
+                  <div class="field runner-field">
+                    <label>Harnesses</label>
+                    <div class="runner-table-card">
+                      <table id="runner-harnesses-table" class="runner-harness-table" aria-label="Local runner harnesses">
+                        <thead>
+                          <tr>
+                            <th scope="col" class="runner-col-allow">Allow</th>
+                            <th scope="col">Harness</th>
+                            <th scope="col">Status</th>
+                            <th scope="col" class="runner-col-default">Default</th>
+                          </tr>
+                        </thead>
+                        <tbody id="runner-harnesses-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div class="runner-defaults-grid">
+                    <div class="field runner-field">
+                      <label for="runner-default-model">Default model</label>
+                      <input
+                        id="runner-default-model"
+                        type="text"
+                        class="input"
+                        list="runner-model-presets"
+                        placeholder="Harness default"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <datalist id="runner-model-presets"></datalist>
+                      <p id="runner-model-error" class="field-error hidden" role="alert"></p>
+                    </div>
+
+                    <div class="field runner-field">
+                      <label id="runner-thinking-label">Default thinking</label>
+                      <div
+                        id="runner-default-thinking"
+                        class="segmented runner-thinking-segmented"
+                        role="radiogroup"
+                        aria-labelledby="runner-thinking-label"
+                      >
+                        <button type="button" class="seg-btn active" data-thinking="" role="radio" aria-checked="true">Default</button>
+                        <button type="button" class="seg-btn" data-thinking="low" role="radio" aria-checked="false">Low</button>
+                        <button type="button" class="seg-btn" data-thinking="medium" role="radio" aria-checked="false">Med</button>
+                        <button type="button" class="seg-btn" data-thinking="high" role="radio" aria-checked="false">High</button>
+                        <button type="button" class="seg-btn" data-thinking="max" role="radio" aria-checked="false">Max</button>
+                      </div>
+                      <p id="runner-thinking-hint" class="field-hint hidden"></p>
+                    </div>
+                  </div>
+
+                  <details id="runner-routing-disclosure" class="disclosure-card runner-routing-disclosure">
+                    <summary id="runner-routing-summary">Multi-runner routing · Auto-claim</summary>
+                    <div class="runner-routing-body">
+                      <div class="runner-routing-grid">
+                        <div class="field runner-field">
+                          <label for="runner-name-input">Runner name</label>
+                          <input
+                            id="runner-name-input"
+                            type="text"
+                            class="input"
+                            placeholder="This machine"
+                            autocomplete="off"
+                            spellcheck="false"
+                          />
+                          <p id="runner-name-error" class="field-error hidden" role="alert"></p>
+                        </div>
+
+                        <div class="field runner-field">
+                          <label for="runner-labels-input">Routing labels</label>
+                          <input
+                            id="runner-labels-input"
+                            type="text"
+                            class="input"
+                            placeholder="host:mac, tier:deep"
+                            autocomplete="off"
+                            spellcheck="false"
+                          />
+                          <p id="runner-labels-error" class="field-error hidden" role="alert"></p>
+                        </div>
+                      </div>
+
+                      <div class="runner-exclusive-row">
+                        <div class="runner-exclusive-text">
+                          <div class="runner-exclusive-title">Exclusive mode</div>
+                          <div class="runner-exclusive-desc">Only claim runs explicitly pinned to this runner.</div>
+                        </div>
+                        <button
+                          type="button"
+                          id="runner-exclusive-switch"
+                          class="switch"
+                          role="switch"
+                          aria-checked="false"
+                          aria-label="Exclusive mode"
+                        >
+                          <span class="switch-thumb"></span>
+                        </button>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div id="runner-profile-save-bar" class="runner-profile-save-bar hidden">
+                    <span id="runner-profile-dirty-text" class="runner-profile-dirty-text">Unsaved profile changes</span>
+                    <div class="runner-profile-save-actions">
+                      <button id="runner-profile-reset-btn" type="button" class="btn btn-sm btn-ghost">Reset</button>
+                      <button id="runner-profile-apply-btn" type="button" class="btn btn-sm btn-primary">Save Profile</button>
+                    </div>
+                  </div>
+
+                  <p class="field-hint runner-footnote">
+                    State, logs, and run ledgers stay inside OS app data with owner-only permissions.
+                  </p>
+                  <div id="runner-status-feedback" class="inline-feedback-text"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Remote Team / Org Gateway</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Active Target</div>
+                    <div id="remote-active-target-desc" class="pref-row-desc">
+                      Local Solo daemon
+                    </div>
+                  </div>
+                  <div class="header-btn-group">
+                    <span id="remote-active-target-pill" class="chip chip-teal">Local</span>
+                    <button id="remote-use-local-btn" type="button" class="btn btn-sm hidden">
+                      Use Local
+                    </button>
+                  </div>
+                </div>
+
+                <div id="remote-gateways-list" class="gw-list"></div>
+
+                <details class="disclosure-card">
+                  <summary>+ Add Remote Gateway</summary>
+                  <div class="gw-form">
+                    <div class="gw-form-grid">
+                      <div class="field">
+                        <label for="remote-gw-name">Profile name</label>
+                        <input
+                          id="remote-gw-name"
+                          type="text"
+                          class="input"
+                          placeholder="team-prod"
+                          spellcheck="false"
+                        />
+                      </div>
+                      <div class="field">
+                        <label for="remote-gw-workspace">Knowledge base (optional)</label>
+                        <input
+                          id="remote-gw-workspace"
+                          type="text"
+                          class="input"
+                          placeholder="ops"
+                          spellcheck="false"
+                        />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="remote-gw-url">Gateway URL</label>
+                      <input
+                        id="remote-gw-url"
+                        type="text"
+                        class="input"
+                        placeholder="https://escurel.team.internal"
+                        spellcheck="false"
+                      />
+                      <p class="field-hint">
+                        Requires <code>https://</code> (or loopback <code>http://</code> for local testing).
+                      </p>
+                    </div>
+                    <div class="field">
+                      <label>Bearer token file (optional)</label>
+                      <div class="picker-inline">
+                        <button id="remote-gw-pick-token-btn" type="button" class="btn btn-sm">
+                          Choose Token File…
+                        </button>
+                        <span id="remote-gw-token-label" class="path-inline">None selected</span>
+                        <button id="remote-gw-clear-token-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                          Clear
+                        </button>
+                      </div>
+                      <p class="field-hint">
+                        Read strictly inside Rust; tokens never enter the WebView.
+                      </p>
+                    </div>
+                    <div class="gw-form-actions">
+                      <span id="remote-gw-status" class="inline-feedback-text"></span>
+                      <button id="remote-gw-save-btn" type="button" class="btn btn-sm btn-primary">
+                        Save &amp; Connect
+                      </button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <div class="pref-group-label">Maintenance</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Preview Uninstall</div>
+                    <div class="pref-row-desc">
+                      Inspect which OS app data files would be removed. Your <code>~/Escurel/</code>
+                      Markdown folder is preserved.
+                    </div>
+                  </div>
+                  <button id="uninstall-preview-btn" type="button" class="btn btn-sm">
+                    Preview Uninstall
+                  </button>
+                </div>
+                <div id="uninstall-preview-panel" class="uninstall-preview hidden">
+                  <div class="uninstall-col">
+                    <div class="uninstall-col-title is-ok">Preserved (your data)</div>
+                    <ul id="uninstall-preserved-list" class="uninstall-list"></ul>
+                  </div>
+                  <div class="uninstall-col">
+                    <div class="uninstall-col-title is-warn">Removed (app data &amp; config)</div>
+                    <ul id="uninstall-removed-list" class="uninstall-list"></ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- View 7: Runtime Details & Plain Output Logs (Full-bleed) -->
+          <section id="view-runtime" class="view-panel view-panel-fullbleed runtime-view hidden" aria-label="Runtime Details">
+            <div class="runtime-tabs" role="tablist" aria-label="Runtime Inspector sections">
+              <button type="button" id="rt-tab-processes" class="runtime-tab active" role="tab" aria-selected="true" aria-controls="rt-panel-processes" data-rt-tab="processes">
+                <span>Processes &amp; Databases</span>
+              </button>
+              <button type="button" id="rt-tab-mcp" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-mcp" data-rt-tab="mcp">
+                <span>MCP Tools &amp; Apps</span>
+                <span id="rt-tab-mcp-count" class="runtime-tab-badge">0</span>
+              </button>
+              <button type="button" id="rt-tab-server-log" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-server-log" data-rt-tab="server-log">
+                <span>Server Log</span>
+              </button>
+              <button type="button" id="rt-tab-runner-log" class="runtime-tab" role="tab" aria-selected="false" aria-controls="rt-panel-runner-log" data-rt-tab="runner-log">
+                <span>Runner Log</span>
+              </button>
+            </div>
+
+            <div class="runtime-body">
+              <div id="rt-error-banner" class="conflict-card hidden">
+                <div class="conflict-card-header">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                    <path d="M12 9v4" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                  <span id="rt-error-text"></span>
+                </div>
+              </div>
+
+              <!-- Tab 1: Processes & Databases -->
+              <div id="rt-panel-processes" class="runtime-tab-panel" role="tabpanel" aria-labelledby="rt-tab-processes">
+                <div id="rt-processes-grid" class="runtime-process-grid"></div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">Databases &amp; Storage</h3>
+                      <span id="rt-db-count" class="chip">0 items</span>
+                    </div>
+                    <label class="rt-db-filter-label">
+                      <input type="checkbox" id="rt-db-show-all" />
+                      <span>Show all knowledge bases &amp; internal files</span>
+                    </label>
+                  </div>
+                  <div class="runtime-table-wrap">
+                    <table class="runtime-table">
+                      <thead>
+                        <tr>
+                          <th>Item</th>
+                          <th>Knowledge Base</th>
+                          <th>Path</th>
+                          <th class="runtime-col-num">Size</th>
+                          <th class="runtime-col-action">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody id="rt-databases-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: MCP Tools & Apps -->
+              <div id="rt-panel-mcp" class="runtime-tab-panel hidden" role="tabpanel" aria-labelledby="rt-tab-mcp">
+                <div id="rt-mcp-error" class="inline-feedback is-err hidden"></div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">Active MCP Endpoints</h3>
+                      <span id="rt-endpoints-count" class="chip">0</span>
+                    </div>
+                  </div>
+                  <div id="rt-endpoints-list" class="runtime-endpoint-list"></div>
+                </div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">MCP Apps (ui://)</h3>
+                      <span id="rt-apps-count" class="chip chip-teal">0 apps</span>
+                    </div>
+                  </div>
+                  <div id="rt-apps-pills" class="runtime-app-pills"></div>
+                </div>
+
+                <div class="panel-card runtime-card">
+                  <div class="panel-card-header runtime-tools-header">
+                    <div class="panel-title-group">
+                      <h3 class="panel-title">MCP Tools</h3>
+                      <span id="rt-tools-count" class="chip">0 tools</span>
+                    </div>
+                    <div class="runtime-tools-controls">
+                      <div class="segmented runtime-profile-segmented" role="group" aria-label="Tool profile filter">
+                        <button type="button" class="seg-btn active" data-rt-tool-profile="personal" aria-pressed="true">Personal (10)</button>
+                        <button type="button" class="seg-btn" data-rt-tool-profile="knowledge" aria-pressed="false">Knowledge (21)</button>
+                        <button type="button" class="seg-btn" data-rt-tool-profile="all" aria-pressed="false">All (0)</button>
+                      </div>
+                      <div class="runtime-search-wrap">
+                        <input
+                          id="rt-tools-search"
+                          type="search"
+                          class="input runtime-search-input"
+                          placeholder="Filter tools by name or description…"
+                          aria-label="Filter MCP tools"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div class="runtime-table-wrap">
+                    <table class="runtime-table">
+                      <thead>
+                        <tr>
+                          <th>Tool</th>
+                          <th>Scopes &amp; Flags</th>
+                          <th>Description</th>
+                        </tr>
+                      </thead>
+                      <tbody id="rt-tools-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Server Log -->
+              <div id="rt-panel-server-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-server-log">
+                <div class="runtime-log-header">
+                  <div class="runtime-log-toolbar">
+                    <div class="runtime-log-info">
+                      <span id="rt-server-log-path" class="runtime-log-path">—</span>
+                      <span id="rt-server-log-meta" class="chip">No data</span>
+                    </div>
+                    <div class="runtime-log-actions">
+                      <div class="segmented runtime-log-segmented" role="group" aria-label="Server log view mode">
+                        <button type="button" class="seg-btn active" data-rt-log-kind="server" data-rt-log-mode="formatted" aria-pressed="true">Formatted</button>
+                        <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-mode="raw" aria-pressed="false">Raw</button>
+                      </div>
+                      <button id="rt-server-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                      <button id="rt-server-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                        Auto-refresh
+                      </button>
+                      <button id="rt-server-log-copy" type="button" class="btn btn-sm">Copy</button>
+                      <button id="rt-server-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                    </div>
+                  </div>
+                  <div class="runtime-log-controls">
+                    <div class="segmented runtime-log-segmented" role="group" aria-label="Server log level filter">
+                      <button type="button" class="seg-btn active" data-rt-log-kind="server" data-rt-log-level="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-level="warn" aria-pressed="false">Warn+</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="server" data-rt-log-level="error" aria-pressed="false">Error</button>
+                    </div>
+                    <div class="runtime-log-search-wrap">
+                      <input
+                        id="rt-server-log-search"
+                        type="search"
+                        class="input runtime-log-search"
+                        placeholder="Filter by message, tool, request ID, error…"
+                        aria-label="Filter server log"
+                      />
+                    </div>
+                    <span id="rt-server-log-run-chip" class="runtime-log-run-chip hidden">
+                      <span id="rt-server-log-run-label"></span>
+                      <button id="rt-server-log-run-clear" type="button" class="runtime-log-run-clear" aria-label="Clear filter" title="Show full log">×</button>
+                    </span>
+                    <button id="rt-server-log-bottom" type="button" class="btn btn-sm btn-ghost runtime-log-bottom-btn" title="Scroll to bottom">
+                      Scroll to bottom
+                    </button>
+                  </div>
+                </div>
+                <div id="rt-server-log-empty" class="runtime-log-empty hidden">
+                  <div class="runtime-log-empty-title">No server log output yet</div>
+                  <div class="runtime-log-empty-desc">Start the local daemon to begin recording <code>server.log</code>.</div>
+                </div>
+                <div id="rt-server-log-viewport" class="runtime-log-viewport" role="log" aria-label="Server log entries"></div>
+                <pre id="rt-server-log-pre" class="runtime-log-pre hidden"></pre>
+              </div>
+
+              <!-- Tab 4: Runner Log -->
+              <div id="rt-panel-runner-log" class="runtime-tab-panel runtime-log-panel hidden" role="tabpanel" aria-labelledby="rt-tab-runner-log">
+                <div class="runtime-log-header">
+                  <div class="runtime-log-toolbar">
+                    <div class="runtime-log-info">
+                      <span id="rt-runner-log-path" class="runtime-log-path">—</span>
+                      <span id="rt-runner-log-meta" class="chip">No data</span>
+                    </div>
+                    <div class="runtime-log-actions">
+                      <div class="segmented runtime-log-segmented" role="group" aria-label="Runner log view mode">
+                        <button type="button" class="seg-btn active" data-rt-log-kind="runner" data-rt-log-mode="formatted" aria-pressed="true">Formatted</button>
+                        <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-mode="raw" aria-pressed="false">Raw</button>
+                      </div>
+                      <button id="rt-runner-log-refresh" type="button" class="btn btn-sm">Refresh</button>
+                      <button id="rt-runner-log-auto" type="button" class="btn btn-sm" aria-pressed="false">
+                        Auto-refresh
+                      </button>
+                      <button id="rt-runner-log-copy" type="button" class="btn btn-sm">Copy</button>
+                      <button id="rt-runner-log-reveal" type="button" class="btn btn-sm">Reveal File</button>
+                    </div>
+                  </div>
+                  <div class="runtime-log-controls">
+                    <div class="segmented runtime-log-segmented" role="group" aria-label="Runner log level filter">
+                      <button type="button" class="seg-btn active" data-rt-log-kind="runner" data-rt-log-level="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-level="warn" aria-pressed="false">Warn+</button>
+                      <button type="button" class="seg-btn" data-rt-log-kind="runner" data-rt-log-level="error" aria-pressed="false">Error</button>
+                    </div>
+                    <div class="runtime-log-search-wrap">
+                      <input
+                        id="rt-runner-log-search"
+                        type="search"
+                        class="input runtime-log-search"
+                        placeholder="Filter by run ID, skill, message, error…"
+                        aria-label="Filter runner log"
+                      />
+                    </div>
+                    <span id="rt-runner-log-run-chip" class="runtime-log-run-chip hidden">
+                      <span id="rt-runner-log-run-label"></span>
+                      <button id="rt-runner-log-run-clear" type="button" class="runtime-log-run-clear" aria-label="Clear run filter" title="Show full log">×</button>
+                    </span>
+                    <button id="rt-runner-log-bottom" type="button" class="btn btn-sm btn-ghost runtime-log-bottom-btn" title="Scroll to bottom">
+                      Scroll to bottom
+                    </button>
+                  </div>
+                </div>
+                <div id="rt-runner-log-empty" class="runtime-log-empty hidden">
+                  <div class="runtime-log-empty-title">No runner log output yet</div>
+                  <div class="runtime-log-empty-desc">The optional Solo harness runner is off or has not written <code>runner.log</code> yet.</div>
+                </div>
+                <div id="rt-runner-log-viewport" class="runtime-log-viewport" role="log" aria-label="Runner log entries"></div>
+                <pre id="rt-runner-log-pre" class="runtime-log-pre hidden"></pre>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+      <div id="toast-slot" class="toast-stack" aria-live="polite" aria-label="Notifications"></div>
+    </div>
+
+    <!-- Add Knowledge Base Modal Sheet -->
+    <div id="modal-add-ws" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-add-ws-title">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="modal-add-ws-title" class="modal-title">Add Knowledge Base</h2>
+          <button id="add-ws-close-btn" type="button" class="icon-btn icon-btn-xs" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="add-ws-name">Knowledge base name</label>
+            <input id="add-ws-name" type="text" class="input" placeholder="work" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label>Starter pack</label>
+            <div id="add-ws-pack-cards" class="choice-card-grid">
+              <button type="button" class="choice-card selected" data-pack="personal-kb" aria-pressed="true">
+                <div class="choice-card-title">personal-kb</div>
+                <div class="choice-card-desc">Notes, decisions, docs</div>
+              </button>
+              <button type="button" class="choice-card" data-pack="project-memory" aria-pressed="false">
+                <div class="choice-card-title">project-memory</div>
+                <div class="choice-card-desc">Specs &amp; ADRs</div>
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="add-ws-folder-select">Folder location</label>
+            <div class="select-wrap">
+              <select id="add-ws-folder-select" class="select select-full"></select>
+              <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </div>
+          </div>
+          <div class="picker-inline">
+            <button id="add-ws-pick-folder-btn" type="button" class="btn btn-sm">
+              Choose Folder…
+            </button>
+            <span id="add-ws-picked-path" class="path-inline">Using location above</span>
+          </div>
+          <details class="disclosure disclosure-compact">
+            <summary>Or enter a path manually</summary>
+            <div class="disclosure-body">
+              <input
+                id="add-ws-custom-dir"
+                type="text"
+                class="input"
+                placeholder="Leave blank to use selected folder"
+              />
+            </div>
+          </details>
+          <label class="sync-inline-check add-ws-sync-check">
+            <input id="add-ws-configure-sync-checkbox" type="checkbox" />
+            <span>Configure cloud sync (OneDrive or Google Drive) after creating</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="add-ws-cancel-btn" type="button" class="btn">Cancel</button>
+          <button id="add-ws-submit-btn" type="button" class="btn btn-primary">
+            Create Knowledge Base
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Per-KB Configure Sync Modal Sheet -->
+    <div
+      id="modal-sync-config"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modal-sync-config-title"
+    >
+      <div class="modal-sheet modal-sheet-sync">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <h2 id="modal-sync-config-title" class="modal-title">Configure Sync</h2>
+            <span id="sync-config-ws-chip" class="chip chip-muted">personal</span>
+          </div>
+          <button id="sync-config-close-btn" type="button" class="icon-btn icon-btn-xs" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Stage 1: Backend & Options -->
+        <div id="sync-stage-config">
+          <div class="modal-body sync-modal-body">
+            <div class="field">
+              <label>Sync backend</label>
+              <div id="sync-backend-picker" class="sync-backend-grid" role="radiogroup" aria-label="Sync backend">
+                <button type="button" class="sync-backend-btn selected" data-sync-kind="local" role="radio" aria-checked="true">
+                  <span class="sync-backend-title">Local only</span>
+                  <span class="sync-backend-sub">This device</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="local_folder" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">Synced Folder</span>
+                  <span class="sync-backend-sub">iCloud, Dropbox…</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="onedrive" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">OneDrive</span>
+                  <span class="sync-backend-sub">Microsoft account</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="gdrive" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">Google Drive</span>
+                  <span class="sync-backend-sub">Google account</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Local Only Disclosure -->
+            <div id="sync-panel-local" class="sync-disclosure-panel">
+              <p class="sync-panel-note">
+                Notes and attachments stay strictly on this device. Switching to Local only keeps any existing remote cloud files untouched.
+              </p>
+            </div>
+
+            <!-- Synced Folder Disclosure -->
+            <div id="sync-panel-local-folder" class="sync-disclosure-panel hidden">
+              <div class="field">
+                <label for="sync-folder-select">Detected cloud folders</label>
+                <div class="select-wrap">
+                  <select id="sync-folder-select" class="select select-full"></select>
+                  <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="field">
+                <label for="sync-folder-path-input">Folder path</label>
+                <div class="picker-inline">
+                  <input
+                    id="sync-folder-path-input"
+                    type="text"
+                    class="input"
+                    placeholder="/Users/you/Escurel/personal"
+                    spellcheck="false"
+                  />
+                  <button id="sync-choose-folder-btn" type="button" class="btn btn-sm">
+                    Choose Folder…
+                  </button>
+                </div>
+                <p class="field-hint">
+                  Markdown files sync through this folder; indexes and tokens stay inside OS app data.
+                </p>
+              </div>
+              <label id="sync-source-move-row" class="sync-inline-check">
+                <input id="sync-source-move-toggle" type="checkbox" />
+                <span>Move local files instead of copying <span class="sync-check-muted">(off by default; safe copy)</span></span>
+              </label>
+            </div>
+
+            <!-- OneDrive / Google Drive Disclosure -->
+            <div id="sync-panel-cloud" class="sync-disclosure-panel hidden">
+              <div class="sync-two-col">
+                <div class="field">
+                  <label for="sync-remote-folder-input">Remote folder</label>
+                  <input
+                    id="sync-remote-folder-input"
+                    type="text"
+                    class="input"
+                    placeholder="Escurel/personal"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="sync-device-name-input">Device name</label>
+                  <input
+                    id="sync-device-name-input"
+                    type="text"
+                    class="input"
+                    placeholder="This device"
+                    spellcheck="false"
+                  />
+                </div>
+              </div>
+              <div class="sync-two-col">
+                <div class="field">
+                  <label for="sync-client-id-input">Client ID</label>
+                  <input
+                    id="sync-client-id-input"
+                    type="text"
+                    class="input"
+                    placeholder="OAuth Client ID (or env default)"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="sync-interval-select">Sync interval</label>
+                  <div class="select-wrap">
+                    <select id="sync-interval-select" class="select select-full">
+                      <option value="15">Every 15 seconds</option>
+                      <option value="30" selected>Every 30 seconds (default)</option>
+                      <option value="60">Every minute</option>
+                      <option value="300">Every 5 minutes</option>
+                    </select>
+                    <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <div id="sync-client-secret-wrap" class="field hidden">
+                <label for="sync-client-secret-input">Client Secret</label>
+                <div class="secret-input-group">
+                  <input
+                    id="sync-client-secret-input"
+                    type="password"
+                    class="input"
+                    autocomplete="off"
+                    placeholder="Google OAuth Client Secret"
+                    spellcheck="false"
+                  />
+                  <button id="sync-client-secret-toggle" type="button" class="btn btn-sm btn-ghost">Show</button>
+                </div>
+                <p class="field-hint">
+                  Stored privately in OS app data (<code>0600</code>) — never in <code>config.toml</code> or your knowledge base.
+                </p>
+              </div>
+
+              <details id="sync-oauth-hint" class="disclosure disclosure-compact">
+                <summary id="sync-oauth-hint-summary">How to create a Client ID</summary>
+                <ol id="sync-oauth-hint-steps" class="sync-hint-list"></ol>
+              </details>
+
+              <div id="sync-auth-card" class="sync-auth-card">
+                <div class="sync-auth-row">
+                  <div class="sync-auth-meta">
+                    <span id="sync-auth-dot" class="status-dot dot-stopped" aria-hidden="true"></span>
+                    <span id="sync-auth-status-text" class="sync-auth-status-text">Not signed in</span>
+                  </div>
+                  <button id="sync-oauth-start-btn" type="button" class="btn btn-sm btn-primary">
+                    Sign in with Microsoft
+                  </button>
+                </div>
+
+                <div id="sync-device-code-box" class="sync-device-box hidden">
+                  <div class="sync-device-code-row">
+                    <span class="sync-device-label">Enter code</span>
+                    <span id="sync-device-code-value" class="sync-device-code tabular"></span>
+                    <button id="sync-device-copy-btn" type="button" class="btn btn-sm">Copy Code</button>
+                  </div>
+                  <div id="sync-device-uri-text" class="sync-device-uri"></div>
+                  <div class="sync-device-actions">
+                    <button id="sync-device-open-btn" type="button" class="btn btn-sm btn-primary">
+                      Open Verification Page
+                    </button>
+                    <span class="sync-device-polling">
+                      <span class="inline-spinner" aria-hidden="true"></span>
+                      <span>Waiting for browser sign-in…</span>
+                    </span>
+                    <button id="sync-device-cancel-btn" type="button" class="btn btn-sm btn-ghost">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                <div id="sync-auth-error" class="field-error hidden" role="alert"></div>
+              </div>
+            </div>
+
+            <details id="sync-conflict-policy-disclosure" class="disclosure disclosure-compact sync-conflict-disclosure">
+              <summary id="sync-conflict-policy-summary">Conflict handling · Keep both (Recommended)</summary>
+              <div class="disclosure-body">
+                <div class="segmented" id="sync-conflict-policy-group" role="radiogroup" aria-label="Conflict handling">
+                  <button type="button" class="seg-btn active" data-conflict-policy="keep-both" role="radio" aria-checked="true">Keep both</button>
+                  <button type="button" class="seg-btn" data-conflict-policy="prefer-local" role="radio" aria-checked="false">Prefer local</button>
+                  <button type="button" class="seg-btn" data-conflict-policy="prefer-remote" role="radio" aria-checked="false">Prefer remote</button>
+                </div>
+              </div>
+            </details>
+
+            <div id="sync-config-error" class="inline-feedback is-err hidden" role="alert"></div>
+          </div>
+
+          <div class="modal-footer modal-footer-split">
+            <span id="sync-config-current-label" class="sync-footer-note">Current: Local only</span>
+            <div class="header-btn-group">
+              <button id="sync-config-cancel-btn" type="button" class="btn">Cancel</button>
+              <button id="sync-review-btn" type="button" class="btn btn-primary">
+                Review Migration…
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 2: Mandatory Preflight Review -->
+        <div id="sync-stage-review" class="hidden">
+          <div class="modal-body sync-modal-body">
+            <p class="sync-panel-note">
+              Review the migration plan before pausing services and copying files.
+            </p>
+            <div id="sync-review-summary" class="sync-review-list"></div>
+            <div id="sync-review-warnings" class="sync-review-warnings hidden"></div>
+          </div>
+          <div class="modal-footer modal-footer-split">
+            <button id="sync-review-back-btn" type="button" class="btn">Back</button>
+            <div class="header-btn-group">
+              <button id="sync-review-cancel-btn" type="button" class="btn">Cancel</button>
+              <button id="sync-migrate-confirm-btn" type="button" class="btn btn-primary">
+                Migrate &amp; Restart
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Blocking Migration Overlay -->
+    <div
+      id="modal-sync-migration"
+      class="modal-backdrop modal-backdrop-blocking hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="sync-migration-title"
+    >
+      <div class="modal-sheet modal-sheet-migration">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span id="sync-migration-spinner" class="inline-spinner" aria-hidden="true"></span>
+            <h2 id="sync-migration-title" class="modal-title">Migrating Knowledge Base</h2>
+            <span id="sync-migration-ws-chip" class="chip chip-muted">personal</span>
+          </div>
+        </div>
+        <div class="modal-body">
+          <p id="sync-migration-subtitle" class="sync-panel-note">
+            Services are paused while files are copied and verified safely.
+          </p>
+          <ol id="sync-migration-steps" class="sync-step-list"></ol>
+          <div id="sync-migration-error" class="inline-feedback is-err hidden" role="alert"></div>
+        </div>
+        <div id="sync-migration-footer" class="modal-footer hidden">
+          <button id="sync-migration-close-btn" type="button" class="btn btn-primary">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="vendor/escurel-explorer.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

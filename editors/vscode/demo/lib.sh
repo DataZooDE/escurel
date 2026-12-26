@@ -27,7 +27,7 @@ libduckdb_dir() {
   local d want
   want="$(python3 "$HERE/s2d/pinned_duckdb.py" "$REPO/Cargo.lock" 2>/dev/null || true)"
   if [ -n "$want" ]; then
-    for d in "$(dirname "$GATEWAY_BIN")"/../duckdb-download/*/"$want"/; do
+    for d in "$(dirname "$GATEWAY_BIN")"/../duckdb-download/*/"v$want"/ "$(dirname "$GATEWAY_BIN")"/../duckdb-download/*/"$want"/; do
       [ -f "${d}libduckdb.so" ] && { echo "${d%/}"; return; }
     done
     return 0

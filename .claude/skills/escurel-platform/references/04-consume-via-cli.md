@@ -12,10 +12,14 @@ export ESCUREL_SERVER="http://127.0.0.1:8080"   # HTTP MCP endpoint; this is the
 export ESCUREL_TOKEN="<bearer>"                 # omit only if the server runs unauthenticated
 ```
 
-Both also have flags: `--server <url>` and `--token <jwt>`. The token is
-hidden from `--help` env dumps. With no token the CLI sends RPCs without
-an `authorization` header and lets the server enforce its own policy
-(dev/on-host mode). Auth details: `references/08`.
+Both also have flags: `--server <url>` and `--token <jwt>`. In local
+multi-workspace mode (`ESCUREL_MODE=local`), pass `--workspace <name>`
+(`ESCUREL_WORKSPACE`) and optionally `--config <path>` (`ESCUREL_CONFIG`);
+the CLI resolves the active daemon URL from `server.lock`, appends
+`/w/<name>`, and loads the `0600` local bearer token automatically when
+`--token` is unset. With no token against an unauthenticated dev gateway,
+the CLI sends RPCs without an `authorization` header and lets the server
+enforce its own policy. Auth details: `references/08`.
 
 `--format json` (default) emits the stable JSON contract on stdout;
 `--format table` renders a human table. It's global — put it anywhere.
@@ -36,6 +40,16 @@ Commands are grouped **gh/aws-style by resource noun** (`escurel <noun>
 escurel search "acme churn" --k 5 --page-kind instance --skill customer
 escurel resolve '[[customer::acme-corp]]'
 escurel whoami                      # {subject, tenant, is_admin}
+
+# local lifecycle, stdio MCP bridge, client wiring, sync & backups
+escurel init --pack personal-kb [--provider gemini] [--sync-dir ~/OneDrive/Escurel]
+escurel workspace list | add <name> | use <name> | remove <name>
+escurel up | down | status | doctor
+escurel backup --keep 7 | restore <archive.tar.gz>
+escurel mirror login onedrive|gdrive --folder "Escurel/KB" --client-id <id>
+escurel mcp --profile personal --autostart           # JSON-RPC 2.0 stdio bridge (local or remote via ESCUREL_SERVER)
+escurel connect claude-code | claude-desktop | vscode [--dry-run]
+escurel ingest ./notes/ ./report.pdf --recursive [--fail-on-error]
 
 # skills + instances
 escurel skill list
@@ -71,6 +85,26 @@ escurel workflow stop   <run>               # mark the board `run_status: stoppe
 
 # interactive
 escurel ui                                  # k9s-style terminal browser
+
+# local multi-workspace lifecycle (`ESCUREL_MODE=local`)
+escurel init --workspace personal --provider zero --pack project-memory [--sync-dir <path>]
+escurel workspace list
+escurel workspace add acme-team --pack project-memory [--sync-dir <path>]
+escurel workspace use acme-team
+escurel workspace remove acme-team [--purge]
+escurel up [--foreground] [--confirm-reembed]
+escurel status
+escurel doctor
+escurel down [--force]
+escurel backup [--workspace personal] [--out <dir>] [--keep 7]
+escurel restore <archive> [--workspace personal] [--force]
+escurel mirror login <onedrive|gdrive> [--workspace personal] [--folder <path>] [--client-id <id>] [--dry-run]
+
+# stdio MCP bridge & one-command client integration (`ESCUREL_MODE=local`)
+escurel mcp [--workspace personal] [--profile personal] [--autostart]   # JSON-RPC 2.0 MCP over stdin/stdout (auto-starts local server)
+escurel connect claude-code [--workspace personal] [--scope user|project] [--profile personal] [--dry-run]
+escurel connect claude-desktop [--workspace personal] [--profile personal] [--config-path <path>]
+escurel connect vscode [--code-bin code] [--vsix <path>] [--settings-path <path>]   # installs embedded/local .vsix + configures settings.json
 
 # query pages
 escurel query instance '[[query::pipeline-by-stage]]' --params '{"from":"2026-01-01"}'
@@ -246,9 +280,11 @@ cargo build -p escurel-cli            # produces target/debug/escurel
 cargo run  -p escurel-cli -- skill list
 ```
 
-The CLI needs a **running gateway** to talk to (it does not start one) —
-see `references/09` for how to get one locally. It also ships `escurel ui`,
-an interactive k9s-style terminal browser over the same agent surface.
+Most RPC commands expect a **running gateway** (`escurel up`, or see
+`references/09` for how to start `escurel-server` directly); `escurel mcp`
+auto-starts `escurel-server --local` on demand when `--autostart` is enabled
+(the default). The CLI also ships `escurel ui`, an interactive k9s-style
+terminal browser over the same agent surface.
 
 ## When to prefer the CLI
 

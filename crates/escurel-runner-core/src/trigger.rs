@@ -291,9 +291,33 @@ impl Trigger {
                     || captured_via(&event.provenance) == Some(subj)
             }
         };
-        let lineage = lineage_from_provenance(&event.provenance, &event.event_id)
-            .filter(|_| trust_lineage)
-            .unwrap_or_else(|| Lineage::root(event.event_id.clone()));
+        let trust_plan_approval =
+            event.provenance["manual"]["approved_plan_lineage_verified"].as_bool() == Some(true)
+                && event.provenance["manual"]["approved_plan_root_event_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|r| {
+                        r == event.provenance["runner"]["root_event_id"]
+                            .as_str()
+                            .unwrap_or("")
+                    });
+        let lineage = if trust_lineage {
+            lineage_from_provenance(&event.provenance, &event.event_id)
+                .unwrap_or_else(|| Lineage::root(event.event_id.clone()))
+        } else if trust_plan_approval {
+            lineage_from_provenance(&event.provenance, &event.event_id)
+                .map(|mut l| {
+                    // A human approval starts a fresh depth-0 execution attached to the
+                    // plan's thread, never tripping cascade depth caps or same-page cycles.
+                    l.depth = 0;
+                    l.lineage_path = vec![event.event_id.clone()];
+                    l.instance_path = Vec::new();
+                    l
+                })
+                .unwrap_or_else(|| Lineage::root(event.event_id.clone()))
+        } else {
+            Lineage::root(event.event_id.clone())
+        };
         let workflow = WorkflowProvenance::from_provenance(&event.provenance);
         let chat = ChatContext::from_provenance(&event.provenance);
         Self {
@@ -620,6 +644,56 @@ mod tests {
     }
 
     #[test]
+    fn a_gateway_verified_plan_approval_keeps_root_and_parent_run_with_depth_zero() {
+        let mut event = sample_event();
+        event.provenance = serde_json::json!({
+            "captured_by": "alice",
+            "manual": {
+                "mode": "run",
+                "approved_plan_run_id": "PLAN_RUN_1",
+                "approved_plan_root_event_id": "PLAN_ROOT",
+                "approved_plan_lineage_verified": true
+            },
+            "runner": {
+                "root_event_id": "PLAN_ROOT",
+                "parent_run_id": "PLAN_RUN_1",
+                "depth": 4,
+                "lineage_path": ["PLAN_ROOT", "h1"],
+                "instance_path": ["markdown/instances/note/a.md"],
+                "trace_id": "0123456789abcdef0123456789abcdef"
+            }
+        });
+        let gated = Trigger::from_event_gated(&event, "acme", "escurel-runner");
+        assert_eq!(gated.lineage.root_event_id, "PLAN_ROOT");
+        assert_eq!(gated.lineage.parent_run_id.as_deref(), Some("PLAN_RUN_1"));
+        assert_eq!(
+            gated.lineage.trace_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(gated.lineage.depth, 0, "approval must not inherit depth");
+        assert!(
+            gated.lineage.instance_path.is_empty(),
+            "approval must not trip same-page cycle check"
+        );
+        assert_eq!(gated.lineage.lineage_path, vec![event.event_id.clone()]);
+
+        // Unverified forged claim is still gated to a fresh root.
+        let mut forged = event.clone();
+        forged.provenance["manual"]["approved_plan_lineage_verified"] = serde_json::json!(false);
+        let gated_forged = Trigger::from_event_gated(&forged, "acme", "escurel-runner");
+        assert_eq!(gated_forged.lineage.root_event_id, forged.event_id);
+        assert!(gated_forged.lineage.parent_run_id.is_none());
+
+        // Mismatched root is also rejected.
+        let mut mismatch = event;
+        mismatch.provenance["manual"]["approved_plan_root_event_id"] =
+            serde_json::json!("OTHER_ROOT");
+        let gated_mismatch = Trigger::from_event_gated(&mismatch, "acme", "escurel-runner");
+        assert_eq!(gated_mismatch.lineage.root_event_id, mismatch.event_id);
+        assert!(gated_mismatch.lineage.parent_run_id.is_none());
+    }
+
+    #[test]
     fn a_gateway_stamped_capture_is_admitted_on_a_fresh_target_and_a_cycle_on_a_revisited_one() {
         // #882: the gateway writes a per-run capture's block from the run's `run-started` (depth = the run's + 1,
         // instance_path = the run's + the run's target). Admission then sees the run's real depth and history.
@@ -812,6 +886,28 @@ mod tests {
         assert_eq!(trigger.lineage.depth, 0);
         assert_eq!(trigger.lineage.root_event_id, "01ABCDEF");
     }
+
+    #[test]
+    fn manual_start_parses_and_serializes_model_and_thinking() {
+        use escurel_types::runtime::ThinkingLevel;
+        let prov = serde_json::json!({
+            "manual": {
+                "mode": "plan",
+                "harness": "claude",
+                "model": "opus",
+                "thinking": "max",
+                "requested_by": "alice"
+            }
+        });
+        let m = ManualStart::from_provenance(&prov).expect("manual start");
+        assert_eq!(m.mode, "plan");
+        assert_eq!(m.harness.as_deref(), Some("claude"));
+        assert_eq!(m.model.as_deref(), Some("opus"));
+        assert_eq!(m.thinking, Some(ThinkingLevel::Max));
+        let v = m.to_value();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["thinking"], "max");
+    }
 }
 
 /// A manual start's asks (workbench backend P2-5), read from
@@ -822,6 +918,10 @@ mod tests {
 pub struct ManualStart {
     /// The harness the requester asked for, if any.
     pub harness: Option<String>,
+    /// The model the requester asked for, if any (honoured within `ESCUREL_RUNNER_MODEL_ALLOW`).
+    pub model: Option<String>,
+    /// The thinking level the requester asked for, if any.
+    pub thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// `run` (the default) or `plan`.
     pub mode: String,
     /// Who asked — the token's subject, server-stamped.
@@ -838,11 +938,17 @@ impl ManualStart {
         let text = |k: &str| {
             m.get(k)
                 .and_then(|v| v.as_str())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
         Some(Self {
             harness: text("harness"),
+            model: text("model"),
+            thinking: m
+                .get("thinking")
+                .and_then(|v| v.as_str())
+                .and_then(escurel_types::runtime::ThinkingLevel::parse),
             mode: text("mode").unwrap_or_else(|| "run".to_owned()),
             requested_by: text("requested_by"),
             approved_plan_run_id: text("approved_plan_run_id"),
@@ -855,6 +961,12 @@ impl ManualStart {
         let mut v = serde_json::json!({ "mode": self.mode });
         if let Some(h) = &self.harness {
             v["harness"] = serde_json::json!(h);
+        }
+        if let Some(m) = &self.model {
+            v["model"] = serde_json::json!(m);
+        }
+        if let Some(t) = self.thinking {
+            v["thinking"] = serde_json::json!(t.as_str());
         }
         if let Some(r) = &self.requested_by {
             v["requested_by"] = serde_json::json!(r);

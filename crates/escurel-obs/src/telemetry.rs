@@ -1,7 +1,7 @@
 //! Telemetry init: a JSON (or pretty) stdout subscriber matching the
 //! substrate log contract, plus an optional OTLP trace exporter.
 
-use std::io;
+use std::io::{self, IsTerminal as _};
 
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig as _;
@@ -93,6 +93,61 @@ where
     Box::new(SpanFieldLayer.and_then(fmt_layer))
 }
 
+/// Build the human-readable (non-JSON) log layer writing to `writer`, with
+/// ANSI styling explicitly controlled by `ansi`.
+///
+/// Exposed for tests (mirroring [`json_log_layer`]) and shared with
+/// [`init_telemetry`] so the production path and tests exercise the same
+/// formatter configuration.
+pub fn pretty_log_layer<S, W>(writer: W, ansi: bool) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(ansi)
+        .with_writer(writer);
+    Box::new(fmt_layer)
+}
+
+/// Decide whether the non-JSON stdout formatter should emit ANSI escape codes.
+///
+/// Disabled when:
+/// - `NO_COLOR` is set and non-empty (<https://no-color.org/>),
+/// - stdout is not an interactive terminal (e.g. redirected to `server.log` or piped),
+/// - running on Windows unless a modern VT-capable terminal (`WT_SESSION` or
+///   `TERM_PROGRAM`) is present, avoiding raw escape garbage in `conhost.exe`.
+fn should_use_ansi(
+    is_windows: bool,
+    stdout_is_tty: bool,
+    no_color: Option<&str>,
+    wt_session: Option<&str>,
+    term_program: Option<&str>,
+) -> bool {
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if !stdout_is_tty {
+        return false;
+    }
+    if is_windows {
+        let has_wt = wt_session.is_some_and(|v| !v.is_empty());
+        let has_term_program = term_program.is_some_and(|v| !v.is_empty());
+        return has_wt || has_term_program;
+    }
+    true
+}
+
+fn stdout_supports_ansi() -> bool {
+    should_use_ansi(
+        cfg!(windows),
+        io::stdout().is_terminal(),
+        std::env::var("NO_COLOR").ok().as_deref(),
+        std::env::var("WT_SESSION").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+    )
+}
+
 /// The level filter [`init_telemetry`] installs: the `RUST_LOG` directives
 /// when set (and parseable), else `info`. Previously NO filter was
 /// installed — every process embedding the gateway (a demo, an
@@ -161,7 +216,7 @@ pub fn init_telemetry(cfg: TelemetryConfig) -> Result<TelemetryGuard, Error> {
             .event_format(JsonContract { statics });
         registry.with(fmt_layer).try_init()
     } else {
-        let fmt_layer = tracing_subscriber::fmt::layer().with_writer(logs.clone());
+        let fmt_layer = pretty_log_layer(logs.clone(), stdout_supports_ansi());
         registry.with(fmt_layer).try_init()
     };
 
@@ -222,6 +277,90 @@ mod tests {
         assert_eq!(
             env_filter(Some("not==valid==")).to_string(),
             "loro_internal=warn,info"
+        );
+    }
+
+    #[test]
+    fn should_use_ansi_disables_for_non_tty_no_color_and_windows_conhost() {
+        // Unix TTY without NO_COLOR -> enabled.
+        assert!(should_use_ansi(false, true, None, None, None));
+        // Empty NO_COLOR does not disable color (per no-color.org).
+        assert!(should_use_ansi(false, true, Some(""), None, None));
+        // Non-empty NO_COLOR disables color everywhere.
+        assert!(!should_use_ansi(false, true, Some("1"), None, None));
+        assert!(!should_use_ansi(
+            true,
+            true,
+            Some("1"),
+            Some("wt-123"),
+            Some("vscode")
+        ));
+        // Non-TTY (file redirection / pipe) disables color everywhere.
+        assert!(!should_use_ansi(false, false, None, None, None));
+        assert!(!should_use_ansi(
+            true,
+            false,
+            None,
+            Some("wt-123"),
+            Some("vscode")
+        ));
+        // Classic Windows conhost (no WT_SESSION / TERM_PROGRAM) -> disabled.
+        assert!(!should_use_ansi(true, true, None, None, None));
+        assert!(!should_use_ansi(true, true, None, Some(""), Some("")));
+        // Modern Windows Terminal / VT-capable terminal -> enabled when TTY & no NO_COLOR.
+        assert!(should_use_ansi(true, true, None, Some("wt-session"), None));
+        assert!(should_use_ansi(true, true, None, None, Some("vscode")));
+    }
+
+    #[test]
+    fn pretty_log_layer_omits_ansi_when_disabled_and_emits_when_enabled() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let no_ansi_buf = Arc::new(Mutex::new(Vec::new()));
+        let no_ansi_layer = pretty_log_layer(BufWriter(no_ansi_buf.clone()), false);
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(no_ansi_layer),
+            || {
+                let span = tracing::info_span!("req", workspace = "personal");
+                let _g = span.enter();
+                tracing::info!(tool = "update_page", "plain line");
+            },
+        );
+        let plain = String::from_utf8(no_ansi_buf.lock().unwrap().clone()).unwrap();
+        assert!(plain.contains("plain line"), "got: {plain:?}");
+        assert!(
+            !plain.contains("\x1b["),
+            "ANSI disabled layer must emit no escape sequences, got: {plain:?}"
+        );
+
+        let ansi_buf = Arc::new(Mutex::new(Vec::new()));
+        let ansi_layer = pretty_log_layer(BufWriter(ansi_buf.clone()), true);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(ansi_layer), || {
+            tracing::info!("colored line");
+        });
+        let colored = String::from_utf8(ansi_buf.lock().unwrap().clone()).unwrap();
+        assert!(colored.contains("colored line"), "got: {colored:?}");
+        assert!(
+            colored.contains("\x1b["),
+            "ANSI enabled layer should emit escape sequences, got: {colored:?}"
         );
     }
 }

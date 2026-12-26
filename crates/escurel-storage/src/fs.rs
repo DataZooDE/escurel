@@ -16,10 +16,26 @@ use crate::{Key, LaneStore, Result, StoreError, Version};
 
 /// Filesystem-backed lane store rooted at an absolute directory.
 ///
-/// Layout: `{root}/tenants/{key.tenant}/{key.path}`.
+/// Default layout: `{root}/tenants/{key.tenant}/{key.path}`.
+/// Direct layout (`FsStore::new_direct`): `{root}/{key.path}`.
+/// Direct layout with internal root (`FsStore::new_direct_with_internal`):
+/// built-in meta-skills (`markdown/skills/escurel.md`,
+/// `markdown/skills/escurel-*.md`) live under `{internal_root}/{key.path}`,
+/// while all user skills, instances, and blobs live under `{root}/{key.path}`.
 #[derive(Debug, Clone)]
 pub struct FsStore {
     root: PathBuf,
+    direct: bool,
+    internal_root: Option<PathBuf>,
+}
+
+/// Return `true` for Escurel's built-in meta-skills under `markdown/skills/`.
+/// User-authored skills cannot use the reserved `escurel-` prefix, so routing
+/// these to `internal_root` keeps the visible workspace `markdown/skills/`
+/// folder free of internal files.
+fn is_internal_key_path(path: &str) -> bool {
+    path == "markdown/skills/escurel.md"
+        || (path.starts_with("markdown/skills/escurel-") && path.ends_with(".md"))
 }
 
 impl FsStore {
@@ -27,7 +43,37 @@ impl FsStore {
     /// existing absolute directory; the store creates per-key
     /// parent directories lazily on `write`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            direct: false,
+            internal_root: None,
+        }
+    }
+
+    /// Build an `FsStore` whose content root IS `root` directly (no
+    /// `tenants/{tenant}/` segment). Used for local-folder workspaces so
+    /// canonical `markdown/` and `blobs/` live directly inside the user's
+    /// visible workspace directory (e.g. `~/Escurel/<workspace>/`).
+    pub fn new_direct(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            direct: true,
+            internal_root: None,
+        }
+    }
+
+    /// Build a direct `FsStore` whose built-in `escurel*.md` meta-skills are
+    /// isolated inside `internal_root` (OS app data) while user skills,
+    /// `markdown/instances/`, and `blobs/` stay in `visible_root`.
+    pub fn new_direct_with_internal(
+        visible_root: impl Into<PathBuf>,
+        internal_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            root: visible_root.into(),
+            direct: true,
+            internal_root: Some(internal_root.into()),
+        }
     }
 
     /// Delete the `*.md.tmp` files a killed write left behind in this tenant's lane, and say how many.
@@ -38,32 +84,43 @@ impl FsStore {
     /// # Errors
     /// An I/O error while walking the tree.
     pub fn sweep_orphan_temp_files(&self, tenant: &str) -> std::io::Result<usize> {
-        let lane = self.tenant_root(tenant).join("markdown");
-        let mut swept = 0;
-        for entry in WalkDir::new(&lane)
-            .into_iter()
-            .filter_map(std::result::Result::ok)
-        {
-            if entry.file_type().is_file()
-                && entry.file_name().to_string_lossy().ends_with(".md.tmp")
-            {
-                std::fs::remove_file(entry.path())?;
-                swept += 1;
-            }
+        let mut swept = sweep_orphan_temp_files_under(&self.tenant_root(tenant).join("markdown"))?;
+        if let Some(internal) = &self.internal_root {
+            swept += sweep_orphan_temp_files_under(&internal.join("markdown"))?;
         }
         Ok(swept)
     }
 
     fn resolve(&self, key: &Key) -> PathBuf {
-        self.root
-            .join("tenants")
-            .join(key.tenant())
-            .join(key.path())
+        if let Some(internal) = &self.internal_root
+            && is_internal_key_path(key.path())
+        {
+            return internal.join(key.path());
+        }
+        self.tenant_root(key.tenant()).join(key.path())
     }
 
     fn tenant_root(&self, tenant: &str) -> PathBuf {
-        self.root.join("tenants").join(tenant)
+        if self.direct {
+            self.root.clone()
+        } else {
+            self.root.join("tenants").join(tenant)
+        }
     }
+}
+
+fn sweep_orphan_temp_files_under(lane: &Path) -> std::io::Result<usize> {
+    let mut swept = 0;
+    for entry in WalkDir::new(lane)
+        .into_iter()
+        .filter_map(std::result::Result::ok)
+    {
+        if entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(".md.tmp") {
+            std::fs::remove_file(entry.path())?;
+            swept += 1;
+        }
+    }
+    Ok(swept)
 }
 
 /// Distinguishes this process's concurrent publication temporaries.
@@ -125,12 +182,28 @@ impl LaneStore for FsStore {
         let tenant = prefix.tenant().to_owned();
         let store_root = self.root.clone();
         let tenant_root = self.tenant_root(&tenant);
+        let internal_root = self.internal_root.clone();
         let prefix_path = prefix.path().to_owned();
 
         // walkdir is sync; offload to a blocking task so we don't
         // stall the runtime on large trees.
         let keys = tokio::task::spawn_blocking(move || {
-            list_under(&store_root, &tenant_root, &tenant, &prefix_path)
+            let mut out = list_under(
+                &store_root,
+                &tenant_root,
+                &tenant,
+                &prefix_path,
+                internal_root.is_some(),
+            )?;
+            if let Some(internal) = internal_root
+                && internal.exists()
+            {
+                let mut internal_keys = list_internal_under(&internal, &tenant, &prefix_path)?;
+                out.append(&mut internal_keys);
+                out.sort_by(|a, b| (a.tenant(), a.path()).cmp(&(b.tenant(), b.path())));
+                out.dedup();
+            }
+            Ok::<_, StoreError>(out)
         })
         .await
         .map_err(|e| StoreError::Io(std::io::Error::other(e)))??;
@@ -209,6 +282,40 @@ fn format_version(mtime: SystemTime) -> Version {
         .to_string()
 }
 
+/// Narrow a recursive listing to the deepest directory guaranteed to contain
+/// every key matching `prefix_path`. Avoids walking unrelated sibling trees
+/// (for example, user folders outside `markdown/` in a direct local-folder
+/// workspace) while preserving full error propagation inside the prefix tree.
+///
+/// Inspects every added prefix segment with `symlink_metadata` so a symlinked
+/// directory (e.g. `markdown -> /etc`) is never traversed, returning `Ok(None)`
+/// when the prefix cannot match any non-symlink directory entry.
+fn resolve_prefix_walk_root(root: &Path, prefix_path: &str) -> Result<Option<PathBuf>> {
+    let dir_rel = if prefix_path.ends_with('/') {
+        prefix_path.trim_end_matches('/')
+    } else if let Some((dir, _)) = prefix_path.rsplit_once('/') {
+        dir
+    } else {
+        ""
+    };
+    let mut walk_root = root.to_path_buf();
+    for seg in dir_rel.split('/').filter(|s| !s.is_empty()) {
+        walk_root.push(seg);
+        match std::fs::symlink_metadata(&walk_root) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("listing {} was incomplete: {e}", root.display()),
+                )));
+            }
+        }
+    }
+    Ok(Some(walk_root))
+}
+
 /// Walk `tenant_root` recursively and return keys whose relative path under
 /// the tenant root starts with `prefix_path`.
 ///
@@ -229,6 +336,7 @@ fn list_under(
     tenant_root: &Path,
     tenant: &str,
     prefix_path: &str,
+    skip_internal_paths: bool,
 ) -> Result<Vec<Key>> {
     if !store_root.exists() {
         return Err(StoreError::Io(std::io::Error::new(
@@ -245,8 +353,16 @@ fn list_under(
         return Ok(Vec::new());
     }
 
+    let Some(walk_root) = resolve_prefix_walk_root(tenant_root, prefix_path)? else {
+        return Ok(Vec::new());
+    };
+    let follow_root = walk_root == tenant_root;
+
     let mut out = Vec::new();
-    for entry in WalkDir::new(tenant_root).follow_links(false) {
+    for entry in WalkDir::new(&walk_root)
+        .follow_links(false)
+        .follow_root_links(follow_root)
+    {
         // Propagate rather than `filter_map(Result::ok)`: a subtree this
         // process cannot read (EACCES) or an I/O failure mid-walk silently
         // shortened the listing, which is the same lie as an empty one.
@@ -266,6 +382,9 @@ fn list_under(
         let rel_str = rel
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
+        if skip_internal_paths && is_internal_key_path(&rel_str) {
+            continue;
+        }
         if rel_str.starts_with(prefix_path) {
             // Defensive: a file on disk with a pathological name
             // (somebody else's process, a symlink target, …) can
@@ -278,4 +397,287 @@ fn list_under(
         }
     }
     Ok(out)
+}
+
+fn list_internal_under(internal_root: &Path, tenant: &str, prefix_path: &str) -> Result<Vec<Key>> {
+    let Some(walk_root) = resolve_prefix_walk_root(internal_root, prefix_path)? else {
+        return Ok(Vec::new());
+    };
+    let follow_root = walk_root == internal_root;
+    let mut out = Vec::new();
+    for entry in WalkDir::new(&walk_root)
+        .follow_links(false)
+        .follow_root_links(follow_root)
+    {
+        let entry = entry.map_err(|e| {
+            StoreError::Io(std::io::Error::other(format!(
+                "listing {} was incomplete: {e}",
+                internal_root.display()
+            )))
+        })?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(internal_root)
+            .expect("walkdir yields paths under its root");
+        let rel_str = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if is_internal_key_path(&rel_str)
+            && rel_str.starts_with(prefix_path)
+            && let Ok(key) = Key::new(tenant.to_owned(), rel_str)
+        {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_store_uses_root_without_tenants_segment_and_sweeps_tmp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FsStore::new_direct(dir.path());
+
+        let md_key = Key::new("personal", "markdown/instances/decision/d1.md").unwrap();
+        let blob_key = Key::new("personal", "blobs/ab/doc.bin").unwrap();
+
+        store
+            .write(&md_key, Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        store
+            .write(&blob_key, Bytes::from_static(b"bytes"))
+            .await
+            .unwrap();
+
+        assert!(
+            dir.path()
+                .join("markdown/instances/decision/d1.md")
+                .is_file()
+        );
+        assert!(dir.path().join("blobs/ab/doc.bin").is_file());
+        assert!(!dir.path().join("tenants").exists());
+
+        assert_eq!(
+            store.read(&md_key).await.unwrap(),
+            Bytes::from_static(b"hello")
+        );
+        let listed = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![md_key]);
+
+        let orphan = dir
+            .path()
+            .join("markdown/instances/decision/d1.md.123-0.md.tmp");
+        std::fs::write(&orphan, b"partial").unwrap();
+        let swept = store.sweep_orphan_temp_files("personal").unwrap();
+        assert_eq!(swept, 1);
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn direct_store_with_internal_isolates_system_meta_skills_and_merges_list() {
+        let visible = tempfile::TempDir::new().unwrap();
+        let internal = tempfile::TempDir::new().unwrap();
+        let store = FsStore::new_direct_with_internal(visible.path(), internal.path());
+
+        let user_skill = Key::new("personal", "markdown/skills/note.md").unwrap();
+        let user_instance = Key::new("personal", "markdown/instances/note/n1.md").unwrap();
+        let blob_key = Key::new("personal", "blobs/ab/doc.bin").unwrap();
+        let meta_skill = Key::new("personal", "markdown/skills/escurel.md").unwrap();
+        let agent_skill = Key::new("personal", "markdown/skills/escurel-agent.md").unwrap();
+        let runtime_skill = Key::new("personal", "markdown/skills/escurel-runtime.md").unwrap();
+        let chat_skill = Key::new("personal", "markdown/skills/escurel-chat-channel.md").unwrap();
+        let improve_skill =
+            Key::new("personal", "markdown/skills/escurel-skill-improvement.md").unwrap();
+        let eval_skill =
+            Key::new("personal", "markdown/skills/escurel-evaluation-suite.md").unwrap();
+
+        for (k, body) in [
+            (&user_skill, &b"user skill"[..]),
+            (&user_instance, &b"user instance"[..]),
+            (&blob_key, &b"blob bytes"[..]),
+            (&meta_skill, &b"meta"[..]),
+            (&agent_skill, &b"agent"[..]),
+            (&runtime_skill, &b"runtime"[..]),
+            (&chat_skill, &b"chat"[..]),
+            (&improve_skill, &b"improve"[..]),
+            (&eval_skill, &b"eval"[..]),
+        ] {
+            store.write(k, Bytes::copy_from_slice(body)).await.unwrap();
+        }
+
+        // Visible skills folder holds strictly user skills.
+        let mut visible_skills: Vec<String> =
+            std::fs::read_dir(visible.path().join("markdown/skills"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        visible_skills.sort();
+        assert_eq!(visible_skills, vec!["note.md"]);
+        assert!(
+            visible
+                .path()
+                .join("markdown/instances/note/n1.md")
+                .is_file()
+        );
+        assert!(visible.path().join("blobs/ab/doc.bin").is_file());
+
+        // Internal folder holds all 6 built-in escurel*.md meta-skills.
+        let mut internal_skills: Vec<String> =
+            std::fs::read_dir(internal.path().join("markdown/skills"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        internal_skills.sort();
+        assert_eq!(
+            internal_skills,
+            vec![
+                "escurel-agent.md",
+                "escurel-chat-channel.md",
+                "escurel-evaluation-suite.md",
+                "escurel-runtime.md",
+                "escurel-skill-improvement.md",
+                "escurel.md",
+            ]
+        );
+
+        // Read/size/url work seamlessly for both roots.
+        assert_eq!(
+            store.read(&meta_skill).await.unwrap(),
+            Bytes::from_static(b"meta")
+        );
+        assert_eq!(
+            store.read(&user_skill).await.unwrap(),
+            Bytes::from_static(b"user skill")
+        );
+        assert_eq!(store.size(&agent_skill).await.unwrap(), 5);
+        assert!(
+            store
+                .url(&meta_skill)
+                .unwrap()
+                .to_file_path()
+                .unwrap()
+                .starts_with(internal.path())
+        );
+
+        // List merges both roots seamlessly without duplicates.
+        let mut listed: Vec<String> = store
+            .list(&Key::new("personal", "markdown/skills/").unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| k.path().to_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                "markdown/skills/escurel-agent.md",
+                "markdown/skills/escurel-chat-channel.md",
+                "markdown/skills/escurel-evaluation-suite.md",
+                "markdown/skills/escurel-runtime.md",
+                "markdown/skills/escurel-skill-improvement.md",
+                "markdown/skills/escurel.md",
+                "markdown/skills/note.md",
+            ]
+        );
+
+        // Orphan tmp sweep covers both visible and internal roots.
+        let vis_orphan = visible.path().join("markdown/skills/note.md.1-0.md.tmp");
+        let int_orphan = internal
+            .path()
+            .join("markdown/skills/escurel.md.1-1.md.tmp");
+        std::fs::write(&vis_orphan, b"tmp").unwrap();
+        std::fs::write(&int_orphan, b"tmp").unwrap();
+        assert_eq!(store.sweep_orphan_temp_files("personal").unwrap(), 2);
+        assert!(!vis_orphan.exists());
+        assert!(!int_orphan.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_narrows_walk_to_prefix_dir_and_propagates_errors_inside_prefix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let visible = tempfile::TempDir::new().unwrap();
+        let internal = tempfile::TempDir::new().unwrap();
+        let store = FsStore::new_direct_with_internal(visible.path(), internal.path());
+
+        let inst = Key::new("personal", "markdown/instances/note/ok.md").unwrap();
+        store.write(&inst, Bytes::from_static(b"ok")).await.unwrap();
+
+        let outside = visible.path().join("restricted");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), b"secret").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Listing `markdown/` must NOT touch unrelated sibling `restricted/`.
+        let listed = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .expect("list markdown/ ignores unreadable sibling outside prefix");
+        assert_eq!(listed, vec![inst]);
+
+        // Restore outside sibling and verify an unreadable dir *inside* `markdown/`
+        // still fails loudly rather than silently truncating the listing.
+        let _ = std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755));
+        let inside = visible.path().join("markdown/instances/locked");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .expect_err("unreadable dir inside prefix must fail list");
+        let _ = std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            matches!(err, StoreError::Io(_)),
+            "expected StoreError::Io, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_does_not_follow_symlinked_prefix_dir() {
+        let visible = tempfile::TempDir::new().unwrap();
+        let internal = tempfile::TempDir::new().unwrap();
+        let outside_target = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(outside_target.path().join("instances/note")).unwrap();
+        std::fs::write(
+            outside_target.path().join("instances/note/leaked.md"),
+            b"must not be listed",
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(outside_target.path(), visible.path().join("markdown"))
+            .expect("create symlinked markdown dir");
+        std::os::unix::fs::symlink(outside_target.path(), internal.path().join("markdown"))
+            .expect("create symlinked internal markdown dir");
+
+        let store = FsStore::new_direct_with_internal(visible.path(), internal.path());
+        let listed = store
+            .list(&Key::new("personal", "markdown/").unwrap())
+            .await
+            .expect("symlinked prefix dir returns empty instead of traversing");
+        assert!(
+            listed.is_empty(),
+            "symlinked markdown/ must not be followed: {listed:?}"
+        );
+        let nested = store
+            .list(&Key::new("personal", "markdown/instances/").unwrap())
+            .await
+            .expect("nested prefix under symlinked dir returns empty");
+        assert!(
+            nested.is_empty(),
+            "intermediate symlinked markdown/ must not be followed: {nested:?}"
+        );
+    }
 }

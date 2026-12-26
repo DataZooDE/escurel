@@ -111,7 +111,7 @@ pub const SYSTEM_SKILLS: &[SystemSkill] = &[
         page_id: "markdown/skills/escurel-runtime.md",
         markdown: include_str!("runtime_skill.md"),
         admin_only: true,
-        previous_sha256: &[],
+        previous_sha256: &["c4f2e0ed557f543b87a9111624560ac791f72220e822988c6c2ddb063da39a39"],
         legacy: Some(LegacySystemSkill {
             id: escurel_types::runtime::LEGACY_RUNTIME_SKILL,
             page_id: "markdown/skills/runtime.md",

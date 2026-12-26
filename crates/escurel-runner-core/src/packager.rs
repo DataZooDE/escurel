@@ -181,8 +181,20 @@ pub fn plan_tools() -> Vec<&'static str> {
 pub const PLAN_PARAGRAPH: &str = "\n\n## Plan only\n\n\
     This is a PLANNING run. Do not write anything: no page, no draft, no message. \
     Read what you need, then call `report_progress` ONCE with the whole plan you \
-    would follow — every step with status `pending` — and stop. A human reviews \
-    the plan and may start a run that executes it.";
+    would follow — 3 to 8 concrete steps, each with status `pending`, plus a concise \
+    Markdown `note` summarizing the recommendation and risks — and stop. \
+    Format your final response as scannable Markdown (no raw JSON dumps) using:\n\
+    - `### Recommendation`\n\
+    - `### Proposed Steps` (numbered list)\n\
+    - `### Risks & Open Questions` (bullets)\n\
+    Reference existing records with `[[skill::slug]]` wikilinks. \
+    A human reviews the plan and may start a run that executes it.";
+
+/// Appended to instructions for non-plan runs so run summaries stay scannable.
+pub const SUMMARY_PROTOCOL: &str = "\n\n## Final response format\n\n\
+    Conclude with a concise, scannable Markdown summary (no raw JSON dumps): \
+    `### Outcome`, a short bulleted list of changes with `[[skill::slug]]` links \
+    to referenced or updated records, and `### Follow-ups` if anything needs human review.";
 
 pub const PROGRESS_PARAGRAPH: &str = "\n\n## Report your plan\n\n\
 Before you act, call `report_progress` with your whole plan as a list of \
@@ -965,6 +977,8 @@ pub async fn package_captured(
     );
     if plan_mode {
         instructions.push_str(PLAN_PARAGRAPH);
+    } else {
+        instructions.push_str(SUMMARY_PROTOCOL);
     }
     // An approval (P2-5b): the plan a human approved rides at the top of the
     // input, so the harness executes what was reviewed rather than
@@ -1116,6 +1130,64 @@ fn render_provenance(provenance: &serde_json::Value) -> String {
 /// carries the PROCEDURE, the input carries the DATA.
 /// The plan a plan-mode run reported (its newest `run-progress`), as the
 /// block an approval's input opens with; `None` when the run has none.
+/// Format an approved plan block from a plan run's lifecycle events.
+/// Prefers `plan[]` steps from the newest `run-progress`, falling back to
+/// `run-finished.plan[]`, and includes any `run-progress.note` or
+/// `run-finished.summary` so a plan without structured steps is never lost.
+fn format_approved_plan(plan_run_id: &str, events: &[Event]) -> Option<String> {
+    let parse_body = |e: &Event| serde_json::from_str::<serde_json::Value>(&e.body).ok();
+    let newest_progress = events
+        .iter()
+        .filter(|e| e.title == "run-progress")
+        .next_back()
+        .and_then(parse_body);
+    let finished = events
+        .iter()
+        .filter(|e| e.title == "run-finished")
+        .next_back()
+        .and_then(parse_body);
+
+    let progress_steps = newest_progress
+        .as_ref()
+        .and_then(|b| b["plan"].as_array())
+        .filter(|a| !a.is_empty());
+    let finished_steps = finished
+        .as_ref()
+        .and_then(|b| b["plan"].as_array())
+        .filter(|a| !a.is_empty());
+    let steps = progress_steps.or(finished_steps);
+
+    let note = newest_progress
+        .as_ref()
+        .and_then(|b| b["note"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = finished
+        .as_ref()
+        .and_then(|b| b["summary"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(steps) = steps {
+        let mut out = format!("## Approved plan (run {plan_run_id})\n\nFollow these steps:\n");
+        for step in steps {
+            let text = step["step"].as_str().unwrap_or_default().trim();
+            if !text.is_empty() {
+                out.push_str(&format!("- {text}\n"));
+            }
+        }
+        if let Some(extra) = note.or(summary) {
+            out.push_str(&format!("\n### Plan context\n\n{extra}\n"));
+        }
+        return Some(out);
+    }
+
+    let fallback_text = summary.or(note)?;
+    Some(format!(
+        "## Approved plan (run {plan_run_id})\n\nFollow the reviewed plan below:\n\n{fallback_text}\n"
+    ))
+}
+
 async fn approved_plan(client: &Client, plan_run_id: &str) -> Option<String> {
     let page = client
         .list_events(escurel_client::ListEventsRequest {
@@ -1125,25 +1197,7 @@ async fn approved_plan(client: &Client, plan_run_id: &str) -> Option<String> {
         })
         .await
         .ok()?;
-    let plan = page
-        .events
-        .iter()
-        .filter(|e| e.title == "run-progress")
-        .next_back()
-        .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.body).ok())
-        .map(|b| b["plan"].clone())?;
-    let steps = plan.as_array()?;
-    if steps.is_empty() {
-        return None;
-    }
-    let mut out = format!("## Approved plan (run {plan_run_id})\n\nFollow these steps:\n");
-    for step in steps {
-        let text = step["step"].as_str().unwrap_or_default();
-        if !text.is_empty() {
-            out.push_str(&format!("- {text}\n"));
-        }
-    }
-    Some(out)
+    format_approved_plan(plan_run_id, &page.events)
 }
 
 fn build_instructions(
@@ -1875,5 +1929,51 @@ mod tests {
         assert!(!dbg.contains("super-secret-token"));
         // token_str() still hands the real secret to explicit callers.
         assert_eq!(ctx.token_str(), "super-secret-token");
+    }
+
+    #[test]
+    fn format_approved_plan_falls_back_to_finished_plan_and_summary() {
+        let mk = |title: &str, body: serde_json::Value| Event {
+            title: title.into(),
+            body: body.to_string(),
+            ..Event::default()
+        };
+
+        // Case 1: progress steps + note
+        let evs = vec![mk(
+            "run-progress",
+            serde_json::json!({ "plan": [{ "step": "Open doc" }], "note": "Check SUP-04" }),
+        )];
+        let out = format_approved_plan("R1", &evs).unwrap();
+        assert!(out.contains("- Open doc"), "{out}");
+        assert!(out.contains("Check SUP-04"), "{out}");
+
+        // Case 2: empty progress, falls back to run-finished.plan
+        let evs = vec![
+            mk("run-progress", serde_json::json!({ "plan": [] })),
+            mk(
+                "run-finished",
+                serde_json::json!({ "status": "planned", "plan": [{ "step": "Step A" }], "summary": "Ctx" }),
+            ),
+        ];
+        let out = format_approved_plan("R2", &evs).unwrap();
+        assert!(out.contains("- Step A"), "{out}");
+        assert!(out.contains("Ctx"), "{out}");
+
+        // Case 3: no structured plan[] anywhere, falls back to run-finished.summary
+        let evs = vec![mk(
+            "run-finished",
+            serde_json::json!({
+                "status": "planned",
+                "plan": [],
+                "summary": "1. Open doc-f89c7fcf1540\n2. Add supplier SUP-04"
+            }),
+        )];
+        let out = format_approved_plan("R3", &evs).unwrap();
+        assert!(out.contains("Open doc-f89c7fcf1540"), "{out}");
+        assert!(out.contains("Follow the reviewed plan below:"), "{out}");
+
+        // Case 4: nothing at all -> None
+        assert!(format_approved_plan("R4", &[]).is_none());
     }
 }

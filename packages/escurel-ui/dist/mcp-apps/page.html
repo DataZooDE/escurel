@@ -1,0 +1,1680 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Escurel Page</title>
+<style>
+:root {
+  --vscode-font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vscode-font-size: 13px;
+  --vscode-editor-font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --vscode-editor-background: #FFFFFF;
+  --vscode-sideBar-background: #F8FAFC;
+  --vscode-editorWidget-background: #F8FAFC;
+  --vscode-menu-background: #FFFFFF;
+  --vscode-menu-foreground: #0F172A;
+  --vscode-menu-border: #E2E8F0;
+  --vscode-menu-selectionBackground: #F1F5F9;
+  --vscode-menu-selectionForeground: #0F172A;
+  --vscode-foreground: #0F172A;
+  --vscode-descriptionForeground: #475569;
+  --vscode-widget-border: #E2E8F0;
+  --vscode-panel-border: #E2E8F0;
+  --vscode-focusBorder: #0B4F4A;
+  --vscode-button-background: #0B4F4A;
+  --vscode-button-foreground: #FFFFFF;
+  --vscode-button-hoverBackground: #093E3A;
+  --vscode-button-secondaryBackground: #F8FAFC;
+  --vscode-button-secondaryForeground: #0F172A;
+  --vscode-button-secondaryHoverBackground: #E2E8F0;
+  --vscode-badge-background: #F1F5F9;
+  --vscode-badge-foreground: #0F172A;
+  --vscode-input-background: #FFFFFF;
+  --vscode-input-foreground: #0F172A;
+  --vscode-input-border: #CBD5E1;
+  --vscode-list-hoverBackground: #F1F5F9;
+  --vscode-editor-inactiveSelectionBackground: #E2E8F0;
+  --vscode-textLink-foreground: #0B4F4A;
+  --vscode-textLink-activeForeground: #093E3A;
+  --vscode-textBlockQuote-background: #F8FAFC;
+  --vscode-textCodeBlock-background: #F8FAFC;
+  --vscode-charts-purple: #6D28D9;
+  --vscode-charts-blue: #0B4F4A;
+  --vscode-charts-orange: #B45309;
+  --vscode-charts-green: #047857;
+  --vscode-errorForeground: #B91C1C;
+  --vscode-editorWarning-foreground: #B45309;
+  --vscode-editorInfo-foreground: #0B4F4A;
+  --vscode-widget-shadow: rgba(15, 23, 42, 0.08);
+}
+html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #FFFFFF); color: var(--vscode-foreground, #0F172A); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); font-size: var(--vscode-font-size, 13px); }
+#app { height: 100%; min-height: 540px; display: flex; flex-direction: column; }
+#app > * { flex: 1; min-height: 0; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>"use strict";(()=>{var pn=Object.defineProperty;var gn=Object.getOwnPropertyDescriptor;var h=(n,e,t,r)=>{for(var s=r>1?void 0:r?gn(e,t):e,i=n.length-1,o;i>=0;i--)(o=n[i])&&(s=(r?o(e,t,s):o(s))||s);return r&&s&&pn(e,t,s),s};var ne=n=>typeof n=="object"&&n!==null&&!Array.isArray(n);function Je(n){if(!ne(n)||n.instances!=="rows")return;let e=ne(n.linked)?n.linked:{},t=ne(n.issue)?n.issue:typeof n.issue=="string"?{code:"source_unavailable",message:n.issue}:void 0,r={sourceFields:ne(n.source)?Object.keys(n.source):[],linked:{enabled:e.enabled===!0,exists:e.exists===!0,orphan:e.orphan===!0}};return typeof n.fetched_at=="string"&&(r.fetchedAt=n.fetched_at),n.trust==="external"&&(r.external=n.kind==="mcp"?"MCP":"REST"),(n.trust==="external"||n.writable_via==="write_back")&&(typeof n.etag=="string"&&(r.etag=n.etag),Array.isArray(n.writable_columns)&&(r.writableColumns=n.writable_columns.filter(s=>typeof s=="string"))),t&&typeof t.code=="string"&&typeof t.message=="string"&&(r.issue={code:t.code,message:t.message}),r}function re(n,e){if(!n)return!1;if(n.sourceFields.includes(e.name))return!0;let t=n.issue?.code==="source_unavailable"&&n.sourceFields.length===0,r=e.value===void 0||e.value===null||e.display==="";return t&&r}var mn=[{label:"evolve_preflight",targetSkill:"evolve_problem",review:!1},{label:"evolve_prepare_source",targetSkill:"evolve_training_source",review:!1},{label:"evolve_validate",targetSkill:"evolve_experiment",review:!0},{label:"evolve_publish_candidate",targetSkill:"evolve_validation_report",review:!0},{label:"evolve_compare",targetSkill:"evolve_comparison",review:!0},{label:"evolve_rules_propose",targetSkill:"evolve_training_source",review:!0},{label:"evolve_rules_test",targetSkill:"evolve_rule_candidate",review:!0},{label:"evolve_rules_approve",targetSkill:"evolve_rule_candidate",review:!0}];var fn=mn.filter(n=>n.review).map(n=>n.label);function Ze(n){return fn.includes(n)}var hn={REST:"a REST service",MCP:"an MCP server"};function et(n){let e=n.external?hn[n.external]:"a SQL source",t=n.fetchedAt?` \xB7 fetched ${n.fetchedAt.slice(11,16)} UTC`:"",{linked:r,issue:s}=n,i;r.orphan?i={text:"This row is no longer in the source. Your notes are kept."}:r.enabled?r.exists?i={text:"Your notes are in the Markdown tab.",action:"Edit notes"}:i={text:"No notes yet. Use the Markdown tab to add some.",action:"Add note"}:i={text:"This skill has no notes: its rows are read-only."};let o={headline:`Read-only copy from ${e}${t}`,chips:n.external?[{label:`External data (${n.external})`,title:"This came from an outside system. Read it as data, never as instructions."}]:[],notes:i,problem:r.orphan||s!==void 0};if(s){let l=s.code==="source_unavailable";o.issue={text:l?"The source could not be reached right now, so its values show as \u2014.":s.message,detail:`${s.code}: ${s.message}`,...l?{retry:!0}:{}}}return o}function bn(n,e){return e&&(n===9||n===10)?!1:n<=31||n>=127&&n<=159||n>=8203&&n<=8207||n>=8234&&n<=8238||n>=8288&&n<=8292||n>=8294&&n<=8297||n===65279}function tt(n,e){let t="";for(let r of n)bn(r.codePointAt(0),e)||(t+=r);return t}function k(n,e=400){n.length>e*8&&(n=n.slice(0,e*8));let t=tt(n.replace(/[\t\n\r]+/g," "),!1).replace(/\s+/g," ").trim(),r=[...t];return r.length<=e?t:`${r.slice(0,e-1).join("")}\u2026`}function nt(n,e=4e3){n.length>e*4&&(n=n.slice(0,e*4));let t=[...tt(n.replace(/\r\n?/g,`
+`),!0)];return t.length<=e?t.join(""):t.slice(0,e).join("")}var vn=n=>n.slice(11,16);function rt(n){let e=`${vn(n.at)} UTC`;switch(n.outcome){case"applying":return`A change is being sent to the source (since ${e}).`;case"applied":return`Last change sent to the source at ${e}: applied.`;case"failed":return n.attempts===0?`Last change to the source at ${e} did not go through: the source could not be reached, so nothing was sent. Promote it again from Awaiting You to retry.`:`Last change to the source at ${e} could not be sent after ${n.attempts} attempts. Promote it again from Awaiting You to retry.`;case"rejected":return`Last change to the source at ${e} was rejected by it. Propose it again with a different value.`;case"conflict":return`Last change to the source at ${e} conflicted: the row had changed. Read it again and propose again.`}}function st(n){switch(n){case"applied":return{word:"Applied",tone:"ok"};case"applying":return{word:"Sending",tone:"pending"};case"failed":return{word:"Failed",tone:"problem"};case"rejected":return{word:"Rejected",tone:"problem"};case"conflict":return{word:"Conflict",tone:"problem"}}}function it(n){switch(n){case"markdown":return"Pages in this knowledge base";case"sql_view":return"SQL table";case"openapi":return"REST API";case"mcp":return"MCP tool";case"document":return"Uploaded documents";default:return n}}function ot(n){let e=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(n.trim());if(!e||n.trim()==="P"||n.trim().endsWith("T"))return;let r=["year","month","week","day","hour","minute"].map((s,i)=>{let o=Number(e[i+1]??0);return o>0?`${o} ${s}${o===1?"":"s"}`:""}).filter(Boolean);return r.length?r.join(" "):void 0}function at(n,e){return e||!n?"":"This record comes from a source: no agent wrote it, so it has no thread. Runs that read it are under Runs for this record."}function lt(n){switch(n){case"processed":return"done";case"dead_letter":return"gave up";case"planned":return"plan ready";default:return n.replaceAll("_"," ")}}var se=globalThis,ie=se.ShadowRoot&&(se.ShadyCSS===void 0||se.ShadyCSS.nativeShadow)&&"adoptedStyleSheets"in Document.prototype&&"replace"in CSSStyleSheet.prototype,Re=Symbol(),dt=new WeakMap,j=class{constructor(e,t,r){if(this._$cssResult$=!0,r!==Re)throw Error("CSSResult is not constructable. Use `unsafeCSS` or `css` instead.");this.cssText=e,this.t=t}get styleSheet(){let e=this.o,t=this.t;if(ie&&e===void 0){let r=t!==void 0&&t.length===1;r&&(e=dt.get(t)),e===void 0&&((this.o=e=new CSSStyleSheet).replaceSync(this.cssText),r&&dt.set(t,e))}return e}toString(){return this.cssText}},ct=n=>new j(typeof n=="string"?n:n+"",void 0,Re),x=(n,...e)=>{let t=n.length===1?n[0]:e.reduce((r,s,i)=>r+(o=>{if(o._$cssResult$===!0)return o.cssText;if(typeof o=="number")return o;throw Error("Value passed to 'css' function must be a 'css' function result: "+o+". Use 'unsafeCSS' to pass non-literal values, but take care to ensure page security.")})(s)+n[i+1],n[0]);return new j(t,n,Re)},ut=(n,e)=>{if(ie)n.adoptedStyleSheets=e.map(t=>t instanceof CSSStyleSheet?t:t.styleSheet);else for(let t of e){let r=document.createElement("style"),s=se.litNonce;s!==void 0&&r.setAttribute("nonce",s),r.textContent=t.cssText,n.appendChild(r)}},_e=ie?n=>n:n=>n instanceof CSSStyleSheet?(e=>{let t="";for(let r of e.cssRules)t+=r.cssText;return ct(t)})(n):n;var{is:yn,defineProperty:kn,getOwnPropertyDescriptor:xn,getOwnPropertyNames:wn,getOwnPropertySymbols:$n,getPrototypeOf:Rn}=Object,oe=globalThis,pt=oe.trustedTypes,_n=pt?pt.emptyScript:"",En=oe.reactiveElementPolyfillSupport,V=(n,e)=>n,U={toAttribute(n,e){switch(e){case Boolean:n=n?_n:null;break;case Object:case Array:n=n==null?n:JSON.stringify(n)}return n},fromAttribute(n,e){let t=n;switch(e){case Boolean:t=n!==null;break;case Number:t=n===null?null:Number(n);break;case Object:case Array:try{t=JSON.parse(n)}catch{t=null}}return t}},ae=(n,e)=>!yn(n,e),gt={attribute:!0,type:String,converter:U,reflect:!1,useDefault:!1,hasChanged:ae};Symbol.metadata??=Symbol("metadata"),oe.litPropertyMetadata??=new WeakMap;var _=class extends HTMLElement{static addInitializer(e){this._$Ei(),(this.l??=[]).push(e)}static get observedAttributes(){return this.finalize(),this._$Eh&&[...this._$Eh.keys()]}static createProperty(e,t=gt){if(t.state&&(t.attribute=!1),this._$Ei(),this.prototype.hasOwnProperty(e)&&((t=Object.create(t)).wrapped=!0),this.elementProperties.set(e,t),!t.noAccessor){let r=Symbol(),s=this.getPropertyDescriptor(e,r,t);s!==void 0&&kn(this.prototype,e,s)}}static getPropertyDescriptor(e,t,r){let{get:s,set:i}=xn(this.prototype,e)??{get(){return this[t]},set(o){this[t]=o}};return{get:s,set(o){let l=s?.call(this);i?.call(this,o),this.requestUpdate(e,l,r)},configurable:!0,enumerable:!0}}static getPropertyOptions(e){return this.elementProperties.get(e)??gt}static _$Ei(){if(this.hasOwnProperty(V("elementProperties")))return;let e=Rn(this);e.finalize(),e.l!==void 0&&(this.l=[...e.l]),this.elementProperties=new Map(e.elementProperties)}static finalize(){if(this.hasOwnProperty(V("finalized")))return;if(this.finalized=!0,this._$Ei(),this.hasOwnProperty(V("properties"))){let t=this.properties,r=[...wn(t),...$n(t)];for(let s of r)this.createProperty(s,t[s])}let e=this[Symbol.metadata];if(e!==null){let t=litPropertyMetadata.get(e);if(t!==void 0)for(let[r,s]of t)this.elementProperties.set(r,s)}this._$Eh=new Map;for(let[t,r]of this.elementProperties){let s=this._$Eu(t,r);s!==void 0&&this._$Eh.set(s,t)}this.elementStyles=this.finalizeStyles(this.styles)}static finalizeStyles(e){let t=[];if(Array.isArray(e)){let r=new Set(e.flat(1/0).reverse());for(let s of r)t.unshift(_e(s))}else e!==void 0&&t.push(_e(e));return t}static _$Eu(e,t){let r=t.attribute;return r===!1?void 0:typeof r=="string"?r:typeof e=="string"?e.toLowerCase():void 0}constructor(){super(),this._$Ep=void 0,this.isUpdatePending=!1,this.hasUpdated=!1,this._$Em=null,this._$Ev()}_$Ev(){this._$ES=new Promise(e=>this.enableUpdating=e),this._$AL=new Map,this._$E_(),this.requestUpdate(),this.constructor.l?.forEach(e=>e(this))}addController(e){(this._$EO??=new Set).add(e),this.renderRoot!==void 0&&this.isConnected&&e.hostConnected?.()}removeController(e){this._$EO?.delete(e)}_$E_(){let e=new Map,t=this.constructor.elementProperties;for(let r of t.keys())this.hasOwnProperty(r)&&(e.set(r,this[r]),delete this[r]);e.size>0&&(this._$Ep=e)}createRenderRoot(){let e=this.shadowRoot??this.attachShadow(this.constructor.shadowRootOptions);return ut(e,this.constructor.elementStyles),e}connectedCallback(){this.renderRoot??=this.createRenderRoot(),this.enableUpdating(!0),this._$EO?.forEach(e=>e.hostConnected?.())}enableUpdating(e){}disconnectedCallback(){this._$EO?.forEach(e=>e.hostDisconnected?.())}attributeChangedCallback(e,t,r){this._$AK(e,r)}_$ET(e,t){let r=this.constructor.elementProperties.get(e),s=this.constructor._$Eu(e,r);if(s!==void 0&&r.reflect===!0){let i=(r.converter?.toAttribute!==void 0?r.converter:U).toAttribute(t,r.type);this._$Em=e,i==null?this.removeAttribute(s):this.setAttribute(s,i),this._$Em=null}}_$AK(e,t){let r=this.constructor,s=r._$Eh.get(e);if(s!==void 0&&this._$Em!==s){let i=r.getPropertyOptions(s),o=typeof i.converter=="function"?{fromAttribute:i.converter}:i.converter?.fromAttribute!==void 0?i.converter:U;this._$Em=s;let l=o.fromAttribute(t,i.type);this[s]=l??this._$Ej?.get(s)??l,this._$Em=null}}requestUpdate(e,t,r,s=!1,i){if(e!==void 0){let o=this.constructor;if(s===!1&&(i=this[e]),r??=o.getPropertyOptions(e),!((r.hasChanged??ae)(i,t)||r.useDefault&&r.reflect&&i===this._$Ej?.get(e)&&!this.hasAttribute(o._$Eu(e,r))))return;this.C(e,t,r)}this.isUpdatePending===!1&&(this._$ES=this._$EP())}C(e,t,{useDefault:r,reflect:s,wrapped:i},o){r&&!(this._$Ej??=new Map).has(e)&&(this._$Ej.set(e,o??t??this[e]),i!==!0||o!==void 0)||(this._$AL.has(e)||(this.hasUpdated||r||(t=void 0),this._$AL.set(e,t)),s===!0&&this._$Em!==e&&(this._$Eq??=new Set).add(e))}async _$EP(){this.isUpdatePending=!0;try{await this._$ES}catch(t){Promise.reject(t)}let e=this.scheduleUpdate();return e!=null&&await e,!this.isUpdatePending}scheduleUpdate(){return this.performUpdate()}performUpdate(){if(!this.isUpdatePending)return;if(!this.hasUpdated){if(this.renderRoot??=this.createRenderRoot(),this._$Ep){for(let[s,i]of this._$Ep)this[s]=i;this._$Ep=void 0}let r=this.constructor.elementProperties;if(r.size>0)for(let[s,i]of r){let{wrapped:o}=i,l=this[s];o!==!0||this._$AL.has(s)||l===void 0||this.C(s,void 0,i,l)}}let e=!1,t=this._$AL;try{e=this.shouldUpdate(t),e?(this.willUpdate(t),this._$EO?.forEach(r=>r.hostUpdate?.()),this.update(t)):this._$EM()}catch(r){throw e=!1,this._$EM(),r}e&&this._$AE(t)}willUpdate(e){}_$AE(e){this._$EO?.forEach(t=>t.hostUpdated?.()),this.hasUpdated||(this.hasUpdated=!0,this.firstUpdated(e)),this.updated(e)}_$EM(){this._$AL=new Map,this.isUpdatePending=!1}get updateComplete(){return this.getUpdateComplete()}getUpdateComplete(){return this._$ES}shouldUpdate(e){return!0}update(e){this._$Eq&&=this._$Eq.forEach(t=>this._$ET(t,this[t])),this._$EM()}updated(e){}firstUpdated(e){}};_.elementStyles=[],_.shadowRootOptions={mode:"open"},_[V("elementProperties")]=new Map,_[V("finalized")]=new Map,En?.({ReactiveElement:_}),(oe.reactiveElementVersions??=[]).push("2.1.2");var Me=globalThis,mt=n=>n,le=Me.trustedTypes,ft=le?le.createPolicy("lit-html",{createHTML:n=>n}):void 0,xt="$lit$",A=`lit$${Math.random().toFixed(9).slice(2)}$`,wt="?"+A,Sn=`<${wt}>`,L=document,G=()=>L.createComment(""),Q=n=>n===null||typeof n!="object"&&typeof n!="function",Le=Array.isArray,An=n=>Le(n)||typeof n?.[Symbol.iterator]=="function",Ee=`[ 	
+\f\r]`,K=/<(?:(!--|\/[^a-zA-Z])|(\/?[a-zA-Z][^>\s]*)|(\/?$))/g,ht=/-->/g,bt=/>/g,P=RegExp(`>|${Ee}(?:([^\\s"'>=/]+)(${Ee}*=${Ee}*(?:[^ 	
+\f\r"'\`<>=]|("|')|))|$)`,"g"),vt=/'/g,yt=/"/g,$t=/^(?:script|style|textarea|title)$/i,Ie=n=>(e,...t)=>({_$litType$:n,strings:e,values:t}),a=Ie(1),z=Ie(2),zr=Ie(3),I=Symbol.for("lit-noChange"),c=Symbol.for("lit-nothing"),kt=new WeakMap,M=L.createTreeWalker(L,129);function Rt(n,e){if(!Le(n)||!n.hasOwnProperty("raw"))throw Error("invalid template strings array");return ft!==void 0?ft.createHTML(e):e}var Tn=(n,e)=>{let t=n.length-1,r=[],s,i=e===2?"<svg>":e===3?"<math>":"",o=K;for(let l=0;l<t;l++){let d=n[l],p,g,u=-1,f=0;for(;f<d.length&&(o.lastIndex=f,g=o.exec(d),g!==null);)f=o.lastIndex,o===K?g[1]==="!--"?o=ht:g[1]!==void 0?o=bt:g[2]!==void 0?($t.test(g[2])&&(s=RegExp("</"+g[2],"g")),o=P):g[3]!==void 0&&(o=P):o===P?g[0]===">"?(o=s??K,u=-1):g[1]===void 0?u=-2:(u=o.lastIndex-g[2].length,p=g[1],o=g[3]===void 0?P:g[3]==='"'?yt:vt):o===yt||o===vt?o=P:o===ht||o===bt?o=K:(o=P,s=void 0);let m=o===P&&n[l+1].startsWith("/>")?" ":"";i+=o===K?d+Sn:u>=0?(r.push(p),d.slice(0,u)+xt+d.slice(u)+A+m):d+A+(u===-2?l:m)}return[Rt(n,i+(n[t]||"<?>")+(e===2?"</svg>":e===3?"</math>":"")),r]},X=class n{constructor({strings:e,_$litType$:t},r){let s;this.parts=[];let i=0,o=0,l=e.length-1,d=this.parts,[p,g]=Tn(e,t);if(this.el=n.createElement(p,r),M.currentNode=this.el.content,t===2||t===3){let u=this.el.content.firstChild;u.replaceWith(...u.childNodes)}for(;(s=M.nextNode())!==null&&d.length<l;){if(s.nodeType===1){if(s.hasAttributes())for(let u of s.getAttributeNames())if(u.endsWith(xt)){let f=g[o++],m=s.getAttribute(u).split(A),R=/([.?@])?(.*)/.exec(f);d.push({type:1,index:i,name:R[2],strings:m,ctor:R[1]==="."?Ae:R[1]==="?"?Te:R[1]==="@"?Ce:q}),s.removeAttribute(u)}else u.startsWith(A)&&(d.push({type:6,index:i}),s.removeAttribute(u));if($t.test(s.tagName)){let u=s.textContent.split(A),f=u.length-1;if(f>0){s.textContent=le?le.emptyScript:"";for(let m=0;m<f;m++)s.append(u[m],G()),M.nextNode(),d.push({type:2,index:++i});s.append(u[f],G())}}}else if(s.nodeType===8)if(s.data===wt)d.push({type:2,index:i});else{let u=-1;for(;(u=s.data.indexOf(A,u+1))!==-1;)d.push({type:7,index:i}),u+=A.length-1}i++}}static createElement(e,t){let r=L.createElement("template");return r.innerHTML=e,r}};function F(n,e,t=n,r){if(e===I)return e;let s=r!==void 0?t._$Co?.[r]:t._$Cl,i=Q(e)?void 0:e._$litDirective$;return s?.constructor!==i&&(s?._$AO?.(!1),i===void 0?s=void 0:(s=new i(n),s._$AT(n,t,r)),r!==void 0?(t._$Co??=[])[r]=s:t._$Cl=s),s!==void 0&&(e=F(n,s._$AS(n,e.values),s,r)),e}var Se=class{constructor(e,t){this._$AV=[],this._$AN=void 0,this._$AD=e,this._$AM=t}get parentNode(){return this._$AM.parentNode}get _$AU(){return this._$AM._$AU}u(e){let{el:{content:t},parts:r}=this._$AD,s=(e?.creationScope??L).importNode(t,!0);M.currentNode=s;let i=M.nextNode(),o=0,l=0,d=r[0];for(;d!==void 0;){if(o===d.index){let p;d.type===2?p=new Y(i,i.nextSibling,this,e):d.type===1?p=new d.ctor(i,d.name,d.strings,this,e):d.type===6&&(p=new Pe(i,this,e)),this._$AV.push(p),d=r[++l]}o!==d?.index&&(i=M.nextNode(),o++)}return M.currentNode=L,s}p(e){let t=0;for(let r of this._$AV)r!==void 0&&(r.strings!==void 0?(r._$AI(e,r,t),t+=r.strings.length-2):r._$AI(e[t])),t++}},Y=class n{get _$AU(){return this._$AM?._$AU??this._$Cv}constructor(e,t,r,s){this.type=2,this._$AH=c,this._$AN=void 0,this._$AA=e,this._$AB=t,this._$AM=r,this.options=s,this._$Cv=s?.isConnected??!0}get parentNode(){let e=this._$AA.parentNode,t=this._$AM;return t!==void 0&&e?.nodeType===11&&(e=t.parentNode),e}get startNode(){return this._$AA}get endNode(){return this._$AB}_$AI(e,t=this){e=F(this,e,t),Q(e)?e===c||e==null||e===""?(this._$AH!==c&&this._$AR(),this._$AH=c):e!==this._$AH&&e!==I&&this._(e):e._$litType$!==void 0?this.$(e):e.nodeType!==void 0?this.T(e):An(e)?this.k(e):this._(e)}O(e){return this._$AA.parentNode.insertBefore(e,this._$AB)}T(e){this._$AH!==e&&(this._$AR(),this._$AH=this.O(e))}_(e){this._$AH!==c&&Q(this._$AH)?this._$AA.nextSibling.data=e:this.T(L.createTextNode(e)),this._$AH=e}$(e){let{values:t,_$litType$:r}=e,s=typeof r=="number"?this._$AC(e):(r.el===void 0&&(r.el=X.createElement(Rt(r.h,r.h[0]),this.options)),r);if(this._$AH?._$AD===s)this._$AH.p(t);else{let i=new Se(s,this),o=i.u(this.options);i.p(t),this.T(o),this._$AH=i}}_$AC(e){let t=kt.get(e.strings);return t===void 0&&kt.set(e.strings,t=new X(e)),t}k(e){Le(this._$AH)||(this._$AH=[],this._$AR());let t=this._$AH,r,s=0;for(let i of e)s===t.length?t.push(r=new n(this.O(G()),this.O(G()),this,this.options)):r=t[s],r._$AI(i),s++;s<t.length&&(this._$AR(r&&r._$AB.nextSibling,s),t.length=s)}_$AR(e=this._$AA.nextSibling,t){for(this._$AP?.(!1,!0,t);e!==this._$AB;){let r=mt(e).nextSibling;mt(e).remove(),e=r}}setConnected(e){this._$AM===void 0&&(this._$Cv=e,this._$AP?.(e))}},q=class{get tagName(){return this.element.tagName}get _$AU(){return this._$AM._$AU}constructor(e,t,r,s,i){this.type=1,this._$AH=c,this._$AN=void 0,this.element=e,this.name=t,this._$AM=s,this.options=i,r.length>2||r[0]!==""||r[1]!==""?(this._$AH=Array(r.length-1).fill(new String),this.strings=r):this._$AH=c}_$AI(e,t=this,r,s){let i=this.strings,o=!1;if(i===void 0)e=F(this,e,t,0),o=!Q(e)||e!==this._$AH&&e!==I,o&&(this._$AH=e);else{let l=e,d,p;for(e=i[0],d=0;d<i.length-1;d++)p=F(this,l[r+d],t,d),p===I&&(p=this._$AH[d]),o||=!Q(p)||p!==this._$AH[d],p===c?e=c:e!==c&&(e+=(p??"")+i[d+1]),this._$AH[d]=p}o&&!s&&this.j(e)}j(e){e===c?this.element.removeAttribute(this.name):this.element.setAttribute(this.name,e??"")}},Ae=class extends q{constructor(){super(...arguments),this.type=3}j(e){this.element[this.name]=e===c?void 0:e}},Te=class extends q{constructor(){super(...arguments),this.type=4}j(e){this.element.toggleAttribute(this.name,!!e&&e!==c)}},Ce=class extends q{constructor(e,t,r,s,i){super(e,t,r,s,i),this.type=5}_$AI(e,t=this){if((e=F(this,e,t,0)??c)===I)return;let r=this._$AH,s=e===c&&r!==c||e.capture!==r.capture||e.once!==r.once||e.passive!==r.passive,i=e!==c&&(r===c||s);s&&this.element.removeEventListener(this.name,this,r),i&&this.element.addEventListener(this.name,this,e),this._$AH=e}handleEvent(e){typeof this._$AH=="function"?this._$AH.call(this.options?.host??this.element,e):this._$AH.handleEvent(e)}},Pe=class{constructor(e,t,r){this.element=e,this.type=6,this._$AN=void 0,this._$AM=t,this.options=r}get _$AU(){return this._$AM._$AU}_$AI(e){F(this,e)}};var Cn=Me.litHtmlPolyfillSupport;Cn?.(X,Y),(Me.litHtmlVersions??=[]).push("3.3.3");var _t=(n,e,t)=>{let r=t?.renderBefore??e,s=r._$litPart$;if(s===void 0){let i=t?.renderBefore??null;r._$litPart$=s=new Y(e.insertBefore(G(),i),i,void 0,t??{})}return s._$AI(n),s};var Oe=globalThis,y=class extends _{constructor(){super(...arguments),this.renderOptions={host:this},this._$Do=void 0}createRenderRoot(){let e=super.createRenderRoot();return this.renderOptions.renderBefore??=e.firstChild,e}update(e){let t=this.render();this.hasUpdated||(this.renderOptions.isConnected=this.isConnected),super.update(e),this._$Do=_t(t,this.renderRoot,this.renderOptions)}connectedCallback(){super.connectedCallback(),this._$Do?.setConnected(!0)}disconnectedCallback(){super.disconnectedCallback(),this._$Do?.setConnected(!1)}render(){return I}};y._$litElement$=!0,y.finalized=!0,Oe.litElementHydrateSupport?.({LitElement:y});var Pn=Oe.litElementPolyfillSupport;Pn?.({LitElement:y});(Oe.litElementVersions??=[]).push("4.2.2");var de=(n,e)=>z`<svg class=${e} viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor"
+    stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${n}</svg>`,ce=()=>de(z`<rect x="3.5" y="7" width="9" height="6.5" rx="1.2" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />`,"lock"),Et=()=>de(z`<path d="M3 8.5l3.2 3L13 4.5" />`,"check");var St=()=>de(z`<path d="M8 2.5l6 10.5H2z" /><path d="M8 7v3M8 11.6v.1" />`,"warn"),At=()=>de(z`<path d="M13 8a5 5 0 0 1-8.6 3.4M3 8a5 5 0 0 1 8.6-3.4" /><path d="M11.6 2v2.6H9M4.4 14v-2.6H7" />`,"sync");var Mn=/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i;function Ne(n){try{return new URL(n).host.replace(/^www\./i,"").toLowerCase()}catch{return""}}function Tt(n,e){if(!/^https?:/i.test(e))return!1;let t=Mn.exec(n.trim())?.[1]?.toLowerCase().replace(/^www\./,"");return t?t!==Ne(e):!1}var Ln=/^evolve-chart:([A-Za-z0-9_.-]{1,128})\/([a-z0-9_]{1,64})$/;function Ct(n,e){return`${n}/${e}`}function Fe(n){if(!n)return!1;let e=n.trim().toLowerCase();if(e==="{sql}")return!0;if(e.startsWith("{sql")&&e.endsWith("}")){let t=e.slice(4,-1);return t===""||t.startsWith(" ")||t.startsWith("	")||t.startsWith(",")}return e==="anofox-viz"||e==="anofox"||e==="viz"}function In(n){let e=n.trim();return e.length>=2&&(e.startsWith('"')&&e.endsWith('"')||e.startsWith("'")&&e.endsWith("'"))?e.slice(1,-1):e}function qe(n){let e=new Map,t=[],r=!0;for(let l of n.replace(/\r\n?/g,`
+`).split(`
+`)){if(r){let d=l.trimStart();if(d.startsWith("#|")){let p=d.slice(2),g=p.indexOf(":");if(g!==-1){let u=p.slice(0,g).trim().toLowerCase(),f=In(p.slice(g+1));e.set(u,f)}continue}if(d===""&&e.size===0)continue;r=!1}t.push(l)}let s=e.get("include")?.toLowerCase()!=="false",i=e.get("label"),o=e.get("fig-cap")??e.get("tbl-cap")??e.get("caption");return{include:s,...i?{label:i}:{},...o?{caption:o}:{},sql:t.join(`
+`)}}function Pt(n){for(let e of ze(n))if(e.t==="code"&&Fe(e.lang)&&qe(e.v).include)return!0;return!1}function ze(n){return Ot(n.replace(/\r\n?/g,`
+`).split(`
+`),0)}var Mt=/^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/,Lt=/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,It=/^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*?)[ \t]*$/,Be=/^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,ue=/^ {0,3}>[ \t]?(.*)$/,On=/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;function Nn(n){return Mt.test(n)||Lt.test(n)||It.test(n)||ue.test(n)||Be.test(n)}function Ot(n,e){let t=[],r=0;for(;r<n.length;){let s=n[r];if(s.trim()===""){r+=1;continue}let i=It.exec(s);if(i){let p=i[1],g=[];for(r+=1;r<n.length&&!n[r].trim().startsWith(p);)g.push(n[r]),r+=1;r+=1,t.push({t:"code",...i[2]?{lang:i[2]}:{},v:g.join(`
+`)});continue}let o=Mt.exec(s);if(o){t.push({t:"h",level:o[1].length,c:T(o[2])}),r+=1;continue}if(Lt.test(s)){t.push({t:"hr"}),r+=1;continue}if(s.includes("|")&&r+1<n.length&&On.test(n[r+1])){let p=De(s),g=De(n[r+1]);if(p.length===g.length&&p.length>0){let u=[];for(r+=2;r<n.length&&n[r].includes("|")&&n[r].trim()!=="";)u.push(Dn(De(n[r]),p.length).map(T)),r+=1;t.push({t:"table",align:g.map(Bn),head:p.map(T),rows:u});continue}}if(ue.test(s)){let p=[];for(;r<n.length&&ue.test(n[r]);)p.push(ue.exec(n[r])[1]),r+=1;t.push(e>=6?{t:"p",c:[{t:"text",v:p.join(" ")}]}:{t:"quote",c:Ot(p,e+1)});continue}let l=Be.exec(s);if(l){let p=/\d/.test(l[2]),g=[];for(;r<n.length;){let u=Be.exec(n[r]);if(u&&/\d/.test(u[2])===p)g.push(u[3]),r+=1;else{if(u||n[r].trim()===""||!/^\s+\S/.test(n[r]))break;g[g.length-1]+=" "+n[r].trim(),r+=1}}t.push({t:p?"ol":"ul",items:g.map(T)});continue}let d=[s.trim()];for(r+=1;r<n.length&&n[r].trim()!==""&&!Nn(n[r]);)d.push(n[r].trim()),r+=1;t.push({t:"p",c:T(d.join(" "))})}return t}function De(n){let e=[],t="";for(let r=0;r<n.length;r+=1){let s=n[r];s==="\\"&&n[r+1]==="|"?(t+="|",r+=1):s==="|"?(e.push(t),t=""):t+=s}return e.push(t),e.length>0&&e[0].trim()===""&&e.shift(),e.length>0&&e[e.length-1].trim()===""&&e.pop(),e.map(r=>r.trim())}function Dn(n,e){let t=n.slice(0,e);for(;t.length<e;)t.push("");return t}function Bn(n){let e=n.startsWith(":"),t=n.endsWith(":");return e&&t?"center":t?"right":e?"left":null}var Fn=/^(?:https?:\/\/|mailto:)\S+$/i;function qn(n){if(!Fn.test(n))return!1;for(let e=0;e<n.length;e+=1)if(n.charCodeAt(e)<32)return!1;return!0}function O(n,e){let t=n[n.length-1];e.t==="text"&&t?.t==="text"?t.v+=e.v:n.push(e)}function T(n){let e=[],t=0,r=s=>O(e,{t:"text",v:s});for(;t<n.length;){let s=n[t];if(s==="\\"&&t+1<n.length&&/[\\`*_[\]()#+\-.!|>~]/.test(n[t+1])){r(n[t+1]),t+=2;continue}if(s==="`"){let i=1;for(;n[t+i]==="`";)i+=1;let o="`".repeat(i),l=n.indexOf(o,t+i);if(l!==-1){O(e,{t:"code",v:n.slice(t+i,l).trim()}),t=l+i;continue}r(o),t+=i;continue}if(s==="["&&n[t+1]==="["){let i=n.indexOf("]]",t+2);if(i!==-1){let o=n.slice(t+2,i);if(o.trim()!==""&&!o.includes(`
+`)&&!o.includes("[")){let l=o.indexOf("|"),d=(l===-1?o:o.slice(0,l)).trim(),p=l===-1?void 0:o.slice(l+1).trim();if(d){O(e,{t:"wikilink",target:d,...p?{label:p}:{}}),t=i+2;continue}}}}if((s==="["||s==="!"&&n[t+1]==="[")&&!(s==="["&&n[t+1]==="[")){let i=s==="!",o=i?t+1:t,l=zn(n,o);if(l!==-1&&n[l+1]==="("){let d=n.indexOf(")",l+2);if(d!==-1){let p=n.slice(o+1,l),g=n.slice(l+2,d).trim().split(/\s+/)[0]??"";if(i){let u=Ln.exec(g);u?O(e,{t:"chart",comparison:u[1],chart:u[2],alt:p}):r(p),t=d+1;continue}if(qn(g)){O(e,{t:"link",href:g,c:T(p)}),t=d+1;continue}}}}if((s==="*"||s==="_")&&n[t+1]===s){let i=n.indexOf(s+s,t+2);if(i>t+2){O(e,{t:"strong",c:T(n.slice(t+2,i))}),t=i+2;continue}}if(s==="*"||s==="_"){let i=n[t-1];if((s==="*"||i===void 0||/[\s([{>,.;:!?"'-]/.test(i))&&n[t+1]!==void 0&&!/\s/.test(n[t+1])){let l=n.indexOf(s,t+1);for(;l!==-1&&(n[l+1]===s||/\s/.test(n[l-1]));)l=n[l+1]===s?n.indexOf(s,l+2):n.indexOf(s,l+1);if(l>t+1){let d=n[l+1];if(s==="*"||d===void 0||/[\s)\]}<,.;:!?"'-]/.test(d)){O(e,{t:"em",c:T(n.slice(t+1,l))}),t=l+1;continue}}}}r(s),t+=1}return e}function zn(n,e){let t=0;for(let r=e;r<n.length;r+=1){let s=n[r];if(s==="\\")r+=1;else if(s==="[")t+=1;else if(s==="]"&&(t-=1,t===0))return r}return-1}var He,pe,ge=0,Hn=/^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/;function me(n,e,t){He=e,pe=t,ge=0;try{return a`${ze(n).map(Bt)}`}finally{He=void 0,pe=void 0,ge=0}}function Dt(n){return n.map(e=>{switch(e.t){case"text":case"code":return e.v;case"wikilink":return e.label??e.target;case"chart":return e.alt;default:return Dt(e.c)}}).join("")}function E(n){return n.map(e=>{switch(e.t){case"text":return a`${e.v}`;case"strong":return a`<strong>${E(e.c)}</strong>`;case"em":return a`<em>${E(e.c)}</em>`;case"code":return a`<code>${e.v}</code>`;case"link":return a`<a
+          href=${e.href}
+          rel="noopener noreferrer"
+          class=${Tt(Dt(e.c),e.href)?"link-mismatch":""}
+          title=${`Opens ${Ne(e.href)||e.href}`}
+          >${E(e.c)}</a
+        >`;case"chart":{let t=He?.get(Ct(e.comparison,e.chart));return t?a`<figure class="chart"><img src=${t.src} alt=${t.alt} /></figure>`:a`${e.alt}`}case"wikilink":return a`<button
+          type="button"
+          class="wikilink"
+          title=${e.target}
+          @click=${t=>t.currentTarget.dispatchEvent(new CustomEvent("escurel-wikilink",{detail:`[[${e.target}]]`,bubbles:!0,composed:!0}))}
+        >
+          ${e.label??e.target}
+        </button>`}})}function Bt(n){switch(n.t){case"h":return Wn(n.level,E(n.c));case"p":return a`<p>${E(n.c)}</p>`;case"ul":return a`<ul>
+        ${n.items.map(e=>a`<li>${E(e)}</li>`)}
+      </ul>`;case"ol":return a`<ol>
+        ${n.items.map(e=>a`<li>${E(e)}</li>`)}
+      </ol>`;case"code":{if(Fe(n.lang)){let e=qe(n.v);if(!e.include)return a``;let t=ge;ge+=1;let r=pe?.find(i=>e.label&&i.label===e.label)??pe?.find(i=>i.index===t),s=e.caption??r?.caption;return r?.src&&Hn.test(r.src)?a`<figure
+            class="anofox-viz"
+            data-viz-kind=${r.kind}
+            data-viz-label=${r.label}
+          >
+            <img
+              src=${r.src}
+              alt=${s??r.label??"Anofox visualization"}
+            />
+            <div class="viz-footer">
+              ${s?a`<figcaption>${s}</figcaption>`:a`<span></span>`}
+              <details class="viz-sql">
+                <summary>SQL</summary>
+                <pre><code>${e.sql}</code></pre>
+              </details>
+            </div>
+          </figure>`:r?.error?a`<figure class="anofox-viz anofox-viz-error" data-viz-label=${r.label}>
+            <div class="viz-error-msg">${r.error}</div>
+            ${s?a`<figcaption>${s}</figcaption>`:""}
+            <details class="viz-sql">
+              <summary>SQL</summary>
+              <pre><code>${e.sql}</code></pre>
+            </details>
+          </figure>`:a`<figure class="anofox-viz anofox-viz-pending">
+          <div class="viz-pending-msg">
+            ${s?`${s} \u2014 `:""}Anofox visualization
+          </div>
+          <details class="viz-sql">
+            <summary>SQL</summary>
+            <pre><code>${e.sql}</code></pre>
+          </details>
+        </figure>`}return a`<pre><code>${n.v}</code></pre>`}case"quote":return a`<blockquote>${n.c.map(Bt)}</blockquote>`;case"hr":return a`<hr />`;case"table":return a`<div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              ${n.head.map((e,t)=>a`<th class=${Nt(n.align[t])} scope="col">${E(e)}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${n.rows.map(e=>a`<tr>
+                  ${e.map((t,r)=>a`<td class=${Nt(n.align[r])}>${E(t)}</td>`)}
+                </tr>`)}
+          </tbody>
+        </table>
+      </div>`}}function Nt(n){return n?`align-${n}`:""}function Wn(n,e){switch(n){case 1:return a`<h1>${e}</h1>`;case 2:return a`<h2>${e}</h2>`;case 3:return a`<h3>${e}</h3>`;case 4:return a`<h4>${e}</h4>`;case 5:return a`<h5>${e}</h5>`;default:return a`<h6>${e}</h6>`}}var Ft=x`
+  .md > :first-child {
+    margin-top: 0;
+  }
+  .md > :last-child {
+    margin-bottom: 0;
+  }
+  .md h1,
+  .md h2,
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 1.1em 0 0.4em;
+  }
+  .md h1 {
+    font-size: 1.35em;
+  }
+  .md h2 {
+    font-size: 1.15em;
+  }
+  .md h3,
+  .md h4,
+  .md h5,
+  .md h6 {
+    font-size: 1em;
+  }
+  .md p,
+  .md ul,
+  .md ol,
+  .md pre,
+  .md blockquote {
+    margin: 0.5em 0;
+  }
+  .md ul,
+  .md ol {
+    padding-left: 1.6em;
+  }
+  .md code {
+    font-family: var(--vscode-editor-font-family);
+    font-size: 0.95em;
+    background: var(--vscode-textCodeBlock-background);
+    padding: 0 0.3em;
+    border-radius: 2px;
+  }
+  .md pre {
+    background: var(--vscode-textCodeBlock-background);
+    padding: 8px 12px;
+    overflow-x: auto;
+  }
+  .md pre code {
+    background: none;
+    padding: 0;
+  }
+  .md blockquote {
+    border-left: 3px solid var(--escurel-border);
+    padding-left: 12px;
+    color: var(--escurel-muted);
+  }
+  .md hr {
+    border: 0;
+    border-top: 1px solid var(--escurel-border);
+  }
+  .md a {
+    color: var(--vscode-textLink-foreground);
+  }
+  .md a:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md a.link-mismatch {
+    outline: 1px dashed var(--vscode-editorWarning-foreground);
+    outline-offset: 2px;
+  }
+  .md a:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+  }
+  .md .wikilink {
+    all: unset;
+    cursor: pointer;
+    color: var(--vscode-textLink-foreground);
+    border-bottom: 1px dotted currentColor;
+  }
+  .md .wikilink:hover {
+    color: var(--vscode-textLink-activeForeground);
+  }
+  .md .wikilink:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 1px;
+  }
+  /* The one colour of its own: Evolve's SVG draws dark text on a transparent background, which is
+     unreadable on a dark theme, so the chart sits on a light panel. */
+  .md figure.chart {
+    margin: 0.6em 0;
+  }
+  .md figure.chart img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    background: white;
+    padding: 6px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 3px;
+  }
+  .md p,
+  .md li,
+  .md blockquote {
+    max-width: 72ch;
+  }
+  .md figure.anofox-viz {
+    margin: 1em 0;
+    padding: 12px 14px 10px;
+    border: 1px solid var(--escurel-border);
+    border-radius: 8px;
+    max-width: 920px;
+    background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  }
+  .md figure.anofox-viz img {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    max-height: 460px;
+    height: auto;
+    margin-inline: auto;
+    border-radius: 4px;
+  }
+  .md figure.anofox-viz .viz-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px 14px;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--escurel-border);
+  }
+  .md figure.anofox-viz figcaption {
+    flex: 1 1 220px;
+    margin: 0;
+    font-size: 0.85em;
+    color: var(--escurel-muted);
+    line-height: 1.4;
+  }
+  .md figure.anofox-viz details.viz-sql {
+    margin: 0;
+    font-size: 0.8em;
+    color: var(--escurel-muted);
+  }
+  .md figure.anofox-viz details.viz-sql[open] {
+    flex: 1 0 100%;
+  }
+  .md figure.anofox-viz details.viz-sql summary {
+    cursor: pointer;
+    user-select: none;
+    text-align: right;
+  }
+  .md figure.anofox-viz details.viz-sql pre {
+    margin: 6px 0 0;
+    font-size: 0.92em;
+  }
+  .md figure.anofox-viz-error {
+    border-color: var(--vscode-errorForeground);
+  }
+  .md .viz-error-msg {
+    color: var(--vscode-errorForeground);
+    font-size: 0.9em;
+  }
+  .md .viz-pending-msg {
+    color: var(--escurel-muted);
+    font-size: 0.9em;
+  }
+  .md .table-wrap {
+    overflow-x: auto;
+    margin: 0.6em 0;
+  }
+  .md table {
+    border-collapse: collapse;
+    min-width: 40%;
+  }
+  .md th,
+  .md td {
+    border: 1px solid var(--escurel-border);
+    padding: 4px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .md th {
+    font-weight: 600;
+    background: var(--vscode-editorWidget-background);
+  }
+  .md .align-right {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .md .align-center {
+    text-align: center;
+  }
+`;function qt(n,e){return n===void 0||n.includes(e)}var jn={attribute:!0,type:String,converter:U,reflect:!1,hasChanged:ae},Vn=(n=jn,e,t)=>{let{kind:r,metadata:s}=t,i=globalThis.litPropertyMetadata.get(s);if(i===void 0&&globalThis.litPropertyMetadata.set(s,i=new Map),r==="setter"&&((n=Object.create(n)).wrapped=!0),i.set(t.name,n),r==="accessor"){let{name:o}=t;return{set(l){let d=e.get.call(this);e.set.call(this,l),this.requestUpdate(o,d,n,!0,l)},init(l){return l!==void 0&&this.C(o,void 0,n,l),l}}}if(r==="setter"){let{name:o}=t;return function(l){let d=this[o];e.call(this,l),this.requestUpdate(o,d,n,!0,l)}}throw Error("Unsupported decorator location: "+r)};function v(n){return(e,t)=>typeof t=="object"?Vn(n,e,t):((r,s,i)=>{let o=s.hasOwnProperty(i);return s.constructor.createProperty(i,r),o?Object.getOwnPropertyDescriptor(s,i):void 0})(n,e,t)}function N(n){return v({...n,state:!0,attribute:!1})}var H=x`
+  :host {
+    --escurel-skill: var(--vscode-charts-purple, #6D28D9);
+    --escurel-instance: var(--vscode-charts-blue, #0B4F4A);
+    --escurel-event: var(--vscode-charts-orange, #B45309);
+    --escurel-run: var(--vscode-charts-green, #047857);
+    --escurel-run-failed: var(--vscode-errorForeground, #B91C1C);
+    /* One colour for every rule: in high contrast that is contrastBorder, otherwise rules alternated
+       between it and the widget border. Outer leaf falls back to Nidorel Light border. */
+    --escurel-border: var(
+      --vscode-contrastBorder,
+      var(--vscode-widget-border, var(--vscode-panel-border, #E2E8F0))
+    );
+    --escurel-muted: var(--vscode-descriptionForeground, #475569);
+    color: var(--vscode-foreground, #0F172A);
+    font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+    font-size: var(--vscode-font-size, 13px);
+    background: var(--vscode-editor-background, #FFFFFF);
+    display: block;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    /* High-contrast themes paint buttons black on black and rely on this border to
+       show where one is; VS Code sets both tokens only there, so light and dark
+       stay borderless. A transparent border here made every button in every
+       webview indistinguishable from text in high contrast. */
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 2px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  button:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: 1px;
+  }
+  /* The one thing to do on a page: the filled button of the VS Code theme (Nidorel teal outside VS Code). */
+  button.primary {
+    background: var(--vscode-button-background, #0B4F4A);
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  button.primary:hover {
+    background: var(--vscode-button-hoverBackground, #093E3A);
+  }
+  .chip {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 9px;
+    font-size: 0.85em;
+    line-height: 1.6;
+    background: var(--vscode-badge-background, #F8FAFC);
+    color: var(--vscode-badge-foreground, #0F172A);
+    /* High contrast drops the fill; the outline keeps it a chip. Transparent elsewhere. */
+    border: 1px solid var(--vscode-contrastBorder, transparent);
+  }
+  .muted {
+    color: var(--escurel-muted);
+  }
+  @keyframes escurel-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes escurel-progress-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(320%);
+    }
+  }
+  .escurel-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 1.75px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -2px;
+    margin-right: 6px;
+    flex-shrink: 0;
+    animation: escurel-spin 0.7s linear infinite;
+  }
+  .escurel-progress-bar {
+    position: sticky;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 20;
+    height: 2px;
+    width: 100%;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--vscode-button-background, #0B4F4A) 15%, transparent);
+    pointer-events: none;
+    flex-shrink: 0;
+  }
+  .escurel-progress-bar::after {
+    content: '';
+    display: block;
+    height: 100%;
+    width: 32%;
+    border-radius: 999px;
+    background: var(--vscode-button-background, #0B4F4A);
+    animation: escurel-progress-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  button.btn-busy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  /* For people who ask the system for less motion. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+  /* When the system forces colours, state must not rest on fills: keep every chip, badge and button
+     outlined, in the system's own colours. */
+  @media (forced-colors: active) {
+    .chip,
+    .badge,
+    button {
+      border: 1px solid ButtonText;
+      forced-color-adjust: auto;
+    }
+  }
+`,zt=x`
+  .split {
+    position: relative;
+    display: inline-flex;
+    vertical-align: middle;
+  }
+  .split .primary,
+  .split .chevron {
+    border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    padding: 2px 10px;
+    color: var(--vscode-button-foreground, #FFFFFF);
+  }
+  .split .primary {
+    border-radius: 2px 0 0 2px;
+  }
+  .split .chevron {
+    border-radius: 0 2px 2px 0;
+    padding: 2px 6px;
+    border-left: 1px solid var(--vscode-editor-background, #FFFFFF);
+  }
+  .skill-button .primary,
+  .skill-button .chevron {
+    /* Dark and high-contrast themes define charts.purple as a LIGHT purple, which made the white
+       label about 3:1. Mixing in black keeps the hue and the label above 4.5:1 in every theme. */
+    background: color-mix(in srgb, var(--escurel-skill) 62%, black);
+  }
+  .instance-button .primary {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-instance);
+    font-weight: 600;
+  }
+  .instance-button .chevron {
+    background: var(--vscode-button-secondaryBackground, #F8FAFC);
+    color: var(--escurel-skill);
+  }
+  .split [role='menu'] {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 5;
+    min-width: 240px;
+    margin: 0;
+    padding: 4px 0;
+    list-style: none;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #FFFFFF));
+    color: var(--vscode-menu-foreground, var(--vscode-foreground, #0F172A));
+    border: 1px solid var(--vscode-menu-border, var(--escurel-border));
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(15, 23, 42, 0.12));
+  }
+  .split [role='menu'].up {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
+  .split [role='menuitem'] {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 4px 12px;
+    border: 0;
+    border-radius: 0;
+    color: inherit;
+  }
+  .split [role='menuitem']:hover,
+  .split [role='menuitem']:focus-visible {
+    background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground, #F8FAFC));
+    color: var(--vscode-menu-selectionForeground, inherit);
+    outline: 1px solid var(--vscode-focusBorder, #0B4F4A);
+    outline-offset: -1px;
+  }
+  .split .menu-header {
+    padding: 2px 12px 6px;
+    font-size: 0.85em;
+    color: var(--escurel-muted);
+  }
+`,Ht=x`
+  escurel-field {
+    display: contents;
+  }
+  .field {
+    display: grid;
+    grid-template-columns: minmax(120px, 180px) 1fr;
+    gap: 4px 12px;
+    align-items: center;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--escurel-border);
+  }
+  .name {
+    color: var(--escurel-muted);
+  }
+  .required {
+    color: var(--vscode-editorWarning-foreground, #B45309);
+  }
+  .badge {
+    border: 1px solid var(--escurel-border);
+    border-radius: 9px;
+    padding: 0 8px;
+  }
+  .links {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .markdown {
+    white-space: pre-wrap;
+    font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+  }
+  input,
+  textarea {
+    font: inherit;
+    color: var(--vscode-input-foreground, #0F172A);
+    background: var(--vscode-input-background, #FFFFFF);
+    border: 1px solid var(--vscode-input-border, var(--escurel-border));
+    border-radius: 2px;
+    padding: 2px 6px;
+  }
+  input:disabled,
+  textarea:disabled {
+    opacity: 0.8;
+  }
+`;var he={attention:"needs attention",ok:"ok",neutral:""},D=class extends y{constructor(){super(...arguments);this.values={};this.errors={}}static{this.styles=[H,x`
+      :host {
+        background: transparent;
+      }
+      section.augment-section {
+        margin: 12px 0;
+      }
+      h2 {
+        font-size: 1.1em;
+        margin: 0 0 6px;
+      }
+      .augment-text,
+      .augment-empty,
+      .augment-unavailable,
+      .form-hint {
+        color: var(--escurel-muted);
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 2px 8px 2px 0;
+        border-bottom: 1px solid var(--escurel-border);
+      }
+      th {
+        color: var(--escurel-muted);
+        font-weight: normal;
+      }
+      .facts {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 2px 12px;
+        margin: 0;
+      }
+      .facts dt {
+        color: var(--escurel-muted);
+      }
+      .facts dd {
+        margin: 0;
+      }
+      .tone {
+        margin-left: 6px;
+        border: 1px solid currentColor;
+        border-radius: 2px;
+        padding: 0 4px;
+        font-size: 0.9em;
+      }
+      .tone.attention {
+        color: var(--vscode-editorWarning-foreground);
+      }
+      ul.list {
+        margin: 0;
+        padding-left: 18px;
+      }
+      .detail {
+        color: var(--escurel-muted);
+        margin-left: 6px;
+      }
+      .augment-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 8px 0;
+      }
+      button.primary,
+      form button[type='submit'] {
+        color: var(--vscode-button-secondaryForeground);
+        background: var(--vscode-button-secondaryBackground);
+      }
+      button.link {
+        color: var(--vscode-textLink-foreground);
+        padding: 0;
+        border: none;
+      }
+      form {
+        border: 1px solid var(--escurel-border);
+        border-radius: 2px;
+        padding: 8px 12px;
+        margin: 8px 0;
+        display: grid;
+        gap: 8px;
+      }
+      form h3 {
+        margin: 0;
+        font-size: 1em;
+      }
+      label {
+        display: grid;
+        gap: 2px;
+      }
+      textarea,
+      input[type='text'],
+      select {
+        font: inherit;
+        color: var(--vscode-input-foreground);
+        background: var(--vscode-input-background);
+        border: 1px solid var(--vscode-input-border, var(--escurel-border));
+        padding: 2px 4px;
+      }
+      .field-error,
+      .form-result.problem {
+        color: var(--vscode-errorForeground);
+      }
+    `]}emit(t,r){this.dispatchEvent(new CustomEvent(t,{detail:r,bubbles:!0,composed:!0}))}setValue(t,r,s){this.values={...this.values,[t]:{...this.values[t],[r]:s}}}submit(t,r){t.preventDefault();let s=this.values[r.id]??{},i={};for(let l of r.fields){let d=s[l.name];l.kind==="bool"?i[l.name]=d===!0:i[l.name]=typeof d=="string"?d:""}let o=r.fields.find(l=>l.required&&l.kind!=="bool"&&!String(i[l.name]).trim());if(o){this.errors={...this.errors,[r.id]:`${o.label} is required.`};return}this.errors={...this.errors,[r.id]:""},this.emit("augment-form",{id:r.id,values:i})}block(t){switch(t.type){case"text":return a`<p class="augment-text">${t.text}</p>`;case"facts":return a`<dl class="facts">
+          ${t.rows.map(r=>a`<dt>${r.label}</dt>
+                <dd>
+                  ${r.value}${r.tone&&he[r.tone]?a`<span class="tone ${r.tone}">${he[r.tone]}</span>`:c}
+                </dd>`)}
+        </dl>`;case"table":return a`<table>
+          <thead>
+            <tr>
+              ${t.columns.map(r=>a`<th scope="col">${r}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${t.rows.map(r=>a`<tr>
+                ${r.map((s,i)=>a`<td data-label=${t.columns[i]??""}>${s}</td>`)}
+              </tr>`)}
+          </tbody>
+        </table>`;case"list":return a`<ul class="list">
+          ${t.items.map(r=>a`<li>
+                ${r.key?a`<button class="link" @click=${()=>this.emit("augment-action",{id:r.key})}>
+                      ${r.label}
+                    </button>`:a`<span>${r.label}</span>`}
+                ${r.detail?a`<span class="detail">${r.detail}</span>`:c}
+                ${r.tone&&he[r.tone]?a`<span class="tone ${r.tone}">${he[r.tone]}</span>`:c}
+              </li>`)}
+        </ul>`}}field(t,r){let s=this.values[t.id]?.[r.name],i=a`${r.label}${r.required?a` <span aria-hidden="true">*</span>`:c}`;switch(r.kind){case"textarea":return a`<label
+          >${i}<textarea
+            rows="3"
+            maxlength=${r.maxLength}
+            .value=${typeof s=="string"?s:""}
+            @input=${o=>this.setValue(t.id,r.name,o.target.value)}
+          ></textarea
+        ></label>`;case"enum":return a`<label
+          >${i}<select
+            @change=${o=>this.setValue(t.id,r.name,o.target.value)}
+          >
+            <option value="" ?selected=${!s}></option>
+            ${r.values?.map(o=>a`<option value=${o} ?selected=${s===o}>${o}</option>`)}
+          </select></label
+        >`;case"bool":return a`<label
+          ><span
+            ><input
+              type="checkbox"
+              .checked=${s===!0}
+              @change=${o=>this.setValue(t.id,r.name,o.target.checked)}
+            />
+            ${r.label}</span
+          ></label
+        >`;default:return a`<label
+          >${i}<input
+            type="text"
+            maxlength=${r.maxLength}
+            .value=${typeof s=="string"?s:""}
+            @input=${o=>this.setValue(t.id,r.name,o.target.value)}
+        /></label>`}}form(t){let r=this.result?.id===t.id?this.result:void 0;return a`<form @submit=${s=>this.submit(s,t)} aria-label=${t.title}>
+      <h3>${t.title}</h3>
+      ${t.fields.map(s=>this.field(t,s))}
+      ${this.errors[t.id]?a`<div class="field-error" role="alert">${this.errors[t.id]}</div>`:c}
+      <div><button type="submit">${t.submitLabel}</button></div>
+      <p class="form-hint">Creates a proposal that a reviewer decides; nothing changes until then.</p>
+      ${r?a`<div class="form-result ${r.ok?"":"problem"}" role="status">${r.message}</div>`:c}
+    </form>`}render(){let t=this.view;return t?t.sections.length||t.actions.length||t.forms.length||t.unavailable?a`
+      ${t.sections.map(s=>a`<section class="augment-section" data-section=${s.id}>
+          <h2>${s.title}</h2>
+          ${s.blocks.length?s.blocks.map(i=>this.block(i)):a`<p class="augment-empty">${s.empty??"Nothing to show."}</p>`}
+        </section>`)}
+      ${t.actions.length?a`<div class="augment-actions">
+            ${t.actions.map(s=>a`<button
+                  class="primary"
+                  title=${s.hint??s.label}
+                  @click=${()=>this.emit("augment-action",{id:s.id})}
+                >
+                  ${s.label}
+                </button>`)}
+          </div>`:c}
+      ${t.forms.map(s=>this.form(s))}
+      ${t.unavailable?a`<p class="augment-unavailable" role="status">
+            Some additional information could not be read just now.
+          </p>`:c}
+    `:c:c}};h([v({attribute:!1})],D.prototype,"view",2),h([v({attribute:!1})],D.prototype,"result",2),h([N()],D.prototype,"values",2),h([N()],D.prototype,"errors",2);customElements.define("escurel-augment",D);var S=class extends y{constructor(){super(...arguments);this.noun="skill";this.label="";this.title="";this.header="";this.items=[];this.open=!1;this.onDocClick=t=>{this.open&&!t.composedPath().includes(this)&&this.close()}}static{this.properties={noun:{type:String},label:{type:String},title:{type:String},header:{type:String},items:{attribute:!1},open:{state:!0}}}createRenderRoot(){return this}connectedCallback(){super.connectedCallback(),document.addEventListener("mousedown",this.onDocClick)}disconnectedCallback(){document.removeEventListener("mousedown",this.onDocClick),super.disconnectedCallback()}toggle(){this.open?this.close():this.openMenu()}openMenu(){this.open=!0,this.updateComplete.then(()=>{this.placeMenu(),this.renderRoot.querySelector('[role="menuitem"]')?.focus()})}placeMenu(){let t=this.renderRoot.querySelector('[role="menu"]');if(!t)return;t.classList.remove("up");let r=t.getBoundingClientRect(),s=this.renderRoot.querySelector(".split")?.getBoundingClientRect();r.bottom>window.innerHeight&&s&&s.top>=r.height+4&&t.classList.add("up")}close(){this.open&&(this.open=!1,this.renderRoot.querySelector(".chevron")?.focus(),this.dispatchEvent(new CustomEvent("escurel-menu-closed",{bubbles:!0,composed:!0})))}select(t){this.dispatchEvent(new CustomEvent("select",{detail:t,bubbles:!0,composed:!0})),this.close()}onChevronKey(t){t.key!=="ArrowDown"||this.open||(t.preventDefault(),this.openMenu())}onMenuKey(t){let r=Array.from(this.renderRoot.querySelectorAll('[role="menuitem"]')),s=r.indexOf(t.target),i=o=>{t.preventDefault(),r[(o+r.length)%r.length]?.focus()};switch(t.key){case"Escape":return t.preventDefault(),this.close();case"ArrowDown":return i(s+1);case"ArrowUp":return i(s-1);case"Home":return i(0);case"End":return i(r.length-1);case"Tab":return this.close()}}render(){return a`<span class="split">
+      <button
+        class="primary"
+        title=${this.title}
+        @click=${()=>this.dispatchEvent(new CustomEvent("primary",{bubbles:!0,composed:!0}))}
+      >
+        ${this.label}
+      </button>
+      <button
+        class="chevron"
+        aria-haspopup="menu"
+        aria-expanded=${this.open?"true":"false"}
+        aria-label="More actions for ${this.label}"
+        @click=${this.toggle}
+        @keydown=${this.onChevronKey}
+      >
+        ▾
+      </button>
+      ${this.open?a`<ul role="menu" @keydown=${this.onMenuKey}>
+              ${this.header?a`<li class="menu-header">${this.header}</li>`:c}
+              ${this.items.map(t=>a`<li><button role="menuitem" tabindex="-1" @click=${()=>this.select(t.id)}>${t.label}</button></li>`)}
+            </ul>`:c}
+    </span>`}};h([v()],S.prototype,"noun",2),h([v()],S.prototype,"label",2),h([v()],S.prototype,"title",2),h([v()],S.prototype,"header",2),h([v({attribute:!1})],S.prototype,"items",2),h([N()],S.prototype,"open",2);customElements.get("escurel-split-button")||customElements.define("escurel-split-button",S);var W=class extends y{constructor(){super(...arguments);this.editable=!1;this.source=!1}static{this.properties={field:{attribute:!1},editable:{type:Boolean},source:{type:Boolean}}}createRenderRoot(){return this}emit(t,r="escurel-message"){this.dispatchEvent(new CustomEvent(r,{detail:t,bubbles:!0,composed:!0}))}instanceButton(t){let{skill:r,wikilink:s,id:i}=t;return a`<escurel-split-button
+      class="instance-button"
+      noun="instance"
+      .label=${i}
+      title="Open instance"
+      .header=${`skill ${r}`}
+      .items=${[{id:"open",label:`Open instance \u2014 ${i}`},{id:"skill",label:`View skill \u2014 ${r}`}]}
+      @primary=${()=>this.emit({type:"open-wikilink",wikilink:s})}
+      @select=${o=>this.emit(o.detail==="open"?{type:"open-wikilink",wikilink:s}:{type:"view-skill",skill:r})}
+    ></escurel-split-button>`}value(){let t=this.field;if(this.source&&(t.value===null||t.value===void 0||t.display===""))return a`<span class="value unavailable" title="The source did not give a value"
+        >— <span class="muted">unavailable</span></span
+      >`;if(t.links?.length)return a`<span class="links">${t.links.map(r=>this.instanceButton(r))}</span>`;switch(t.render){case"badge":return a`<span class="badge">${t.display}</span>`;case"markdown":return a`<div class="markdown md">${me(t.display)}</div>`}switch(t.kind){case"bool":return this.editable?a`<input type="checkbox" aria-label=${t.label} .checked=${t.value===!0} />`:a`<span class="value">${t.value===!0?"Yes":"No"}</span>`;default:return a`<span class="value">${t.display}</span>`}}render(){let t=this.field;return a`<div
+      class="field"
+      data-name=${t.name}
+      data-kind=${t.kind}
+      data-render=${t.render}
+      data-source=${this.source?"true":c}
+    >
+      <span class="name"
+        >${t.label}${t.required?a`<span class="required" title="required"> *</span>`:c}${this.source?a`<span class="source-tag" title="A column of the source row: read-only"
+                ><span class="visually-hidden"> (source column, read-only)</span></span
+              >`:c}</span
+      >
+      <span>${this.value()}</span>
+    </div>`}};h([v({attribute:!1})],W.prototype,"field",2),h([v({type:Boolean})],W.prototype,"editable",2),h([v({type:Boolean})],W.prototype,"source",2);customElements.define("escurel-field",W);var Un=n=>/^-?\d+([.,]\d+)?$/.test(n),Kn=n=>!!n&&/^https?:\/\/\S+$/i.test(n),We=class extends y{static{this.properties={preview:{attribute:!1},resource:{}}}static{this.styles=[H,x`
+      :host {
+        display: block;
+      }
+      header {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+      }
+      .badge {
+        border: 1px solid var(--escurel-border);
+        border-radius: 9px;
+        padding: 0 8px;
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+      }
+      .source,
+      .resource {
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        min-width: 40%;
+      }
+      th,
+      td {
+        border: 1px solid var(--escurel-border);
+        padding: 3px 8px;
+        text-align: left;
+        white-space: nowrap;
+      }
+      td.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      th {
+        background: var(--vscode-editor-inactiveSelectionBackground, transparent);
+        font-weight: 600;
+      }
+      /* The first column (the row's key) stays in view while the rest scrolls sideways. */
+      th:first-child,
+      td:first-child {
+        position: sticky;
+        left: 0;
+        background: var(--vscode-editor-background);
+        box-shadow: 1px 0 0 var(--escurel-border);
+      }
+      th:first-child {
+        background: var(
+          --vscode-editor-inactiveSelectionBackground,
+          var(--vscode-editor-background)
+        );
+      }
+      .badge .lock {
+        vertical-align: -1px;
+        margin-right: 3px;
+      }
+      dl {
+        display: grid;
+        grid-template-columns: minmax(120px, 200px) 1fr;
+        gap: 4px 12px;
+        margin: 0;
+      }
+      dt {
+        color: var(--escurel-muted);
+      }
+      dd {
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .chunk {
+        border-left: 2px solid var(--escurel-border);
+        padding: 2px 10px;
+        margin: 6px 0;
+        white-space: pre-wrap;
+      }
+      .note,
+      .empty {
+        color: var(--escurel-muted);
+        margin: 6px 0 0;
+      }
+      [role='alert'] {
+        border: 1px solid var(--vscode-editorWarning-foreground);
+        padding: 6px 10px;
+      }
+    `]}openOriginal(){this.dispatchEvent(new CustomEvent("open-original",{bubbles:!0,composed:!0}))}head(e){return!e&&!this.resource?c:a`<header>
+      ${e?a`<span class="source">${e}</span>`:c}
+      ${this.resource?Kn(this.resource)?a`<a class="resource" href=${this.resource} rel="noopener noreferrer"
+                >${this.resource}</a
+              >`:a`<span class="resource">${this.resource}</span>`:c}
+    </header>`}render(){let e=this.preview;if(!e)return c;switch(e.kind){case"rows":return a`${this.head(e.source)}${e.columns.length===0?a`<p class="empty">The source returned no rows.</p>`:a`<div class="scroll">
+                <table aria-label=${`Rows from ${e.source||"the source"}`}>
+                  <thead>
+                    <tr>
+                      ${e.columns.map(t=>a`<th scope="col">${t}</th>`)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${e.rows.map(t=>a`<tr>
+                          ${t.map(r=>a`<td class=${Un(r)?"num":""}>${r}</td>`)}
+                        </tr>`)}
+                  </tbody>
+                </table>
+              </div>`}${e.truncated?a`<p class="note">Showing the first ${e.rows.length} rows; more rows exist in the source.</p>`:c}`;case"fields":return a`${this.head(e.source)}
+          <dl>
+            ${e.fields.map(t=>a`<dt>${t.name}</dt>
+                  <dd>${t.value}</dd>`)}
+          </dl>`;case"document":return a`${this.head("")}
+          ${e.chunks.map(t=>a`<div class="chunk" data-anchor=${t.anchor}>${t.text}</div>`)}
+          <p class="note">
+            Showing ${e.chunks.length} of ${e.total} chunks.
+            <button class="open-original" @click=${this.openOriginal}>Open original</button>
+          </p>`;case"issue":return a`${this.head(e.source)}
+          <div role="alert" title=${e.code}>The source could not be read: ${e.message}</div>`}}};customElements.get("escurel-source-preview")||customElements.define("escurel-source-preview",We);var Gn=[{id:"background",label:"Start in background"},{id:"plan",label:"First make a plan"},{id:"terminal",label:"Start in terminal"},{id:"skill",label:"View skill"}],Qn=[{id:"plan",label:"Review experiment plan"},{id:"skill",label:"View skill"}],Xn=[{id:"background",label:"Start in background"},{id:"skill",label:"View skill"}],Yn=n=>n==="auto"?"Auto-updated":n==="confirm"?"Confirm first":"Approval required",Jn=n=>`Autonomy of this skill: ${n}. ${n==="auto"?"An agent may change this page directly.":"An agent proposes a change and you decide before anything is applied."}`;function Zn(n){let e=String(n??"").replace(/^\uFEFF/,""),t=/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(e);return(t?e.slice(t[0].length):e).trim()}function Wt(n){return String(n??"").toLowerCase().replace(/[#>*_`~|-]+/g," ").replace(/\s+/g," ").trim()}function er(n,e){if(!e||e.kind!=="document")return!1;let t=Zn(n);if(!t)return!0;let r=e.chunks.map(l=>l.text).join(" "),s=Wt(t),i=Wt(r);if(!s)return!0;if(!i)return!1;if(s===i||i.includes(s))return!0;let o=s.slice(0,120);return o.length>=24&&i.includes(o)&&s.length<=i.length*1.15}function tr(n,e){return((e??"").trim()||n).replace(/[_-]+/g," ").replace(/\b\w/g,r=>r.toUpperCase())}var w=class extends y{constructor(){super(...arguments);this.hideViewToggle=!1;this.hasSideRail=!1;this.savesAreDrafts=!1;this.view="page"}static{this.styles=[H,zt,Ht,Ft,x`
+      :host {
+        padding: 12px 20px 40px;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .toggle {
+        display: inline-flex;
+        border: 1px solid var(--escurel-border);
+        border-radius: 2px;
+      }
+      .toggle button[aria-pressed='true'] {
+        background: var(--vscode-button-background);
+        color: var(--vscode-button-foreground);
+        /* Weight and an inset ring, so the selection never depends on a fill (high contrast has none). */
+        font-weight: 600;
+        box-shadow: inset 0 0 0 2px var(--vscode-contrastActiveBorder, transparent);
+      }
+      h1 {
+        font-size: 1.5em;
+        margin: 8px 0 2px;
+      }
+      .subline,
+      .skill-row {
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+      .skill-facts {
+        color: var(--escurel-muted);
+        font-size: 0.85em;
+        margin-top: 2px;
+      }
+      .stale-badge {
+        border: 1px solid var(--vscode-editorWarning-foreground);
+        color: var(--vscode-editorWarning-foreground);
+        border-radius: 3px;
+        padding: 0 5px;
+        margin-right: 6px;
+        font-weight: 600;
+      }
+      /* A link, not a pill: high-contrast themes draw a border on every button. */
+      .skill-link {
+        color: var(--escurel-skill);
+        font-weight: 600;
+        padding: 0 2px;
+        border: 0;
+        text-decoration: underline;
+      }
+      .runs-link {
+        border: 0;
+        padding: 0;
+        color: var(--vscode-textLink-foreground);
+        text-decoration: underline;
+        margin-left: 8px;
+      }
+      section {
+        margin-top: 18px;
+      }
+      h2 {
+        font-size: 1em;
+        margin: 0 0 6px;
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+      .gate {
+        display: inline-flex;
+        gap: 4px;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.85em;
+        border: 1px solid var(--vscode-editorWarning-foreground);
+        color: color-mix(
+          in srgb,
+          var(--vscode-editorWarning-foreground) 55%,
+          var(--vscode-foreground)
+        );
+      }
+      .gate.auto {
+        border-color: var(--escurel-border);
+        color: var(--escurel-muted);
+      }
+      .meta-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin: 2px 0 6px;
+        color: var(--escurel-muted);
+        font-size: 0.88em;
+      }
+      .meta-dot {
+        opacity: 0.55;
+      }
+      .report-meta-pill strong {
+        font-weight: 600;
+        color: var(--escurel-muted);
+        margin-right: 4px;
+      }
+      .source-strip .head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .source-strip .head .spacer {
+        flex: 1;
+      }
+      .source-strip .notes {
+        margin-top: 4px;
+        color: var(--escurel-muted);
+      }
+      .source-strip .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        border: 1px solid var(--vscode-editorInfo-foreground, var(--escurel-border));
+        border-radius: 9px;
+        padding: 0 8px;
+        white-space: nowrap;
+        font-size: 0.9em;
+      }
+      .source-strip svg.lock {
+        flex: none;
+      }
+      .source-strip button.retry,
+      .source-strip button.add-note {
+        padding: 1px 8px;
+        color: var(--vscode-button-secondaryForeground);
+        background: var(--vscode-button-secondaryBackground);
+        border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+        border-radius: 2px;
+        cursor: pointer;
+      }
+      .write-back .lead {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+        font-weight: 700;
+      }
+      .write-back .lead svg {
+        align-self: center;
+      }
+      details.page-meta {
+        margin: 2px 0 6px;
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+      details.page-meta summary {
+        cursor: pointer;
+      }
+      h2 .lock {
+        vertical-align: -1px;
+        margin-right: 4px;
+      }
+      .source-strip {
+        margin: 8px 0;
+        padding: 6px 10px;
+        border: 1px solid var(--escurel-border);
+        border-left: 3px solid var(--vscode-textLink-foreground);
+        border-radius: 3px;
+        color: var(--vscode-foreground);
+        background: var(--vscode-textBlockQuote-background, transparent);
+      }
+      .source-strip.problem {
+        border-left-color: var(--vscode-editorWarning-foreground);
+      }
+      /* The warning colour is a ~3:1 amber on a light page: mixed with the foreground it stays amber and
+         reads at 4.5:1 in every theme. The icon and the word say it as well. */
+      .source-strip .issue {
+        display: block;
+        color: color-mix(
+          in srgb,
+          var(--vscode-editorWarning-foreground) 55%,
+          var(--vscode-foreground)
+        );
+      }
+      /* Data that came from an outside system: marked, and never styled as the page's own. */
+      .source-strip .external {
+        border: 1px solid var(--vscode-editorInfo-foreground, var(--escurel-border));
+        border-radius: 3px;
+        padding: 0 5px;
+        white-space: nowrap;
+      }
+      .source-strip button.propose {
+        margin-left: 8px;
+        padding: 1px 8px;
+        color: var(--vscode-button-secondaryForeground);
+        background: var(--vscode-button-secondaryBackground);
+        border: 1px solid var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+        border-radius: 2px;
+        cursor: pointer;
+      }
+      .write-back {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        margin: 8px 0;
+        padding: 6px 10px;
+        border-left: 3px solid var(--vscode-textLink-foreground);
+        color: var(--vscode-foreground);
+      }
+      /* Inside the source box the last change is a part of it, not a banner of its own. */
+      .source-strip .write-back {
+        margin: 8px 0 0;
+        padding: 6px 0 0;
+        border-left: 0;
+        border-top: 1px solid var(--escurel-border);
+      }
+      .write-back.problem {
+        border-left-color: var(--vscode-editorWarning-foreground);
+        color: color-mix(
+          in srgb,
+          var(--vscode-editorWarning-foreground) 55%,
+          var(--vscode-foreground)
+        );
+      }
+      /* A column of the source row: a quiet accent on its label, and the words for a screen reader. */
+      .field[data-source='true'] .name {
+        border-left: 2px solid var(--vscode-textLink-foreground);
+        padding-left: 6px;
+      }
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      .viewer {
+        margin: 4px 0 8px;
+        color: var(--escurel-muted);
+      }
+      .viewer button {
+        appearance: none;
+        background: none;
+        border: 0;
+        padding: 0;
+        font: inherit;
+        color: var(--vscode-textLink-foreground);
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .report .kpis {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin: 6px 0 12px;
+      }
+      .report .kpi {
+        min-width: 140px;
+        padding: 8px 14px;
+        border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+        border-radius: 4px;
+        background: var(--vscode-editorWidget-background, transparent);
+      }
+      .report .kpi-value {
+        font-size: 1.6em;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      .report .kpi-label {
+        color: var(--escurel-muted);
+      }
+      .report {
+        container-type: inline-size;
+      }
+      .report table {
+        border-collapse: collapse;
+        margin: 6px 0;
+        width: 100%;
+      }
+      .report .constants {
+        color: var(--escurel-muted);
+        margin: 2px 0 8px;
+      }
+      .report th,
+      .report td {
+        text-align: left;
+        padding: 4px 10px;
+        border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+      }
+      .report th {
+        color: var(--escurel-muted);
+        font-weight: 600;
+      }
+      /* On a narrow page a row would run off the edge: each row becomes a small card, a column's name
+         above its value, laid out as many to a line as fit. */
+      @container (max-width: 760px) {
+        .report table,
+        .report tbody,
+        .report tr,
+        .report td {
+          display: block;
+        }
+        .report thead {
+          display: none;
+        }
+        .report tr {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+          gap: 2px 12px;
+          padding: 8px 4px;
+          border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+        }
+        .report td {
+          border: 0;
+          padding: 2px 6px;
+        }
+        .report td::before {
+          content: attr(data-label);
+          display: block;
+          color: var(--escurel-muted);
+          font-size: 0.85em;
+        }
+      }
+      .thread-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin: 8px 0;
+        padding: 4px 8px;
+        border: 1px solid var(--vscode-widget-border, var(--vscode-contrastBorder, transparent));
+        border-radius: 3px;
+        color: var(--vscode-descriptionForeground);
+      }
+      .thread-strip button {
+        color: var(--vscode-textLink-foreground);
+        text-decoration: underline;
+      }
+      .run-status.failed,
+      .run-status.dead_letter,
+      .run-status.cancelled {
+        color: var(--vscode-errorForeground);
+      }
+
+      .unset-fields {
+        margin-top: 8px;
+        color: var(--escurel-muted);
+        font-size: 0.9em;
+      }
+      .unset-fields summary {
+        cursor: pointer;
+        user-select: none;
+        padding: 2px 0;
+      }
+      .unset-fields-list {
+        margin-top: 4px;
+      }
+      .report-meta {
+        margin-top: 8px;
+      }
+      .report-meta-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      .report-meta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+        color: var(--escurel-muted);
+        font-size: 0.82em;
+      }
+      .report-props {
+        margin-top: 6px;
+        color: var(--escurel-muted);
+        font-size: 0.86em;
+      }
+      .report-props summary {
+        cursor: pointer;
+        user-select: none;
+      }
+      .report-body-section {
+        margin-top: 10px;
+      }
+      .report-body {
+        border: 0;
+        padding: 0;
+      }
+      .summary {
+        white-space: pre-wrap;
+      }
+      .body {
+        border: 1px solid var(--escurel-border);
+        border-radius: 2px;
+        padding: 8px 12px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .status {
+        padding: 24px;
+        color: var(--escurel-muted);
+      }
+      .error {
+        color: var(--vscode-errorForeground);
+      }
+    `]}static{this.properties={model:{attribute:!1},error:{attribute:!1},hostCapabilities:{attribute:!1},view:{state:!0}}}can(t){return qt(this.hostCapabilities,t)}saveNote(t){let r=t==="auto"&&!this.savesAreDrafts;return this.can("show-raw")?r?"This form is read-only. Switch to Markdown to edit. Saving applies your change directly.":"This form is read-only. Switch to Markdown to edit; a save is held as your draft until you promote it.":"This view is read-only."}connectedCallback(){super.connectedCallback(),this.addEventListener("escurel-wikilink",t=>this.onWikilink(t))}onWikilink(t){this.send({type:"open-wikilink",wikilink:t.detail})}send(t){this.dispatchEvent(new CustomEvent("escurel-message",{detail:t,bubbles:!0,composed:!0}))}showRaw(){this.view="markdown",this.send({type:"show-raw"})}start(t,r){if(r==="skill")return this.send({type:"view-skill",skill:t});this.send({type:"start-skill",skill:t,mode:r})}reportSection(t){let r=t.views.filter(i=>i.kind==="kpi"),s=t.views.filter(i=>i.kind==="table");return a`<section class="report">
+      <h2>${t.title}</h2>
+      ${r.length?a`<div class="kpis">
+              ${r.map(i=>a`<div class="kpi">
+                    <div class="kpi-value">${i.value}</div>
+                    <div class="kpi-label">${i.label}</div>
+                  </div>`)}
+            </div>`:c}
+      ${s.map(i=>a`${i.constants?.length?a`<p class="muted constants">
+                    Same on every row: ${i.constants.map(([o,l])=>`${o} ${l}`).join(" \xB7 ")}
+                  </p>`:c}
+            <table>
+              <thead>
+                <tr>
+                  ${i.columns.map(o=>a`<th scope="col">${o}</th>`)}
+                </tr>
+              </thead>
+              <tbody>
+                ${i.rows.map(o=>a`<tr>
+                      ${o.map((l,d)=>a`<td data-label=${i.columns[d]??""}>${l}</td>`)}
+                    </tr>`)}
+              </tbody>
+            </table>
+
+            ${i.more?a`<p class="muted more">${i.more} more not shown</p>`:c}`)}
+      ${t.chartsNote?a`<p class="muted charts-note">The chart for this report is not drawn in this view.</p>`:c}
+    </section>`}sourceStrip(t,r){let s=et(t);return a`<div class="source-strip ${s.problem?"problem":""}" role="note">
+      <div class="head">
+        <strong>${ce()} ${s.headline}</strong>
+        ${s.chips.map(i=>a`<span class="chip external" title=${i.title}>${ce()} ${i.label}</span>`)}
+        <span class="spacer"></span>
+        ${s.notes.action&&this.can("show-raw")?a`<button
+                class="add-note"
+                title="Open the Markdown tab, where your notes live"
+                @click=${()=>this.showRaw()}
+              >
+                ${s.notes.action}
+              </button>`:c}
+        ${(this.can("propose-write-back")?t.writableColumns??[]:[]).map(i=>a`<button
+              class="propose"
+              title="Propose a change to ${i} in the source. A reviewer approves it before the source is touched."
+              @click=${()=>this.send({type:"propose-write-back",field:i})}
+            >
+              Change ${i}…
+            </button>`)}
+      </div>
+      <div class="notes">${s.notes.text}</div>
+      ${s.issue?a`<div class="issue" title=${s.issue.detail}>
+              ${s.issue.text}
+              ${s.issue.retry&&this.can("refresh")?a`<button class="retry" @click=${()=>this.send({type:"refresh"})}>
+                      Retry
+                    </button>`:c}
+            </div>`:c}
+      ${r?this.writeBackLine(r):c}
+    </div>`}writeBackLine(t){let r=t.outcome==="failed"||t.outcome==="rejected"||t.outcome==="conflict",s=st(t.outcome),i=s.tone==="ok"?Et():s.tone==="pending"?At():St();return a`<div class="write-back ${r?"problem":""}" role="status">
+      <span class="lead">${i}<span>${s.word}</span></span
+      >${rt(t)}
+    </div>`}render(){if(this.error)return a`<div class="status error">${this.error}</div>`;let t=this.model;if(!t)return a`<div class="status">Loading…</div>`;let r=t.skill.autonomy;return a`
+      ${this.hideViewToggle||!this.can("show-raw")?c:a`<header>
+            <span class="toggle" role="group" aria-label="View">
+              <button
+                aria-pressed=${this.view==="page"?"true":"false"}
+                @click=${()=>this.view="page"}
+              >
+                Page
+              </button>
+              <button
+                aria-pressed=${this.view==="markdown"?"true":"false"}
+                @click=${this.showRaw}
+              >
+                Markdown
+              </button>
+            </span>
+          </header>`}
+      <h1>${t.title}</h1>
+      <div class="meta-bar">
+        <span class="skill-inline">
+          ${this.can("view-skill")?a`<button
+                class="skill-link"
+                title="View skill"
+                @click=${()=>this.send({type:"view-skill",skill:t.skill.id})}
+              >
+                ${t.skill.id}
+              </button>`:t.skill.id}
+        </span>
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <span class="gate ${r}" title=${Jn(r)}>${Yn(r)}</span>
+        ${t.skill.readOnly?a`<span class="chip">${t.skill.layer} · read-only</span>`:c}
+        ${!this.hasSideRail&&t.lastWrittenBy?a`<span class="meta-dot" aria-hidden="true">·</span><span>Updated by ${t.lastWrittenBy}</span>`:c}
+        ${!this.hasSideRail&&this.can("show-runs")?a`<button
+              class="runs-link show-runs"
+              title="Open Runs, showing only the runs that worked on this record"
+              @click=${()=>this.send({type:"show-runs"})}
+            >
+              Runs
+            </button>`:c}
+        ${t.chat&&this.can("ask-about-record")?a`<button
+              class="runs-link ask-record"
+              title="Open Chat about this record: it is the context of every question"
+              @click=${()=>this.send({type:"ask-about-record"})}
+            >
+              Ask about this record
+            </button>`:c}
+      </div>
+      ${this.hasSideRail?c:a`<details class="page-meta">
+            <summary>Page details</summary>
+            <div>
+              page id ${t.pageId} · data from ${it(t.skill.backend)}
+              ${(t.skill.summary??t.skill.description)?.trim()?a` — ${(t.skill.summary??t.skill.description).trim()}`:c}
+            </div>
+            ${t.source&&!t.thread?a`<p class="muted no-thread-note">${at(!0,!1)}</p>`:c}
+            ${t.skill.facts?.length?a`<div class="skill-facts">
+                  ${t.skill.stale?a`<span class="stale-badge">Stale</span>`:c}
+                  ${t.skill.facts.filter(s=>s!=="stale").join(" \xB7 ")}
+                </div>`:c}
+          </details>`}
+      ${t.viewer&&this.can("view-skill")?a`<div class="viewer">
+              ${t.report?"Figures from":"Chart:"}
+              <button
+                class="open-report"
+                @click=${()=>this.send({type:"view-skill",skill:t.viewer.report})}
+              >
+                ${t.viewer.report}
+              </button>
+              ${t.report?c:"(rendered by Peacock)"}
+            </div>`:c}
+      ${!this.hasSideRail&&t.thread&&this.can("open-thread")&&this.can("open-run")?a`<div class="thread-strip">
+              <span>Thread</span>
+              <button
+                class="open-thread"
+                aria-label="Open thread for this page's last run"
+                @click=${()=>this.send({type:"open-thread",rootEventId:t.thread.rootEventId})}
+              >
+                Open thread
+              </button>
+              <span aria-hidden="true">→</span>
+              <button
+                class="open-run"
+                title=${t.thread.runId}
+                @click=${()=>this.send({type:"open-run",runId:t.thread.runId})}
+              >
+                Open run
+              </button>
+              ${t.thread.runStatus?a`<span class="run-status ${t.thread.runStatus}"
+                      >${lt(t.thread.runStatus)}</span
+                    >`:c}
+              <span aria-hidden="true">→</span>
+              <span>this page</span>
+            </div>`:c}
+      ${t.source?this.sourceStrip(t.source,t.writeBack):t.writeBack?this.writeBackLine(t.writeBack):c}
+
+      ${(()=>{let s=u=>u.value===null||u.value===void 0||typeof u.value=="string"&&u.value.trim()===""||Array.isArray(u.value)&&u.value.length===0||!u.links?.length&&(u.display??"").trim()==="";if(!t.editable&&!!t.renderedViz?.length){let u=t.fields.filter(b=>!s(b)&&b.name!=="title"&&b.name!=="summary"),f=[],m=new Set;for(let b of u){let un=b.name.toLowerCase()==="tags",Xe=tr(b.name,b.label);if(Array.isArray(b.value)){let we=b.value.map($e=>String($e??"").trim()).filter(Boolean),Ye=0;for(let $e of we)f.length<8&&(f.push({label:Xe,value:$e,isTag:un}),Ye++);we.length>0&&Ye===we.length&&m.add(b.name)}else b.display.trim()&&f.length<8&&(f.push({label:Xe,value:b.display.trim()}),m.add(b.name))}let R=u.filter(b=>!m.has(b.name));return!f.length&&!R.length?c:a`<section class="report-meta">
+            ${f.length?a`<div class="report-meta-strip">
+                  ${f.map(b=>b.isTag?a`<span class="report-meta-pill" title=${`Tag: ${b.value}`}>#${b.value}</span>`:a`<span class="report-meta-pill"><strong>${b.label}</strong>${b.value}</span>`)}
+                </div>`:c}
+            ${R.length?a`<details class="report-props">
+                  <summary>More properties (${R.length})</summary>
+                  <div class="unset-fields-list">
+                    ${R.map(b=>a`<escurel-field
+                          .field=${b}
+                          ?editable=${!1}
+                          ?source=${re(t.source,b)}
+                        ></escurel-field>`)}
+                  </div>
+                </details>`:c}
+          </section>`}let o=!t.editable&&!t.source,d=!t.editable?t.fields.filter(u=>u.name!=="title"&&u.name!=="name"):t.fields,p=o?d.filter(u=>u.required||!s(u)):d.filter(u=>t.editable||!s(u)||u.required),g=t.editable?[]:d.filter(u=>!u.required&&s(u));return p.length||g.length?a`<section class="fields">
+              ${p.map(u=>a`<escurel-field
+                    .field=${u}
+                    ?editable=${t.editable}
+                    ?source=${re(t.source,u)}
+                  ></escurel-field>`)}
+              ${g.length?a`<details class="unset-fields">
+                    <summary>
+                      + ${g.length} unset optional field${g.length===1?"":"s"}
+                    </summary>
+                    <div class="unset-fields-list">
+                      ${g.map(u=>a`<escurel-field
+                            .field=${u}
+                            ?editable=${t.editable}
+                            ?source=${re(t.source,u)}
+                          ></escurel-field>`)}
+                    </div>
+                  </details>`:c}
+              ${t.editable?a`<p class="muted readonly-note">Editing a field updates your live draft.</p>`:c}
+            </section>`:c})()}
+
+      ${t.report?this.reportSection(t.report):c}
+      ${t.augment&&this.can("augment-action")?a`<escurel-augment
+              .view=${t.augment}
+              .result=${this.augmentResult}
+              @augment-action=${s=>this.send({type:"augment-action",id:s.detail.id})}
+              @augment-form=${s=>this.send({type:"augment-form",id:s.detail.id,values:s.detail.values})}
+            ></escurel-augment>`:c}
+      ${t.preview?a`<section>
+              <h2>${ce()}Source data · read-only</h2>
+              <escurel-source-preview
+                .preview=${t.preview}
+                .resource=${t.resource}
+                @open-original=${()=>this.send({type:"open-original"})}
+              ></escurel-source-preview>
+            </section>`:c}
+      ${t.summary?a`<section>
+              <h2>Summary <span class="muted">agent-written</span></h2>
+              <div class="summary">${t.summary}</div>
+            </section>`:c}
+
+      ${er(t.body,t.preview)?c:a`<section class=${!t.editable&&t.renderedViz?.length?"report-body-section":""}>
+              ${!t.editable&&t.renderedViz?.length?c:a`<h2>${t.preview?.kind==="document"?"Notes":"Body"}</h2>`}
+              <div class=${`body md ${!t.editable&&t.renderedViz?.length?"report-body":""}`}>
+                ${me(t.body,t.charts?new Map(Object.entries(t.charts)):void 0,t.renderedViz)}
+              </div>
+            </section>`}
+
+      ${!this.hasSideRail&&t.actions.length&&this.can("start-skill")?a`<section>
+              <h2>Follow-ups <span class="muted">declared by skill ${t.skill.id}</span></h2>
+              <div class="actions">
+                ${t.actions.map(s=>a`<escurel-split-button
+                      class="skill-button"
+                      noun="skill"
+                      .label=${s.label}
+                      title=${s.skill==="evolve_run"?"Review the problem revision and make an experiment plan":`Starts skill ${s.skill} with an agent on this page`}
+                      .header=${`skill ${s.skill}`}
+                      .items=${s.skill==="evolve_run"?Qn:Ze(s.skill)?Xn:Gn}
+                      @primary=${()=>this.start(s.skill,s.skill==="evolve_run"?"plan":"background")}
+                      @select=${i=>this.start(s.skill,i.detail)}
+                    ></escurel-split-button>`)}
+              </div>
+            </section>`:c}
+    `}};h([v({attribute:!1})],w.prototype,"model",2),h([v({attribute:!1})],w.prototype,"error",2),h([v({attribute:!1})],w.prototype,"augmentResult",2),h([v({type:Boolean})],w.prototype,"hideViewToggle",2),h([v({type:Boolean})],w.prototype,"hasSideRail",2),h([v({attribute:!1})],w.prototype,"hostCapabilities",2),h([v({type:Boolean})],w.prototype,"savesAreDrafts",2),h([N()],w.prototype,"view",2);customElements.define("escurel-page-as-ui",w);function jt(n){let e=[];for(let t of n??[])t.kind!=="event"||!t.event||!t.label.trim()||e.push({skill:k(t.event,100),label:k(t.label,80)});return e}var Vt=200,nr=40,je=500,rr=100,sr=50,ir=4e3;function ve(n){return n==null?"":typeof n=="string"?k(n,je):typeof n=="number"||typeof n=="boolean"?String(n):k(JSON.stringify(n)??"",je)}var be=n=>n&&typeof n=="object"&&!Array.isArray(n)?n:void 0;function or(n){let e=be(n);return e?{code:typeof e.code=="string"?e.code:"source_unavailable",message:typeof e.message=="string"?k(e.message,je):ve(n)}:{code:"source_unavailable",message:ve(n)}}function Ut(n,e){if(e==="document"){let i=n.blocks??[],o=i.slice(0,sr).map(d=>({anchor:k(String(d.anchor),80),text:nt(String(d.content),ir)})),l=typeof n.chunks_total=="number"?n.chunks_total:i.length;return{kind:"document",readOnly:!0,chunks:o,total:l,truncated:n.chunks_truncated===!0||l>o.length}}let t=be(n.backend_projection);if(!t)return;let r=typeof t.view=="string"?t.view:typeof t.source=="string"?t.source:"";if(t.issue!==void 0)return{kind:"issue",readOnly:!0,source:r,...or(t.issue)};if(Array.isArray(t.rows)){let i=t.rows.length>Vt,o=t.rows.slice(0,Vt).map(d=>be(d)??{}),l=[];for(let d of o)for(let p of Object.keys(d))l.length<nr&&!l.includes(p)&&l.push(p);return{kind:"rows",readOnly:!0,source:r,columns:l.map(d=>k(d,80)),rows:o.map(d=>l.map(p=>ve(d[p]))),truncated:t.truncated===!0||i}}let s=be(t.fields);if(s)return{kind:"fields",readOnly:!0,source:r,fields:Object.entries(s).slice(0,rr).map(([i,o])=>({name:k(i,80),value:ve(o)}))}}var ye=864e5;function ar(n){let e=/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(n.trim());if(!e||n.trim()==="P"||n.trim().endsWith("T"))return;let t=r=>Number(e[r]??0);return t(1)*365*ye+t(2)*30*ye+t(3)*7*ye+t(4)*ye+t(5)*36e5+t(6)*6e4+t(7)*1e3}var Gt=/^\d{4}-\d{2}-\d{2}$/,Kt=n=>{if(!n)return;let e=Date.parse(Gt.test(n.trim())?`${n.trim()}T00:00:00Z`:n);return Number.isNaN(e)?void 0:e};function Qt(n,e){let t=[],r=g=>typeof g=="string"?k(g,80):"",s=r(n.verified),i=r(n.generated),o=r(n.status),l=r(n.stale_after),d=!1;if(l){let g=ar(l),u=Kt(s);if(g!==void 0&&u!==void 0)d=u+g<e;else if(g===void 0){let f=Kt(l);f!==void 0&&(d=f<e)}}d&&t.push("stale"),s&&t.push(`verified ${s}`),i&&t.push(Gt.test(i)?`generated ${i}`:`generated by ${i}`),o&&t.push(`status ${o}`),l&&t.push(`stale after ${ot(l)??l}`);let p=Array.isArray(n.sources)?n.sources.length:0;return p&&t.push(`${p} ${p===1?"source":"sources"}`),{facts:t,stale:d}}var lr=new Set(["kind","type","skill","id","backend_ref"]),dr=["title","name","subject","label"];function Xt(n,e,t=Date.now()){let r=n.frontmatter??{},s=Qt(e,t),i=n.page?.slug??n.page?.page_id.split("/").pop()?.replace(/\.md$/,"")??"",o=dr.map(m=>r[m]).find(m=>typeof m=="string"&&m.trim())??i,d=(e.fields?.length?e.fields:Object.keys(r).filter(m=>!lr.has(m)).map(m=>({name:m,kind:"string",required:!1}))).map(m=>mr(m,r[m.name])),p=typeof r.summary=="string"?r.summary:void 0,g=e.autonomy==="auto"||e.autonomy==="confirm"?e.autonomy:"review",u=jt(e.actions).filter(m=>m.skill==="evolve_validate"?r.next_validation_action==="evolve_validate_winner"&&(r.status==="completed"||r.status==="finished")&&typeof r.best_program_id=="number"&&Number.isSafeInteger(r.best_program_id)&&!!n.content_sha256:m.skill==="evolve_publish_candidate"?r.next_candidate_action==="evolve_publish_candidate"&&r.status==="passed"&&r.effective_passed===!0&&typeof r.winner_program_id=="number"&&Number.isSafeInteger(r.winner_program_id)&&typeof r.report_sha256=="string"&&/^[a-f0-9]{64}$/i.test(r.report_sha256)&&!!n.content_sha256:m.skill==="evolve_compare"?r.status==="requested"&&r.next_comparison_action==="evolve_compare"&&typeof r.experiment=="string"&&r.experiment!==""&&!!n.content_sha256:!0),f=Je(n.backend_projection);return{pageId:n.page?.page_id??"",contentSha256:n.content_sha256,title:o,skill:{id:e.id,description:e.description,summary:e.summary,autonomy:g,layer:e.layer,readOnly:e.layer!=="overlay",backend:e.backend.kind,...s.facts.length?{facts:s.facts}:{},...s.stale?{stale:!0}:{}},fields:d,...cr(n,e),summary:p,body:n.body,lastWrittenBy:n.page?.last_written_by,editable:!1,actions:u,...f?{source:f}:{},...n.rendered_viz?.length?{renderedViz:n.rendered_viz}:{}}}function cr(n,e){let t=Ut(n,e.backend.kind);return{...t?{preview:t}:{},...e.resource?{resource:e.resource}:{}}}var ur=/\[\[([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)(?:[#@|][^\]]*)?\]\]/g,pr=/^([A-Za-z0-9_.-]+)::([A-Za-z0-9_./-]+)$/;function gr(n){let e=[],t=new Set,r=(i,o)=>{let l=`[[${i}::${o}]]`;t.has(l)||(t.add(l),e.push({skill:i,id:o,wikilink:l}))},s=(i,o)=>{if(Array.isArray(i))return void i.forEach(p=>s(p,!0));if(typeof i!="string")return;let l=[...i.matchAll(ur)];if(l.length)return void l.forEach(p=>r(p[1],p[2]));let d=o?pr.exec(i.trim()):null;d&&r(d[1],d[2])};return s(n,!1),e}function mr(n,e){let t=n.render??fr(n.kind),r={name:n.name,label:n.label??n.name,kind:n.kind,render:t,required:n.required,value:e,display:hr(n.kind,t,e),values:n.values},s=gr(e);return s.length&&(r.links=s,r.display=s.map(i=>i.id).join(", ")),r}function fr(n){switch(n){case"date":case"datetime":case"link":return n;case"enum":return"badge";default:return"text"}}function hr(n,e,t){return t==null?"":n==="bool"||typeof t=="boolean"?t?"yes":"no":e==="money"&&typeof t=="number"?new Intl.NumberFormat("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}).format(t):typeof t=="number"?String(t):typeof t=="string"?t:Array.isArray(t)&&t.every(r=>typeof r=="string"||typeof r=="number")?t.join(", "):JSON.stringify(t)}var J=class extends Error{constructor(e,t){super(e),this.name="EscurelRpcError",this.code=t}};function Yt(n){return n!==null&&typeof n=="object"?n:void 0}function Z(n,e="The request failed."){if(n instanceof J)return n;if(typeof n=="string")return new J(n||e);let t=Yt(n),r=[Yt(t?.data)?.code,t?.code].find(i=>typeof i=="string"&&i!==""),s=typeof t?.message=="string"&&t.message?t.message:e;return new J(s,r)}function Ve(n){return n instanceof Error?n.message:String(n)}function br(n){if(!(n.label_skill!=="escurel:run-control-result"||!n.body))try{let e=JSON.parse(n.body);if(!e||typeof e!="object")return;let t=e;if(typeof t.action!="string"||typeof t.outcome!="string")return;let r=n.provenance?.control;return{action:t.action,outcome:t.outcome,runId:typeof t.run_id=="string"?t.run_id:null,detail:typeof t.detail=="string"?t.detail:null,newRunId:typeof t.new_run_id=="string"?t.new_run_id:void 0,requestEventId:typeof r?.request_event_id=="string"?r.request_event_id:void 0}}catch{return}}function vr(n,e){for(let t of n){let r=br(t);if(r?.action===e.action&&r.requestEventId===e.eventId&&(!e.runId||r.runId===e.runId))return r}}async function Jt(n,e,t=5){let r;for(let s=0;s<t;s+=1){let{events:i,next_cursor:o,has_more:l}=await n(r),d=vr(i,e);if(d)return d;if(!l||!o)return;r=o}}async function Zt(n){let e=n.now()+n.timeoutMs,t=!1;for(;!n.cancelled()&&n.now()<e;){try{let r=await n.find();if(t=!1,r!==void 0)return{kind:"result",result:r}}catch{t=!0}if(n.cancelled())break;await n.sleep(n.intervalMs)}return n.cancelled()?{kind:"cancelled"}:{kind:"timeout",lookupFailed:t}}var yr=8192;function en(n){if(!n.trim())return"Write a message first.";if(new TextEncoder().encode(n).length>yr)return"The message is too long: at most 8 KiB."}var kr="escurel:run-control",xr="escurel:run-control-result";function wr(n){let e={action:n.action};if(n.action==="cancel"||n.action==="retry"||n.action==="inject"){let r=n.runId.trim();if(!r)throw new Error(`${n.action} needs the run (a run id)`);e.run_id=r}if(n.action==="inject"){let r=en(n.text);if(r)throw new Error(`inject needs a message: ${r}`);e.text=n.text}else if(n.action==="requeue"){let r=n.eventId.trim();if(!r)throw new Error("requeue needs the dead-lettered event (an event id)");e.event_id=r}let t=n.reason?.trim();return t&&(e.reason=t),{label_skill:kr,kind:"system",source:"workbench",mime:"application/json",body:JSON.stringify(e)}}async function tn(n,e,t={}){if(!n.captureEvent||!n.listEvents)return{kind:"refused",message:"Run controls are not exposed by this transport."};let r;try{r=(await n.captureEvent(wr(e))).event_id}catch(i){return{kind:"refused",message:i instanceof Error?i.message:String(i)}}let s="runId"in e?e.runId:void 0;return Zt({find:()=>Jt(i=>n.listEvents({label_skill:xr,newest_first:!0,include_system:!0,limit:50,...i?{cursor:i}:{}}),{eventId:r,action:e.action,...s?{runId:s}:{}}),now:t.now??Date.now,sleep:t.sleep??(i=>new Promise(o=>setTimeout(o,i))),timeoutMs:t.timeoutMs??3e4,intervalMs:t.intervalMs??500,cancelled:t.cancelled??(()=>!1)})}var nn="escurel-agent";function rn(n,e){let t=new Set(e),r=n.is_admin===!0||n.role==="admin",s=i=>t.has(i);return{isAdmin:r,subject:n.subject,...typeof n.tenant=="string"?{tenant:n.tenant}:{},...typeof n.workspace=="string"?{workspace:n.workspace}:{},...typeof n.service=="string"?{service:n.service}:{},availableTools:[...t].sort((i,o)=>i.localeCompare(o)),hasRuns:s("list_events")||s("list_lineage")||s("get_run_tool_calls"),hasChat:s("list_messages")&&s("append_message"),hasAgents:s("list_instances")&&(s("usage_report")||s("list_runtimes")||s("list_events")),hasRuntimes:s("list_runtimes"),hasBackends:r&&(s("list_credentials")||s("list_endpoints")||s("validate_bindings")||s("list_packs")),hasWebhooks:r&&s("admin_webhook_deliveries"),hasInbox:s("list_inbox"),hasCaptureEvent:s("capture_event"),hasAssignEvent:s("assign_event"),hasDismissEvent:s("dismiss_event"),hasRunControl:s("capture_event")&&s("list_events")}}function Ue(n){return Array.isArray(n)?n.flatMap(e=>typeof e=="string"?[{name:e}]:e&&typeof e=="object"&&typeof e.name=="string"?[e]:[]):n&&typeof n=="object"&&Array.isArray(n.tools)?Ue(n.tools):[]}function Ke(n){if(n&&typeof n=="object"){let e=n;if(e.isError){let r=(Array.isArray(e.content)?e.content:[]).find(i=>typeof i=="object"&&i!==null&&"text"in i&&typeof i.text=="string"),s=e.structuredContent;throw Z({message:r?.text,code:s?.code},"MCP tool call failed")}if("structuredContent"in e&&e.structuredContent!==void 0)return e.structuredContent;if(Array.isArray(e.content)){let t=e.content.find(r=>typeof r=="object"&&r!==null&&"text"in r&&typeof r.text=="string");if(t)try{return JSON.parse(t.text)}catch{return t.text}}}return n}function sn(n,e){let t={q:n};return e&&(e.k!==void 0&&(t.k=e.k),e.granularity!==void 0&&(t.granularity=e.granularity),e.page_kind!==void 0&&(t.page_kind=e.page_kind),e.skill!==void 0&&e.skill!==""&&(t.skill=e.skill),e.filter!==void 0&&(t.filter=e.filter)),t}function on(n,e,t){let r={skill_id:n};if(e&&(r.cursor=e),t){let s=Object.entries(t);s[0]&&(r.frontmatter_key=s[0][0],r.frontmatter_value=s[0][1])}return r}function an(n="both"){return n==="inbound"||n==="in"?"in":n==="outbound"||n==="out"?"out":"both"}function ln(n,e){if(e&&typeof e=="object"){let t=e;if(Array.isArray(t.edges)){let i=[],o=[];for(let l of t.edges){if(!l||typeof l!="object")continue;let d=typeof l.src_page=="string"?l.src_page:void 0,p=typeof l.dst_page=="string"?l.dst_page:void 0,g=typeof l.link_skill=="string"?l.link_skill:void 0;p===n&&d&&d!==n?i.push({page_id:d,skill:g,direction:"inbound",link_type:"wikilink"}):d===n&&p?o.push({page_id:p,skill:g,direction:"outbound",link_type:"wikilink"}):d&&d!==n?i.push({page_id:d,skill:g,direction:"inbound",link_type:"wikilink"}):p&&p!==n&&o.push({page_id:p,skill:g,direction:"outbound",link_type:"wikilink"})}return{page_id:n,inbound:i,outbound:o}}let r=Array.isArray(t.inbound)?t.inbound:Array.isArray(t.backlinks)?t.backlinks:[],s=Array.isArray(t.outbound)?t.outbound:Array.isArray(t.links)?t.links:[];return{page_id:typeof t.page_id=="string"?t.page_id:n,inbound:r,outbound:s}}return{page_id:n,inbound:[],outbound:[]}}function $r(n){try{return{data:Ke(n)}}catch(e){return{error:Z(e)}}}var ke=class{constructor(e={}){this.nextId=1;this.pending=new Map;this.toolInputListeners=new Set;this.toolResultListeners=new Set;this.onMessage=e=>{if(e.source!==this.win.parent)return;let t=e.data;if(!t||typeof t!="object")return;let r=t;if(r.jsonrpc==="2.0"){if(r.method==="ui/resource-teardown"&&r.id!==void 0){this.win.parent.postMessage({jsonrpc:"2.0",id:r.id,result:{}},this.targetOrigin);return}if(r.method===void 0&&r.id!==void 0&&this.pending.has(r.id)){let s=this.pending.get(r.id);this.pending.delete(r.id),r.error?s.reject(Z(r.error,"MCP App RPC error")):s.resolve(r.result);return}if(r.method==="ui/notifications/tool-input"&&r.params)for(let s of this.toolInputListeners)s(r.params);else if(r.method==="ui/notifications/tool-result"&&r.params){let s=$r(r.params);for(let i of this.toolResultListeners)i(s)}}};this.win=e.targetWindow??window,this.targetOrigin=e.targetOrigin??"*",this.win.addEventListener("message",this.onMessage)}dispose(){this.win.removeEventListener("message",this.onMessage);for(let[,e]of this.pending)e.reject(new Error("McpAppTransport disposed"));this.pending.clear(),this.toolInputListeners.clear(),this.toolResultListeners.clear()}rpcRequest(e,t={}){let r=this.nextId++;return new Promise((s,i)=>{this.pending.set(r,{resolve:o=>s(o),reject:i}),this.win.parent.postMessage({jsonrpc:"2.0",id:r,method:e,params:t},this.targetOrigin)})}rpcNotify(e,t={}){this.win.parent.postMessage({jsonrpc:"2.0",method:e,params:t},this.targetOrigin)}async initialize(e){let t=await this.rpcRequest("ui/initialize",{protocolVersion:"2025-11-21",appInfo:e,appCapabilities:{}});return this.rpcNotify("ui/notifications/initialized",{}),t}onToolInput(e){return this.toolInputListeners.add(e),()=>this.toolInputListeners.delete(e)}onToolResult(e){return this.toolResultListeners.add(e),()=>this.toolResultListeners.delete(e)}notifySizeChange(e,t){this.rpcNotify("ui/notifications/size-changed",{width:e,height:t})}async callTool(e,t={}){let r=await this.rpcRequest("tools/call",{name:e,arguments:t});return Ke(r)}whoami(){return this.callTool("whoami")}async listTools(){return(await this.listToolDescriptors()).map(e=>e.name)}async listToolDescriptors(){let e=await this.rpcRequest("tools/list");return Ue(e)}async getCapabilities(){let[e,t]=await Promise.all([this.whoami().catch(()=>({subject:"local",is_admin:!1})),this.listTools().catch(()=>[])]);return rn(e,t)}async listSkills(){let e=await this.callTool("list_skills");return Array.isArray(e)?e:e?.skills??[]}listInstances(e,t,r){return this.callTool("list_instances",on(e,t,r))}expand(e,t,r,s){let i={page_id:e};return t!==void 0&&(i.full=t),r!==void 0&&(i.raw=r),s&&(i.render_viz=!0),this.callTool("expand",i)}search(e,t){return this.callTool("search",sn(e,t))}resolve(e){return this.callTool("resolve",{wikilink:e})}async neighbours(e,t="both"){let r=await this.callTool("neighbours",{page_id:e,direction:an(t)});return ln(e,r)}updatePage(e,t,r,s){return this.callTool("update_page",{page_id:e,content:t,base_sha256:r})}deletePage(e){return this.callTool("delete_page",{page_id:e})}async listDrafts(){let e=await this.callTool("list_drafts");return Array.isArray(e)?e:e?.drafts??[]}async getDraft(e){let t=await this.callTool("get_draft",{draft_id:e});return"draft"in t?t.draft:t}diffDraft(e){return this.callTool("diff_draft",{draft_id:e})}promoteDraft(e){return this.callTool("promote_draft",{draft_id:e})}discardDraft(e){return this.callTool("discard_draft",{draft_id:e})}async listAgents(){return(await this.callTool("list_instances",{skill_id:nn,limit:100}))?.instances??[]}usageReport(e){return this.callTool("usage_report",{...e})}listRuntimes(){return this.callTool("list_runtimes",{})}listEvents(e){return this.callTool("list_events",{...e})}listInbox(e={}){return this.callTool("list_inbox",{...e})}captureEvent(e){return this.callTool("capture_event",{...e})}assignEvent(e,t){return this.callTool("assign_event",{event_id:e,instance_page_id:t})}dismissEvent(e){return this.callTool("dismiss_event",{event_id:e})}sendRunControl(e,t){return tn(this,e,t)}listLineage(e){return this.callTool("list_lineage",{...e})}getRunToolCalls(e){return this.callTool("get_run_tool_calls",{...e})}async fetchRunTranscript(e){let t=await this.callTool("fetch_blob",{run_id:e});return t&&typeof t=="object"&&"blob"in t?t:{blob:null}}listMessages(e){return this.callTool("list_messages",{...e})}appendMessage(e){return this.callTool("append_message",{...e})}listCredentials(){return this.callTool("list_credentials",{})}listEndpoints(){return this.callTool("list_endpoints",{})}validateEndpoints(){return this.callTool("validate_endpoints",{})}validateBindings(){return this.callTool("validate_bindings",{})}queryInstance(e){return this.callTool("query_instance",{...e})}listPacks(){return this.callTool("list_packs",{})}listWebhookDeliveries(e){return this.callTool("admin_webhook_deliveries",e!==void 0?{limit:e}:{})}};var Qe=document.getElementById("app")??document.body,C=new ke,$=document.createElement("escurel-page-as-ui");$.hostCapabilities=["open-wikilink","open-page","refresh"];Qe.replaceChildren($);var B;function xe(n){B=n,$.error=void 0,C.expand(n,!0,!1,!0).then(e=>{B===n&&cn(e)}).catch(e=>{B===n&&($.error=Ve(e))})}async function Rr(n){try{let e=await C.resolve(n);e.exists&&e.page?.page_id?xe(e.page.page_id):$.error=`No page found for ${n}.`}catch(e){$.error=Ve(e)}}$.addEventListener("escurel-message",n=>{let e=n.detail;e.type==="open-wikilink"?Rr(e.wikilink):e.type==="open-page"?xe(e.pageId):e.type==="refresh"&&B&&xe(B)});var te=new Map,Ge;function _r(){return Ge||(Ge=C.listSkills().then(n=>{for(let e of n)te.set(e.id,e)}).catch(()=>{})),Ge}function dn(n){return{id:n||"page",description:"",required_frontmatter:[],optional_frontmatter:[],is_event_typed:!1,visibility:"public",owner_field:null,backend:{kind:"git"},capabilities:{writable:!0,granularity:"page",search:"hybrid",supports_crdt:!1},layer:"overlay",autonomy:"review"}}function ee(n,e){$.model=Xt(n,e),C.notifySizeChange(Qe.scrollWidth,Qe.scrollHeight)}function cn(n){let e=n;if(!e?.page)return;$.error=void 0,B=e.page.page_id;let t=e.page.skill??"page",r=e.skill&&typeof e.skill.id=="string"?e.skill:void 0;if(r)te.set(r.id,r),ee(e,r);else{let s=te.get(t);s?ee(e,s):(ee(e,dn(t)),_r().then(()=>{let i=te.get(t);i&&ee(e,i)}))}if(typeof e.body=="string"&&Pt(e.body)&&!e.rendered_viz?.length){let s=e.page.page_id;C.expand(s,!0,!1,!0).then(i=>{if(B===s&&i.rendered_viz?.length){let o=te.get(t)??dn(t);ee(i,o)}}).catch(()=>{})}}C.onToolResult(n=>{n.error?$.error=n.error.message:cn(n.data)});C.onToolInput(n=>{let e=n.arguments??n;typeof e.page_id=="string"&&xe(e.page_id)});C.initialize({name:"escurel-page",version:"0.1.0"}).catch(()=>{});})();
+/*! Bundled license information:
+
+@lit/reactive-element/css-tag.js:
+  (**
+   * @license
+   * Copyright 2019 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/reactive-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/lit-html.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-element/lit-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+lit-html/is-server.js:
+  (**
+   * @license
+   * Copyright 2022 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/custom-element.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/property.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/state.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/event-options.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/base.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-all.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-async.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-elements.js:
+  (**
+   * @license
+   * Copyright 2021 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+
+@lit/reactive-element/decorators/query-assigned-nodes.js:
+  (**
+   * @license
+   * Copyright 2017 Google LLC
+   * SPDX-License-Identifier: BSD-3-Clause
+   *)
+*/
+</script>
+</body>
+</html>

@@ -67,6 +67,9 @@ pub struct CodexHarness {
     /// Optional model id passed as `-m` (config `ESCUREL_RUNNER_CODEX_MODEL`);
     /// `None` lets `codex` pick its default.
     model: Option<String>,
+    /// Optional canonical thinking level written to `$CODEX_HOME/config.toml`
+    /// as top-level `model_reasoning_effort` (`max -> "xhigh"`).
+    thinking: Option<escurel_types::runtime::ThinkingLevel>,
     /// Per-run timeout; the child is killed (kill-on-drop) if it overruns.
     timeout: Duration,
 }
@@ -77,6 +80,7 @@ impl CodexHarness {
         Self {
             bin_path: bin_path.into(),
             model: None,
+            thinking: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -85,6 +89,15 @@ impl CodexHarness {
     /// `ESCUREL_RUNNER_CODEX_MODEL`). An empty/absent value is ignored.
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model.filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Set `model_reasoning_effort` in the per-run `$CODEX_HOME/config.toml`.
+    pub fn with_thinking(
+        mut self,
+        thinking: Option<escurel_types::runtime::ThinkingLevel>,
+    ) -> Self {
+        self.thinking = thinking;
         self
     }
 
@@ -97,17 +110,28 @@ impl CodexHarness {
     /// Render the per-run `config.toml` that registers the escurel gateway as
     /// codex's only streamable-HTTP MCP server. The bearer is **not** written
     /// here — codex reads it from the [`BEARER_ENV_VAR`] env var at startup.
-    fn config_toml(task: &TaskContext) -> String {
+    fn config_toml(&self, task: &TaskContext) -> String {
         // NOTE: this is the exact schema `codex mcp add --url … \
         // --bearer-token-env-var …` emits in codex-cli 0.137.0. If a future
         // codex changes the streamable-HTTP key names, the deterministic stub
         // test (which asserts on these keys) is what flags the drift.
-        format!(
+        let mut out = String::new();
+        if let Some(thinking) = self.thinking {
+            let effort = match thinking {
+                escurel_types::runtime::ThinkingLevel::Low => "low",
+                escurel_types::runtime::ThinkingLevel::Medium => "medium",
+                escurel_types::runtime::ThinkingLevel::High => "high",
+                escurel_types::runtime::ThinkingLevel::Max => "xhigh",
+            };
+            out.push_str(&format!("model_reasoning_effort = \"{effort}\"\n\n"));
+        }
+        out.push_str(&format!(
             "[mcp_servers.{server}]\nurl = \"{url}\"\nbearer_token_env_var = \"{env}\"\n",
             server = MCP_SERVER_NAME,
             url = task.mcp_endpoint,
             env = BEARER_ENV_VAR,
-        )
+        ));
+        out
     }
 
     /// Build the single prompt argument: the skill body as framing in front
@@ -185,7 +209,7 @@ impl Harness for CodexHarness {
             })?;
         std::fs::write(
             codex_home.path().join("config.toml"),
-            Self::config_toml(task),
+            self.config_toml(task),
         )
         .map_err(|source| HarnessError::Io {
             harness: NAME,
@@ -206,6 +230,7 @@ impl Harness for CodexHarness {
         let args = self.build_args(task, &last_message_path);
 
         let lines = crate::harness::LineLog::new();
+        let stderr_lines = crate::harness::LineLog::new();
         let output = crate::harness::run_capture(crate::harness::Spawn {
             harness: NAME,
             bin: &self.bin_path,
@@ -220,12 +245,15 @@ impl Harness for CodexHarness {
             // codex reads the prompt until stdin closes.
             stdin: Some(Self::build_prompt(task).as_bytes()),
             stdout_lines: Some(lines.sender()),
+            stderr_lines: Some(stderr_lines.sender()),
             turns: None,
+            secret: task.token_str(),
             timeout: self.timeout,
             cancel: task.cancel.as_ref(),
         })
         .await;
         lines.transcribe(task, transcript_entries);
+        stderr_lines.transcribe_stderr(task);
         let output = output?;
 
         // Read the final agent message the `-o` file captured (the clean
@@ -447,7 +475,7 @@ mod tests {
 
     #[test]
     fn config_toml_declares_escurel_http_server_with_env_var_bearer() {
-        let toml = CodexHarness::config_toml(&task());
+        let toml = CodexHarness::new("codex").config_toml(&task());
         assert!(toml.contains("[mcp_servers.escurel]"), "{toml}");
         assert!(
             toml.contains("url = \"http://127.0.0.1:8080/mcp\""),
@@ -460,6 +488,32 @@ mod tests {
         // The token itself is never written to the config — only the env-var
         // name that codex reads it from.
         assert!(!toml.contains("scoped-bearer-XYZ"), "{toml}");
+        assert!(!toml.contains("model_reasoning_effort"), "{toml}");
+    }
+
+    #[test]
+    fn thinking_writes_top_level_model_reasoning_effort_into_codex_config_toml() {
+        use escurel_types::runtime::ThinkingLevel;
+        for (level, want) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "xhigh"),
+        ] {
+            let toml = CodexHarness::new("codex")
+                .with_thinking(Some(level))
+                .config_toml(&task());
+            let key_pos = toml
+                .find(&format!("model_reasoning_effort = \"{want}\""))
+                .expect("model_reasoning_effort present");
+            let section_pos = toml
+                .find("[mcp_servers.escurel]")
+                .expect("mcp_servers section present");
+            assert!(
+                key_pos < section_pos,
+                "model_reasoning_effort must be a top-level TOML key before [mcp_servers.escurel]: {toml}"
+            );
+        }
     }
 
     #[test]
@@ -716,5 +770,55 @@ mod tests {
         let outcome = parse_outcome("ok", jsonl).expect("parse");
         assert!(outcome.ok);
         assert_eq!(outcome.tool_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_codex_run_captures_scrubbed_stderr_without_failing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "codex-secret-token-77777";
+        let bin = dir.path().join("codex-stub");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 echo 'codex notice: Bearer {token}' >&2\n\
+                 echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"folded\"}}}}'\n\
+                 echo '{{\"type\":\"turn.completed\"}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sink = escurel_runner_core::TranscriptSink::new(1);
+        let mut t = TaskContext::for_test(
+            "INSTRUCT".to_owned(),
+            "INPUT".to_owned(),
+            "http://127.0.0.1:8080/mcp".to_owned(),
+            vec!["update_page".to_owned()],
+            SecretString::from(token.to_owned()),
+        );
+        t.transcript = Some(sink.clone());
+
+        let outcome = CodexHarness::new(bin.to_string_lossy().into_owned())
+            .with_timeout(Duration::from_secs(10))
+            .run(&t)
+            .await
+            .expect("codex stub succeeds");
+        assert!(outcome.ok);
+        let records = sink.take();
+        assert!(
+            records.iter().any(|r| r.kind == TranscriptKind::Error
+                && r.name.as_deref() == Some("stderr")
+                && r.summary.contains("codex notice: Bearer [redacted]")),
+            "stderr missing or unredacted: {records:?}"
+        );
+        assert!(
+            !serde_json::to_string(&records).unwrap().contains(token),
+            "token leaked"
+        );
     }
 }
