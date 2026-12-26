@@ -13,6 +13,7 @@
     overview: { title: "Overview", subtitle: null },
     explore: { title: "Explore", subtitle: null },
     inbox: { title: "Inbox & Events", subtitle: null },
+    skills: { title: "Skills", subtitle: null },
     runs: { title: "Runs & Harnesses", subtitle: null },
     chat: { title: "Chat", subtitle: null },
     inspector: { title: "Inspector", subtitle: null },
@@ -237,8 +238,27 @@
     exploreMountedTargetKey: null,
     exploreInitialPageId: "",
     exploreMountToken: 0,
+    inboxInitialDraftId: "",
     inboxMountedKey: null,
     inboxMountToken: 0,
+    platformMobile: false,
+    outboxItems: [],
+    qcOpen: false,
+    qcFile: null,
+    qcSubmitting: false,
+    qcReceipt: null,
+    qcMediaRecorder: null,
+    qcAudioChunks: [],
+    mobileStatus: null,
+    mobileStatusLoading: false,
+    mobilePairResult: null,
+    mobilePairBusy: false,
+    mobilePairFeedback: "",
+    mobilePairFeedbackKind: "",
+    mobilePairSheetOpen: false,
+    mobilePairSheetError: "",
+    mobileSkills: [],
+    mobileSkillsLoadedKey: "",
     runsMountedKey: null,
     runsInitialRunId: "",
     runsOpenThreadTab: false,
@@ -2726,6 +2746,12 @@
       const activeWs = getActiveWorkspace(state.snapshot)?.name;
       if (activeWs) void refreshSyncStatusForWorkspace(activeWs, { quiet: true });
     }
+    if (viewId === "settings") {
+      void loadMobileStatus({ quiet: true });
+    }
+    if (viewId === "skills") {
+      void loadMobileSkills(state.snapshot, { force: false });
+    }
     const body = $("view-body");
     if (body) body.scrollTop = 0;
   }
@@ -3743,6 +3769,71 @@
     }, 30);
   }
 
+  function openInInboxDraft(draftId) {
+    const cleanId = typeof draftId === "string" ? draftId.trim() : "";
+    state.inboxInitialDraftId = cleanId;
+    const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+    if (inboxEl && cleanId) {
+      inboxEl.initialDraftId = cleanId;
+      if (typeof inboxEl.refresh === "function") inboxEl.refresh();
+    }
+    setView("inbox");
+  }
+
+  function computeUnifiedInboxCount(detail, prev) {
+    if (typeof detail?.inbox === "number" && Number.isFinite(detail.inbox)) {
+      return Math.max(0, detail.inbox);
+    }
+    const drafts =
+      typeof detail?.drafts === "number" && Number.isFinite(detail.drafts)
+        ? detail.drafts
+        : prev?.drafts ?? 0;
+    const captures =
+      typeof detail?.captures === "number" && Number.isFinite(detail.captures)
+        ? detail.captures
+        : prev?.captures ?? 0;
+    return Math.max(0, drafts + captures);
+  }
+
+  function applyOutboxChanged(payload) {
+    const items = Array.isArray(payload?.items)
+      ? payload.items
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    state.outboxItems = items;
+    const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+    if (inboxEl) {
+      inboxEl.outboxItems = items;
+    }
+  }
+
+  async function loadOutboxItems() {
+    if (!hasIpc()) return;
+    try {
+      const items = await tauriInvoke("outbox_list_cmd");
+      applyOutboxChanged(items);
+    } catch {
+      // Best-effort outbox refresh.
+    }
+  }
+
+  async function flushOutboxAndRefresh() {
+    if (!hasIpc()) return { delivered: 0, failed: 0, remaining: 0, errors: [] };
+    try {
+      const report = await tauriInvoke("outbox_flush_cmd");
+      await loadOutboxItems();
+      const inboxEl = $("inbox-mount")?.querySelector("escurel-inbox-panel");
+      if (inboxEl && typeof inboxEl.refresh === "function") {
+        inboxEl.refresh();
+      }
+      return report || { delivered: 0, failed: 0, remaining: 0, errors: [] };
+    } catch (err) {
+      setToast("warning", `Outbox flush failed: ${errorText(err)}`);
+      return { delivered: 0, failed: 1, remaining: state.outboxItems.length, errors: [] };
+    }
+  }
+
   function bindWorkbenchElementEvents(el) {
     if (!el || el.dataset.escurelEventsBound === "1") return;
     el.dataset.escurelEventsBound = "1";
@@ -3773,19 +3864,27 @@
       "escurel-open-thread": handleOpenThread,
       "escurel-wikilink": (detail) => void handleOpenWikilink(detail),
       "escurel-review-draft": (detail) => openInExplore("openDraft", detail?.draftId || ""),
+      "escurel-open-inbox-draft": (detail) => openInInboxDraft(detail?.draftId || ""),
+      "escurel-quick-capture": () => openQuickCaptureModal(),
+      "escurel-outbox-flush": () => void flushOutboxAndRefresh(),
       "escurel-view-skill": (detail) => openInExplore("openSkill", detail?.skill || ""),
       "escurel-show-runs": handleShowRuns,
       "escurel-start-runner": handleStartRunnerEvent,
       "escurel-counts-changed": (detail) => {
         if (!detail || typeof detail !== "object") return;
-        const prev = state.liveCounts || { skills: null, drafts: 0, inbox: 0 };
+        const prev = state.liveCounts || { skills: null, drafts: 0, captures: 0, inbox: 0 };
+        const drafts = typeof detail.drafts === "number" ? detail.drafts : prev.drafts;
+        const captures =
+          typeof detail.captures === "number" ? detail.captures : prev.captures;
         state.liveCounts = {
           skills: prev.skills,
-          drafts: typeof detail.drafts === "number" ? detail.drafts : prev.drafts,
-          inbox: typeof detail.inbox === "number" ? detail.inbox : prev.inbox,
+          drafts,
+          captures,
+          inbox: computeUnifiedInboxCount(detail, { drafts, captures }),
         };
         if (state.snapshot) {
           renderSidebar(state.snapshot);
+          renderMobileNavBadges();
           if (state.activeView === "overview") renderOverviewView(state.snapshot);
         }
       },
@@ -4538,12 +4637,11 @@
     $("nav-chat")?.classList.toggle("hidden", !wb.showChat);
     $("nav-inspector")?.classList.toggle("hidden", !wb.showInspector);
 
-    // Subtle sidebar badges for pending approvals, inbox items, and runner health.
+    // Unified Inbox badge (drafts + captures); Explore badge stays hidden.
     const exploreBadge = $("nav-explore-badge");
     if (exploreBadge) {
-      const n = state.liveCounts?.drafts ?? 0;
-      exploreBadge.textContent = String(n);
-      exploreBadge.classList.toggle("hidden", n <= 0);
+      exploreBadge.textContent = "0";
+      exploreBadge.classList.add("hidden");
     }
     const inboxBadge = $("nav-inbox-badge");
     if (inboxBadge) {
@@ -4551,6 +4649,7 @@
       inboxBadge.textContent = String(n);
       inboxBadge.classList.toggle("hidden", n <= 0);
     }
+    renderMobileNavBadges();
     const runsDot = $("nav-runs-dot");
     if (runsDot) {
       runsDot.classList.toggle("is-online", isSoloRunnerRunning(snap));
@@ -4773,7 +4872,8 @@
       state.liveCounts = {
         skills: userSkills.length || null,
         drafts: draftList.length,
-        inbox: inboxList.length,
+        captures: inboxList.length,
+        inbox: draftList.length + inboxList.length,
       };
       state.persistedDocs = docsList;
       state.persistedDocsKey = key;
@@ -5186,6 +5286,11 @@
           if (el) {
             el.hideHeader = true;
             el.pushActive = state.pushConnected;
+            el.outboxItems = state.outboxItems;
+            if (state.inboxInitialDraftId) {
+              el.initialDraftId = state.inboxInitialDraftId;
+              state.inboxInitialDraftId = "";
+            }
           }
         } else if (viewId === "runs") {
           if (hasRealTauri && typeof mod.mountEscurelRuns === "function") {
@@ -5207,6 +5312,11 @@
           if (el) {
             el.hideHeader = true;
             el.pushActive = state.pushConnected;
+            el.outboxItems = state.outboxItems;
+            if (state.inboxInitialDraftId) {
+              el.initialDraftId = state.inboxInitialDraftId;
+              state.inboxInitialDraftId = "";
+            }
           }
           if (state.runsOpenThreadTab) {
             switchRunsToThreadTab(el);
@@ -7497,6 +7607,7 @@
     if (state.activeView === "overview") renderOverviewView(snap);
     if (state.activeView === "explore") renderExploreView(snap);
     if (state.activeView === "inbox") renderWorkbenchView("inbox", snap);
+    if (state.activeView === "skills") renderMobileSkillsView(snap);
     if (state.activeView === "runs") renderWorkbenchView("runs", snap);
     if (state.activeView === "chat") renderWorkbenchView("chat", snap);
     if (state.activeView === "inspector") renderWorkbenchView("inspector", snap);
@@ -7504,13 +7615,19 @@
     if (state.activeView === "clients") renderClientsView(snap);
     if (state.activeView === "search") renderSearchView(snap);
     if (state.activeView === "health") renderHealthView(snap);
-    if (state.activeView === "settings") renderSettingsView(snap);
+    if (state.activeView === "settings") {
+      renderSettingsView(snap);
+      renderMobileCompanionCard(snap);
+    }
     if (state.activeView === "runtime") renderRuntimeView(snap);
 
+    renderMobileShell(snap);
     renderSyncRecoveryBanner(snap);
     renderAddWorkspaceModal(snap);
     renderSyncConfigModal(snap);
     renderSyncMigrationOverlay();
+    renderQuickCaptureModal(snap);
+    renderMobilePairSheet(snap);
   }
 
   // =========================================================
@@ -8565,7 +8682,11 @@
         if (state.syncMigration.active) {
           return;
         }
-        if (state.syncModalOpen) {
+        if (state.qcOpen) {
+          closeQuickCaptureModal();
+        } else if (state.mobilePairSheetOpen) {
+          closeMobilePairSheet();
+        } else if (state.syncModalOpen) {
           closeSyncConfigModal();
         } else if (state.addWsOpen) {
           closeAddWorkspaceModal();
@@ -8575,6 +8696,17 @@
         } else if (state.activeView === "runtime") {
           setView(state.runtimePreviousView || "overview");
         }
+        return;
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "n"
+      ) {
+        e.preventDefault();
+        openQuickCaptureModal();
         return;
       }
 
@@ -8888,6 +9020,10 @@
   function bindTrayEvents() {
     tauriListen("escurel://status-updated", () => refresh());
     tauriListen("escurel://live-update", () => refreshActiveLiveViews());
+    tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
+    tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
+    tauriListen("escurel://share-received", (event) => handleIncomingShare(event?.payload));
+    tauriListen("escurel://pair-uri", (event) => void handleIncomingPairUri(event?.payload));
     tauriListen("escurel://push-state", (event) => handlePushState(event?.payload));
     tauriListen("escurel://push-event", (event) => handlePushEvent(event?.payload));
     tauriListen("escurel://sync-updated", (event) =>
@@ -8966,10 +9102,844 @@
     rescheduleBackgroundPolling();
   }
 
+  const MAX_CAPTURE_FILE_BYTES = 50 * 1024 * 1024;
+  const ALLOWED_QR_TAGS = new Set([
+    "svg",
+    "rect",
+    "path",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "g",
+    "title",
+    "desc",
+  ]);
+  const ALLOWED_QR_ATTRS = new Set([
+    "xmlns",
+    "viewbox",
+    "width",
+    "height",
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "d",
+    "x",
+    "y",
+    "rx",
+    "ry",
+    "cx",
+    "cy",
+    "r",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "points",
+    "shape-rendering",
+    "role",
+    "aria-label",
+  ]);
+
+  function sanitizeQrSvg(rawSvg) {
+    if (typeof rawSvg !== "string" || !rawSvg.trim()) return null;
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(rawSvg, "image/svg+xml");
+      const root = doc.documentElement;
+      if (!root || root.localName.toLowerCase() !== "svg") return null;
+      if (doc.querySelector("parsererror")) return null;
+
+      const cleanNode = (node) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+          return document.createTextNode(node.textContent || "");
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return null;
+        const tag = node.localName.toLowerCase();
+        if (!ALLOWED_QR_TAGS.has(tag)) return null;
+        const out = document.createElementNS(SVG_NS, tag);
+        for (const attr of Array.from(node.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith("on") || !ALLOWED_QR_ATTRS.has(name)) continue;
+          out.setAttribute(attr.name, attr.value);
+        }
+        for (const child of Array.from(node.childNodes)) {
+          const cleaned = cleanNode(child);
+          if (cleaned) out.appendChild(cleaned);
+        }
+        return out;
+      };
+      return cleanNode(root);
+    } catch {
+      return null;
+    }
+  }
+
+  function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    }
+    return btoa(parts.join(""));
+  }
+
+  function formatFileSizeShort(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function populateWorkspaceSelect(selectEl, snap, preferred) {
+    if (!selectEl) return;
+    const workspaces = snap?.status?.workspaces || [];
+    const active = preferred || getEffectiveWorkspaceName(snap) || "personal";
+    const names = workspaces.map((w) => w.name).filter(Boolean);
+    if (!names.includes(active)) names.unshift(active);
+    const prevVal = selectEl.value;
+    selectEl.replaceChildren();
+    for (const name of names) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      selectEl.appendChild(opt);
+    }
+    selectEl.value = names.includes(preferred || prevVal)
+      ? preferred || prevVal
+      : active;
+  }
+
+  function renderMobileNavBadges() {
+    const badge = $("mobile-inbox-badge");
+    if (!badge) return;
+    const n = state.liveCounts?.inbox ?? 0;
+    badge.textContent = String(n);
+    badge.classList.toggle("hidden", n <= 0);
+  }
+
+  function renderMobileShell(snap) {
+    const tabs = document.querySelectorAll("#mobile-bottom-nav .mobile-nav-tab");
+    for (const tab of tabs) {
+      const view = tab.dataset.mobileView;
+      const active = state.activeView === view;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-current", active ? "page" : "false");
+    }
+
+    const select = $("mobile-target-select");
+    if (!select) return;
+    const activeTarget = getActiveTargetId(snap);
+    const wsName = getEffectiveWorkspaceName(snap);
+    const desiredVal = `${activeTarget}::${wsName}`;
+    select.replaceChildren();
+    const localWorkspaces = snap?.status?.workspaces || [];
+    if (localWorkspaces.length) {
+      for (const ws of localWorkspaces) {
+        const opt = document.createElement("option");
+        opt.value = `local::${ws.name}`;
+        opt.textContent = ws.name;
+        select.appendChild(opt);
+      }
+    }
+    for (const gw of snap?.remote_gateways || []) {
+      const gwWs = gw.workspace || "personal";
+      const opt = document.createElement("option");
+      opt.value = `remote:${gw.name}::${gwWs}`;
+      opt.textContent = `${gw.name} (${gwWs})`;
+      select.appendChild(opt);
+    }
+    if (!select.options.length) {
+      const opt = document.createElement("option");
+      opt.value = desiredVal;
+      opt.textContent = wsName || "Escurel";
+      select.appendChild(opt);
+    }
+    if (Array.from(select.options).some((o) => o.value === desiredVal)) {
+      select.value = desiredVal;
+    }
+  }
+
+  async function loadMobileSkills(snap, { force = false } = {}) {
+    if (!snap || !hasIpc() || !isTargetReachable(snap)) return;
+    const ws = getEffectiveWorkspaceName(snap);
+    const key = `${getTargetKey(snap)}::${ws}`;
+    if (!force && state.mobileSkillsLoadedKey === key) return;
+    try {
+      const res = await tauriInvoke("mcp_call_cmd", {
+        workspace: ws,
+        method: "tools/call",
+        params: { name: "list_skills", arguments: {} },
+      }).then(unwrapMcpResponse);
+      const all = Array.isArray(res?.skills) ? res.skills : Array.isArray(res) ? res : [];
+      state.mobileSkills = all.filter(
+        (s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report"
+      );
+      state.mobileSkillsLoadedKey = key;
+      if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
+    } catch {
+      // Keep previous list if offline.
+    }
+  }
+
+  function renderMobileSkillsView(snap) {
+    const list = $("mobile-skills-list");
+    if (!list) return;
+    list.replaceChildren();
+    if (!state.mobileSkills.length) {
+      const empty = el("div", { class: "explore-empty-card" }, [
+        el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Connect to a gateway" }),
+        el("p", {
+          class: "explore-empty-desc",
+          text: isTargetReachable(snap)
+            ? "Skills defined in your knowledge base appear here for quick capture."
+            : "Pair with your desktop or start the local daemon to browse skills.",
+        }),
+      ]);
+      list.appendChild(empty);
+      return;
+    }
+    for (const skill of state.mobileSkills) {
+      const triggerBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm btn-primary mobile-touch-btn",
+        text: "Capture",
+        onclick: () => openQuickCaptureModal({ skill: skill.id }),
+      });
+      list.appendChild(
+        el("div", { class: "mobile-skill-card" }, [
+          el("div", { class: "mobile-skill-card-text" }, [
+            el("div", { class: "mobile-skill-card-name", text: skill.title || skill.name || skill.id }),
+            el("div", { class: "mobile-skill-card-desc", text: skill.description || skill.id }),
+          ]),
+          triggerBtn,
+        ])
+      );
+    }
+  }
+
+  function setQuickCaptureFile(file) {
+    const errEl = $("qc-error");
+    if (!file) {
+      state.qcFile = null;
+      renderQuickCaptureModal(state.snapshot);
+      return;
+    }
+    if (file.size > MAX_CAPTURE_FILE_BYTES) {
+      if (errEl) {
+        errEl.textContent = `File exceeds 50 MB limit (${formatFileSizeShort(file.size)}).`;
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+    state.qcFile = file;
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    renderQuickCaptureModal(state.snapshot);
+  }
+
+  function stopQuickCaptureRecording() {
+    const rec = state.qcMediaRecorder;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {
+        // Ignore recorder stop errors.
+      }
+    }
+    state.qcMediaRecorder = null;
+    const btn = $("qc-record-btn");
+    if (btn) {
+      btn.classList.remove("is-recording");
+      btn.textContent = "Record Audio";
+    }
+  }
+
+  function openQuickCaptureModal(prefill = {}) {
+    state.qcOpen = true;
+    state.qcReceipt = null;
+    state.qcSubmitting = false;
+    state.qcFile = prefill.file || null;
+    const titleEl = $("qc-title");
+    const bodyEl = $("qc-body");
+    const skillEl = $("qc-skill");
+    const errEl = $("qc-error");
+    if (titleEl) titleEl.value = prefill.title || "";
+    if (bodyEl) bodyEl.value = prefill.body || "";
+    if (skillEl) skillEl.value = prefill.skill || "";
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    populateWorkspaceSelect($("qc-workspace"), state.snapshot, prefill.workspace);
+    const dl = $("qc-skill-options");
+    if (dl) {
+      dl.replaceChildren();
+      for (const s of state.mobileSkills) {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        dl.appendChild(opt);
+      }
+    }
+    const recBtn = $("qc-record-btn");
+    if (recBtn) {
+      const canRecord = typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia) && typeof MediaRecorder !== "undefined";
+      recBtn.classList.toggle("hidden", !canRecord);
+    }
+    renderQuickCaptureModal(state.snapshot);
+    setTimeout(() => (prefill.body ? $("qc-submit-btn") : $("qc-body"))?.focus(), 0);
+  }
+
+  function closeQuickCaptureModal() {
+    stopQuickCaptureRecording();
+    state.qcOpen = false;
+    state.qcFile = null;
+    state.qcReceipt = null;
+    state.qcSubmitting = false;
+    renderQuickCaptureModal(state.snapshot);
+  }
+
+  function renderQuickCaptureModal(_snap) {
+    const modal = $("modal-quick-capture");
+    if (!modal) return;
+    modal.classList.toggle("hidden", !state.qcOpen);
+    if (!state.qcOpen) return;
+
+    const formBody = $("qc-form-body");
+    const receiptBody = $("qc-receipt-body");
+    const submitBtn = $("qc-submit-btn");
+    const openInboxBtn = $("qc-open-inbox-btn");
+    const cancelBtn = $("qc-cancel-btn");
+
+    const showReceipt = Boolean(state.qcReceipt);
+    formBody?.classList.toggle("hidden", showReceipt);
+    receiptBody?.classList.toggle("hidden", !showReceipt);
+    submitBtn?.classList.toggle("hidden", showReceipt);
+    openInboxBtn?.classList.toggle("hidden", !showReceipt);
+    if (cancelBtn) cancelBtn.textContent = showReceipt ? "Done" : "Cancel";
+
+    if (showReceipt) {
+      const badge = $("qc-receipt-badge");
+      const title = $("qc-receipt-title");
+      const desc = $("qc-receipt-desc");
+      if (badge) {
+        badge.textContent = state.qcReceipt.delivered ? "Captured" : "Queued offline";
+        badge.classList.toggle("is-offline", !state.qcReceipt.delivered);
+      }
+      if (title) title.textContent = state.qcReceipt.title;
+      if (desc) desc.textContent = state.qcReceipt.desc;
+      return;
+    }
+
+    const drop = $("qc-file-drop");
+    const summary = $("qc-file-summary");
+    const clearBtn = $("qc-clear-file-btn");
+    if (state.qcFile) {
+      drop?.classList.add("has-file");
+      if (summary) summary.textContent = `${state.qcFile.name} (${formatFileSizeShort(state.qcFile.size)})`;
+      clearBtn?.classList.remove("hidden");
+    } else {
+      drop?.classList.remove("has-file");
+      if (summary) summary.textContent = "Drop a file here, or paste text / URL below";
+      clearBtn?.classList.add("hidden");
+    }
+    if (submitBtn) {
+      setButtonLoading(submitBtn, state.qcSubmitting, "Saving…", "Capture");
+      submitBtn.disabled = state.qcSubmitting;
+    }
+  }
+
+  async function submitQuickCapture() {
+    if (state.qcSubmitting) return;
+    const title = ($("qc-title")?.value || "").trim();
+    const body = ($("qc-body")?.value || "").trim();
+    const workspace = ($("qc-workspace")?.value || getEffectiveWorkspaceName(state.snapshot) || "personal").trim();
+    const labelSkill = ($("qc-skill")?.value || "").trim();
+    const errEl = $("qc-error");
+    if (!state.qcFile && !body) {
+      if (errEl) {
+        errEl.textContent = "Add a note, URL, or file to capture.";
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+    if (!hasIpc()) {
+      if (errEl) {
+        errEl.textContent = "Capture requires the native Escurel app bridge.";
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+
+    state.qcSubmitting = true;
+    renderQuickCaptureModal(state.snapshot);
+    try {
+      if (state.qcFile) {
+        const buf = await state.qcFile.arrayBuffer();
+        const bytes_b64 = arrayBufferToBase64(buf);
+        await tauriInvoke("outbox_enqueue_file_cmd", {
+          workspace,
+          filename: state.qcFile.name || "capture.bin",
+          mime: state.qcFile.type || "application/octet-stream",
+          bytes_b64,
+          title: title || null,
+          label_skill: labelSkill || null,
+        });
+      } else {
+        const isUrl = /^https?:\/\/\S+$/i.test(body);
+        await tauriInvoke("outbox_enqueue_text_cmd", {
+          workspace,
+          title: title || null,
+          body,
+          mime: isUrl ? "text/uri-list" : "text/markdown",
+          label_skill: labelSkill || null,
+        });
+      }
+
+      const report = await flushOutboxAndRefresh();
+      const delivered = Number(report?.delivered || 0) > 0 && Number(report?.remaining || 0) === 0;
+      state.qcReceipt = delivered
+        ? {
+            delivered: true,
+            title: "Captured — Open in Inbox",
+            desc: `Delivered to ${workspace}.`,
+          }
+        : {
+            delivered: false,
+            title: "Queued offline — will send when reachable",
+            desc: `Saved safely in your local outbox (${Number(report?.remaining || 1)} pending).`,
+          };
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = `Capture failed: ${errorText(err)}`;
+        errEl.classList.remove("hidden");
+      }
+    } finally {
+      state.qcSubmitting = false;
+      renderQuickCaptureModal(state.snapshot);
+    }
+  }
+
+  async function toggleQuickCaptureAudio() {
+    if (state.qcMediaRecorder) {
+      stopQuickCaptureRecording();
+      return;
+    }
+    const btn = $("qc-record-btn");
+    const errEl = $("qc-error");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      state.qcAudioChunks = [];
+      recorder.addEventListener("dataavailable", (ev) => {
+        if (ev.data && ev.data.size > 0) state.qcAudioChunks.push(ev.data);
+      });
+      recorder.addEventListener("stop", () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (state.qcAudioChunks.length) {
+          const mime = recorder.mimeType || "audio/webm";
+          const ext = mime.includes("mp4") ? "m4a" : "webm";
+          const blob = new Blob(state.qcAudioChunks, { type: mime });
+          const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mime });
+          setQuickCaptureFile(file);
+        }
+      });
+      recorder.start();
+      state.qcMediaRecorder = recorder;
+      if (btn) {
+        btn.classList.add("is-recording");
+        btn.textContent = "Stop Recording";
+      }
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = `Microphone unavailable: ${errorText(err)}`;
+        errEl.classList.remove("hidden");
+      }
+    }
+  }
+
+  async function loadMobileStatus({ quiet = false } = {}) {
+    if (!hasIpc() || state.platformMobile) return;
+    if (state.mobileStatusLoading) return;
+    state.mobileStatusLoading = true;
+    try {
+      const status = await tauriInvoke("mobile_status_cmd");
+      state.mobileStatus = status && typeof status === "object" ? status : null;
+      if (!quiet) state.mobilePairFeedback = "";
+    } catch (err) {
+      if (!quiet) {
+        state.mobilePairFeedback = `Unable to query mobile status: ${errorText(err)}`;
+        state.mobilePairFeedbackKind = "err";
+      }
+    } finally {
+      state.mobileStatusLoading = false;
+      if (state.activeView === "settings") renderMobileCompanionCard(state.snapshot);
+    }
+  }
+
+  function clearMobileQrDisplay() {
+    state.mobilePairResult = null;
+    const host = $("mobile-qr-svg-host");
+    if (host) host.replaceChildren();
+    const input = $("mobile-pair-uri-input");
+    if (input) input.value = "";
+    $("mobile-qr-panel")?.classList.add("hidden");
+  }
+
+  function renderMobileCompanionCard(snap) {
+    const card = $("settings-mobile-companion-card");
+    if (!card) return;
+    if (state.platformMobile) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+
+    const st = state.mobileStatus;
+    const pill = $("mobile-ts-pill");
+    const pillText = $("mobile-ts-pill-text");
+    if (pill && pillText) {
+      if (!st) {
+        pill.className = "pill pill-stopped";
+        pillText.textContent = state.mobileStatusLoading ? "Checking…" : "Unavailable";
+      } else if (st.tailscale_serve_active) {
+        pill.className = "pill pill-running";
+        pillText.textContent = "Tailscale HTTPS ready";
+      } else if (st.tailscale_detected) {
+        pill.className = "pill pill-warning";
+        pillText.textContent = "Serve inactive";
+      } else {
+        pill.className = "pill pill-stopped";
+        pillText.textContent = "Tailscale not detected";
+      }
+    }
+
+    const hintBox = $("mobile-ts-hint-box");
+    const hintCmd = $("mobile-ts-hint-cmd");
+    if (hintBox && hintCmd) {
+      const showHint = Boolean(st && !st.tailscale_serve_active && st.tailscale_serve_hint);
+      hintBox.classList.toggle("hidden", !showHint);
+      if (showHint) hintCmd.textContent = st.tailscale_serve_hint;
+    }
+
+    const urlInput = $("mobile-pair-url");
+    if (urlInput && st?.tailscale_url && !urlInput.placeholder.includes(st.tailscale_url)) {
+      urlInput.placeholder = st.tailscale_url;
+    }
+    populateWorkspaceSelect($("mobile-pair-workspace"), snap);
+
+    const feedback = $("mobile-pair-feedback");
+    if (feedback) {
+      feedback.textContent = state.mobilePairFeedback || "";
+      feedback.className = "inline-feedback-text";
+      if (state.mobilePairFeedbackKind === "err") feedback.classList.add("is-err");
+      if (state.mobilePairFeedbackKind === "ok") feedback.classList.add("is-ok");
+    }
+
+    const genBtn = $("mobile-generate-qr-btn");
+    if (genBtn) {
+      setButtonLoading(genBtn, state.mobilePairBusy, "Generating…", "Generate Pairing QR");
+      genBtn.disabled = state.mobilePairBusy;
+    }
+
+    const qrPanel = $("mobile-qr-panel");
+    const qrHost = $("mobile-qr-svg-host");
+    const uriInput = $("mobile-pair-uri-input");
+    if (state.mobilePairResult?.qr_svg && qrPanel && qrHost && uriInput) {
+      const svgNode = sanitizeQrSvg(state.mobilePairResult.qr_svg);
+      if (svgNode) {
+        qrHost.replaceChildren(svgNode);
+        uriInput.value = state.mobilePairResult.pair_uri || "";
+        qrPanel.classList.remove("hidden");
+      } else {
+        qrHost.replaceChildren();
+        qrPanel.classList.add("hidden");
+      }
+    } else if (qrPanel) {
+      qrPanel.classList.add("hidden");
+    }
+
+    const list = $("mobile-devices-list");
+    if (!list) return;
+    list.replaceChildren();
+    const devices = Array.isArray(st?.devices) ? st.devices : [];
+    if (!devices.length) {
+      list.appendChild(el("div", { class: "ws-empty", text: "No paired mobile devices yet." }));
+      return;
+    }
+    for (const dev of devices) {
+      const revokeBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm btn-ghost",
+        text: "Revoke",
+        onclick: () => void revokeMobileDevice(dev.id),
+      });
+      const metaParts = [dev.workspace, dev.id].filter(Boolean).join(" · ");
+      list.appendChild(
+        el("div", { class: "gw-row" }, [
+          el("div", { class: "gw-row-info" }, [
+            el("div", { class: "gw-row-name", text: dev.label || "Mobile device" }),
+            el("div", { class: "gw-row-meta", text: metaParts }),
+          ]),
+          revokeBtn,
+        ])
+      );
+    }
+  }
+
+  async function generateMobilePairingQr() {
+    if (state.mobilePairBusy || !hasIpc()) return;
+    const workspace = ($("mobile-pair-workspace")?.value || getEffectiveWorkspaceName(state.snapshot) || "personal").trim();
+    const url = ($("mobile-pair-url")?.value || "").trim() || null;
+    const label = ($("mobile-pair-label")?.value || "").trim() || "mobile";
+    state.mobilePairBusy = true;
+    state.mobilePairFeedback = "";
+    renderMobileCompanionCard(state.snapshot);
+    try {
+      const res = await tauriInvoke("mobile_pair_cmd", { workspace, url, label });
+      state.mobilePairResult = res;
+      state.mobilePairFeedback = `Pairing QR ready for ${label}.`;
+      state.mobilePairFeedbackKind = "ok";
+      await loadMobileStatus({ quiet: true });
+    } catch (err) {
+      state.mobilePairFeedback = errorText(err);
+      state.mobilePairFeedbackKind = "err";
+    } finally {
+      state.mobilePairBusy = false;
+      renderMobileCompanionCard(state.snapshot);
+    }
+  }
+
+  async function revokeMobileDevice(id) {
+    if (!id || !hasIpc()) return;
+    try {
+      await tauriInvoke("mobile_unpair_cmd", { id, all: false });
+      if (state.mobilePairResult?.id === id) clearMobileQrDisplay();
+      state.mobilePairFeedback = `Revoked device ${id}.`;
+      state.mobilePairFeedbackKind = "ok";
+      await loadMobileStatus({ quiet: true });
+      renderMobileCompanionCard(state.snapshot);
+    } catch (err) {
+      state.mobilePairFeedback = errorText(err);
+      state.mobilePairFeedbackKind = "err";
+      renderMobileCompanionCard(state.snapshot);
+    }
+  }
+
+  function openMobilePairSheet() {
+    state.mobilePairSheetOpen = true;
+    state.mobilePairSheetError = "";
+    const input = $("mobile-pair-uri-paste");
+    if (input) input.value = "";
+    renderMobilePairSheet(state.snapshot);
+  }
+
+  function closeMobilePairSheet() {
+    state.mobilePairSheetOpen = false;
+    state.mobilePairSheetError = "";
+    renderMobilePairSheet(state.snapshot);
+  }
+
+  function renderMobilePairSheet(snap) {
+    const modal = $("modal-mobile-pair");
+    if (!modal) return;
+    modal.classList.toggle("hidden", !state.mobilePairSheetOpen);
+    if (!state.mobilePairSheetOpen) return;
+    const errEl = $("mobile-pair-sheet-error");
+    if (errEl) {
+      errEl.textContent = state.mobilePairSheetError || "";
+      errEl.classList.toggle("hidden", !state.mobilePairSheetError);
+    }
+    const list = $("mobile-pair-sheet-list");
+    if (!list) return;
+    list.replaceChildren();
+    for (const gw of snap?.remote_gateways || []) {
+      list.appendChild(
+        el("div", { class: "gw-row" }, [
+          el("div", { class: "gw-row-info" }, [
+            el("div", { class: "gw-row-name", text: gw.name }),
+            el("div", { class: "gw-row-meta", text: `${gw.workspace || "personal"} · ${gw.url}` }),
+          ]),
+        ])
+      );
+    }
+  }
+
+  async function handleIncomingPairUri(rawUri) {
+    const uri = typeof rawUri === "string" ? rawUri.trim() : "";
+    if (!uri) {
+      state.mobilePairSheetError = "Paste an escurel://pair?... link first.";
+      renderMobilePairSheet(state.snapshot);
+      return;
+    }
+    if (!hasIpc()) return;
+    try {
+      const res = await tauriInvoke("pair_from_uri_cmd", { uri });
+      state.mobilePairSheetOpen = false;
+      state.mobilePairSheetError = "";
+      setToast("success", `Connected to ${res?.label || res?.workspace || "desktop"}.`);
+      await refresh();
+      if (state.platformMobile) setView("inbox");
+    } catch (err) {
+      state.mobilePairSheetOpen = true;
+      state.mobilePairSheetError = errorText(err);
+      renderMobilePairSheet(state.snapshot);
+    }
+  }
+
+  async function scanPairingQr() {
+    try {
+      if (typeof window.__ESCUREL_SCAN_QR__ === "function") {
+        const scanned = await window.__ESCUREL_SCAN_QR__();
+        if (scanned) await handleIncomingPairUri(String(scanned));
+        return;
+      }
+      const scanner = window.__TAURI__?.barcodeScanner;
+      if (scanner && typeof scanner.scan === "function") {
+        const result = await scanner.scan({ formats: ["QR_CODE"] });
+        const content = result?.content || result?.value || "";
+        if (content) await handleIncomingPairUri(String(content));
+        return;
+      }
+      state.mobilePairSheetError = "Camera scanner is unavailable here — paste the pairing link below.";
+      renderMobilePairSheet(state.snapshot);
+    } catch (err) {
+      state.mobilePairSheetError = errorText(err);
+      renderMobilePairSheet(state.snapshot);
+    }
+  }
+
+  function handleIncomingShare(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const prefill = {};
+    if (typeof payload.title === "string") prefill.title = payload.title;
+    if (typeof payload.text === "string" || typeof payload.url === "string") {
+      prefill.body = [payload.text, payload.url].filter(Boolean).join("\n");
+    }
+    if (typeof payload.workspace === "string") prefill.workspace = payload.workspace;
+    if (typeof payload.skill === "string") prefill.skill = payload.skill;
+    openQuickCaptureModal(prefill);
+  }
+
+  function bindCaptureAndMobileEvents() {
+    $("qc-close-btn")?.addEventListener("click", closeQuickCaptureModal);
+    $("qc-cancel-btn")?.addEventListener("click", closeQuickCaptureModal);
+    $("qc-submit-btn")?.addEventListener("click", () => void submitQuickCapture());
+    $("qc-open-inbox-btn")?.addEventListener("click", () => {
+      closeQuickCaptureModal();
+      setView("inbox");
+    });
+    $("qc-clear-file-btn")?.addEventListener("click", () => setQuickCaptureFile(null));
+    $("qc-file-input")?.addEventListener("change", (e) => {
+      const file = e.target?.files?.[0];
+      if (file) setQuickCaptureFile(file);
+      if (e.target) e.target.value = "";
+    });
+    $("qc-photo-input")?.addEventListener("change", (e) => {
+      const file = e.target?.files?.[0];
+      if (file) setQuickCaptureFile(file);
+      if (e.target) e.target.value = "";
+    });
+    $("qc-record-btn")?.addEventListener("click", () => void toggleQuickCaptureAudio());
+
+    const drop = $("qc-file-drop");
+    if (drop) {
+      drop.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        drop.classList.add("is-dragover");
+      });
+      drop.addEventListener("dragleave", () => drop.classList.remove("is-dragover"));
+      drop.addEventListener("drop", (e) => {
+        e.preventDefault();
+        drop.classList.remove("is-dragover");
+        const file = e.dataTransfer?.files?.[0];
+        if (file) setQuickCaptureFile(file);
+      });
+    }
+
+    $("mobile-status-refresh-btn")?.addEventListener("click", () => void loadMobileStatus());
+    $("mobile-generate-qr-btn")?.addEventListener("click", () => void generateMobilePairingQr());
+    $("mobile-hide-qr-btn")?.addEventListener("click", clearMobileQrDisplay);
+    $("mobile-copy-uri-btn")?.addEventListener("click", () => {
+      const val = $("mobile-pair-uri-input")?.value || "";
+      if (!val) return;
+      void copyText(val)
+        .then(() => setToast("success", "Pairing link copied."))
+        .catch(() => setToast("warning", "Unable to copy pairing link."));
+    });
+    $("mobile-ts-copy-hint-btn")?.addEventListener("click", () => {
+      const val = $("mobile-ts-hint-cmd")?.textContent || "";
+      if (!val) return;
+      void copyText(val)
+        .then(() => setToast("success", "Tailscale Serve command copied."))
+        .catch(() => setToast("warning", "Unable to copy command."));
+    });
+
+    for (const tab of document.querySelectorAll("#mobile-bottom-nav .mobile-nav-tab")) {
+      tab.addEventListener("click", () => {
+        const view = tab.dataset.mobileView;
+        if (view) setView(view);
+      });
+    }
+    $("mobile-capture-pill")?.addEventListener("click", () => openQuickCaptureModal());
+    $("mobile-pair-open-btn")?.addEventListener("click", openMobilePairSheet);
+    $("mobile-pair-sheet-close-btn")?.addEventListener("click", closeMobilePairSheet);
+    $("mobile-pair-sheet-cancel-btn")?.addEventListener("click", closeMobilePairSheet);
+    $("mobile-scan-qr-btn")?.addEventListener("click", () => void scanPairingQr());
+    $("mobile-pair-uri-submit-btn")?.addEventListener("click", () => {
+      const uri = $("mobile-pair-uri-paste")?.value || "";
+      void handleIncomingPairUri(uri);
+    });
+    $("mobile-skills-refresh-btn")?.addEventListener("click", () => void loadMobileSkills(state.snapshot, { force: true }));
+    $("mobile-target-select")?.addEventListener("change", async (e) => {
+      const val = String(e.target?.value || "");
+      const sep = val.indexOf("::");
+      if (sep <= 0 || !hasIpc()) return;
+      const targetId = val.slice(0, sep);
+      const ws = val.slice(sep + 2);
+      try {
+        await tauriInvoke("set_active_target_cmd", { target_id: targetId });
+        if (targetId === "local" && ws) {
+          await tauriInvoke("run_workspace_use_cmd", { name: ws });
+        }
+        await refresh();
+      } catch (err) {
+        setToast("warning", `Switch failed: ${errorText(err)}`);
+      }
+    });
+
+    window.__ESCUREL_HANDLE_SHARE__ = handleIncomingShare;
+  }
+
+  async function detectPlatformInfo() {
+    let mobile = false;
+    if (hasIpc()) {
+      try {
+        const info = await tauriInvoke("platform_info_cmd");
+        mobile = Boolean(info?.mobile);
+      } catch {
+        mobile = false;
+      }
+    }
+    state.platformMobile = mobile;
+    document.documentElement.dataset.platform = mobile ? "android" : "desktop";
+    if (mobile) {
+      state.activeView = "inbox";
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", async () => {
     bindEvents();
+    bindCaptureAndMobileEvents();
     bindDragDrop();
     bindTrayEvents();
+    await detectPlatformInfo();
+    await loadOutboxItems();
     await refresh();
     startBackgroundPolling();
   });

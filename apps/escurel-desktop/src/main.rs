@@ -13,10 +13,12 @@ use std::time::Duration;
 use escurel_desktop_lib::cli_bridge::{
     self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedHarness,
     DetectedSyncFolder, EmbeddingChange, EnvLookup as _, FileSnapshot, GatewayTarget,
-    LogTailResponse, MaintenanceLockStatus, McpCallError, ProcessEnv, RemoteGatewayMetadata,
-    RemoteGatewayProfile, RuntimeDetails, SyncLoginArgs, SyncSetArgs, TargetOs, UpdateCheckResult,
-    WorkspaceContentCounts, WorkspaceSyncHealth,
+    HttpCaptureSender, LogTailResponse, MaintenanceLockStatus, McpCallError, OutboxSummary,
+    ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile, RuntimeDetails, SyncLoginArgs,
+    SyncSetArgs, TargetOs, UpdateCheckResult, WorkspaceContentCounts, WorkspaceSyncHealth,
 };
+use escurel_desktop_lib::outbox::{self, BlobCapture, OutboxStore, TextCapture};
+use escurel_desktop_lib::profiles;
 use escurel_desktop_lib::ws_push::{
     self, BackoffConfig, GenerationPushSink, PushEventPayload, PushSink, PushStatePayload,
 };
@@ -308,10 +310,16 @@ struct AppSnapshot {
 }
 
 fn platform_os_name() -> &'static str {
-    match TargetOs::current() {
-        TargetOs::MacOs => "macos",
-        TargetOs::Windows => "windows",
-        TargetOs::Linux => "linux",
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else {
+        match TargetOs::current() {
+            TargetOs::MacOs => "macos",
+            TargetOs::Windows => "windows",
+            TargetOs::Linux => "linux",
+        }
     }
 }
 
@@ -1908,6 +1916,258 @@ async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String
         .map_err(|e| format!("failed to open verification URL: {e}"))
 }
 
+#[tauri::command]
+fn platform_info_cmd() -> Value {
+    serde_json::json!({
+        "os": platform_os_name(),
+        "mobile": cfg!(mobile),
+    })
+}
+
+fn emit_outbox_changed(app: &AppHandle, items: &[OutboxSummary]) {
+    let _ = app.emit(
+        "escurel://outbox-changed",
+        serde_json::json!({
+            "queued_count": items.len(),
+            "items": items,
+        }),
+    );
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn outbox_enqueue_text_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    workspace: String,
+    title: Option<String>,
+    body: String,
+    mime: Option<String>,
+    label_skill: Option<String>,
+    conversation: Option<String>,
+    event_id: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let target_id = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let (item_id, summaries) = tauri::async_runtime::spawn_blocking(move || {
+        let ws = workspace.trim();
+        if !ws.is_empty() {
+            cli_bridge::validate_workspace_name(ws)?;
+        }
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let store = OutboxStore::new(data_dir)?;
+        let item = store.enqueue_text(TextCapture {
+            event_id,
+            workspace: if ws.is_empty() {
+                None
+            } else {
+                Some(ws.to_owned())
+            },
+            target_id: Some(target_id),
+            title,
+            body,
+            mime,
+            label_skill,
+            conversation,
+        })?;
+        let summaries: Vec<OutboxSummary> =
+            store.list()?.iter().map(OutboxSummary::from_item).collect();
+        Ok::<_, String>((item.event_id, summaries))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    emit_outbox_changed(&app, &summaries);
+    Ok(serde_json::json!({
+        "event_id": item_id,
+        "queued_count": summaries.len(),
+    }))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn outbox_enqueue_file_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    workspace: String,
+    filename: String,
+    mime: String,
+    bytes_b64: String,
+    title: Option<String>,
+    label_skill: Option<String>,
+    conversation: Option<String>,
+    event_id: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let target_id = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let (item_id, summaries) = tauri::async_runtime::spawn_blocking(move || {
+        let ws = workspace.trim();
+        if !ws.is_empty() {
+            cli_bridge::validate_workspace_name(ws)?;
+        }
+        let bytes = cli_bridge::decode_base64_bounded(&bytes_b64, outbox::DEFAULT_MAX_BLOB_BYTES)?;
+        let safe_filename = escurel_desktop_lib::http_client::sanitize_filename(&filename);
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let store = OutboxStore::new(data_dir)?;
+        let item = store.enqueue_blob_bytes(BlobCapture {
+            event_id,
+            workspace: if ws.is_empty() {
+                None
+            } else {
+                Some(ws.to_owned())
+            },
+            target_id: Some(target_id),
+            filename: safe_filename,
+            mime,
+            bytes,
+            title,
+            label_skill,
+            conversation,
+        })?;
+        let summaries: Vec<OutboxSummary> =
+            store.list()?.iter().map(OutboxSummary::from_item).collect();
+        Ok::<_, String>((item.event_id, summaries))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    emit_outbox_changed(&app, &summaries);
+    Ok(serde_json::json!({
+        "event_id": item_id,
+        "queued_count": summaries.len(),
+    }))
+}
+
+#[tauri::command]
+async fn outbox_list_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+) -> Result<Vec<OutboxSummary>, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let store = OutboxStore::new(data_dir)?;
+        let summaries = store.list()?.iter().map(OutboxSummary::from_item).collect();
+        Ok::<_, String>(summaries)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn outbox_flush_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let target_id = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+    let (report, summaries) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let store = OutboxStore::new(data_dir.clone())?;
+        let token_override = local_token_override_path();
+        let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
+        let report = store.flush(&sender);
+        let summaries: Vec<OutboxSummary> =
+            store.list()?.iter().map(OutboxSummary::from_item).collect();
+        Ok::<_, String>((report, summaries))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    emit_outbox_changed(&app, &summaries);
+    Ok(serde_json::json!({
+        "delivered": report.sent,
+        "failed": report.failed,
+        "remaining": report.remaining,
+        "errors": report.errors,
+    }))
+}
+
+#[tauri::command]
+async fn mobile_status_cmd() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_mobile_status(&bin).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn mobile_pair_cmd(
+    workspace: String,
+    url: Option<String>,
+    label: Option<String>,
+) -> Result<Value, String> {
+    // Do NOT log pairing output, pair_uri, or QR SVG (contains a revocable bearer token).
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_mobile_pair(&bin, &workspace, url.as_deref(), label.as_deref())
+            .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn mobile_unpair_cmd(id: Option<String>, all: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_mobile_unpair(&bin, id.as_deref(), all.unwrap_or(false))
+            .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn pair_from_uri_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    uri: String,
+) -> Result<Value, String> {
+    let parsed = profiles::parse_pair_uri(&uri)?;
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let label = parsed.label.clone();
+    let url = parsed.url.clone();
+    let (active_id, workspace, meta) = tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        cli_bridge::save_paired_gateway_profile(&data_dir, &parsed)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    if let Ok(mut guard) = target_state.0.lock() {
+        *guard = active_id.clone();
+    }
+    let _ = start_ws_push_subscription(&app, Some(workspace.clone()), true);
+    Ok(serde_json::json!({
+        "active_target": active_id,
+        "workspace": workspace,
+        "label": label,
+        "url": url,
+        "remote_gateways": meta,
+    }))
+}
+
 fn main() {
     let os = TargetOs::current();
     if cli_bridge::should_skip_gui(os, &ProcessEnv) {
@@ -2017,6 +2277,15 @@ fn main() {
             migrate_sync_cmd,
             recover_sync_migration_cmd,
             open_external_url_cmd,
+            platform_info_cmd,
+            outbox_enqueue_text_cmd,
+            outbox_enqueue_file_cmd,
+            outbox_list_cmd,
+            outbox_flush_cmd,
+            mobile_status_cmd,
+            mobile_pair_cmd,
+            mobile_unpair_cmd,
+            pair_from_uri_cmd,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| {
