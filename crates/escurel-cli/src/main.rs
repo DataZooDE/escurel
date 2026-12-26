@@ -78,7 +78,7 @@ struct Cli {
 enum CliCommand {
     /// Run an MCP JSON-RPC 2.0 stdio bridge over stdin/stdout (for Claude Desktop, Claude Code, etc.).
     Mcp(mcp_stdio::McpArgs),
-    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `codex`, `vscode`).
+    /// Configure an AI coding client or editor (`claude-code`, `claude-desktop`, `antigravity-desktop`, `agy-cli`, `chatgpt-desktop`, `codex`, `vscode`).
     #[command(subcommand)]
     Connect(connect::ConnectCmd),
     /// Manage the opt-in local Solo `escurel-runner` (`up | down | status | detect`).

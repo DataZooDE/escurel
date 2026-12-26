@@ -196,10 +196,31 @@ Inside VS Code you get the Knowledge browser, Markdown/form editor, **Workspace 
 
 ---
 
-## 5. Codex CLI Wiring & Any Other MCP Client
+## 5. Codex CLI, Antigravity, AGY CLI, ChatGPT Desktop & Any Other MCP Client
 
 - **Codex CLI wiring:** Alongside the Codex marketplace plugin above, you can wire a specific
   workspace with `escurel connect codex` (or via 1-click setup in **Escurel Desktop**).
+- **Antigravity Desktop:**
+  ```sh
+  escurel connect antigravity-desktop                # merges ~/.gemini/config/mcp_config.json
+  escurel connect antigravity-desktop --dry-run
+  ```
+  Preserves existing MCP servers (creating a `.bak` backup once). Before migration
+  (`~/.gemini/config/.migrated` absent), also merges into a valid, non-empty legacy
+  `~/.gemini/antigravity/mcp_config.json` without overwriting empty or invalid legacy files.
+- **AGY CLI:**
+  ```sh
+  escurel connect agy-cli                            # merges mcp_config.json + escurel-kb skill
+  escurel connect agy-cli --no-skill                 # skip ~/.gemini/config/skills/escurel-kb/SKILL.md
+  ```
+- **ChatGPT Desktop:**
+  ```sh
+  escurel connect chatgpt-desktop                    # merges ~/.codex/config.toml + prints STDIO snippet
+  escurel connect chatgpt-desktop --dry-run
+  ```
+  Writes `[mcp_servers.escurel-<workspace>]` to `$CODEX_HOME/config.toml` (or
+  `~/.codex/config.toml`) and returns a `manual_setup` STDIO payload for
+  **Settings → MCP Servers → Add server (STDIO)** as a fallback.
 - **Stdio bridge (`escurel mcp`):** Speaks concurrent JSON-RPC 2.0 over `stdin`/`stdout`
   (diagnostics go to `stderr` only):
   ```sh

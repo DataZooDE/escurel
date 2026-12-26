@@ -1068,3 +1068,348 @@ fn connect_remote_omits_workspace_and_threads_explicit_config() {
         json!(["mcp", "--workspace", "acme", "--profile", "personal"])
     );
 }
+
+#[test]
+fn connect_antigravity_desktop_dry_run_merge_backup_and_legacy_fallback() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let ag_cfg = env.root.path().join(".gemini/config/mcp_config.json");
+    let legacy_cfg = env.root.path().join(".gemini/antigravity/mcp_config.json");
+    std::fs::create_dir_all(ag_cfg.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
+
+    let original_unified = json!({
+        "mcpServers": {
+            "browser": {
+                "command": "chrome-mcp",
+                "args": ["--headless"]
+            }
+        }
+    });
+    std::fs::write(
+        &ag_cfg,
+        serde_json::to_string_pretty(&original_unified).unwrap(),
+    )
+    .unwrap();
+
+    let original_legacy = json!({
+        "mcpServers": {
+            "legacy-tool": {
+                "command": "legacy-bin",
+                "args": []
+            }
+        }
+    });
+    std::fs::write(
+        &legacy_cfg,
+        serde_json::to_string_pretty(&original_legacy).unwrap(),
+    )
+    .unwrap();
+
+    // 1. --dry-run must not modify unified or legacy config or create backups.
+    let dry = env.run_json(&[
+        "connect",
+        "antigravity-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--dry-run",
+    ]);
+    assert_eq!(dry["status"], "dry_run");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["target"], "antigravity-desktop");
+    assert_eq!(dry["server_name"], "escurel-personal");
+    assert_eq!(dry["config_path"], ag_cfg.display().to_string());
+    assert_eq!(dry["legacy_config_path"], legacy_cfg.display().to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&ag_cfg).unwrap()).unwrap(),
+        original_unified
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&legacy_cfg).unwrap()).unwrap(),
+        original_legacy
+    );
+    assert!(!PathBuf::from(format!("{}.bak", ag_cfg.display())).exists());
+    assert!(!PathBuf::from(format!("{}.bak", legacy_cfg.display())).exists());
+
+    // 2. Real merge pre-migration: merges unified + legacy, keeps existing servers & creates .bak.
+    let res = env.run_json(&[
+        "connect",
+        "antigravity-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+    ]);
+    assert_eq!(res["status"], "connected");
+    assert_eq!(res["target"], "antigravity-desktop");
+    assert_eq!(res["server_name"], "escurel-personal");
+    assert_eq!(res["restart_required"], true);
+    assert!(res["next_steps"].as_array().is_some_and(|s| !s.is_empty()));
+    assert_eq!(res["config_path"], ag_cfg.display().to_string());
+    assert_eq!(res["legacy_config_path"], legacy_cfg.display().to_string());
+
+    let bak_unified = PathBuf::from(format!("{}.bak", ag_cfg.display()));
+    assert!(bak_unified.exists());
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&bak_unified).unwrap()).unwrap(),
+        original_unified
+    );
+    let merged_unified: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ag_cfg).unwrap()).unwrap();
+    assert_eq!(
+        merged_unified["mcpServers"]["browser"]["command"],
+        "chrome-mcp"
+    );
+    assert_eq!(
+        merged_unified["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+
+    let merged_legacy: Value =
+        serde_json::from_str(&std::fs::read_to_string(&legacy_cfg).unwrap()).unwrap();
+    assert_eq!(
+        merged_legacy["mcpServers"]["legacy-tool"]["command"],
+        "legacy-bin"
+    );
+    assert_eq!(
+        merged_legacy["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+
+    // 3. When .migrated exists, legacy file is skipped (even if 0-byte or invalid JSON).
+    std::fs::write(env.root.path().join(".gemini/config/.migrated"), "").unwrap();
+    std::fs::write(&legacy_cfg, "{not valid json").unwrap();
+    let migrated_res = env.run_json(&[
+        "connect",
+        "antigravity-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "knowledge",
+    ]);
+    assert_eq!(migrated_res["status"], "connected");
+    assert!(
+        migrated_res.get("legacy_config_path").is_none()
+            || migrated_res["legacy_config_path"].is_null()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_cfg).unwrap(),
+        "{not valid json"
+    );
+
+    // 4. Even without .migrated, a 0-byte or invalid legacy file must never fail or be overwritten.
+    std::fs::remove_file(env.root.path().join(".gemini/config/.migrated")).unwrap();
+    std::fs::write(&legacy_cfg, "").unwrap();
+    let zero_res = env.run_json(&[
+        "connect",
+        "antigravity-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+    ]);
+    assert_eq!(zero_res["status"], "connected");
+    assert!(
+        zero_res.get("legacy_config_path").is_none() || zero_res["legacy_config_path"].is_null()
+    );
+    assert_eq!(std::fs::read_to_string(&legacy_cfg).unwrap(), "");
+
+    std::fs::write(&legacy_cfg, "not-json").unwrap();
+    let invalid_res = env.run_json(&[
+        "connect",
+        "antigravity-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "knowledge",
+    ]);
+    assert_eq!(invalid_res["status"], "connected");
+    assert!(
+        invalid_res.get("legacy_config_path").is_none()
+            || invalid_res["legacy_config_path"].is_null()
+    );
+    assert_eq!(std::fs::read_to_string(&legacy_cfg).unwrap(), "not-json");
+}
+
+#[test]
+fn connect_agy_cli_merges_mcp_config_and_handles_skill_flag() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let ag_cfg = env.root.path().join(".gemini/config/mcp_config.json");
+    std::fs::create_dir_all(ag_cfg.parent().unwrap()).unwrap();
+    let orig = json!({
+        "mcpServers": {
+            "browser": { "command": "browser-mcp", "args": [] }
+        }
+    });
+    std::fs::write(&ag_cfg, serde_json::to_string_pretty(&orig).unwrap()).unwrap();
+
+    let skill_path = env
+        .root
+        .path()
+        .join(".gemini/config/skills/escurel-kb/SKILL.md");
+
+    // 1. Default writes both mcp_config.json and ~/.gemini/config/skills/escurel-kb/SKILL.md.
+    let res = env.run_json(&[
+        "connect",
+        "agy-cli",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+    ]);
+    assert_eq!(res["status"], "connected");
+    assert_eq!(res["target"], "agy-cli");
+    assert_eq!(res["server_name"], "escurel-personal");
+    assert_eq!(res["restart_required"], false);
+    assert_eq!(res["config_path"], ag_cfg.display().to_string());
+    assert_eq!(res["skill_path"], skill_path.display().to_string());
+    assert!(res["next_steps"].as_array().is_some_and(|s| !s.is_empty()));
+
+    let merged: Value = serde_json::from_str(&std::fs::read_to_string(&ag_cfg).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["browser"]["command"], "browser-mcp");
+    assert_eq!(
+        merged["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+    assert!(skill_path.is_file());
+    let skill_md = std::fs::read_to_string(&skill_path).unwrap();
+    assert!(skill_md.contains("escurel-personal"));
+    assert!(skill_md.contains("search"));
+
+    // 2. --no-skill skips writing the skill file.
+    std::fs::remove_file(&skill_path).unwrap();
+    let no_skill = env.run_json(&[
+        "connect",
+        "agy-cli",
+        "--workspace",
+        "personal",
+        "--profile",
+        "knowledge",
+        "--no-skill",
+    ]);
+    assert_eq!(no_skill["status"], "connected");
+    assert!(no_skill["skill_path"].is_null());
+    assert!(!skill_path.exists());
+    let merged2: Value = serde_json::from_str(&std::fs::read_to_string(&ag_cfg).unwrap()).unwrap();
+    assert_eq!(
+        merged2["mcpServers"]["escurel-personal"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "knowledge"])
+    );
+}
+
+#[test]
+fn connect_chatgpt_desktop_merges_codex_toml_returns_manual_setup_and_honors_dry_run() {
+    let env = IsolatedConnectEnv::new();
+    env.run_json(&[
+        "init",
+        "--workspace",
+        "personal",
+        "--provider",
+        "zero",
+        "--pack",
+        "personal-kb",
+    ]);
+
+    let codex_cfg = env.root.path().join(".codex/config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let original_toml = r#"model = "o3"
+
+[mcp_servers.other]
+command = "npx"
+args = ["-y", "other-mcp"]
+"#;
+    std::fs::write(&codex_cfg, original_toml).unwrap();
+
+    // 1. --dry-run mutates nothing.
+    let dry = env.run_json(&[
+        "connect",
+        "chatgpt-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+        "--dry-run",
+    ]);
+    assert_eq!(dry["status"], "dry_run");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["target"], "chatgpt-desktop");
+    assert_eq!(dry["server_name"], "escurel-personal");
+    assert_eq!(dry["manual_setup"]["transport"], "stdio");
+    assert_eq!(dry["manual_setup"]["server_name"], "escurel-personal");
+    assert!(dry["manual_setup"]["command"].as_str().is_some());
+    assert_eq!(
+        dry["manual_setup"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), original_toml);
+    assert!(!PathBuf::from(format!("{}.bak", codex_cfg.display())).exists());
+
+    // 2. Real merge preserves existing tables, returns manual_setup & restart_required.
+    let res = env.run_json(&[
+        "connect",
+        "chatgpt-desktop",
+        "--workspace",
+        "personal",
+        "--profile",
+        "personal",
+    ]);
+    assert_eq!(res["status"], "connected");
+    assert_eq!(res["target"], "chatgpt-desktop");
+    assert_eq!(res["server_name"], "escurel-personal");
+    assert_eq!(res["restart_required"], true);
+    assert_eq!(res["manual_setup"]["transport"], "stdio");
+    assert_eq!(res["manual_setup"]["server_name"], "escurel-personal");
+    assert!(res["manual_setup"]["command"].as_str().is_some());
+    assert_eq!(
+        res["manual_setup"]["args"],
+        json!(["mcp", "--workspace", "personal", "--profile", "personal"])
+    );
+    let next_steps = res["next_steps"].as_array().expect("next_steps array");
+    let joined = next_steps
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined.contains("config.toml"),
+        "expected config.toml in next_steps: {joined}"
+    );
+    assert!(
+        joined.contains("Settings -> MCP Servers -> Add server (STDIO)"),
+        "expected manual STDIO fallback in next_steps: {joined}"
+    );
+
+    let merged: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+    assert_eq!(merged["model"].as_str(), Some("o3"));
+    assert_eq!(
+        merged["mcp_servers"]["other"]["command"].as_str(),
+        Some("npx")
+    );
+    assert!(
+        merged["mcp_servers"]["escurel-personal"]["command"]
+            .as_str()
+            .is_some()
+    );
+}
