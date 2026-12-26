@@ -12,6 +12,7 @@ use tauri_plugin_opener::OpenerExt as _;
 #[cfg(any(target_os = "macos", test))]
 use crate::cli_bridge::TargetOs;
 use crate::cli_bridge::{self, DaemonState, DaemonStatus, ProcessEnv, resolve_workspace_folder};
+use crate::notifications::{NotificationManager, is_main_window_focused};
 
 pub const TRAY_ID: &str = "escurel-main-tray";
 
@@ -89,7 +90,10 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let initial_bytes = pick_tray_icon(None);
 
     let initial_icon = Image::from_bytes(initial_bytes)?;
-    let menu = build_menu(app, None, false)?;
+    let notifications_enabled = app
+        .try_state::<NotificationManager>()
+        .is_none_or(|m| m.prefs().enabled);
+    let menu = build_menu(app, None, false, notifications_enabled)?;
 
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(initial_icon)
@@ -123,8 +127,9 @@ pub fn refresh_tray<R: Runtime>(
     app: &AppHandle<R>,
     status: Option<&DaemonStatus>,
     autostart_enabled: bool,
+    notifications_enabled: bool,
 ) {
-    let Ok(menu) = build_menu(app, status, autostart_enabled) else {
+    let Ok(menu) = build_menu(app, status, autostart_enabled, notifications_enabled) else {
         return;
     };
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
@@ -143,7 +148,7 @@ pub fn refresh_tray<R: Runtime>(
                 let _ = tray.set_icon(Some(icon));
             }
         }
-        let tip = match status {
+        let mut tip = match status {
             Some(st) if st.sync_conflict_count > 0 => format!(
                 "Escurel — {} ({} conflict{})",
                 status_label(status),
@@ -152,6 +157,9 @@ pub fn refresh_tray<R: Runtime>(
             ),
             _ => format!("Escurel — {}", status_label(status)),
         };
+        if !notifications_enabled {
+            tip.push_str(" (notifications muted)");
+        }
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -160,6 +168,7 @@ fn build_menu<R: Runtime>(
     app: &AppHandle<R>,
     status: Option<&DaemonStatus>,
     autostart_enabled: bool,
+    notifications_enabled: bool,
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     let mut builder = MenuBuilder::new(app);
 
@@ -245,7 +254,10 @@ fn build_menu<R: Runtime>(
     let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Login")
         .checked(autostart_enabled)
         .build(app)?;
-    builder = builder.item(&autostart_item);
+    let notifications_item = CheckMenuItemBuilder::with_id("notifications", "Notifications")
+        .checked(notifications_enabled)
+        .build(app)?;
+    builder = builder.item(&autostart_item).item(&notifications_item);
 
     builder = builder.separator();
 
@@ -283,6 +295,23 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 let _ = app_clone.emit("escurel://status-updated", ());
             });
         }
+        "notifications" => {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let cached_dir = app_clone
+                    .try_state::<crate::LocalDataDirCache>()
+                    .and_then(|c| c.0.lock().ok().and_then(|g| g.clone()));
+                if let Ok(data_dir) = crate::resolve_data_dir_from_cache(cached_dir)
+                    && let Some(nm) = app_clone.try_state::<NotificationManager>()
+                {
+                    nm.init_if_needed(&data_dir);
+                    if let Ok(updated) = nm.toggle_enabled(&data_dir) {
+                        let _ = app_clone.emit("escurel://notification-prefs-updated", &updated);
+                    }
+                }
+                refresh_tray_from_cli(&app_clone).await;
+            });
+        }
         "open_folder" => {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -305,6 +334,11 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         "up" | "down" | "doctor" | "backup" => {
             let action = id.to_owned();
             let app_clone = app.clone();
+            if id == "down"
+                && let Some(nm) = app.try_state::<NotificationManager>()
+            {
+                nm.mark_user_stop();
+            }
             if matches!(id, "doctor" | "backup") {
                 show_main_window(app);
                 let _ = app.emit("escurel://navigate", "health");
@@ -377,7 +411,27 @@ pub async fn refresh_tray_from_cli<R: Runtime>(app: &AppHandle<R>) {
     .flatten();
 
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-    refresh_tray(app, status.as_ref(), autostart_enabled);
+    let notifications_enabled = if let Some(nm) = app.try_state::<NotificationManager>() {
+        if let Some(dd) = status
+            .as_ref()
+            .and_then(|st| st.data_dir.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| cli_bridge::expand_tilde(raw, &ProcessEnv))
+        {
+            nm.init_if_needed(&dd);
+        }
+        nm.handle_daemon_status(app, status.as_ref(), is_main_window_focused(app));
+        nm.prefs().enabled
+    } else {
+        true
+    };
+    refresh_tray(
+        app,
+        status.as_ref(),
+        autostart_enabled,
+        notifications_enabled,
+    );
 }
 
 #[cfg(test)]

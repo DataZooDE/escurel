@@ -7,6 +7,8 @@ pub mod profiles;
 pub mod ws_push;
 
 #[cfg(not(mobile))]
+pub mod notifications;
+#[cfg(not(mobile))]
 pub mod send_to;
 #[cfg(not(mobile))]
 mod tray;
@@ -95,11 +97,22 @@ struct TauriPushSink {
 
 impl PushSink for TauriPushSink {
     fn on_state(&self, state: PushStatePayload) {
+        #[cfg(not(mobile))]
+        if state.connected
+            && let Some(nm) = self.app.try_state::<notifications::NotificationManager>()
+        {
+            nm.on_ws_connected();
+        }
         let _ = self.app.emit("escurel://push-state", &state);
     }
 
     fn on_event(&self, event: PushEventPayload) {
         let is_sync = event.label_skill.as_deref() == Some("escurel:sync");
+        #[cfg(not(mobile))]
+        if let Some(nm) = self.app.try_state::<notifications::NotificationManager>() {
+            let focused = notifications::is_main_window_focused(&self.app);
+            nm.handle_push_event(&self.app, &event, focused);
+        }
         let _ = self.app.emit("escurel://push-event", &event);
         if is_sync {
             let _ = self.app.emit("escurel://sync-updated", &event);
@@ -1367,7 +1380,24 @@ async fn get_snapshot(
         *t_guard = snap.active_target.clone();
     }
 
-    tray::refresh_tray(&app, snap.status.as_ref(), snap.autostart_enabled);
+    let notifications_enabled = {
+        let nm = app.state::<notifications::NotificationManager>();
+        if let Some(ref dd) = snap.data_dir {
+            nm.init_if_needed(&cli_bridge::expand_tilde(dd, &ProcessEnv));
+        }
+        nm.handle_daemon_status(
+            &app,
+            snap.status.as_ref(),
+            notifications::is_main_window_focused(&app),
+        );
+        nm.prefs().enabled
+    };
+    tray::refresh_tray(
+        &app,
+        snap.status.as_ref(),
+        snap.autostart_enabled,
+        notifications_enabled,
+    );
     Ok(snap)
 }
 
@@ -1405,6 +1435,9 @@ async fn run_up_cmd() -> Result<Value, String> {
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn run_down_cmd(app: AppHandle) -> Result<Value, String> {
+    if let Some(nm) = app.try_state::<notifications::NotificationManager>() {
+        nm.mark_user_stop();
+    }
     stop_ws_push_subscription(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
@@ -1414,7 +1447,7 @@ async fn run_down_cmd(app: AppHandle) -> Result<Value, String> {
     .map_err(|e| format!("background task failed: {e}"))?
 }
 
-#[cfg(any(not(mobile), test))]
+#[cfg(test)]
 fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .map(|c| {
@@ -1435,74 +1468,43 @@ fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn notify_desktop_cmd(title: String, body: String) -> Result<(), String> {
-    if std::env::var_os("ESCUREL_DISABLE_OS_NOTIFICATIONS").is_some() {
-        return Ok(());
+async fn notify_desktop_cmd(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    if let Some(nm) = app.try_state::<notifications::NotificationManager>() {
+        nm.notify_runner_fallback(&app, &title, &body);
     }
-    let clean_title = sanitize_notification_text(&title, 120);
-    let clean_body = sanitize_notification_text(&body, 240);
-    if clean_title.is_empty() && clean_body.is_empty() {
-        return Ok(());
-    }
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 2 of argv) with title (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    &clean_title,
-                    &clean_body,
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("notify-send")
-                .args(["--app-name=Escurel", "--", &clean_title, &clean_body])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            // Pass title/body strictly via environment variables and XML-escape in PowerShell
-            // to prevent command or XML injection.
-            let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$t = [System.Security.SecurityElement]::Escape($env:ESCUREL_NOTIFY_TITLE)
-$b = [System.Security.SecurityElement]::Escape($env:ESCUREL_NOTIFY_BODY)
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Escurel Desktop').Show($toast)
-"#;
-            let _ = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .env("ESCUREL_NOTIFY_TITLE", &clean_title)
-                .env("ESCUREL_NOTIFY_BODY", &clean_body)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    })
-    .await;
     Ok(())
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn get_notification_prefs_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+) -> Result<notifications::NotificationPrefs, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let nm = app.state::<notifications::NotificationManager>();
+    nm.init_if_needed(&data_dir);
+    Ok(nm.prefs())
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn set_notification_prefs_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    prefs: notifications::NotificationPrefs,
+) -> Result<notifications::NotificationPrefs, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let nm = app.state::<notifications::NotificationManager>();
+    let saved = nm.set_prefs(&data_dir, prefs)?;
+    let _ = app.emit("escurel://notification-prefs-updated", &saved);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tray::refresh_tray_from_cli(&app_clone).await;
+    });
+    Ok(saved)
 }
 
 #[cfg(not(mobile))]
@@ -2930,6 +2932,8 @@ pub fn run() {
         .manage(PendingSendToPaths::default())
         .manage(SyncLoginManager::default())
         .manage(SyncMigrationManager::default())
+        .manage(notifications::NotificationManager::default())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             tray::show_main_window(app);
             let paths = send_to::extract_launch_file_paths(&args, Some(Path::new(&cwd)));
@@ -2948,6 +2952,16 @@ pub fn run() {
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
+            }
+            let cached_dir_for_prefs = app
+                .state::<LocalDataDirCache>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Ok(data_dir) = resolve_data_dir_from_cache(cached_dir_for_prefs) {
+                app.state::<notifications::NotificationManager>()
+                    .init_if_needed(&data_dir);
             }
             tray::setup_tray(app.handle())?;
 
@@ -3020,6 +3034,8 @@ pub fn run() {
             unsubscribe_push_cmd,
             get_push_state_cmd,
             notify_desktop_cmd,
+            get_notification_prefs_cmd,
+            set_notification_prefs_cmd,
             run_init_cmd,
             run_up_cmd,
             run_down_cmd,

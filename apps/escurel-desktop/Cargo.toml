@@ -37,6 +37,7 @@ uuid = { version = "1", features = ["v4"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 zip = { version = "7.2", default-features = false, features = ["deflate"] }
 

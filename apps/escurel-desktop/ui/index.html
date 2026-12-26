@@ -1141,6 +1141,46 @@
               </div>
             </div>
 
+            <div id="settings-notifications-group" class="pref-group hidden">
+              <div class="pref-group-label">Notifications</div>
+              <div class="pref-card">
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <div class="pref-row-title">Desktop notifications</div>
+                    <div class="pref-row-desc">
+                      Stay quiet while Escurel is focused and alert only when attention is needed.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="notifications-enabled-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="true"
+                    aria-label="Desktop notifications"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+                <div class="pref-row">
+                  <div class="pref-row-text">
+                    <label class="sync-inline-check" style="margin-top: 0;">
+                      <input type="checkbox" id="notif-inbox-check" checked />
+                      <span>New Inbox items &amp; approvals</span>
+                    </label>
+                    <label class="sync-inline-check">
+                      <input type="checkbox" id="notif-runner-check" checked />
+                      <span>Failed runner runs</span>
+                    </label>
+                    <label class="sync-inline-check">
+                      <input type="checkbox" id="notif-sync-daemon-check" checked />
+                      <span>Sync &amp; daemon alerts</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div class="pref-group">
               <div class="pref-group-label">Diagnostics &amp; Version</div>
               <div class="pref-card">

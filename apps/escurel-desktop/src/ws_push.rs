@@ -89,13 +89,19 @@ pub struct PushEventPayload {
     pub root_event_id: Option<String>,
     pub instance_page_id: Option<String>,
     pub workspace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_error_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_state: Option<String>,
 }
 
 /// Outcome of parsing a single JSON WebSocket frame from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedServerFrame {
     SubscribeAck,
-    Push(PushEventPayload),
+    Push(Box<PushEventPayload>),
     Error { code: String, message: String },
     Ignored,
 }
@@ -262,9 +268,72 @@ fn str_field(obj: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn parse_event_body_json(ev: &Value) -> Option<Value> {
+    match ev.get("body") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+        Some(Value::Object(_)) => ev.get("body").cloned(),
+        _ => None,
+    }
+}
+
+pub(crate) fn sanitize_summary_text(
+    raw: &str,
+    max_chars: usize,
+    secret_to_redact: Option<&str>,
+) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let redacted = match secret_to_redact.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => redact_secret(&cleaned, tok),
+        None => cleaned,
+    };
+    let redacted = redact_bearer_tokens(&redacted);
+    redacted.chars().take(max_chars).collect()
+}
+
+pub(crate) fn redact_bearer_tokens(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_bearer = false;
+    for part in text.split_whitespace() {
+        if prev_bearer {
+            out.push("[REDACTED]".to_owned());
+            prev_bearer = false;
+            continue;
+        }
+        if part.eq_ignore_ascii_case("bearer") {
+            out.push(part.to_owned());
+            prev_bearer = true;
+        } else {
+            out.push(part.to_owned());
+        }
+    }
+    out.join(" ")
+}
+
 /// Parse an incoming JSON WebSocket frame per the Escurel `/ws` protocol.
 #[must_use]
 pub fn parse_server_frame(frame: &Value, workspace: Option<&str>) -> ParsedServerFrame {
+    parse_server_frame_with_secret(frame, workspace, None)
+}
+
+/// Parse an incoming JSON WebSocket frame and scrub `secret_to_redact` from extracted summaries.
+#[must_use]
+pub fn parse_server_frame_with_secret(
+    frame: &Value,
+    workspace: Option<&str>,
+    secret_to_redact: Option<&str>,
+) -> ParsedServerFrame {
     let ws = workspace
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -273,20 +342,51 @@ pub fn parse_server_frame(frame: &Value, workspace: Option<&str>) -> ParsedServe
         Some("event_subscribe_ack") => ParsedServerFrame::SubscribeAck,
         Some("event") => {
             let ev = frame.get("event").unwrap_or(&Value::Null);
-            ParsedServerFrame::Push(PushEventPayload {
+            let label_skill = str_field(ev, "label_skill");
+            let title = str_field(ev, "title");
+            let body_json = parse_event_body_json(ev);
+
+            let (run_outcome, run_error_summary) = if label_skill.as_deref() == Some("escurel:run")
+                && title.as_deref() == Some("run-finished")
+            {
+                let outcome = body_json.as_ref().and_then(|b| str_field(b, "status"));
+                let err_summary = if matches!(outcome.as_deref(), Some("failed" | "dead_letter")) {
+                    body_json
+                        .as_ref()
+                        .and_then(|b| str_field(b, "error").or_else(|| str_field(b, "reason")))
+                        .map(|raw| sanitize_summary_text(&raw, 120, secret_to_redact))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                (outcome, err_summary)
+            } else {
+                (None, None)
+            };
+
+            let sync_state = if label_skill.as_deref() == Some("escurel:sync") {
+                body_json.as_ref().and_then(|b| str_field(b, "state"))
+            } else {
+                None
+            };
+
+            ParsedServerFrame::Push(Box::new(PushEventPayload {
                 kind: "event".to_owned(),
                 event_kind: str_field(ev, "kind"),
                 event_id: str_field(ev, "event_id"),
-                label_skill: str_field(ev, "label_skill"),
-                title: str_field(ev, "title"),
+                label_skill,
+                title,
                 status: str_field(ev, "status"),
                 run_id: str_field(ev, "run_id"),
                 root_event_id: str_field(ev, "root_event_id"),
                 instance_page_id: str_field(ev, "instance_page_id"),
                 workspace: ws,
-            })
+                run_outcome,
+                run_error_summary,
+                sync_state,
+            }))
         }
-        Some("event_assigned") => ParsedServerFrame::Push(PushEventPayload {
+        Some("event_assigned") => ParsedServerFrame::Push(Box::new(PushEventPayload {
             kind: "event_assigned".to_owned(),
             event_kind: None,
             event_id: str_field(frame, "event_id"),
@@ -297,8 +397,11 @@ pub fn parse_server_frame(frame: &Value, workspace: Option<&str>) -> ParsedServe
             root_event_id: None,
             instance_page_id: str_field(frame, "instance_page_id"),
             workspace: ws,
-        }),
-        Some("event_lagged") => ParsedServerFrame::Push(PushEventPayload {
+            run_outcome: None,
+            run_error_summary: None,
+            sync_state: None,
+        })),
+        Some("event_lagged") => ParsedServerFrame::Push(Box::new(PushEventPayload {
             kind: "event_lagged".to_owned(),
             event_kind: None,
             event_id: None,
@@ -309,7 +412,10 @@ pub fn parse_server_frame(frame: &Value, workspace: Option<&str>) -> ParsedServe
             root_event_id: None,
             instance_page_id: None,
             workspace: ws,
-        }),
+            run_outcome: None,
+            run_error_summary: None,
+            sync_state: None,
+        })),
         Some("error") => ParsedServerFrame::Error {
             code: str_field(frame, "code").unwrap_or_default(),
             message: str_field(frame, "message").unwrap_or_default(),
@@ -346,10 +452,11 @@ fn build_ws_request(
 fn handle_json_frame<S: PushSink>(
     val: &Value,
     workspace: Option<&str>,
+    bearer_token: Option<&str>,
     subscribed: &mut bool,
     sink: &S,
 ) -> bool {
-    match parse_server_frame(val, workspace) {
+    match parse_server_frame_with_secret(val, workspace, bearer_token) {
         ParsedServerFrame::SubscribeAck => {
             if !*subscribed {
                 *subscribed = true;
@@ -362,7 +469,7 @@ fn handle_json_frame<S: PushSink>(
         }
         ParsedServerFrame::Push(payload) => {
             if *subscribed {
-                sink.on_event(payload);
+                sink.on_event(*payload);
             }
             true
         }
@@ -447,14 +554,26 @@ async fn run_single_connection<S: PushSink>(
         match msg {
             Message::Text(text) => {
                 if let Ok(val) = serde_json::from_str::<Value>(&text)
-                    && !handle_json_frame(&val, cfg.workspace.as_deref(), &mut subscribed, sink)
+                    && !handle_json_frame(
+                        &val,
+                        cfg.workspace.as_deref(),
+                        cfg.bearer_token.as_deref(),
+                        &mut subscribed,
+                        sink,
+                    )
                 {
                     break;
                 }
             }
             Message::Binary(bytes) => {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                    && !handle_json_frame(&val, cfg.workspace.as_deref(), &mut subscribed, sink)
+                    && !handle_json_frame(
+                        &val,
+                        cfg.workspace.as_deref(),
+                        cfg.bearer_token.as_deref(),
+                        &mut subscribed,
+                        sink,
+                    )
                 {
                     break;
                 }
@@ -667,7 +786,7 @@ mod tests {
                 }),
                 Some("personal")
             ),
-            ParsedServerFrame::Push(PushEventPayload {
+            ParsedServerFrame::Push(Box::new(PushEventPayload {
                 kind: "event".to_owned(),
                 event_kind: Some("system".to_owned()),
                 event_id: Some("ev-run-1".to_owned()),
@@ -678,7 +797,10 @@ mod tests {
                 root_event_id: Some("ev-root-1".to_owned()),
                 instance_page_id: Some("markdown/instances/supplier/sup-04.md".to_owned()),
                 workspace: Some("personal".to_owned()),
-            })
+                run_outcome: None,
+                run_error_summary: None,
+                sync_state: None,
+            }))
         );
 
         assert_eq!(
@@ -692,7 +814,7 @@ mod tests {
                 }),
                 Some("personal")
             ),
-            ParsedServerFrame::Push(PushEventPayload {
+            ParsedServerFrame::Push(Box::new(PushEventPayload {
                 kind: "event_assigned".to_owned(),
                 event_kind: None,
                 event_id: Some("ev-inbox-9".to_owned()),
@@ -703,7 +825,10 @@ mod tests {
                 root_event_id: None,
                 instance_page_id: Some("markdown/instances/note/a.md".to_owned()),
                 workspace: Some("personal".to_owned()),
-            })
+                run_outcome: None,
+                run_error_summary: None,
+                sync_state: None,
+            }))
         );
 
         assert_eq!(
@@ -716,7 +841,7 @@ mod tests {
                 }),
                 Some("personal")
             ),
-            ParsedServerFrame::Push(PushEventPayload {
+            ParsedServerFrame::Push(Box::new(PushEventPayload {
                 kind: "event_lagged".to_owned(),
                 event_kind: None,
                 event_id: None,
@@ -727,7 +852,10 @@ mod tests {
                 root_event_id: None,
                 instance_page_id: None,
                 workspace: Some("personal".to_owned()),
-            })
+                run_outcome: None,
+                run_error_summary: None,
+                sync_state: None,
+            }))
         );
     }
 
@@ -981,6 +1109,9 @@ mod tests {
             root_event_id: None,
             instance_page_id: None,
             workspace: None,
+            run_outcome: None,
+            run_error_summary: None,
+            sync_state: None,
         });
         sink2.on_event(PushEventPayload {
             kind: "event".to_owned(),
@@ -993,6 +1124,9 @@ mod tests {
             root_event_id: None,
             instance_page_id: None,
             workspace: None,
+            run_outcome: None,
+            run_error_summary: None,
+            sync_state: None,
         });
 
         assert!(conn2.load(Ordering::SeqCst));
@@ -1002,5 +1136,133 @@ mod tests {
         let events = shared.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id.as_deref(), Some("live-ev"));
+    }
+
+    #[test]
+    fn parse_server_frame_extracts_run_outcome_sanitized_error_and_sync_state() {
+        let secret = "sk-super-secret-token-987654";
+        let long_err = format!(
+            "  Runner\r\nfailed:\tusing {secret}\u{0007} while calling upstream  {}",
+            "x".repeat(160)
+        );
+        let run_failed = parse_server_frame_with_secret(
+            &json!({
+                "type": "event",
+                "event": {
+                    "event_id": "ev-run-fail-1",
+                    "kind": "system",
+                    "label_skill": "escurel:run",
+                    "title": "run-finished",
+                    "run_id": "run-99",
+                    "body": json!({
+                        "status": "failed",
+                        "error": long_err
+                    }).to_string()
+                }
+            }),
+            Some("personal"),
+            Some(secret),
+        );
+        let ParsedServerFrame::Push(payload) = run_failed else {
+            panic!("expected Push frame");
+        };
+        assert_eq!(payload.run_outcome.as_deref(), Some("failed"));
+        let summary = payload
+            .run_error_summary
+            .as_deref()
+            .expect("expected run_error_summary");
+        assert!(!summary.contains(secret), "secret leaked: {summary}");
+        assert!(
+            summary.contains("[REDACTED]"),
+            "expected redaction: {summary}"
+        );
+        assert!(
+            !summary.contains('\n') && !summary.contains('\r') && !summary.contains('\u{0007}')
+        );
+        assert!(
+            !summary.contains("  "),
+            "whitespace should collapse: {summary}"
+        );
+        assert!(
+            summary.chars().count() <= 120,
+            "summary exceeded 120 chars: {}",
+            summary.chars().count()
+        );
+
+        let dead_letter = parse_server_frame_with_secret(
+            &json!({
+                "type": "event",
+                "event": {
+                    "event_id": "ev-run-dl-1",
+                    "kind": "system",
+                    "label_skill": "escurel:run",
+                    "title": "run-finished",
+                    "run_id": "run-100",
+                    "body": json!({
+                        "status": "dead_letter",
+                        "reason": "  max retries\nexceeded  "
+                    }).to_string()
+                }
+            }),
+            Some("personal"),
+            None,
+        );
+        let ParsedServerFrame::Push(dl_payload) = dead_letter else {
+            panic!("expected Push frame");
+        };
+        assert_eq!(dl_payload.run_outcome.as_deref(), Some("dead_letter"));
+        assert_eq!(
+            dl_payload.run_error_summary.as_deref(),
+            Some("max retries exceeded")
+        );
+
+        let run_ok = parse_server_frame(
+            &json!({
+                "type": "event",
+                "event": {
+                    "event_id": "ev-run-ok-1",
+                    "kind": "system",
+                    "label_skill": "escurel:run",
+                    "title": "run-finished",
+                    "run_id": "run-101",
+                    "body": json!({
+                        "status": "ok",
+                        "error": "should be ignored for ok outcome"
+                    }).to_string()
+                }
+            }),
+            Some("personal"),
+        );
+        let ParsedServerFrame::Push(ok_payload) = run_ok else {
+            panic!("expected Push frame");
+        };
+        assert_eq!(ok_payload.run_outcome.as_deref(), Some("ok"));
+        assert_eq!(ok_payload.run_error_summary, None);
+
+        let sync_conflict = parse_server_frame(
+            &json!({
+                "type": "event",
+                "event": {
+                    "event_id": "ev-sync-1",
+                    "kind": "system",
+                    "label_skill": "escurel:sync",
+                    "title": "Sync conflict",
+                    "body": json!({
+                        "state": "conflict",
+                        "conflict_count": 2
+                    }).to_string()
+                }
+            }),
+            Some("personal"),
+        );
+        let ParsedServerFrame::Push(sync_payload) = sync_conflict else {
+            panic!("expected Push frame");
+        };
+        assert_eq!(sync_payload.sync_state.as_deref(), Some("conflict"));
+
+        let serialized = serde_json::to_value(&sync_payload).expect("serialize");
+        assert_eq!(serialized.get("sync_state"), Some(&json!("conflict")));
+        assert!(serialized.get("run_outcome").is_none());
+        assert!(serialized.get("run_error_summary").is_none());
     }
 }

@@ -269,6 +269,12 @@
     qcMediaRecorder: null,
     qcAudioChunks: [],
     osSendToStatus: null,
+    notificationPrefs: {
+      enabled: true,
+      inbox_items: true,
+      runner_failures: true,
+      sync_and_daemon: true,
+    },
     mobileStatus: null,
     mobileStatusLoading: false,
     mobilePairResult: null,
@@ -2794,6 +2800,7 @@
     if (viewId === "settings") {
       void loadMobileStatus({ quiet: true });
       void loadOsSendToStatus();
+    void loadNotificationPrefs();
     }
     if (viewId === "skills") {
       void loadMobileSkills(state.snapshot, { force: false });
@@ -6170,6 +6177,7 @@
     }
 
     renderOsSendToRow(snap);
+    renderNotificationSettings(snap);
 
     // Local Runner Control Card
     const runner = snap?.status?.runner;
@@ -9136,6 +9144,18 @@
 
   function bindTrayEvents() {
     tauriListen("escurel://status-updated", () => refresh());
+    tauriListen("escurel://notification-prefs-updated", (event) => {
+      const next = event?.payload;
+      if (next && typeof next === "object") {
+        state.notificationPrefs = {
+          enabled: Boolean(next.enabled),
+          inbox_items: Boolean(next.inbox_items),
+          runner_failures: Boolean(next.runner_failures),
+          sync_and_daemon: Boolean(next.sync_and_daemon),
+        };
+        renderNotificationSettings(state.snapshot);
+      }
+    });
     tauriListen("escurel://live-update", () => refreshActiveLiveViews());
     tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
     tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
@@ -9596,6 +9616,88 @@
       // Older backends without os_sendto_status_cmd keep fallback state.
     }
     renderOsSendToRow(state.snapshot);
+  }
+
+  function renderNotificationSettings(snap) {
+    const group = $("settings-notifications-group");
+    if (!group) return;
+    const osName = snap?.platform_os || "";
+    const isMobileOs = state.platformMobile || osName === "android" || osName === "ios";
+    group.classList.toggle("hidden", isMobileOs);
+    if (isMobileOs) return;
+
+    const prefs = state.notificationPrefs || {
+      enabled: true,
+      inbox_items: true,
+      runner_failures: true,
+      sync_and_daemon: true,
+    };
+    const master = $("notifications-enabled-switch");
+    if (master) {
+      master.setAttribute("aria-checked", String(Boolean(prefs.enabled)));
+      master.disabled = state.busy;
+    }
+    const inboxCheck = $("notif-inbox-check");
+    const runnerCheck = $("notif-runner-check");
+    const syncCheck = $("notif-sync-daemon-check");
+    const subDisabled = state.busy || !prefs.enabled;
+    if (inboxCheck) {
+      inboxCheck.checked = Boolean(prefs.inbox_items);
+      inboxCheck.disabled = subDisabled;
+    }
+    if (runnerCheck) {
+      runnerCheck.checked = Boolean(prefs.runner_failures);
+      runnerCheck.disabled = subDisabled;
+    }
+    if (syncCheck) {
+      syncCheck.checked = Boolean(prefs.sync_and_daemon);
+      syncCheck.disabled = subDisabled;
+    }
+  }
+
+  async function loadNotificationPrefs() {
+    if (!hasIpc() || state.platformMobile) {
+      renderNotificationSettings(state.snapshot);
+      return;
+    }
+    try {
+      const prefs = await tauriInvoke("get_notification_prefs_cmd");
+      if (prefs && typeof prefs === "object") {
+        state.notificationPrefs = {
+          enabled: Boolean(prefs.enabled),
+          inbox_items: Boolean(prefs.inbox_items),
+          runner_failures: Boolean(prefs.runner_failures),
+          sync_and_daemon: Boolean(prefs.sync_and_daemon),
+        };
+      }
+    } catch {
+      // Keep default prefs on older backends or missing data dir.
+    }
+    renderNotificationSettings(state.snapshot);
+  }
+
+  async function updateNotificationPrefs(patch) {
+    if (!hasIpc() || state.platformMobile) return;
+    const prev = { ...state.notificationPrefs };
+    const next = { ...prev, ...patch };
+    state.notificationPrefs = next;
+    renderNotificationSettings(state.snapshot);
+    try {
+      const saved = await tauriInvoke("set_notification_prefs_cmd", { prefs: next });
+      if (saved && typeof saved === "object") {
+        state.notificationPrefs = {
+          enabled: Boolean(saved.enabled),
+          inbox_items: Boolean(saved.inbox_items),
+          runner_failures: Boolean(saved.runner_failures),
+          sync_and_daemon: Boolean(saved.sync_and_daemon),
+        };
+      }
+      renderNotificationSettings(state.snapshot);
+    } catch (err) {
+      state.notificationPrefs = prev;
+      renderNotificationSettings(state.snapshot);
+      setToast("danger", `Could not update notification settings: ${errorText(err)}`);
+    }
   }
 
   function pickRecommendedSendToMode(items) {
@@ -10512,6 +10614,19 @@
         setToast("danger", `Could not update OS Send-to integration: ${errorText(err)}`);
       }
     });
+    $("notifications-enabled-switch")?.addEventListener("click", () => {
+      if (state.busy) return;
+      void updateNotificationPrefs({ enabled: !Boolean(state.notificationPrefs?.enabled) });
+    });
+    $("notif-inbox-check")?.addEventListener("change", (e) => {
+      void updateNotificationPrefs({ inbox_items: Boolean(e.target?.checked) });
+    });
+    $("notif-runner-check")?.addEventListener("change", (e) => {
+      void updateNotificationPrefs({ runner_failures: Boolean(e.target?.checked) });
+    });
+    $("notif-sync-daemon-check")?.addEventListener("change", (e) => {
+      void updateNotificationPrefs({ sync_and_daemon: Boolean(e.target?.checked) });
+    });
     $("qc-clear-file-btn")?.addEventListener("click", () => setQuickCaptureFile(null));
     $("qc-file-input")?.addEventListener("change", (e) => {
       const file = e.target?.files?.[0];
@@ -10633,6 +10748,7 @@
     await refresh();
     await checkPendingSendTo();
     void loadOsSendToStatus();
+    void loadNotificationPrefs();
     startBackgroundPolling();
   });
 })();
