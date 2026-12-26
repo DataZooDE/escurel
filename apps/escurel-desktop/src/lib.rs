@@ -338,14 +338,19 @@ fn validate_staged_share_filename(raw: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Consume a staged share file created strictly inside `<data_dir>/share-staging/`.
-/// Enforces flat filename validation, symlink rejection, and a strict byte cap, and
-/// removes the staged file once read.
-pub fn consume_staged_share_file(
+/// Read a staged share file created strictly inside `<data_dir>/share-staging/`,
+/// pass its bytes to `op`, and remove the staged file **only if `op` returns `Ok`**.
+/// Enforces flat filename validation, symlink rejection, and a strict byte cap.
+/// Oversized files exceeding `max_bytes` are rejected and deleted immediately.
+pub fn with_staged_share_file<T, F>(
     data_dir: &Path,
     staging_name: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+    op: F,
+) -> Result<T, String>
+where
+    F: FnOnce(Vec<u8>) -> Result<T, String>,
+{
     let safe_name = validate_staged_share_filename(staging_name)?;
     let staging_dir = data_dir.join(SHARE_STAGING_DIR_NAME);
     let staging_dir_canon = std::fs::canonicalize(&staging_dir)
@@ -376,13 +381,26 @@ pub fn consume_staged_share_file(
     file.take(cap)
         .read_to_end(&mut bytes)
         .map_err(|_| "failed to read staged share file".to_owned())?;
-    let _ = std::fs::remove_file(&candidate_canon);
     if bytes.len() > max_bytes {
+        let _ = std::fs::remove_file(&candidate_canon);
         return Err(format!(
             "staged file size exceeds limit ({max_bytes} bytes)"
         ));
     }
-    Ok(bytes)
+    let result = op(bytes)?;
+    let _ = std::fs::remove_file(&candidate_canon);
+    Ok(result)
+}
+
+/// Consume a staged share file created strictly inside `<data_dir>/share-staging/`.
+/// Enforces flat filename validation, symlink rejection, and a strict byte cap, and
+/// removes the staged file once read.
+pub fn consume_staged_share_file(
+    data_dir: &Path,
+    staging_name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    with_staged_share_file(data_dir, staging_name, max_bytes, Ok)
 }
 
 #[cfg(mobile)]
@@ -912,25 +930,30 @@ async fn outbox_enqueue_staged_file_cmd(
             cli_bridge::validate_workspace_name(ws)?;
         }
         let data_dir = resolve_data_dir_from_cache(cached_dir)?;
-        let bytes =
-            consume_staged_share_file(&data_dir, &staging_name, outbox::DEFAULT_MAX_BLOB_BYTES)?;
         let safe_filename = http_client::sanitize_filename(&filename);
-        let store = OutboxStore::new(data_dir)?;
-        let item = store.enqueue_blob_bytes(BlobCapture {
-            event_id,
-            workspace: if ws.is_empty() {
-                None
-            } else {
-                Some(ws.to_owned())
+        let store = OutboxStore::new(data_dir.clone())?;
+        let item = with_staged_share_file(
+            &data_dir,
+            &staging_name,
+            outbox::DEFAULT_MAX_BLOB_BYTES,
+            |bytes| {
+                store.enqueue_blob_bytes(BlobCapture {
+                    event_id,
+                    workspace: if ws.is_empty() {
+                        None
+                    } else {
+                        Some(ws.to_owned())
+                    },
+                    target_id: Some(target_id),
+                    filename: safe_filename,
+                    mime,
+                    bytes,
+                    title,
+                    label_skill,
+                    conversation,
+                })
             },
-            target_id: Some(target_id),
-            filename: safe_filename,
-            mime,
-            bytes,
-            title,
-            label_skill,
-            conversation,
-        })?;
+        )?;
         let summaries: Vec<OutboxSummary> =
             store.list()?.iter().map(OutboxSummary::from_item).collect();
         Ok::<_, String>((item.event_id, summaries))
@@ -2685,7 +2708,7 @@ pub fn run() {
 mod tests {
     use super::{
         SHARE_STAGING_DIR_NAME, consume_staged_share_file, sanitize_notification_text,
-        validate_staged_share_filename,
+        validate_staged_share_filename, with_staged_share_file,
     };
 
     #[test]
@@ -2735,5 +2758,29 @@ mod tests {
             assert!(consume_staged_share_file(tmp.path(), "link.bin", 64).is_err());
             assert!(outside.exists());
         }
+    }
+
+    #[test]
+    fn staged_share_file_preserved_on_enqueue_error_and_deleted_on_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(SHARE_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.bin";
+        let file = dir.join(name);
+        std::fs::write(&file, b"keep until enqueued").unwrap();
+
+        let err = with_staged_share_file(tmp.path(), name, 64, |_bytes| {
+            Err::<(), String>("simulated outbox failure".to_owned())
+        });
+        assert!(err.is_err());
+        assert!(file.exists(), "staged file must survive enqueue failure");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep until enqueued");
+
+        let ok = with_staged_share_file(tmp.path(), name, 64, |bytes| Ok(bytes.len()));
+        assert_eq!(ok.unwrap(), b"keep until enqueued".len());
+        assert!(
+            !file.exists(),
+            "staged file must be deleted after enqueue succeeds"
+        );
     }
 }

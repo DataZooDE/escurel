@@ -2746,6 +2746,9 @@
       const activeWs = getActiveWorkspace(state.snapshot)?.name;
       if (activeWs) void refreshSyncStatusForWorkspace(activeWs, { quiet: true });
     }
+    if (viewId !== "settings" && state.mobilePairResult) {
+      clearMobileQrDisplay();
+    }
     if (viewId === "settings") {
       void loadMobileStatus({ quiet: true });
     }
@@ -4190,7 +4193,7 @@
       if (runnerChanged) {
         refreshMountedWorkbenchPanels();
       }
-      if (state.snapshot?.status?.state === "running") {
+      if (isTargetReachable(state.snapshot)) {
         void probeLiveCounts(state.snapshot, { force: true });
         void probeRunMonitor(state.snapshot);
       }
@@ -5228,7 +5231,16 @@
       mountEl.replaceChildren();
       mountEl.classList.add("hidden");
       stoppedEl.classList.remove("hidden");
-      if (startBtn) startBtn.disabled = state.busy;
+      if (startBtn) {
+        startBtn.disabled = state.busy;
+        startBtn.textContent = state.platformMobile ? "Pair with Desktop" : "Start Daemon";
+      }
+      const descEl = $(`${viewId}-unavailable-desc`);
+      if (descEl && viewId === "inbox") {
+        descEl.textContent = state.platformMobile
+          ? "Pair with your Escurel Desktop over Tailscale HTTPS to sync your Inbox."
+          : "Inbox & Events needs an active local daemon or remote Team/Org gateway.";
+      }
       return;
     }
 
@@ -7548,6 +7560,7 @@
   }
 
   function isWizardActive() {
+    if (state.platformMobile) return false;
     const snap = state.snapshot;
     if (!snap || !snap.binary_path || !snap.status) return false;
     if (state.wizardInitializing) return true;
@@ -7568,11 +7581,11 @@
     document.body.classList.toggle("is-macos", snap.platform_os === "macos");
     renderToasts();
 
-    if (!snap.binary_path || !snap.status) {
+    if (!state.platformMobile && (!snap.binary_path || !snap.status)) {
       renderMissingCli(snap);
       return;
     }
-    if (isWizardActive()) {
+    if (!state.platformMobile && isWizardActive()) {
       renderWizard(snap);
       return;
     }
@@ -8065,6 +8078,10 @@
       "inspector-start-daemon-btn",
     ]) {
       $(id)?.addEventListener("click", async () => {
+        if (state.platformMobile) {
+          openMobilePairSheet();
+          return;
+        }
         const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
         if (res) setToast("success", "Daemon started.");
       });
@@ -9023,6 +9040,7 @@
     tauriListen("escurel://outbox-changed", (event) => applyOutboxChanged(event?.payload));
     tauriListen("escurel://open-quick-capture", () => openQuickCaptureModal());
     tauriListen("escurel://share-received", (event) => handleIncomingShare(event?.payload));
+    tauriListen("escurel://share-error", (event) => handleShareError(event?.payload));
     tauriListen("escurel://pair-uri", (event) => void handleIncomingPairUri(event?.payload));
     tauriListen("escurel://push-state", (event) => handlePushState(event?.payload));
     tauriListen("escurel://push-event", (event) => handlePushEvent(event?.payload));
@@ -9252,10 +9270,16 @@
       opt.textContent = `${gw.name} (${gwWs})`;
       select.appendChild(opt);
     }
-    if (!select.options.length) {
+    if (!select.options.length && !state.platformMobile) {
       const opt = document.createElement("option");
       opt.value = desiredVal;
       opt.textContent = wsName || "Escurel";
+      select.appendChild(opt);
+    }
+    if (!select.options.length && state.platformMobile) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Unpaired";
       select.appendChild(opt);
     }
     if (Array.from(select.options).some((o) => o.value === desiredVal)) {
@@ -9476,19 +9500,23 @@
       return;
     }
 
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
     state.qcSubmitting = true;
     renderQuickCaptureModal(state.snapshot);
     try {
       if (state.qcFile) {
         const buf = await state.qcFile.arrayBuffer();
-        const bytes_b64 = arrayBufferToBase64(buf);
+        const bytesB64 = arrayBufferToBase64(buf);
         await tauriInvoke("outbox_enqueue_file_cmd", {
           workspace,
           filename: state.qcFile.name || "capture.bin",
           mime: state.qcFile.type || "application/octet-stream",
-          bytes_b64,
+          bytesB64,
           title: title || null,
-          label_skill: labelSkill || null,
+          labelSkill: labelSkill || null,
         });
       } else {
         const isUrl = /^https?:\/\/\S+$/i.test(body);
@@ -9497,7 +9525,7 @@
           title: title || null,
           body,
           mime: isUrl ? "text/uri-list" : "text/markdown",
-          label_skill: labelSkill || null,
+          labelSkill: labelSkill || null,
         });
       }
 
@@ -9814,6 +9842,19 @@
     }
   }
 
+  function handleShareError(payload) {
+    const raw =
+      typeof payload === "string"
+        ? payload
+        : payload && typeof payload.message === "string"
+          ? payload.message
+          : payload && typeof payload.error === "string"
+            ? payload.error
+            : "Could not import shared item.";
+    const safe = sanitizeToastText(raw, 220) || "Could not import shared item.";
+    setToast("danger", safe);
+  }
+
   function handleIncomingShare(payload) {
     if (!payload || typeof payload !== "object") return;
     const prefill = {};
@@ -9903,8 +9944,8 @@
       const targetId = val.slice(0, sep);
       const ws = val.slice(sep + 2);
       try {
-        await tauriInvoke("set_active_target_cmd", { target_id: targetId });
-        if (targetId === "local" && ws) {
+        await tauriInvoke("set_active_target_cmd", { targetId });
+        if (!state.platformMobile && targetId === "local" && ws) {
           await tauriInvoke("run_workspace_use_cmd", { name: ws });
         }
         await refresh();
@@ -9914,6 +9955,8 @@
     });
 
     window.__ESCUREL_HANDLE_SHARE__ = handleIncomingShare;
+    window.__ESCUREL_SHARE_ERROR__ = handleShareError;
+    window.addEventListener("escurel://share-error", (ev) => handleShareError(ev?.detail));
   }
 
   async function detectPlatformInfo() {

@@ -5377,7 +5377,7 @@ code {
 }
 
 .mobile-target-select {
-  min-height: 36px;
+  min-height: 44px;
   max-width: 55vw;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
