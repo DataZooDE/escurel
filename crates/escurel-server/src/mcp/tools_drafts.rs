@@ -1078,8 +1078,7 @@ pub(super) async fn collect_pending_drafts_for_caller(
 ) -> Result<Vec<DraftInfo>, JsonRpcError> {
     let since_ts = match since {
         Some(raw) => Some(
-            escurel_index::parse_rfc3339_utc(raw, "since")
-                .map_err(JsonRpcError::invalid_params)?,
+            escurel_index::parse_rfc3339_utc(raw, "since").map_err(JsonRpcError::invalid_params)?,
         ),
         None => None,
     };

@@ -128,7 +128,11 @@ impl McpSessionStore {
     }
 
     /// Verify `session_id` exists and belongs to `subject`, refreshing `last_seen`.
-    pub(super) fn verify_owner(&self, session_id: &str, subject: &str) -> Result<(), SessionOpError> {
+    pub(super) fn verify_owner(
+        &self,
+        session_id: &str,
+        subject: &str,
+    ) -> Result<(), SessionOpError> {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::evict_expired(&mut map, now);
@@ -239,7 +243,9 @@ pub(super) fn handle_unsubscribe(
     Ok(json!({}))
 }
 
-fn parse_query_uris(raw_query: Option<&str>) -> Result<Option<HashSet<String>>, (StatusCode, Value)> {
+fn parse_query_uris(
+    raw_query: Option<&str>,
+) -> Result<Option<HashSet<String>>, (StatusCode, Value)> {
     let Some(q) = raw_query else {
         return Ok(None);
     };

@@ -2441,7 +2441,15 @@ mod inbox_filter_tests {
             .iter()
             .map(|e| e.event_id.as_str())
             .collect();
-        assert_eq!(ids, vec![e3.event_id.as_str(), e2.event_id.as_str(), e1.event_id.as_str(), "ev-undated"]);
+        assert_eq!(
+            ids,
+            vec![
+                e3.event_id.as_str(),
+                e2.event_id.as_str(),
+                e1.event_id.as_str(),
+                "ev-undated"
+            ]
+        );
 
         // `oldest_first` drains FIFO (undated last).
         let fifo = idx
@@ -2449,7 +2457,15 @@ mod inbox_filter_tests {
             .await
             .unwrap();
         let fifo_ids: Vec<&str> = fifo.events.iter().map(|e| e.event_id.as_str()).collect();
-        assert_eq!(fifo_ids, vec![e1.event_id.as_str(), e2.event_id.as_str(), e3.event_id.as_str(), "ev-undated"]);
+        assert_eq!(
+            fifo_ids,
+            vec![
+                e1.event_id.as_str(),
+                e2.event_id.as_str(),
+                e3.event_id.as_str(),
+                "ev-undated"
+            ]
+        );
 
         // `since` filters `at_ts >= since` and excludes undated rows.
         let since = parse_rfc3339_utc("2026-10-01T11:00:00Z", "since").unwrap();
@@ -2474,7 +2490,10 @@ mod inbox_filter_tests {
             .iter()
             .map(|e| e.event_id.as_str())
             .collect();
-        assert_eq!(label_ids, vec![e1.event_id.as_str(), e2.event_id.as_str(), "ev-undated"]);
+        assert_eq!(
+            label_ids,
+            vec![e1.event_id.as_str(), e2.event_id.as_str(), "ev-undated"]
+        );
 
         // `source` equality.
         let source_page = idx

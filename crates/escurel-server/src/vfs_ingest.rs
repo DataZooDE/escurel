@@ -290,11 +290,7 @@ fn sql_literal(field: &str, val: &str) -> Result<String, VfsIngestError> {
 
 /// Validate a DuckDB extension identifier so it cannot inject SQL syntax.
 fn validate_extension_name<'a>(field: &str, name: &'a str) -> Result<&'a str, VfsIngestError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(VfsIngestError::invalid_uri(format!(
             "VFS extension name `{field}` must be ASCII alphanumeric/underscore"
         )));
@@ -393,7 +389,10 @@ pub fn build_vfs_prelude_sql(
             {
                 let mut parts = vec!["TYPE s3".to_owned()];
                 if let Some(key_id) = cfg.s3_access_key_id.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("KEY_ID {}", sql_literal("s3_access_key_id", key_id)?));
+                    parts.push(format!(
+                        "KEY_ID {}",
+                        sql_literal("s3_access_key_id", key_id)?
+                    ));
                 }
                 if let Some(secret) = cfg.s3_secret_access_key.as_ref().filter(|s| !s.is_empty()) {
                     parts.push(format!(
@@ -405,7 +404,10 @@ pub fn build_vfs_prelude_sql(
                     parts.push(format!("REGION {}", sql_literal("s3_region", region)?));
                 }
                 if let Some(endpoint) = cfg.s3_endpoint.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("ENDPOINT {}", sql_literal("s3_endpoint", endpoint)?));
+                    parts.push(format!(
+                        "ENDPOINT {}",
+                        sql_literal("s3_endpoint", endpoint)?
+                    ));
                 }
                 if let Some(use_ssl) = cfg.s3_use_ssl {
                     parts.push(format!("USE_SSL {use_ssl}"));
@@ -433,7 +435,10 @@ pub fn build_vfs_prelude_sql(
                 };
                 let mut parts = vec![format!("TYPE {secret_type}")];
                 if let Some(key_id) = cfg.s3_access_key_id.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("KEY_ID {}", sql_literal("s3_access_key_id", key_id)?));
+                    parts.push(format!(
+                        "KEY_ID {}",
+                        sql_literal("s3_access_key_id", key_id)?
+                    ));
                 }
                 if let Some(secret) = cfg.s3_secret_access_key.as_ref().filter(|s| !s.is_empty()) {
                     parts.push(format!(
@@ -445,7 +450,10 @@ pub fn build_vfs_prelude_sql(
                     parts.push(format!("REGION {}", sql_literal("s3_region", region)?));
                 }
                 if let Some(endpoint) = cfg.s3_endpoint.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("ENDPOINT {}", sql_literal("s3_endpoint", endpoint)?));
+                    parts.push(format!(
+                        "ENDPOINT {}",
+                        sql_literal("s3_endpoint", endpoint)?
+                    ));
                 }
                 if let Some(use_ssl) = cfg.s3_use_ssl {
                     parts.push(format!("USE_SSL {use_ssl}"));
@@ -481,7 +489,9 @@ pub fn build_vfs_prelude_sql(
             let load = if let Some(spec) = custom {
                 build_extension_load_sql(
                     &spec.extension,
-                    spec.path.as_deref().or(cfg.gdrive_extension_path.as_deref()),
+                    spec.path
+                        .as_deref()
+                        .or(cfg.gdrive_extension_path.as_deref()),
                     spec.repo.as_deref(),
                     Some(COMMUNITY_REPO),
                     cfg,
@@ -495,10 +505,14 @@ pub fn build_vfs_prelude_sql(
                     cfg,
                 )?
             };
-            let mut secret =
-                String::from("CREATE OR REPLACE SECRET escurel_vfs_gdrive (TYPE gdrive, PROVIDER credential_chain");
+            let mut secret = String::from(
+                "CREATE OR REPLACE SECRET escurel_vfs_gdrive (TYPE gdrive, PROVIDER credential_chain",
+            );
             if let Some(drive_id) = cfg.gdrive_drive_id.as_deref().filter(|s| !s.is_empty()) {
-                secret.push_str(&format!(", DRIVE_ID {}", sql_literal("gdrive_drive_id", drive_id)?));
+                secret.push_str(&format!(
+                    ", DRIVE_ID {}",
+                    sql_literal("gdrive_drive_id", drive_id)?
+                ));
             }
             secret.push_str(");");
             Ok(format!("{load} {secret}"))
@@ -568,9 +582,9 @@ fn build_sharepoint_prelude(
     let Some(creds) = &cfg.sharepoint else {
         return Ok(load);
     };
-    creds.validate().map_err(|e| {
-        VfsIngestError::invalid_uri(scrub_all_secrets(cfg, &e.to_string()))
-    })?;
+    creds
+        .validate()
+        .map_err(|e| VfsIngestError::invalid_uri(scrub_all_secrets(cfg, &e.to_string())))?;
     let mut parts = vec![
         "TYPE sharepoint".to_owned(),
         "PROVIDER client_credentials".to_owned(),
@@ -588,7 +602,10 @@ fn build_sharepoint_prelude(
         parts.push(format!("SITE_ID {}", sql_literal("site_id", site_id)?));
     }
     if let Some(scope) = &creds.graph_scope {
-        parts.push(format!("GRAPH_SCOPE {}", sql_literal("graph_scope", scope)?));
+        parts.push(format!(
+            "GRAPH_SCOPE {}",
+            sql_literal("graph_scope", scope)?
+        ));
     }
     Ok(format!(
         "{load} CREATE OR REPLACE SECRET escurel_vfs_sharepoint ({});",
@@ -601,13 +618,16 @@ pub fn matches_allowed_prefix(uri: &str, prefixes: &[String]) -> bool {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return false;
     };
-    // Reject traversal or backslash smuggling in path checks.
+    // Reject traversal or encoded separator smuggling in path checks.
     let path_part = rest.split(['?', '#']).next().unwrap_or("");
-    if path_part.contains('\\')
-        || path_part.split('/').any(|seg| seg == "..")
-        || path_part.to_ascii_lowercase().contains("%2e%2e")
-        || path_part.to_ascii_lowercase().contains("%5c")
-    {
+    let path_lower = path_part.to_ascii_lowercase();
+    if path_lower.contains("%2f") || path_lower.contains("%5c") {
+        return false;
+    }
+    let Ok(decoded) = percent_decode_path(path_part) else {
+        return false;
+    };
+    if decoded.contains('\\') || decoded.split('/').any(|seg| seg == "..") {
         return false;
     }
     prefixes.iter().any(|prefix| {
@@ -659,10 +679,12 @@ fn percent_decode_path(raw: &str) -> Result<String, VfsIngestError> {
                     "invalid percent-encoding in file URI",
                 ));
             }
-            let hi = from_hex(bytes[i + 1])
-                .ok_or_else(|| VfsIngestError::invalid_uri("invalid percent-encoding in file URI"))?;
-            let lo = from_hex(bytes[i + 2])
-                .ok_or_else(|| VfsIngestError::invalid_uri("invalid percent-encoding in file URI"))?;
+            let hi = from_hex(bytes[i + 1]).ok_or_else(|| {
+                VfsIngestError::invalid_uri("invalid percent-encoding in file URI")
+            })?;
+            let lo = from_hex(bytes[i + 2]).ok_or_else(|| {
+                VfsIngestError::invalid_uri("invalid percent-encoding in file URI")
+            })?;
             let val = (hi << 4) | lo;
             if val < 0x20 || val == 0x7f {
                 return Err(VfsIngestError::invalid_uri(
@@ -696,10 +718,7 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 /// Resolve and validate a `file://` URI against `allowed_file_dirs`.
-fn resolve_allowed_file_path(
-    cfg: &VfsIngestConfig,
-    uri: &str,
-) -> Result<PathBuf, VfsIngestError> {
+fn resolve_allowed_file_path(cfg: &VfsIngestConfig, uri: &str) -> Result<PathBuf, VfsIngestError> {
     let (_, rest) = uri
         .split_once("://")
         .ok_or_else(|| VfsIngestError::invalid_uri("invalid file:// URI"))?;
@@ -748,7 +767,10 @@ fn resolve_allowed_file_path(
             VfsIngestError::fetch_failed(format!("cannot access file: {e}"))
         }
     })?;
-    if !allowed_canon.iter().any(|dir| target_canon.starts_with(dir)) {
+    if !allowed_canon
+        .iter()
+        .any(|dir| target_canon.starts_with(dir))
+    {
         return Err(VfsIngestError::uri_not_allowed(
             "file:// path is outside allowed_file_dirs",
         ));
@@ -781,9 +803,10 @@ async fn fetch_file(
         .to_str()
         .ok_or_else(|| VfsIngestError::invalid_uri("file path is not valid UTF-8"))?
         .to_owned();
-    let bytes = tokio::task::spawn_blocking(move || read_blob_duckdb(None, false, &path_str, max_bytes))
-        .await
-        .map_err(|e| VfsIngestError::fetch_failed(format!("blocking read failed: {e}")))??;
+    let bytes =
+        tokio::task::spawn_blocking(move || read_blob_duckdb(None, false, &path_str, max_bytes))
+            .await
+            .map_err(|e| VfsIngestError::fetch_failed(format!("blocking read failed: {e}")))??;
     Ok(VfsFetched {
         bytes,
         content_type_hint: None,
@@ -865,7 +888,9 @@ async fn send_and_stream_capped(
 
 fn map_egress_err(err: EgressError) -> VfsIngestError {
     match err {
-        EgressError::BadUrl(reason) => VfsIngestError::invalid_uri(format!("invalid URL: {reason}")),
+        EgressError::BadUrl(reason) => {
+            VfsIngestError::invalid_uri(format!("invalid URL: {reason}"))
+        }
         EgressError::SchemeNotAllowed => {
             VfsIngestError::ssrf_blocked("only https endpoints are allowed")
         }
@@ -929,7 +954,11 @@ async fn fetch_onedrive(
     let (_, rest) = uri
         .split_once("://")
         .ok_or_else(|| VfsIngestError::invalid_uri("invalid onedrive:// URI"))?;
-    let path_part = rest.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+    let path_part = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/');
     if path_part.is_empty()
         || path_part.contains('\\')
         || path_part.split('/').any(|s| s == ".." || s.is_empty())
@@ -941,13 +970,14 @@ async fn fetch_onedrive(
         "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/content",
         encoded_segments.join("/")
     );
-    let (client, parsed) = egress.client_for(&graph_url).await.map_err(map_egress_err)?;
+    let (client, parsed) = egress
+        .client_for(&graph_url)
+        .await
+        .map_err(map_egress_err)?;
     let _permit = egress
         .admit("vfs-ingest://graph.microsoft.com")
         .map_err(map_egress_err)?;
-    let req = client
-        .get(parsed)
-        .bearer_auth(token.expose());
+    let req = client.get(parsed).bearer_auth(token.expose());
     send_and_stream_capped(req, max_bytes, Some(&token)).await
 }
 
@@ -1013,7 +1043,8 @@ fn read_blob_duckdb(
     .map_err(|e| VfsIngestError::fetch_failed(format!("DuckDB open failed: {e}")))?;
 
     if let Some(sql) = prelude.filter(|s| !s.is_empty()) {
-        conn.execute_batch(sql).map_err(|e| classify_duckdb_prelude_error(&e.to_string()))?;
+        conn.execute_batch(sql)
+            .map_err(|e| classify_duckdb_prelude_error(&e.to_string()))?;
     }
 
     let mut stmt = conn
@@ -1113,10 +1144,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("my report.txt");
         std::fs::write(&file_path, b"space ok").unwrap();
-        let encoded_uri = format!(
-            "file://{}/my%20report.txt",
-            dir.path().to_string_lossy()
-        );
+        let encoded_uri = format!("file://{}/my%20report.txt", dir.path().to_string_lossy());
         let cfg = VfsIngestConfig {
             allowed_file_dirs: vec![dir.path().to_path_buf()],
             auto_install_extensions: false,
@@ -1257,8 +1285,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/redir"))
             .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", "http://169.254.169.254/"),
+                ResponseTemplate::new(302).insert_header("location", "http://169.254.169.254/"),
             )
             .mount(&server)
             .await;
@@ -1305,11 +1332,67 @@ mod tests {
             "s3://bucket/allowed".to_owned(),
             "gs://other/dir/".to_owned(),
         ];
-        assert!(matches_allowed_prefix("s3://bucket/allowed/file.pdf", &prefixes));
+        assert!(matches_allowed_prefix(
+            "s3://bucket/allowed/file.pdf",
+            &prefixes
+        ));
         assert!(matches_allowed_prefix("s3://bucket/allowed", &prefixes));
-        assert!(!matches_allowed_prefix("s3://bucket/allowed-evil/file.pdf", &prefixes));
-        assert!(!matches_allowed_prefix("s3://bucket/allowed/../secret.pdf", &prefixes));
-        assert!(!matches_allowed_prefix("s3://bucket/allowed/%2e%2e/secret.pdf", &prefixes));
+        assert!(matches_allowed_prefix(
+            "s3://bucket/allowed/my%20doc.pdf",
+            &prefixes
+        ));
+        assert!(matches_allowed_prefix(
+            "s3://bucket/allowed/v1..v2.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed-evil/file.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/../secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%2e%2e/secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%2e./secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/.%2e/secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%2E%2e/secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%2e%2E/secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%5C../secret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/..%5csecret.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/a%2fb.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/a%2Fb.pdf",
+            &prefixes
+        ));
+        assert!(!matches_allowed_prefix(
+            "s3://bucket/allowed/%ZZ/file.pdf",
+            &prefixes
+        ));
         assert!(matches_allowed_prefix("gs://other/dir/a/b.csv", &prefixes));
         assert!(!matches_allowed_prefix("gs://other/dir2/a.csv", &prefixes));
     }
@@ -1375,9 +1458,10 @@ mod tests {
         let od_sql = build_vfs_prelude_sql(&VfsScheme::OneDrive, &cfg).unwrap();
         assert!(od_sql.contains("TYPE sharepoint"));
 
-        let custom_sql =
-            build_vfs_prelude_sql(&VfsScheme::Custom("box".to_owned()), &cfg).unwrap();
-        assert!(custom_sql.contains("INSTALL boxfs FROM 'https://repo.example/o''ne'; LOAD boxfs;"));
+        let custom_sql = build_vfs_prelude_sql(&VfsScheme::Custom("box".to_owned()), &cfg).unwrap();
+        assert!(
+            custom_sql.contains("INSTALL boxfs FROM 'https://repo.example/o''ne'; LOAD boxfs;")
+        );
 
         let missing_custom =
             build_vfs_prelude_sql(&VfsScheme::Custom("unknown".to_owned()), &cfg).unwrap_err();
@@ -1399,7 +1483,8 @@ mod tests {
         assert!(!err.message.contains("top\nsecret"));
 
         // Secret scrubbing covers both raw and SQL-escaped forms.
-        let scrubbed = scrub_all_secrets(&cfg, "boom 'sk''val' and sk'val and sec'ret and sec''ret");
+        let scrubbed =
+            scrub_all_secrets(&cfg, "boom 'sk''val' and sk'val and sec'ret and sec''ret");
         assert!(!scrubbed.contains("sk'val"));
         assert!(!scrubbed.contains("sk''val"));
         assert!(!scrubbed.contains("sec'ret"));

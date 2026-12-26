@@ -344,10 +344,10 @@ async fn source_uri_http_respects_allow_loopback_and_infers_mime() {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/artifact-no-ext"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw("<html><body>Remote Artifact</body></html>", "text/html; charset=utf-8"),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "<html><body>Remote Artifact</body></html>",
+            "text/html; charset=utf-8",
+        ))
         .mount(&mock)
         .await;
     let uri = format!("{}/artifact-no-ext", mock.uri());
@@ -368,7 +368,12 @@ async fn source_uri_http_respects_allow_loopback_and_infers_mime() {
     assert_eq!(status, StatusCode::ACCEPTED, "http allow: {body}");
     assert_eq!(body["status"], "materialised");
     let page_id = body["page_id"].as_str().expect("page_id");
-    let blob = call_tool(&s_allow.process, "fetch_blob", json!({ "page_id": page_id })).await;
+    let blob = call_tool(
+        &s_allow.process,
+        "fetch_blob",
+        json!({ "page_id": page_id }),
+    )
+    .await;
     assert_eq!(blob["blob"]["content_type"], "text/html");
     s_allow.process.shutdown().await;
 

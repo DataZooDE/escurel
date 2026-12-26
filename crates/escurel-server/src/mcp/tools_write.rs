@@ -4284,8 +4284,7 @@ pub(super) async fn tool_list_inbox(
     let a: ListInboxArgs = parse_args(args, "list_inbox")?;
     let since_ts = match a.since.as_deref() {
         Some(raw) => Some(
-            escurel_index::parse_rfc3339_utc(raw, "since")
-                .map_err(JsonRpcError::invalid_params)?,
+            escurel_index::parse_rfc3339_utc(raw, "since").map_err(JsonRpcError::invalid_params)?,
         ),
         None => None,
     };

@@ -1754,7 +1754,8 @@ async fn event_cmd(client: &Client, cmd: EventCmd) -> Result<Value> {
                     ..Default::default()
                 })
                 .await?;
-            let mut out = json!({ "events": resp.events.into_iter().map(event).collect::<Vec<_>>() });
+            let mut out =
+                json!({ "events": resp.events.into_iter().map(event).collect::<Vec<_>>() });
             if let Some(checked_at) = resp.checked_at {
                 out["checked_at"] = json!(checked_at);
             }
