@@ -132,7 +132,6 @@ async fn publish_and_gc(
     // workload that needs it.
     //
     // No-op unless a surface is actually lake-backed.
-    let mut compacted = false;
     match indexer.compact_append_lake_if(compact_min_files).await {
         Ok(tables) => {
             if !tables.is_empty() {
@@ -143,7 +142,6 @@ async fn publish_and_gc(
                     "periodic publish: compacted append tables"
                 );
             }
-            compacted = !tables.is_empty();
         }
         Err(e) => tracing::warn!(
             target: "escurel",
@@ -152,74 +150,54 @@ async fn publish_and_gc(
         ),
     }
 
-    let report = match publish_lake(&indexer, lake_cfg, last_epoch).await {
-        Ok(report) => report,
-        Err(e) => {
-            tracing::warn!(
+    match publish_lake(&indexer, lake_cfg, last_epoch).await {
+        Ok(report) if report.skipped => {
+            tracing::debug!(target: "escurel", "periodic publish: clean, nothing to publish");
+        }
+        Ok(report) => {
+            *last_published_epoch
+                .lock()
+                .expect("last_published_epoch lock") = Some(report.epoch);
+            tracing::info!(
                 target: "escurel",
-                error = %e,
-                "periodic publish: publish_lake failed"
+                snapshot_id = report.snapshot_id,
+                epoch = report.epoch,
+                pages = report.pages,
+                blocks = report.blocks,
+                "periodic publish: published a new snapshot"
             );
-            return;
         }
-    };
-    if report.skipped {
-        tracing::debug!(target: "escurel", "periodic publish: clean, nothing to publish");
-        // Compaction rewrote files even though the corpus was clean; the
-        // superseded ones are still referenced by old snapshots, so GC is
-        // what actually frees them on the object store.
-        if compacted {
-            gc_after_compaction(&indexer, lake_cfg, keep).await;
-        }
-        return;
+        Err(e) => tracing::warn!(
+            target: "escurel",
+            error = %e,
+            "periodic publish: publish_lake failed"
+        ),
     }
-    *last_published_epoch
-        .lock()
-        .expect("last_published_epoch lock") = Some(report.epoch);
-    tracing::info!(
-        target: "escurel",
-        snapshot_id = report.snapshot_id,
-        epoch = report.epoch,
-        pages = report.pages,
-        blocks = report.blocks,
-        "periodic publish: published a new snapshot"
-    );
-    match gc_lake_snapshots(&indexer, lake_cfg, keep).await {
+
+    // GC on EVERY tick, whatever happened above. Snapshots come from more
+    // than the corpus publish and the compaction: every append, prune or
+    // status overwrite on a lake-backed chat/events table writes one too. A
+    // GC gated on "published or compacted" never ran for the runner-status
+    // heartbeat (one capture + one prune per tick, never enough files to
+    // compact), and the catalog kept every snapshot and retired file; each
+    // DuckLake read then pulled all their statistics from the catalog
+    // (docs/notes/discovered/2026-12-26-lake-gc-starved-by-heartbeat.md).
+    // With nothing to expire, GC is one snapshot listing.
+    collect_garbage(&indexer, lake_cfg, keep).await;
+}
+
+/// Expire snapshots beyond `keep` and clean up the files only they referenced.
+async fn collect_garbage(indexer: &escurel_index::Indexer, lake_cfg: &LakeConfig, keep: u32) {
+    match gc_lake_snapshots(indexer, lake_cfg, keep).await {
         Ok(pruned) => {
             if pruned > 0 {
                 tracing::info!(target: "escurel", pruned, "periodic publish: pruned old snapshots");
             }
         }
-        Err(e) => {
-            tracing::warn!(
-                target: "escurel",
-                error = %e,
-                "periodic publish: gc_lake_snapshots failed (publish itself still committed)"
-            );
-        }
-    }
-}
-
-/// Expire + clean up after a compaction that ran on a clean corpus.
-/// `CREATE OR REPLACE TABLE` writes a fresh consolidated Parquet file but
-/// leaves the superseded ones referenced by older snapshots — expiry and
-/// cleanup are what actually remove them from the object store (spike S4:
-/// 100 files -> 1 only after this step).
-async fn gc_after_compaction(indexer: &escurel_index::Indexer, lake_cfg: &LakeConfig, keep: u32) {
-    match gc_lake_snapshots(indexer, lake_cfg, keep).await {
-        Ok(pruned) => {
-            if pruned > 0 {
-                tracing::info!(
-                    target: "escurel",
-                    pruned,
-                    "periodic publish: pruned snapshots after append-table compaction"
-                );
-            }
-        }
         Err(e) => tracing::warn!(
             target: "escurel",
             error = %e,
-            "periodic publish: gc after compaction failed"
+            "periodic publish: gc_lake_snapshots failed"
         ),
     }
 }
