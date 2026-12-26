@@ -254,7 +254,9 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(reviewEl).to.exist;
     expect(reviewEl!.view?.sections.length).to.be.greaterThan(0);
     expect(el.shadowRoot?.querySelector('[style]')).to.not.exist;
-    const approveBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
+    const draftReview = el.shadowRoot?.querySelector('escurel-draft-review');
+    expect(draftReview).to.exist;
+    const approveBtn = draftReview?.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
     expect(approveBtn).to.exist;
     approveBtn!.click();
     await new Promise((r) => setTimeout(r, 30));
@@ -400,7 +402,8 @@ describe('<escurel-knowledge-explorer>', () => {
     await el.updateComplete;
 
     expect(transport.calls.some((c) => c.method === 'diffDraft')).to.equal(true);
-    const diffText = el.shadowRoot?.querySelector('.draft-structured-diff')?.textContent ?? '';
+    const reviewRoot = el.shadowRoot?.querySelector('escurel-draft-review')?.shadowRoot;
+    const diffText = reviewRoot?.textContent ?? '';
     expect(diffText).to.include('Sla Pct');
     expect(diffText).to.include('98');
     expect(diffText).to.include('95');
@@ -412,7 +415,7 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(rawDetails!.open).to.equal(false);
 
     const callsBeforeApprove = transport.calls.filter((c) => c.method === 'listInstances').length;
-    el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve')!.click();
+    reviewRoot?.querySelector<HTMLButtonElement>('.draft-approve')!.click();
     await new Promise((r) => setTimeout(r, 50));
     await el.updateComplete;
 
@@ -555,7 +558,8 @@ describe('<escurel-knowledge-explorer>', () => {
     await el.openDraft('draft-nordic-sla-01');
     await new Promise((r) => setTimeout(r, 30));
     await el.updateComplete;
-    const approveBtn = () => el.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
+    const approveBtn = () =>
+      el.shadowRoot?.querySelector('escurel-draft-review')?.shadowRoot?.querySelector<HTMLButtonElement>('.draft-approve');
     approveBtn()?.click();
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('.escurel-progress-bar')).to.exist;

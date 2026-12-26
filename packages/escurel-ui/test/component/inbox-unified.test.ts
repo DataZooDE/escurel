@@ -302,4 +302,68 @@ describe('<escurel-inbox-panel> Phase 1 Unified Inbox', () => {
     banner!.querySelector<HTMLButtonElement>('button[data-action="retry-outbox"]')!.click();
     expect(flushFired).to.equal(true);
   });
+
+  it('surfaces backend issues[].message on { ok: false } draft refusals', async () => {
+    const d1 = makeDraft('d-conflict', 'Conflict Draft');
+    const transport = createUnifiedTransport({ drafts: [d1], events: [] });
+    transport.promoteDraft = async () => ({
+      ok: false as unknown as true,
+      issues: [{ severity: 'error', code: 'conflict', location: 'draft', message: 'Target changed (CAS conflict)' }],
+    });
+
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    const reviewEl = el.shadowRoot!.querySelector('escurel-draft-review')!;
+    reviewEl.shadowRoot!.querySelector<HTMLButtonElement>('button.draft-approve')!.click();
+    await wait();
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.textContent).to.include('Target changed (CAS conflict)');
+  });
+
+  it('refuses stack decisions when transport is missing without dropping the draft', async () => {
+    const d1 = makeDraft('d-keep', 'Keep Draft');
+    const transport = createUnifiedTransport({ drafts: [d1], events: [] });
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="review-stack"]')!.click();
+    await el.updateComplete;
+    el.transport = undefined;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.querySelector('[data-stack-mode]')?.textContent).to.include('1 of 1');
+    expect(el.shadowRoot!.querySelector('[data-stack-complete]')).to.not.exist;
+    expect(el.shadowRoot!.textContent).to.include('No transport');
+  });
+
+  it('aligns Inbox tab badge and All pill with emitCountsChanged when assigned captures exist', async () => {
+    const d1 = makeDraft('d-open', 'Open Draft');
+    const unassigned = makeEvent('e-u', 'Needs triage');
+    const assigned = { ...makeEvent('e-a', 'Already assigned'), instance_page_id: 'instances/vendor/acme' };
+    const transport = createUnifiedTransport({ drafts: [d1], events: [unassigned, assigned] });
+
+    const counts: Array<Record<string, number>> = [];
+    const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
+    el.addEventListener('escurel-counts-changed', (ev) => {
+      counts.push((ev as CustomEvent<Record<string, number>>).detail);
+    });
+    el.transport = transport;
+    await el.refresh();
+    await wait();
+    await el.updateComplete;
+
+    const last = counts[counts.length - 1]!;
+    expect(last).to.deep.include({ inbox: 2, drafts: 1, captures: 1 });
+    expect(el.shadowRoot!.querySelector('[data-tab="inbox"]')?.textContent?.trim()).to.equal('Inbox (2)');
+    expect(el.shadowRoot!.querySelector('button[data-inbox-filter="all"]')?.textContent).to.include('2 open');
+  });
 });

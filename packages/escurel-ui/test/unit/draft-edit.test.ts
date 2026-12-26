@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyFrontmatterFieldEdits } from '../../src/shared/draftEdit';
+import { applyFrontmatterFieldEdits, extractEditableFrontmatterFields } from '../../src/shared/draftEdit';
 
 describe('applyFrontmatterFieldEdits', () => {
   it('updates existing scalar keys and adds new keys with YAML-safe double quoting', () => {
@@ -121,5 +121,23 @@ describe('applyFrontmatterFieldEdits', () => {
     const input = '---\ntitle: Test\n---\nBody';
     const output = applyFrontmatterFieldEdits(input, { summary: 'Line 1\nLine 2' });
     expect(output).toContain('summary: "Line 1\\nLine 2"');
+  });
+
+  it('skips flow arrays and flow maps in extractEditableFrontmatterFields', () => {
+    const input = [
+      '---',
+      'kind: instance',
+      'title: Editable',
+      'tags: [alpha, beta]',
+      'meta: { owner: bob }',
+      'status: proposed',
+      '---',
+      'Body',
+    ].join('\n');
+
+    expect(extractEditableFrontmatterFields(input)).toEqual([
+      { key: 'title', value: 'Editable' },
+      { key: 'status', value: 'proposed' },
+    ]);
   });
 });

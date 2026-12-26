@@ -28,7 +28,7 @@ import type {
   DraftDiscardEventDetail,
   EscurelDraftReview,
 } from '../shared/draft-review';
-import { buildApprovalBrief } from '../../shared/draftSummary';
+import { buildApprovalBrief, draftDecisionError } from '../../shared/draftSummary';
 import { HeldDecisionQueue, type HeldDecisionEntry } from '../../shared/heldDecisionQueue';
 import { groupInboxEvents, type InboxGroup } from '../../shared/inboxGrouping';
 import type { RunTargetChangeDetail } from '../shared/run-target';
@@ -1821,7 +1821,12 @@ export class EscurelInboxPanel extends LitElement {
             )
           : await this.transport.discardDraft(draft.draft_id);
       if ((res as { ok?: boolean } | undefined)?.ok === false) {
-        throw new Error(`The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`);
+        throw new Error(
+          draftDecisionError(
+            res,
+            `The draft could not be ${decision === 'approve' ? 'approved' : 'discarded'}.`,
+          ),
+        );
       }
       this.drafts = this.drafts.filter((d) => d.draft_id !== draft.draft_id);
       this.statusMessage = `${decision === 'approve' ? 'Approved' : 'Discarded'}: ${title}`;
@@ -1852,6 +1857,11 @@ export class EscurelInboxPanel extends LitElement {
     action: 'approve' | 'discard',
     editedContent?: string,
   ): void {
+    if (!this.transport) {
+      this.errorMessage = 'No transport connected; cannot decide draft.';
+      return;
+    }
+    if (this.decisionQueue.has(draft.draft_id)) return;
     const title = buildApprovalBrief(draft).headline;
     this.stackQueueIds = this.stackQueueIds.filter((id) => id !== draft.draft_id);
     this.stackSkippedIds = this.stackSkippedIds.filter((id) => id !== draft.draft_id);
@@ -1860,7 +1870,9 @@ export class EscurelInboxPanel extends LitElement {
       draft.draft_id,
       { draft, action, ...(editedContent ? { editedContent } : {}), title },
       async () => {
-        if (!this.transport) return;
+        if (!this.transport) {
+          throw new Error('No transport connected; cannot commit draft decision.');
+        }
         const res =
           action === 'approve'
             ? await this.transport.promoteDraft(
@@ -1869,7 +1881,12 @@ export class EscurelInboxPanel extends LitElement {
               )
             : await this.transport.discardDraft(draft.draft_id);
         if ((res as { ok?: boolean } | undefined)?.ok === false) {
-          throw new Error(`The draft could not be ${action === 'approve' ? 'approved' : 'discarded'}.`);
+          throw new Error(
+            draftDecisionError(
+              res,
+              `The draft could not be ${action === 'approve' ? 'approved' : 'discarded'}.`,
+            ),
+          );
         }
       },
     );
@@ -3917,6 +3934,13 @@ export class EscurelInboxPanel extends LitElement {
 
     const drafts = this.visibleDrafts;
     const allGroups = this.groupedCaptures;
+    const unassignedCount = allGroups.filter((g) => g.events.some((ev) => !ev.instance_page_id)).length;
+    const assignedCount = allGroups.length - unassignedCount;
+    const actionableCount = drafts.length + unassignedCount;
+    const allPillLabel =
+      assignedCount > 0
+        ? `All (${actionableCount} open · ${assignedCount} assigned)`
+        : `All (${actionableCount})`;
     const showTopPills = true;
 
     const topBar = showTopPills
@@ -3932,7 +3956,7 @@ export class EscurelInboxPanel extends LitElement {
                   this.inboxFilter = 'all';
                 }}
               >
-                All (${drafts.length + allGroups.length})
+                ${allPillLabel}
               </button>
               <button
                 type="button"
@@ -3989,8 +4013,6 @@ export class EscurelInboxPanel extends LitElement {
       `;
     }
 
-    const unassignedCount = allGroups.filter((g) => g.events.some((ev) => !ev.instance_page_id)).length;
-    const assignedCount = allGroups.length - unassignedCount;
     const showSubFilters = showCaptures && unassignedCount > 0 && assignedCount > 0;
     const selectedDraft = showDrafts ? this.selectedDraft : undefined;
     const selectedGroup = !selectedDraft && showCaptures ? this.selectedGroup : undefined;
@@ -4147,7 +4169,10 @@ export class EscurelInboxPanel extends LitElement {
   override render() {
     const summary = summarizeOnlineRuntimes(this.runtimes);
     const hasOnline = summary.onlineCount > 0;
-    const inboxCount = this.visibleDrafts.length + this.groupedCaptures.length;
+    const groupedUnassignedCount = groupInboxEvents(
+      this.visibleInboxEvents.filter((ev) => !ev.instance_page_id),
+    ).length;
+    const inboxCount = this.visibleDrafts.length + groupedUnassignedCount;
     const statusAndActions = html`
       ${hasOnline
         ? nothing

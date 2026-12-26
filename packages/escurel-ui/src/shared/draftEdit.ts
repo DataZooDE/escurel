@@ -45,9 +45,10 @@ export function extractEditableFrontmatterFields(
     const key = kv[1] ?? '';
     const rawVal = (kv[2] ?? '').trim();
     if (!key || PLUMBING_METADATA_KEYS.has(key)) continue;
-    // Skip nested block mappings/sequences or block scalar indicators.
+    // Skip nested block mappings/sequences, block scalars, and flow collections.
     if (rawVal === '' && i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1] ?? '')) continue;
     if (/^[|>][+-]?\d*$/.test(rawVal)) continue;
+    if (/^[\[{]/.test(rawVal)) continue;
     result.push({ key, value: unquoteYamlScalar(rawVal) });
   }
   return result;
@@ -110,7 +111,8 @@ export function applyFrontmatterFieldEdits(
 
     const isNestedBlock =
       (rawVal === '' && i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1] ?? '')) ||
-      /^[|>][+-]?\d*$/.test(rawVal);
+      /^[|>][+-]?\d*$/.test(rawVal) ||
+      /^[\[{]/.test(rawVal);
 
     if (isNestedBlock) {
       // Never flatten/corrupt a nested YAML block or block scalar into a single scalar line.

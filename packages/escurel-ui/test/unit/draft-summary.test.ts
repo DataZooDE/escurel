@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildApprovalBrief, splitFrontmatter } from '../../src/shared/draftSummary';
+import { buildApprovalBrief, draftDecisionError, splitFrontmatter } from '../../src/shared/draftSummary';
 import type { DiffDraftResponse, Draft } from '../../src/shared/types';
 
 const baseDraft: Draft = {
@@ -117,5 +117,16 @@ describe('draftSummary', () => {
       kindLabel: 'Updated',
       anchor: 'Rationale',
     });
+  });
+
+  it('extracts issue messages from { ok: false, issues } responses with fallback', () => {
+    expect(
+      draftDecisionError(
+        { ok: false, issues: [{ message: 'base_sha256 conflict' }, { message: 'reload draft' }] },
+        'Generic error',
+      ),
+    ).toBe('base_sha256 conflict; reload draft');
+    expect(draftDecisionError({ ok: false, issues: [] }, 'Generic error')).toBe('Generic error');
+    expect(draftDecisionError(undefined, 'Fallback')).toBe('Fallback');
   });
 });

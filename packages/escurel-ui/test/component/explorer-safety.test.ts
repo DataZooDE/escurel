@@ -179,7 +179,8 @@ describe('<escurel-knowledge-explorer> draft decisions (UI-15, UI-17, UI-34)', (
     const { el, root, calls, text } = await mount();
     await el.openDraft('01DRAFTONE');
     await settle(el);
-    const approve = root.querySelector<HTMLButtonElement>('.draft-approve')!;
+    const reviewRoot = root.querySelector('escurel-draft-review')!.shadowRoot!;
+    const approve = reviewRoot.querySelector<HTMLButtonElement>('.draft-approve')!;
     approve.click();
     approve.click();
     await settle(el);
@@ -192,7 +193,8 @@ describe('<escurel-knowledge-explorer> draft decisions (UI-15, UI-17, UI-34)', (
     const { el, root, calls } = await mount();
     await el.openDraft('01DRAFTONE');
     await settle(el);
-    root.querySelector<HTMLButtonElement>('.draft-discard')!.click();
+    const reviewRoot = root.querySelector('escurel-draft-review')!.shadowRoot!;
+    reviewRoot.querySelector<HTMLButtonElement>('.draft-discard')!.click();
     await settle(el);
     expect(calls).to.deep.equal([]);
     root.querySelector<HTMLButtonElement>('.confirm-yes')!.click();
@@ -201,10 +203,11 @@ describe('<escurel-knowledge-explorer> draft decisions (UI-15, UI-17, UI-34)', (
   });
 
   it('says so when the changes could not be loaded', async () => {
-    const { el, text } = await mount({ diffDraft: async () => Promise.reject(new Error('diff timed out')) });
+    const { el, root } = await mount({ diffDraft: async () => Promise.reject(new Error('diff timed out')) });
     await el.openDraft('01DRAFTONE');
     await settle(el);
-    expect(text()).to.include('diff timed out');
+    const reviewText = root.querySelector('escurel-draft-review')?.shadowRoot?.textContent ?? '';
+    expect(reviewText).to.include('diff timed out');
   });
 });
 
