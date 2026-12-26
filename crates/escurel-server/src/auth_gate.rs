@@ -106,24 +106,38 @@ pub(crate) async fn authenticate(
             let served = state.served_tenant.as_deref();
             enforce_auth(verifier, headers, served).await.map(Some)
         }
-        None => match state.local_token.as_ref() {
-            Some(local_token) => {
-                let Some(token) = bearer_token(headers) else {
-                    return Err(auth_failure("missing Authorization: Bearer header"));
-                };
-                if local_token.verify(&token) {
-                    return Ok(None);
-                }
-                if let Some(local_verifier) = state.local_verifier.as_ref() {
-                    let served = state.served_tenant.as_deref();
-                    return enforce_auth(local_verifier, headers, served)
-                        .await
-                        .map(Some);
-                }
-                Err(auth_failure("invalid local bearer token"))
+        None => {
+            if state.local_token.is_none() && state.companion_tokens.is_none() {
+                return Ok(None);
             }
-            None => Ok(None),
-        },
+            let Some(token) = bearer_token(headers) else {
+                return Err(auth_failure("missing Authorization: Bearer header"));
+            };
+            if state
+                .local_token
+                .as_ref()
+                .is_some_and(|local_token| local_token.verify(&token))
+            {
+                return Ok(None);
+            }
+            if let Some(companion_tokens) = state.companion_tokens.as_ref()
+                && let Some(record) = companion_tokens.verify(&token)
+            {
+                if let Some(served) = state.served_tenant.as_deref()
+                    && !record.allows_workspace(served)
+                {
+                    return Err(forbidden_tenant(&record.workspace, served));
+                }
+                return Ok(None);
+            }
+            if let Some(local_verifier) = state.local_verifier.as_ref() {
+                let served = state.served_tenant.as_deref();
+                return enforce_auth(local_verifier, headers, served)
+                    .await
+                    .map(Some);
+            }
+            Err(auth_failure("invalid local bearer token"))
+        }
     }
 }
 
@@ -227,5 +241,68 @@ mod tests {
     #[test]
     fn an_absent_auth_context_yields_no_groups() {
         assert!(strip_admin_value(&[], Some("escurel:admin")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn companion_token_authenticates_respects_workspace_and_revokes_live() {
+        use std::sync::Arc;
+
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, LocalBearerToken, create_dir_0700,
+            default_companion_tokens_path,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let store = CompanionTokenStore::new(&companion_path);
+        let verifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+
+        let cfg = crate::local_mode::test_server_config("personal");
+        let mut state = crate::server::build_app_state(&cfg, Arc::new(escurel_obs::Metrics::new()))
+            .await
+            .unwrap();
+        state.local_token = Some(local_tok);
+        state.companion_tokens = Some(verifier);
+
+        // Issue a workspace-scoped companion token and verify it works immediately.
+        let (rec, plain) = store.issue("iPhone", "personal").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {plain}")).unwrap(),
+        );
+        assert!(super::authenticate(&state, &headers).await.is_ok());
+
+        // Same token rejected with 403 on a different workspace.
+        let mut other_ws_state = state.clone();
+        other_ws_state.served_tenant = Some("work".to_owned());
+        let err = super::authenticate(&other_ws_state, &headers)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Wildcard token works on both workspaces.
+        let (_wild_rec, wild_plain) = store.issue("iPad", "*").unwrap();
+        let mut wild_headers = HeaderMap::new();
+        wild_headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {wild_plain}")).unwrap(),
+        );
+        assert!(super::authenticate(&state, &wild_headers).await.is_ok());
+        assert!(
+            super::authenticate(&other_ws_state, &wild_headers)
+                .await
+                .is_ok()
+        );
+
+        // Revoke without recreating AppState -> immediate 401.
+        assert!(store.revoke(&rec.id).unwrap());
+        let err = super::authenticate(&state, &headers).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }

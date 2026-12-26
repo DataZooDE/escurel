@@ -1077,6 +1077,7 @@ pub(crate) struct LocalServeConfig {
     pub watch_configs: Vec<crate::local_watch::LocalWatchConfig>,
     pub peer_sync_configs: Vec<PeerSyncWorkerConfig>,
     pub local_token: Option<Arc<LocalBearerToken>>,
+    pub companion_tokens: Option<Arc<escurel_local::CompanionTokenVerifier>>,
     pub recovery_notices: BTreeMap<String, CorruptionRecoveryNotice>,
     pub reembed_outcomes: BTreeMap<String, EmbeddingSpaceOutcome>,
     pub fts_refresh: Option<Duration>,
@@ -1148,6 +1149,7 @@ pub(crate) async fn serve_local(
         let mut state = build_app_state(ws_cfg, Arc::clone(&metrics_registry)).await?;
         state.local_mode = true;
         state.local_token = config.local_token.clone();
+        state.companion_tokens = config.companion_tokens.clone();
         if state.verifier.is_none()
             && let Some(signer) = state.signer.as_ref()
             && let Ok(jwk) = serde_json::from_value::<escurel_auth::JwkRaw>(signer.public_jwk())
@@ -1840,6 +1842,58 @@ async fn workspace_ws_upgrade(
 }
 
 #[cfg(test)]
+pub(crate) fn test_server_config(workspace: &str) -> ServerConfig {
+    ServerConfig {
+        write_acl: crate::WriteAclMode::Off,
+        skill_write_policy: escurel_index::SkillWritePolicy::default(),
+        event_acl: crate::EventAclMode::Off,
+        role_tools: crate::role_gate::RoleTools::default(),
+        bridge_chat_skill: escurel_types::bridge::DEFAULT_CHAT_SKILL.to_owned(),
+        toolcall_detail: crate::ToolcallDetailMode::default(),
+        autonomy_lint: crate::AutonomyLintMode::default(),
+        egress: crate::egress::EgressPolicy::default(),
+        listen: "127.0.0.1:0".to_owned(),
+        version: "test".to_owned(),
+        readiness: Arc::new(crate::health::AlwaysReady),
+        served_tenant: Some(workspace.to_owned()),
+        indexer: None,
+        mirror: None,
+        mirror_sync: None,
+        mirror_directory: None,
+        verifier: None,
+        signer: None,
+        bridge_mint: None,
+        minted_run_sweep: None,
+        quota: None,
+        tenant_suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        emit_edit_events: false,
+        run_progress_keep: crate::mcp::DEFAULT_RUN_PROGRESS_KEEP,
+        run_transcript_retention: None,
+        fts_refresh: None,
+        shutdown_drain: Duration::from_secs(2),
+        event_claim_boot_grace: Duration::ZERO,
+        tenant_store: None,
+        crdt_backend: None,
+        embedder_reload: None,
+        embedder_factory: None,
+        demo_dir: None,
+        mcp_max_body_bytes: 1024 * 1024,
+        mcp_tool_profile: crate::ToolProfile::default(),
+        ingest_max_body_bytes: 4 * 1024 * 1024,
+        webhook_url: None,
+        webhook_secret: None,
+        schedule_webhook_secret: None,
+        pack_secret: None,
+        operation_slug_secret: None,
+        metrics_listen: None,
+        reader_mode: false,
+        lake: None,
+        snapshot_keep: 0,
+        last_published_epoch: Arc::new(std::sync::Mutex::new(None)),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
@@ -2096,5 +2150,153 @@ mod tests {
         );
 
         worker_handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_local_accepts_companion_token_and_revokes_without_restart() {
+        use escurel_local::{
+            CompanionTokenStore, CompanionTokenVerifier, create_dir_0700,
+            default_companion_tokens_path,
+        };
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        create_dir_0700(&data_dir).unwrap();
+        let local_tok =
+            Arc::new(LocalBearerToken::load_or_generate(None, &data_dir.join("token")).unwrap());
+        let companion_path = default_companion_tokens_path(&data_dir);
+        let store = CompanionTokenStore::new(&companion_path);
+        let verifier = Arc::new(CompanionTokenVerifier::new(&companion_path));
+
+        let ws_cfg = test_server_config("personal");
+        let mut workspaces = BTreeMap::new();
+        workspaces.insert("personal".to_owned(), ws_cfg);
+
+        let handle = serve_local(
+            LocalServeConfig {
+                listen: "127.0.0.1:0".to_owned(),
+                prebound_listener: None,
+                version: "test".to_owned(),
+                default_workspace: "personal".to_owned(),
+                workspaces,
+                watch_configs: Vec::new(),
+                peer_sync_configs: Vec::new(),
+                local_token: Some(local_tok),
+                companion_tokens: Some(verifier),
+                recovery_notices: BTreeMap::new(),
+                reembed_outcomes: BTreeMap::new(),
+                fts_refresh: None,
+                shutdown_drain: Duration::from_secs(2),
+                mcp_max_body_bytes: 1024 * 1024,
+                ingest_max_body_bytes: 4 * 1024 * 1024,
+                metrics_listen: None,
+                demo_dir: None,
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let base = format!("http://{}", handle.local_addr);
+        let ws_base = format!("ws://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+
+        // Issue a companion token AFTER server startup (zero restart!).
+        let (rec, plain) = store.issue("iPhone", "personal").unwrap();
+
+        // 1. /w/personal/mcp accepts companion token.
+        let mcp_res = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&plain)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            mcp_res.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "mcp should accept valid companion token"
+        );
+
+        // 2. /w/personal/ingest/upload accepts companion token (passes auth gate, even if no indexer is wired).
+        let upload_res = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&plain)
+            .json(&json!({
+                "content_type": "text/plain",
+                "bytes_b64": "aGVsbG8="
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            upload_res.status() != reqwest::StatusCode::UNAUTHORIZED
+                && upload_res.status() != reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "ingest/upload should parse and pass auth gate with valid companion token, got {}",
+            upload_res.status()
+        );
+
+        // 3. /w/personal/ws accepts companion token (101 Switching Protocols).
+        let mut ws_req = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        ws_req
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {plain}").parse().unwrap());
+        let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("ws should accept valid companion token");
+        assert_eq!(ws_resp.status().as_u16(), 101);
+        let _ = ws_stream.close(None).await;
+
+        // Revoke token WITHOUT restarting server.
+        assert!(store.revoke(&rec.id).unwrap());
+
+        // All 3 endpoints immediately return 401 Unauthorized.
+        let mcp_after = client
+            .post(format!("{base}/w/personal/mcp"))
+            .bearer_auth(&plain)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let upload_after = client
+            .post(format!("{base}/w/personal/ingest/upload"))
+            .bearer_auth(&plain)
+            .json(&json!({
+                "content_type": "text/plain",
+                "bytes_b64": "aGVsbG8="
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let mut ws_req_after = format!("{ws_base}/w/personal/ws")
+            .into_client_request()
+            .unwrap();
+        ws_req_after
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {plain}").parse().unwrap());
+        let ws_err = tokio_tungstenite::connect_async(ws_req_after)
+            .await
+            .unwrap_err();
+        match ws_err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status().as_u16(), 401);
+            }
+            other => panic!("expected HTTP 401 on revoked WS token, got {other:?}"),
+        }
+
+        handle.shutdown().await;
     }
 }

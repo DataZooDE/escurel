@@ -658,6 +658,8 @@ pub(crate) struct AppState {
     pub(crate) local_verifier: Option<Arc<OidcVerifier>>,
     /// Local shared bearer token (only active when `ESCUREL_MODE=local` and OIDC is unset).
     pub(crate) local_token: Option<Arc<crate::local_mode::LocalBearerToken>>,
+    /// Hot-reloading revocable mobile companion token verifier (local mode only).
+    pub(crate) companion_tokens: Option<Arc<escurel_local::CompanionTokenVerifier>>,
     /// `true` when serving in `ServerMode::Local` (`ESCUREL_MODE=local`, Solo Local Mode).
     /// Controls hiding and refusing cloud/multi-tenant-only MCP tools.
     pub(crate) local_mode: bool,
@@ -878,6 +880,7 @@ pub(crate) async fn build_app_state(
         verifier: config.verifier.clone(),
         local_verifier: None,
         local_token: None,
+        companion_tokens: None,
         local_mode: false,
         signer: config.signer.clone(),
         bridge_mint,

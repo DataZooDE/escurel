@@ -3,6 +3,7 @@
 //! Kept deliberately dependency-light (`serde`, `serde_json`, `rand`, `toml`,
 //! `thiserror`) so CLI binaries never pull in `escurel-server` or `duckdb`.
 
+pub mod companion_token;
 pub mod config;
 pub mod fs;
 pub mod lock;
@@ -10,6 +11,10 @@ pub mod paths;
 pub mod sync_migration;
 pub mod token;
 
+pub use companion_token::{
+    COMPANION_TOKENS_FILE, CompanionTokenError, CompanionTokenRecord, CompanionTokenStore,
+    CompanionTokenSummary, CompanionTokenVerifier, default_companion_tokens_path,
+};
 pub use config::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_KINDS, DEFAULT_PEER_SYNC_SECS,
     ENV_GDRIVE_CLIENT_ID, ENV_GDRIVE_CLIENT_SECRET, ENV_ONEDRIVE_CLIENT_ID, EmbeddingSection,
