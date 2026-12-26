@@ -301,7 +301,11 @@ async fn list_inbox_and_list_drafts_scheduled_triage_polling_and_validation() {
         .iter()
         .map(|e| e["event_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["a-1", "a-2"], "Alice sees only her own FIFO events");
+    assert_eq!(
+        ids,
+        vec!["a-1", "a-2"],
+        "Alice sees only her own FIFO events"
+    );
     assert_eq!(inbox_alice["drafts"].as_array().unwrap().len(), 1);
     assert_eq!(inbox_alice["summary"]["inbox_count"], 2);
     assert_eq!(inbox_alice["summary"]["draft_count"], 1);
@@ -348,7 +352,10 @@ async fn list_inbox_and_list_drafts_scheduled_triage_polling_and_validation() {
         json!({ "since": "2099-01-01T00:00:00Z" }),
     )
     .await;
-    assert_eq!(drafts_future.unwrap()["drafts"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        drafts_future.unwrap()["drafts"].as_array().unwrap().len(),
+        0
+    );
 
     // Bob's view: never sees Alice's events or draft.
     let (_, bob_inbox) = tool_call(
@@ -659,7 +666,10 @@ async fn sse_notifications_enforce_acl_session_ownership_and_unsubscribe() {
     assert_eq!(msg["method"], "notifications/resources/updated");
     assert_eq!(msg["params"]["uri"], INBOX_PENDING_URI);
     assert!(
-        bob_sse.next_json(Duration::from_millis(300)).await.is_none(),
+        bob_sse
+            .next_json(Duration::from_millis(300))
+            .await
+            .is_none(),
         "Bob must NOT receive SSE notification for Alice's private event"
     );
 
@@ -689,7 +699,10 @@ async fn sse_notifications_enforce_acl_session_ownership_and_unsubscribe() {
     uris.sort();
     assert_eq!(uris, vec![INBOX_DRAFTS_URI, INBOX_PENDING_URI]);
     assert!(
-        bob_sse.next_json(Duration::from_millis(300)).await.is_none(),
+        bob_sse
+            .next_json(Duration::from_millis(300))
+            .await
+            .is_none(),
         "Bob must NOT receive SSE notification for Alice's private draft"
     );
 

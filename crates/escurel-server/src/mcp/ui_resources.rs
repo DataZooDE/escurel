@@ -153,10 +153,9 @@ pub(super) async fn read_resource(
             .as_ref()
             .map(escurel_index::IndexerHandle::current)
         {
-            let drafts = super::tools_drafts::collect_pending_drafts_for_caller(
-                &indexer, caller, None,
-            )
-            .await?;
+            let drafts =
+                super::tools_drafts::collect_pending_drafts_for_caller(&indexer, caller, None)
+                    .await?;
             let draft_count = drafts.len();
             let draft_values: Vec<Value> = drafts
                 .iter()
@@ -176,8 +175,10 @@ pub(super) async fn read_resource(
                 )
                 .await?;
                 let inbox_count = events.len();
-                let event_values: Vec<Value> =
-                    events.iter().map(super::tools_write::event_to_json).collect();
+                let event_values: Vec<Value> = events
+                    .iter()
+                    .map(super::tools_write::event_to_json)
+                    .collect();
                 json!({
                     "checked_at": checked_at,
                     "events": event_values,

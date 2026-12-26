@@ -36,12 +36,8 @@ pub(crate) const PERSONAL_PROFILE_TOOLS: &[&str] = &[
 
 /// Additional 4 tools exposed under [`ToolProfile::Knowledge`] (22 total):
 /// blobs, validation, event history, and stored queries.
-pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] = &[
-    "fetch_blob",
-    "validate",
-    "list_events",
-    "query_instance",
-];
+pub(crate) const KNOWLEDGE_EXTRA_TOOLS: &[&str] =
+    &["fetch_blob", "validate", "list_events", "query_instance"];
 
 /// Cloud, multi-tenant, OIDC-bridge, owned remote-store-mirror, and
 /// operator-only admin tools hidden and refused when `ServerMode::Local`
@@ -159,9 +155,13 @@ fn personal_description(name: &str) -> Option<&'static str> {
         }
         "assign_event" => "Assign an inbox event to an instance page and mark it processed (CAS).",
         "dismiss_event" => "Dismiss a single non-system inbox event without assigning it.",
-        "list_drafts" => "List pending drafts awaiting review, newest first, with optional since filter.",
+        "list_drafts" => {
+            "List pending drafts awaiting review, newest first, with optional since filter."
+        }
         "diff_draft" => "Show frontmatter and block changes a draft would apply, plus base_moved.",
-        "promote_draft" => "Approve and land a draft via update_page (supports approve-with-edit content).",
+        "promote_draft" => {
+            "Approve and land a draft via update_page (supports approve-with-edit content)."
+        }
         "discard_draft" => "Refuse a draft without modifying the target page (optional reason).",
         _ => return None,
     })
@@ -180,12 +180,18 @@ fn personal_param_description(tool: &str, param: &str) -> Option<&'static str> {
         ("expand", "full") => "Return all chunks of a document instance.",
         ("neighbours", "direction") => "Link direction: in, out, or both.",
         ("update_page", "base_sha256") => "CAS sha256 from expand; \"\" to create.",
-        ("ingest_upload", "content") => "Inline UTF-8/Markdown text (one of content, bytes_b64, or source_uri).",
+        ("ingest_upload", "content") => {
+            "Inline UTF-8/Markdown text (one of content, bytes_b64, or source_uri)."
+        }
         ("ingest_upload", "bytes_b64") => "Base64-encoded file bytes.",
-        ("ingest_upload", "source_uri") => "Local file path or file:// URI (allowlisted).",
+        ("ingest_upload", "source_uri") => {
+            "URI (file://, https://, s3://, gs://, gdrive://, sharepoint://, etc.); bare local paths use file_path in the local stdio bridge."
+        }
         ("ingest_upload", "filename") => "Original filename for extension/title hint.",
         ("ingest_upload", "content_type") => "MIME type (e.g. application/pdf, text/markdown).",
-        ("ingest_upload", "park_in_inbox") => "Park as inbox event instead of immediate page write.",
+        ("ingest_upload", "park_in_inbox") => {
+            "Park as inbox event instead of immediate page write."
+        }
         ("ingest_upload", "event_id") => "Stable idempotency key for retries.",
         ("capture_event", "event_id") => "Non-empty idempotency key; omit for ULID.",
         ("capture_event", "label_skill") => "Skill id to route this event.",

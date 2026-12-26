@@ -434,8 +434,11 @@ async fn rewrite_local_file_path(req: &mut Value) -> Result<(), (i64, String)> {
             "ingest_upload: `file_path` must be a string".to_owned(),
         ));
     };
-    if path_str.is_empty() {
-        return Ok(());
+    if path_str.trim().is_empty() {
+        return Err((
+            -32602,
+            "ingest_upload: `file_path` must not be empty".to_owned(),
+        ));
     }
     for conflict in ["bytes_b64", "content", "source_uri"] {
         if args.get(conflict).is_some_and(|v| !v.is_null()) {
@@ -565,6 +568,7 @@ impl Bridge {
                     new.mcp_url != state.endpoint.mcp_url || new.token != state.endpoint.token;
                 state.endpoint = new.clone();
                 state.generation += 1;
+                *self.session_id.lock().await = None;
                 if changed {
                     eprintln!("escurel mcp: reconnected to the local escurel-server");
                 }
@@ -594,7 +598,8 @@ impl Bridge {
         }
         match self.refresh(seen).await {
             Ok(Some(new)) => {
-                transport_result(post(&new, req, session_id.as_deref()).await, new)
+                let refreshed_session_id = self.session_id.lock().await.clone();
+                transport_result(post(&new, req, refreshed_session_id.as_deref()).await, new)
             }
             Ok(None) => transport_result(first, endpoint),
             Err(why) => match first {
@@ -884,8 +889,10 @@ async fn forward_object(
     }
 
     let method_label = method.as_deref().unwrap_or("<client-response>").to_owned();
-    let is_notification =
-        method.as_deref().is_some_and(|m| m.starts_with("notifications/")) || id.is_none();
+    let is_notification = method
+        .as_deref()
+        .is_some_and(|m| m.starts_with("notifications/"))
+        || id.is_none();
     let suppress_reply = is_client_response || is_notification;
 
     if let Err((code, msg)) = rewrite_local_file_path(&mut req).await {
@@ -1060,12 +1067,9 @@ async fn forward_line_with_sse(
             for (idx, item) in items.into_iter().enumerate() {
                 let bridge = Arc::clone(bridge);
                 let tx = sse_tx.cloned();
-                set.spawn(async move {
-                    (
-                        idx,
-                        forward_single_value(&bridge, item, tx.as_ref()).await,
-                    )
-                });
+                set.spawn(
+                    async move { (idx, forward_single_value(&bridge, item, tx.as_ref()).await) },
+                );
             }
             let mut indexed = Vec::new();
             while let Some(res) = set.join_next().await {
@@ -1695,5 +1699,99 @@ mod tests {
             "missing local 401 hint: {msg}"
         );
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn bridge_refresh_clears_session_id_on_reconnect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let server_url = format!("http://{addr}");
+        let mcp_url = build_mcp_endpoint_url(&server_url, Some("personal"), ToolProfile::Personal);
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let target = Target {
+            args: McpArgs {
+                profile: ToolProfile::Personal,
+                autostart: false,
+                no_autostart: true,
+                auto_init: false,
+                server_bin: None,
+            },
+            server: Some(server_url),
+            token: Some("tok-v2".to_owned()),
+            workspace: Some("personal".to_owned()),
+            config: Some(cfg_dir.path().join("missing-config.toml")),
+        };
+
+        // 1. Endpoint URL + token changed after restart.
+        let bridge = Bridge::new(
+            endpoint("http://127.0.0.1:1/w/personal/mcp", Some("tok-v1")),
+            Some(target.clone()),
+        );
+        *bridge.session_id.lock().await = Some("stale-session-1".to_owned());
+        let refreshed = bridge.refresh(0).await.unwrap().expect("new endpoint");
+        assert_eq!(refreshed.mcp_url, mcp_url);
+        assert!(
+            bridge.session_id.lock().await.is_none(),
+            "refresh must clear session_id when endpoint changes"
+        );
+
+        // 2. Restart on identical URL + token (e.g. fixed port and persisted token).
+        let same_bridge = Bridge::new(endpoint(&mcp_url, Some("tok-v2")), Some(target));
+        *same_bridge.session_id.lock().await = Some("stale-session-2".to_owned());
+        let refreshed_same = same_bridge
+            .refresh(0)
+            .await
+            .unwrap()
+            .expect("reconnected endpoint");
+        assert_eq!(refreshed_same.mcp_url, mcp_url);
+        assert!(
+            same_bridge.session_id.lock().await.is_none(),
+            "refresh must clear session_id even when restarted endpoint URL/token match"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rewrite_local_file_path_rejects_empty_and_whitespace() {
+        let bridge = fixed("http://127.0.0.1:1/w/personal/mcp", None);
+        for bad in ["", "   ", "\t\n"] {
+            let resp = forward_object(
+                &bridge,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ingest_upload",
+                        "arguments": { "file_path": bad }
+                    }
+                }),
+                None,
+            )
+            .await
+            .expect("expected JSON-RPC error response");
+            assert_eq!(resp["id"], 11);
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "expected -32602 for file_path={bad:?}, got {resp}"
+            );
+        }
     }
 }

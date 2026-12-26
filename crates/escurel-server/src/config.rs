@@ -3667,14 +3667,14 @@ fn build_vfs_ingest_config(
 
     // Inherit from S3 storage backend when configured.
     if let Some(s3_cfg) = s3 {
-        let (use_ssl, endpoint_host) =
-            if let Some(rest) = s3_cfg.endpoint.strip_prefix("https://") {
-                (true, rest)
-            } else if let Some(rest) = s3_cfg.endpoint.strip_prefix("http://") {
-                (false, rest)
-            } else {
-                (true, s3_cfg.endpoint.as_str())
-            };
+        let (use_ssl, endpoint_host) = if let Some(rest) = s3_cfg.endpoint.strip_prefix("https://")
+        {
+            (true, rest)
+        } else if let Some(rest) = s3_cfg.endpoint.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            (true, s3_cfg.endpoint.as_str())
+        };
         let endpoint_host = endpoint_host.trim_end_matches('/');
         if !endpoint_host.is_empty() {
             cfg.s3_endpoint = Some(endpoint_host.to_owned());
@@ -3709,8 +3709,7 @@ fn build_vfs_ingest_config(
             }
             ObjectStoreSecret::Gcs { key_id, secret } if cfg.s3_secret_access_key.is_none() => {
                 cfg.s3_access_key_id = Some(key_id.clone());
-                cfg.s3_secret_access_key =
-                    Some(escurel_storage::SecretString::new(secret.clone()));
+                cfg.s3_secret_access_key = Some(escurel_storage::SecretString::new(secret.clone()));
             }
             ObjectStoreSecret::Gdrive {
                 drive_id,
@@ -3754,8 +3753,8 @@ fn build_vfs_ingest_config(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        let specs: Vec<crate::vfs_ingest::VfsExtensionSpec> = serde_json::from_str(&raw)
-            .map_err(|_| ConfigError::InvalidValue {
+        let specs: Vec<crate::vfs_ingest::VfsExtensionSpec> =
+            serde_json::from_str(&raw).map_err(|_| ConfigError::InvalidValue {
                 var: "ESCUREL_INGEST_VFS_EXTENSIONS",
                 value: "<invalid JSON>".to_owned(),
                 reason: "expected a JSON array of {scheme, extension, repo?, path?}",
@@ -5114,7 +5113,10 @@ impl EscurelConfig {
             ws_vfs_ingest.allow_http_in_local_mode = true;
             ws_vfs_ingest.allow_cloud_vfs_in_local_mode = true;
             if let Some(sync_path) = ws.sync_path.as_ref()
-                && !ws_vfs_ingest.allowed_file_dirs.iter().any(|p| p == sync_path)
+                && !ws_vfs_ingest
+                    .allowed_file_dirs
+                    .iter()
+                    .any(|p| p == sync_path)
             {
                 ws_vfs_ingest.allowed_file_dirs.push(sync_path.clone());
             }
@@ -8230,8 +8232,14 @@ mod mirror_config_tests {
             vfs.allowed_file_dirs,
             vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
         );
-        assert!(vfs.allowed_prefixes.contains(&"s3://bucket/base/".to_owned()));
-        assert!(vfs.allowed_prefixes.contains(&"gs://other/docs/".to_owned()));
+        assert!(
+            vfs.allowed_prefixes
+                .contains(&"s3://bucket/base/".to_owned())
+        );
+        assert!(
+            vfs.allowed_prefixes
+                .contains(&"gs://other/docs/".to_owned())
+        );
         assert_eq!(
             vfs.allowed_prefixes
                 .iter()
