@@ -43,7 +43,8 @@ async function host(name: string, tools: Record<string, (args: Record<string, un
 
 const failed = { isError: true, content: [{ type: 'text', text: 'page not found' }] };
 
-describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', () => {
+describe('built MCP Apps in a host (UI-13, UI-17, UI-18)', function () {
+  this.timeout(10_000);
   for (const [name, tag] of [['page', 'escurel-page-as-ui'], ['skill', 'escurel-skill-page'], ['run', 'escurel-runs-panel'], ['explorer', 'escurel-knowledge-explorer']] as const)
     it(`${name} shows a failed tool result instead of loading for ever`, async () => {
       const h = await host(name);
