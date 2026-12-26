@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Escurel Desktop</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <link rel="stylesheet" href="vendor/escurel-explorer.css" />
@@ -2181,6 +2181,14 @@
               <button id="qc-sendto-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear</button>
             </div>
             <ul id="qc-sendto-list" class="qc-sendto-list" aria-label="Selected files"></ul>
+          </div>
+
+          <div id="qc-staged-section" class="qc-sendto-section hidden">
+            <div class="qc-sendto-header">
+              <span id="qc-staged-count" class="qc-sendto-count">0 items ready</span>
+              <button id="qc-staged-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear</button>
+            </div>
+            <ul id="qc-staged-list" class="qc-sendto-list" aria-label="Shared items"></ul>
           </div>
 
           <div id="qc-mode-group" class="field hidden">

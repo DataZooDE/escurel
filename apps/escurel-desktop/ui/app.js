@@ -263,6 +263,7 @@
     qcSendToPaths: [],
     qcSendToItems: [],
     qcSendToMode: "extract_index",
+    qcStagedFiles: [],
     qcSubmitting: false,
     qcReceipt: null,
     qcMediaRecorder: null,
@@ -8958,6 +8959,9 @@
     rescheduleBackgroundPolling();
     syncRunMonitorPolling();
     syncMountedPanelsPushState();
+    if (!wasConnected && connected && state.outboxItems.length > 0 && hasIpc()) {
+      void flushOutboxAndRefresh();
+    }
     if (!wasConnected && connected && !document.hidden && !state.busy && !isWizardActive()) {
       refreshActiveLiveViews();
     }
@@ -9423,7 +9427,12 @@
       }).then(unwrapMcpResponse);
       const all = Array.isArray(res?.skills) ? res.skills : Array.isArray(res) ? res : [];
       state.mobileSkills = all.filter(
-        (s) => s?.id && !String(s.id).startsWith("escurel:") && s.role !== "report"
+        (s) =>
+          s?.id &&
+          s.id !== "escurel" &&
+          !String(s.id).startsWith("escurel:") &&
+          !String(s.id).startsWith("escurel-") &&
+          s.role !== "report"
       );
       state.mobileSkillsLoadedKey = key;
       if (state.activeView === "skills") renderMobileSkillsView(state.snapshot);
@@ -9673,16 +9682,51 @@
     }
   }
 
+  function discardStagedFiles(files) {
+    if (!hasIpc() || !Array.isArray(files) || !files.length) return;
+    for (const f of files) {
+      if (f?.stagingName) {
+        void tauriInvoke("outbox_discard_staged_file_cmd", { stagingName: f.stagingName }).catch(() => {});
+      }
+    }
+  }
+
+  function stagedBadgeLabel(item) {
+    const name = String(item?.filename || "");
+    const dot = name.lastIndexOf(".");
+    if (dot > 0 && dot < name.length - 1) {
+      return name.slice(dot + 1).toUpperCase().slice(0, 6);
+    }
+    const mime = String(item?.mime || "");
+    if (mime.includes("/")) {
+      return mime.split("/")[1].split(";")[0].toUpperCase().slice(0, 6);
+    }
+    return "FILE";
+  }
+
   function openQuickCaptureModal(prefill = {}) {
     state.qcOpen = true;
     state.qcReceipt = null;
     state.qcSubmitting = false;
+    const incomingStaged = Array.isArray(prefill.stagedFiles)
+      ? prefill.stagedFiles.filter((f) => f && f.stagingName)
+      : [];
     if (!prefill.sendTo) {
       state.qcSendToPaths = [];
       state.qcSendToItems = [];
       state.qcSendToMode = "extract_index";
-      state.qcFile = prefill.file || null;
+      if (incomingStaged.length > 0) {
+        discardStagedFiles(state.qcStagedFiles);
+        state.qcStagedFiles = incomingStaged;
+        state.qcFile = null;
+      } else {
+        discardStagedFiles(state.qcStagedFiles);
+        state.qcStagedFiles = [];
+        state.qcFile = prefill.file || null;
+      }
     } else {
+      discardStagedFiles(state.qcStagedFiles);
+      state.qcStagedFiles = [];
       state.qcFile = null;
     }
     const titleEl = $("qc-title");
@@ -9713,7 +9757,7 @@
     }
     renderQuickCaptureModal(state.snapshot);
     setTimeout(() => {
-      if (state.qcSendToPaths.length > 0) {
+      if (state.qcSendToPaths.length > 0 || state.qcStagedFiles.length > 0) {
         $("qc-submit-btn")?.focus();
       } else {
         (prefill.body ? $("qc-submit-btn") : $("qc-body"))?.focus();
@@ -9723,11 +9767,15 @@
 
   function closeQuickCaptureModal() {
     stopQuickCaptureRecording();
+    if (!state.qcReceipt && state.qcStagedFiles.length > 0) {
+      discardStagedFiles(state.qcStagedFiles);
+    }
     state.qcOpen = false;
     state.qcFile = null;
     state.qcSendToPaths = [];
     state.qcSendToItems = [];
     state.qcSendToMode = "extract_index";
+    state.qcStagedFiles = [];
     state.qcReceipt = null;
     state.qcSubmitting = false;
     renderQuickCaptureModal(state.snapshot);
@@ -9740,9 +9788,11 @@
     if (!state.qcOpen) return;
 
     const isSendTo = state.qcSendToPaths.length > 0;
+    const isStagedShare = !isSendTo && state.qcStagedFiles.length > 0;
+    const isShareReceipt = Boolean(state.qcReceipt?.isShare);
     const modalTitle = $("qc-modal-title");
     if (modalTitle) {
-      modalTitle.textContent = isSendTo ? "Send to Escurel" : "Quick Capture";
+      modalTitle.textContent = isSendTo || isStagedShare || isShareReceipt ? "Send to Escurel" : "Quick Capture";
     }
     const footerHint = $("qc-footer-hint");
     if (footerHint) {
@@ -9770,7 +9820,7 @@
       const desc = $("qc-receipt-desc");
       if (badge) {
         badge.textContent = state.qcReceipt.delivered
-          ? isSendTo
+          ? isSendTo || isStagedShare || isShareReceipt
             ? "Sent"
             : "Captured"
           : "Queued offline";
@@ -9782,16 +9832,60 @@
     }
 
     const sendToSection = $("qc-sendto-section");
+    const stagedSection = $("qc-staged-section");
     const modeGroup = $("qc-mode-group");
     const mediaActions = $("qc-media-actions");
     const drop = $("qc-file-drop");
     const bodyField = $("qc-body-field");
 
     sendToSection?.classList.toggle("hidden", !isSendTo);
+    stagedSection?.classList.toggle("hidden", !isStagedShare);
     modeGroup?.classList.toggle("hidden", !isSendTo);
-    mediaActions?.classList.toggle("hidden", isSendTo);
-    drop?.classList.toggle("hidden", isSendTo);
+    mediaActions?.classList.toggle("hidden", isSendTo || isStagedShare);
+    drop?.classList.toggle("hidden", isSendTo || isStagedShare);
     bodyField?.classList.toggle("hidden", isSendTo);
+
+    if (isStagedShare) {
+      const countEl = $("qc-staged-count");
+      if (countEl) {
+        const n = state.qcStagedFiles.length;
+        countEl.textContent = n === 1 ? "1 shared file ready" : `${n} shared files ready`;
+      }
+      const listEl = $("qc-staged-list");
+      if (listEl) {
+        listEl.replaceChildren();
+        for (const item of state.qcStagedFiles) {
+          const li = document.createElement("li");
+          li.className = "qc-sendto-item";
+          const main = document.createElement("div");
+          main.className = "qc-sendto-item-main";
+          const nameEl = document.createElement("div");
+          nameEl.className = "qc-sendto-item-name";
+          nameEl.textContent = item.filename || "shared-file";
+          main.appendChild(nameEl);
+          const metaParts = [];
+          if (item.mime) metaParts.push(item.mime);
+          if (typeof item.sizeBytes === "number" && item.sizeBytes >= 0) {
+            metaParts.push(formatFileSizeShort(item.sizeBytes));
+          }
+          const metaEl = document.createElement("div");
+          metaEl.className = "qc-sendto-item-meta";
+          metaEl.textContent = metaParts.join(" · ");
+          main.appendChild(metaEl);
+          const badgeEl = document.createElement("span");
+          badgeEl.className = "qc-sendto-badge";
+          badgeEl.textContent = stagedBadgeLabel(item);
+          li.appendChild(main);
+          li.appendChild(badgeEl);
+          listEl.appendChild(li);
+        }
+      }
+      if (submitBtn) {
+        setButtonLoading(submitBtn, state.qcSubmitting, "Sending…", "Send to Inbox");
+        submitBtn.disabled = state.qcSubmitting;
+      }
+      return;
+    }
 
     if (isSendTo) {
       const countEl = $("qc-sendto-count");
@@ -9878,8 +9972,9 @@
     const labelSkill = ($("qc-skill")?.value || "").trim();
     const errEl = $("qc-error");
     const isSendTo = state.qcSendToPaths.length > 0;
+    const isStagedShare = !isSendTo && state.qcStagedFiles.length > 0;
 
-    if (!isSendTo && !state.qcFile && !body) {
+    if (!isSendTo && !isStagedShare && !state.qcFile && !body) {
       if (errEl) {
         errEl.textContent = "Add a note, URL, or file to capture.";
         errEl.classList.remove("hidden");
@@ -9933,45 +10028,94 @@
         if (selectedTargetId && selectedTargetId !== getActiveTargetId(state.snapshot)) {
           await tauriInvoke("set_active_target_cmd", { targetId: selectedTargetId });
         }
-        if (state.qcFile) {
-          const buf = await state.qcFile.arrayBuffer();
-          const bytesB64 = arrayBufferToBase64(buf);
-          await tauriInvoke("outbox_enqueue_file_cmd", {
-            workspace,
-            filename: state.qcFile.name || "capture.bin",
-            mime: state.qcFile.type || "application/octet-stream",
-            bytesB64,
-            title: title || null,
-            labelSkill: labelSkill || null,
-          });
+        if (isStagedShare) {
+          const filesToSend = state.qcStagedFiles.slice();
+          let enqueuedCount = 0;
+          for (const item of filesToSend) {
+            await tauriInvoke("outbox_enqueue_staged_file_cmd", {
+              workspace,
+              stagingName: item.stagingName,
+              filename: item.filename || "shared-file.bin",
+              mime: item.mime || "application/octet-stream",
+              title: title || item.title || item.filename || null,
+              labelSkill: labelSkill || null,
+            });
+            enqueuedCount += 1;
+          }
+          if (body) {
+            const isUrl = /^https?:\/\/\S+$/i.test(body);
+            await tauriInvoke("outbox_enqueue_text_cmd", {
+              workspace,
+              title: title || null,
+              body,
+              mime: isUrl ? "text/uri-list" : "text/markdown",
+              labelSkill: labelSkill || null,
+            });
+            enqueuedCount += 1;
+          }
+          state.qcStagedFiles = [];
+          const report = await flushOutboxAndRefresh();
+          const remaining = Number(report?.remaining || 0);
+          const delivered = remaining === 0;
+          const itemLabel = enqueuedCount === 1 ? "1 item" : `${enqueuedCount} items`;
+          state.qcReceipt = delivered
+            ? {
+                delivered: true,
+                isShare: true,
+                workspace,
+                targetId: selectedTargetId || "",
+                title: `Sent ${itemLabel} to Inbox`,
+                desc: `Delivered to ${workspace}.`,
+              }
+            : {
+                delivered: false,
+                isShare: true,
+                workspace,
+                targetId: selectedTargetId || "",
+                title: `Queued offline (${remaining} pending)`,
+                desc: `Saved safely in your local outbox for ${workspace}. Will send automatically when reachable.`,
+              };
         } else {
-          const isUrl = /^https?:\/\/\S+$/i.test(body);
-          await tauriInvoke("outbox_enqueue_text_cmd", {
-            workspace,
-            title: title || null,
-            body,
-            mime: isUrl ? "text/uri-list" : "text/markdown",
-            labelSkill: labelSkill || null,
-          });
-        }
+          if (state.qcFile) {
+            const buf = await state.qcFile.arrayBuffer();
+            const bytesB64 = arrayBufferToBase64(buf);
+            await tauriInvoke("outbox_enqueue_file_cmd", {
+              workspace,
+              filename: state.qcFile.name || "capture.bin",
+              mime: state.qcFile.type || "application/octet-stream",
+              bytesB64,
+              title: title || null,
+              labelSkill: labelSkill || null,
+            });
+          } else {
+            const isUrl = /^https?:\/\/\S+$/i.test(body);
+            await tauriInvoke("outbox_enqueue_text_cmd", {
+              workspace,
+              title: title || null,
+              body,
+              mime: isUrl ? "text/uri-list" : "text/markdown",
+              labelSkill: labelSkill || null,
+            });
+          }
 
-        const report = await flushOutboxAndRefresh();
-        const delivered = Number(report?.delivered || 0) > 0 && Number(report?.remaining || 0) === 0;
-        state.qcReceipt = delivered
-          ? {
-              delivered: true,
-              workspace,
-              targetId: selectedTargetId || "",
-              title: "Captured — Open in Inbox",
-              desc: `Delivered to ${workspace}.`,
-            }
-          : {
-              delivered: false,
-              workspace,
-              targetId: selectedTargetId || "",
-              title: "Queued offline — will send when reachable",
-              desc: `Saved safely in your local outbox for ${workspace} (${Number(report?.remaining || 1)} pending).`,
-            };
+          const report = await flushOutboxAndRefresh();
+          const delivered = Number(report?.delivered || 0) > 0 && Number(report?.remaining || 0) === 0;
+          state.qcReceipt = delivered
+            ? {
+                delivered: true,
+                workspace,
+                targetId: selectedTargetId || "",
+                title: "Captured — Open in Inbox",
+                desc: `Delivered to ${workspace}.`,
+              }
+            : {
+                delivered: false,
+                workspace,
+                targetId: selectedTargetId || "",
+                title: "Queued offline — will send when reachable",
+                desc: `Saved safely in your local outbox for ${workspace} (${Number(report?.remaining || 1)} pending).`,
+              };
+        }
       }
     } catch (err) {
       if (errEl) {
@@ -10295,6 +10439,9 @@
     }
     if (typeof payload.workspace === "string") prefill.workspace = payload.workspace;
     if (typeof payload.skill === "string") prefill.skill = payload.skill;
+    if (Array.isArray(payload.stagedFiles) && payload.stagedFiles.length > 0) {
+      prefill.stagedFiles = payload.stagedFiles;
+    }
     openQuickCaptureModal(prefill);
   }
 
@@ -10328,6 +10475,11 @@
       state.qcSendToPaths = [];
       state.qcSendToItems = [];
       state.qcSendToMode = "extract_index";
+      renderQuickCaptureModal(state.snapshot);
+    });
+    $("qc-staged-clear-btn")?.addEventListener("click", () => {
+      discardStagedFiles(state.qcStagedFiles);
+      state.qcStagedFiles = [];
       renderQuickCaptureModal(state.snapshot);
     });
     for (const btn of document.querySelectorAll("#qc-mode-segmented .seg-btn")) {
@@ -10434,6 +10586,16 @@
     window.__ESCUREL_HANDLE_SHARE__ = handleIncomingShare;
     window.__ESCUREL_SHARE_ERROR__ = handleShareError;
     window.addEventListener("escurel://share-error", (ev) => handleShareError(ev?.detail));
+    window.addEventListener("online", () => {
+      if (state.outboxItems.length > 0 && hasIpc()) {
+        void flushOutboxAndRefresh();
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.outboxItems.length > 0 && hasIpc()) {
+        void flushOutboxAndRefresh();
+      }
+    });
   }
 
   async function detectPlatformInfo() {

@@ -394,6 +394,28 @@ where
     Ok(result)
 }
 
+pub fn discard_staged_share_file(data_dir: &Path, staging_name: &str) -> Result<(), String> {
+    let safe_name = validate_staged_share_filename(staging_name)?;
+    let staging_dir = data_dir.join(SHARE_STAGING_DIR_NAME);
+    let Ok(staging_dir_canon) = std::fs::canonicalize(&staging_dir) else {
+        return Ok(());
+    };
+    let candidate = staging_dir.join(safe_name);
+    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("staged share entry is not a regular file".to_owned());
+    }
+    let candidate_canon = std::fs::canonicalize(&candidate)
+        .map_err(|_| "staged share file unavailable".to_owned())?;
+    if candidate_canon.parent() != Some(staging_dir_canon.as_path()) {
+        return Err("staged share file escaped staging directory".to_owned());
+    }
+    let _ = std::fs::remove_file(&candidate_canon);
+    Ok(())
+}
+
 /// Consume a staged share file created strictly inside `<data_dir>/share-staging/`.
 /// Enforces flat filename validation, symlink rejection, and a strict byte cap, and
 /// removes the staged file once read.
@@ -968,6 +990,20 @@ async fn outbox_enqueue_staged_file_cmd(
         "event_id": item_id,
         "queued_count": summaries.len(),
     }))
+}
+
+#[tauri::command]
+async fn outbox_discard_staged_file_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    staging_name: String,
+) -> Result<(), String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        discard_staged_share_file(&data_dir, &staging_name)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3022,6 +3058,7 @@ pub fn run() {
             outbox_enqueue_text_cmd,
             outbox_enqueue_file_cmd,
             outbox_enqueue_staged_file_cmd,
+            outbox_discard_staged_file_cmd,
             outbox_list_cmd,
             outbox_flush_cmd,
             mobile_status_cmd,
@@ -3077,6 +3114,7 @@ pub fn run() {
             outbox_enqueue_text_cmd,
             outbox_enqueue_file_cmd,
             outbox_enqueue_staged_file_cmd,
+            outbox_discard_staged_file_cmd,
             outbox_list_cmd,
             outbox_flush_cmd,
             pair_from_uri_cmd,
@@ -3119,8 +3157,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        SHARE_STAGING_DIR_NAME, consume_staged_share_file, sanitize_notification_text,
-        validate_staged_share_filename, with_staged_share_file,
+        SHARE_STAGING_DIR_NAME, consume_staged_share_file, discard_staged_share_file,
+        sanitize_notification_text, validate_staged_share_filename, with_staged_share_file,
     };
 
     #[test]
@@ -3194,5 +3232,31 @@ mod tests {
             !file.exists(),
             "staged file must be deleted after enqueue succeeds"
         );
+    }
+
+    #[test]
+    fn discard_staged_share_file_deletes_safely_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(SHARE_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff.bin";
+        let file = dir.join(name);
+        std::fs::write(&file, b"temp").unwrap();
+
+        discard_staged_share_file(tmp.path(), name).unwrap();
+        assert!(!file.exists());
+        // Discarding a missing file is idempotent.
+        discard_staged_share_file(tmp.path(), name).unwrap();
+        assert!(discard_staged_share_file(tmp.path(), "../escape.bin").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("keep.bin");
+            std::fs::write(&outside, b"safe").unwrap();
+            let link = dir.join("sym.bin");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(discard_staged_share_file(tmp.path(), "sym.bin").is_err());
+            assert!(outside.exists());
+        }
     }
 }

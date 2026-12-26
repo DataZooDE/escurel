@@ -9,12 +9,15 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.webkit.WebView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Intercepts Android OS Share Sheet (`SEND`, `SEND_MULTIPLE`, `VIEW` content/file)
@@ -25,6 +28,11 @@ import java.util.concurrent.Executors
  * - Never logs URIs, pairing tokens, subjects, or shared text payloads.
  * - Sanitizes filenames (strips path separators and control characters).
  * - Always closes content streams via `.use {}` and deletes oversized partial files.
+ *
+ * Android 14+ / Gmail / Google Drive compatibility:
+ * - Falls back to `intent.clipData` when `EXTRA_STREAM` is absent (deduplicating URIs).
+ * - Batches attachments + `EXTRA_SUBJECT` + `EXTRA_TEXT` from a single intent into ONE
+ *   Share Receipt modal so users never get duplicate/split receipts.
  */
 object ShareIntentHandler {
   private const val MAX_SHARE_BYTES: Long = 50L * 1024L * 1024L
@@ -32,7 +40,7 @@ object ShareIntentHandler {
   private const val STAGING_DIR_NAME: String = "share-staging"
   private const val MAX_FILENAME_LEN: Int = 128
   private const val MAX_TEXT_CHARS: Int = 256 * 1024
-  private const val MAX_RETRY_ATTEMPTS: Int = 40
+  private const val MAX_RETRY_ATTEMPTS: Int = 80
   private const val RETRY_DELAY_MS: Long = 250L
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -41,17 +49,25 @@ object ShareIntentHandler {
   private var webViewRef: WebView? = null
   private var bridgeCheckScheduled: Boolean = false
 
+  private data class StagedFileMeta(
+    val stagingName: String,
+    val filename: String,
+    val mime: String,
+    val sizeBytes: Long,
+    val title: String?,
+  )
+
   private sealed class PendingDispatch {
     data class PairUri(val uri: String) : PendingDispatch()
     data class Share(val payload: JSONObject) : PendingDispatch()
-    data class StagedFile(
-      val stagingName: String,
-      val filename: String,
-      val mime: String,
-      val title: String?,
-    ) : PendingDispatch()
     data class ShareError(val message: String) : PendingDispatch()
   }
+
+  private data class OpenStreamEntry(
+    val stream: InputStream,
+    val filename: String,
+    val mime: String,
+  )
 
   fun attachWebView(webView: WebView) {
     mainHandler.post {
@@ -78,106 +94,218 @@ object ShareIntentHandler {
         if (data.scheme.equals("content", ignoreCase = true) ||
           data.scheme.equals("file", ignoreCase = true)
         ) {
-          stageUriAsync(appContext, data, intent.type, null)
+          stageBatchAsync(appContext, listOf(data), intent.type, null, null)
         }
       }
 
       Intent.ACTION_SEND -> {
         val title = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.take(240)
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
-        val streamUri = getParcelableUri(intent, Intent.EXTRA_STREAM)
-        if (streamUri != null) {
-          stageUriAsync(appContext, streamUri, intent.type, title)
+        var text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
+        val uris = collectSharedUris(intent, multiple = false)
+        if (uris.isEmpty() && text.isNullOrBlank()) {
+          text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
         }
-        if (!text.isNullOrBlank()) {
-          val payload = JSONObject().apply {
-            if (!title.isNullOrBlank()) put("title", title)
-            put("text", text)
-          }
-          enqueueDispatch(PendingDispatch.Share(payload))
+        if (uris.isNotEmpty()) {
+          stageBatchAsync(appContext, uris, intent.type, title, text)
+        } else if (!text.isNullOrBlank()) {
+          enqueueTextShare(title, text)
         }
       }
 
       Intent.ACTION_SEND_MULTIPLE -> {
         val title = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.take(240)
-        val uris = getParcelableUriList(intent, Intent.EXTRA_STREAM)
-        for (uri in uris) {
-          stageUriAsync(appContext, uri, intent.type, title)
+        var text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
+        val uris = collectSharedUris(intent, multiple = true)
+        if (uris.isEmpty() && text.isNullOrBlank()) {
+          text = extractClipDataText(appContext, intent)?.take(MAX_TEXT_CHARS)
         }
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(MAX_TEXT_CHARS)
-        if (!text.isNullOrBlank()) {
-          val payload = JSONObject().apply {
-            if (!title.isNullOrBlank()) put("title", title)
-            put("text", text)
-          }
-          enqueueDispatch(PendingDispatch.Share(payload))
+        if (uris.isNotEmpty()) {
+          stageBatchAsync(appContext, uris, intent.type, title, text)
+        } else if (!text.isNullOrBlank()) {
+          enqueueTextShare(title, text)
         }
       }
     }
   }
 
-  private fun stageUriAsync(
+  /**
+   * Collect distinct shared URIs from `EXTRA_STREAM`, falling back to `intent.clipData`
+   * when `EXTRA_STREAM` is omitted (common on Android 14+ / Gmail / Google Drive).
+   */
+  internal fun collectSharedUris(intent: Intent, multiple: Boolean): List<Uri> {
+    val ordered = LinkedHashMap<String, Uri>()
+    if (multiple) {
+      for (uri in getParcelableUriList(intent, Intent.EXTRA_STREAM)) {
+        ordered.putIfAbsent(uri.toString(), uri)
+      }
+    } else {
+      getParcelableUri(intent, Intent.EXTRA_STREAM)?.let { uri ->
+        ordered.putIfAbsent(uri.toString(), uri)
+      }
+    }
+    if (ordered.isEmpty()) {
+      val clip = intent.clipData
+      if (clip != null) {
+        for (i in 0 until clip.itemCount) {
+          val uri = clip.getItemAt(i)?.uri ?: continue
+          ordered.putIfAbsent(uri.toString(), uri)
+        }
+      }
+    }
+    return ordered.values.toList()
+  }
+
+  private fun extractClipDataText(context: Context, intent: Intent): String? {
+    val clip = intent.clipData ?: return null
+    val parts = mutableListOf<String>()
+    for (i in 0 until clip.itemCount) {
+      val item = clip.getItemAt(i) ?: continue
+      val raw = item.text?.toString()
+        ?: if (item.uri == null) {
+          try {
+            item.coerceToText(context)?.toString()
+          } catch (_: Exception) {
+            null
+          }
+        } else {
+          null
+        }
+      if (!raw.isNullOrBlank()) parts.add(raw)
+    }
+    return parts.joinToString("\n").ifBlank { null }
+  }
+
+  private fun enqueueTextShare(title: String?, text: String) {
+    val payload = JSONObject().apply {
+      if (!title.isNullOrBlank()) put("title", title)
+      put("text", text)
+    }
+    enqueueDispatch(PendingDispatch.Share(payload))
+  }
+
+  private fun stageBatchAsync(
     context: Context,
-    uri: Uri,
+    uris: List<Uri>,
     intentMime: String?,
     title: String?,
+    text: String?,
   ) {
     val resolver = context.contentResolver
-    // Open stream immediately on arrival before temporary URI read grants expire.
-    val openedStream: InputStream = try {
-      resolver.openInputStream(uri) ?: run {
-        emitShareError("Could not open shared file.")
-        return
-      }
-    } catch (_: Exception) {
-      emitShareError("Could not open shared file.")
-      return
-    }
-    val (safeFilename, mime) = try {
-      val rawName = queryDisplayName(resolver, uri) ?: uri.lastPathSegment
-      val resolvedMime = (try {
-        resolver.getType(uri)
+    val entries = mutableListOf<OpenStreamEntry>()
+    val openErrors = mutableListOf<String>()
+
+    // Open all streams immediately on arrival before temporary URI read grants expire.
+    for (uri in uris) {
+      val openedStream: InputStream = try {
+        resolver.openInputStream(uri) ?: run {
+          openErrors.add("Could not open shared file.")
+          continue
+        }
       } catch (_: Exception) {
-        null
-      } ?: intentMime ?: "application/octet-stream")
-        .trim()
-        .ifEmpty { "application/octet-stream" }
-      Pair(sanitizeFilename(rawName), resolvedMime)
-    } catch (_: Exception) {
-      openedStream.closeQuietly()
-      emitShareError("Could not read shared file metadata.")
+        openErrors.add("Could not open shared file.")
+        continue
+      }
+      val meta = try {
+        val rawName = queryDisplayName(resolver, uri) ?: uri.lastPathSegment
+        val resolvedMime = (try {
+          resolver.getType(uri)
+        } catch (_: Exception) {
+          null
+        } ?: intentMime ?: "application/octet-stream")
+          .trim()
+          .ifEmpty { "application/octet-stream" }
+        Pair(sanitizeFilename(rawName), resolvedMime)
+      } catch (_: Exception) {
+        openedStream.closeQuietly()
+        openErrors.add("Could not read shared file metadata.")
+        continue
+      }
+      entries.add(OpenStreamEntry(openedStream, meta.first, meta.second))
+    }
+
+    if (entries.isEmpty()) {
+      for (msg in openErrors.distinct()) {
+        emitShareError(msg)
+      }
+      if (!text.isNullOrBlank()) {
+        enqueueTextShare(title, text)
+      }
       return
     }
 
-    try {
-      copyExecutor.execute {
-        val result = stageStreamBounded(context.filesDir, openedStream)
-        val stagingName = result.first
-        val errMessage = result.second
-        if (stagingName != null) {
-          enqueueDispatch(
-            PendingDispatch.StagedFile(
-              stagingName = stagingName,
-              filename = safeFilename,
-              mime = mime,
-              title = title,
-            ),
-          )
-        } else {
-          emitShareError(errMessage ?: "Could not save shared file.")
-        }
+    val remaining = AtomicInteger(entries.size)
+    val stagedFiles = Collections.synchronizedList(mutableListOf<StagedFileMeta>())
+    val stageErrors = Collections.synchronizedList(openErrors.toMutableList())
+
+    fun finishOne() {
+      if (remaining.decrementAndGet() != 0) return
+      val filesSnapshot = synchronized(stagedFiles) { stagedFiles.toList() }
+      val errorsSnapshot = synchronized(stageErrors) { stageErrors.distinct() }
+      for (err in errorsSnapshot) {
+        emitShareError(err)
       }
-    } catch (_: Exception) {
-      openedStream.closeQuietly()
-      emitShareError("Could not process shared file.")
+      if (filesSnapshot.isNotEmpty() || !text.isNullOrBlank()) {
+        val payload = JSONObject().apply {
+          if (!title.isNullOrBlank()) put("title", title)
+          if (!text.isNullOrBlank()) put("text", text)
+          if (filesSnapshot.isNotEmpty()) {
+            val arr = JSONArray()
+            for (f in filesSnapshot) {
+              arr.put(
+                JSONObject().apply {
+                  put("stagingName", f.stagingName)
+                  put("filename", f.filename)
+                  put("mime", f.mime)
+                  put("sizeBytes", f.sizeBytes)
+                  if (!f.title.isNullOrBlank()) put("title", f.title)
+                },
+              )
+            }
+            put("stagedFiles", arr)
+          }
+        }
+        enqueueDispatch(PendingDispatch.Share(payload))
+      }
+    }
+
+    for (entry in entries) {
+      try {
+        copyExecutor.execute {
+          val result = stageStreamBounded(context.filesDir, entry.stream)
+          if (result.stagingName != null) {
+            stagedFiles.add(
+              StagedFileMeta(
+                stagingName = result.stagingName,
+                filename = entry.filename,
+                mime = entry.mime,
+                sizeBytes = result.bytesWritten,
+                title = title,
+              ),
+            )
+          } else {
+            stageErrors.add(result.errorMessage ?: "Could not save shared file.")
+          }
+          finishOne()
+        }
+      } catch (_: Exception) {
+        entry.stream.closeQuietly()
+        stageErrors.add("Could not process shared file.")
+        finishOne()
+      }
     }
   }
 
-  private fun stageStreamBounded(filesDir: File, stream: InputStream): Pair<String?, String?> {
+  private data class StageResult(
+    val stagingName: String?,
+    val bytesWritten: Long,
+    val errorMessage: String?,
+  )
+
+  private fun stageStreamBounded(filesDir: File, stream: InputStream): StageResult {
     val stagingDir = File(filesDir, STAGING_DIR_NAME)
     if (!stagingDir.exists() && !stagingDir.mkdirs()) {
       stream.closeQuietly()
-      return Pair(null, "Could not prepare storage for shared file.")
+      return StageResult(null, 0L, "Could not prepare storage for shared file.")
     }
     val stagingName = "${UUID.randomUUID()}.bin"
     val targetFile = File(stagingDir, stagingName)
@@ -199,13 +327,13 @@ object ShareIntentHandler {
           output.fd.sync()
         }
       }
-      Pair(stagingName, null)
+      StageResult(stagingName, totalBytes, null)
     } catch (_: SizeLimitExceededException) {
       targetFile.delete()
-      Pair(null, "Shared file exceeds the 50 MiB limit.")
+      StageResult(null, 0L, "Shared file exceeds the 50 MiB limit.")
     } catch (_: Exception) {
       targetFile.delete()
-      Pair(null, "Could not read shared file.")
+      StageResult(null, 0L, "Could not read shared file.")
     }
   }
 
@@ -257,7 +385,7 @@ object ShareIntentHandler {
 
   private fun flushPending(attempt: Int) {
     val webView = webViewRef ?: return
-    val readyCheckJs = "(function(){return !!(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.event&&typeof window.__ESCUREL_HANDLE_SHARE__==='function');})()"
+    val readyCheckJs = "(function(){return !!(document.readyState!=='loading'&&window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.event&&typeof window.__ESCUREL_HANDLE_SHARE__==='function');})()"
     webView.evaluateJavascript(readyCheckJs) { result ->
       if (result == "true") {
         bridgeCheckScheduled = false
@@ -287,17 +415,6 @@ object ShareIntentHandler {
       is PendingDispatch.Share -> {
         val encoded = item.payload.toString()
         "(function(){try{if(typeof window.__ESCUREL_HANDLE_SHARE__==='function'){window.__ESCUREL_HANDLE_SHARE__($encoded);}}catch(_){}})();"
-      }
-
-      is PendingDispatch.StagedFile -> {
-        val args = JSONObject().apply {
-          put("stagingName", item.stagingName)
-          put("filename", item.filename)
-          put("mime", item.mime)
-          if (!item.title.isNullOrBlank()) put("title", item.title)
-        }.toString()
-        val fallbackMsg = JSONObject.quote("Could not save shared file to outbox.")
-        "(function(){try{var reportErr=function(m){try{if(typeof window.__ESCUREL_SHARE_ERROR__==='function'){window.__ESCUREL_SHARE_ERROR__(m);}window.dispatchEvent(new CustomEvent('escurel://share-error',{detail:{message:m}}));}catch(_){}};var c=window.__TAURI__&&window.__TAURI__.core;if(!c){reportErr($fallbackMsg);return;}c.invoke('outbox_enqueue_staged_file_cmd',$args).then(function(){return c.invoke('outbox_flush_cmd');}).catch(function(e){var msg=(e&&typeof e==='object'&&e.message)?String(e.message):$fallbackMsg;reportErr(msg);});}catch(_){}})();"
       }
 
       is PendingDispatch.ShareError -> {
