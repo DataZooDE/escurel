@@ -1699,6 +1699,12 @@ export class EscurelInboxPanel extends LitElement {
     this.errorMessage = message;
   }
 
+  /** Surface a non-intrusive status confirmation inside the panel banner. */
+  showNotice(message: string, openPageId?: string): void {
+    this.statusMessage = message;
+    this.statusOpenPageId = openPageId;
+  }
+
   /** User-facing inbox items (hides workbench-launched `triage_for_event_id` helpers). */
   private get visibleInboxEvents(): EscurelEvent[] {
     return this.inbox.events.filter((ev) => !extractTriageParentId(ev));

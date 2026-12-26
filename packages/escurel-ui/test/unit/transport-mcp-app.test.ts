@@ -120,4 +120,103 @@ describe('McpAppTransport (SEP-1865)', () => {
     expect(onInput).not.toHaveBeenCalled();
     transport.dispose();
   });
+
+  it('calls ingest_upload via tools/call and unwraps structured result', async () => {
+    const { selfWindow, sent } = createMockParentWindow();
+    const transport = new McpAppTransport({ targetWindow: selfWindow });
+
+    const uploadPromise = transport.ingestUpload({
+      content: '# Meeting notes\nAction items',
+      filename: 'notes.md',
+      content_type: 'text/markdown',
+      title: 'Weekly sync',
+      park_in_inbox: true,
+    });
+
+    const req = sent[0] as { jsonrpc: string; id: number; method: string; params: unknown };
+    expect(req.method).toBe('tools/call');
+    expect(req.params).toEqual({
+      name: 'ingest_upload',
+      arguments: {
+        content: '# Meeting notes\nAction items',
+        filename: 'notes.md',
+        content_type: 'text/markdown',
+        title: 'Weekly sync',
+        park_in_inbox: true,
+      },
+    });
+
+    selfWindow.dispatchMessage({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        structuredContent: {
+          ok: true,
+          status: 'inbox',
+          event_id: 'evt-up-1',
+          blob_id: 'blob-1',
+          content_type: 'text/markdown',
+          title: 'Weekly sync',
+        },
+      },
+    });
+
+    expect(await uploadPromise).toEqual({
+      ok: true,
+      status: 'inbox',
+      event_id: 'evt-up-1',
+      blob_id: 'blob-1',
+      content_type: 'text/markdown',
+      title: 'Weekly sync',
+    });
+    transport.dispose();
+  });
+
+  it('forwards extended ListInboxRequest filters and returns unified summary/drafts fields', async () => {
+    const { selfWindow, sent } = createMockParentWindow();
+    const transport = new McpAppTransport({ targetWindow: selfWindow });
+
+    const inboxPromise = transport.listInbox({
+      since: '2026-12-26T00:00:00Z',
+      label_skill: 'vendor',
+      source: 'upload',
+      oldest_first: true,
+      include_drafts: true,
+      include_summary: true,
+    });
+
+    const req = sent[0] as { jsonrpc: string; id: number; method: string; params: unknown };
+    expect(req.method).toBe('tools/call');
+    expect(req.params).toEqual({
+      name: 'list_inbox',
+      arguments: {
+        since: '2026-12-26T00:00:00Z',
+        label_skill: 'vendor',
+        source: 'upload',
+        oldest_first: true,
+        include_drafts: true,
+        include_summary: true,
+      },
+    });
+
+    const payload = {
+      events: [],
+      drafts: [],
+      checked_at: '2026-12-26T12:00:00Z',
+      summary: {
+        inbox_count: 0,
+        draft_count: 0,
+        total_pending: 0,
+        checked_at: '2026-12-26T12:00:00Z',
+      },
+    };
+    selfWindow.dispatchMessage({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { structuredContent: payload },
+    });
+
+    expect(await inboxPromise).toEqual(payload);
+    transport.dispose();
+  });
 });
