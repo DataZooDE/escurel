@@ -7,6 +7,8 @@ pub mod profiles;
 pub mod ws_push;
 
 #[cfg(not(mobile))]
+pub mod send_to;
+#[cfg(not(mobile))]
 mod tray;
 
 use std::io::Read as _;
@@ -2467,6 +2469,364 @@ async fn recover_sync_migration_cmd(
 }
 
 #[cfg(not(mobile))]
+#[derive(Default)]
+struct PendingSendToPaths(std::sync::Mutex<Vec<String>>);
+
+#[cfg(not(mobile))]
+impl PendingSendToPaths {
+    fn push_all(&self, paths: Vec<PathBuf>) -> Vec<String> {
+        let mut added = Vec::new();
+        let Ok(mut guard) = self.0.lock() else {
+            return added;
+        };
+        for p in paths {
+            let s = p.to_string_lossy().into_owned();
+            if !s.is_empty() && !guard.contains(&s) {
+                guard.push(s.clone());
+                added.push(s);
+            }
+        }
+        added
+    }
+
+    fn take_all(&self) -> Vec<String> {
+        let Ok(mut guard) = self.0.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *guard)
+    }
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+fn take_pending_send_to_cmd(
+    pending: tauri::State<'_, PendingSendToPaths>,
+) -> Result<Vec<String>, String> {
+    Ok(pending.take_all())
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn inspect_local_paths_cmd(
+    paths: Vec<String>,
+) -> Result<Vec<send_to::InspectedPath>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded: Vec<PathBuf> = paths
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv))
+            .collect();
+        Ok::<_, String>(send_to::inspect_paths(&expanded))
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn execute_send_to_cmd(
+    app: AppHandle,
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    target_state: tauri::State<'_, ActiveTargetState>,
+    paths: Vec<String>,
+    workspace: String,
+    mode: String,
+    title: Option<String>,
+    label_skill: Option<String>,
+) -> Result<Value, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    let target_id = target_state
+        .0
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "local".to_owned());
+
+    let (result, maybe_summaries) = tauri::async_runtime::spawn_blocking(move || {
+        let ws = workspace.trim().to_owned();
+        if ws.is_empty() {
+            return Err("choose a target knowledge base".to_owned());
+        }
+        cli_bridge::validate_workspace_name(&ws)?;
+
+        let expanded: Vec<PathBuf> = paths
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv))
+            .collect();
+        if expanded.is_empty() {
+            return Err("no local files or folders provided".to_owned());
+        }
+
+        let clean_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let clean_skill = label_skill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        match mode.trim() {
+            "extract_index" => {
+                let bin = resolve_bin()?;
+                let staging_root = std::env::temp_dir().join("escurel-send-to-staging");
+                let mut guards: Vec<send_to::StagingDirGuard> = Vec::new();
+                let mut ingest_targets: Vec<PathBuf> = Vec::with_capacity(expanded.len());
+
+                for p in &expanded {
+                    if !p.exists() {
+                        return Err(format!("path not found: {}", p.display()));
+                    }
+                    let is_zip = p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                    if is_zip {
+                        let extracted = send_to::extract_zip_to_staging(p, &staging_root)?;
+                        guards.push(send_to::StagingDirGuard::wrap(extracted.clone()));
+                        ingest_targets.push(extracted);
+                    } else {
+                        ingest_targets.push(p.clone());
+                    }
+                }
+
+                let details =
+                    cli_bridge::run_ingest_for_workspace(&bin, Some(&ws), &ingest_targets)
+                        .map_err(|e| e.message)?;
+                drop(guards);
+
+                let count = expanded.len();
+                let noun = if count == 1 { "item" } else { "items" };
+                Ok((
+                    serde_json::json!({
+                        "delivered": true,
+                        "mode": "extract_index",
+                        "workspace": ws,
+                        "count": count,
+                        "queued_remaining": 0,
+                        "summary": format!("Extracted and indexed {count} {noun} into {ws}."),
+                        "details": details,
+                    }),
+                    None,
+                ))
+            }
+            "convert_markdown" => {
+                let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+                let store = OutboxStore::new(data_dir.clone())?;
+                let mut details = Vec::with_capacity(expanded.len());
+                let single = expanded.len() == 1;
+
+                for p in &expanded {
+                    let note = send_to::convert_to_markdown(p)?;
+                    let note_title = if single {
+                        clean_title.clone().unwrap_or_else(|| note.title.clone())
+                    } else {
+                        note.title.clone()
+                    };
+                    let item = store.enqueue_text(TextCapture {
+                        event_id: None,
+                        workspace: Some(ws.clone()),
+                        target_id: Some(target_id.clone()),
+                        title: Some(note_title),
+                        body: note.markdown,
+                        mime: Some("text/markdown".to_owned()),
+                        label_skill: clean_skill.clone(),
+                        conversation: None,
+                    })?;
+                    details.push(serde_json::json!({
+                        "event_id": item.event_id,
+                        "filename": note.filename,
+                        "source_mime": note.source_mime,
+                        "encoding": note.encoding,
+                        "truncated": note.truncated,
+                    }));
+                }
+
+                let token_override = local_token_override_path();
+                let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
+                let report = store.flush(&sender);
+                let summaries: Vec<OutboxSummary> =
+                    store.list()?.iter().map(OutboxSummary::from_item).collect();
+                let delivered = report.sent > 0 && report.failed == 0;
+                let count = details.len();
+                let noun = if count == 1 { "note" } else { "notes" };
+                let summary = if delivered {
+                    format!("Converted and delivered {count} Markdown {noun} to {ws}.")
+                } else {
+                    format!(
+                        "Converted {count} Markdown {noun}; queued for {ws} ({} pending).",
+                        report.remaining
+                    )
+                };
+                Ok((
+                    serde_json::json!({
+                        "delivered": delivered,
+                        "mode": "convert_markdown",
+                        "workspace": ws,
+                        "count": count,
+                        "queued_remaining": report.remaining,
+                        "summary": summary,
+                        "details": {
+                            "items": details,
+                            "errors": report.errors,
+                        },
+                    }),
+                    Some(summaries),
+                ))
+            }
+            "attach_raw" => {
+                let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+                let store = OutboxStore::new(data_dir.clone())?;
+                let mut details = Vec::with_capacity(expanded.len());
+                let single = expanded.len() == 1;
+
+                for p in &expanded {
+                    if p.is_dir() {
+                        return Err(format!(
+                            "cannot attach folder {} directly; choose Extract & Index instead",
+                            p.display()
+                        ));
+                    }
+                    let meta = std::fs::metadata(p)
+                        .map_err(|e| format!("failed to inspect {}: {e}", p.display()))?;
+                    if meta.len() > send_to::MAX_RAW_ATTACH_BYTES {
+                        return Err(format!(
+                            "file {} ({} bytes) exceeds {} byte attachment limit",
+                            p.display(),
+                            meta.len(),
+                            send_to::MAX_RAW_ATTACH_BYTES
+                        ));
+                    }
+                    let file = std::fs::File::open(p)
+                        .map_err(|e| format!("failed to open {}: {e}", p.display()))?;
+                    let mut bytes = Vec::with_capacity(meta.len() as usize);
+                    file.take(send_to::MAX_RAW_ATTACH_BYTES.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+                    if bytes.len() as u64 > send_to::MAX_RAW_ATTACH_BYTES {
+                        return Err(format!(
+                            "file {} exceeds {} byte attachment limit",
+                            p.display(),
+                            send_to::MAX_RAW_ATTACH_BYTES
+                        ));
+                    }
+                    let raw_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin");
+                    let safe_filename = http_client::sanitize_filename(raw_name);
+                    let mime = send_to::mime_for_path(p).to_owned();
+                    let attach_title = if single {
+                        clean_title.clone()
+                    } else {
+                        Some(safe_filename.clone())
+                    };
+                    let item = store.enqueue_blob_bytes(BlobCapture {
+                        event_id: None,
+                        workspace: Some(ws.clone()),
+                        target_id: Some(target_id.clone()),
+                        filename: safe_filename.clone(),
+                        mime: mime.clone(),
+                        bytes,
+                        title: attach_title,
+                        label_skill: clean_skill.clone(),
+                        conversation: None,
+                    })?;
+                    details.push(serde_json::json!({
+                        "event_id": item.event_id,
+                        "filename": safe_filename,
+                        "mime": mime,
+                    }));
+                }
+
+                let token_override = local_token_override_path();
+                let sender = HttpCaptureSender::new(data_dir, token_override, target_id);
+                let report = store.flush(&sender);
+                let summaries: Vec<OutboxSummary> =
+                    store.list()?.iter().map(OutboxSummary::from_item).collect();
+                let delivered = report.sent > 0 && report.failed == 0;
+                let count = details.len();
+                let noun = if count == 1 { "file" } else { "files" };
+                let summary = if delivered {
+                    format!("Attached and delivered {count} original {noun} to {ws}.")
+                } else {
+                    format!(
+                        "Saved {count} original {noun} in outbox for {ws} ({} pending).",
+                        report.remaining
+                    )
+                };
+                Ok((
+                    serde_json::json!({
+                        "delivered": delivered,
+                        "mode": "attach_raw",
+                        "workspace": ws,
+                        "count": count,
+                        "queued_remaining": report.remaining,
+                        "summary": summary,
+                        "details": {
+                            "items": details,
+                            "errors": report.errors,
+                        },
+                    }),
+                    Some(summaries),
+                ))
+            }
+            other => Err(format!("unsupported send-to mode: {other}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))??;
+
+    if let Some(summaries) = maybe_summaries {
+        emit_outbox_changed(&app, &summaries);
+    }
+    Ok(result)
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+fn os_sendto_status_cmd() -> send_to::OsSendToStatus {
+    send_to::os_sendto_status()
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+async fn set_os_sendto_cmd(
+    data_dir_cache: tauri::State<'_, LocalDataDirCache>,
+    enabled: bool,
+) -> Result<send_to::OsSendToStatus, String> {
+    let cached_dir = data_dir_cache.0.lock().ok().and_then(|g| g.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+        let marker = send_to::os_sendto_disabled_marker(&data_dir);
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot determine executable path: {e}"))?;
+            send_to::install_os_sendto(&exe)?;
+            if marker.exists() {
+                let _ = std::fs::remove_file(&marker);
+            }
+        } else {
+            let _ = std::fs::create_dir_all(&data_dir);
+            std::fs::write(&marker, b"1")
+                .map_err(|e| format!("failed to write opt-out marker: {e}"))?;
+            send_to::remove_os_sendto()?;
+        }
+        Ok::<_, String>(send_to::os_sendto_status())
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[cfg(not(mobile))]
 #[tauri::command]
 async fn mobile_status_cmd() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2531,10 +2891,18 @@ pub fn run() {
     #[cfg(not(mobile))]
     let builder = builder
         .manage(UserPickedPaths::default())
+        .manage(PendingSendToPaths::default())
         .manage(SyncLoginManager::default())
         .manage(SyncMigrationManager::default())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             tray::show_main_window(app);
+            let paths = send_to::extract_launch_file_paths(&args, Some(Path::new(&cwd)));
+            if !paths.is_empty() {
+                let added = app.state::<PendingSendToPaths>().push_all(paths);
+                if !added.is_empty() {
+                    let _ = app.emit("escurel://send-to-files", added);
+                }
+            }
         }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -2546,6 +2914,32 @@ pub fn run() {
                 let _ = window.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
             }
             tray::setup_tray(app.handle())?;
+
+            let launch_args: Vec<String> = std::env::args().collect();
+            let launch_cwd = std::env::current_dir().ok();
+            let launch_paths =
+                send_to::extract_launch_file_paths(&launch_args, launch_cwd.as_deref());
+            if !launch_paths.is_empty() {
+                let _ = app.state::<PendingSendToPaths>().push_all(launch_paths);
+                tray::show_main_window(app.handle());
+            }
+
+            // Best-effort background OS "Send to Escurel" registration (respects opt-out marker).
+            let cached_dir_for_sendto = app
+                .state::<LocalDataDirCache>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            std::thread::spawn(move || {
+                if let Ok(data_dir) = resolve_data_dir_from_cache(cached_dir_for_sendto)
+                    && send_to::should_auto_install_os_sendto(&data_dir)
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    let _ = send_to::install_os_sendto(&exe);
+                }
+            });
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
@@ -2634,6 +3028,11 @@ pub fn run() {
             mobile_pair_cmd,
             mobile_unpair_cmd,
             pair_from_uri_cmd,
+            take_pending_send_to_cmd,
+            inspect_local_paths_cmd,
+            execute_send_to_cmd,
+            os_sendto_status_cmd,
+            set_os_sendto_cmd,
         ]);
 
     #[cfg(mobile)]
@@ -2691,13 +3090,26 @@ pub fn run() {
         })
         .run(|app_handle, event| {
             #[cfg(all(not(mobile), target_os = "macos"))]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } = event
-                && !has_visible_windows
-            {
-                tray::show_main_window(app_handle);
+            match event {
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } if !has_visible_windows => {
+                    tray::show_main_window(app_handle);
+                }
+                tauri::RunEvent::Opened { urls } => {
+                    let url_strings: Vec<String> =
+                        urls.into_iter().map(|u| u.to_string()).collect();
+                    let paths = send_to::extract_file_paths_from_urls(&url_strings);
+                    if !paths.is_empty() {
+                        tray::show_main_window(app_handle);
+                        let added = app_handle.state::<PendingSendToPaths>().push_all(paths);
+                        if !added.is_empty() {
+                            let _ = app_handle.emit("escurel://send-to-files", added);
+                        }
+                    }
+                }
+                _ => {}
             }
             #[cfg(any(mobile, not(target_os = "macos")))]
             let _ = (app_handle, event);

@@ -324,7 +324,7 @@
                   <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" />
                 </svg>
                 <span class="nav-label">AI Clients</span>
-                <span id="nav-clients-count" class="nav-pill">0/4</span>
+                <span id="nav-clients-count" class="nav-pill">0/7</span>
               </button>
 
               <button type="button" id="nav-search" class="nav-item" data-view="search" title="Search &amp; Models (Ctrl/Cmd+7)">
@@ -1115,6 +1115,25 @@
                     role="switch"
                     aria-checked="false"
                     aria-label="Launch Escurel at login"
+                  >
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
+
+                <div id="settings-os-sendto-row" class="pref-row hidden">
+                  <div class="pref-row-text">
+                    <div id="os-sendto-label" class="pref-row-title">Send to Escurel</div>
+                    <div id="os-sendto-detail" class="pref-row-desc">
+                      Add Escurel to your system file manager right-click menu.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="os-sendto-switch"
+                    class="switch"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Send to Escurel"
                   >
                     <span class="switch-thumb"></span>
                   </button>
@@ -2156,7 +2175,36 @@
         </div>
 
         <div id="qc-form-body" class="modal-body qc-body">
-          <div class="qc-media-actions">
+          <div id="qc-sendto-section" class="qc-sendto-section hidden">
+            <div class="qc-sendto-header">
+              <span id="qc-sendto-count" class="qc-sendto-count">0 items selected</span>
+              <button id="qc-sendto-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear</button>
+            </div>
+            <ul id="qc-sendto-list" class="qc-sendto-list" aria-label="Selected files"></ul>
+          </div>
+
+          <div id="qc-mode-group" class="field hidden">
+            <label id="qc-mode-label">Import mode</label>
+            <div
+              id="qc-mode-segmented"
+              class="segmented qc-mode-segmented"
+              role="radiogroup"
+              aria-labelledby="qc-mode-label"
+            >
+              <button type="button" class="seg-btn active" data-qc-mode="extract_index" role="radio" aria-checked="true">
+                Extract &amp; Index
+              </button>
+              <button type="button" class="seg-btn" data-qc-mode="convert_markdown" role="radio" aria-checked="false">
+                Convert to Markdown
+              </button>
+              <button type="button" class="seg-btn" data-qc-mode="attach_raw" role="radio" aria-checked="false">
+                Attach Original
+              </button>
+            </div>
+            <p id="qc-mode-hint" class="field-hint"></p>
+          </div>
+
+          <div id="qc-media-actions" class="qc-media-actions">
             <label class="btn btn-sm mobile-touch-btn qc-file-label">
               <span>File</span>
               <input id="qc-file-input" type="file" class="qc-hidden-input" />
@@ -2180,7 +2228,7 @@
             <input id="qc-title" type="text" class="input" placeholder="Short headline" autocomplete="off" />
           </div>
 
-          <div class="field">
+          <div id="qc-body-field" class="field">
             <label for="qc-body">Note or URL</label>
             <textarea
               id="qc-body"

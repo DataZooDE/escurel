@@ -535,6 +535,9 @@ pub struct DetectedSyncFolder {
 pub enum ClientTarget {
     ClaudeDesktop,
     ClaudeCode,
+    AntigravityDesktop,
+    AgyCli,
+    ChatgptDesktop,
     Codex,
     Vscode,
 }
@@ -545,6 +548,9 @@ impl ClientTarget {
         match self {
             Self::ClaudeDesktop => "claude-desktop",
             Self::ClaudeCode => "claude-code",
+            Self::AntigravityDesktop => "antigravity-desktop",
+            Self::AgyCli => "agy-cli",
+            Self::ChatgptDesktop => "chatgpt-desktop",
             Self::Codex => "codex",
             Self::Vscode => "vscode",
         }
@@ -558,6 +564,9 @@ impl FromStr for ClientTarget {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude-desktop" => Ok(Self::ClaudeDesktop),
             "claude-code" => Ok(Self::ClaudeCode),
+            "antigravity-desktop" => Ok(Self::AntigravityDesktop),
+            "agy-cli" => Ok(Self::AgyCli),
+            "chatgpt-desktop" => Ok(Self::ChatgptDesktop),
             "codex" => Ok(Self::Codex),
             "vscode" => Ok(Self::Vscode),
             other => Err(CliError::new(format!("unknown client target: {other}"))),
@@ -1627,6 +1636,19 @@ fn find_binary_on_path(os: TargetOs, env: &dyn EnvLookup, names: &[&str]) -> boo
     false
 }
 
+fn dir_has_entry_prefix(dir: &Path, prefixes: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        prefixes.iter().any(|prefix| name_str.starts_with(prefix))
+    })
+}
+
 fn json_has_escurel_mcp_server(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
@@ -1703,7 +1725,7 @@ fn vscode_settings_path_for(os: TargetOs, env: &dyn EnvLookup, home: &Path) -> P
     }
 }
 
-/// Detect installed and connected status for all 4 supported AI clients without mutating files.
+/// Detect installed and connected status for all 7 supported AI clients without mutating files.
 #[must_use]
 pub fn detect_ai_clients_for(
     os: TargetOs,
@@ -1729,11 +1751,81 @@ pub fn detect_ai_clients_for(
         || find_binary_on_path(os, env, cc_bin_names);
     let cc_connected = cc_cfg.is_file() && json_has_escurel_mcp_server(&cc_cfg);
 
-    // 3. Codex
+    // Shared paths for Antigravity Desktop & AGY CLI
+    let ag_cfg = home.join(".gemini").join("config").join("mcp_config.json");
+    let ag_legacy_dir = home.join(".gemini").join("antigravity");
+    let ag_legacy_cfg = ag_legacy_dir.join("mcp_config.json");
+    let localappdata = non_empty_env(env, "LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    let appdata = non_empty_env(env, "APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let xdg_config = non_empty_env(env, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+
+    // 3. Antigravity Desktop
+    let ag_bin_names: &[&str] = if os == TargetOs::Windows {
+        &["antigravity.exe", "antigravity.cmd", "antigravity"]
+    } else {
+        &["antigravity"]
+    };
+    let ag_app_exists = match os {
+        TargetOs::MacOs => Path::new("/Applications/Antigravity.app").is_dir(),
+        TargetOs::Windows => {
+            localappdata.join("Programs").join("Antigravity").is_dir()
+                || localappdata.join("Programs").join("antigravity").is_dir()
+        }
+        TargetOs::Linux => false,
+    };
+    let ag_installed =
+        ag_app_exists || ag_legacy_dir.is_dir() || find_binary_on_path(os, env, ag_bin_names);
+    let ag_connected =
+        json_has_escurel_mcp_server(&ag_cfg) || json_has_escurel_mcp_server(&ag_legacy_cfg);
+
+    // 4. AGY CLI
+    let agy_bin_names: &[&str] = if os == TargetOs::Windows {
+        &["agy.exe", "agy.cmd", "agy"]
+    } else {
+        &["agy"]
+    };
+    let agy_installed = find_binary_on_path(os, env, agy_bin_names)
+        || home.join(".gemini").join("antigravity-cli").is_dir();
+    let agy_connected = json_has_escurel_mcp_server(&ag_cfg);
+
+    // Shared Codex config path (used by ChatGPT Desktop & Codex)
     let codex_dir = non_empty_env(env, "CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
     let codex_cfg = codex_dir.join("config.toml");
+    let codex_connected = codex_cfg.is_file() && toml_has_escurel_mcp_server(&codex_cfg);
+
+    // 5. ChatGPT Desktop
+    let chatgpt_installed = match os {
+        TargetOs::MacOs => {
+            Path::new("/Applications/ChatGPT.app").is_dir()
+                || home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.openai.chat")
+                    .is_dir()
+        }
+        TargetOs::Windows => {
+            appdata.join("ChatGPT").is_dir()
+                || dir_has_entry_prefix(
+                    &localappdata.join("Packages"),
+                    &["OpenAI.ChatGPT", "OpenAI.Codex"],
+                )
+                || find_binary_on_path(os, env, &["chatgpt.exe", "chatgpt.cmd", "chatgpt"])
+        }
+        TargetOs::Linux => {
+            xdg_config.join("ChatGPT").is_dir() || find_binary_on_path(os, env, &["chatgpt"])
+        }
+    };
+    let chatgpt_connected = codex_connected;
+
+    // 6. Codex
     let codex_bin_names: &[&str] = if os == TargetOs::Windows {
         &["codex.exe", "codex.cmd", "codex"]
     } else {
@@ -1741,9 +1833,8 @@ pub fn detect_ai_clients_for(
     };
     let codex_installed =
         codex_cfg.is_file() || codex_dir.is_dir() || find_binary_on_path(os, env, codex_bin_names);
-    let codex_connected = codex_cfg.is_file() && toml_has_escurel_mcp_server(&codex_cfg);
 
-    // 4. VS Code
+    // 7. VS Code
     let vscode_cfg = vscode_settings_path_for(os, env, home);
     let vscode_app_exists =
         os == TargetOs::MacOs && Path::new("/Applications/Visual Studio Code.app").is_dir();
@@ -1773,6 +1864,27 @@ pub fn detect_ai_clients_for(
             installed: cc_installed,
             connected: cc_connected,
             detail: client_detail(cc_installed, cc_connected),
+        },
+        DetectedClient {
+            id: "antigravity-desktop".to_owned(),
+            name: "Antigravity Desktop".to_owned(),
+            installed: ag_installed,
+            connected: ag_connected,
+            detail: client_detail(ag_installed, ag_connected),
+        },
+        DetectedClient {
+            id: "agy-cli".to_owned(),
+            name: "AGY CLI".to_owned(),
+            installed: agy_installed,
+            connected: agy_connected,
+            detail: client_detail(agy_installed, agy_connected),
+        },
+        DetectedClient {
+            id: "chatgpt-desktop".to_owned(),
+            name: "ChatGPT Desktop".to_owned(),
+            installed: chatgpt_installed,
+            connected: chatgpt_connected,
+            detail: client_detail(chatgpt_installed, chatgpt_connected),
         },
         DetectedClient {
             id: "codex".to_owned(),
@@ -2098,21 +2210,33 @@ pub fn build_workspace_add_args(name: &str, pack: &str, sync_dir: Option<&Path>)
     args
 }
 
-/// Build CLI arguments for `escurel ingest <paths...> --recursive`.
+/// Build CLI arguments for `escurel [--workspace <ws>] ingest <paths...> --recursive`.
 ///
 /// Returns an empty `Vec` when `paths` is empty.
 #[must_use]
-pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
+pub fn build_ingest_args_for_workspace(workspace: Option<&str>, paths: &[PathBuf]) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let mut args = Vec::with_capacity(paths.len() + 2);
+    let mut args = Vec::with_capacity(paths.len() + 4);
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--workspace".to_owned());
+        args.push(ws.to_owned());
+    }
     args.push("ingest".to_owned());
     for p in paths {
         args.push(p.to_string_lossy().into_owned());
     }
     args.push("--recursive".to_owned());
     args
+}
+
+/// Build CLI arguments for `escurel ingest <paths...> --recursive`.
+///
+/// Returns an empty `Vec` when `paths` is empty.
+#[must_use]
+pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
+    build_ingest_args_for_workspace(None, paths)
 }
 
 /// Validated embedding provider presets supported by Escurel Solo Local Mode.
@@ -3505,13 +3629,25 @@ pub fn run_workspace_add(
     run_cli_json_value(bin, &args)
 }
 
-/// Invoke `escurel ingest <paths...> --recursive`.
-pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
-    let args = build_ingest_args(paths);
+/// Invoke `escurel [--workspace <ws>] ingest <paths...> --recursive`.
+pub fn run_ingest_for_workspace(
+    bin: &Path,
+    workspace: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<Value, CliError> {
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_workspace_name(ws).map_err(CliError::new)?;
+    }
+    let args = build_ingest_args_for_workspace(workspace, paths);
     if args.is_empty() {
         return Err(CliError::new("no files or folders provided for ingest"));
     }
     run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel ingest <paths...> --recursive`.
+pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
+    run_ingest_for_workspace(bin, None, paths)
 }
 
 /// Invoke `escurel embedding set --provider <provider> [--model <model>] [--api-key-file <path>]`.
@@ -6544,6 +6680,18 @@ mod tests {
             vec!["connect", "claude-code"]
         );
         assert_eq!(
+            build_connect_args(ClientTarget::AntigravityDesktop),
+            vec!["connect", "antigravity-desktop"]
+        );
+        assert_eq!(
+            build_connect_args(ClientTarget::AgyCli),
+            vec!["connect", "agy-cli"]
+        );
+        assert_eq!(
+            build_connect_args(ClientTarget::ChatgptDesktop),
+            vec!["connect", "chatgpt-desktop"]
+        );
+        assert_eq!(
             build_connect_args(ClientTarget::Codex),
             vec!["connect", "codex"]
         );
@@ -6559,6 +6707,18 @@ mod tests {
         assert_eq!(
             ClientTarget::from_str("claude-code").unwrap(),
             ClientTarget::ClaudeCode
+        );
+        assert_eq!(
+            ClientTarget::from_str("antigravity-desktop").unwrap(),
+            ClientTarget::AntigravityDesktop
+        );
+        assert_eq!(
+            ClientTarget::from_str("agy-cli").unwrap(),
+            ClientTarget::AgyCli
+        );
+        assert_eq!(
+            ClientTarget::from_str("chatgpt-desktop").unwrap(),
+            ClientTarget::ChatgptDesktop
         );
         assert_eq!(
             ClientTarget::from_str("codex").unwrap(),
@@ -6915,7 +7075,23 @@ esac
                 "--recursive",
             ]
         );
+        assert_eq!(
+            build_ingest_args_for_workspace(Some("research"), &paths),
+            vec![
+                "--workspace",
+                "research",
+                "ingest",
+                "/home/alice/docs/report.pdf",
+                "/home/alice/notes",
+                "--recursive",
+            ]
+        );
+        assert_eq!(
+            build_ingest_args_for_workspace(Some("   "), &paths),
+            build_ingest_args(&paths)
+        );
         assert!(build_ingest_args(&[]).is_empty());
+        assert!(build_ingest_args_for_workspace(Some("research"), &[]).is_empty());
     }
 
     #[test]
@@ -7316,12 +7492,20 @@ esac
         ];
         let env = map_env(&env_pairs);
 
-        // Empty home -> all 4 not detected.
+        // Empty home -> all 7 not detected.
         let empty = detect_ai_clients_for(TargetOs::Linux, &env, home);
-        assert_eq!(empty.len(), 4);
+        assert_eq!(empty.len(), 7);
         assert_eq!(
             empty.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            vec!["claude-desktop", "claude-code", "codex", "vscode"]
+            vec![
+                "claude-desktop",
+                "claude-code",
+                "antigravity-desktop",
+                "agy-cli",
+                "chatgpt-desktop",
+                "codex",
+                "vscode"
+            ]
         );
         for c in &empty {
             assert!(!c.installed, "{c:?}");
@@ -7387,6 +7571,109 @@ esac
         let detected2 = detect_ai_clients_for(TargetOs::Linux, &env, home);
         let cc2 = detected2.iter().find(|c| c.id == "claude-code").unwrap();
         assert!(cc2.installed && cc2.connected);
+    }
+
+    #[test]
+    fn detect_ai_clients_for_covers_antigravity_agy_and_chatgpt_across_os() {
+        // --- Linux: legacy Antigravity config, agy on PATH, ChatGPT XDG dir + codex TOML ---
+        let tmp_linux = TempDir::new().expect("tempdir");
+        let home = tmp_linux.path();
+        let xdg = home.join(".config");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let linux_pairs = [
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("PATH", bin.to_str().unwrap()),
+        ];
+        let env_linux = map_env(&linux_pairs);
+
+        let ag_legacy = home.join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(ag_legacy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ag_legacy,
+            r#"{"mcpServers":{"escurel-personal":{"command":"escurel"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(bin.join("agy"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(xdg.join("ChatGPT")).unwrap();
+        let codex_cfg = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_cfg,
+            "[mcp_servers.escurel-personal]\ncommand = \"escurel\"\n",
+        )
+        .unwrap();
+
+        let linux = detect_ai_clients_for(TargetOs::Linux, &env_linux, home);
+        let l_by = |id: &str| linux.iter().find(|c| c.id == id).unwrap();
+        assert!(l_by("antigravity-desktop").installed);
+        assert!(l_by("antigravity-desktop").connected);
+        assert!(l_by("agy-cli").installed);
+        assert!(!l_by("agy-cli").connected);
+        assert!(l_by("chatgpt-desktop").installed);
+        assert!(l_by("chatgpt-desktop").connected);
+
+        // Unified Antigravity config connects both antigravity-desktop and agy-cli.
+        let ag_unified = home.join(".gemini/config/mcp_config.json");
+        std::fs::create_dir_all(ag_unified.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ag_unified,
+            r#"{"mcpServers":{"escurel-personal":{"command":"escurel"}}}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(&ag_legacy).unwrap();
+        let linux2 = detect_ai_clients_for(TargetOs::Linux, &env_linux, home);
+        let l2_by = |id: &str| linux2.iter().find(|c| c.id == id).unwrap();
+        assert!(l2_by("antigravity-desktop").connected);
+        assert!(l2_by("agy-cli").connected);
+
+        // --- macOS: ~/.gemini/antigravity-cli & com.openai.chat ---
+        let tmp_mac = TempDir::new().expect("tempdir");
+        let mhome = tmp_mac.path();
+        let mac_pairs = [("HOME", mhome.to_str().unwrap())];
+        let env_mac = map_env(&mac_pairs);
+        std::fs::create_dir_all(mhome.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::create_dir_all(mhome.join("Library/Application Support/com.openai.chat")).unwrap();
+        let mac = detect_ai_clients_for(TargetOs::MacOs, &env_mac, mhome);
+        let m_by = |id: &str| mac.iter().find(|c| c.id == id).unwrap();
+        assert!(m_by("agy-cli").installed);
+        assert!(!m_by("agy-cli").connected);
+        assert!(m_by("chatgpt-desktop").installed);
+        assert!(!m_by("chatgpt-desktop").connected);
+
+        // --- Windows: LOCALAPPDATA/Programs/Antigravity & Packages/OpenAI.Codex_* ---
+        let tmp_win = TempDir::new().expect("tempdir");
+        let whome = tmp_win.path();
+        let localappdata = whome.join("AppData/Local");
+        let appdata = whome.join("AppData/Roaming");
+        std::fs::create_dir_all(localappdata.join("Programs/Antigravity")).unwrap();
+        std::fs::create_dir_all(localappdata.join("Packages/OpenAI.Codex_1234")).unwrap();
+        std::fs::create_dir_all(&appdata).unwrap();
+        let win_pairs = [
+            ("USERPROFILE", whome.to_str().unwrap()),
+            ("LOCALAPPDATA", localappdata.to_str().unwrap()),
+            ("APPDATA", appdata.to_str().unwrap()),
+        ];
+        let env_win = map_env(&win_pairs);
+        let win = detect_ai_clients_for(TargetOs::Windows, &env_win, whome);
+        let w_by = |id: &str| win.iter().find(|c| c.id == id).unwrap();
+        assert!(w_by("antigravity-desktop").installed);
+        assert!(!w_by("antigravity-desktop").connected);
+        assert!(w_by("chatgpt-desktop").installed);
+        assert!(!w_by("chatgpt-desktop").connected);
+
+        // Also test OpenAI.ChatGPT* prefix on Windows.
+        std::fs::remove_dir_all(localappdata.join("Packages/OpenAI.Codex_1234")).unwrap();
+        std::fs::create_dir_all(localappdata.join("Packages/OpenAI.ChatGPT-Desktop_abc")).unwrap();
+        let win2 = detect_ai_clients_for(TargetOs::Windows, &env_win, whome);
+        assert!(
+            win2.iter()
+                .find(|c| c.id == "chatgpt-desktop")
+                .unwrap()
+                .installed
+        );
     }
 
     #[test]

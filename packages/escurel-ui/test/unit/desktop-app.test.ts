@@ -1706,4 +1706,318 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     });
     await expect.poll(() => page.locator('#toast-slot').textContent()).toContain('50 MB');
   });
+
+  it('renders all 7 AI client cards, connects Antigravity/AGY/ChatGPT, and shows next_steps + copyable STDIO command', async () => {
+    await open({
+      on: `(cmd, args) => {
+        if (cmd === 'run_connect_cmd') {
+          if (args?.client === 'antigravity-desktop') {
+            return {
+              status: 'connected',
+              target: 'antigravity-desktop',
+              restart_required: true,
+              next_steps: ['Restart Antigravity Desktop to reload mcp_config.json.'],
+            };
+          }
+          if (args?.client === 'agy-cli') {
+            return {
+              status: 'connected',
+              target: 'agy-cli',
+              restart_required: false,
+              next_steps: ['Run agy to pick up the escurel MCP server.'],
+            };
+          }
+          if (args?.client === 'chatgpt-desktop') {
+            return {
+              status: 'connected',
+              target: 'chatgpt-desktop',
+              restart_required: true,
+              manual_setup: {
+                server_name: 'escurel-personal',
+                transport: 'stdio',
+                command: '/usr/local/bin/escurel',
+                args: ['mcp', '--workspace', 'personal', '--profile', 'personal'],
+              },
+              next_steps: [
+                'Quit and reopen ChatGPT Desktop so it reloads config.toml.',
+                'Or add manually in Settings -> MCP Servers -> Add server (STDIO).',
+              ],
+            };
+          }
+        }
+        return undefined;
+      }`,
+    });
+
+    await nav('clients');
+    expect(await page.locator('#nav-clients-count').textContent()).toBe('0/7');
+    const cards = page.locator('#clients-grid .client-card');
+    expect(await cards.count()).toBe(7);
+
+    // Connect Antigravity Desktop
+    const agCard = cards.filter({ hasText: 'Antigravity Desktop' });
+    await agCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => agCard.locator('.client-callout').textContent()).toContain(
+      'Restart Antigravity Desktop to reload mcp_config.json.',
+    );
+
+    // Connect AGY CLI
+    const agyCard = cards.filter({ hasText: 'AGY CLI' });
+    await agyCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => agyCard.getByRole('button', { name: 'Reconnect' }).isVisible()).toBe(true);
+
+    // Connect ChatGPT Desktop -> next_steps callout + copyable STDIO command in Technical details
+    const gptCard = cards.filter({ hasText: 'ChatGPT Desktop' });
+    await gptCard.getByRole('button', { name: 'Connect' }).click();
+    await expect.poll(() => gptCard.locator('.client-callout').textContent()).toContain(
+      'Quit and reopen ChatGPT Desktop so it reloads config.toml.',
+    );
+    await gptCard.locator('details.disclosure > summary').click();
+    const copyBtn = gptCard.getByRole('button', { name: 'Copy STDIO command' });
+    expect(await copyBtn.isVisible()).toBe(true);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            (window as any).__copied = text;
+          },
+        },
+      });
+    });
+    await copyBtn.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__copied)).toBe(
+      '/usr/local/bin/escurel mcp --workspace personal --profile personal',
+    );
+
+    const connectCalls = await page.evaluate(() =>
+      (window as any).calls
+        .filter((c: any) => c.cmd === 'run_connect_cmd')
+        .map((c: any) => c.args?.client),
+    );
+    expect(connectCalls).toEqual(['antigravity-desktop', 'agy-cli', 'chatgpt-desktop']);
+  });
+
+  it('opens unified Send to Escurel modal from escurel://send-to-files with ZIP + CSV chips, KB picker, conversion modes, and camelCase execute_send_to_cmd', async () => {
+    await open({
+      on: `(cmd, args) => {
+        if (cmd === 'get_snapshot') {
+          return {
+            platform_os: 'windows',
+            binary_path: 'C:\\\\Program Files\\\\Escurel\\\\escurel.exe',
+            clients: [],
+            detected_env_keys: [],
+            status: {
+              state: 'running',
+              running: true,
+              initialized: true,
+              active_workspace: 'personal',
+              embedding_provider: 'zero',
+              retrieval_mode: 'fts_only',
+              workspaces: [
+                { name: 'personal', is_default: true, sync_conflict_count: 0 },
+                { name: 'research', is_default: false, sync_conflict_count: 0 },
+              ],
+            },
+            detected_folders: [],
+            detected_clients: [],
+            detected_harnesses: [],
+            content_counts: { skills: 0, instances: 0 },
+            autostart_enabled: false,
+            remote_gateways: [],
+            active_target: 'local',
+          };
+        }
+        if (cmd === 'take_pending_send_to_cmd') return [];
+        if (cmd === 'inspect_local_paths_cmd') {
+          return [
+            {
+              path: 'C:\\\\Users\\\\alice\\\\Downloads\\\\pack.zip',
+              name: 'pack.zip',
+              kind: 'zip',
+              size_bytes: 20480,
+              mime: 'application/zip',
+              recommended_mode: 'extract_index',
+              zip_entry_count: 4,
+              zip_summary: '4 files (3 PDF, 1 CSV)',
+            },
+            {
+              path: 'C:\\\\Users\\\\alice\\\\Downloads\\\\kunden.csv',
+              name: 'kunden.csv',
+              kind: 'file',
+              size_bytes: 1024,
+              mime: 'text/csv',
+              recommended_mode: 'convert_markdown',
+              zip_entry_count: null,
+              zip_summary: null,
+            },
+          ];
+        }
+        if (cmd === 'execute_send_to_cmd') {
+          return {
+            delivered: true,
+            mode: args?.mode,
+            workspace: args?.workspace,
+            count: 2,
+            queued_remaining: 0,
+            summary: 'Converted and delivered 2 Markdown notes to research.',
+            details: {},
+          };
+        }
+        if (cmd === 'run_workspace_use_cmd') return { ok: true };
+        return undefined;
+      }`,
+    });
+
+    await page.evaluate(() => {
+      (window as any).__emitTauriEvent('escurel://send-to-files', [
+        'C:\\Users\\alice\\Downloads\\pack.zip',
+        'C:\\Users\\alice\\Downloads\\kunden.csv',
+      ]);
+    });
+
+    const modal = page.locator('#modal-quick-capture');
+    await expect.poll(() => modal.isVisible()).toBe(true);
+    expect(await page.locator('#qc-modal-title').textContent()).toBe('Send to Escurel');
+    expect(await page.locator('#qc-sendto-list .qc-sendto-item').count()).toBe(2);
+    expect(await page.locator('#qc-sendto-list').textContent()).toContain('4 files (3 PDF, 1 CSV)');
+    expect(await page.locator('#qc-sendto-list').textContent()).toContain('kunden.csv');
+
+    const wsOptions = await page.locator('#qc-workspace option').allTextContents();
+    expect(wsOptions).toEqual(['personal', 'research']);
+
+    // Default recommended mode is extract_index because pack.zip is present
+    expect(
+      await page.locator('#qc-mode-segmented button[data-qc-mode="extract_index"]').getAttribute('aria-checked'),
+    ).toBe('true');
+
+    // Choose KB, mode, title, and skill, then submit
+    await page.locator('#qc-workspace').selectOption('research');
+    await page.locator('#qc-mode-segmented button[data-qc-mode="convert_markdown"]').click();
+    await page.locator('#qc-title').fill('Q4 Bundle');
+    await page.locator('#qc-skill').fill('research:intake');
+    await page.locator('#qc-submit-btn').click();
+
+    await expect.poll(() => page.locator('#qc-receipt-body').isVisible()).toBe(true);
+    expect(await page.locator('#qc-receipt-badge').textContent()).toBe('Sent');
+    expect(await page.locator('#qc-receipt-desc').textContent()).toContain(
+      'Converted and delivered 2 Markdown notes to research.',
+    );
+
+    const execCall = await page.evaluate(() =>
+      (window as any).calls.find((c: any) => c.cmd === 'execute_send_to_cmd'),
+    );
+    expect(execCall?.args).toEqual({
+      paths: [
+        'C:\\Users\\alice\\Downloads\\pack.zip',
+        'C:\\Users\\alice\\Downloads\\kunden.csv',
+      ],
+      workspace: 'research',
+      mode: 'convert_markdown',
+      title: 'Q4 Bundle',
+      labelSkill: 'research:intake',
+    });
+
+    // Open in Inbox switches to chosen KB when different from active KB
+    await page.locator('#qc-open-inbox-btn').click();
+    await expect.poll(() =>
+      page.evaluate(() =>
+        (window as any).calls.some((c: any) => c.cmd === 'run_workspace_use_cmd' && c.args?.name === 'research'),
+      ),
+    ).toBe(true);
+  });
+
+  it('shows OS Send-to toggle with OS-appropriate label on Windows, macOS, and Linux, and hides it on Android', async () => {
+    const cases: Array<{ os: string; label: string }> = [
+      { os: 'windows', label: "Windows Explorer 'Send to → Escurel'" },
+      { os: 'macos', label: "Finder 'Quick Actions → Send to Escurel'" },
+      { os: 'linux', label: "File Manager 'Send to / Open With Escurel'" },
+    ];
+
+    for (const c of cases) {
+      await open({
+        on: `(cmd, args) => {
+          if (cmd === 'platform_info_cmd') return { os: '${c.os}', mobile: false };
+          if (cmd === 'os_sendto_status_cmd') {
+            return {
+              supported: true,
+              installed: true,
+              os: '${c.os}',
+              label: ${JSON.stringify(c.label)},
+              detail: 'OS right-click integration',
+            };
+          }
+          if (cmd === 'set_os_sendto_cmd') {
+            return {
+              supported: true,
+              installed: Boolean(args?.enabled),
+              os: '${c.os}',
+              label: ${JSON.stringify(c.label)},
+              detail: 'OS right-click integration',
+            };
+          }
+          if (cmd === 'get_snapshot') {
+            return {
+              platform_os: '${c.os}',
+              binary_path: '/usr/bin/escurel',
+              clients: [],
+              detected_env_keys: [],
+              status: {
+                state: 'running',
+                running: true,
+                initialized: true,
+                active_workspace: 'personal',
+                embedding_provider: 'zero',
+                retrieval_mode: 'fts_only',
+                workspaces: [{ name: 'personal', is_default: true, sync_conflict_count: 0 }],
+              },
+              detected_folders: [],
+              detected_clients: [],
+              detected_harnesses: [],
+              content_counts: { skills: 0, instances: 0 },
+              autostart_enabled: false,
+              remote_gateways: [],
+              active_target: 'local',
+            };
+          }
+          return undefined;
+        }`,
+      });
+
+      await nav('settings');
+      const row = page.locator('#settings-os-sendto-row');
+      await expect.poll(() => row.isVisible()).toBe(true);
+      expect(await page.locator('#os-sendto-label').textContent()).toBe(c.label);
+      const sw = page.locator('#os-sendto-switch');
+      expect(await sw.getAttribute('aria-checked')).toBe('true');
+      await sw.click();
+      await expect.poll(() => sw.getAttribute('aria-checked')).toBe('false');
+      await page.close();
+    }
+
+    // Hidden on Android mobile
+    await open({
+      on: `(cmd) => {
+        if (cmd === 'platform_info_cmd') return { os: 'android', mobile: true };
+        if (cmd === 'get_snapshot') {
+          return {
+            platform_os: 'android',
+            binary_path: null,
+            clients: [],
+            detected_env_keys: [],
+            status: null,
+            detected_folders: [],
+            detected_clients: [],
+            detected_harnesses: [],
+            content_counts: { skills: 0, instances: 0 },
+            autostart_enabled: false,
+            remote_gateways: [{ name: 'mac', url: 'https://mac.ts.net', workspace: 'personal', has_token_file: true }],
+            active_target: 'remote:mac',
+          };
+        }
+        return undefined;
+      }`,
+    });
+    expect(await page.locator('#settings-os-sendto-row').isHidden()).toBe(true);
+  });
 });
