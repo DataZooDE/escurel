@@ -2920,6 +2920,29 @@ pub fn nearest_existing_path(path: &Path) -> Option<PathBuf> {
 
 /// Expand a leading `~` or `~/` (or `~\` on Windows) against the user's home directory.
 #[must_use]
+fn join_os_path(base: &str, rest: &str, os: TargetOs) -> PathBuf {
+    match os {
+        TargetOs::Windows => {
+            let b = base.trim_end_matches(['\\', '/']);
+            let r = rest.trim_start_matches(['\\', '/']).replace('/', "\\");
+            if r.is_empty() {
+                PathBuf::from(b)
+            } else {
+                PathBuf::from(format!("{b}\\{r}"))
+            }
+        }
+        TargetOs::MacOs | TargetOs::Linux => {
+            let b = base.trim_end_matches('/');
+            let r = rest.trim_start_matches('/');
+            if r.is_empty() {
+                PathBuf::from(b)
+            } else {
+                PathBuf::from(format!("{b}/{r}"))
+            }
+        }
+    }
+}
+
 pub fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf {
     let trimmed = raw.trim();
     let home = match os {
@@ -2935,12 +2958,12 @@ pub fn expand_tilde_for(raw: &str, os: TargetOs, env: &dyn EnvLookup) -> PathBuf
         return PathBuf::from(home);
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        return PathBuf::from(home).join(rest);
+        return join_os_path(&home, rest, os);
     }
     if os == TargetOs::Windows
         && let Some(rest) = trimmed.strip_prefix("~\\")
     {
-        return PathBuf::from(home).join(rest);
+        return join_os_path(&home, rest, os);
     }
     PathBuf::from(trimmed)
 }
@@ -6264,7 +6287,7 @@ mod tests {
         let win = map_env(&[("USERPROFILE", r"C:\Users\alice")]);
         assert_eq!(
             expand_tilde_for(r"~\Escurel\personal", TargetOs::Windows, &win),
-            PathBuf::from(r"C:\Users\alice").join(r"Escurel\personal")
+            PathBuf::from(r"C:\Users\alice\Escurel\personal")
         );
 
         let mut tilde_st = st.clone();
@@ -8877,7 +8900,10 @@ echo "{\"args\":\"$*\"}"
         .unwrap();
         assert_eq!(
             saved_secret,
-            gd_tmp.path().join("oauth/personal-gdrive.client-secret")
+            gd_tmp
+                .path()
+                .join("oauth")
+                .join("personal-gdrive.client-secret")
         );
         assert_eq!(
             std::fs::read_to_string(&saved_secret).unwrap(),
@@ -8886,7 +8912,11 @@ echo "{\"args\":\"$*\"}"
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&saved_secret).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&saved_secret)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600);
         }
         let gd_args = build_sync_login_args(&SyncLoginArgs {
@@ -8900,7 +8930,11 @@ echo "{\"args\":\"$*\"}"
             apply_config: Some(false),
         })
         .unwrap();
-        assert!(gd_args.windows(2).any(|w| w == ["--client-secret-file", saved_secret.to_string_lossy().as_ref()]));
+        assert!(gd_args.windows(2).any(|w| w
+            == [
+                "--client-secret-file",
+                saved_secret.to_string_lossy().as_ref()
+            ]));
         assert!(
             build_sync_login_args(&SyncLoginArgs {
                 provider: "dropbox".to_owned(),
@@ -8910,6 +8944,15 @@ echo "{\"args\":\"$*\"}"
         );
 
         let env = map_env(&[("HOME", "/home/alice")]);
+        assert_eq!(
+            expand_tilde_for("~/iCloud/Escurel/personal", TargetOs::Linux, &env),
+            PathBuf::from("/home/alice/iCloud/Escurel/personal")
+        );
+        let win_env = map_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        assert_eq!(
+            expand_tilde_for("~/Escurel/personal", TargetOs::Windows, &win_env),
+            PathBuf::from(r"C:\Users\alice\Escurel\personal")
+        );
         let set_args = build_sync_set_args_with_env(
             &SyncSetArgs {
                 workspace: Some("personal".to_owned()),

@@ -4,7 +4,7 @@ description: >
   Token-efficient reading, searching, linking, and writing in an Escurel knowledge
   base via MCP tools (`search`, `resolve`, `expand`, `neighbours`, `list_skills`,
   `list_instances`, `update_page`, `delete_page`, `provenance_ancestry`, `validate`,
-  `capture_event`, `list_events`, `list_inbox`, `assign_event`, `query_instance`,
+  `capture_event`, `list_events`, `list_inbox`, `assign_event`, `dismiss_event`, `query_instance`,
   `fetch_blob`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) and
   the `escurel` CLI. Use whenever recalling context, saving notes/decisions/projects/people,
   updating pages safely with CAS, or traversing wikilinks and provenance.
@@ -29,7 +29,7 @@ user-invocable: false
 | Profile | Tools | Schema size | When to use |
 |---|---|---|---|
 | `personal` (default) | 10: `list_skills`, `list_instances`, `search`, `resolve`, `expand`, `neighbours`, `update_page`, `delete_page`, `ingest_upload`, `provenance_ancestry` | `< 8 KB` | Daily Claude Code & Claude Desktop use |
-| `knowledge` | 21 (`personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) | Compact | Workflows needing validation, events, inbox triage, blobs, stored queries, or draft review |
+| `knowledge` | 22 (`personal` + `fetch_blob`, `validate`, `capture_event`, `list_events`, `list_inbox`, `assign_event`, `dismiss_event`, `query_instance`, `list_drafts`, `diff_draft`, `promote_draft`, `discard_draft`) | Compact | Workflows needing validation, events, inbox triage, blobs, stored queries, or draft review |
 | `agent` | All non-admin agent tools | Larger | Team agents using drafts (`create_draft`), sessions, or chat |
 | `full` | All tools including admin | Largest | Server operators & administrators |
 

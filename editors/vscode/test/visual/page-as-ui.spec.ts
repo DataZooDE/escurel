@@ -58,6 +58,7 @@ for (const variant of ['external', 'external-down', 'external-down-blank']) {
 test('a stale skill shows its provenance facts and the word Stale', async ({ page }, testInfo) => {
   const theme = (testInfo.project.metadata as { theme: string }).theme;
   await page.goto(`/test/visual/harness/index.html?theme=${theme}&variant=stale-facts`);
+  await page.locator('escurel-page-as-ui details.page-meta > summary').click();
   await page.locator('escurel-page-as-ui .skill-facts .stale-badge').waitFor();
   await expect(page).toHaveScreenshot('page-as-ui-stale-facts.png', {
     maxDiffPixelRatio: 0.01,

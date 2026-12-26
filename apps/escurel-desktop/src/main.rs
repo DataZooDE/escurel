@@ -1631,7 +1631,11 @@ async fn sync_login_start_cmd(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| status.as_ref().and_then(|st| st.active_workspace.as_deref()))
+                .or_else(|| {
+                    status
+                        .as_ref()
+                        .and_then(|st| st.active_workspace.as_deref())
+                })
                 .unwrap_or("personal");
             let data_dir = status
                 .as_ref()
