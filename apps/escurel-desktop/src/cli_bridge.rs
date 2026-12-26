@@ -2210,21 +2210,33 @@ pub fn build_workspace_add_args(name: &str, pack: &str, sync_dir: Option<&Path>)
     args
 }
 
-/// Build CLI arguments for `escurel ingest <paths...> --recursive`.
+/// Build CLI arguments for `escurel [--workspace <ws>] ingest <paths...> --recursive`.
 ///
 /// Returns an empty `Vec` when `paths` is empty.
 #[must_use]
-pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
+pub fn build_ingest_args_for_workspace(workspace: Option<&str>, paths: &[PathBuf]) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let mut args = Vec::with_capacity(paths.len() + 2);
+    let mut args = Vec::with_capacity(paths.len() + 4);
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--workspace".to_owned());
+        args.push(ws.to_owned());
+    }
     args.push("ingest".to_owned());
     for p in paths {
         args.push(p.to_string_lossy().into_owned());
     }
     args.push("--recursive".to_owned());
     args
+}
+
+/// Build CLI arguments for `escurel ingest <paths...> --recursive`.
+///
+/// Returns an empty `Vec` when `paths` is empty.
+#[must_use]
+pub fn build_ingest_args(paths: &[PathBuf]) -> Vec<String> {
+    build_ingest_args_for_workspace(None, paths)
 }
 
 /// Validated embedding provider presets supported by Escurel Solo Local Mode.
@@ -3617,13 +3629,25 @@ pub fn run_workspace_add(
     run_cli_json_value(bin, &args)
 }
 
-/// Invoke `escurel ingest <paths...> --recursive`.
-pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
-    let args = build_ingest_args(paths);
+/// Invoke `escurel [--workspace <ws>] ingest <paths...> --recursive`.
+pub fn run_ingest_for_workspace(
+    bin: &Path,
+    workspace: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<Value, CliError> {
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_workspace_name(ws).map_err(CliError::new)?;
+    }
+    let args = build_ingest_args_for_workspace(workspace, paths);
     if args.is_empty() {
         return Err(CliError::new("no files or folders provided for ingest"));
     }
     run_cli_json_value(bin, &args)
+}
+
+/// Invoke `escurel ingest <paths...> --recursive`.
+pub fn run_ingest(bin: &Path, paths: &[PathBuf]) -> Result<Value, CliError> {
+    run_ingest_for_workspace(bin, None, paths)
 }
 
 /// Invoke `escurel embedding set --provider <provider> [--model <model>] [--api-key-file <path>]`.
@@ -7051,7 +7075,23 @@ esac
                 "--recursive",
             ]
         );
+        assert_eq!(
+            build_ingest_args_for_workspace(Some("research"), &paths),
+            vec![
+                "--workspace",
+                "research",
+                "ingest",
+                "/home/alice/docs/report.pdf",
+                "/home/alice/notes",
+                "--recursive",
+            ]
+        );
+        assert_eq!(
+            build_ingest_args_for_workspace(Some("   "), &paths),
+            build_ingest_args(&paths)
+        );
         assert!(build_ingest_args(&[]).is_empty());
+        assert!(build_ingest_args_for_workspace(Some("research"), &[]).is_empty());
     }
 
     #[test]
