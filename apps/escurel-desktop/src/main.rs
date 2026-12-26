@@ -13,8 +13,9 @@ use std::time::Duration;
 use escurel_desktop_lib::cli_bridge::{
     self, ClientTarget, DaemonStatus, DetectedClient, DetectedEnvKey, DetectedHarness,
     DetectedSyncFolder, EmbeddingChange, EnvLookup as _, FileSnapshot, GatewayTarget,
-    LogTailResponse, McpCallError, ProcessEnv, RemoteGatewayMetadata, RemoteGatewayProfile,
-    RuntimeDetails, TargetOs, UpdateCheckResult, WorkspaceContentCounts,
+    LogTailResponse, MaintenanceLockStatus, McpCallError, ProcessEnv, RemoteGatewayMetadata,
+    RemoteGatewayProfile, RuntimeDetails, SyncLoginArgs, SyncSetArgs, TargetOs, UpdateCheckResult,
+    WorkspaceContentCounts, WorkspaceSyncHealth,
 };
 use escurel_desktop_lib::ws_push::{
     self, BackoffConfig, GenerationPushSink, PushEventPayload, PushSink, PushStatePayload,
@@ -75,6 +76,25 @@ struct WsPushManager {
     current: std::sync::Mutex<Option<WsPushEntry>>,
 }
 
+#[derive(Default)]
+struct SyncLoginManager {
+    generation: AtomicU64,
+    active_cancel: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+}
+
+#[derive(Default)]
+struct SyncMigrationManager {
+    in_progress: AtomicBool,
+}
+
+struct MigrationGuard<'a>(&'a AtomicBool);
+
+impl Drop for MigrationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct PushSubscriptionStatus {
     subscribed: bool,
@@ -92,7 +112,11 @@ impl PushSink for TauriPushSink {
     }
 
     fn on_event(&self, event: PushEventPayload) {
+        let is_sync = event.label_skill.as_deref() == Some("escurel:sync");
         let _ = self.app.emit("escurel://push-event", &event);
+        if is_sync {
+            let _ = self.app.emit("escurel://sync-updated", &event);
+        }
     }
 }
 
@@ -277,6 +301,9 @@ struct AppSnapshot {
     autostart_enabled: bool,
     remote_gateways: Vec<RemoteGatewayMetadata>,
     active_target: String,
+    sync_health: Option<WorkspaceSyncHealth>,
+    maintenance_lock: Option<MaintenanceLockStatus>,
+    pending_migration: Option<Value>,
     error: Option<String>,
 }
 
@@ -361,6 +388,10 @@ async fn get_snapshot(
 
         let Some(bin) = cli_bridge::find_escurel_binary(&ProcessEnv, exe_dir.as_deref()) else {
             let (remote_gateways, active_target) = load_remote_meta(fallback_data_dir.as_deref());
+            let maintenance_lock = fallback_data_dir
+                .as_deref()
+                .map(|dd| cli_bridge::expand_tilde(dd, &ProcessEnv))
+                .and_then(|dd| cli_bridge::inspect_maintenance_lock(&dd));
             return AppSnapshot {
                 app_version: cli_bridge::CURRENT_VERSION.to_owned(),
                 platform_os: platform_os_name().to_owned(),
@@ -376,6 +407,9 @@ async fn get_snapshot(
                 autostart_enabled,
                 remote_gateways,
                 active_target,
+                sync_health: None,
+                maintenance_lock,
+                pending_migration: None,
                 error: Some(
                     "escurel CLI binary not found. Set ESCUREL_BIN or install escurel first."
                         .to_owned(),
@@ -435,6 +469,43 @@ async fn get_snapshot(
             .and_then(|st| st.data_dir.clone())
             .filter(|s| !s.trim().is_empty())
             .or(fallback_data_dir);
+        let data_dir_path = data_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| cli_bridge::expand_tilde(s, &ProcessEnv));
+        let maintenance_lock = data_dir_path
+            .as_deref()
+            .and_then(cli_bridge::inspect_maintenance_lock)
+            .or_else(|| {
+                status
+                    .as_ref()
+                    .and_then(cli_bridge::maintenance_lock_from_status)
+            });
+        if let (Some(st), Some(dd)) = (status.as_mut(), data_dir_path.as_deref()) {
+            for ws in &mut st.workspaces {
+                if ws.pending_migration.is_none() {
+                    ws.pending_migration =
+                        cli_bridge::inspect_pending_migration_journal(dd, &ws.name);
+                }
+            }
+        }
+        let active_ws_summary = status.as_ref().and_then(|st| {
+            let target = st.active_workspace.as_deref();
+            target
+                .and_then(|name| st.workspaces.iter().find(|w| w.name == name))
+                .or_else(|| st.workspaces.iter().find(|w| w.is_default))
+                .or_else(|| st.workspaces.first())
+        });
+        let sync_health = active_ws_summary.and_then(|w| w.sync_health.clone());
+        let pending_migration = active_ws_summary
+            .and_then(|w| w.pending_migration.clone())
+            .or_else(|| {
+                status.as_ref().and_then(|st| {
+                    st.workspaces
+                        .iter()
+                        .find_map(|w| w.pending_migration.clone())
+                })
+            });
         let (remote_gateways, active_target) = load_remote_meta(data_dir.as_deref());
 
         AppSnapshot {
@@ -452,6 +523,9 @@ async fn get_snapshot(
             autostart_enabled,
             remote_gateways,
             active_target,
+            sync_health,
+            maintenance_lock,
+            pending_migration,
             error,
         }
     })
@@ -1504,6 +1578,293 @@ async fn set_autostart_cmd(app: AppHandle, enabled: bool) -> Result<bool, String
     .map_err(|e| format!("background task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn get_sync_status_cmd(workspace: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_sync_status(&bin, workspace.as_deref()).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn trigger_sync_now_cmd(
+    workspace: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_sync_now(&bin, workspace.as_deref(), timeout_ms).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn sync_login_start_cmd(
+    app: AppHandle,
+    login_mgr: tauri::State<'_, SyncLoginManager>,
+    provider: String,
+    workspace: Option<String>,
+    client_id: Option<String>,
+    folder: Option<String>,
+    device_name: Option<String>,
+    sync_secs: Option<u64>,
+    apply_config: Option<bool>,
+) -> Result<Value, String> {
+    let args = SyncLoginArgs {
+        provider,
+        workspace,
+        client_id,
+        folder,
+        device_name,
+        sync_secs,
+        apply_config,
+    };
+    let cli_args = cli_bridge::build_sync_login_args(&args).map_err(|e| e.message)?;
+    let bin = resolve_bin()?;
+    let provider = args.provider.trim().to_ascii_lowercase();
+    let workspace = args.workspace.clone();
+
+    let next_gen = login_mgr.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = login_mgr
+            .active_cancel
+            .lock()
+            .map_err(|_| "sync login state lock poisoned".to_owned())?;
+        if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let handle = app.clone();
+    let provider_for_thread = provider.clone();
+    let workspace_for_thread = workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut emitted_terminal = false;
+        let res = cli_bridge::stream_cli_ndjson(
+            &bin,
+            &cli_args,
+            Duration::from_secs(900),
+            Some(cancel_flag.as_ref()),
+            |ev| {
+                if handle
+                    .state::<SyncLoginManager>()
+                    .generation
+                    .load(Ordering::SeqCst)
+                    != next_gen
+                {
+                    return;
+                }
+                if matches!(
+                    ev.get("event").and_then(Value::as_str),
+                    Some("authenticated" | "error")
+                ) {
+                    emitted_terminal = true;
+                }
+                let _ = handle.emit("escurel://sync-login-event", &ev);
+            },
+        );
+        let mgr = handle.state::<SyncLoginManager>();
+        if mgr.generation.load(Ordering::SeqCst) == next_gen {
+            if let Ok(mut guard) = mgr.active_cancel.lock() {
+                *guard = None;
+            }
+            if let Err(err) = res
+                && !emitted_terminal
+            {
+                let code = if err.message == "cancelled" {
+                    "cancelled"
+                } else {
+                    "error"
+                };
+                let _ = handle.emit(
+                    "escurel://sync-login-event",
+                    serde_json::json!({
+                        "event": if code == "cancelled" { "cancelled" } else { "error" },
+                        "provider": provider_for_thread,
+                        "workspace": workspace_for_thread,
+                        "code": code,
+                        "error": err.message,
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(serde_json::json!({
+        "started": true,
+        "provider": provider,
+        "workspace": workspace,
+    }))
+}
+
+#[tauri::command]
+fn sync_login_cancel_cmd(login_mgr: tauri::State<'_, SyncLoginManager>) -> Result<bool, String> {
+    login_mgr.generation.fetch_add(1, Ordering::SeqCst);
+    let mut guard = login_mgr
+        .active_cancel
+        .lock()
+        .map_err(|_| "sync login state lock poisoned".to_owned())?;
+    if let Some(flag) = guard.take() {
+        flag.store(true, Ordering::SeqCst);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn preview_sync_migration_cmd(
+    workspace: Option<String>,
+    kind: String,
+    path: Option<String>,
+    folder: Option<String>,
+    folder_id: Option<String>,
+    client_id: Option<String>,
+    device_name: Option<String>,
+    sync_secs: Option<u64>,
+    source_policy: Option<String>,
+    conflict_policy: Option<String>,
+    skip_final_pull: Option<bool>,
+) -> Result<Value, String> {
+    let args = SyncSetArgs {
+        workspace,
+        kind,
+        path,
+        folder,
+        folder_id,
+        client_id,
+        device_name,
+        sync_secs,
+        source_policy,
+        conflict_policy,
+        skip_final_pull,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_sync_preview(&bin, &args).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn migrate_sync_cmd(
+    app: AppHandle,
+    migration_mgr: tauri::State<'_, SyncMigrationManager>,
+    workspace: Option<String>,
+    kind: String,
+    path: Option<String>,
+    folder: Option<String>,
+    folder_id: Option<String>,
+    client_id: Option<String>,
+    device_name: Option<String>,
+    sync_secs: Option<u64>,
+    source_policy: Option<String>,
+    conflict_policy: Option<String>,
+    skip_final_pull: Option<bool>,
+) -> Result<Value, String> {
+    if migration_mgr
+        .in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("a sync migration is already in progress".to_owned());
+    }
+    let _guard = MigrationGuard(&migration_mgr.in_progress);
+    let args = SyncSetArgs {
+        workspace,
+        kind,
+        path,
+        folder,
+        folder_id,
+        client_id,
+        device_name,
+        sync_secs,
+        source_policy,
+        conflict_policy,
+        skip_final_pull,
+    };
+    let cli_args = cli_bridge::build_sync_set_args(&args, false, true).map_err(|e| e.message)?;
+    let bin = resolve_bin()?;
+    stop_ws_push_subscription(&app);
+
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitted_error = false;
+        let res =
+            cli_bridge::stream_cli_ndjson(&bin, &cli_args, Duration::from_secs(900), None, |ev| {
+                if ev.get("event").and_then(Value::as_str) == Some("error") {
+                    emitted_error = true;
+                }
+                let _ = handle.emit("escurel://sync-migration-progress", &ev);
+            });
+        match res {
+            Ok(Some(final_ev)) => Ok(final_ev),
+            Ok(None) => Ok(serde_json::json!({ "event": "completed" })),
+            Err(err) => {
+                if !emitted_error {
+                    let _ = handle.emit(
+                        "escurel://sync-migration-progress",
+                        serde_json::json!({
+                            "event": "error",
+                            "error": err.message,
+                        }),
+                    );
+                }
+                Err(err.message)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?;
+
+    tray::refresh_tray_from_cli(&app).await;
+    let _ = app.emit("escurel://status-updated", ());
+    result
+}
+
+#[tauri::command]
+async fn recover_sync_migration_cmd(
+    app: AppHandle,
+    migration_mgr: tauri::State<'_, SyncMigrationManager>,
+    workspace: Option<String>,
+    mode: String,
+) -> Result<Value, String> {
+    if migration_mgr
+        .in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("a sync migration or recovery is already in progress".to_owned());
+    }
+    let _guard = MigrationGuard(&migration_mgr.in_progress);
+    stop_ws_push_subscription(&app);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_sync_recover(&bin, workspace.as_deref(), &mode).map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?;
+
+    tray::refresh_tray_from_cli(&app).await;
+    let _ = app.emit("escurel://status-updated", ());
+    result
+}
+
+#[tauri::command]
+async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String> {
+    let validated = cli_bridge::validate_https_verification_url(&url)?;
+    app.opener()
+        .open_url(validated, None::<&str>)
+        .map_err(|e| format!("failed to open verification URL: {e}"))
+}
+
 fn main() {
     let os = TargetOs::current();
     if cli_bridge::should_skip_gui(os, &ProcessEnv) {
@@ -1520,6 +1881,8 @@ fn main() {
         .manage(ActiveTargetState::default())
         .manage(LivePollState::default())
         .manage(WsPushManager::default())
+        .manage(SyncLoginManager::default())
+        .manage(SyncMigrationManager::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
         }))
@@ -1603,6 +1966,14 @@ fn main() {
             run_connect_cmd,
             open_workspace_folder_cmd,
             set_autostart_cmd,
+            get_sync_status_cmd,
+            trigger_sync_now_cmd,
+            sync_login_start_cmd,
+            sync_login_cancel_cmd,
+            preview_sync_migration_cmd,
+            migrate_sync_cmd,
+            recover_sync_migration_cmd,
+            open_external_url_cmd,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {

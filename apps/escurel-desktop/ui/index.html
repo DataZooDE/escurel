@@ -444,6 +444,22 @@
         </header>
 
         <div id="view-body" class="view-body">
+          <!-- Interrupted Sync Migration Recovery Banner -->
+          <div id="sync-recovery-banner" class="recovery-banner hidden" role="alert">
+            <div class="recovery-banner-body">
+              <div id="sync-recovery-title" class="recovery-banner-title">Interrupted sync migration detected</div>
+              <div id="sync-recovery-detail" class="recovery-banner-detail"></div>
+            </div>
+            <div class="recovery-banner-actions">
+              <button id="sync-recover-resume-btn" type="button" class="btn btn-sm btn-primary">
+                Resume Migration
+              </button>
+              <button id="sync-recover-rollback-btn" type="button" class="btn btn-sm btn-danger">
+                Roll Back to Backup
+              </button>
+            </div>
+          </div>
+
           <!-- View 1: Overview -->
           <section id="view-overview" class="view-panel">
             <div class="hero-card">
@@ -457,8 +473,17 @@
                   <div class="hero-title-stack">
                     <div class="hero-title-row">
                       <h2 id="overview-ws-name" class="hero-title">personal</h2>
-                      <span id="overview-pack-pill" class="chip hidden"></span>
-                      <span id="overview-sync-pill" class="chip">Local</span>
+                      <span id="overview-pack-pill" class="chip chip-muted hidden"></span>
+                      <button
+                        type="button"
+                        id="overview-sync-pill"
+                        class="pill pill-stopped pill-interactive"
+                        title="Configure sync for this knowledge base"
+                      >
+                        <span id="overview-sync-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+                        <span id="overview-sync-pill-spinner" class="inline-spinner hidden" aria-hidden="true"></span>
+                        <span id="overview-sync-pill-text">Local</span>
+                      </button>
                     </div>
                     <div id="overview-endpoint" class="hero-meta">Local daemon</div>
                   </div>
@@ -481,6 +506,23 @@
                       <path d="M10 14 21 3" />
                     </svg>
                     <span id="overview-reveal-label">Reveal in Finder</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="overview-sync-strip" class="sync-strip">
+                <div class="sync-strip-info">
+                  <span id="overview-sync-dot" class="status-dot dot-stopped" aria-hidden="true"></span>
+                  <span class="sync-strip-label">Sync</span>
+                  <span id="overview-sync-summary" class="sync-strip-detail">Local only — notes stay on this device</span>
+                </div>
+                <div class="sync-strip-actions">
+                  <button id="overview-sync-remediate-btn" type="button" class="btn btn-sm hidden"></button>
+                  <button id="overview-sync-now-btn" type="button" class="btn btn-sm btn-ghost hidden">
+                    Sync Now
+                  </button>
+                  <button id="overview-sync-configure-btn" type="button" class="btn btn-sm">
+                    Configure Sync…
                   </button>
                 </div>
               </div>
@@ -923,6 +965,44 @@
 
           <!-- View 5: Backups & Health -->
           <section id="view-health" class="view-panel hidden">
+            <div id="health-sync-card" class="panel-card">
+              <div class="panel-card-header">
+                <div class="panel-title-group">
+                  <h3 class="panel-title">Sync Health</h3>
+                  <span id="health-sync-pill" class="pill pill-stopped">
+                    <span id="health-sync-pill-dot" class="pill-dot hidden" aria-hidden="true"></span>
+                    <span id="health-sync-pill-text">Local</span>
+                  </span>
+                </div>
+                <div class="header-btn-group">
+                  <button id="health-sync-now-btn" type="button" class="btn btn-sm hidden">
+                    Sync Now
+                  </button>
+                  <button id="health-sync-configure-btn" type="button" class="btn btn-sm">
+                    Configure Sync…
+                  </button>
+                </div>
+              </div>
+
+              <div id="health-sync-kv" class="sync-health-kv">
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Target</div>
+                  <div id="health-sync-target" class="sync-kv-value">Local only</div>
+                </div>
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Last Sync</div>
+                  <div id="health-sync-last" class="sync-kv-value">—</div>
+                </div>
+                <div class="sync-kv-cell">
+                  <div class="sync-kv-label">Synced Items</div>
+                  <div id="health-sync-count" class="sync-kv-value tabular">0</div>
+                </div>
+              </div>
+
+              <div id="health-sync-conflicts" class="sync-sublist hidden"></div>
+              <div id="health-sync-errors" class="sync-sublist hidden"></div>
+            </div>
+
             <div class="panel-card">
               <div class="panel-card-header">
                 <div class="panel-title-group">
@@ -1623,12 +1703,273 @@
               />
             </div>
           </details>
+          <label class="sync-inline-check add-ws-sync-check">
+            <input id="add-ws-configure-sync-checkbox" type="checkbox" />
+            <span>Configure cloud sync (OneDrive or Google Drive) after creating</span>
+          </label>
         </div>
         <div class="modal-footer">
           <button id="add-ws-cancel-btn" type="button" class="btn">Cancel</button>
           <button id="add-ws-submit-btn" type="button" class="btn btn-primary">
             Create Knowledge Base
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Per-KB Configure Sync Modal Sheet -->
+    <div
+      id="modal-sync-config"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modal-sync-config-title"
+    >
+      <div class="modal-sheet modal-sheet-sync">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <h2 id="modal-sync-config-title" class="modal-title">Configure Sync</h2>
+            <span id="sync-config-ws-chip" class="chip chip-muted">personal</span>
+          </div>
+          <button id="sync-config-close-btn" type="button" class="icon-btn icon-btn-xs" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Stage 1: Backend & Options -->
+        <div id="sync-stage-config">
+          <div class="modal-body sync-modal-body">
+            <div class="field">
+              <label>Sync backend</label>
+              <div id="sync-backend-picker" class="sync-backend-grid" role="radiogroup" aria-label="Sync backend">
+                <button type="button" class="sync-backend-btn selected" data-sync-kind="local" role="radio" aria-checked="true">
+                  <span class="sync-backend-title">Local only</span>
+                  <span class="sync-backend-sub">This device</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="local_folder" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">Synced Folder</span>
+                  <span class="sync-backend-sub">iCloud, Dropbox…</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="onedrive" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">OneDrive</span>
+                  <span class="sync-backend-sub">Microsoft account</span>
+                </button>
+                <button type="button" class="sync-backend-btn" data-sync-kind="gdrive" role="radio" aria-checked="false">
+                  <span class="sync-backend-title">Google Drive</span>
+                  <span class="sync-backend-sub">Google account</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Local Only Disclosure -->
+            <div id="sync-panel-local" class="sync-disclosure-panel">
+              <p class="sync-panel-note">
+                Notes and attachments stay strictly on this device. Switching to Local only keeps any existing remote cloud files untouched.
+              </p>
+            </div>
+
+            <!-- Synced Folder Disclosure -->
+            <div id="sync-panel-local-folder" class="sync-disclosure-panel hidden">
+              <div class="field">
+                <label for="sync-folder-select">Detected cloud folders</label>
+                <div class="select-wrap">
+                  <select id="sync-folder-select" class="select select-full"></select>
+                  <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </div>
+              </div>
+              <div class="field">
+                <label for="sync-folder-path-input">Folder path</label>
+                <div class="picker-inline">
+                  <input
+                    id="sync-folder-path-input"
+                    type="text"
+                    class="input"
+                    placeholder="/Users/you/Escurel/personal"
+                    spellcheck="false"
+                  />
+                  <button id="sync-choose-folder-btn" type="button" class="btn btn-sm">
+                    Choose Folder…
+                  </button>
+                </div>
+                <p class="field-hint">
+                  Markdown files sync through this folder; indexes and tokens stay inside OS app data.
+                </p>
+              </div>
+              <label id="sync-source-move-row" class="sync-inline-check">
+                <input id="sync-source-move-toggle" type="checkbox" />
+                <span>Move local files instead of copying <span class="sync-check-muted">(off by default; safe copy)</span></span>
+              </label>
+            </div>
+
+            <!-- OneDrive / Google Drive Disclosure -->
+            <div id="sync-panel-cloud" class="sync-disclosure-panel hidden">
+              <div class="sync-two-col">
+                <div class="field">
+                  <label for="sync-remote-folder-input">Remote folder</label>
+                  <input
+                    id="sync-remote-folder-input"
+                    type="text"
+                    class="input"
+                    placeholder="Escurel/personal"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="sync-device-name-input">Device name</label>
+                  <input
+                    id="sync-device-name-input"
+                    type="text"
+                    class="input"
+                    placeholder="This device"
+                    spellcheck="false"
+                  />
+                </div>
+              </div>
+              <div class="sync-two-col">
+                <div class="field">
+                  <label for="sync-client-id-input">Client ID</label>
+                  <input
+                    id="sync-client-id-input"
+                    type="text"
+                    class="input"
+                    placeholder="OAuth Client ID (or env default)"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="sync-interval-select">Sync interval</label>
+                  <div class="select-wrap">
+                    <select id="sync-interval-select" class="select select-full">
+                      <option value="15">Every 15 seconds</option>
+                      <option value="30" selected>Every 30 seconds (default)</option>
+                      <option value="60">Every minute</option>
+                      <option value="300">Every 5 minutes</option>
+                    </select>
+                    <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <details id="sync-oauth-hint" class="disclosure disclosure-compact">
+                <summary id="sync-oauth-hint-summary">How to create a Client ID</summary>
+                <ol id="sync-oauth-hint-steps" class="sync-hint-list"></ol>
+              </details>
+
+              <div id="sync-auth-card" class="sync-auth-card">
+                <div class="sync-auth-row">
+                  <div class="sync-auth-meta">
+                    <span id="sync-auth-dot" class="status-dot dot-stopped" aria-hidden="true"></span>
+                    <span id="sync-auth-status-text" class="sync-auth-status-text">Not signed in</span>
+                  </div>
+                  <button id="sync-oauth-start-btn" type="button" class="btn btn-sm btn-primary">
+                    Sign in with Microsoft
+                  </button>
+                </div>
+
+                <div id="sync-device-code-box" class="sync-device-box hidden">
+                  <div class="sync-device-code-row">
+                    <span class="sync-device-label">Enter code</span>
+                    <span id="sync-device-code-value" class="sync-device-code tabular"></span>
+                    <button id="sync-device-copy-btn" type="button" class="btn btn-sm">Copy Code</button>
+                  </div>
+                  <div id="sync-device-uri-text" class="sync-device-uri"></div>
+                  <div class="sync-device-actions">
+                    <button id="sync-device-open-btn" type="button" class="btn btn-sm btn-primary">
+                      Open Verification Page
+                    </button>
+                    <span class="sync-device-polling">
+                      <span class="inline-spinner" aria-hidden="true"></span>
+                      <span>Waiting for browser sign-in…</span>
+                    </span>
+                    <button id="sync-device-cancel-btn" type="button" class="btn btn-sm btn-ghost">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                <div id="sync-auth-error" class="field-error hidden" role="alert"></div>
+              </div>
+            </div>
+
+            <details id="sync-conflict-policy-disclosure" class="disclosure disclosure-compact sync-conflict-disclosure">
+              <summary id="sync-conflict-policy-summary">Conflict handling · Keep both (Recommended)</summary>
+              <div class="disclosure-body">
+                <div class="segmented" id="sync-conflict-policy-group" role="radiogroup" aria-label="Conflict handling">
+                  <button type="button" class="seg-btn active" data-conflict-policy="keep-both" role="radio" aria-checked="true">Keep both</button>
+                  <button type="button" class="seg-btn" data-conflict-policy="prefer-local" role="radio" aria-checked="false">Prefer local</button>
+                  <button type="button" class="seg-btn" data-conflict-policy="prefer-remote" role="radio" aria-checked="false">Prefer remote</button>
+                </div>
+              </div>
+            </details>
+
+            <div id="sync-config-error" class="inline-feedback is-err hidden" role="alert"></div>
+          </div>
+
+          <div class="modal-footer modal-footer-split">
+            <span id="sync-config-current-label" class="sync-footer-note">Current: Local only</span>
+            <div class="header-btn-group">
+              <button id="sync-config-cancel-btn" type="button" class="btn">Cancel</button>
+              <button id="sync-review-btn" type="button" class="btn btn-primary">
+                Review Migration…
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 2: Mandatory Preflight Review -->
+        <div id="sync-stage-review" class="hidden">
+          <div class="modal-body sync-modal-body">
+            <p class="sync-panel-note">
+              Review the migration plan before pausing services and copying files.
+            </p>
+            <div id="sync-review-summary" class="sync-review-list"></div>
+            <div id="sync-review-warnings" class="sync-review-warnings hidden"></div>
+          </div>
+          <div class="modal-footer modal-footer-split">
+            <button id="sync-review-back-btn" type="button" class="btn">Back</button>
+            <div class="header-btn-group">
+              <button id="sync-review-cancel-btn" type="button" class="btn">Cancel</button>
+              <button id="sync-migrate-confirm-btn" type="button" class="btn btn-primary">
+                Migrate &amp; Restart
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Blocking Migration Overlay -->
+    <div
+      id="modal-sync-migration"
+      class="modal-backdrop modal-backdrop-blocking hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="sync-migration-title"
+    >
+      <div class="modal-sheet modal-sheet-migration">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span id="sync-migration-spinner" class="inline-spinner" aria-hidden="true"></span>
+            <h2 id="sync-migration-title" class="modal-title">Migrating Knowledge Base</h2>
+            <span id="sync-migration-ws-chip" class="chip chip-muted">personal</span>
+          </div>
+        </div>
+        <div class="modal-body">
+          <p id="sync-migration-subtitle" class="sync-panel-note">
+            Services are paused while files are copied and verified safely.
+          </p>
+          <ol id="sync-migration-steps" class="sync-step-list"></ol>
+          <div id="sync-migration-error" class="inline-feedback is-err hidden" role="alert"></div>
+        </div>
+        <div id="sync-migration-footer" class="modal-footer hidden">
+          <button id="sync-migration-close-btn" type="button" class="btn btn-primary">Close</button>
         </div>
       </div>
     </div>

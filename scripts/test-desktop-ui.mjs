@@ -795,6 +795,132 @@ async function runTests() {
     console.log("PASS 7: consolidated runner Settings, label validation, and Apply & Restart Runner work cleanly");
   }
 
+  // 8. Per-KB Sync strip, Configure Sync modal, Recovery Banner, and Backups & Health Sync Health card
+  {
+    const syncCalls = [];
+    const { byId } = await bootApp(async (cmd, args) => {
+      syncCalls.push({ cmd, args });
+      if (cmd === "get_snapshot") {
+        return {
+          ...makeSnapshot({
+            status: makeStatus({
+              workspaces: [
+                {
+                  name: "personal",
+                  is_default: true,
+                  sync_path: null,
+                  sync_kind: "onedrive",
+                  sync_folder: "Escurel/personal",
+                  pack: "personal-kb",
+                  db_exists: true,
+                  ready: true,
+                  retrieval_mode: "hybrid",
+                  sync_conflict_count: 1,
+                  sync_conflict_paths: ["markdown/instances/note/a.conflict-mac.md"],
+                  sync_health: {
+                    kind: "onedrive",
+                    state: "degraded",
+                    target: "Escurel/personal",
+                    syncing: false,
+                    stale: false,
+                    auth_state: "ok",
+                    synced_count: 19,
+                    conflict_count: 1,
+                    error_count: 0,
+                    conflicts: [
+                      {
+                        path: "markdown/instances/note/a.conflict-mac.md",
+                        base_path: "markdown/instances/note/a.md",
+                        kind: "escurel_conflict",
+                        page_id: "markdown/instances/note/a.conflict-mac.md",
+                        detected_at: "2026-12-26T06:00:00Z",
+                      },
+                    ],
+                    errors: [],
+                    notices: ["peer_conflicts"],
+                  },
+                },
+              ],
+            }),
+          }),
+          maintenance_lock: null,
+          pending_migration: {
+            version: 1,
+            workspace: "personal",
+            phase: "copying_files",
+            files_total: 10,
+            files_copied: 4,
+            last_error: "disk full",
+          },
+        };
+      }
+      if (cmd === "get_sync_status_cmd") {
+        return {
+          workspace: "personal",
+          daemon_running: true,
+          sync_health: {
+            kind: "onedrive",
+            state: "degraded",
+            target: "Escurel/personal",
+            synced_count: 19,
+            conflict_count: 1,
+            error_count: 0,
+            conflicts: [],
+            errors: [],
+            notices: ["peer_conflicts"],
+          },
+          maintenance_lock: null,
+          pending_migration: null,
+          config: { kind: "onedrive", folder: "Escurel/personal" },
+          oauth: { provider: "onedrive", authenticated: true, state: "ok" },
+        };
+      }
+      if (cmd === "trigger_sync_now_cmd") {
+        return {
+          workspace: "personal",
+          triggered: true,
+          completed: true,
+          timed_out: false,
+          sync_health: {
+            kind: "onedrive",
+            state: "healthy",
+            target: "Escurel/personal",
+            synced_count: 20,
+            conflict_count: 0,
+            error_count: 0,
+            conflicts: [],
+            errors: [],
+            notices: [],
+          },
+        };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    assert.equal(byId.get("overview-sync-strip").classList.contains("hidden"), false);
+    assert.match(byId.get("overview-sync-pill-text").textContent, /1 conflict/);
+    assert.equal(byId.get("sync-recovery-banner").classList.contains("hidden"), false);
+    assert.match(byId.get("sync-recovery-detail").textContent, /disk full/);
+
+    await byId.get("overview-sync-now-btn").click();
+    await flushMicrotasks();
+    assert.ok(syncCalls.some((c) => c.cmd === "trigger_sync_now_cmd"));
+    assert.match(byId.get("overview-sync-pill-text").textContent, /OneDrive · Synced/);
+
+    await byId.get("overview-sync-configure-btn").click();
+    await flushMicrotasks();
+    assert.equal(byId.get("modal-sync-config").classList.contains("hidden"), false);
+    await byId.get("sync-config-close-btn").click();
+    assert.equal(byId.get("modal-sync-config").classList.contains("hidden"), true);
+
+    await byId.get("nav-health").click();
+    await flushMicrotasks();
+    assert.equal(byId.get("health-sync-card").classList.contains("hidden"), false);
+    assert.match(byId.get("health-sync-target").textContent, /OneDrive · Escurel\/personal/);
+    console.log("PASS 8: per-KB Sync strip, Recovery Banner, Configure Sync modal, and Sync Health card work cleanly");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

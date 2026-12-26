@@ -163,14 +163,143 @@ pub enum DaemonState {
     Stopped,
 }
 
+/// One sync conflict entry inside [`WorkspaceSyncHealth`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConflictInfo {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default)]
+    pub detected_at: String,
+}
+
+/// One sync error entry inside [`WorkspaceSyncHealth`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncErrorInfo {
+    pub path: String,
+    pub message: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+/// Canonical per-workspace sync health report (wire contract v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncHealth {
+    pub kind: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_secs: Option<u64>,
+    #[serde(default)]
+    pub syncing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_state: Option<String>,
+    #[serde(default)]
+    pub synced_count: usize,
+    #[serde(default)]
+    pub conflict_count: usize,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default)]
+    pub conflicts: Vec<SyncConflictInfo>,
+    #[serde(default)]
+    pub errors: Vec<SyncErrorInfo>,
+    #[serde(default)]
+    pub notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Active maintenance lock status (`server.lock` with `url = "maintenance://<purpose>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceLockStatus {
+    pub active: bool,
+    pub purpose: String,
+    pub pid: u32,
+    pub url: String,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    pub started_at: String,
+}
+
+/// Parameters forwarded to `escurel sync login <provider> --emit-device-code-json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SyncLoginArgs {
+    pub provider: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub sync_secs: Option<u64>,
+    #[serde(default)]
+    pub apply_config: Option<bool>,
+}
+
+/// Parameters forwarded to `escurel sync set` (`--dry-run --json` or `--emit-progress-json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SyncSetArgs {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub sync_secs: Option<u64>,
+    #[serde(default)]
+    pub source_policy: Option<String>,
+    #[serde(default)]
+    pub conflict_policy: Option<String>,
+    #[serde(default)]
+    pub skip_final_pull: Option<bool>,
+}
+
 /// Summary of a single configured workspace returned by `escurel status` or
 /// `escurel workspace list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
     pub name: String,
     pub is_default: bool,
     pub sync_path: Option<String>,
     pub sync_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_health: Option<WorkspaceSyncHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_migration: Option<Value>,
     pub pack: Option<String>,
     pub db_exists: bool,
     pub ready: Option<bool>,
@@ -279,6 +408,8 @@ pub struct ReadyzSummary {
     pub sync_conflict_count: usize,
     #[serde(default)]
     pub sync_conflict_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_health: Option<WorkspaceSyncHealth>,
 }
 
 /// Default GitHub Releases API endpoint for opt-in desktop update checks.
@@ -768,7 +899,40 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
     let sync_kind = sync_obj
         .and_then(|s| s.get("kind"))
         .and_then(Value::as_str)
+        .or_else(|| obj.get("sync_kind").and_then(Value::as_str))
         .map(str::to_owned);
+    let sync_folder = sync_obj
+        .and_then(|s| s.get("folder"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("sync_folder").and_then(Value::as_str))
+        .map(str::to_owned);
+    let sync_folder_id = sync_obj
+        .and_then(|s| s.get("folder_id"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("sync_folder_id").and_then(Value::as_str))
+        .map(str::to_owned);
+    let sync_client_id = sync_obj
+        .and_then(|s| s.get("client_id"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("sync_client_id").and_then(Value::as_str))
+        .map(str::to_owned);
+    let sync_device_name = sync_obj
+        .and_then(|s| s.get("device_name"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("sync_device_name").and_then(Value::as_str))
+        .map(str::to_owned);
+    let sync_secs = sync_obj
+        .and_then(|s| s.get("sync_secs"))
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("sync_secs").and_then(Value::as_u64));
+    let sync_health = obj
+        .get("sync_health")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<WorkspaceSyncHealth>(v.clone()).ok());
+    let pending_migration = obj
+        .get("pending_migration")
+        .filter(|v| !v.is_null())
+        .cloned();
     let pack = obj.get("pack").and_then(Value::as_str).map(str::to_owned);
     let db_exists = obj
         .get("db_exists")
@@ -782,10 +946,16 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
     let conflicts_val = obj
         .get("sync_conflicts")
         .or_else(|| obj.get("conflict_count"));
-    let sync_conflict_count = conflicts_val.and_then(count_conflict_value).unwrap_or(0);
+    let mut sync_conflict_count = conflicts_val.and_then(count_conflict_value).unwrap_or(0);
     let mut sync_conflict_paths = Vec::new();
     if let Some(cv) = conflicts_val {
         extract_conflict_paths(cv, &mut sync_conflict_paths);
+    }
+    if let Some(ref sh) = sync_health {
+        sync_conflict_count = sync_conflict_count.max(sh.conflict_count);
+        for c in &sh.conflicts {
+            push_unique_string(&mut sync_conflict_paths, &c.path);
+        }
     }
 
     Some(WorkspaceSummary {
@@ -793,6 +963,13 @@ fn parse_workspace_value(v: &Value, default_name: Option<&str>) -> Option<Worksp
         is_default,
         sync_path,
         sync_kind,
+        sync_folder,
+        sync_folder_id,
+        sync_client_id,
+        sync_device_name,
+        sync_secs,
+        sync_health,
+        pending_migration,
         pack,
         db_exists,
         ready,
@@ -1244,10 +1421,23 @@ pub fn parse_readyz_json(raw: &str) -> Result<ReadyzSummary, CliError> {
         extract_conflict_paths(val, &mut sync_conflict_paths);
     }
 
+    let sync_health = obj
+        .get("sync_health")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<WorkspaceSyncHealth>(v.clone()).ok());
+    let mut sync_conflict_count = watch_conflicts + peer_conflicts + direct_conflicts;
+    if let Some(ref sh) = sync_health {
+        sync_conflict_count = sync_conflict_count.max(sh.conflict_count);
+        for c in &sh.conflicts {
+            push_unique_string(&mut sync_conflict_paths, &c.path);
+        }
+    }
+
     Ok(ReadyzSummary {
         retrieval_mode,
-        sync_conflict_count: watch_conflicts + peer_conflicts + direct_conflicts,
+        sync_conflict_count,
         sync_conflict_paths,
+        sync_health,
     })
 }
 
@@ -1975,6 +2165,643 @@ pub fn build_restore_args(
 #[must_use]
 pub fn build_uninstall_dry_run_args() -> Vec<String> {
     vec!["uninstall".to_owned(), "--dry-run".to_owned()]
+}
+
+/// Strip OAuth tokens or secret keys recursively before returning sync payloads to WebView JS.
+pub fn redact_sync_secrets(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            const SENSITIVE_KEYS: &[&str] = &[
+                "access_token",
+                "refresh_token",
+                "id_token",
+                "client_secret",
+                "token",
+                "bearer_token",
+            ];
+            for key in SENSITIVE_KEYS {
+                map.remove(*key);
+            }
+            for child in map.values_mut() {
+                redact_sync_secrets(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_sync_secrets(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate an external OAuth verification URL before passing it to the OS opener.
+/// Strictly requires `https://` with a non-empty host and no whitespace, control chars, or userinfo.
+pub fn validate_https_verification_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("verification URL is empty".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "verification URL must not contain whitespace or control characters".to_owned(),
+        );
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "verification URL must start with https://".to_owned())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("verification URL has an invalid host".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn clean_opt_workspace(workspace: Option<&str>) -> Result<Option<String>, CliError> {
+    let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    validate_workspace_name(ws).map_err(CliError::new)?;
+    Ok(Some(ws.to_owned()))
+}
+
+/// Build CLI arguments for `escurel [--workspace <ws>] sync status --json`.
+pub fn build_sync_status_args(workspace: Option<&str>) -> Result<Vec<String>, CliError> {
+    let mut args = Vec::new();
+    if let Some(ws) = clean_opt_workspace(workspace)? {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    args.push("sync".to_owned());
+    args.push("status".to_owned());
+    args.push("--json".to_owned());
+    Ok(args)
+}
+
+/// Build CLI arguments for `escurel [--workspace <ws>] sync now [--timeout-ms <ms>] --json`.
+pub fn build_sync_now_args(
+    workspace: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<String>, CliError> {
+    let mut args = Vec::new();
+    if let Some(ws) = clean_opt_workspace(workspace)? {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    args.push("sync".to_owned());
+    args.push("now".to_owned());
+    if let Some(ms) = timeout_ms {
+        args.push("--timeout-ms".to_owned());
+        args.push(ms.to_string());
+    }
+    args.push("--json".to_owned());
+    Ok(args)
+}
+
+/// Build CLI arguments for `escurel sync login <onedrive|gdrive> ... --emit-device-code-json`.
+pub fn build_sync_login_args(req: &SyncLoginArgs) -> Result<Vec<String>, CliError> {
+    let provider = match req.provider.trim().to_ascii_lowercase().as_str() {
+        "onedrive" | "graph" => "onedrive",
+        "gdrive" | "google_drive" | "drive" => "gdrive",
+        other => {
+            return Err(CliError::new(format!(
+                "unsupported OAuth sync provider `{other}` (expected `onedrive` or `gdrive`)"
+            )));
+        }
+    };
+    let mut args = vec!["sync".to_owned(), "login".to_owned(), provider.to_owned()];
+    if let Some(ws) = clean_opt_workspace(req.workspace.as_deref())? {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    if let Some(cid) = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--client-id".to_owned());
+        args.push(cid.to_owned());
+    }
+    if let Some(folder) = req
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--folder".to_owned());
+        args.push(folder.to_owned());
+    }
+    if let Some(dev) = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--device-name".to_owned());
+        args.push(dev.to_owned());
+    }
+    if let Some(secs) = req.sync_secs
+        && secs > 0
+    {
+        args.push("--sync-secs".to_owned());
+        args.push(secs.to_string());
+    }
+    if req.apply_config == Some(true) {
+        args.push("--apply-config".to_owned());
+    }
+    args.push("--emit-device-code-json".to_owned());
+    Ok(args)
+}
+
+/// Build CLI arguments for `escurel sync set` using an explicit OS and environment.
+pub fn build_sync_set_args_with_env(
+    req: &SyncSetArgs,
+    dry_run: bool,
+    emit_progress: bool,
+    os: TargetOs,
+    env: &dyn EnvLookup,
+) -> Result<Vec<String>, CliError> {
+    let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "local" => "local",
+        "local_folder" => "local_folder",
+        "onedrive" | "graph" => "onedrive",
+        "gdrive" | "google_drive" | "drive" => "gdrive",
+        other => {
+            return Err(CliError::new(format!(
+                "unsupported sync kind `{other}` (expected local, local_folder, onedrive, or gdrive)"
+            )));
+        }
+    };
+    let mut args = vec![
+        "sync".to_owned(),
+        "set".to_owned(),
+        "--kind".to_owned(),
+        kind.to_owned(),
+    ];
+    if let Some(ws) = clean_opt_workspace(req.workspace.as_deref())? {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_tilde_for(raw_path, os, env);
+        args.push("--path".to_owned());
+        args.push(expanded.to_string_lossy().into_owned());
+    }
+    if let Some(folder) = req
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--folder".to_owned());
+        args.push(folder.to_owned());
+    }
+    if let Some(fid) = req
+        .folder_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--folder-id".to_owned());
+        args.push(fid.to_owned());
+    }
+    if let Some(cid) = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--client-id".to_owned());
+        args.push(cid.to_owned());
+    }
+    if let Some(dev) = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--device-name".to_owned());
+        args.push(dev.to_owned());
+    }
+    if let Some(secs) = req.sync_secs
+        && secs > 0
+    {
+        args.push("--sync-secs".to_owned());
+        args.push(secs.to_string());
+    }
+    if let Some(sp) = req
+        .source_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = match sp.to_ascii_lowercase().as_str() {
+            "keep" => "keep",
+            "move" => "move",
+            other => {
+                return Err(CliError::new(format!(
+                    "unsupported source policy `{other}` (expected keep or move)"
+                )));
+            }
+        };
+        args.push("--source-policy".to_owned());
+        args.push(normalized.to_owned());
+    }
+    if let Some(cp) = req
+        .conflict_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = match cp.to_ascii_lowercase().as_str() {
+            "keep-both" | "keep_both" => "keep-both",
+            "prefer-local" | "prefer_local" => "prefer-local",
+            "prefer-remote" | "prefer_remote" => "prefer-remote",
+            other => {
+                return Err(CliError::new(format!(
+                    "unsupported conflict policy `{other}` (expected keep-both, prefer-local, or prefer-remote)"
+                )));
+            }
+        };
+        args.push("--conflict-policy".to_owned());
+        args.push(normalized.to_owned());
+    }
+    if req.skip_final_pull == Some(true) {
+        args.push("--skip-final-pull".to_owned());
+    }
+    if dry_run {
+        args.push("--dry-run".to_owned());
+        args.push("--json".to_owned());
+    } else if emit_progress {
+        args.push("--emit-progress-json".to_owned());
+    } else {
+        args.push("--json".to_owned());
+    }
+    Ok(args)
+}
+
+/// Build CLI arguments for `escurel sync set` using the current OS and process env.
+pub fn build_sync_set_args(
+    req: &SyncSetArgs,
+    dry_run: bool,
+    emit_progress: bool,
+) -> Result<Vec<String>, CliError> {
+    build_sync_set_args_with_env(
+        req,
+        dry_run,
+        emit_progress,
+        TargetOs::current(),
+        &ProcessEnv,
+    )
+}
+
+/// Build CLI arguments for `escurel sync recover [--workspace <ws>] --rollback|--resume`.
+pub fn build_sync_recover_args(
+    workspace: Option<&str>,
+    mode: &str,
+    emit_progress: bool,
+) -> Result<Vec<String>, CliError> {
+    let flag = match mode.trim().to_ascii_lowercase().as_str() {
+        "rollback" => "--rollback",
+        "resume" => "--resume",
+        other => {
+            return Err(CliError::new(format!(
+                "unsupported recovery mode `{other}` (expected rollback or resume)"
+            )));
+        }
+    };
+    let mut args = vec!["sync".to_owned(), "recover".to_owned()];
+    if let Some(ws) = clean_opt_workspace(workspace)? {
+        args.push("--workspace".to_owned());
+        args.push(ws);
+    }
+    args.push(flag.to_owned());
+    if emit_progress {
+        args.push("--emit-progress-json".to_owned());
+    } else {
+        args.push("--json".to_owned());
+    }
+    Ok(args)
+}
+
+fn is_lock_held(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join("server.lock");
+    let guard_path = data_dir.join("server.lock.guard");
+    if let Ok(guard) = std::fs::OpenOptions::new().read(true).open(&guard_path) {
+        return match guard.try_lock_shared() {
+            Ok(()) => {
+                let _ = guard.unlock();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(_) => false,
+        };
+    }
+    #[cfg(unix)]
+    if let Ok(legacy) = std::fs::OpenOptions::new().read(true).open(&lock_path) {
+        return match legacy.try_lock_shared() {
+            Ok(()) => {
+                let _ = legacy.unlock();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(_) => false,
+        };
+    }
+    let _ = lock_path;
+    false
+}
+
+/// Inspect `<data_dir>/server.lock` for an active `maintenance://<purpose>` lock.
+#[must_use]
+pub fn inspect_maintenance_lock(data_dir: &Path) -> Option<MaintenanceLockStatus> {
+    let lock_path = data_dir.join("server.lock");
+    let raw = std::fs::read_to_string(&lock_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("state").and_then(Value::as_str) == Some("stopped") {
+        return None;
+    }
+    let url = val.get("url").and_then(Value::as_str)?.trim();
+    let purpose = url.strip_prefix("maintenance://")?.trim();
+    if purpose.is_empty() || !is_lock_held(data_dir) {
+        return None;
+    }
+    let pid = val
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(0);
+    let workspaces = val
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let started_at = val
+        .get("started_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(MaintenanceLockStatus {
+        active: true,
+        purpose: purpose.to_owned(),
+        pid,
+        url: url.to_owned(),
+        workspaces,
+        started_at,
+    })
+}
+
+/// Derive a fallback [`MaintenanceLockStatus`] if `escurel status` itself reports a maintenance URL.
+#[must_use]
+pub fn maintenance_lock_from_status(status: &DaemonStatus) -> Option<MaintenanceLockStatus> {
+    if !status.running {
+        return None;
+    }
+    let url = status.listen_url.as_deref()?.trim();
+    let purpose = url.strip_prefix("maintenance://")?.trim();
+    if purpose.is_empty() {
+        return None;
+    }
+    Some(MaintenanceLockStatus {
+        active: true,
+        purpose: purpose.to_owned(),
+        pid: status.pid.unwrap_or(0),
+        url: url.to_owned(),
+        workspaces: status.active_workspace.iter().cloned().collect(),
+        started_at: String::new(),
+    })
+}
+
+/// Inspect `<data_dir>/workspaces/<ws>/sync-migration.journal.json` for an unfinished migration.
+#[must_use]
+pub fn inspect_pending_migration_journal(data_dir: &Path, workspace: &str) -> Option<Value> {
+    let ws = workspace.trim();
+    if validate_workspace_name(ws).is_err() {
+        return None;
+    }
+    let path = data_dir
+        .join("workspaces")
+        .join(ws)
+        .join("sync-migration.journal.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut val: Value = serde_json::from_str(&raw).ok()?;
+    let phase = val.get("phase").and_then(Value::as_str).unwrap_or("");
+    if phase == "completed" || phase == "rolled_back" {
+        return None;
+    }
+    redact_sync_secrets(&mut val);
+    Some(val)
+}
+
+/// Parse one NDJSON event line from `escurel sync ...`, redacting any sensitive token keys.
+#[must_use]
+pub fn parse_sync_ndjson_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let mut val: Value = serde_json::from_str(trimmed).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    redact_sync_secrets(&mut val);
+    Some(val)
+}
+
+/// Stream NDJSON lines from a long-running `escurel sync` command using private temp files.
+///
+/// Tailing a private temp file while polling `child.try_wait()` ensures:
+/// 1. Real-time line-by-line event emission for device-code OAuth and migration steps.
+/// 2. Zero Windows handle-inheritance hang when `escurel sync set` restarts detached daemons.
+/// 3. Immediate cooperative cancellation via `cancel` (`sync_login_cancel_cmd`).
+pub fn stream_cli_ndjson(
+    bin: &Path,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_event: impl FnMut(Value),
+) -> Result<Option<Value>, CliError> {
+    use std::io::Seek as _;
+
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let dir = ensure_cli_capture_dir()?;
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_path = dir.join(format!("{pid}-stream-{seq}-out.tmp"));
+    let err_path = dir.join(format!("{pid}-stream-{seq}-err.tmp"));
+
+    let out_file = create_capture_file(&out_path)?;
+    let err_file = match create_capture_file(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    configure_no_window(&mut cmd);
+
+    let mut child = match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::from(err_file))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return Err(CliError::new(format!(
+                "failed to execute {}: {e}",
+                bin.display()
+            )));
+        }
+    };
+
+    let mut read_offset: u64 = 0;
+    let mut partial = String::new();
+    let mut last_event: Option<Value> = None;
+
+    let mut drain_stdout = |flush_tail: bool| {
+        if let Ok(mut f) = std::fs::File::open(&out_path)
+            && f.seek(std::io::SeekFrom::Start(read_offset)).is_ok()
+        {
+            let mut chunk = Vec::new();
+            if let Ok(n) = f.read_to_end(&mut chunk)
+                && n > 0
+            {
+                read_offset += n as u64;
+                partial.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        while let Some(pos) = partial.find('\n') {
+            let line = partial[..pos].to_owned();
+            partial.drain(..=pos);
+            if let Some(ev) = parse_sync_ndjson_line(&line) {
+                last_event = Some(ev.clone());
+                on_event(ev);
+            }
+        }
+        if flush_tail && !partial.trim().is_empty() {
+            let line = std::mem::take(&mut partial);
+            if let Some(ev) = parse_sync_ndjson_line(&line) {
+                last_event = Some(ev.clone());
+                on_event(ev);
+            }
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        drain_stdout(false);
+
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return Err(CliError::new("cancelled"));
+        }
+
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_path);
+                    let _ = std::fs::remove_file(&err_path);
+                    return Err(CliError::new(format!(
+                        "timed out waiting for `escurel {}`",
+                        args.join(" ")
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&out_path);
+                let _ = std::fs::remove_file(&err_path);
+                return Err(CliError::new(format!(
+                    "failed waiting for {}: {e}",
+                    bin.display()
+                )));
+            }
+        }
+    };
+
+    drain_stdout(true);
+    let stderr_bytes = std::fs::read(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let from_last_event = last_event
+            .as_ref()
+            .filter(|ev| ev.get("event").and_then(Value::as_str) == Some("error"))
+            .and_then(|ev| ev.get("error").and_then(Value::as_str))
+            .map(str::to_owned);
+        let detail = from_last_event
+            .or_else(|| {
+                let trimmed = stderr.trim();
+                (!trimmed.is_empty()).then(|| sanitize_cli_failure(trimmed))
+            })
+            .unwrap_or_else(|| format!("exit status {status}"));
+        return Err(CliError::new(detail));
+    }
+
+    Ok(last_event)
+}
+
+/// Invoke `escurel sync status [--workspace <ws>] --json`.
+pub fn run_sync_status(bin: &Path, workspace: Option<&str>) -> Result<Value, CliError> {
+    let args = build_sync_status_args(workspace)?;
+    let mut val = run_cli_json_value(bin, &args)?;
+    redact_sync_secrets(&mut val);
+    Ok(val)
+}
+
+/// Invoke `escurel sync now [--workspace <ws>] [--timeout-ms <ms>] --json`.
+pub fn run_sync_now(
+    bin: &Path,
+    workspace: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, CliError> {
+    let args = build_sync_now_args(workspace, timeout_ms)?;
+    let mut val = run_cli_json_value(bin, &args)?;
+    redact_sync_secrets(&mut val);
+    Ok(val)
+}
+
+/// Invoke `escurel sync set ... --dry-run --json`.
+pub fn run_sync_preview(bin: &Path, req: &SyncSetArgs) -> Result<Value, CliError> {
+    let args = build_sync_set_args(req, true, false)?;
+    let mut val = run_cli_json_value(bin, &args)?;
+    redact_sync_secrets(&mut val);
+    Ok(val)
+}
+
+/// Invoke `escurel sync recover [--workspace <ws>] --rollback|--resume --json`.
+pub fn run_sync_recover(
+    bin: &Path,
+    workspace: Option<&str>,
+    mode: &str,
+) -> Result<Value, CliError> {
+    let args = build_sync_recover_args(workspace, mode, false)?;
+    let mut val = run_cli_json_value(bin, &args)?;
+    redact_sync_secrets(&mut val);
+    Ok(val)
 }
 
 /// Return `path` if it exists on disk, or walk up to its nearest existing ancestor directory.
@@ -3733,6 +4560,9 @@ pub fn enrich_status_with_readyz(status: &mut DaemonStatus) {
             if ws.retrieval_mode.is_none() {
                 ws.retrieval_mode = rz.retrieval_mode;
             }
+            if let Some(sh) = rz.sync_health {
+                ws.sync_health = Some(sh);
+            }
         }
         total_conflicts += ws.sync_conflict_count;
     }
@@ -5279,6 +6109,7 @@ mod tests {
                     retrieval_mode: Some("fts_only".to_owned()),
                     sync_conflict_count: 0,
                     sync_conflict_paths: Vec::new(),
+                    ..Default::default()
                 },
                 WorkspaceSummary {
                     name: "work".to_owned(),
@@ -5291,6 +6122,7 @@ mod tests {
                     retrieval_mode: Some("hybrid".to_owned()),
                     sync_conflict_count: 0,
                     sync_conflict_paths: Vec::new(),
+                    ..Default::default()
                 },
             ],
         };
@@ -5503,6 +6335,7 @@ esac
                 retrieval_mode: None,
                 sync_conflict_count: 0,
                 sync_conflict_paths: Vec::new(),
+                ..Default::default()
             }],
         };
 
@@ -5696,6 +6529,7 @@ esac
                 retrieval_mode: None,
                 sync_conflict_count: 0,
                 sync_conflict_paths: Vec::new(),
+                ..Default::default()
             }],
         };
 
@@ -7307,6 +8141,7 @@ echo "{\"args\":\"$*\"}"
                 retrieval_mode: Some("fts_only".to_owned()),
                 sync_conflict_count: 0,
                 sync_conflict_paths: Vec::new(),
+                ..Default::default()
             }],
             runner: Some(RunnerStatus {
                 running: true,
@@ -7787,5 +8622,418 @@ echo "{\"args\":\"$*\"}"
             "run_cli blocked on grandchild holding stdio open ({:?})",
             started.elapsed()
         );
+    }
+
+    // --- Per-KB Sync Configuration, Migration & Health Bridge Tests ---
+
+    #[test]
+    fn parse_status_and_readyz_extract_sync_folder_and_health() {
+        let status_json = r#"{
+            "running": true,
+            "pid": 1234,
+            "url": "http://127.0.0.1:18420",
+            "default_workspace": "personal",
+            "config_exists": true,
+            "workspaces": [
+                {
+                    "name": "personal",
+                    "default": true,
+                    "pack": "personal-kb",
+                    "db_exists": true,
+                    "sync": {
+                        "kind": "gdrive",
+                        "folder": "Escurel/personal",
+                        "folder_id": "gd-folder-99",
+                        "client_id": "google-client-123",
+                        "device_name": "MacBook",
+                        "sync_secs": 45
+                    }
+                }
+            ]
+        }"#;
+        let st = parse_status_json(status_json).unwrap();
+        assert_eq!(st.workspaces.len(), 1);
+        let ws = &st.workspaces[0];
+        assert_eq!(ws.sync_kind.as_deref(), Some("gdrive"));
+        assert_eq!(ws.sync_folder.as_deref(), Some("Escurel/personal"));
+        assert_eq!(ws.sync_folder_id.as_deref(), Some("gd-folder-99"));
+        assert_eq!(ws.sync_client_id.as_deref(), Some("google-client-123"));
+        assert_eq!(ws.sync_device_name.as_deref(), Some("MacBook"));
+        assert_eq!(ws.sync_secs, Some(45));
+
+        let readyz_json = r#"{
+            "components": { "semantic_search": true },
+            "sync_health": {
+                "kind": "gdrive",
+                "state": "degraded",
+                "target": "Escurel/personal",
+                "folder_id": "gd-folder-99",
+                "device_name": "MacBook",
+                "sync_secs": 45,
+                "syncing": false,
+                "last_sync_at": "2026-12-26T06:00:00Z",
+                "stale": false,
+                "auth_state": "ok",
+                "synced_count": 42,
+                "conflict_count": 1,
+                "error_count": 0,
+                "conflicts": [
+                    {
+                        "path": "markdown/instances/note/n1.conflict-mac-123.md",
+                        "base_path": "markdown/instances/note/n1.md",
+                        "kind": "escurel_conflict",
+                        "page_id": "markdown/instances/note/n1.conflict-mac-123.md",
+                        "detected_at": "2026-12-26T05:59:00Z"
+                    }
+                ],
+                "errors": [],
+                "notices": ["peer_conflicts"],
+                "remediation": "Review conflict copy in Explore."
+            }
+        }"#;
+        let rz = parse_readyz_json(readyz_json).unwrap();
+        let sh = rz.sync_health.expect("expected sync_health");
+        assert_eq!(sh.kind, "gdrive");
+        assert_eq!(sh.state, "degraded");
+        assert_eq!(sh.folder_id.as_deref(), Some("gd-folder-99"));
+        assert_eq!(sh.synced_count, 42);
+        assert_eq!(sh.conflict_count, 1);
+        assert_eq!(sh.conflicts.len(), 1);
+        assert_eq!(
+            sh.conflicts[0].page_id.as_deref(),
+            Some("markdown/instances/note/n1.conflict-mac-123.md")
+        );
+        assert_eq!(rz.sync_conflict_count, 1);
+        assert_eq!(
+            rz.sync_conflict_paths,
+            vec!["markdown/instances/note/n1.conflict-mac-123.md"]
+        );
+    }
+
+    #[test]
+    fn sync_cli_arg_builders_match_frozen_contract_and_validate() {
+        assert_eq!(
+            build_sync_status_args(Some("personal")).unwrap(),
+            vec!["--workspace", "personal", "sync", "status", "--json"]
+        );
+        assert_eq!(
+            build_sync_status_args(None).unwrap(),
+            vec!["sync", "status", "--json"]
+        );
+        assert!(build_sync_status_args(Some("../evil")).is_err());
+
+        assert_eq!(
+            build_sync_now_args(Some("work"), Some(15000)).unwrap(),
+            vec![
+                "--workspace",
+                "work",
+                "sync",
+                "now",
+                "--timeout-ms",
+                "15000",
+                "--json"
+            ]
+        );
+
+        let login_args = build_sync_login_args(&SyncLoginArgs {
+            provider: "onedrive".to_owned(),
+            workspace: Some("personal".to_owned()),
+            client_id: Some("cid-1".to_owned()),
+            folder: Some("Escurel/personal".to_owned()),
+            device_name: Some("MacBook".to_owned()),
+            sync_secs: Some(30),
+            apply_config: Some(false),
+        })
+        .unwrap();
+        assert_eq!(
+            login_args,
+            vec![
+                "sync",
+                "login",
+                "onedrive",
+                "--workspace",
+                "personal",
+                "--client-id",
+                "cid-1",
+                "--folder",
+                "Escurel/personal",
+                "--device-name",
+                "MacBook",
+                "--sync-secs",
+                "30",
+                "--emit-device-code-json"
+            ]
+        );
+        assert!(
+            build_sync_login_args(&SyncLoginArgs {
+                provider: "dropbox".to_owned(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let env = map_env(&[("HOME", "/home/alice")]);
+        let set_args = build_sync_set_args_with_env(
+            &SyncSetArgs {
+                workspace: Some("personal".to_owned()),
+                kind: "local_folder".to_owned(),
+                path: Some("~/iCloud/Escurel/personal".to_owned()),
+                source_policy: Some("move".to_owned()),
+                conflict_policy: Some("keep_both".to_owned()),
+                ..Default::default()
+            },
+            true,
+            false,
+            TargetOs::Linux,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            set_args,
+            vec![
+                "sync",
+                "set",
+                "--kind",
+                "local_folder",
+                "--workspace",
+                "personal",
+                "--path",
+                "/home/alice/iCloud/Escurel/personal",
+                "--source-policy",
+                "move",
+                "--conflict-policy",
+                "keep-both",
+                "--dry-run",
+                "--json"
+            ]
+        );
+
+        let progress_args = build_sync_set_args_with_env(
+            &SyncSetArgs {
+                workspace: Some("personal".to_owned()),
+                kind: "gdrive".to_owned(),
+                folder: Some("Escurel/personal".to_owned()),
+                folder_id: Some("gd-1".to_owned()),
+                client_id: Some("gc-1".to_owned()),
+                device_name: Some("Air".to_owned()),
+                sync_secs: Some(60),
+                skip_final_pull: Some(true),
+                ..Default::default()
+            },
+            false,
+            true,
+            TargetOs::Linux,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            progress_args,
+            vec![
+                "sync",
+                "set",
+                "--kind",
+                "gdrive",
+                "--workspace",
+                "personal",
+                "--folder",
+                "Escurel/personal",
+                "--folder-id",
+                "gd-1",
+                "--client-id",
+                "gc-1",
+                "--device-name",
+                "Air",
+                "--sync-secs",
+                "60",
+                "--skip-final-pull",
+                "--emit-progress-json"
+            ]
+        );
+
+        assert_eq!(
+            build_sync_recover_args(Some("personal"), "rollback", false).unwrap(),
+            vec![
+                "sync",
+                "recover",
+                "--workspace",
+                "personal",
+                "--rollback",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            build_sync_recover_args(Some("personal"), "resume", false).unwrap(),
+            vec![
+                "sync",
+                "recover",
+                "--workspace",
+                "personal",
+                "--resume",
+                "--json"
+            ]
+        );
+        assert!(build_sync_recover_args(Some("personal"), "delete", false).is_err());
+    }
+
+    #[test]
+    fn redact_sync_secrets_strips_oauth_tokens_but_keeps_safe_fields() {
+        let mut val = serde_json::json!({
+            "event": "authenticated",
+            "provider": "onedrive",
+            "client_id": "pub-cid",
+            "token_path": "/data/oauth/personal-onedrive.json",
+            "access_token": "secret-access-token",
+            "refresh_token": "secret-refresh-token",
+            "oauth": {
+                "has_refresh_token": true,
+                "id_token": "secret-id-token",
+                "state": "ok"
+            }
+        });
+        redact_sync_secrets(&mut val);
+        assert!(val.get("access_token").is_none());
+        assert!(val.get("refresh_token").is_none());
+        assert!(val["oauth"].get("id_token").is_none());
+        assert_eq!(val["client_id"], "pub-cid");
+        assert_eq!(val["token_path"], "/data/oauth/personal-onedrive.json");
+        assert_eq!(val["oauth"]["has_refresh_token"], true);
+        assert_eq!(val["oauth"]["state"], "ok");
+    }
+
+    #[test]
+    fn validate_https_verification_url_enforces_https() {
+        assert_eq!(
+            validate_https_verification_url("https://microsoft.com/devicelogin").unwrap(),
+            "https://microsoft.com/devicelogin"
+        );
+        assert!(validate_https_verification_url("http://microsoft.com/devicelogin").is_err());
+        assert!(validate_https_verification_url("file:///etc/passwd").is_err());
+        assert!(validate_https_verification_url("javascript:alert(1)").is_err());
+        assert!(validate_https_verification_url("https://bad host/path").is_err());
+    }
+
+    #[test]
+    fn inspect_maintenance_lock_and_pending_journal_detect_active_states() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path();
+
+        // Initially none.
+        assert!(inspect_maintenance_lock(data_dir).is_none());
+        assert!(inspect_pending_migration_journal(data_dir, "personal").is_none());
+
+        // Active maintenance lock held via server.lock.guard.
+        let lock_path = data_dir.join("server.lock");
+        let guard_path = data_dir.join("server.lock.guard");
+        std::fs::write(
+            &lock_path,
+            r#"{"pid":4242,"url":"maintenance://sync-migrate","workspaces":["personal"],"started_at":"2026-12-26T06:00:00Z"}"#,
+        )
+        .unwrap();
+        let guard_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&guard_path)
+            .unwrap();
+        guard_file.try_lock().unwrap();
+
+        let ml = inspect_maintenance_lock(data_dir).expect("active maintenance lock");
+        assert!(ml.active);
+        assert_eq!(ml.purpose, "sync-migrate");
+        assert_eq!(ml.pid, 4242);
+        assert_eq!(ml.workspaces, vec!["personal"]);
+
+        // Once unlocked, stale file is NOT reported as active maintenance.
+        guard_file.unlock().unwrap();
+        assert!(inspect_maintenance_lock(data_dir).is_none());
+
+        // Pending migration journal detection.
+        let ws_dir = data_dir.join("workspaces").join("personal");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let journal_path = ws_dir.join("sync-migration.journal.json");
+        std::fs::write(
+            &journal_path,
+            r#"{"version":1,"workspace":"personal","phase":"copying_files","files_total":10,"files_copied":4}"#,
+        )
+        .unwrap();
+        let pending = inspect_pending_migration_journal(data_dir, "personal")
+            .expect("unfinished journal detected");
+        assert_eq!(pending["phase"], "copying_files");
+
+        // Completed journal is ignored.
+        std::fs::write(
+            &journal_path,
+            r#"{"version":1,"workspace":"personal","phase":"completed"}"#,
+        )
+        .unwrap();
+        assert!(inspect_pending_migration_journal(data_dir, "personal").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_cli_ndjson_streams_events_redacts_secrets_and_supports_cancel() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("fake-sync.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+printf '{\"event\":\"step\",\"step\":\"stopping_services\",\"status\":\"completed\"}\\n'\n\
+printf '{\"event\":\"step\",\"step\":\"copying_files\",\"status\":\"in_progress\",\"files_copied\":4,\"files_total\":10,\"access_token\":\"leak-me\"}\\n'\n\
+sleep 10 &\n\
+printf '{\"event\":\"completed\",\"workspace\":\"personal\",\"files_copied\":10}\\n'\n\
+exit 0\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut seen = Vec::new();
+        let started = std::time::Instant::now();
+        let last = stream_cli_ndjson(&script, &[], Duration::from_secs(10), None, |ev| {
+            seen.push(ev);
+        })
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["step"], "stopping_services");
+        assert!(seen[1].get("access_token").is_none());
+        assert_eq!(last.unwrap()["event"], "completed");
+
+        // Cancellation test.
+        let slow = tmp.path().join("slow-login.sh");
+        std::fs::write(
+            &slow,
+            "#!/bin/sh\n\
+printf '{\"event\":\"device_code\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://microsoft.com/devicelogin\"}\\n'\n\
+sleep 30\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&slow).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&slow, perms2).unwrap();
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_on_code = std::sync::Arc::clone(&cancel);
+        let mut login_events = Vec::new();
+        let res = stream_cli_ndjson(
+            &slow,
+            &[],
+            Duration::from_secs(10),
+            Some(cancel.as_ref()),
+            |ev| {
+                if ev.get("event").and_then(Value::as_str) == Some("device_code") {
+                    cancel_on_code.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                login_events.push(ev);
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(login_events.len(), 1);
+        assert_eq!(login_events[0]["user_code"], "ABCD-1234");
     }
 }
