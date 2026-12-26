@@ -3521,6 +3521,23 @@ mod tests {
         assert_eq!(zero.snapshot_publish_secs, Some(0), "explicit 0 is Some(0)");
     }
 
+    // `ESCUREL_LAKE_FILE_RETENTION_SECS`: retired Parquet files outlive their snapshots for a week by
+    // default (the catalog's PITR window), `0` deletes them with their last snapshot.
+    #[test]
+    fn lake_file_retention_defaults_to_a_week_and_zero_deletes_at_once() {
+        assert_eq!(
+            cfg_from(&[]).lake_file_retention,
+            std::time::Duration::from_secs(7 * 24 * 3600)
+        );
+        assert_eq!(
+            cfg_from(&[("ESCUREL_LAKE_FILE_RETENTION_SECS", "0")]).lake_file_retention,
+            std::time::Duration::ZERO
+        );
+        let map: HashMap<String, String> =
+            [("ESCUREL_LAKE_FILE_RETENTION_SECS".to_owned(), "a week".to_owned())].into();
+        assert!(EscurelConfig::from_source(&|k: &str| map.get(k).cloned()).is_err());
+    }
+
     #[test]
     fn publish_secs_explicit_zero_disables_even_with_lake_appends() {
         assert_eq!(resolve_publish_secs(Some(0), true), 0);
