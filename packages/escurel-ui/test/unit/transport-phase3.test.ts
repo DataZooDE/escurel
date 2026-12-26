@@ -49,7 +49,10 @@ describe('Phase 3B wire contracts', () => {
       mime: 'text/plain',
       title: 'nordic-freight',
       body: 'Started from the workbench.',
-      provenance: { manual: { mode: 'plan', harness: 'claude-code' } },
+      provenance: {
+        manual: { mode: 'plan', harness: 'claude-code' },
+        requires: { harness: 'claude-code' },
+      },
     });
 
     const unassigned = buildManualTriggerEvent({

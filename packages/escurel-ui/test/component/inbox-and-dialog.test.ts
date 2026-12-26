@@ -117,7 +117,8 @@ describe('<escurel-trigger-dialog> focus (UI-40)', () => {
       closeFired = true;
     });
 
-    const startBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="start-runner"]')!;
+    const runTarget = el.shadowRoot!.querySelector('escurel-run-target')!;
+    const startBtn = runTarget.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="start-runner"]')!;
     startBtn.click();
     expect(dialogOpenDuringStartRunner).to.equal(false);
     expect(closeFired).to.equal(true);

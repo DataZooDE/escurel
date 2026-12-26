@@ -2,6 +2,7 @@ export type {
   SkillField,
   SkillParam,
   SkillBlock,
+  ThinkingLevel,
   Skill,
   SkillAction,
   ListInstancesRequest,
@@ -117,3 +118,4 @@ export * from './threadLayout';
 export * from './firstView';
 export * from './toolProfiles';
 export * from './transcript';
+export * from './routing';

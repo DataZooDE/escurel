@@ -13,7 +13,15 @@ import {
   type RunControlInput,
 } from '../../transport/types';
 import type { Event as EscurelEvent, LineageNode, Runtime, Skill } from '../../shared/types';
-import { buildRunView, mergeToolCallPage, runStatusOf } from '../../shared/runModel';
+import {
+  buildRunView,
+  collectRecentRuns,
+  mergeToolCallPage,
+  pickRunTitle,
+  type RecentRunEntry,
+} from '../../shared/runModel';
+import { runtimeDisplayName, userLabels } from '../../shared/routing';
+export { collectRecentRuns };
 import { runHeading } from '../../shared/runTitle';
 import { statusWord } from '../../shared/runWording';
 import { formatDateTime, formatShortDate, toIsoUtc } from '../../shared/time';
@@ -46,87 +54,8 @@ import type {
   Wire,
 } from '../../shared/protocol';
 
-interface RecentRunEntry {
-  runId: string;
-  shortId: string;
-  title: string;
-  status: string;
-  at?: string;
-}
-
-const BOOKKEEPING_EVENT_TITLES = new Set([
-  'run-started',
-  'run-finished',
-  'run-planned',
-  'run-failed',
-  'run-cancelled',
-  'run-dead-letter',
-  'run-progress',
-  'run-heartbeat',
-  'run-attempt',
-  'run-inject',
-]);
-
 function shortRunId(runId: string): string {
   return runId.length > 6 ? runId.slice(-6) : runId;
-}
-
-function isRunEvent(e: EscurelEvent): boolean {
-  return e.label_skill === 'escurel:run';
-}
-
-function pickRunTitle(events: readonly EscurelEvent[], runId: string): string {
-  // The runner's own events name a lifecycle step, never the work: a title comes from anything else.
-  for (const e of events) {
-    if (isRunEvent(e)) continue;
-    const t = (e.title ?? '').trim();
-    if (t && !BOOKKEEPING_EVENT_TITLES.has(t.toLowerCase()) && t !== runId) {
-      return t;
-    }
-  }
-  for (const e of events) {
-    const runner = e.provenance?.runner as { skill?: unknown } | undefined;
-    if (typeof runner?.skill === 'string' && runner.skill.trim() && !runner.skill.startsWith('escurel:')) {
-      return runner.skill.trim();
-    }
-    const manual = e.provenance?.manual as { skill?: unknown } | undefined;
-    if (typeof manual?.skill === 'string' && manual.skill.trim() && !manual.skill.startsWith('escurel:')) {
-      return manual.skill.trim();
-    }
-  }
-  for (const e of events) {
-    if (e.label_skill && !e.label_skill.startsWith('escurel:')) {
-      return e.label_skill;
-    }
-  }
-  return 'Run';
-}
-
-export function collectRecentRuns(events: readonly EscurelEvent[]): RecentRunEntry[] {
-  const byRun = new Map<string, EscurelEvent[]>();
-  const order: string[] = [];
-  for (const e of events) {
-    const rid = typeof e.run_id === 'string' && e.run_id.trim() ? e.run_id.trim() : undefined;
-    if (!rid) continue;
-    const list = byRun.get(rid);
-    if (list) {
-      list.push(e);
-    } else {
-      byRun.set(rid, [e]);
-      order.push(rid);
-    }
-  }
-  return order.map((rid) => {
-    const group = byRun.get(rid)!;
-    const latest = group[0]!;
-    return {
-      runId: rid,
-      shortId: shortRunId(rid),
-      title: pickRunTitle(group, rid),
-      status: statusWord(runStatusOf(group)),
-      ...(latest.at ? { at: latest.at } : {}),
-    };
-  });
 }
 
 function toneForStatus(kind: ThreadNodeKind, state: string | null): NodeTone {
@@ -236,6 +165,10 @@ function toRunView(
   const isApproved = base.status.trim().toLowerCase() === 'planned' && approvedPlans.has(runId);
   const skill = skillFromEventsAndNode(node, events);
   const harness = base.harness ?? manualHarness(events);
+  const matchedRuntime = base.runnerId
+    ? runtimes.find((r) => r.runner_id === base.runnerId)
+    : undefined;
+  const runnerDisplayName = matchedRuntime ? runtimeDisplayName(matchedRuntime) : undefined;
   const online = summarizeOnlineRuntimes(runtimes);
   const steer = steerOffer({
     status: base.status,
@@ -254,6 +187,7 @@ function toRunView(
     runId,
     ...(skill ? { skill } : {}),
     ...(harness ? { harness } : {}),
+    ...(runnerDisplayName ? { runnerDisplayName } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(finishedAt ? { finishedAt } : {}),
     controls: isApproved ? [] : controlsForStatus(base.status),
@@ -936,7 +870,8 @@ export class EscurelRunsPanel extends LitElement {
         top: calc(100% + 6px);
         left: 0;
         z-index: 30;
-        min-width: 220px;
+        min-width: 280px;
+        max-width: 360px;
         padding: 10px 12px;
         border-radius: 8px;
         border: 1px solid var(--escurel-border);
@@ -944,13 +879,70 @@ export class EscurelRunsPanel extends LitElement {
         box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
         display: flex;
         flex-direction: column;
+        gap: 10px;
+      }
+
+      .runner-popover-entry {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding-top: 8px;
+        border-top: 1px solid var(--escurel-border);
+      }
+
+      .runner-popover-entry:first-child {
+        padding-top: 0;
+        border-top: none;
+      }
+
+      .runner-popover-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
         gap: 6px;
+      }
+
+      .runner-popover-name {
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .runner-popover-slots {
+        font-size: 0.85em;
+        color: var(--escurel-muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .runner-popover-defaults {
+        font-size: 0.85em;
+        color: var(--escurel-muted);
       }
 
       .runner-popover-harnesses {
         display: flex;
         flex-wrap: wrap;
         gap: 4px;
+      }
+
+      .runner-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-size: 0.78em;
+        border: 1px solid var(--escurel-border);
+        color: var(--escurel-muted);
+        background: var(--vscode-sideBar-background);
+      }
+
+      .runner-tag.exclusive {
+        color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
+        border-color: color-mix(in srgb, currentColor 35%, transparent);
+        background: color-mix(in srgb, currentColor 10%, transparent);
+        font-weight: 600;
       }
 
       .run-list-empty {
@@ -2209,13 +2201,38 @@ export class EscurelRunsPanel extends LitElement {
           </summary>
           <div class="runner-popover">
             ${summary.onlineRunners.length
-              ? summary.onlineRunners.map((r) => html`<span class="muted">${r.runner_id}</span>`)
+              ? summary.onlineRunners.map((r) => {
+                  const name = runtimeDisplayName(r);
+                  const defHarness = r.default_harness ?? r.harnesses.find((h) => h.available !== false)?.name;
+                  const defModel = defHarness
+                    ? r.harnesses.find((h) => h.name === defHarness)?.default_model
+                    : undefined;
+                  const defaultsLine = [defHarness, defModel, r.default_thinking]
+                    .map((x) => x?.trim())
+                    .filter(Boolean)
+                    .join(' · ');
+                  const labels = userLabels(r.labels);
+                  const availHarnesses = (r.harnesses ?? []).filter((h) => h.available !== false);
+                  return html`<div class="runner-popover-entry">
+                    <div class="runner-popover-head">
+                      <span class="runner-popover-name" title=${r.runner_id}>${name}</span>
+                      <span class="runner-popover-slots"
+                        >${r.live_runs}/${r.max_concurrent || '∞'}</span
+                      >
+                    </div>
+                    ${defaultsLine
+                      ? html`<div class="runner-popover-defaults">${defaultsLine}</div>`
+                      : nothing}
+                    <div class="runner-popover-harnesses">
+                      ${r.exclusive
+                        ? html`<span class="runner-tag exclusive">exclusive</span>`
+                        : nothing}
+                      ${availHarnesses.map((h) => html`<span class="badge accent">${h.name}</span>`)}
+                      ${labels.map((lbl) => html`<span class="runner-tag">${lbl}</span>`)}
+                    </div>
+                  </div>`;
+                })
               : html`<span class="muted">No active local or external runner connected.</span>`}
-            ${summary.harnesses.length
-              ? html`<div class="runner-popover-harnesses">
-                  ${summary.harnesses.map((h) => html`<span class="badge accent">${h.name}</span>`)}
-                </div>`
-              : nothing}
           </div>
         </details>
         ${hasOnline

@@ -264,6 +264,7 @@ describe('inboxCandidates helpers', () => {
     expect(req.title).toBe('Triage: CUSUM alarm: Castings (SUP-04)');
     expect(req.provenance).toEqual({
       manual: { mode: 'plan', harness: 'claude' },
+      requires: { harness: 'claude' },
       triage_for_event_id: 'evt-1',
     });
     expect(req.body).toContain('report_progress');

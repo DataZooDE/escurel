@@ -175,7 +175,7 @@ describe('<escurel-inbox-panel>', () => {
     expect(openedRuns.length).to.equal(1);
   });
 
-  it('opens Capture Event drawer and submits manual trigger with provenance.manual', async () => {
+  it('opens streamlined Run Skill dialog and submits manual trigger with provenance.manual', async () => {
     const transport = createInboxTransport(true);
     const el = await fixture<EscurelInboxPanel>(html`<escurel-inbox-panel></escurel-inbox-panel>`);
     el.transport = transport;
@@ -185,19 +185,26 @@ describe('<escurel-inbox-panel>', () => {
 
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();
     await el.updateComplete;
+    await wait();
 
-    const skillInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[name="capture-skill"]');
-    const titleInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[name="capture-title"]');
-    const submitBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="submit-capture"]');
-    expect(skillInput).to.exist;
+    const dlg = el.shadowRoot?.querySelector('escurel-trigger-dialog') as
+      | (HTMLElement & { open: boolean; updateComplete: Promise<boolean> })
+      | null;
+    expect(dlg?.open).to.equal(true);
+    const dlgRoot = dlg!.shadowRoot!;
+    const skillSelect = dlgRoot.querySelector<HTMLSelectElement>('select[name="skill"]');
+    const titleInput = dlgRoot.querySelector<HTMLInputElement>('input[name="title"]');
+    const submitBtn = dlgRoot.querySelector<HTMLButtonElement>('button[data-action="submit"]');
+    expect(skillSelect).to.exist;
     expect(submitBtn).to.exist;
 
-    skillInput!.value = 'vendor';
-    skillInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    skillSelect!.value = 'vendor';
+    skillSelect!.dispatchEvent(new Event('change', { bubbles: true }));
     if (titleInput) {
       titleInput.value = 'Manual SLA check';
       titleInput.dispatchEvent(new Event('input', { bubbles: true }));
     }
+    await dlg!.updateComplete;
     submitBtn!.click();
     await wait();
     await el.updateComplete;
@@ -533,14 +540,20 @@ describe('<escurel-inbox-panel>', () => {
       el.shadowRoot?.querySelector('.inbox-row[data-event-id="evt-unmet"][data-diag-state="requirements_unmet"]'),
     ).to.exist;
 
-    // Trigger a capture so lastCaptured is set, then assign evt-inc-unassigned via direct path and verify Open run link clears.
+    // Trigger a run via streamlined dialog so lastCaptured is set, then assign evt-inc-unassigned via direct path and verify Open run link clears.
     el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="toggle-capture"]')?.click();
     await el.updateComplete;
-    const skillInput = el.shadowRoot?.querySelector<HTMLInputElement>('input[name="capture-skill"]')!;
-    skillInput.value = 'vendor';
-    skillInput.dispatchEvent(new Event('input', { bubbles: true }));
-    el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="submit-capture"]')?.click();
+    const dlg = el.shadowRoot?.querySelector('escurel-trigger-dialog') as HTMLElement & {
+      close: () => void;
+      updateComplete: Promise<boolean>;
+    };
+    const skillSel = dlg.shadowRoot!.querySelector<HTMLSelectElement>('select[name="skill"]')!;
+    skillSel.value = 'vendor';
+    skillSel.dispatchEvent(new Event('change', { bubbles: true }));
+    await dlg.updateComplete;
+    dlg.shadowRoot!.querySelector<HTMLButtonElement>('button[data-action="submit"]')?.click();
     await wait();
+    dlg.close();
     await el.updateComplete;
     expect(el.shadowRoot?.textContent).to.include('Open run →');
 
@@ -679,12 +692,14 @@ describe('<escurel-inbox-panel>', () => {
     elOff.addEventListener('escurel-start-runner', () => {
       startEvents += 1;
     });
-    const startBtn = elOff.shadowRoot?.querySelector<HTMLButtonElement>('.assigned-card button[data-action="start-runner"]');
-    expect(startBtn, 'Start Local Runner should appear when offline').to.exist;
+    const startBtn = elOff.shadowRoot
+      ?.querySelector('.assigned-card escurel-run-target')
+      ?.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="start-runner"]');
+    expect(startBtn, 'Start Runner should appear inside assigned run target when offline').to.exist;
     startBtn!.click();
     expect(startEvents).to.equal(1);
 
-    // Online runner: offers Run Triage Drift Alarm, Plan Triage Drift Alarm, Open record.
+    // Online runner: offers Run Triage Drift Alarm, Plan, inline run-target, and Open record.
     const online = createInboxTransport(true);
     online.listInbox = async () => ({
       events: [alarm],
@@ -710,7 +725,7 @@ describe('<escurel-inbox-panel>', () => {
     const runBtn = elOn.shadowRoot?.querySelector<HTMLButtonElement>('button[data-run-assigned="mac-slt-cusum-alarm-1"]');
     const planBtn = elOn.shadowRoot?.querySelector<HTMLButtonElement>('button[data-plan-assigned="mac-slt-cusum-alarm-1"]');
     expect(runBtn?.textContent).to.include('Run Triage Drift Alarm');
-    expect(planBtn?.textContent).to.include('Plan Triage Drift Alarm');
+    expect(planBtn?.textContent?.trim()).to.equal('Plan');
 
     planBtn!.click();
     await wait(60);

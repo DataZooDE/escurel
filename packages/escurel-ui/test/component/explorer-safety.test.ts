@@ -104,7 +104,8 @@ describe('<escurel-knowledge-explorer> navigation (UI-14, UI-16)', () => {
     const { el, root, calls } = await mount();
     await el.openPage(COLA);
     await settle(el);
-    const link = [...root.querySelectorAll<HTMLButtonElement>('.edge-link')][0]!;
+    const railRoot = root.querySelector('escurel-run-rail')!.shadowRoot!;
+    const link = [...railRoot.querySelectorAll<HTMLButtonElement>('.edge-link')][0]!;
     expect(link.textContent).to.include('Ice tea 1.5 l');
     link.click();
     await settle(el);
@@ -150,7 +151,9 @@ describe('<escurel-knowledge-explorer> navigation (UI-14, UI-16)', () => {
     root.querySelector<HTMLButtonElement>('.home-btn')!.click();
     await settle(el);
     expect(Boolean(root.querySelector('escurel-details'))).to.equal(false);
-    expect(root.querySelector('.context-card h3')!.textContent).to.include('Knowledge Base');
+    const railRoot = root.querySelector('escurel-run-rail')!.shadowRoot!;
+    expect(railRoot.textContent).to.include('INFO');
+    expect(railRoot.textContent).to.include('Skills');
   });
 });
 
@@ -211,14 +214,16 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
     expect(Boolean(root.querySelector('escurel-overview')!.shadowRoot!.querySelector('.focus-toggle'))).to.equal(false);
     await el.openPage(ICE_TEA);
     await settle(el);
+    const railRoot = () => root.querySelector('escurel-run-rail')!.shadowRoot!;
     expect(Boolean(pageRoot(root).querySelector('.show-runs'))).to.equal(false);
+    expect(Boolean(railRoot().querySelector('[data-action="show-all-runs"]'))).to.equal(false);
     expect(Boolean(root.querySelector('escurel-details'))).to.equal(false);
 
     el.hostCapabilities = ['show-runs'];
     await settle(el);
     let shown = '';
     el.addEventListener('escurel-show-runs', (e) => (shown = (e as CustomEvent<{ pageId: string }>).detail.pageId));
-    pageRoot(root).querySelector<HTMLButtonElement>('.show-runs')!.click();
+    railRoot().querySelector<HTMLButtonElement>('[data-action="show-all-runs"]')!.click();
     expect(shown).to.equal(ICE_TEA);
   });
 
@@ -237,20 +242,34 @@ describe('<escurel-knowledge-explorer> host fit and layout (UI-13, UI-22, UI-25,
     await settle(el);
     const path = root.querySelector<HTMLElement>('.doc-path')!;
     expect(path.getBoundingClientRect().width).to.be.at.least(120);
-    expect(path.textContent!.trim()).to.equal('s02-ice-tea');
+    expect(path.textContent!.trim()).to.include('s02-ice-tea');
   });
 
-  it('keeps the context rail collapsed by default and opens it via Info button', async () => {
+  it('docks the run/info rail open by default at 1220px and remembers manual collapse', async () => {
+    try {
+      localStorage.removeItem('escurel:explorer-rail-open');
+    } catch {
+      // ignore
+    }
     const { el, root } = await mount({}, '1220px');
     await el.openPage(ICE_TEA);
     await settle(el);
     const shell = root.querySelector<HTMLElement>('.shell')!;
-    expect(shell.classList.contains('context-open')).to.equal(false);
+    expect(shell.classList.contains('context-open')).to.equal(true);
+    const railRoot = root.querySelector('escurel-run-rail')!.shadowRoot!;
+    expect(railRoot.textContent).to.include('ABOUT');
     root.querySelector<HTMLButtonElement>('button[data-action="toggle-context"]')!.click();
     await settle(el);
-    expect(shell.classList.contains('context-open')).to.equal(true);
-    const pane = root.querySelector<HTMLElement>('.pane-context')!;
-    expect(pane.textContent).to.include('Provenance');
+    expect(shell.classList.contains('context-open')).to.equal(false);
+    // Persisted collapse stays closed across page navigation at >= 1040px.
+    await el.openPage(COLA);
+    await settle(el);
+    expect(shell.classList.contains('context-open')).to.equal(false);
+    try {
+      localStorage.removeItem('escurel:explorer-rail-open');
+    } catch {
+      // ignore
+    }
   });
 
   it('picks up new drafts live but leaves an edited page alone', async () => {

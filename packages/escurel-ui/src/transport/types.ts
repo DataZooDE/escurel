@@ -28,6 +28,7 @@ import type {
   SearchRequest,
   SearchResponse,
   Skill,
+  ThinkingLevel,
   UpdatePageResponse,
   UsageReportRequest,
   UsageReportResponse,
@@ -35,6 +36,7 @@ import type {
 import { findControlResult, type ControlResult } from '../shared/controlResult';
 import { pollControlResult, type SendOutcome } from '../shared/controlWait';
 import { pageSlug } from '../shared/pageId';
+import { runnerIdentityLabel } from '../shared/routing';
 import { injectTextProblem } from '../shared/steer';
 
 export interface WhoAmI {
@@ -170,21 +172,60 @@ export function summarizeOnlineRuntimes(runtimes: readonly Runtime[]): OnlineRun
   };
 }
 
-/** Build a manual skill-trigger `capture_event` payload matching `editors/vscode/src/start/startEvent.ts`. */
+/**
+ * Build a manual skill-trigger `capture_event` payload.
+ * Emits `provenance.manual = { mode, harness?, model?, thinking? }` AND mirrors explicit
+ * routing constraints into `provenance.requires = { harness?, labels? }` (omitted when empty).
+ */
 export function buildManualTriggerEvent(req: {
   skill: string;
   pageId?: string;
   mode: 'run' | 'plan';
   harness?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
+  /** Pin to a specific runner by `runner_id` (converted to `runner:<slug>`). */
+  runnerId?: string;
+  /** Pre-resolved `runner:<slug>` identity label (takes precedence over `runnerId`). */
+  runnerLabel?: string;
   title?: string;
   body?: string;
+  extraProvenance?: Record<string, unknown>;
 }): CaptureEventRequest {
   const skill = req.skill.trim();
   if (!skill) throw new Error('A skill name is required to trigger a run.');
   const target = req.pageId?.trim();
   const harness = req.harness?.trim();
+  const model = req.model?.trim();
+  const thinking = req.thinking;
+  const rawRunnerLabel = req.runnerLabel?.trim();
+  const rawRunnerId = req.runnerId?.trim();
+  const runnerLabel = rawRunnerLabel
+    ? rawRunnerLabel
+    : rawRunnerId
+      ? rawRunnerId.startsWith('runner:')
+        ? rawRunnerId
+        : runnerIdentityLabel(rawRunnerId)
+      : undefined;
   const title = req.title?.trim() || (target ? pageSlug(target) : 'Started from the workbench');
   const body = req.body?.trim() || 'Started from the workbench.';
+
+  const manual: Record<string, unknown> = {
+    mode: req.mode,
+    ...(harness ? { harness } : {}),
+    ...(model ? { model } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
+  const requires: { harness?: string; labels?: string[] } = {};
+  if (harness) requires.harness = harness;
+  if (runnerLabel) requires.labels = [runnerLabel];
+
+  const provenance: Record<string, unknown> = {
+    manual,
+    ...(requires.harness || requires.labels ? { requires } : {}),
+    ...(req.extraProvenance ?? {}),
+  };
+
   return {
     label_skill: skill,
     ...(target ? { instance_page_id: target } : {}),
@@ -192,7 +233,7 @@ export function buildManualTriggerEvent(req: {
     mime: 'text/plain',
     title,
     body,
-    provenance: { manual: { mode: req.mode, ...(harness ? { harness } : {}) } },
+    provenance,
   };
 }
 

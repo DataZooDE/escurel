@@ -163,8 +163,8 @@ describe('<escurel-knowledge-explorer>', () => {
 
     expect(el.shadowRoot?.querySelector('escurel-page-as-ui')).to.exist;
     expect(transport.calls.some((c) => c.method === 'neighbours')).to.be.true;
-    const contextText = el.shadowRoot?.querySelector('.pane-context')?.textContent ?? '';
-    expect(contextText).to.include('Q1 2027 EMEA Demand Plan');
+    const railText = el.shadowRoot?.querySelector('escurel-run-rail')?.shadowRoot?.textContent ?? '';
+    expect(railText).to.include('Q1 2027 EMEA Demand Plan');
   });
 
   it('toggles Raw Markdown editor and saves with CAS base_sha256', async () => {
@@ -312,7 +312,7 @@ describe('<escurel-knowledge-explorer>', () => {
     expect(sysDetails!.querySelector('summary')?.textContent).to.include('System skills (2)');
   });
 
-  it('toggles the context rail drawer via Backlinks & Context button', async () => {
+  it('toggles the context rail drawer via the rail toggle button', async () => {
     const transport = createFakeTransport();
     const el = await fixture<EscurelKnowledgeExplorer>(
       html`<escurel-knowledge-explorer
@@ -330,7 +330,9 @@ describe('<escurel-knowledge-explorer>', () => {
     await el.updateComplete;
     expect(toggle!.getAttribute('aria-expanded')).to.equal('true');
     expect(el.shadowRoot?.querySelector('.shell')?.classList.contains('context-open')).to.equal(true);
-    const closeBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="close-context"]');
+    const closeBtn = el.shadowRoot
+      ?.querySelector('escurel-run-rail')
+      ?.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="close-context"]');
     expect(closeBtn).to.exist;
     closeBtn!.click();
     await el.updateComplete;
@@ -438,7 +440,7 @@ describe('<escurel-knowledge-explorer>', () => {
     const pageEl = el.shadowRoot?.querySelector('escurel-page-as-ui');
     expect(pageEl).to.exist;
     expect(pageEl?.shadowRoot?.querySelector('.toggle')).to.not.exist;
-    expect(el.shadowRoot?.querySelector('.toggle-raw')?.textContent?.trim()).to.equal('Raw Markdown');
+    expect(el.shadowRoot?.querySelector('.toggle-raw')?.textContent?.trim()).to.equal('Edit');
   });
 
   it('confirms inline before deleting an instance and surfaces backend refusal messages', async () => {

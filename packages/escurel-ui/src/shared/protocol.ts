@@ -537,6 +537,9 @@ export interface RunView {
   tone: NodeTone;
   harness?: string;
   model?: string;
+  thinking?: string;
+  runnerId?: string;
+  runnerDisplayName?: string;
   autonomy?: string;
   targetPageId?: string;
   /** Copyable, per SPEC §3.6. */

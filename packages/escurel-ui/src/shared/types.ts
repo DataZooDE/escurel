@@ -32,6 +32,9 @@ export interface SkillBlock {
   kind?: string;
 }
 
+/** Canonical reasoning / thinking effort level supported across harnesses. */
+export type ThinkingLevel = 'low' | 'medium' | 'high' | 'max';
+
 export interface Skill {
   id: string;
   description: string;
@@ -55,6 +58,8 @@ export interface Skill {
   autonomy?: string;
   summary?: string;
   harness?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
   /** The cron expression the runner fires the skill on (`CRON_TZ=<zone> ` prefix optional), as written. */
   schedule?: string;
   /** True when `schedule` cannot be read: the runner fires nothing (and files `run-skipped`). */
@@ -244,13 +249,27 @@ export interface RuntimeHarness {
   probe_error?: string | null;
   /** Whether a live run on it takes a message (`inject_into_run`); absent from an older runner: unknown. */
   supports_inject?: boolean | null;
+  /** Runner's configured default model for this harness, if advertised. */
+  default_model?: string | null;
+  /** Supported thinking levels for this harness (`[]` = unsupported; absent = unknown/older runner). */
+  thinking_levels?: ThinkingLevel[] | null;
 }
 
 /** One registered runner as `list_runtimes` reports it (#818). */
 export interface Runtime {
   runner_id: string;
+  /** Human-friendly display name (falls back to `runner_id` when absent). */
+  display_name?: string | null;
   page_id: string;
   harnesses: RuntimeHarness[];
+  /** Runner's configured default harness. */
+  default_harness?: string | null;
+  /** Runner's configured default thinking level. */
+  default_thinking?: ThinkingLevel | null;
+  /** When true, runner skips auto-claimed work unless the skill asks for it or a human pins this runner. */
+  exclusive?: boolean;
+  /** Model allow-list (`[]` = locked, `["*"]`/absent = free with presets, explicit list = fixed choices). */
+  allowed_models?: string[] | null;
   labels: string[];
   max_concurrent: number | null;
   /** The holder string this runner's claim leases carry: matches `Event.claim.holder`. Admins only. */

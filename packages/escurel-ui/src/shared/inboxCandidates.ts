@@ -1,5 +1,6 @@
-import type { CaptureEventRequest, Event as EscurelEvent, SearchHit, Skill } from './types';
+import type { CaptureEventRequest, Event as EscurelEvent, SearchHit, Skill, ThinkingLevel } from './types';
 import { pageFile, pageSlug } from './pageId';
+import { runnerIdentityLabel } from './routing';
 
 export interface InboxCandidate {
   pageId: string;
@@ -457,11 +458,34 @@ export function parseHarnessTriageEvents(
 /** Build a `capture_event` payload asking a local runner harness to triage an unassigned inbox event. */
 export function buildTriageCaptureRequest(
   ev: EscurelEvent,
-  opts: { skillId: string; mode: 'plan' | 'run'; harness?: string; linkedDocPageId?: string },
+  opts: {
+    skillId: string;
+    mode: 'plan' | 'run';
+    harness?: string;
+    model?: string;
+    thinking?: ThinkingLevel;
+    runnerId?: string;
+    runnerLabel?: string;
+    linkedDocPageId?: string;
+  },
 ): CaptureEventRequest {
   const skillId = opts.skillId.trim();
   if (!skillId) throw new Error('A skill is required to ask a harness to triage this event.');
   const harness = opts.harness?.trim();
+  const model = opts.model?.trim();
+  const thinking = opts.thinking;
+  const rawRunnerLabel = opts.runnerLabel?.trim();
+  const rawRunnerId = opts.runnerId?.trim();
+  const runnerLabel = rawRunnerLabel
+    ? rawRunnerLabel
+    : rawRunnerId
+      ? rawRunnerId.startsWith('runner:')
+        ? rawRunnerId
+        : runnerIdentityLabel(rawRunnerId)
+      : undefined;
+  const requires: { harness?: string; labels?: string[] } = {};
+  if (harness) requires.harness = harness;
+  if (runnerLabel) requires.labels = [runnerLabel];
   const excerpt = buildEventPreviewExcerpt(ev, 500);
   const lines = [
     `Triage unassigned inbox event \`${ev.event_id}\`.`,
@@ -487,7 +511,10 @@ export function buildTriageCaptureRequest(
       manual: {
         mode: opts.mode,
         ...(harness ? { harness } : {}),
+        ...(model ? { model } : {}),
+        ...(thinking ? { thinking } : {}),
       },
+      ...(requires.harness || requires.labels ? { requires } : {}),
       triage_for_event_id: ev.event_id,
     },
   };

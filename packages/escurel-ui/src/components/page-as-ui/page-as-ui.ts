@@ -528,6 +528,12 @@ export class EscurelPageAsUi extends LitElement {
   @property({ attribute: false }) augmentResult?: { id: string; ok: boolean; message: string };
   /** Hide the internal Page | Markdown toggle when the embedding shell supplies its own toolbar toggle. */
   @property({ type: Boolean }) hideViewToggle = false;
+  /**
+   * When embedded beside Knowledge Explorer's right rail (`true`), suppress duplicate
+   * provenance (`page-meta`), `.thread-strip`, top `Runs` link, and bottom follow-up split buttons
+   * (those live in the right rail). Defaults to `false` so standalone VS Code / MCP Apps stay intact.
+   */
+  @property({ type: Boolean }) hasSideRail = false;
   /** Message types the host acts on; anything else is not offered. Absent: the host handles all. */
   @property({ attribute: false }) hostCapabilities?: HostCapabilities;
   /** The host holds every save as a draft, whatever the skill's review gate says (VS Code). */
@@ -732,10 +738,10 @@ export class EscurelPageAsUi extends LitElement {
         <span class="meta-dot" aria-hidden="true">·</span>
         <span class="gate ${gate}" title=${gateHint(gate)}>${gateWords(gate)}</span>
         ${m.skill.readOnly ? html`<span class="chip">${m.skill.layer} · read-only</span>` : nothing}
-        ${m.lastWrittenBy
+        ${!this.hasSideRail && m.lastWrittenBy
           ? html`<span class="meta-dot" aria-hidden="true">·</span><span>Updated by ${m.lastWrittenBy}</span>`
           : nothing}
-        ${this.can('show-runs')
+        ${!this.hasSideRail && this.can('show-runs')
           ? html`<button
               class="runs-link show-runs"
               title="Open Runs, showing only the runs that worked on this record"
@@ -754,22 +760,24 @@ export class EscurelPageAsUi extends LitElement {
             </button>`
           : nothing}
       </div>
-      <details class="page-meta">
-        <summary>Page details</summary>
-        <div>
-          page id ${m.pageId} · data from ${backendLabel(m.skill.backend)}
-          ${(m.skill.summary ?? m.skill.description)?.trim()
-            ? html` — ${(m.skill.summary ?? m.skill.description).trim()}`
-            : nothing}
-        </div>
-        ${m.source && !m.thread ? html`<p class="muted no-thread-note">${noThreadNote(true, false)}</p>` : nothing}
-        ${m.skill.facts?.length
-          ? html`<div class="skill-facts">
-              ${m.skill.stale ? html`<span class="stale-badge">Stale</span>` : nothing}
-              ${m.skill.facts.filter((f) => f !== 'stale').join(' · ')}
-            </div>`
-          : nothing}
-      </details>
+      ${this.hasSideRail
+        ? nothing
+        : html`<details class="page-meta">
+            <summary>Page details</summary>
+            <div>
+              page id ${m.pageId} · data from ${backendLabel(m.skill.backend)}
+              ${(m.skill.summary ?? m.skill.description)?.trim()
+                ? html` — ${(m.skill.summary ?? m.skill.description).trim()}`
+                : nothing}
+            </div>
+            ${m.source && !m.thread ? html`<p class="muted no-thread-note">${noThreadNote(true, false)}</p>` : nothing}
+            ${m.skill.facts?.length
+              ? html`<div class="skill-facts">
+                  ${m.skill.stale ? html`<span class="stale-badge">Stale</span>` : nothing}
+                  ${m.skill.facts.filter((f) => f !== 'stale').join(' · ')}
+                </div>`
+              : nothing}
+          </details>`}
       ${
         m.viewer && this.can('view-skill')
           ? html`<div class="viewer">
@@ -785,7 +793,7 @@ export class EscurelPageAsUi extends LitElement {
           : nothing
       }
       ${
-        m.thread && this.can('open-thread') && this.can('open-run')
+        !this.hasSideRail && m.thread && this.can('open-thread') && this.can('open-run')
           ? html`<div class="thread-strip">
               <span>Thread</span>
               <button
@@ -975,7 +983,7 @@ export class EscurelPageAsUi extends LitElement {
       }
 
       ${
-        m.actions.length && this.can('start-skill')
+        !this.hasSideRail && m.actions.length && this.can('start-skill')
           ? html`<section>
               <h2>Follow-ups <span class="muted">declared by skill ${m.skill.id}</span></h2>
               <div class="actions">

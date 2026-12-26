@@ -186,9 +186,16 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     await new Promise((r) => setTimeout(r, 20));
     await dlg.updateComplete;
 
-    const text = dlg.shadowRoot?.textContent ?? '';
-    expect(text).to.include('claude-code');
-    expect(text).to.include('codex');
+    const runTarget = dlg.shadowRoot!.querySelector('escurel-run-target') as HTMLElement & {
+      expanded: boolean;
+      updateComplete: Promise<boolean>;
+    };
+    expect(runTarget).to.exist;
+    runTarget.expanded = true;
+    await runTarget.updateComplete;
+    const targetText = runTarget.shadowRoot?.textContent ?? '';
+    expect(targetText).to.include('claude-code');
+    expect(targetText).to.include('codex');
 
     const planBtn = dlg.shadowRoot?.querySelector<HTMLButtonElement>('button[data-mode="plan"]');
     planBtn?.click();
@@ -232,31 +239,31 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     dlg.addEventListener('escurel-start-runner', () => {
       started = true;
     });
-    const startBtn = dlg.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="start-runner"]');
+    const startBtn = dlg.shadowRoot
+      ?.querySelector('escurel-run-target')
+      ?.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="start-runner"]');
     expect(startBtn).to.exist;
     startBtn!.click();
     expect(started).to.equal(true);
   });
 
-  it('opens trigger dialog from Run with Harness button inside <escurel-knowledge-explorer> with skill pre-selected', async () => {
+  it('pre-selects the active page skill inside <escurel-knowledge-explorer> right run rail (no modal dialog)', async () => {
     const transport = createControlTransport({ online: true });
     const el = await fixture<EscurelKnowledgeExplorer>(
-      html`<escurel-knowledge-explorer .transport=${transport} initialPageId="instances/vendor/nordic-freight"></escurel-knowledge-explorer>`,
+      html`<escurel-knowledge-explorer
+        style="width: 1200px; height: 700px;"
+        .transport=${transport}
+        initialPageId="instances/vendor/nordic-freight"
+      ></escurel-knowledge-explorer>`,
     );
     await new Promise((r) => setTimeout(r, 40));
     await el.updateComplete;
 
-    const runBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('button[data-action="run-with-harness"]');
-    expect(runBtn).to.exist;
-    runBtn!.click();
-    await el.updateComplete;
-    await new Promise((r) => setTimeout(r, 20));
-    await el.updateComplete;
-
-    const dlg = el.shadowRoot?.querySelector<EscurelTriggerDialog>('escurel-trigger-dialog');
-    expect(dlg?.open).to.equal(true);
-    expect(dlg?.skill).to.equal('vendor');
-    const select = dlg?.shadowRoot?.querySelector<HTMLSelectElement>('select[name="skill"]');
+    expect(el.shadowRoot?.querySelector('button[data-action="run-with-harness"]')).to.not.exist;
+    expect(el.shadowRoot?.querySelector('escurel-trigger-dialog')).to.not.exist;
+    const rail = el.shadowRoot?.querySelector('escurel-run-rail');
+    expect(rail).to.exist;
+    const select = rail?.shadowRoot?.querySelector<HTMLSelectElement>('select[data-field="skill"]');
     expect(select?.value).to.equal('vendor');
   });
 
@@ -284,7 +291,9 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     `);
     await new Promise((r) => setTimeout(r, 20));
     await dlg.updateComplete;
-    expect(dlg.shadowRoot?.textContent).to.include('No runner online right now.');
+    const targetText = () =>
+      dlg.shadowRoot?.querySelector('escurel-run-target')?.shadowRoot?.textContent ?? '';
+    expect(targetText()).to.include('No runner online');
     expect(dlg.shadowRoot?.querySelector<HTMLSelectElement>('select[name="skill"]')?.value).to.equal('custom-unlisted');
 
     dlg.open = false;
@@ -293,8 +302,8 @@ describe('<escurel-trigger-dialog> and <escurel-knowledge-explorer> run trigger'
     dlg.open = true;
     await new Promise((r) => setTimeout(r, 20));
     await dlg.updateComplete;
-    expect(dlg.shadowRoot?.textContent).to.include('1 runner online');
-    expect(dlg.shadowRoot?.textContent).to.include('claude-code');
+    expect(targetText()).to.include('Auto → anofox-runner-eu1');
+    expect(targetText()).to.include('claude-code');
   });
 });
 

@@ -1,21 +1,19 @@
-import { LitElement, css, html, nothing } from 'lit';
+import { LitElement, css, html, nothing, svg } from 'lit';
 import { property, state } from 'lit/decorators.js';
 import { buildPageModel } from '../../shared/page';
-import { buildApprovalBrief, formatApprovalFieldValue, PLUMBING_METADATA_KEYS } from '../../shared/draftSummary';
+import { buildApprovalBrief, formatApprovalFieldValue } from '../../shared/draftSummary';
 import { buildSkillPageModel, isSystemSkillId } from '../../shared/skillPage';
+import { collectRecentRuns, type RecentRunEntry } from '../../shared/runModel';
 import { markdownStyles, renderMarkdown } from '../shared/markdown-view';
 import type {
-  DetailsWebviewToHost,
   OverviewTile,
   OverviewView,
   PageModel,
-  ShownDetails,
   WebviewToHost,
 } from '../../shared/protocol';
 import type { DiffDraftResponse, Draft, ExpandResponse, Instance, Runtime, SearchHit, Skill } from '../../shared/types';
 import type { EscurelTransport, NeighboursResponse } from '../../transport/types';
 import { errorText } from '../../transport/errors';
-import { fieldText } from '../../shared/fieldText';
 import { hostCan, type HostCapabilities } from '../../shared/hostCapabilities';
 import { pageFile, pageSlug } from '../../shared/pageId';
 import { formatDateTime, formatShortDate } from '../../shared/time';
@@ -25,9 +23,17 @@ import { theme } from '../../theme/theme.css';
 import '../overview/overview';
 import '../page-as-ui/page-as-ui';
 import '../skill-page/skill-page';
-import '../details/details';
 import '../review-preview/review-preview';
-import '../shared/trigger-dialog';
+import '../shared/run-rail';
+import type { EscurelRunRail, RailFactRow, RailLinkItem } from '../shared/run-rail';
+
+const RAIL_PREF_KEY = 'escurel:explorer-rail-open';
+const RAIL_DOCK_MIN_WIDTH = 1040;
+
+const railToggleIcon = () => svg`<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="2" y="2.5" width="12" height="11" rx="1.6" />
+  <line x1="10.2" y1="2.5" x2="10.2" y2="13.5" />
+</svg>`;
 
 type ActiveView =
   | { kind: 'home' }
@@ -85,7 +91,9 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private activeDraft: Draft | undefined;
   @state() private activeDraftDiff: DiffDraftResponse | undefined;
   @state() private neighbours: NeighboursResponse | undefined;
+  @state() private recentRuns: RecentRunEntry[] = [];
   @state() private contextOpen = false;
+  @state() private isWideViewport = false;
 
   @state() private rawMode = false;
   @state() private rawContent = '';
@@ -95,10 +103,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private errorMessage = '';
   @state() private loaded = false;
   @state() private runtimes: Runtime[] = [];
-  @state() private triggerOpen = false;
-  @state() private triggerSkill = '';
-  @state() private triggerPageId = '';
-  @state() private triggerMode: 'run' | 'plan' = 'run';
 
   get activePageId(): string | undefined {
     return this.activeView.kind === 'page' ? this.activeView.pageId : undefined;
@@ -122,12 +126,12 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .shell {
         display: grid;
         position: relative;
-        grid-template-columns: 276px minmax(0, 1fr);
+        grid-template-columns: 244px minmax(0, 1fr);
         height: 100%;
         min-height: 480px;
       }
       .shell.context-open {
-        grid-template-columns: 276px minmax(0, 1fr) 290px;
+        grid-template-columns: 244px minmax(0, 1fr) 272px;
       }
       .pane-catalogue {
         border-right: 1px solid var(--escurel-border);
@@ -154,21 +158,17 @@ export class EscurelKnowledgeExplorer extends LitElement {
         display: none;
         border-left: 1px solid var(--escurel-border);
         background: var(--vscode-sideBar-background, #F8FAFC);
-        padding: 12px;
+        padding: 0;
         overflow: auto;
         min-width: 0;
         overflow-wrap: anywhere;
         flex-direction: column;
-        gap: 14px;
       }
       .shell.context-open .pane-context {
         display: flex;
       }
-      /* The rail scrolls as one: the details must not shrink into a scrolling box of their own. */
-      .pane-context escurel-details {
-        flex: none;
-        height: auto;
-        overflow: visible;
+      .pane-context escurel-run-rail {
+        flex: 1 0 auto;
       }
       .draft-item .tag {
         flex-shrink: 0;
@@ -178,17 +178,113 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border: 1px solid var(--escurel-border);
         color: var(--escurel-muted);
       }
-      .context-drawer-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
       .context-toggle {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         white-space: nowrap;
         flex-shrink: 0;
+        width: 28px;
+        height: 26px;
+        padding: 0;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--escurel-muted);
+      }
+      .context-toggle:hover {
+        background: var(--vscode-list-hoverBackground, #F1F5F9);
+        color: var(--vscode-foreground, #0F172A);
+      }
+      .context-toggle[aria-expanded='true'] {
+        background: color-mix(in srgb, var(--vscode-focusBorder, #0B4F4A) 10%, transparent);
+        border-color: color-mix(in srgb, var(--vscode-focusBorder, #0B4F4A) 28%, transparent);
+        color: var(--vscode-focusBorder, #0B4F4A);
+      }
+      .doc-segmented {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: 7px;
+        border: 1px solid var(--escurel-border);
+        background: var(--vscode-sideBar-background, #F8FAFC);
+        flex-shrink: 0;
+      }
+      .doc-segmented button {
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--escurel-muted);
+        padding: 2px 9px;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+      }
+      .doc-segmented button[aria-pressed='true'] {
+        background: var(--vscode-editor-background, #FFFFFF);
+        border-color: var(--escurel-border);
+        color: var(--vscode-foreground, #0F172A);
+        font-weight: 600;
+        box-shadow: 0 1px 2px color-mix(in srgb, #0F172A 6%, transparent);
+      }
+      details.doc-overflow {
+        position: relative;
+        flex-shrink: 0;
+      }
+      details.doc-overflow > summary {
+        list-style: none;
+        cursor: pointer;
+        width: 28px;
+        height: 26px;
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--escurel-muted);
+        font-size: 15px;
+        line-height: 1;
+        user-select: none;
+      }
+      details.doc-overflow > summary::-webkit-details-marker {
+        display: none;
+      }
+      details.doc-overflow > summary:hover,
+      details.doc-overflow[open] > summary {
+        background: var(--vscode-list-hoverBackground, #F1F5F9);
+        color: var(--vscode-foreground, #0F172A);
+      }
+      .doc-overflow-menu {
+        position: absolute;
+        top: calc(100% + 4px);
+        right: 0;
+        z-index: 30;
+        min-width: 156px;
+        padding: 4px;
+        border-radius: 8px;
+        border: 1px solid var(--vscode-menu-border, var(--escurel-border));
+        background: var(--vscode-menu-background, #FFFFFF);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .doc-overflow-menu button {
+        width: 100%;
+        text-align: left;
+        border: none;
+        border-radius: 5px;
+        padding: 5px 9px;
+        font-size: 12.5px;
+        background: transparent;
+        color: var(--vscode-menu-foreground, #0F172A);
+      }
+      .doc-overflow-menu button:hover:not(:disabled) {
+        background: var(--vscode-menu-selectionBackground, #F1F5F9);
+      }
+      .doc-overflow-menu button.danger {
+        color: var(--vscode-errorForeground, #B91C1C);
+      }
+      .doc-overflow-menu button.danger:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--vscode-errorForeground, #B91C1C) 9%, transparent);
       }
       .wikilink-chip {
         display: inline-flex;
@@ -218,15 +314,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border-color: #FCD34D;
         font-weight: 700;
       }
-      details.tech-meta {
-        margin-top: 6px;
-        font-size: 0.82em;
-        color: var(--escurel-muted);
-      }
-      details.tech-meta summary {
-        cursor: pointer;
-      }
-      @container (max-width: 860px) {
+      @container (max-width: 1039px) {
         .shell,
         .shell.context-open {
           grid-template-columns: 220px minmax(0, 1fr);
@@ -236,7 +324,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
           top: 0;
           right: 0;
           bottom: 0;
-          width: min(320px, 85%);
+          width: min(300px, 85%);
           z-index: 20;
           box-shadow: -8px 0 24px rgba(15, 23, 42, 0.14);
         }
@@ -415,11 +503,15 @@ export class EscurelKnowledgeExplorer extends LitElement {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
         gap: 8px;
-        padding: 8px 16px;
+        height: 38px;
+        min-height: 38px;
+        padding: 0 14px;
         border-bottom: 1px solid var(--escurel-border);
-        background: var(--vscode-sideBar-background, #F8FAFC);
+        background: var(--vscode-editor-background, #FFFFFF);
+        box-sizing: border-box;
+        flex-shrink: 0;
       }
       .doc-path {
         flex: 1 1 120px;
@@ -427,6 +519,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        font-size: 12.5px;
       }
       .toolbar-actions {
         display: flex;
@@ -437,6 +530,13 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .toolbar-actions button {
         white-space: nowrap;
         flex-shrink: 0;
+      }
+      .save-raw {
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
       }
       .system-skills {
         margin-top: 8px;
@@ -769,42 +869,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
         border-color: var(--vscode-errorForeground, #B91C1C);
         color: var(--vscode-errorForeground, #B91C1C);
       }
-      .context-card {
-        border: 1px solid var(--escurel-border);
-        border-radius: 6px;
-        padding: 10px;
-        background: var(--vscode-editor-background, #FFFFFF);
-      }
-      .context-card h3 {
-        margin: 0 0 8px;
-        font-size: 0.85em;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-        color: var(--escurel-muted);
-      }
-      .meta-dl {
-        display: grid;
-        grid-template-columns: max-content 1fr;
-        gap: 4px 10px;
-        margin: 0;
-        font-size: 0.9em;
-      }
-      .meta-dl dt {
-        color: var(--escurel-muted);
-      }
-      .meta-dl dd {
-        margin: 0;
-        word-break: break-word;
-      }
-      .draft-header {
-        padding: 12px 20px;
-        border-bottom: 1px solid var(--escurel-border);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        flex-wrap: wrap;
-      }
       .draft-diff {
         padding: 0 20px 20px;
       }
@@ -820,23 +884,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
       .loading-note {
         padding: 16px;
       }
-      button.btn-delete {
-        background: transparent;
-        border-color: var(--escurel-border);
-        color: var(--escurel-muted);
-      }
-      button.btn-delete:hover:not(:disabled) {
-        color: var(--vscode-errorForeground, #b91c1c);
-        border-color: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 45%, transparent);
-        background: color-mix(in srgb, var(--vscode-errorForeground, #b91c1c) 8%, transparent);
-      }
       .confirm-wrap {
-        padding: 0 20px 8px;
+        padding: 8px 16px;
       }
     `,
   ];
 
   private lastTransport: EscurelTransport | undefined;
+  private resizeObserver: ResizeObserver | undefined;
   /** Raised by every navigation: an answer that belongs to an earlier one is dropped. */
   private loadGeneration = 0;
   private bootstrapGeneration = 0;
@@ -850,6 +905,111 @@ export class EscurelKnowledgeExplorer extends LitElement {
   @state() private draftTab: 'changes' | 'preview' = 'changes';
   @state() private failedSkills: ReadonlySet<string> = new Set();
   @state() private draftsFailed = false;
+
+  private readonly onWindowKeydown = (e: KeyboardEvent): void => {
+    if (e.key !== 'Escape') return;
+    this.closeOverflowMenus();
+    if (!this.isWideViewport && this.contextOpen) {
+      this.contextOpen = false;
+    }
+  };
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    window.addEventListener('keydown', this.onWindowKeydown);
+    this.updateViewportWidth(this.clientWidth);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width ?? this.clientWidth;
+        this.updateViewportWidth(w);
+      });
+      this.resizeObserver.observe(this);
+    }
+  }
+
+  override disconnectedCallback(): void {
+    window.removeEventListener('keydown', this.onWindowKeydown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
+    super.disconnectedCallback();
+  }
+
+  private readRailPref(): boolean | undefined {
+    try {
+      const val = window.localStorage?.getItem(RAIL_PREF_KEY);
+      if (val === 'true') return true;
+      if (val === 'false') return false;
+    } catch {
+      // Storage may be blocked in sandboxed frames.
+    }
+    return undefined;
+  }
+
+  private writeRailPref(open: boolean): void {
+    try {
+      window.localStorage?.setItem(RAIL_PREF_KEY, String(open));
+    } catch {
+      // Storage may be blocked in sandboxed frames.
+    }
+  }
+
+  private updateViewportWidth(width: number): void {
+    if (width <= 0) return;
+    const wide = width >= RAIL_DOCK_MIN_WIDTH;
+    if (wide === this.isWideViewport) return;
+    this.isWideViewport = wide;
+    this.syncRailForView(this.activeView);
+  }
+
+  private syncRailForView(view: ActiveView): void {
+    if (this.isWideViewport) {
+      if (view.kind === 'page' || view.kind === 'skill') {
+        this.contextOpen = this.readRailPref() ?? true;
+      } else {
+        this.contextOpen = false;
+      }
+    } else {
+      this.contextOpen = false;
+    }
+  }
+
+  private toggleContextRail(): void {
+    const next = !this.contextOpen;
+    this.contextOpen = next;
+    if (this.isWideViewport && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
+      this.writeRailPref(next);
+    }
+  }
+
+  private closeContextRail(): void {
+    this.contextOpen = false;
+    if (this.isWideViewport && (this.activeView.kind === 'page' || this.activeView.kind === 'skill')) {
+      this.writeRailPref(false);
+    }
+  }
+
+  private closeOverflowMenus(): void {
+    for (const d of Array.from(this.renderRoot.querySelectorAll<HTMLDetailsElement>('details.doc-overflow[open]'))) {
+      d.open = false;
+    }
+  }
+
+  private onShellClick(e: Event): void {
+    const path = e.composedPath();
+    const inOverflow = path.some(
+      (n) => n instanceof HTMLElement && n.classList?.contains('doc-overflow'),
+    );
+    if (!inOverflow) this.closeOverflowMenus();
+
+    if (!this.isWideViewport && this.contextOpen) {
+      const inRail = path.some(
+        (n) =>
+          n instanceof HTMLElement &&
+          (n.classList?.contains('pane-context') || n.dataset?.action === 'toggle-context'),
+      );
+      if (!inRail) this.contextOpen = false;
+    }
+  }
 
   private get hasUnsavedRaw(): boolean {
     return this.rawMode && this.rawContent !== this.rawBaseline;
@@ -865,12 +1025,14 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.activePage = undefined;
     this.activePageModel = undefined;
     this.neighbours = undefined;
+    this.recentRuns = [];
     this.activeDraft = undefined;
     this.activeDraftDiff = undefined;
     this.diffError = '';
     this.confirmDiscard = false;
     this.errorMessage = '';
     this.statusMessage = '';
+    this.syncRailForView(view);
     return ++this.loadGeneration;
   }
 
@@ -1067,7 +1229,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
 
   /** The gateway names an outbound target by its slug, which only `resolve` turns into a page. */
   private async openEdge(edge: NeighbourEdge): Promise<void> {
-    this.contextOpen = false;
+    if (!this.isWideViewport) this.contextOpen = false;
     if (edge.skill && !edge.page_id.includes('/'))
       await this.openWikilink(`[[${edge.skill}::${edge.page_id}]]`);
     else await this.openPage(edge.page_id);
@@ -1098,18 +1260,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   }
 
+  private async refreshRecentRunsForPage(pageId: string, gen = this.loadGeneration): Promise<void> {
+    const t = this.transport;
+    if (!t?.listEvents) return;
+    const res = await t
+      .listEvents({
+        instance_page_id: pageId,
+        label_skill: 'escurel:run',
+        include_system: true,
+        newest_first: true,
+        limit: 20,
+      })
+      .catch(() => ({ events: [] }));
+    if (gen !== this.loadGeneration) return;
+    this.recentRuns = collectRecentRuns(res.events ?? []);
+  }
+
   async openPage(pageId: string): Promise<void> {
     const t = this.transport;
     if (!t) return;
     const gen = this.navigate({ kind: 'page', pageId });
     this.loadingPage = true;
     try {
-      const [page, neighbours] = await Promise.all([
+      const [page, neighbours, runsRes] = await Promise.all([
         t.expand(pageId, true, true, true),
         t.neighbours(pageId, 'both').catch(() => ({ page_id: pageId, inbound: [], outbound: [] })),
+        t.listEvents
+          ? t
+              .listEvents({
+                instance_page_id: pageId,
+                label_skill: 'escurel:run',
+                include_system: true,
+                newest_first: true,
+                limit: 20,
+              })
+              .catch(() => ({ events: [] }))
+          : Promise.resolve({ events: [] }),
       ]);
       if (gen !== this.loadGeneration) return;
       this.neighbours = neighbours;
+      this.recentRuns = collectRecentRuns(runsRes.events ?? []);
       this.showPage(page, pageId);
     } catch (err) {
       if (gen === this.loadGeneration) this.errorMessage = errorText(err);
@@ -1282,39 +1472,22 @@ export class EscurelKnowledgeExplorer extends LitElement {
     };
   }
 
-  private buildContextDetails(): ShownDetails | undefined {
-    const page = this.activePage;
-    if (!page?.page) return undefined;
-    const rows = Object.entries(page.frontmatter ?? {})
-      .filter(([k, value]) => !PLUMBING_METADATA_KEYS.has(k) && fieldText(value).trim() !== '')
-      .slice(0, 8)
-      .map(([k, value]) => ({ k, v: fieldText(value) }));
-    return {
-      rootEventId: 'explorer',
-      nodeId: page.page.page_id,
-      detail: {
-        kindLabel: page.page.page_kind,
-        title:
-          typeof page.frontmatter.title === 'string'
-            ? page.frontmatter.title
-            : (page.page.slug ?? page.page.page_id),
-        rows: [
-          ...rows,
-          ...(page.page.last_written_by
-            ? [{ k: 'Last written by', v: page.page.last_written_by }]
-            : []),
-        ],
-        sideTitle: '',
-        side: [],
-      },
-    };
+  private focusRailForSkill(skill: string, mode: 'run' | 'plan' = 'run'): void {
+    this.contextOpen = true;
+    void this.updateComplete.then(() => {
+      const rail = this.renderRoot.querySelector<EscurelRunRail>('escurel-run-rail');
+      rail?.prefillSkill(skill, mode);
+    });
   }
 
-  private openTrigger(skill: string, pageId = '', mode: 'run' | 'plan' = 'run'): void {
-    this.triggerSkill = skill;
-    this.triggerPageId = pageId;
-    this.triggerMode = mode;
-    this.triggerOpen = true;
+  private async copyPageId(pageId: string): Promise<void> {
+    this.closeOverflowMenus();
+    try {
+      await navigator.clipboard?.writeText(pageId);
+    } catch {
+      // Clipboard API may be unavailable in headless tests.
+    }
+    this.statusMessage = `Copied page ID: ${pageId}`;
   }
 
   /** What a page may offer here: what the explorer does itself, plus what its host does. */
@@ -1335,12 +1508,6 @@ export class EscurelKnowledgeExplorer extends LitElement {
     this.dispatchEvent(
       new CustomEvent(`escurel-${name}`, { detail, bubbles: true, composed: true }),
     );
-  }
-
-  private onDetailsMessage(e: CustomEvent<DetailsWebviewToHost>): void {
-    const m = e.detail;
-    if (m.type === 'details-action' && m.message.type === 'open-wikilink')
-      void this.openWikilink(m.message.wikilink);
   }
 
   private onPageMessage(e: CustomEvent<WebviewToHost>): void {
@@ -1366,8 +1533,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
       if (skillId) this.openSkill(skillId);
     } else if (m.type === 'start-skill') {
       const mode = m.mode === 'plan' ? 'plan' : 'run';
-      const pageId = this.activePage?.page?.page_id ?? '';
-      this.openTrigger(m.skill, pageId, mode);
+      this.focusRailForSkill(m.skill, mode);
     }
   }
 
@@ -1656,48 +1822,56 @@ export class EscurelKnowledgeExplorer extends LitElement {
       const model = skill
         ? buildSkillPageModel(skill, this.instancesBySkill[skill.id] ?? [], [])
         : undefined;
+      const skillPageId = `markdown/skills/${view.skillId}.md`;
+      const deletable = this.isPageDeletable(view);
       return html`
         <main class="pane-document">
           <div class="doc-toolbar">
-            <span class="muted doc-path">skill/${view.skillId}</span>
+            <span class="muted doc-path" title=${skillPageId}>Skills / ${skill?.title ?? view.skillId}</span>
             <div class="toolbar-actions">
+              <details class="doc-overflow">
+                <summary aria-label="More actions" title="More actions">⋯</summary>
+                <div class="doc-overflow-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-action="copy-page-id"
+                    @click=${() => void this.copyPageId(skillPageId)}
+                  >
+                    Copy page ID
+                  </button>
+                  ${deletable
+                    ? html`<button
+                        type="button"
+                        role="menuitem"
+                        class="danger"
+                        data-action="delete-page"
+                        ?disabled=${this.deleting}
+                        @click=${() => {
+                          this.closeOverflowMenus();
+                          this.confirmDeletePageId =
+                            this.confirmDeletePageId === skillPageId ? undefined : skillPageId;
+                        }}
+                      >
+                        Delete…
+                      </button>`
+                    : nothing}
+                </div>
+              </details>
               <button
                 type="button"
                 class="context-toggle"
                 data-action="toggle-context"
                 aria-expanded=${this.contextOpen ? 'true' : 'false'}
-                @click=${() => {
-                  this.contextOpen = !this.contextOpen;
-                }}
+                aria-label="Toggle run and info rail"
+                title="Toggle run & info rail"
+                @click=${() => this.toggleContextRail()}
               >
-                Info
+                ${railToggleIcon()}
               </button>
-              <button
-                type="button"
-                class="primary"
-                data-action="run-with-harness"
-                @click=${() => this.openTrigger(view.skillId, '', 'run')}
-              >
-                Run with Harness…
-              </button>
-              ${this.isPageDeletable(view)
-                ? html`<button
-                    type="button"
-                    class="btn-delete"
-                    data-action="delete-page"
-                    ?disabled=${this.deleting}
-                    @click=${() => {
-                      const targetId = `markdown/skills/${view.skillId}.md`;
-                      this.confirmDeletePageId =
-                        this.confirmDeletePageId === targetId ? undefined : targetId;
-                    }}
-                  >
-                    Delete
-                  </button>`
-                : nothing}
             </div>
           </div>
-          ${this.confirmDeletePageId === `markdown/skills/${view.skillId}.md`
+          ${this.confirmDeletePageId === skillPageId
             ? html`<div class="confirm-wrap">
                 ${confirmRow(
                   {
@@ -1707,7 +1881,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   },
                   () =>
                     void this.executeDeletePage(
-                      `markdown/skills/${view.skillId}.md`,
+                      skillPageId,
                       skill?.title || view.skillId,
                       'skill',
                     ),
@@ -1727,7 +1901,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                 if (e.detail.type === 'open-page' && e.detail.pageId) {
                   void this.openPage(e.detail.pageId);
                 } else if (e.detail.type === 'start-skill' && e.detail.skill) {
-                  this.openTrigger(e.detail.skill, '', e.detail.mode === 'plan' ? 'plan' : 'run');
+                  this.focusRailForSkill(e.detail.skill, e.detail.mode === 'plan' ? 'plan' : 'run');
                 }
               }}
             ></escurel-skill-page>
@@ -1781,11 +1955,11 @@ export class EscurelKnowledgeExplorer extends LitElement {
                         class="context-toggle"
                         data-action="toggle-context"
                         aria-expanded=${this.contextOpen ? 'true' : 'false'}
-                        @click=${() => {
-                          this.contextOpen = !this.contextOpen;
-                        }}
+                        aria-label="Toggle info rail"
+                        title="Toggle info rail"
+                        @click=${() => this.toggleContextRail()}
                       >
-                        Info
+                        ${railToggleIcon()}
                       </button>
                       <button
                         class="primary draft-approve"
@@ -1977,58 +2151,55 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
 
     // Active page view
-    const linkTotal = (this.neighbours?.inbound?.length ?? 0) + (this.neighbours?.outbound?.length ?? 0);
     const pageBusy = this.loadingPage || this.saving || this.deleting;
     const pageBusyLabel = this.saving
       ? 'Saving changes…'
       : this.deleting
         ? 'Deleting record…'
         : 'Loading page…';
+    const pageSkillId = this.activePage?.page?.skill ?? view.pageId.split('/')[1] ?? '';
+    const pageSkillObj = this.skills.find((s) => s.id === pageSkillId);
+    const breadcrumb = this.rawMode
+      ? 'Editing Markdown'
+      : `${pageSkillObj?.title ?? (pageSkillId || 'Record')} / ${pageFile(view.pageId)}`;
+    const deletable = this.isPageDeletable(view);
     return html`
       <main class="pane-document">
         ${pageBusy
           ? html`<div class="escurel-progress-bar" role="progressbar" aria-label=${pageBusyLabel}></div>`
           : nothing}
         <div class="doc-toolbar">
-          <span class="muted doc-path" title=${view.pageId}>${pageFile(view.pageId)}</span>
+          <span class="muted doc-path" title=${view.pageId}>${breadcrumb}</span>
           <div class="toolbar-actions">
-            <button
-              type="button"
-              class="context-toggle"
-              data-action="toggle-context"
-              aria-expanded=${this.contextOpen ? 'true' : 'false'}
-              @click=${() => {
-                this.contextOpen = !this.contextOpen;
-              }}
-            >
-              ${linkTotal > 0 ? `Info (${linkTotal})` : 'Info'}
-            </button>
-            <button
-              type="button"
-              class="primary"
-              data-action="run-with-harness"
-              @click=${() =>
-                this.openTrigger(
-                  this.activePage?.page?.skill ?? view.pageId.split('/')[1] ?? '',
-                  view.pageId,
-                  'run',
-                )}
-            >
-              Run with Harness…
-            </button>
             ${this.activePage
-              ? html`<button
-                  class="toggle-raw"
-                  @click=${() => {
-                    this.rawMode = !this.rawMode;
-                  }}
-                >
-                  ${this.rawMode ? 'Page view' : 'Raw Markdown'}
-                </button>`
+              ? html`<div class="doc-segmented" role="group" aria-label="View mode">
+                  <button
+                    type="button"
+                    data-mode="read"
+                    aria-pressed=${!this.rawMode ? 'true' : 'false'}
+                    @click=${() => {
+                      this.rawMode = false;
+                    }}
+                  >
+                    Read
+                  </button>
+                  <button
+                    type="button"
+                    class="toggle-raw"
+                    data-mode="edit"
+                    aria-pressed=${this.rawMode ? 'true' : 'false'}
+                    @click=${() => {
+                      this.rawMode = true;
+                    }}
+                  >
+                    Edit
+                  </button>
+                </div>`
               : nothing}
             ${this.rawMode && this.activePage
               ? html`
                   <button
+                    type="button"
                     class="primary save-raw"
                     data-action="save-raw"
                     ?disabled=${this.saving}
@@ -2040,20 +2211,46 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   </button>
                 `
               : nothing}
-            ${this.isPageDeletable(view)
-              ? html`<button
+            <details class="doc-overflow">
+              <summary aria-label="More actions" title="More actions">⋯</summary>
+              <div class="doc-overflow-menu" role="menu">
+                <button
                   type="button"
-                  class="btn-delete"
-                  data-action="delete-page"
-                  ?disabled=${this.deleting}
-                  @click=${() => {
-                    this.confirmDeletePageId =
-                      this.confirmDeletePageId === view.pageId ? undefined : view.pageId;
-                  }}
+                  role="menuitem"
+                  data-action="copy-page-id"
+                  @click=${() => void this.copyPageId(view.pageId)}
                 >
-                  Delete
-                </button>`
-              : nothing}
+                  Copy page ID
+                </button>
+                ${deletable
+                  ? html`<button
+                      type="button"
+                      role="menuitem"
+                      class="danger"
+                      data-action="delete-page"
+                      ?disabled=${this.deleting}
+                      @click=${() => {
+                        this.closeOverflowMenus();
+                        this.confirmDeletePageId =
+                          this.confirmDeletePageId === view.pageId ? undefined : view.pageId;
+                      }}
+                    >
+                      Delete…
+                    </button>`
+                  : nothing}
+              </div>
+            </details>
+            <button
+              type="button"
+              class="context-toggle"
+              data-action="toggle-context"
+              aria-expanded=${this.contextOpen ? 'true' : 'false'}
+              aria-label="Toggle run and info rail"
+              title="Toggle run & info rail"
+              @click=${() => this.toggleContextRail()}
+            >
+              ${railToggleIcon()}
+            </button>
           </div>
         </div>
         ${this.confirmDeletePageId === view.pageId
@@ -2102,6 +2299,7 @@ export class EscurelKnowledgeExplorer extends LitElement {
                   .model=${this.activePageModel}
                   .hostCapabilities=${this.pageCapabilities}
                   .hideViewToggle=${true}
+                  .hasSideRail=${true}
                   @escurel-message=${this.onPageMessage}
                 ></escurel-page-as-ui>
               </div>
@@ -2172,183 +2370,140 @@ export class EscurelKnowledgeExplorer extends LitElement {
     }
   }
 
+  private buildRailAbout(): { about: RailFactRow[]; technical: RailFactRow[] } {
+    const view = this.activeView;
+    const page = this.activePage;
+    if (view.kind === 'page' && page?.page) {
+      const sk = this.skills.find((s) => s.id === page.page?.skill);
+      const gate = sk?.autonomy ?? 'review';
+      const reviewLabel =
+        gate === 'auto' ? 'Auto-updated' : gate === 'confirm' ? 'Confirm first' : 'Approval req.';
+      const about: RailFactRow[] = [{ label: 'Review', value: reviewLabel }];
+      if (page.page.last_written_by) {
+        about.push({ label: 'Updated', value: page.page.last_written_by });
+      }
+      const technical: RailFactRow[] = [
+        { label: 'Skill', value: page.page.skill },
+        { label: 'Page ID', value: page.page.page_id },
+      ];
+      if (page.content_sha256) {
+        technical.push({ label: 'SHA-256', value: page.content_sha256.slice(0, 16) });
+      }
+      return { about, technical };
+    }
+    if (view.kind === 'skill') {
+      const sk = this.skills.find((s) => s.id === view.skillId);
+      const gate = sk?.autonomy ?? 'review';
+      const reviewLabel =
+        gate === 'auto' ? 'Auto-updated' : gate === 'confirm' ? 'Confirm first' : 'Approval req.';
+      return {
+        about: [
+          { label: 'Records', value: String((this.instancesBySkill[view.skillId] ?? []).length) },
+          { label: 'Review', value: reviewLabel },
+        ],
+        technical: [
+          { label: 'Skill', value: view.skillId },
+          { label: 'Page ID', value: `markdown/skills/${view.skillId}.md` },
+        ],
+      };
+    }
+    if (view.kind === 'draft' && this.activeDraft) {
+      return {
+        about: [
+          { label: 'Target', value: pageSlug(this.activeDraft.target_page_id) },
+          { label: 'Status', value: this.activeDraft.status },
+          {
+            label: 'Author',
+            value: this.activeDraft.author === 'anonymous' ? 'Local agent' : this.activeDraft.author,
+          },
+        ],
+        technical: [
+          { label: 'Draft ID', value: this.activeDraft.draft_id },
+          { label: 'Page ID', value: this.activeDraft.target_page_id },
+        ],
+      };
+    }
+    return {
+      about: [
+        { label: 'Skills', value: String(this.userSkills.length) },
+        ...(this.canListDrafts ? [{ label: 'Pending drafts', value: String(this.drafts.length) }] : []),
+      ],
+      technical: [],
+    };
+  }
+
   private renderContextRail() {
-    const details = this.activeView.kind === 'page' ? undefined : this.buildContextDetails();
+    const view = this.activeView;
     const inbound = this.neighbours?.inbound ?? [];
     const outbound = this.neighbours?.outbound ?? [];
-    const page = this.activePage;
-    const view = this.activeView;
-    const activeSkill =
-      view.kind === 'skill' ? this.skills.find((s) => s.id === view.skillId) : undefined;
+    const links: RailLinkItem[] = [
+      ...inbound.map((edge) => ({ direction: 'inbound' as const, title: this.edgeTitle(edge), edge })),
+      ...outbound.map((edge) => ({ direction: 'outbound' as const, title: this.edgeTitle(edge), edge })),
+    ];
+    const { about, technical } = this.buildRailAbout();
+    const activePageId = view.kind === 'page' ? view.pageId : '';
+    const activeSkillId =
+      view.kind === 'skill'
+        ? view.skillId
+        : view.kind === 'page'
+          ? (this.activePage?.page?.skill ?? view.pageId.split('/')[1] ?? '')
+          : '';
+    const followUps =
+      view.kind === 'page'
+        ? (this.activePageModel?.actions ?? [])
+        : view.kind === 'skill'
+          ? (this.skills.find((s) => s.id === view.skillId)?.actions ?? [])
+              .filter((a) => a.kind === 'event' && a.event)
+              .map((a) => ({ skill: a.event!, label: a.label }))
+          : [];
+
     return html`
-      <aside class="pane-context" aria-label="Context rail">
-        <div class="context-drawer-head">
-          <strong>Info</strong>
-          <button
-            type="button"
-            data-action="close-context"
-            @click=${() => {
-              this.contextOpen = false;
-            }}
-          >
-            Close
-          </button>
-        </div>
-        ${view.kind === 'page' && page?.page
-          ? html`
-              <div class="context-card">
-                <h3>Provenance</h3>
-                <dl class="meta-dl">
-                  <dt>Skill</dt>
-                  <dd>${page.page.skill}</dd>
-                  <dt>Review</dt>
-                  <dd>${this.skills.find((s) => s.id === page.page?.skill)?.autonomy ?? 'review'}</dd>
-                  ${page.page.last_written_by
-                    ? html`<dt>Updated by</dt>
-                        <dd>${page.page.last_written_by}</dd>`
-                    : nothing}
-                </dl>
-                ${page.content_sha256
-                  ? html`<details class="tech-meta">
-                      <summary>Technical details</summary>
-                      <dl class="meta-dl">
-                        <dt>Page ID</dt>
-                        <dd>${page.page.page_id}</dd>
-                        <dt>SHA-256</dt>
-                        <dd>${page.content_sha256.slice(0, 16)}</dd>
-                      </dl>
-                    </details>`
-                  : nothing}
-              </div>
-            `
-          : details
-          ? html`<escurel-details
-              .shown=${details}
-              .hostCapabilities=${['details-action']}
-              @escurel-message=${this.onDetailsMessage}
-            ></escurel-details>`
-          : html`
-              <div class="context-card">
-                <h3>
-                  ${view.kind === 'draft'
-                    ? 'Draft info'
-                    : view.kind === 'skill'
-                      ? 'Skill info'
-                      : 'Knowledge Base'}
-                </h3>
-                <dl class="meta-dl">
-                  ${view.kind === 'draft' && this.activeDraft
-                    ? html`
-                        <dt>Target</dt>
-                        <dd>${pageSlug(this.activeDraft.target_page_id)}</dd>
-                        <dt>Status</dt>
-                        <dd>${this.activeDraft.status}</dd>
-                        <dt>Author</dt>
-                        <dd>${this.activeDraft.author === 'anonymous' ? 'Local agent' : this.activeDraft.author}</dd>
-                      `
-                    : activeSkill
-                      ? html`
-                          <dt>Skill</dt>
-                          <dd>${activeSkill.id}</dd>
-                          <dt>Records</dt>
-                          <dd>${(this.instancesBySkill[activeSkill.id] ?? []).length}</dd>
-                          <dt>Review</dt>
-                          <dd>${activeSkill.autonomy ?? 'review'}</dd>
-                        `
-                      : html`
-                          <dt>Skills</dt>
-                          <dd>${this.userSkills.length}</dd>
-                          ${this.canListDrafts
-                            ? html`<dt>Pending drafts</dt>
-                                <dd>${this.drafts.length}</dd>`
-                            : nothing}
-                        `}
-                </dl>
-              </div>
-            `}
-
-        <div class="context-card">
-          <h3>Backlinks (${inbound.length})</h3>
-          ${inbound.length
-            ? html`
-                <ul class="list">
-                  ${inbound.map(
-                    (edge) => html`
-                      <li>
-                        <button
-                          class="edge-link"
-                          title=${edge.page_id}
-                          @click=${() => void this.openEdge(edge)}
-                        >
-                          <span class="item-stack">
-                            <span class="item-title">← ${this.edgeTitle(edge)}</span>
-                            <span class="item-sub">${pageSlug(edge.page_id)}</span>
-                          </span>
-                        </button>
-                      </li>
-                    `,
-                  )}
-                </ul>
-              `
-            : html`<p class="muted">No inbound backlinks.</p>`}
-        </div>
-
-        <div class="context-card">
-          <h3>Outbound links (${outbound.length})</h3>
-          ${outbound.length
-            ? html`
-                <ul class="list">
-                  ${outbound.map(
-                    (edge) => html`
-                      <li>
-                        <button
-                          class="edge-link"
-                          title=${edge.page_id}
-                          @click=${() => void this.openEdge(edge)}
-                        >
-                          <span class="item-stack">
-                            <span class="item-title">→ ${this.edgeTitle(edge)}</span>
-                            <span class="item-sub">${pageSlug(edge.page_id)}</span>
-                          </span>
-                        </button>
-                      </li>
-                    `,
-                  )}
-                </ul>
-              `
-            : html`<p class="muted">No outbound links.</p>`}
-        </div>
+      <aside class="pane-context" aria-label="Run and info rail">
+        <escurel-run-rail
+          .transport=${this.transport}
+          .viewKind=${view.kind}
+          .pageId=${activePageId}
+          .skillId=${activeSkillId}
+          .skills=${this.skills}
+          .runtimes=${this.runtimes}
+          .followUpActions=${followUps}
+          .recentRuns=${this.recentRuns}
+          .links=${links}
+          .aboutRows=${about}
+          .technicalRows=${technical}
+          .canShowRuns=${hostCan(this.hostCapabilities, 'show-runs')}
+          .canOpenRun=${hostCan(this.hostCapabilities, 'open-run')}
+          @escurel-rail-close=${() => this.closeContextRail()}
+          @escurel-rail-open-edge=${(e: CustomEvent<{ edge: NeighbourEdge }>) =>
+            void this.openEdge(e.detail.edge)}
+          @escurel-rail-open-run=${(e: CustomEvent<{ runId: string }>) =>
+            this.askHost('open-run', { runId: e.detail.runId })}
+          @escurel-rail-show-runs=${(e: CustomEvent<{ pageId: string }>) =>
+            this.askHost('show-runs', { pageId: e.detail.pageId })}
+          @escurel-rail-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
+            this.statusMessage = `Queued run event ${e.detail.eventId}.`;
+            if (activePageId) void this.refreshRecentRunsForPage(activePageId);
+            this.dispatchEvent(
+              new CustomEvent('escurel-run-triggered', {
+                bubbles: true,
+                composed: true,
+                detail: { source: 'explorer-rail', eventId: e.detail.eventId, runId: e.detail.runId },
+              }),
+            );
+          }}
+        ></escurel-run-rail>
       </aside>
     `;
   }
 
   override render() {
     return html`
-      <div class=${`shell${this.contextOpen ? ' context-open' : ''}`}>
+      <div
+        class=${`shell${this.contextOpen ? ' context-open' : ''}`}
+        @click=${this.onShellClick}
+      >
         ${this.renderCatalogue()} ${this.renderDocument()} ${this.renderContextRail()}
       </div>
-      <escurel-trigger-dialog
-        .open=${this.triggerOpen}
-        .transport=${this.transport}
-        .skill=${this.triggerSkill}
-        .pageId=${this.triggerPageId}
-        .mode=${this.triggerMode}
-        .skills=${this.skills}
-        .runtimes=${this.runtimes}
-        @escurel-close=${() => {
-          this.triggerOpen = false;
-        }}
-        @escurel-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
-          this.statusMessage = `Queued manual run event ${e.detail.eventId}.`;
-          this.dispatchEvent(
-            new CustomEvent('escurel-run-triggered', {
-              bubbles: true,
-              composed: true,
-              detail: { source: 'explorer-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
-            }),
-          );
-        }}
-      ></escurel-trigger-dialog>
     `;
   }
 }

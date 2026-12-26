@@ -21,6 +21,8 @@ export * from './components/inspector/inspector-shell';
 export * from './components/runs-panel/runs-panel';
 export * from './components/chat-panel/chat-panel';
 export * from './components/inbox-panel/inbox-panel';
+export * from './components/shared/run-target';
+export * from './components/shared/run-rail';
 export * from './components/shared/trigger-dialog';
 
 import { TauriTransport } from './transport/tauri';

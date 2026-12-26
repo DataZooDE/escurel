@@ -14,6 +14,13 @@ import {
   summarizeOnlineRuntimes,
   type EscurelTransport,
 } from '../../transport/types';
+import {
+  evaluateRunRoute,
+  type RunTargetSelection,
+} from '../../shared/routing';
+import '../shared/run-target';
+import '../shared/trigger-dialog';
+import type { RunTargetChangeDetail } from '../shared/run-target';
 import { formatDateTime, formatShortDate } from '../../shared/time';
 import { describeRunEvent, hasRawBody } from '../../shared/runEventText';
 import { readableSummary } from '../../shared/trace';
@@ -141,8 +148,9 @@ export class EscurelInboxPanel extends LitElement {
   @state() private spotlightLoading = false;
   @state() private spotlightTouched = false;
 
-  @state() private harnessChoice = '';
   @state() private harnessMode: 'plan' | 'run' = 'plan';
+  @state() private triageTargetSelection: RunTargetSelection = {};
+  @state() private assignedTargetSelection: RunTargetSelection = {};
   @state() private harnessStartingFor?: string;
   @state() private harnessTriageByEvent: Record<string, HarnessTriageState> = {};
   @state() private copiedForEvent?: string;
@@ -159,14 +167,7 @@ export class EscurelInboxPanel extends LitElement {
   @state() private previewError = '';
   @state() private previewPage?: { pageId: string; title: string; skill: string; summary?: string; body: string };
 
-  @state() private captureOpen = false;
-  @state() private captureSkill = '';
-  @state() private capturePageId = '';
-  @state() private captureTitle = '';
-  @state() private captureBody = '';
-  @state() private captureMode: 'run' | 'plan' = 'run';
-  @state() private captureHarness = '';
-  @state() private capturing = false;
+  @state() private triggerOpen = false;
   @state() private lastCaptured?: { eventId: string; runId?: string };
   @state() private triggeringEventKey = '';
   @state() private triggeredRunByEvent: Record<string, { eventId: string; runId?: string; mode: 'run' | 'plan' }> = {};
@@ -248,26 +249,22 @@ export class EscurelInboxPanel extends LitElement {
         gap: 8px;
       }
 
-      .runner-pill {
+      .runner-offline-btn {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
-        padding: 3px 9px;
+        gap: 5px;
+        padding: 3px 10px;
         border-radius: 999px;
         font-size: 0.82em;
-        border: 1px solid var(--escurel-border);
-      }
-
-      .runner-pill.online {
-        color: var(--vscode-charts-green, #0b6b63);
-        background: color-mix(in srgb, currentColor 11%, transparent);
-        border-color: color-mix(in srgb, currentColor 30%, transparent);
-      }
-
-      .runner-pill.offline {
+        font-weight: 500;
         color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #b45309));
-        background: color-mix(in srgb, currentColor 11%, transparent);
-        border-color: color-mix(in srgb, currentColor 30%, transparent);
+        background: color-mix(in srgb, currentColor 10%, transparent);
+        border: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+        cursor: pointer;
+      }
+
+      .runner-offline-btn:hover {
+        background: color-mix(in srgb, currentColor 16%, transparent);
       }
 
       .badge {
@@ -327,19 +324,6 @@ export class EscurelInboxPanel extends LitElement {
         border: 1px solid var(--escurel-border);
         background: var(--vscode-sideBar-background, #f8fafc);
         white-space: nowrap;
-      }
-
-      .capture-drawer {
-        padding: 12px 14px;
-        border-bottom: 1px solid var(--escurel-border);
-        background: var(--vscode-sideBar-background, #f8fafc);
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 10px;
-      }
-
-      .capture-drawer .full-row {
-        grid-column: 1 / -1;
       }
 
       .field {
@@ -693,10 +677,16 @@ export class EscurelInboxPanel extends LitElement {
         padding: 14px 16px;
         background: var(--vscode-editor-background, #ffffff);
         display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .assigned-head {
+        display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 10px;
       }
 
       .assigned-info {
@@ -709,6 +699,33 @@ export class EscurelInboxPanel extends LitElement {
       .assigned-title {
         font-weight: 600;
         font-size: 0.98em;
+      }
+
+      .assigned-run-row {
+        border-top: 1px solid var(--escurel-border);
+        padding-top: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 10px;
+      }
+
+      .assigned-run-row escurel-run-target {
+        flex: 1 1 200px;
+        min-width: 0;
+      }
+
+      .assigned-run-row escurel-run-target[expanded] {
+        flex: 1 0 100%;
+      }
+
+      .assigned-run-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        flex: none;
       }
 
       /* ── Top Candidate Card ── */
@@ -1901,11 +1918,21 @@ export class EscurelInboxPanel extends LitElement {
     this.harnessStartingFor = ev.event_id;
     this.errorMessage = '';
     try {
+      const skillObj = this.skills.find((s) => s.id === skillId);
+      const route = evaluateRunRoute(skillObj, this.triageTargetSelection, this.runtimes);
+      if (route.ctaMode === 'disabled') {
+        this.errorMessage = route.detail || route.summary;
+        return;
+      }
       const linkedDocPageId = this.ingestDocByEvent[ev.event_id]?.pageId;
       const req = buildTriageCaptureRequest(ev, {
         skillId,
         mode: this.harnessMode,
-        ...(this.harnessChoice ? { harness: this.harnessChoice } : {}),
+        ...(this.triageTargetSelection.harness ? { harness: this.triageTargetSelection.harness } : {}),
+        ...(this.triageTargetSelection.model ? { model: this.triageTargetSelection.model } : {}),
+        ...(this.triageTargetSelection.thinking ? { thinking: this.triageTargetSelection.thinking } : {}),
+        ...(this.triageTargetSelection.runnerId ? { runnerId: this.triageTargetSelection.runnerId } : {}),
+        ...(route.pinnedRunnerLabel ? { runnerLabel: route.pinnedRunnerLabel } : {}),
         ...(linkedDocPageId ? { linkedDocPageId } : {}),
       });
       const res = await this.transport.captureEvent(req);
@@ -1913,7 +1940,7 @@ export class EscurelInboxPanel extends LitElement {
         helperEventId: res.event_id,
         ...(res.run_id ? { runId: res.run_id } : {}),
         mode: this.harnessMode,
-        ...(this.harnessChoice ? { harness: this.harnessChoice } : {}),
+        ...(this.triageTargetSelection.harness ? { harness: this.triageTargetSelection.harness } : {}),
         status: 'queued',
         steps: [],
         suggestedCandidates: [],
@@ -2049,51 +2076,6 @@ export class EscurelInboxPanel extends LitElement {
     this.copiedTimer = setTimeout(() => {
       if (this.copiedForEvent === ev.event_id) this.copiedForEvent = undefined;
     }, 2500);
-  }
-
-  private async submitCapture(): Promise<void> {
-    if (!this.transport?.captureEvent) {
-      this.errorMessage = 'This transport does not support capture_event.';
-      return;
-    }
-    const skill = this.captureSkill.trim();
-    if (!skill) {
-      this.errorMessage = 'A label_skill is required to capture an event.';
-      return;
-    }
-    this.capturing = true;
-    this.errorMessage = '';
-    try {
-      const payload = buildManualTriggerEvent({
-        skill,
-        ...(this.capturePageId.trim() ? { pageId: this.capturePageId.trim() } : {}),
-        mode: this.captureMode,
-        ...(this.captureHarness.trim() ? { harness: this.captureHarness.trim() } : {}),
-        ...(this.captureTitle.trim() ? { title: this.captureTitle.trim() } : {}),
-        ...(this.captureBody.trim() ? { body: this.captureBody.trim() } : {}),
-      });
-      const res = await this.transport.captureEvent(payload);
-      this.lastCaptured = {
-        eventId: res.event_id,
-        ...(res.run_id ? { runId: res.run_id } : {}),
-      };
-      this.statusMessage = `Captured event ${res.event_id}.`;
-      this.statusOpenPageId = undefined;
-      this.captureTitle = '';
-      this.captureBody = '';
-      this.dispatchEvent(
-        new CustomEvent('escurel-run-triggered', {
-          bubbles: true,
-          composed: true,
-          detail: { source: 'inbox-capture', eventId: res.event_id, runId: res.run_id },
-        }),
-      );
-      await this.loadInbox(false);
-    } catch (err) {
-      this.errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      this.capturing = false;
-    }
   }
 
   private emitOpenPage(pageId: string): void {
@@ -2257,26 +2239,29 @@ export class EscurelInboxPanel extends LitElement {
     }
     const key = `${ev.event_id}:${mode}`;
     if (this.triggeringEventKey) return;
+    const skillObj = this.skills.find((s) => s.id === skill);
+    const route = evaluateRunRoute(skillObj, this.assignedTargetSelection, this.runtimes);
+    if (route.ctaMode === 'disabled') {
+      this.errorMessage = route.detail || route.summary;
+      return;
+    }
     this.triggeringEventKey = key;
     this.errorMessage = '';
     try {
-      const summary = summarizeOnlineRuntimes(this.runtimes);
-      const harness = summary.harnesses[0]?.name;
-      const res = await this.transport.captureEvent({
-        label_skill: skill,
-        ...(ev.instance_page_id ? { instance_page_id: ev.instance_page_id } : {}),
-        source: 'workbench',
-        mime: 'text/plain',
+      const payload = buildManualTriggerEvent({
+        skill,
+        ...(ev.instance_page_id ? { pageId: ev.instance_page_id } : {}),
+        mode,
+        ...(this.assignedTargetSelection.harness ? { harness: this.assignedTargetSelection.harness } : {}),
+        ...(this.assignedTargetSelection.model ? { model: this.assignedTargetSelection.model } : {}),
+        ...(this.assignedTargetSelection.thinking ? { thinking: this.assignedTargetSelection.thinking } : {}),
+        ...(this.assignedTargetSelection.runnerId ? { runnerId: this.assignedTargetSelection.runnerId } : {}),
+        ...(route.pinnedRunnerLabel ? { runnerLabel: route.pinnedRunnerLabel } : {}),
         title: ev.title?.trim() || `${this.humanizeSkillLabel(skill)}`,
         body: ev.body?.trim() || `Triggered from inbox event ${ev.event_id}.`,
-        provenance: {
-          manual: {
-            mode,
-            ...(harness ? { harness } : {}),
-          },
-          triggered_from_event_id: ev.event_id,
-        },
+        extraProvenance: { triggered_from_event_id: ev.event_id },
       });
+      const res = await this.transport.captureEvent(payload);
       this.triggeredRunByEvent = {
         ...this.triggeredRunByEvent,
         [ev.event_id]: {
@@ -2364,115 +2349,6 @@ export class EscurelInboxPanel extends LitElement {
     const known = this.resolvedTitlesByPage[pageId];
     if (known) return known.title;
     return titleFromInstanceOrPath(pageId);
-  }
-
-  private renderCaptureDrawer() {
-    if (!this.captureOpen) return nothing;
-    const summary = summarizeOnlineRuntimes(this.runtimes);
-    return html`
-      <section class="capture-drawer" aria-label="Capture event or quick trigger">
-        <div class="field">
-          <label for="capture-skill">Skill (label_skill)</label>
-          <input
-            id="capture-skill"
-            name="capture-skill"
-            type="text"
-            placeholder="vendor"
-            .value=${this.captureSkill}
-            @input=${(e: Event) => {
-              this.captureSkill = (e.target as HTMLInputElement).value;
-            }}
-          />
-        </div>
-        <div class="field">
-          <label for="capture-page">Target page (optional)</label>
-          <input
-            id="capture-page"
-            name="capture-page"
-            type="text"
-            placeholder="instances/vendor/nordic-freight"
-            .value=${this.capturePageId}
-            @input=${(e: Event) => {
-              this.capturePageId = (e.target as HTMLInputElement).value;
-            }}
-          />
-        </div>
-        <div class="field">
-          <label for="capture-mode">Mode</label>
-          <select
-            id="capture-mode"
-            name="capture-mode"
-            .value=${this.captureMode}
-            @change=${(e: Event) => {
-              this.captureMode = (e.target as HTMLSelectElement).value as 'run' | 'plan';
-            }}
-          >
-            <option value="run">Run now</option>
-            <option value="plan">Plan first</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="capture-harness">Harness</label>
-          <select
-            id="capture-harness"
-            name="capture-harness"
-            .value=${this.captureHarness}
-            @change=${(e: Event) => {
-              this.captureHarness = (e.target as HTMLSelectElement).value;
-            }}
-          >
-            <option value="">Auto</option>
-            ${summary.harnesses.map((h) => html`<option value=${h.name}>${h.name}</option>`)}
-          </select>
-        </div>
-        <div class="field full-row">
-          <label for="capture-title">Title (optional)</label>
-          <input
-            id="capture-title"
-            name="capture-title"
-            type="text"
-            placeholder="Manual SLA check"
-            .value=${this.captureTitle}
-            @input=${(e: Event) => {
-              this.captureTitle = (e.target as HTMLInputElement).value;
-            }}
-          />
-        </div>
-        <div class="field full-row">
-          <label for="capture-body">Body (optional)</label>
-          <textarea
-            id="capture-body"
-            name="capture-body"
-            placeholder="Started from the workbench."
-            .value=${this.captureBody}
-            @input=${(e: Event) => {
-              this.captureBody = (e.target as HTMLTextAreaElement).value;
-            }}
-          ></textarea>
-        </div>
-        <div class="drawer-actions full-row">
-          <button
-            type="button"
-            class="primary"
-            data-action="submit-capture"
-            ?disabled=${this.capturing}
-            @click=${() => void this.submitCapture()}
-          >
-            ${this.capturing
-              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Capturing…`
-              : 'Capture & Trigger'}
-          </button>
-          <button
-            type="button"
-            @click=${() => {
-              this.captureOpen = false;
-            }}
-          >
-            Cancel
-          </button>
-        </div>
-      </section>
-    `;
   }
 
   private async openWikilink(raw: string): Promise<void> {
@@ -2793,108 +2669,73 @@ export class EscurelInboxPanel extends LitElement {
           : nothing}
 
         ${this.assistMode === 'harness'
-          ? hasOnline
-            ? html`
+          ? (() => {
+              const triageSkillId =
+                this.skills.find((s) => s.id === ev.label_skill && !isSystemSkillId(s.id))?.id ||
+                this.userSkills[0]?.id ||
+                ev.label_skill;
+              const triageSkillObj = this.skills.find((s) => s.id === triageSkillId);
+              const route = evaluateRunRoute(triageSkillObj, this.triageTargetSelection, this.runtimes);
+              return html`
                 <p class="helper-note">
-                  Ask a local runner harness to search your knowledge base and recommend or assign the best record.
+                  Ask a runner harness to search your knowledge base and suggest or assign the best record.
                 </p>
-                <div class="field">
-                  <label>Harness</label>
-                  <div class="pill-row">
-                    <button
-                      type="button"
-                      class="filter-chip"
-                      aria-pressed=${this.harnessChoice === '' ? 'true' : 'false'}
-                      @click=${() => {
-                        this.harnessChoice = '';
-                      }}
-                    >
-                      Auto
-                    </button>
-                    ${summary.harnesses.map(
-                      (h) => html`
-                        <button
-                          type="button"
-                          class="filter-chip"
-                          aria-pressed=${this.harnessChoice === h.name ? 'true' : 'false'}
-                          @click=${() => {
-                            this.harnessChoice = h.name;
-                          }}
-                        >
-                          ${h.name}
-                        </button>
-                      `,
-                    )}
-                  </div>
+                <div class="segmented" role="group" aria-label="Triage mode">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-triage-mode="plan"
+                    aria-pressed=${this.harnessMode === 'plan' ? 'true' : 'false'}
+                    @click=${() => {
+                      this.harnessMode = 'plan';
+                    }}
+                  >
+                    Suggest first
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-triage-mode="run"
+                    aria-pressed=${this.harnessMode === 'run' ? 'true' : 'false'}
+                    @click=${() => {
+                      this.harnessMode = 'run';
+                    }}
+                  >
+                    Auto-assign
+                  </button>
                 </div>
-                <div class="field">
-                  <label>Mode</label>
-                  <div class="pill-row">
-                    <button
-                      type="button"
-                      class="filter-chip"
-                      aria-pressed=${this.harnessMode === 'plan' ? 'true' : 'false'}
-                      @click=${() => {
-                        this.harnessMode = 'plan';
-                      }}
-                    >
-                      Suggest first (Plan)
-                    </button>
-                    <button
-                      type="button"
-                      class="filter-chip"
-                      aria-pressed=${this.harnessMode === 'run' ? 'true' : 'false'}
-                      @click=${() => {
-                        this.harnessMode = 'run';
-                      }}
-                    >
-                      Auto-assign (Run)
-                    </button>
-                  </div>
-                </div>
+                <escurel-run-target
+                  .skill=${triageSkillObj}
+                  .runtimes=${this.runtimes}
+                  .selection=${this.triageTargetSelection}
+                  @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
+                    this.triageTargetSelection = e.detail.selection;
+                  }}
+                ></escurel-run-target>
                 <div class="drawer-actions">
                   <button
                     type="button"
-                    class="primary"
+                    class=${route.ctaMode === 'queue' ? '' : 'primary'}
                     data-ask-harness-btn=${ev.event_id}
-                    ?disabled=${this.harnessStartingFor === ev.event_id}
+                    ?disabled=${this.harnessStartingFor === ev.event_id || route.ctaMode === 'disabled'}
                     @click=${() => void this.askHarnessToTriage(ev)}
                   >
                     ${this.harnessStartingFor === ev.event_id
-                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting harness…`
-                      : 'Ask Harness to Triage'}
+                      ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`
+                      : route.ctaMode === 'queue'
+                        ? 'Queue Triage'
+                        : 'Ask Harness'}
                   </button>
                   <button
                     type="button"
                     data-copy-prompt-btn=${ev.event_id}
                     @click=${() => void this.copyTriagePrompt(ev)}
                   >
-                    ${this.copiedForEvent === ev.event_id ? 'Copied' : 'Copy Triage Prompt'}
+                    ${this.copiedForEvent === ev.event_id ? 'Copied' : 'Copy Prompt'}
                   </button>
                 </div>
-              `
-            : html`
-                <p class="helper-note">
-                  Local runner is offline — start it to run an agent harness right here, or copy a ready-made prompt for Claude / Codex.
-                </p>
-                <div class="drawer-actions">
-                  <button
-                    type="button"
-                    class="primary"
-                    data-action="start-runner"
-                    @click=${() => this.emitStartRunner()}
-                  >
-                    Start Local Runner
-                  </button>
-                  <button
-                    type="button"
-                    data-copy-prompt-btn=${ev.event_id}
-                    @click=${() => void this.copyTriagePrompt(ev)}
-                  >
-                    ${this.copiedForEvent === ev.event_id ? 'Copied' : 'Copy Triage Prompt'}
-                  </button>
-                </div>
-              `
+              `;
+            })()
           : nothing}
 
         ${this.assistMode === 'create'
@@ -3081,9 +2922,9 @@ export class EscurelInboxPanel extends LitElement {
 
         ${ev.instance_page_id
           ? (() => {
-              const summary = summarizeOnlineRuntimes(this.runtimes);
-              const hasOnline = summary.onlineCount > 0;
               const skillLabel = this.humanizeSkillLabel(ev.label_skill || 'Skill');
+              const skillObj = this.skills.find((s) => s.id === ev.label_skill);
+              const route = evaluateRunRoute(skillObj, this.assignedTargetSelection, this.runtimes);
               const canTrigger =
                 Boolean(this.transport?.captureEvent) &&
                 ev.status !== 'processed' &&
@@ -3094,83 +2935,92 @@ export class EscurelInboxPanel extends LitElement {
               const runBusy = this.triggeringEventKey === `${ev.event_id}:run`;
               const planBusy = this.triggeringEventKey === `${ev.event_id}:plan`;
               const anyBusy = Boolean(this.triggeringEventKey);
+              const ctaDisabled = anyBusy || route.ctaMode === 'disabled';
               return html`
                 <section class="assigned-card">
-                  <div class="assigned-info">
-                    <span class="section-label">Assigned record</span>
-                    <span class="assigned-title">${this.resolveTargetLabel(ev.instance_page_id)}</span>
-                  </div>
-                  <div class="candidate-actions">
-                    ${canTrigger && hasOnline
-                      ? html`<button
-                            type="button"
-                            class="primary"
-                            data-run-assigned=${ev.event_id}
-                            ?disabled=${anyBusy}
-                            @click=${() => void this.triggerAssignedEvent(ev, 'run')}
-                          >
-                            ${runBusy
-                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`
-                              : `Run ${skillLabel}`}
-                          </button>
-                          <button
-                            type="button"
-                            data-plan-assigned=${ev.event_id}
-                            ?disabled=${anyBusy}
-                            @click=${() => void this.triggerAssignedEvent(ev, 'plan')}
-                          >
-                            ${planBusy
-                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`
-                              : `Plan ${skillLabel}`}
-                          </button>`
-                      : canTrigger && !hasOnline
+                  <div class="assigned-head">
+                    <div class="assigned-info">
+                      <span class="section-label">Assigned record</span>
+                      <span class="assigned-title">${this.resolveTargetLabel(ev.instance_page_id)}</span>
+                    </div>
+                    <div class="candidate-actions">
+                      <button
+                        type="button"
+                        class=${canTrigger ? '' : 'primary'}
+                        data-open-page=${ev.instance_page_id}
+                        @click=${() => this.emitOpenPage(ev.instance_page_id!)}
+                      >
+                        Open record
+                      </button>
+                      ${ev.run_id
                         ? html`<button
                             type="button"
-                            class="primary"
-                            data-action="start-runner"
-                            @click=${() => this.emitStartRunner()}
-                          >
-                            Start Local Runner
-                          </button>`
-                        : nothing}
-                    <button
-                      type="button"
-                      class=${canTrigger ? '' : 'primary'}
-                      data-open-page=${ev.instance_page_id}
-                      @click=${() => this.emitOpenPage(ev.instance_page_id!)}
-                    >
-                      Open record
-                    </button>
-                    ${ev.run_id
-                      ? html`<button
-                          type="button"
-                          data-open-run=${ev.run_id}
-                          @click=${() =>
-                            this.emitOpenRun({
-                              runId: ev.run_id!,
-                              eventId: ev.event_id,
-                              skill: ev.label_skill,
-                              pageId: ev.instance_page_id!,
-                            })}
-                        >
-                          View run →
-                        </button>`
-                      : triggered
-                        ? html`<button
-                            type="button"
-                            data-open-run=${triggered.runId ?? triggered.eventId}
+                            data-open-run=${ev.run_id}
                             @click=${() =>
                               this.emitOpenRun({
-                                ...(triggered.runId ? { runId: triggered.runId } : {}),
-                                eventId: triggered.eventId,
+                                runId: ev.run_id!,
+                                eventId: ev.event_id,
                                 skill: ev.label_skill,
                                 pageId: ev.instance_page_id!,
                               })}
                           >
                             View run →
                           </button>`
-                        : nothing}
+                        : triggered
+                          ? html`<button
+                              type="button"
+                              data-open-run=${triggered.runId ?? triggered.eventId}
+                              @click=${() =>
+                                this.emitOpenRun({
+                                  ...(triggered.runId ? { runId: triggered.runId } : {}),
+                                  eventId: triggered.eventId,
+                                  skill: ev.label_skill,
+                                  pageId: ev.instance_page_id!,
+                                })}
+                            >
+                              View run →
+                            </button>`
+                          : nothing}
+                    </div>
                   </div>
+                  ${canTrigger
+                    ? html`<div class="assigned-run-row">
+                        <escurel-run-target
+                          compact
+                          .skill=${skillObj}
+                          .runtimes=${this.runtimes}
+                          .selection=${this.assignedTargetSelection}
+                          @escurel-target-change=${(e: CustomEvent<RunTargetChangeDetail>) => {
+                            this.assignedTargetSelection = e.detail.selection;
+                          }}
+                        ></escurel-run-target>
+                        <div class="assigned-run-actions">
+                          <button
+                            type="button"
+                            data-plan-assigned=${ev.event_id}
+                            ?disabled=${ctaDisabled}
+                            @click=${() => void this.triggerAssignedEvent(ev, 'plan')}
+                          >
+                            ${planBusy
+                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Planning…`
+                              : 'Plan'}
+                          </button>
+                          <button
+                            type="button"
+                            class=${route.ctaMode === 'queue' ? '' : 'primary'}
+                            data-run-assigned=${ev.event_id}
+                            ?disabled=${ctaDisabled}
+                            @click=${() => void this.triggerAssignedEvent(ev, 'run')}
+                          >
+                            ${runBusy
+                              ? html`<span class="escurel-spinner" aria-hidden="true"></span>Starting…`
+                              : route.ctaMode === 'queue'
+                                ? `Queue ${skillLabel}`
+                                : `Run ${skillLabel}`}
+                          </button>
+                        </div>
+                      </div>`
+                    : nothing}
                 </section>
               `;
             })()
@@ -3463,29 +3313,25 @@ export class EscurelInboxPanel extends LitElement {
     const hasOnline = summary.onlineCount > 0;
     const inboxCount = this.visibleInboxEvents.length;
     const statusAndActions = html`
-      <span class=${`runner-pill ${hasOnline ? 'online' : 'offline'}`}>
-        ${hasOnline
-          ? `${summary.onlineCount} runner${summary.onlineCount === 1 ? '' : 's'} online`
-          : 'No runner online'}
-      </span>
       ${hasOnline
         ? nothing
         : html`<button
             type="button"
+            class="runner-offline-btn"
             data-action="start-runner"
             @click=${() => this.emitStartRunner()}
           >
-            Start Local Runner
+            Runner offline · Start
           </button>`}
       <button
         type="button"
         class="primary"
         data-action="toggle-capture"
         @click=${() => {
-          this.captureOpen = !this.captureOpen;
+          this.triggerOpen = true;
         }}
       >
-        ${this.captureOpen ? 'Close Drawer' : '+ Run Skill'}
+        + Run Skill
       </button>
       ${this.hideHeader
         ? nothing
@@ -3498,7 +3344,6 @@ export class EscurelInboxPanel extends LitElement {
         this.dismissingId ||
         this.creating ||
         this.harnessStartingFor ||
-        this.capturing ||
         this.triggeringEventKey,
     );
     const inboxBusyLabel = this.dismissingId
@@ -3511,9 +3356,7 @@ export class EscurelInboxPanel extends LitElement {
             ? 'Starting harness…'
             : this.triggeringEventKey
               ? 'Starting skill run…'
-              : this.capturing
-                ? 'Capturing event…'
-                : 'Loading inbox…';
+              : 'Loading inbox…';
 
     return html`
       ${inboxBusy
@@ -3557,8 +3400,6 @@ export class EscurelInboxPanel extends LitElement {
           ? html`<span class="tabs-spacer"></span><div class="tabs-actions">${statusAndActions}</div>`
           : nothing}
       </nav>
-
-      ${this.renderCaptureDrawer()}
 
       <main class=${this.tab === 'log' ? 'body log-view' : 'body'}>
         ${this.errorMessage || this.statusMessage
@@ -3660,6 +3501,31 @@ export class EscurelInboxPanel extends LitElement {
             </div>`}
       </main>
       ${this.renderInlinePreview()}
+      <escurel-trigger-dialog
+        .open=${this.triggerOpen}
+        .transport=${this.transport}
+        .skills=${this.skills}
+        .runtimes=${this.runtimes}
+        @escurel-close=${() => {
+          this.triggerOpen = false;
+        }}
+        @escurel-triggered=${(e: CustomEvent<{ eventId: string; runId?: string }>) => {
+          this.lastCaptured = {
+            eventId: e.detail.eventId,
+            ...(e.detail.runId ? { runId: e.detail.runId } : {}),
+          };
+          this.statusMessage = `Captured event ${e.detail.eventId}.`;
+          this.statusOpenPageId = undefined;
+          this.dispatchEvent(
+            new CustomEvent('escurel-run-triggered', {
+              bubbles: true,
+              composed: true,
+              detail: { source: 'inbox-dialog', eventId: e.detail.eventId, runId: e.detail.runId },
+            }),
+          );
+          void this.loadInbox(false);
+        }}
+      ></escurel-trigger-dialog>
     `;
   }
 }

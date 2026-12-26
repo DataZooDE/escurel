@@ -8,12 +8,22 @@ const AUTONOMY: Record<string, string> = {
 export function runByline(run: {
   harness?: string | undefined;
   model?: string | undefined;
+  thinking?: string | undefined;
+  runnerId?: string | undefined;
+  runnerDisplayName?: string | undefined;
   autonomy?: string | undefined;
   depth?: number | undefined;
 }): string {
   const parts: string[] = [];
-  if (run.harness)
-    parts.push(`Run by the ${run.harness} agent${run.model ? ` (${run.model})` : ''}.`);
+  const runnerName = run.runnerDisplayName?.trim() || run.runnerId?.trim();
+  const detail = [run.model?.trim(), run.thinking?.trim()].filter(Boolean).join(' · ');
+  if (run.harness) {
+    parts.push(
+      `Run by the ${run.harness} agent${detail ? ` (${detail})` : ''}${runnerName ? ` on ${runnerName}` : ''}.`,
+    );
+  } else if (runnerName) {
+    parts.push(`Run on ${runnerName}${detail ? ` (${detail})` : ''}.`);
+  }
   if (run.autonomy && AUTONOMY[run.autonomy]) parts.push(AUTONOMY[run.autonomy]!);
   if (typeof run.depth === 'number' && run.depth > 0) parts.push(`Follow-up level ${run.depth}.`);
   return parts.join(' ');

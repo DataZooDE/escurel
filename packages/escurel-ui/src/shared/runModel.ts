@@ -9,8 +9,113 @@ import type {
 } from './protocol';
 import { parseGatewayTime, toIsoUtc } from './time';
 import { cleanBlock, cleanText, stripUnsafe } from './untrustedText';
+import { statusWord } from './runWording';
 
 type Body = Record<string, unknown>;
+
+export interface RecentRunEntry {
+  runId: string;
+  shortId: string;
+  title: string;
+  status: string;
+  rawStatus?: string;
+  harness?: string;
+  model?: string;
+  thinking?: string;
+  runnerId?: string;
+  at?: string;
+}
+
+const BOOKKEEPING_EVENT_TITLES = new Set([
+  'run-started',
+  'run-finished',
+  'run-planned',
+  'run-failed',
+  'run-cancelled',
+  'run-dead-letter',
+  'run-progress',
+  'run-heartbeat',
+  'run-attempt',
+  'run-inject',
+]);
+
+function shortRunId(runId: string): string {
+  return runId.length > 6 ? runId.slice(-6) : runId;
+}
+
+function isRunEvent(e: Event): boolean {
+  return e.label_skill === 'escurel:run';
+}
+
+export function pickRunTitle(events: readonly Event[], runId: string): string {
+  // The runner's own events name a lifecycle step, never the work: a title comes from anything else.
+  for (const e of events) {
+    if (isRunEvent(e)) continue;
+    const t = (e.title ?? '').trim();
+    if (t && !BOOKKEEPING_EVENT_TITLES.has(t.toLowerCase()) && t !== runId) {
+      return t;
+    }
+  }
+  for (const e of events) {
+    const runner = e.provenance?.runner as { skill?: unknown } | undefined;
+    if (typeof runner?.skill === 'string' && runner.skill.trim() && !runner.skill.startsWith('escurel:')) {
+      return runner.skill.trim();
+    }
+    const manual = e.provenance?.manual as { skill?: unknown } | undefined;
+    if (typeof manual?.skill === 'string' && manual.skill.trim() && !manual.skill.startsWith('escurel:')) {
+      return manual.skill.trim();
+    }
+  }
+  for (const e of events) {
+    if (e.label_skill && !e.label_skill.startsWith('escurel:')) {
+      return e.label_skill;
+    }
+  }
+  return 'Run';
+}
+
+/**
+ * Fold `escurel:run` system events (newest-first) into deduplicated per-run summaries.
+ * Shared across Runs Panel and Explore's right rail (`RECENT RUNS`).
+ */
+export function collectRecentRuns(events: readonly Event[]): RecentRunEntry[] {
+  const byRun = new Map<string, Event[]>();
+  const order: string[] = [];
+  for (const e of events) {
+    const rid = typeof e.run_id === 'string' && e.run_id.trim() ? e.run_id.trim() : undefined;
+    if (!rid) continue;
+    const list = byRun.get(rid);
+    if (list) {
+      list.push(e);
+    } else {
+      byRun.set(rid, [e]);
+      order.push(rid);
+    }
+  }
+  return order.map((rid) => {
+    const group = byRun.get(rid)!;
+    const latest = group[0]!;
+    const finished = group.find((e) => e.label_skill === 'escurel:run' && e.title === 'run-finished');
+    const finishedBody = finished ? bodyOf(finished) : {};
+    const rawStatus = runStatusOf(group);
+    const harness = stringValue(finishedBody.harness) ?? runnerField(group, 'harness') ?? manualField(group, 'harness');
+    const model = stringValue(finishedBody.model) ?? runnerField(group, 'model') ?? manualField(group, 'model');
+    const thinking = stringValue(finishedBody.thinking) ?? runnerField(group, 'thinking') ?? manualField(group, 'thinking');
+    const runnerId = stringValue(finishedBody.runner_id) ?? runnerField(group, 'runner_id');
+    return {
+      runId: rid,
+      shortId: shortRunId(rid),
+      title: pickRunTitle(group, rid),
+      status: statusWord(rawStatus),
+      rawStatus,
+      ...(harness ? { harness } : {}),
+      ...(model ? { model } : {}),
+      ...(thinking ? { thinking } : {}),
+      ...(runnerId ? { runnerId } : {}),
+      ...(latest.at ? { at: latest.at } : {}),
+    };
+  });
+}
 
 export function bodyOf(event: Event): Body {
   try {
@@ -90,13 +195,25 @@ export function runStatusOf(events: readonly Event[], nodeState?: unknown): stri
   return status.trim().toLowerCase();
 }
 
-/** The harness a run event's runner block names: a live run has no lineage harness to read yet. */
-function runnerHarness(events: Event[]): string | undefined {
+/** Read a string field from any event's `provenance.runner` block. */
+function runnerField(events: readonly Event[], key: string): string | undefined {
   for (const event of events) {
     const runner = event.provenance?.runner;
     if (runner && typeof runner === 'object') {
-      const harness = stringValue((runner as Body).harness);
-      if (harness) return harness;
+      const value = stringValue((runner as Body)[key]);
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+/** Read a string field from any event's `provenance.manual` block. */
+function manualField(events: readonly Event[], key: string): string | undefined {
+  for (const event of events) {
+    const manual = event.provenance?.manual;
+    if (manual && typeof manual === 'object') {
+      const value = stringValue((manual as Body)[key]);
+      if (value) return value;
     }
   }
   return undefined;
@@ -203,8 +320,24 @@ export function buildRunView(runNode: LineageNode | undefined, runEvents: Event[
         ? 'run'
         : 'neutral',
     harness:
-      stringValue(runNode?.harness) ?? stringValue(finished.harness) ?? runnerHarness(runEvents),
-    model: stringValue(runNode?.model) ?? stringValue(finished.model),
+      stringValue(runNode?.harness) ?? stringValue(finished.harness) ?? runnerField(runEvents, 'harness'),
+    model:
+      stringValue(runNode?.model) ?? stringValue(finished.model) ?? runnerField(runEvents, 'model'),
+    ...((): { thinking?: string } => {
+      const thinking =
+        stringValue(runNode?.thinking) ??
+        stringValue(finished.thinking) ??
+        runnerField(runEvents, 'thinking') ??
+        manualField(runEvents, 'thinking');
+      return thinking ? { thinking } : {};
+    })(),
+    ...((): { runnerId?: string } => {
+      const runnerId =
+        stringValue(runNode?.runner_id) ??
+        stringValue(finished.runner_id) ??
+        runnerField(runEvents, 'runner_id');
+      return runnerId ? { runnerId } : {};
+    })(),
     autonomy: stringValue(runNode?.autonomy) ?? stringValue(finished.autonomy),
     targetPageId: stringValue(runNode?.target_page_id) ?? stringValue(finished.target_page_id),
     traceId: stringValue(runNode?.trace_id) ?? stringValue(finished.trace_id),

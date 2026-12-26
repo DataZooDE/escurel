@@ -8,11 +8,14 @@ describe('knowledge-explorer responsive container layout', () => {
     'utf8',
   );
 
-  it('uses container-type: inline-size on :host and collapses .pane-context after its base rule', () => {
+  it('uses container-type: inline-size on :host, 244px catalogue + 272px rail, and collapses .pane-context below 1040px', () => {
     const hostIdx = source.indexOf(':host {');
     const hostEnd = source.indexOf('}', hostIdx);
     const hostBlock = source.slice(hostIdx, hostEnd);
     expect(hostBlock).toContain('container-type: inline-size;');
+
+    expect(source).toContain('grid-template-columns: 244px minmax(0, 1fr);');
+    expect(source).toContain('grid-template-columns: 244px minmax(0, 1fr) 272px;');
 
     const paneCtxIdx = source.indexOf('.pane-context {');
     expect(paneCtxIdx).toBeGreaterThan(-1);
@@ -24,7 +27,7 @@ describe('knowledge-explorer responsive container layout', () => {
     const openRuleEnd = source.indexOf('}', openRuleIdx);
     expect(source.slice(openRuleIdx, openRuleEnd)).toContain('display: flex;');
 
-    const containerIdx = source.indexOf('@container (max-width: 860px)');
+    const containerIdx = source.indexOf('@container (max-width: 1039px)');
     expect(containerIdx).toBeGreaterThan(openRuleEnd);
     const afterContainer = source.slice(containerIdx, containerIdx + 320);
     expect(afterContainer).toContain('.shell.context-open .pane-context');

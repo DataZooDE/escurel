@@ -870,7 +870,7 @@ export class EscurelRunDetail extends LitElement {
           : nothing
       }
       <div class="meta">
-        <span>${runByline(run)}</span>
+        <span data-testid="run-runner-meta" title=${run.runnerId ?? ''}>${runByline(run)}</span>
         ${
           run.skill
             ? html`<button
