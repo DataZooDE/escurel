@@ -1101,30 +1101,116 @@
                 <div id="runner-health-warning" class="runner-warning-banner hidden" role="alert"></div>
 
                 <div class="runner-controls-body">
-                  <div class="field">
-                    <label>Detected Harness CLIs</label>
-                    <div id="runner-harnesses-list" class="runner-harness-grid"></div>
+                  <div class="field runner-field">
+                    <label>Harnesses</label>
+                    <div class="runner-table-card">
+                      <table id="runner-harnesses-table" class="runner-harness-table" aria-label="Local runner harnesses">
+                        <thead>
+                          <tr>
+                            <th scope="col" class="runner-col-allow">Allow</th>
+                            <th scope="col">Harness</th>
+                            <th scope="col">Status</th>
+                            <th scope="col" class="runner-col-default">Default</th>
+                          </tr>
+                        </thead>
+                        <tbody id="runner-harnesses-tbody"></tbody>
+                      </table>
+                    </div>
                   </div>
 
-                  <div class="runner-config-grid">
-                    <div class="field">
-                      <label for="runner-default-harness">Default harness</label>
-                      <div class="select-wrap">
-                        <select id="runner-default-harness" class="select select-full"></select>
-                        <svg class="select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="m6 9 6 6 6-6" />
-                        </svg>
+                  <div class="runner-defaults-grid">
+                    <div class="field runner-field">
+                      <label for="runner-default-model">Default model</label>
+                      <input
+                        id="runner-default-model"
+                        type="text"
+                        class="input"
+                        list="runner-model-presets"
+                        placeholder="Harness default"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <datalist id="runner-model-presets"></datalist>
+                      <p id="runner-model-error" class="field-error hidden" role="alert"></p>
+                    </div>
+
+                    <div class="field runner-field">
+                      <label id="runner-thinking-label">Default thinking</label>
+                      <div
+                        id="runner-default-thinking"
+                        class="segmented runner-thinking-segmented"
+                        role="radiogroup"
+                        aria-labelledby="runner-thinking-label"
+                      >
+                        <button type="button" class="seg-btn active" data-thinking="" role="radio" aria-checked="true">Default</button>
+                        <button type="button" class="seg-btn" data-thinking="low" role="radio" aria-checked="false">Low</button>
+                        <button type="button" class="seg-btn" data-thinking="medium" role="radio" aria-checked="false">Med</button>
+                        <button type="button" class="seg-btn" data-thinking="high" role="radio" aria-checked="false">High</button>
+                        <button type="button" class="seg-btn" data-thinking="max" role="radio" aria-checked="false">Max</button>
+                      </div>
+                      <p id="runner-thinking-hint" class="field-hint hidden"></p>
+                    </div>
+                  </div>
+
+                  <details id="runner-routing-disclosure" class="disclosure-card runner-routing-disclosure">
+                    <summary id="runner-routing-summary">Multi-runner routing · Auto-claim</summary>
+                    <div class="runner-routing-body">
+                      <div class="runner-routing-grid">
+                        <div class="field runner-field">
+                          <label for="runner-name-input">Runner name</label>
+                          <input
+                            id="runner-name-input"
+                            type="text"
+                            class="input"
+                            placeholder="This machine"
+                            autocomplete="off"
+                            spellcheck="false"
+                          />
+                          <p id="runner-name-error" class="field-error hidden" role="alert"></p>
+                        </div>
+
+                        <div class="field runner-field">
+                          <label for="runner-labels-input">Routing labels</label>
+                          <input
+                            id="runner-labels-input"
+                            type="text"
+                            class="input"
+                            placeholder="host:mac, tier:deep"
+                            autocomplete="off"
+                            spellcheck="false"
+                          />
+                          <p id="runner-labels-error" class="field-error hidden" role="alert"></p>
+                        </div>
+                      </div>
+
+                      <div class="runner-exclusive-row">
+                        <div class="runner-exclusive-text">
+                          <div class="runner-exclusive-title">Exclusive mode</div>
+                          <div class="runner-exclusive-desc">Only claim runs explicitly pinned to this runner.</div>
+                        </div>
+                        <button
+                          type="button"
+                          id="runner-exclusive-switch"
+                          class="switch"
+                          role="switch"
+                          aria-checked="false"
+                          aria-label="Exclusive mode"
+                        >
+                          <span class="switch-thumb"></span>
+                        </button>
                       </div>
                     </div>
+                  </details>
 
-                    <div class="field">
-                      <label>Allowed harnesses</label>
-                      <div id="runner-allowed-list" class="runner-allow-list"></div>
-                      <p id="runner-config-locked-hint" class="field-hint hidden">Stop the runner to change these.</p>
+                  <div id="runner-profile-save-bar" class="runner-profile-save-bar hidden">
+                    <span id="runner-profile-dirty-text" class="runner-profile-dirty-text">Unsaved profile changes</span>
+                    <div class="runner-profile-save-actions">
+                      <button id="runner-profile-reset-btn" type="button" class="btn btn-sm btn-ghost">Reset</button>
+                      <button id="runner-profile-apply-btn" type="button" class="btn btn-sm btn-primary">Save Profile</button>
                     </div>
                   </div>
 
-                  <p class="field-hint">
+                  <p class="field-hint runner-footnote">
                     State, logs, and run ledgers stay inside OS app data with owner-only permissions.
                   </p>
                   <div id="runner-status-feedback" class="inline-feedback-text"></div>

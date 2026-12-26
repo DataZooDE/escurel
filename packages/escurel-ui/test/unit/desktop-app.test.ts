@@ -230,29 +230,31 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(await page.locator('#nav-settings').innerText()).toBe('Settings');
   });
 
-  it('lists pi as a detected, allowable harness but not as a default (UI-19, UI-28)', async () => {
+  it('lists pi in consolidated Harnesses table, disables pi as default, and keeps controls live-editable when running (UI-19, UI-28)', async () => {
     await open();
     await nav('settings');
-    expect(await page.locator('#runner-harnesses-list').innerText()).toContain('pi');
-    const pi = page.getByLabel('Allow pi harness');
-    expect(await pi.isChecked()).toBe(true);
-    expect(await pi.isEnabled()).toBe(true);
-    const option = page.locator('#runner-default-harness option[value="pi"]');
-    expect(await option.evaluate((o: any) => o.disabled)).toBe(true);
-    expect(await option.textContent()).toContain('not supported by this runner yet');
-    expect(await page.locator('#runner-default-harness').inputValue()).toBe('claude');
-    const css = await page.locator('.runner-allow-option').first().evaluate((n) => {
-      const s = getComputedStyle(n);
-      return [s.display, s.gap, s.marginBottom];
-    });
-    expect(css).toEqual(['flex', '6px', '0px']);
-    expect(await page.locator('#runner-config-locked-hint').isVisible()).toBe(false);
+    expect(await page.locator('#runner-harnesses-list').count()).toBe(0);
+    expect(await page.locator('#runner-allowed-list').count()).toBe(0);
+    expect(await page.locator('#runner-default-harness').count()).toBe(0);
+    expect(await page.locator('#runner-config-locked-hint').count()).toBe(0);
+
+    const table = page.locator('#runner-harnesses-table');
+    expect(await table.isVisible()).toBe(true);
+    expect(await table.innerText()).toContain('pi');
+    const piAllow = page.getByLabel('Allow pi harness');
+    expect(await piAllow.isChecked()).toBe(true);
+    expect(await piAllow.isEnabled()).toBe(true);
+    const piDefault = page.getByLabel('Set pi as default harness');
+    expect(await piDefault.isDisabled()).toBe(true);
+    expect(await page.getByLabel('Set claude as default harness').isChecked()).toBe(true);
+    expect(await page.getByLabel('Allow claude harness').isChecked()).toBe(true);
+    expect(await page.getByLabel('Allow claude harness').isDisabled()).toBe(true);
 
     await page.close();
     await open({ runner: true });
     await nav('settings');
-    expect(await page.locator('#runner-config-locked-hint').innerText()).toBe('Stop the runner to change these.');
-    expect(await page.getByLabel('Allow pi harness').isEnabled()).toBe(false);
+    expect(await page.getByLabel('Allow pi harness').isEnabled()).toBe(true);
+    expect(await page.getByLabel('Set claude as default harness').isEnabled()).toBe(true);
   });
 
   it('opens the run an event caused, and waits while there is none (UI-23)', async () => {
@@ -827,7 +829,157 @@ describe('Desktop WebView', { timeout: 30_000 }, () => {
     expect(text).toContain('background/SSH session');
     expect(text).toContain('Not logged in');
     expect(await banner.getByRole('button', { name: 'Restart Runner' }).isVisible()).toBe(true);
-    expect(await page.locator('.runner-harness-chip.is-warn').textContent()).toContain('Login required');
+    expect(await page.locator('.runner-harness-row.is-warn').textContent()).toContain('Login required');
+  });
+
+  it('edits Solo runner profile live in Settings with validation, Save Profile, and Apply & Restart Runner', async () => {
+    await open({
+      runner: false,
+      on: `(cmd, args) => {
+        const w = window;
+        if (cmd === 'save_runner_config_cmd') {
+          w.__savedProfile = args;
+          return { status: 'updated', ...args };
+        }
+        return undefined;
+      }`,
+    });
+    await nav('settings');
+
+    // Defaults row: model input with harness-aware datalist + 5-segment thinking control.
+    const modelInput = page.locator('#runner-default-model');
+    expect(await modelInput.getAttribute('placeholder')).toBe('Harness default');
+    expect(await modelInput.getAttribute('list')).toBe('runner-model-presets');
+    const claudePresets = await page.locator('#runner-model-presets option').evaluateAll((opts) =>
+      opts.map((o) => o.getAttribute('value')),
+    );
+    expect(claudePresets).toContain('opus');
+    expect(claudePresets).toContain('sonnet');
+
+    // Thinking toggle has 5 segments and disables when selecting echo (non-thinking harness).
+    const thinkingBtns = page.locator('#runner-default-thinking .seg-btn');
+    expect(await thinkingBtns.count()).toBe(5);
+    expect(await thinkingBtns.nth(3).isEnabled()).toBe(true);
+    await page.getByLabel('Set echo as default harness').click();
+    expect(await thinkingBtns.nth(3).isDisabled()).toBe(true);
+    expect(await page.getByLabel('Allow echo harness').isChecked()).toBe(true);
+    await page.getByLabel('Set claude as default harness').click();
+    expect(await thinkingBtns.nth(3).isEnabled()).toBe(true);
+    await page.getByLabel('Allow echo harness').uncheck();
+
+    // Dirty save bar appears when editing while stopped ("Save Profile").
+    await modelInput.fill('opus');
+    await page.locator('#runner-default-thinking .seg-btn[data-thinking="high"]').click();
+    const disclosure = page.locator('#runner-routing-disclosure');
+    expect(await disclosure.evaluate((d: HTMLDetailsElement) => d.open)).toBe(false);
+    expect((await page.locator('#runner-routing-summary').textContent())?.trim()).toBe(
+      'Multi-runner routing · Auto-claim',
+    );
+
+    await page.locator('#runner-routing-summary').click();
+    expect(await disclosure.evaluate((d: HTMLDetailsElement) => d.open)).toBe(true);
+    await page.locator('#runner-name-input').fill('MacBook Air');
+
+    // Inline validation rejects spaces and reserved prefixes (runner:, ledger:).
+    const labelsInput = page.locator('#runner-labels-input');
+    const labelsErr = page.locator('#runner-labels-error');
+    const applyBtn = page.locator('#runner-profile-apply-btn');
+
+    await labelsInput.fill('runner:spoof');
+    expect(await labelsErr.isVisible()).toBe(true);
+    expect(await labelsErr.textContent()).toContain('runner:');
+    expect(await applyBtn.isDisabled()).toBe(true);
+
+    await labelsInput.fill('bad label');
+    expect(await labelsErr.isVisible()).toBe(true);
+    expect(await applyBtn.isDisabled()).toBe(true);
+
+    await labelsInput.fill('ledger:xyz');
+    expect(await labelsErr.isVisible()).toBe(true);
+    expect(await applyBtn.isDisabled()).toBe(true);
+
+    await labelsInput.fill('host:mac, tier:deep');
+    expect(await labelsErr.isVisible()).toBe(false);
+    await page.locator('#runner-exclusive-switch').click();
+    expect((await page.locator('#runner-routing-summary').textContent())?.trim()).toBe(
+      'Multi-runner routing · Exclusive · host:mac, tier:deep',
+    );
+    expect((await applyBtn.textContent())?.trim()).toBe('Save Profile');
+    expect(await applyBtn.isEnabled()).toBe(true);
+
+    await applyBtn.click();
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__savedProfile))
+      .toEqual({
+        name: 'MacBook Air',
+        harness: 'claude',
+        allowed: ['claude', 'pi'],
+        model: 'opus',
+        thinking: 'high',
+        labels: ['host:mac', 'tier:deep'],
+        exclusive: true,
+      });
+
+    // When running, controls remain editable and dirty bar shows "Apply & Restart Runner".
+    await page.close();
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        if (cmd === 'save_runner_config_cmd') return { status: 'updated', restart_required: true };
+        if (cmd === 'stop_runner_cmd') return { status: 'stopped', was_running: true };
+        if (cmd === 'start_runner_cmd') return { status: 'running', pid: 99 };
+        return undefined;
+      }`,
+    });
+    await nav('settings');
+    await page.locator('#runner-default-model').fill('sonnet');
+    const liveApply = page.locator('#runner-profile-apply-btn');
+    expect(await liveApply.isVisible()).toBe(true);
+    expect((await liveApply.textContent())?.trim()).toBe('Apply & Restart Runner');
+    await liveApply.click();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          (window as any).calls
+            .filter((c: any) =>
+              ['save_runner_config_cmd', 'stop_runner_cmd', 'start_runner_cmd'].includes(c.cmd),
+            )
+            .map((c: any) => c.cmd),
+        ),
+      )
+      .toEqual(['save_runner_config_cmd', 'stop_runner_cmd', 'start_runner_cmd']);
+  });
+
+  it('summarizes multiple online runners calmly in Overview runner strip', async () => {
+    await open({
+      runner: true,
+      on: `(cmd, args) => {
+        if (cmd === 'mcp_call_cmd' && args?.params?.name === 'list_runtimes') {
+          const value = {
+            runtimes: [
+              {
+                runner_id: 'solo:air',
+                display_name: 'MacBook Air',
+                status: 'online',
+                harnesses: [{ name: 'claude', available: true }],
+              },
+              {
+                runner_id: 'solo:bigfox',
+                display_name: 'Linux BigFox',
+                status: 'online',
+                harnesses: [{ name: 'codex', available: true }],
+              },
+            ],
+          };
+          return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
+        }
+        return undefined;
+      }`,
+    });
+
+    await expect
+      .poll(() => page.locator('#overview-runner-detail').textContent())
+      .toBe('2 runners online · MacBook Air, Linux BigFox');
   });
 
   it('updates badges, run monitor, and mounted panels via debounced push events with 60s fallback and no 2.5s fastPollTimer', async () => {

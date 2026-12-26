@@ -15,15 +15,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use escurel_client::SecretString;
+use escurel_local::config::{
+    parse_allowed_models_csv, parse_runner_labels_csv, validate_allowed_model_entry,
+    validate_runner_labels, validate_runner_model, validate_runner_name, validate_runner_section,
+    validate_runner_thinking,
+};
 pub(crate) use escurel_local::{
     AuthSection, DEFAULT_LOCAL_LISTEN_HTTP, DEFAULT_PEER_SYNC_SECS, DetectedHarness,
     EmbeddingSection, LocalConfig, LocalInstanceLock, LockState, ProcessEnv, RunnerLockInfo,
-    RunnerLockState, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout, WorkspaceSection,
-    WorkspaceSyncKind, default_token_path, detect_local_harnesses, generate_hex_token,
-    inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap, pick_free_runner_listen,
-    process_non_empty_env as non_empty_env, runner_ledger_path, runner_lock_path, runner_log_path,
-    server_log_path, validate_sync_section, verify_token_permissions, write_file_atomic,
-    write_secret_0600, write_secret_0600_if_absent,
+    RunnerLockState, RunnerSection, ServerLockInfo, ServerSection, SyncSection, WorkspaceLayout,
+    WorkspaceSection, WorkspaceSyncKind, default_token_path, detect_local_harnesses,
+    generate_hex_token, inspect_lock, is_loopback_host, is_loopback_listen, paths_overlap,
+    pick_free_runner_listen, process_non_empty_env as non_empty_env, runner_ledger_path,
+    runner_lock_path, runner_log_path, server_log_path, validate_sync_section,
+    verify_token_permissions, write_file_atomic, write_secret_0600, write_secret_0600_if_absent,
 };
 use escurel_storage::remote::device_oauth::{
     DeviceOAuthConfig, DeviceOAuthTokenProvider, StoredToken,
@@ -209,6 +214,8 @@ pub enum RunnerCmd {
     Status,
     /// Detect locally installed agent CLI harnesses (`claude`, `codex`, `gemini`, `agy`).
     Detect,
+    /// Atomically update Solo `[runner]` profile settings in `config.toml`.
+    Config(RunnerConfigArgs),
 }
 
 #[derive(Args, Debug)]
@@ -219,6 +226,27 @@ pub struct RunnerUpArgs {
     /// Comma-separated allowed harnesses (defaults to default harness plus detected CLIs).
     #[arg(long)]
     pub allow_harness: Option<String>,
+    /// Human-readable display name for this runner (e.g. `MacBook Air`).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Default model override for the active default harness.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Default thinking/reasoning level (`low`, `medium`, `high`, `max`).
+    #[arg(long)]
+    pub thinking: Option<String>,
+    /// Comma-separated routing labels (e.g. `host:mac,tier:deep`).
+    #[arg(long)]
+    pub labels: Option<String>,
+    /// Restrict runner to only explicitly pinned runs.
+    #[arg(long, conflicts_with = "no_exclusive")]
+    pub exclusive: bool,
+    /// Override `config.toml` `exclusive = true` and allow auto-claiming matching work.
+    #[arg(long, conflicts_with = "exclusive")]
+    pub no_exclusive: bool,
+    /// Comma-separated allowed models for overrides (defaults to `*` in Solo mode).
+    #[arg(long)]
+    pub allow_model: Option<String>,
     /// Loopback HTTP listen address (defaults to a free port in 127.0.0.1:18520-18599).
     #[arg(long)]
     pub listen: Option<String>,
@@ -231,6 +259,37 @@ pub struct RunnerUpArgs {
     /// Seconds to wait for `/healthz` to return 200 OK.
     #[arg(long, default_value_t = 15)]
     pub timeout_secs: u64,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct RunnerConfigArgs {
+    /// Human-readable display name for this runner (pass `""` to clear).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Default harness to execute (`claude`, `codex`, `gemini`, `agy`, `echo`).
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// Comma-separated allowed harnesses (always includes default harness when set).
+    #[arg(long)]
+    pub allow_harness: Option<String>,
+    /// Default model override for the active default harness (pass `""` to clear).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Default thinking/reasoning level (`low`, `medium`, `high`, `max`; pass `""` or `default` to clear).
+    #[arg(long)]
+    pub thinking: Option<String>,
+    /// Comma-separated routing labels (pass `""` to clear; rejects spaces and `runner:` / `ledger:` prefixes).
+    #[arg(long)]
+    pub labels: Option<String>,
+    /// Restrict runner to only explicitly pinned runs.
+    #[arg(long, conflicts_with = "no_exclusive")]
+    pub exclusive: bool,
+    /// Allow auto-claiming matching work (clears `exclusive`).
+    #[arg(long, conflicts_with = "exclusive")]
+    pub no_exclusive: bool,
+    /// Comma-separated allowed models for overrides (`*` for any; pass `""` to clear to Solo default `*`).
+    #[arg(long)]
+    pub allow_model: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1009,6 +1068,8 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
     let detected = detect_runner_harnesses(None);
     let lock = inspect_runner_lock(data_dir);
     let log_file = runner_log_path(data_dir).display().to_string();
+    let hostname = solo_runner_hostname();
+    let cfg_allowed_models = cfg.and_then(|c| c.runner.allowed_models.clone());
     match lock {
         RunnerLockState::Running(info) => {
             let ledger = runner_ledger_path(data_dir, &info.workspace)
@@ -1027,8 +1088,15 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
                 "pid": info.pid,
                 "url": info.url,
                 "workspace": info.workspace,
+                "name": info.name,
+                "hostname": hostname,
                 "default_harness": info.default_harness,
                 "allowed_harnesses": info.allowed_harnesses,
+                "default_model": info.default_model,
+                "default_thinking": info.default_thinking,
+                "allowed_models": cfg_allowed_models,
+                "labels": info.labels,
+                "exclusive": info.exclusive,
                 "runner_id": info.runner_id,
                 "started_at": info.started_at,
                 "log_file": log_file,
@@ -1052,14 +1120,27 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
             let ledger = ws
                 .as_deref()
                 .map(|w| runner_ledger_path(data_dir, w).display().to_string());
+            let labels = info
+                .as_ref()
+                .map(|i| i.labels.clone())
+                .filter(|l| !l.is_empty())
+                .or_else(|| cfg.and_then(|c| c.runner.labels.clone()))
+                .unwrap_or_default();
             json!({
                 "running": false,
                 "stale_lock": true,
                 "pid": Value::Null,
                 "url": Value::Null,
                 "workspace": ws,
+                "name": info.as_ref().and_then(|i| i.name.clone()).or_else(|| cfg.and_then(|c| c.runner.name.clone())),
+                "hostname": hostname,
                 "default_harness": info.as_ref().map(|i| i.default_harness.clone()).or_else(|| cfg.and_then(|c| c.runner.default_harness.clone())),
                 "allowed_harnesses": info.as_ref().map(|i| i.allowed_harnesses.clone()).or_else(|| cfg.and_then(|c| c.runner.allowed_harnesses.clone())).unwrap_or_default(),
+                "default_model": info.as_ref().and_then(|i| i.default_model.clone()).or_else(|| cfg.and_then(|c| c.runner.default_model.clone())),
+                "default_thinking": info.as_ref().and_then(|i| i.default_thinking.clone()).or_else(|| cfg.and_then(|c| c.runner.default_thinking.clone())),
+                "allowed_models": cfg_allowed_models,
+                "labels": labels,
+                "exclusive": info.as_ref().map(|i| i.exclusive).or_else(|| cfg.and_then(|c| c.runner.exclusive)).unwrap_or(false),
                 "runner_id": info.as_ref().map(|i| i.runner_id.clone()),
                 "started_at": info.as_ref().map(|i| i.started_at.clone()),
                 "log_file": log_file,
@@ -1080,8 +1161,15 @@ fn runner_status_json(cfg: Option<&LocalConfig>, data_dir: &Path) -> Value {
                 "pid": Value::Null,
                 "url": Value::Null,
                 "workspace": ws,
+                "name": cfg.and_then(|c| c.runner.name.clone()),
+                "hostname": hostname,
                 "default_harness": cfg.and_then(|c| c.runner.default_harness.clone()),
                 "allowed_harnesses": cfg.and_then(|c| c.runner.allowed_harnesses.clone()).unwrap_or_default(),
+                "default_model": cfg.and_then(|c| c.runner.default_model.clone()),
+                "default_thinking": cfg.and_then(|c| c.runner.default_thinking.clone()),
+                "allowed_models": cfg_allowed_models,
+                "labels": cfg.and_then(|c| c.runner.labels.clone()).unwrap_or_default(),
+                "exclusive": cfg.and_then(|c| c.runner.exclusive).unwrap_or(false),
                 "runner_id": Value::Null,
                 "started_at": Value::Null,
                 "log_file": log_file,
@@ -1179,6 +1267,245 @@ fn push_unique_harness(list: &mut Vec<String>, name: &str) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRunnerProfile {
+    name: Option<String>,
+    default_model: Option<String>,
+    default_thinking: Option<String>,
+    allowed_models: Vec<String>,
+    labels: Vec<String>,
+    exclusive: bool,
+}
+
+fn runner_harness_model_env_var(harness: &str) -> Option<&'static str> {
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some("ESCUREL_RUNNER_CLAUDE_MODEL"),
+        "codex" => Some("ESCUREL_RUNNER_CODEX_MODEL"),
+        "agy" => Some("ESCUREL_RUNNER_AGY_MODEL"),
+        "gemini" | "gemini-vertex" => Some("ESCUREL_RUNNER_GEMINI_MODEL"),
+        "muse" => Some("ESCUREL_RUNNER_MUSE_MODEL"),
+        "alibaba" => Some("ESCUREL_RUNNER_ALIBABA_MODEL"),
+        "hetzner" => Some("ESCUREL_RUNNER_HETZNER_MODEL"),
+        "openai" | "openai-compatible" => Some("ESCUREL_RUNNER_OPENAI_MODEL"),
+        _ => None,
+    }
+}
+
+fn resolve_solo_runner_profile(
+    args: &RunnerUpArgs,
+    runner_cfg: &RunnerSection,
+    _default_harness: &str,
+) -> Result<ResolvedRunnerProfile> {
+    let name = match args.name.as_deref() {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(validate_runner_name(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => match runner_cfg.name.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(validate_runner_name(raw).map_err(|e| anyhow::anyhow!(e))?)
+            }
+            _ => None,
+        },
+    };
+    let default_model = match args.model.as_deref() {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(validate_runner_model(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => match runner_cfg.default_model.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(validate_runner_model(raw).map_err(|e| anyhow::anyhow!(e))?)
+            }
+            _ => None,
+        },
+    };
+    let default_thinking = match args.thinking.as_deref() {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(validate_runner_thinking(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => match runner_cfg.default_thinking.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(validate_runner_thinking(raw).map_err(|e| anyhow::anyhow!(e))?)
+            }
+            _ => None,
+        },
+    };
+    let labels = match args.labels.as_deref() {
+        Some(csv) => parse_runner_labels_csv(csv).map_err(|e| anyhow::anyhow!(e))?,
+        None => match runner_cfg.labels.as_ref() {
+            Some(list) => validate_runner_labels(list).map_err(|e| anyhow::anyhow!(e))?,
+            None => Vec::new(),
+        },
+    };
+    let exclusive = if args.exclusive {
+        true
+    } else if args.no_exclusive {
+        false
+    } else {
+        runner_cfg.exclusive.unwrap_or(false)
+    };
+    let allowed_models = match args.allow_model.as_deref() {
+        Some(csv) => parse_allowed_models_csv(csv).map_err(|e| anyhow::anyhow!(e))?,
+        None => match runner_cfg.allowed_models.as_ref() {
+            Some(list) => {
+                let mut out = Vec::new();
+                for item in list {
+                    let valid =
+                        validate_allowed_model_entry(item).map_err(|e| anyhow::anyhow!(e))?;
+                    if !out.iter().any(|existing| existing == &valid) {
+                        out.push(valid);
+                    }
+                }
+                out
+            }
+            None => vec!["*".to_owned()],
+        },
+    };
+
+    Ok(ResolvedRunnerProfile {
+        name,
+        default_model,
+        default_thinking,
+        allowed_models,
+        labels,
+        exclusive,
+    })
+}
+
+fn append_runner_profile_env(
+    runner_env: &mut Vec<(String, String)>,
+    default_harness: &str,
+    profile: &ResolvedRunnerProfile,
+) {
+    if let Some(ref name) = profile.name {
+        runner_env.push(("ESCUREL_RUNNER_NAME".to_owned(), name.clone()));
+    }
+    if let Some(ref model) = profile.default_model
+        && let Some(env_key) = runner_harness_model_env_var(default_harness)
+    {
+        runner_env.push((env_key.to_owned(), model.clone()));
+    }
+    if let Some(ref thinking) = profile.default_thinking {
+        runner_env.push(("ESCUREL_RUNNER_THINKING".to_owned(), thinking.clone()));
+    }
+    if !profile.labels.is_empty() {
+        runner_env.push(("ESCUREL_RUNNER_LABELS".to_owned(), profile.labels.join(",")));
+    }
+    runner_env.push((
+        "ESCUREL_RUNNER_EXCLUSIVE".to_owned(),
+        if profile.exclusive { "true" } else { "false" }.to_owned(),
+    ));
+    runner_env.push((
+        "ESCUREL_RUNNER_MODEL_ALLOW".to_owned(),
+        profile.allowed_models.join(","),
+    ));
+}
+
+fn validate_harness_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("invalid harness name `{}`", raw.trim());
+    }
+    Ok(trimmed)
+}
+
+fn cmd_runner_config(args: RunnerConfigArgs, cli_config: Option<&Path>) -> Result<Value> {
+    let config_path = resolve_config_path(cli_config)?;
+    let mut cfg = load_config(&config_path)?;
+    let data_dir = resolve_data_dir(Some(&cfg))?;
+    let previous = cfg.runner.clone();
+
+    if let Some(raw_name) = args.name.as_deref() {
+        if raw_name.trim().is_empty() {
+            cfg.runner.name = None;
+        } else {
+            cfg.runner.name = Some(validate_runner_name(raw_name).map_err(|e| anyhow::anyhow!(e))?);
+        }
+    }
+
+    if let Some(raw_harness) = args.harness.as_deref() {
+        let valid = validate_harness_token(raw_harness)?;
+        cfg.runner.default_harness = Some(valid);
+    }
+
+    if let Some(raw_allowed) = args.allow_harness.as_deref() {
+        let mut allowed = Vec::new();
+        for part in raw_allowed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let valid = validate_harness_token(part)?;
+            push_unique_harness(&mut allowed, &valid);
+        }
+        if let Some(def) = cfg.runner.default_harness.as_deref() {
+            push_unique_harness(&mut allowed, def);
+        }
+        cfg.runner.allowed_harnesses = (!allowed.is_empty()).then_some(allowed);
+    } else if let Some(def) = cfg.runner.default_harness.as_deref()
+        && let Some(ref mut allowed) = cfg.runner.allowed_harnesses
+    {
+        push_unique_harness(allowed, def);
+    }
+
+    if let Some(raw_model) = args.model.as_deref() {
+        if raw_model.trim().is_empty() {
+            cfg.runner.default_model = None;
+        } else {
+            cfg.runner.default_model =
+                Some(validate_runner_model(raw_model).map_err(|e| anyhow::anyhow!(e))?);
+        }
+    }
+
+    if let Some(raw_thinking) = args.thinking.as_deref() {
+        let trimmed = raw_thinking.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            cfg.runner.default_thinking = None;
+        } else {
+            cfg.runner.default_thinking =
+                Some(validate_runner_thinking(trimmed).map_err(|e| anyhow::anyhow!(e))?);
+        }
+    }
+
+    if let Some(raw_labels) = args.labels.as_deref() {
+        let parsed = parse_runner_labels_csv(raw_labels).map_err(|e| anyhow::anyhow!(e))?;
+        cfg.runner.labels = (!parsed.is_empty()).then_some(parsed);
+    }
+
+    if args.exclusive {
+        cfg.runner.exclusive = Some(true);
+    } else if args.no_exclusive {
+        cfg.runner.exclusive = None;
+    }
+
+    if let Some(raw_allow_models) = args.allow_model.as_deref() {
+        let parsed = parse_allowed_models_csv(raw_allow_models).map_err(|e| anyhow::anyhow!(e))?;
+        cfg.runner.allowed_models = (!parsed.is_empty()).then_some(parsed);
+    }
+
+    validate_runner_section(&cfg.runner).map_err(|e| anyhow::anyhow!(e))?;
+
+    let changed = cfg.runner != previous;
+    if changed {
+        save_config(&config_path, &cfg)?;
+    }
+
+    let running = matches!(inspect_runner_lock(&data_dir), RunnerLockState::Running(_));
+    Ok(json!({
+        "status": if changed { "updated" } else { "unchanged" },
+        "config_path": config_path.display().to_string(),
+        "restart_required": changed && running,
+        "name": cfg.runner.name,
+        "default_harness": cfg.runner.default_harness,
+        "allowed_harnesses": cfg.runner.allowed_harnesses.clone().unwrap_or_default(),
+        "default_model": cfg.runner.default_model,
+        "default_thinking": cfg.runner.default_thinking,
+        "allowed_models": cfg.runner.allowed_models,
+        "labels": cfg.runner.labels.clone().unwrap_or_default(),
+        "exclusive": cfg.runner.exclusive.unwrap_or(false),
+    }))
+}
+
 pub async fn cmd_runner(
     cmd: RunnerCmd,
     cli_workspace: Option<&str>,
@@ -1208,6 +1535,7 @@ pub async fn cmd_runner(
             stop_runner_if_running(&data_dir, args.force).await
         }
         RunnerCmd::Up(args) => cmd_runner_up(args, cli_workspace, cli_config).await,
+        RunnerCmd::Config(args) => cmd_runner_config(args, cli_config),
     }
 }
 
@@ -1319,6 +1647,8 @@ async fn cmd_runner_up(
         }
     }
 
+    let profile = resolve_solo_runner_profile(&args, &cfg.runner, &default_harness)?;
+
     let preferred_listen = args
         .listen
         .as_deref()
@@ -1389,6 +1719,7 @@ async fn cmd_runner_up(
         ),
         ("ESCUREL_RUNNER_ID".to_owned(), runner_id.clone()),
     ];
+    append_runner_profile_env(&mut runner_env, &default_harness, &profile);
     #[cfg(unix)]
     runner_env.push(("PATH".to_owned(), enriched_runner_path()));
     for h in &detected {
@@ -1485,6 +1816,9 @@ async fn cmd_runner_up(
         let mut cmd = Command::new(&runner_bin);
         // Never pass raw bearer tokens in env or CLI argv; authenticate strictly via token file.
         cmd.env_remove("ESCUREL_RUNNER_TOKEN")
+            .env_remove("ESCUREL_RUNNER_NAME")
+            .env_remove("ESCUREL_RUNNER_THINKING")
+            .env_remove("ESCUREL_RUNNER_LABELS")
             .env_remove("SSH_CLIENT")
             .env_remove("SSH_CONNECTION")
             .env_remove("SSH_TTY");
@@ -1530,6 +1864,11 @@ async fn cmd_runner_up(
         allowed_harnesses: allowed_harnesses.clone(),
         runner_id: runner_id.clone(),
         started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        name: profile.name.clone(),
+        default_model: profile.default_model.clone(),
+        default_thinking: profile.default_thinking.clone(),
+        labels: profile.labels.clone(),
+        exclusive: profile.exclusive,
         macos_session: macos_session.clone(),
         launchd_label: launchd_label.clone(),
     };
@@ -1553,8 +1892,13 @@ async fn cmd_runner_up(
         "pid": info.pid,
         "url": info.url,
         "workspace": info.workspace,
+        "name": info.name,
         "default_harness": info.default_harness,
         "allowed_harnesses": info.allowed_harnesses,
+        "default_model": info.default_model,
+        "default_thinking": info.default_thinking,
+        "labels": info.labels,
+        "exclusive": info.exclusive,
         "runner_id": info.runner_id,
         "ledger_path": ledger_path.display().to_string(),
         "log_file": log_path.display().to_string(),
@@ -4361,5 +4705,236 @@ gui/501/io.escurel.runner = {
         assert_eq!(resolve_solo_runner_poll_secs(None, Some(12)), 12);
         assert_eq!(resolve_solo_runner_poll_secs(Some(5), Some(12)), 5);
         assert_eq!(resolve_solo_runner_poll_secs(Some(0), None), 1);
+    }
+
+    #[test]
+    fn runner_profile_env_sets_default_harness_model_only_and_defaults_allow_model_star() {
+        let cfg = LocalConfig::default();
+        let default_args = RunnerUpArgs {
+            harness: None,
+            allow_harness: None,
+            name: None,
+            model: None,
+            thinking: None,
+            labels: None,
+            exclusive: false,
+            no_exclusive: false,
+            allow_model: None,
+            listen: None,
+            runner_bin: None,
+            poll_interval_secs: None,
+            timeout_secs: 15,
+        };
+        let resolved_default =
+            resolve_solo_runner_profile(&default_args, &cfg.runner, "claude").unwrap();
+        let mut env_default = Vec::new();
+        append_runner_profile_env(&mut env_default, "claude", &resolved_default);
+        assert!(env_default.contains(&("ESCUREL_RUNNER_MODEL_ALLOW".to_owned(), "*".to_owned())));
+        assert!(env_default.contains(&("ESCUREL_RUNNER_EXCLUSIVE".to_owned(), "false".to_owned())));
+        assert!(!env_default.iter().any(|(k, _)| k == "ESCUREL_RUNNER_NAME"));
+        assert!(
+            !env_default
+                .iter()
+                .any(|(k, _)| k == "ESCUREL_RUNNER_THINKING")
+        );
+        assert!(
+            !env_default
+                .iter()
+                .any(|(k, _)| k == "ESCUREL_RUNNER_LABELS")
+        );
+        assert!(!env_default.iter().any(|(k, _)| k.ends_with("_MODEL")));
+
+        let args = RunnerUpArgs {
+            name: Some("MacBook Air".to_owned()),
+            model: Some("opus".to_owned()),
+            thinking: Some("high".to_owned()),
+            labels: Some("host:mac, tier:deep".to_owned()),
+            exclusive: true,
+            ..default_args
+        };
+        let resolved = resolve_solo_runner_profile(&args, &cfg.runner, "claude").unwrap();
+        let mut env = Vec::new();
+        append_runner_profile_env(&mut env, "claude", &resolved);
+        assert!(env.contains(&("ESCUREL_RUNNER_NAME".to_owned(), "MacBook Air".to_owned())));
+        assert!(env.contains(&("ESCUREL_RUNNER_CLAUDE_MODEL".to_owned(), "opus".to_owned())));
+        assert!(
+            !env.iter().any(|(k, _)| k == "ESCUREL_RUNNER_CODEX_MODEL"),
+            "must only set model env var for the active default harness: {env:?}"
+        );
+        assert!(env.contains(&("ESCUREL_RUNNER_THINKING".to_owned(), "high".to_owned())));
+        assert!(env.contains(&(
+            "ESCUREL_RUNNER_LABELS".to_owned(),
+            "host:mac,tier:deep".to_owned()
+        )));
+        assert!(env.contains(&("ESCUREL_RUNNER_EXCLUSIVE".to_owned(), "true".to_owned())));
+        assert!(env.contains(&("ESCUREL_RUNNER_MODEL_ALLOW".to_owned(), "*".to_owned())));
+
+        // Config exclusive=true overridden by --no-exclusive, and codex default harness model + narrowed allowed_models.
+        let mut cfg_with_runner = LocalConfig::default();
+        cfg_with_runner.runner.exclusive = Some(true);
+        cfg_with_runner.runner.allowed_models = Some(vec!["o3".to_owned(), "gpt-5.4".to_owned()]);
+        cfg_with_runner.runner.default_model = Some("o3".to_owned());
+        let no_excl_args = RunnerUpArgs {
+            no_exclusive: true,
+            harness: None,
+            allow_harness: None,
+            name: None,
+            model: None,
+            thinking: None,
+            labels: None,
+            exclusive: false,
+            allow_model: None,
+            listen: None,
+            runner_bin: None,
+            poll_interval_secs: None,
+            timeout_secs: 15,
+        };
+        let resolved_codex =
+            resolve_solo_runner_profile(&no_excl_args, &cfg_with_runner.runner, "codex").unwrap();
+        let mut env_codex = Vec::new();
+        append_runner_profile_env(&mut env_codex, "codex", &resolved_codex);
+        assert!(env_codex.contains(&("ESCUREL_RUNNER_CODEX_MODEL".to_owned(), "o3".to_owned())));
+        assert!(
+            !env_codex
+                .iter()
+                .any(|(k, _)| k == "ESCUREL_RUNNER_CLAUDE_MODEL")
+        );
+        assert!(env_codex.contains(&("ESCUREL_RUNNER_EXCLUSIVE".to_owned(), "false".to_owned())));
+        assert!(env_codex.contains(&(
+            "ESCUREL_RUNNER_MODEL_ALLOW".to_owned(),
+            "o3,gpt-5.4".to_owned()
+        )));
+
+        // Validation rejects invalid thinking & reserved labels.
+        let bad_thinking = RunnerUpArgs {
+            thinking: Some("off".to_owned()),
+            ..no_excl_args
+        };
+        assert!(resolve_solo_runner_profile(&bad_thinking, &cfg.runner, "claude").is_err());
+        let bad_label = RunnerUpArgs {
+            labels: Some("runner:spoof".to_owned()),
+            harness: None,
+            allow_harness: None,
+            name: None,
+            model: None,
+            thinking: None,
+            exclusive: false,
+            no_exclusive: false,
+            allow_model: None,
+            listen: None,
+            runner_bin: None,
+            poll_interval_secs: None,
+            timeout_secs: 15,
+        };
+        assert!(resolve_solo_runner_profile(&bad_label, &cfg.runner, "claude").is_err());
+    }
+
+    #[tokio::test]
+    async fn runner_config_updates_toml_atomically_validates_and_clears_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"[server]
+mode = "local"
+data_dir = {}
+default_workspace = "personal"
+
+[storage]
+backend = "local"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#,
+                toml_path(&data_dir)
+            ),
+        )
+        .unwrap();
+
+        let updated = cmd_runner(
+            RunnerCmd::Config(RunnerConfigArgs {
+                name: Some("MacBook Air".to_owned()),
+                harness: Some("claude".to_owned()),
+                allow_harness: Some("claude,codex".to_owned()),
+                model: Some("opus".to_owned()),
+                thinking: Some("high".to_owned()),
+                labels: Some("host:mac, tier:deep".to_owned()),
+                exclusive: true,
+                no_exclusive: false,
+                allow_model: Some("opus,sonnet".to_owned()),
+            }),
+            None,
+            Some(&cfg_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["status"], "updated");
+        assert_eq!(updated["name"], "MacBook Air");
+        assert_eq!(updated["default_harness"], "claude");
+        assert_eq!(updated["allowed_harnesses"], json!(["claude", "codex"]));
+        assert_eq!(updated["default_model"], "opus");
+        assert_eq!(updated["default_thinking"], "high");
+        assert_eq!(updated["labels"], json!(["host:mac", "tier:deep"]));
+        assert_eq!(updated["exclusive"], true);
+        assert_eq!(updated["allowed_models"], json!(["opus", "sonnet"]));
+
+        // Unknown sections preserved and [runner] stayed flat.
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("[storage]"), "lost unknown section:\n{raw}");
+        assert!(!raw.contains("[runner.models]"), "must stay flat:\n{raw}");
+
+        // Status mirrors configured fields when stopped.
+        let status = cmd_runner(RunnerCmd::Status, None, Some(&cfg_path))
+            .await
+            .unwrap();
+        assert_eq!(status["name"], "MacBook Air");
+        assert_eq!(status["default_model"], "opus");
+        assert_eq!(status["default_thinking"], "high");
+        assert_eq!(status["labels"], json!(["host:mac", "tier:deep"]));
+        assert_eq!(status["exclusive"], true);
+
+        // Invalid input fails without mutating config.toml.
+        let err = cmd_runner(
+            RunnerCmd::Config(RunnerConfigArgs {
+                labels: Some("ledger:bad".to_owned()),
+                ..Default::default()
+            }),
+            None,
+            Some(&cfg_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("reserved prefix"));
+        let after_err = load_config(&cfg_path).unwrap();
+        assert_eq!(
+            after_err.runner.labels,
+            Some(vec!["host:mac".to_owned(), "tier:deep".to_owned()])
+        );
+
+        // Clearing fields with empty string / --no-exclusive works cleanly.
+        let cleared = cmd_runner(
+            RunnerCmd::Config(RunnerConfigArgs {
+                name: Some(String::new()),
+                model: Some(String::new()),
+                thinking: Some(String::new()),
+                labels: Some(String::new()),
+                no_exclusive: true,
+                allow_model: Some(String::new()),
+                ..Default::default()
+            }),
+            None,
+            Some(&cfg_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared["name"], Value::Null);
+        assert_eq!(cleared["default_model"], Value::Null);
+        assert_eq!(cleared["default_thinking"], Value::Null);
+        assert_eq!(cleared["labels"], json!([]));
+        assert_eq!(cleared["exclusive"], false);
+        assert_eq!(cleared["allowed_models"], Value::Null);
     }
 }

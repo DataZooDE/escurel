@@ -1925,3 +1925,129 @@ fn uninstall_removes_the_target_of_a_symlinked_data_dir() {
     assert!(!cli.data_dir().is_symlink());
     assert!(!target.exists(), "token and index were left behind");
 }
+
+#[test]
+fn runner_config_and_up_flags_mirror_profile_into_status_and_lock() {
+    let _ports = RUNNER_PORTS.blocking_lock();
+    let cli = IsolatedCli::new();
+    let runner_bin = escurel_runner_bin();
+    let runner_env = [("ESCUREL_RUNNER_BIN", runner_bin.to_str().unwrap())];
+    cli.init_personal();
+
+    // 1. Configure profile while runner is stopped.
+    let cfg_res = cli.run_json(&[
+        "runner",
+        "config",
+        "--name",
+        "MacBook Air",
+        "--harness",
+        "echo",
+        "--allow-harness",
+        "echo",
+        "--model",
+        "opus",
+        "--thinking",
+        "high",
+        "--labels",
+        "host:mac,tier:deep",
+        "--exclusive",
+        "--allow-model",
+        "*",
+        "--json",
+    ]);
+    assert_eq!(cfg_res["status"], "updated", "{cfg_res}");
+    assert_eq!(cfg_res["name"], "MacBook Air");
+    assert_eq!(cfg_res["default_model"], "opus");
+    assert_eq!(cfg_res["default_thinking"], "high");
+    assert_eq!(
+        cfg_res["labels"],
+        serde_json::json!(["host:mac", "tier:deep"])
+    );
+    assert_eq!(cfg_res["exclusive"], true);
+
+    // Invalid inputs fail closed.
+    let bad_thinking = cli.cmd(&["runner", "config", "--thinking", "off", "--json"]);
+    assert!(!bad_thinking.status.success());
+    let bad_label = cli.cmd(&["runner", "config", "--labels", "runner:spoof", "--json"]);
+    assert!(!bad_label.status.success());
+
+    // Stopped `runner status --json` mirrors saved config profile.
+    let stopped_status = cli.run_json(&["runner", "status", "--json"]);
+    assert_eq!(stopped_status["running"], false);
+    assert_eq!(stopped_status["name"], "MacBook Air");
+    assert_eq!(stopped_status["default_model"], "opus");
+    assert_eq!(stopped_status["default_thinking"], "high");
+    assert_eq!(
+        stopped_status["labels"],
+        serde_json::json!(["host:mac", "tier:deep"])
+    );
+    assert_eq!(stopped_status["exclusive"], true);
+
+    // 2. Start server & runner with CLI overrides (e.g. --no-exclusive, --thinking max).
+    cli.run_json(&["up"]);
+    let up_out = cli.cmd_env(
+        &[
+            "runner",
+            "up",
+            "--harness",
+            "echo",
+            "--name",
+            "Linux BigFox",
+            "--thinking",
+            "max",
+            "--labels",
+            "host:linux,gpu:a100",
+            "--no-exclusive",
+            "--json",
+        ],
+        &runner_env,
+    );
+    assert!(
+        up_out.status.success(),
+        "runner up failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let up_json: Value = serde_json::from_slice(&up_out.stdout).unwrap();
+    assert_eq!(up_json["name"], "Linux BigFox", "{up_json}");
+    assert_eq!(up_json["default_thinking"], "max", "{up_json}");
+    assert_eq!(
+        up_json["labels"],
+        serde_json::json!(["host:linux", "gpu:a100"])
+    );
+    assert_eq!(up_json["exclusive"], false);
+
+    // Running `runner status --json` and `runner.lock` mirror the live runner profile.
+    let running_status = cli.run_json(&["runner", "status", "--json"]);
+    assert_eq!(running_status["running"], true);
+    assert_eq!(running_status["name"], "Linux BigFox");
+    assert_eq!(running_status["default_thinking"], "max");
+    assert_eq!(
+        running_status["labels"],
+        serde_json::json!(["host:linux", "gpu:a100"])
+    );
+    assert_eq!(running_status["exclusive"], false);
+
+    let lock_raw = std::fs::read_to_string(cli.data_dir().join("runner.lock")).unwrap();
+    let lock_json: Value = serde_json::from_str(&lock_raw).unwrap();
+    assert_eq!(lock_json["name"], "Linux BigFox");
+    assert_eq!(lock_json["default_thinking"], "max");
+    assert_eq!(
+        lock_json["labels"],
+        serde_json::json!(["host:linux", "gpu:a100"])
+    );
+
+    // 3. `runner config` also works while runner is running and reports restart_required.
+    let live_cfg = cli.run_json(&[
+        "runner",
+        "config",
+        "--name",
+        "Updated While Running",
+        "--json",
+    ]);
+    assert_eq!(live_cfg["status"], "updated", "{live_cfg}");
+    assert_eq!(live_cfg["restart_required"], true, "{live_cfg}");
+
+    cli.run_json(&["runner", "down"]);
+    cli.run_json(&["down"]);
+}

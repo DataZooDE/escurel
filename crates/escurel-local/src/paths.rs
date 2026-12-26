@@ -493,6 +493,16 @@ pub struct RunnerLockInfo {
     pub runner_id: String,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launchd_label: Option<String>,
@@ -974,7 +984,35 @@ mod tests {
         }"#;
         let info: RunnerLockInfo = serde_json::from_str(raw).unwrap();
         assert_eq!(info.pid, 1234);
+        assert_eq!(info.name, None);
+        assert_eq!(info.default_model, None);
+        assert_eq!(info.default_thinking, None);
+        assert!(info.labels.is_empty());
+        assert!(!info.exclusive);
         assert_eq!(info.macos_session, None);
         assert_eq!(info.launchd_label, None);
+    }
+
+    #[test]
+    fn runner_lock_info_roundtrips_profile_fields() {
+        let info = RunnerLockInfo {
+            pid: 5678,
+            url: "http://127.0.0.1:18520".to_owned(),
+            workspace: "personal".to_owned(),
+            default_harness: "claude".to_owned(),
+            allowed_harnesses: vec!["claude".to_owned(), "codex".to_owned()],
+            runner_id: "solo:air".to_owned(),
+            started_at: "2026-12-26T05:00:00Z".to_owned(),
+            name: Some("MacBook Air".to_owned()),
+            default_model: Some("opus".to_owned()),
+            default_thinking: Some("high".to_owned()),
+            labels: vec!["host:mac".to_owned(), "tier:deep".to_owned()],
+            exclusive: true,
+            macos_session: None,
+            launchd_label: None,
+        };
+        let encoded = serde_json::to_string(&info).unwrap();
+        let decoded: RunnerLockInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, info);
     }
 }

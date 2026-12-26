@@ -715,6 +715,86 @@ async function runTests() {
     console.log("PASS 6: unified toast structure and structured log viewer render cleanly in Node DOM harness");
   }
 
+  // 7. Consolidated Settings runner table, live profile editing, label validation, and multi-runner Overview strip
+  {
+    const calls = [];
+    const { byId } = await bootApp(async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "get_snapshot") {
+        return makeSnapshot({
+          status: makeStatus({
+            runner: {
+              running: true,
+              pid: 777,
+              workspace: "personal",
+              name: "MacBook Air",
+              hostname: "air.local",
+              default_harness: "claude",
+              allowed_harnesses: ["claude", "codex"],
+              default_model: "opus",
+              default_thinking: "high",
+              labels: ["host:mac"],
+              exclusive: false,
+              detected_harnesses: [
+                { name: "claude", path: "/usr/bin/claude" },
+                { name: "codex", path: "/usr/bin/codex" },
+              ],
+            },
+          }),
+        });
+      }
+      if (cmd === "save_runner_config_cmd") return { status: "updated", restart_required: true };
+      if (cmd === "stop_runner_cmd") return { status: "stopped", was_running: true };
+      if (cmd === "start_runner_cmd") return { status: "running", pid: 778 };
+      if (cmd === "mcp_call_cmd" && args?.params?.name === "list_runtimes") {
+        return {
+          structuredContent: {
+            runtimes: [
+              { runner_id: "solo:air", display_name: "MacBook Air", status: "online", harnesses: [{ name: "claude", available: true }] },
+              { runner_id: "solo:bigfox", display_name: "Linux BigFox", status: "online", harnesses: [{ name: "codex", available: true }] },
+            ],
+          },
+        };
+      }
+      if (cmd === "mcp_call_cmd") return {};
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    assert.equal(byId.get("runner-harnesses-list"), undefined, "legacy #runner-harnesses-list must be removed");
+    assert.equal(byId.get("runner-allowed-list"), undefined, "legacy #runner-allowed-list must be removed");
+    assert.equal(byId.get("runner-default-harness"), undefined, "legacy #runner-default-harness must be removed");
+    assert.ok(byId.get("runner-harnesses-table"), "consolidated #runner-harnesses-table must exist");
+
+    await byId.get("nav-settings").click();
+    await flushMicrotasks();
+    assert.equal(byId.get("runner-default-model").value, "opus");
+    assert.equal(byId.get("runner-name-input").value, "MacBook Air");
+    assert.equal(byId.get("runner-labels-input").value, "host:mac");
+    assert.match(byId.get("runner-routing-summary").textContent, /Auto-claim · host:mac/);
+
+    // Invalid reserved prefix blocks save.
+    const labelsInput = byId.get("runner-labels-input");
+    labelsInput.value = "runner:bad";
+    await labelsInput.dispatch("input");
+    assert.equal(byId.get("runner-labels-error").classList.contains("hidden"), false);
+    assert.equal(byId.get("runner-profile-apply-btn").disabled, true);
+
+    // Valid edit enables Apply & Restart Runner while running.
+    labelsInput.value = "host:mac, tier:deep";
+    await labelsInput.dispatch("input");
+    assert.equal(byId.get("runner-labels-error").classList.contains("hidden"), true);
+    assert.equal(byId.get("runner-profile-apply-btn").disabled, false);
+    assert.equal(byId.get("runner-profile-apply-btn").textContent.trim(), "Apply & Restart Runner");
+
+    await byId.get("runner-profile-apply-btn").click();
+    await flushMicrotasks();
+    const seq = calls
+      .filter((c) => ["save_runner_config_cmd", "stop_runner_cmd", "start_runner_cmd"].includes(c.cmd))
+      .map((c) => c.cmd);
+    assert.deepEqual(seq, ["save_runner_config_cmd", "stop_runner_cmd", "start_runner_cmd"]);
+    console.log("PASS 7: consolidated runner Settings, label validation, and Apply & Restart Runner work cleanly");
+  }
+
   console.log("ALL DESKTOP UI REGRESSION TESTS PASSED");
 }
 

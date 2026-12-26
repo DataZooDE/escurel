@@ -860,23 +860,69 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_runner_cmd(
     workspace: Option<String>,
     harness: Option<String>,
     allowed: Option<Vec<String>>,
+    name: Option<String>,
+    model: Option<String>,
+    thinking: Option<String>,
+    labels: Option<Vec<String>>,
+    exclusive: Option<bool>,
+    allowed_models: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let exe_dir = current_exe_dir();
+    let profile = cli_bridge::RunnerProfileArgs {
+        name,
+        harness,
+        allowed,
+        model,
+        thinking,
+        labels,
+        exclusive,
+        allowed_models,
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let bin = resolve_bin()?;
         let runner_bin = cli_bridge::find_runner_binary(&ProcessEnv, exe_dir.as_deref());
-        cli_bridge::run_runner_start(
+        cli_bridge::run_runner_start_with_profile(
             &bin,
             runner_bin.as_deref(),
             workspace.as_deref(),
-            harness.as_deref(),
-            allowed.as_deref(),
+            &profile,
         )
         .map_err(|e| e.message)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_runner_config_cmd(
+    name: Option<String>,
+    harness: Option<String>,
+    allowed: Option<Vec<String>>,
+    model: Option<String>,
+    thinking: Option<String>,
+    labels: Option<Vec<String>>,
+    exclusive: Option<bool>,
+    allowed_models: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let profile = cli_bridge::RunnerProfileArgs {
+        name,
+        harness,
+        allowed,
+        model,
+        thinking,
+        labels,
+        exclusive,
+        allowed_models,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = resolve_bin()?;
+        cli_bridge::run_runner_config(&bin, &profile).map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("background task failed: {e}"))?
@@ -1535,6 +1581,7 @@ fn main() {
             run_up_cmd,
             run_down_cmd,
             start_runner_cmd,
+            save_runner_config_cmd,
             stop_runner_cmd,
             run_workspace_use_cmd,
             run_workspace_add_cmd,

@@ -27,6 +27,26 @@
   const KNOWN_HARNESSES = ["claude", "codex", "gemini", "agy", "pi", "echo"];
   /** Harnesses the runner accepts as its default; any other default makes it exit. */
   const DEFAULT_HARNESSES = ["claude", "codex", "gemini", "agy", "echo"];
+  const RUNNER_MODEL_PRESETS = Object.freeze({
+    claude: ["sonnet", "opus", "haiku"],
+    codex: ["gpt-5.4", "gpt-5.4-mini", "o3"],
+    gemini: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-flash-preview"],
+    agy: ["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6"],
+    echo: [],
+  });
+  const THINKING_SUPPORTED_HARNESSES = new Set([
+    "claude",
+    "codex",
+    "agy",
+    "gemini",
+    "gemini-vertex",
+    "alibaba",
+    "hetzner",
+    "openai-compatible",
+  ]);
+  const RUNNER_THINKING_LEVELS = new Set(["", "low", "medium", "high", "max"]);
+  const MAX_RUNNER_LABEL_LEN = 64;
+  const MAX_RUNNER_MODEL_LEN = 128;
   const NO_RUN_YET = "Waiting for a runner to pick up this event.";
 
   const PERSONAL_PROFILE_TOOL_NAMES = Object.freeze([
@@ -253,6 +273,12 @@
     lastRunnerKey: "",
     runnerDefaultHarness: "",
     runnerAllowedHarnesses: [],
+    runnerDefaultModel: "",
+    runnerDefaultThinking: "",
+    runnerName: "",
+    runnerLabelsRaw: "",
+    runnerExclusive: false,
+    runnerSavedBaseline: null,
     runnerConfigInitialized: false,
     runnerFeedback: null,
     remoteTokenFile: "",
@@ -1233,18 +1259,14 @@
   async function restartLocalRunner() {
     const snap = state.snapshot;
     const workspace = getEffectiveWorkspaceName(snap);
-    const harness = state.runnerDefaultHarness || snap?.status?.runner?.default_harness || null;
-    const allowedSet = new Set(state.runnerAllowedHarnesses);
-    if (harness) allowedSet.add(harness);
-    const allowed = Array.from(allowedSet);
+    const payload = buildRunnerProfilePayload(snap);
     const res = await runAction(
       "Restart local runner",
       async () => {
         await tauriInvoke("stop_runner_cmd", { force: false });
         return tauriInvoke("start_runner_cmd", {
           workspace,
-          harness,
-          allowed: allowed.length ? allowed : null,
+          ...payload,
         });
       },
       { busyKey: "runner-restart", progressText: "Restarting local runner…" }
@@ -1693,36 +1715,202 @@
     return Array.from(new Set([...KNOWN_HARNESSES, ...extra]));
   }
 
-  function syncRunnerConfigFromSnapshot(snap) {
+  function parseAndValidateRunnerLabels(raw) {
+    const text = String(raw ?? "");
+    const labels = [];
+    for (const part of text.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (trimmed.length > MAX_RUNNER_LABEL_LEN) {
+        return {
+          labels: [],
+          error: `Label "${trimmed.slice(0, 24)}…" exceeds ${MAX_RUNNER_LABEL_LEN} characters.`,
+        };
+      }
+      // eslint-disable-next-line no-control-regex
+      if (/[\s"\u0000-\u001f\u007f]/.test(trimmed)) {
+        return {
+          labels: [],
+          error: `Label "${trimmed}" cannot contain spaces or quotes.`,
+        };
+      }
+      const lower = trimmed.toLowerCase();
+      if (lower.startsWith("runner:") || lower.startsWith("ledger:")) {
+        const prefix = lower.startsWith("runner:") ? "runner:" : "ledger:";
+        return {
+          labels: [],
+          error: `Reserved prefix "${prefix}" is managed automatically.`,
+        };
+      }
+      if (!labels.includes(trimmed)) {
+        labels.push(trimmed);
+      }
+    }
+    return { labels, error: null };
+  }
+
+  function validateRunnerModelInput(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return { model: "", error: null };
+    if (trimmed.length > MAX_RUNNER_MODEL_LEN) {
+      return { model: "", error: `Model exceeds ${MAX_RUNNER_MODEL_LEN} characters.` };
+    }
+    if (!/^[A-Za-z0-9._:/@-]+$/.test(trimmed)) {
+      return {
+        model: "",
+        error: "Model may only use letters, numbers, and . _ : / @ -",
+      };
+    }
+    return { model: trimmed, error: null };
+  }
+
+  function validateRunnerNameInput(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return { name: "", error: null };
+    if (trimmed.length > MAX_RUNNER_MODEL_LEN) {
+      return { name: "", error: `Runner name exceeds ${MAX_RUNNER_MODEL_LEN} characters.` };
+    }
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return { name: "", error: "Runner name cannot contain control characters." };
+    }
+    return { name: trimmed, error: null };
+  }
+
+  function canonicalRunnerProfileKey(profile) {
+    const harness = String(profile.harness || "").trim().toLowerCase();
+    const allowedSet = new Set(
+      (Array.isArray(profile.allowed) ? profile.allowed : [])
+        .map((h) => String(h || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (harness) allowedSet.add(harness);
+    const allowed = Array.from(allowedSet).sort();
+    const model = String(profile.model || "").trim();
+    const rawThinking = String(profile.thinking || "").trim().toLowerCase();
+    const thinking =
+      THINKING_SUPPORTED_HARNESSES.has(harness) && RUNNER_THINKING_LEVELS.has(rawThinking)
+        ? rawThinking
+        : "";
+    const name = String(profile.name || "").trim();
+    const labels = (Array.isArray(profile.labels) ? profile.labels : [])
+      .map((l) => String(l || "").trim())
+      .filter(Boolean);
+    const exclusive = Boolean(profile.exclusive);
+    return JSON.stringify({ harness, allowed, model, thinking, name, labels, exclusive });
+  }
+
+  function extractRunnerBaseline(snap) {
     const runner = snap?.status?.runner;
     const availMap = getHarnessAvailabilityMap(snap);
     const availableNames = getHarnessNames(snap, availMap).filter((h) => availMap.has(h));
     const defaultNames = availableNames.filter((h) => DEFAULT_HARNESSES.includes(h));
     const configuredDefault = (runner?.default_harness || "").trim().toLowerCase();
-    // Keep dropdown synchronized with the live runner's active harness when running.
-    if (runner?.running && configuredDefault && DEFAULT_HARNESSES.includes(configuredDefault)) {
-      state.runnerDefaultHarness = configuredDefault;
+    let harness;
+    if (DEFAULT_HARNESSES.includes(configuredDefault)) {
+      harness = configuredDefault;
+    } else if (defaultNames.length > 0) {
+      harness = defaultNames[0];
+    } else {
+      harness = "echo";
     }
-    if (!state.runnerConfigInitialized) {
-      if (DEFAULT_HARNESSES.includes(configuredDefault)) {
-        state.runnerDefaultHarness = configuredDefault;
-      } else if (defaultNames.length > 0) {
-        state.runnerDefaultHarness = defaultNames[0];
-      } else {
-        state.runnerDefaultHarness = "echo";
-      }
-      const configuredAllowed = Array.isArray(runner?.allowed_harnesses)
-        ? runner.allowed_harnesses
-            .map((h) => String(h || "").trim().toLowerCase())
-            .filter(Boolean)
-        : [];
-      if (configuredAllowed.length > 0) {
-        state.runnerAllowedHarnesses = Array.from(new Set(configuredAllowed));
-      } else if (availableNames.length > 0) {
-        state.runnerAllowedHarnesses = [...availableNames];
-      } else {
-        state.runnerAllowedHarnesses = [state.runnerDefaultHarness];
-      }
+    const configuredAllowed = Array.isArray(runner?.allowed_harnesses)
+      ? runner.allowed_harnesses
+          .map((h) => String(h || "").trim().toLowerCase())
+          .filter(Boolean)
+      : [];
+    let allowed;
+    if (configuredAllowed.length > 0) {
+      allowed = Array.from(new Set([...configuredAllowed, harness]));
+    } else if (availableNames.length > 0) {
+      allowed = Array.from(new Set([...availableNames, harness]));
+    } else {
+      allowed = [harness];
+    }
+    const model = typeof runner?.default_model === "string" ? runner.default_model.trim() : "";
+    const rawThinking =
+      typeof runner?.default_thinking === "string"
+        ? runner.default_thinking.trim().toLowerCase()
+        : "";
+    const thinking = RUNNER_THINKING_LEVELS.has(rawThinking) ? rawThinking : "";
+    const name = typeof runner?.name === "string" ? runner.name.trim() : "";
+    const labels = Array.isArray(runner?.labels)
+      ? runner.labels.map((l) => String(l || "").trim()).filter(Boolean)
+      : [];
+    const exclusive = Boolean(runner?.exclusive);
+    return { harness, allowed, model, thinking, name, labels, exclusive };
+  }
+
+  function getRunnerValidationState() {
+    const labelsCheck = parseAndValidateRunnerLabels(state.runnerLabelsRaw);
+    const modelCheck = validateRunnerModelInput(state.runnerDefaultModel);
+    const nameCheck = validateRunnerNameInput(state.runnerName);
+    return {
+      labels: labelsCheck.labels,
+      labelsError: labelsCheck.error,
+      model: modelCheck.model,
+      modelError: modelCheck.error,
+      name: nameCheck.name,
+      nameError: nameCheck.error,
+      hasError: Boolean(labelsCheck.error || modelCheck.error || nameCheck.error),
+    };
+  }
+
+  function isRunnerProfileDirty() {
+    if (!state.runnerConfigInitialized || !state.runnerSavedBaseline) return false;
+    const validation = getRunnerValidationState();
+    if (validation.hasError) return true;
+    const currentKey = canonicalRunnerProfileKey({
+      harness: state.runnerDefaultHarness,
+      allowed: state.runnerAllowedHarnesses,
+      model: validation.model,
+      thinking: state.runnerDefaultThinking,
+      name: validation.name,
+      labels: validation.labels,
+      exclusive: state.runnerExclusive,
+    });
+    const baselineKey = canonicalRunnerProfileKey(state.runnerSavedBaseline);
+    return currentKey !== baselineKey;
+  }
+
+  function applyRunnerProfileDraft(profile) {
+    state.runnerDefaultHarness = profile.harness;
+    state.runnerAllowedHarnesses = [...profile.allowed];
+    state.runnerDefaultModel = profile.model;
+    state.runnerDefaultThinking = profile.thinking;
+    state.runnerName = profile.name;
+    state.runnerLabelsRaw = profile.labels.join(", ");
+    state.runnerExclusive = Boolean(profile.exclusive);
+  }
+
+  function buildRunnerProfilePayload(snap) {
+    syncRunnerConfigFromSnapshot(snap);
+    const validation = getRunnerValidationState();
+    const harness = state.runnerDefaultHarness || snap?.status?.runner?.default_harness || null;
+    const allowedSet = new Set(state.runnerAllowedHarnesses);
+    if (harness) allowedSet.add(harness);
+    const allowed = Array.from(allowedSet);
+    const thinking =
+      harness && THINKING_SUPPORTED_HARNESSES.has(harness)
+        ? state.runnerDefaultThinking || ""
+        : "";
+    return {
+      name: validation.name,
+      harness,
+      allowed,
+      model: validation.model,
+      thinking,
+      labels: validation.labels,
+      exclusive: Boolean(state.runnerExclusive),
+    };
+  }
+
+  function syncRunnerConfigFromSnapshot(snap) {
+    const nextBaseline = extractRunnerBaseline(snap);
+    const wasDirty = isRunnerProfileDirty();
+    state.runnerSavedBaseline = nextBaseline;
+    if (!state.runnerConfigInitialized || !wasDirty) {
+      applyRunnerProfileDraft(nextBaseline);
       state.runnerConfigInitialized = true;
     }
   }
@@ -1812,49 +2000,69 @@
     }
   }
 
+  function isRuntimeOnline(rt) {
+    if (!rt || typeof rt !== "object") return false;
+    if (rt.online === true) return true;
+    const status = String(rt.status || "").toLowerCase();
+    return status === "online" || status === "ready" || status === "active" || status === "busy";
+  }
+
+  function formatRuntimeDisplayName(rt) {
+    const dn = typeof rt?.display_name === "string" ? rt.display_name.trim() : "";
+    if (dn) return dn;
+    const n = typeof rt?.name === "string" ? rt.name.trim() : "";
+    if (n) return n;
+    const id = typeof rt?.runner_id === "string" ? rt.runner_id.trim() : "";
+    if (id.startsWith("solo:")) return id.slice(5) || id;
+    return id || "Runner";
+  }
+
+  function getOnlineRuntimes() {
+    const list = Array.isArray(state.liveRuntimes) ? state.liveRuntimes : [];
+    return list.filter(isRuntimeOnline);
+  }
+
   function countOnlineRuntimes(res) {
     const list = Array.isArray(res?.runtimes) ? res.runtimes : Array.isArray(res) ? res : [];
     let count = 0;
     for (const rt of list) {
-      if (!rt || typeof rt !== "object") continue;
-      if (rt.online === true) {
-        count += 1;
-        continue;
-      }
-      const status = String(rt.status || "").toLowerCase();
-      if (status === "online" || status === "ready" || status === "active" || status === "busy") {
-        count += 1;
-      }
+      if (isRuntimeOnline(rt)) count += 1;
     }
     return count;
   }
 
   async function probeOnlineRuntimesForLocal(snap) {
     if (!snap || !hasIpc() || isRemoteTargetActive(snap) || !isTargetReachable(snap)) {
-      if (state.liveOnlineRunnerCount !== 0) {
+      if (state.liveOnlineRunnerCount !== 0 || state.liveRuntimes.length !== 0) {
         state.liveOnlineRunnerCount = 0;
+        state.liveRuntimes = [];
         renderSidebar(state.snapshot);
+        if (state.activeView === "overview") renderOverviewView(state.snapshot);
       }
       return;
     }
     const ws = getEffectiveWorkspaceName(snap);
     try {
-      const mod = await loadExplorerModule();
       const raw = await tauriInvoke("mcp_call_cmd", {
         workspace: ws,
         method: "tools/call",
         params: { name: "list_runtimes", arguments: {} },
       });
-      const unwrapped =
-        typeof mod.unwrapMcpToolResult === "function" ? mod.unwrapMcpToolResult(raw) : raw;
+      const unwrapped = unwrapMcpResponse(raw);
       const onlineCount = countOnlineRuntimes(unwrapped);
       const nextRuntimes = Array.isArray(unwrapped?.runtimes) ? unwrapped.runtimes : [];
       const prevIssuesJson = JSON.stringify(getHarnessProbeIssues());
+      const prevOnlineNames = getOnlineRuntimes().map(formatRuntimeDisplayName).join("|");
       state.liveRuntimes = nextRuntimes;
       const nextIssuesJson = JSON.stringify(getHarnessProbeIssues());
-      if (onlineCount !== state.liveOnlineRunnerCount) {
+      const nextOnlineNames = getOnlineRuntimes().map(formatRuntimeDisplayName).join("|");
+      const countChanged = onlineCount !== state.liveOnlineRunnerCount;
+      if (countChanged) {
         state.liveOnlineRunnerCount = onlineCount;
         renderSidebar(state.snapshot);
+      }
+      if ((countChanged || prevOnlineNames !== nextOnlineNames) && state.activeView === "overview") {
+        renderOverviewView(state.snapshot);
       }
       if (prevIssuesJson !== nextIssuesJson && state.activeView === "settings") {
         renderSettingsView(state.snapshot);
@@ -1904,6 +2112,8 @@
       }
       state.capabilitiesTargetKey = key;
       renderSidebar(state.snapshot);
+      if (state.activeView === "overview") renderOverviewView(state.snapshot);
+      if (state.activeView === "settings") renderSettingsView(state.snapshot);
     } catch {
       if (getTargetKey(state.snapshot) === key) {
         state.capabilities = null;
@@ -2286,32 +2496,110 @@
     }
 
     syncRunnerConfigFromSnapshot(snap);
+    const validation = getRunnerValidationState();
+    if (validation.hasError) {
+      setToast("warning", validation.labelsError || validation.modelError || validation.nameError);
+      return;
+    }
     const workspace = getActiveWorkspace(snap)?.name || null;
-    const harness = state.runnerDefaultHarness || null;
-    const allowedSet = new Set(state.runnerAllowedHarnesses);
-    if (harness) allowedSet.add(harness);
-    const allowed = Array.from(allowedSet);
+    const payload = buildRunnerProfilePayload(snap);
+    const wasDirty = isRunnerProfileDirty();
 
     const res = await runAction(
       "Start local runner",
-      () =>
-        tauriInvoke("start_runner_cmd", {
+      async () => {
+        if (wasDirty) {
+          await tauriInvoke("save_runner_config_cmd", payload);
+        }
+        return tauriInvoke("start_runner_cmd", {
           workspace,
-          harness,
-          allowed,
-        }),
+          ...payload,
+        });
+      },
       { busyKey: "runner-start", progressText: "Starting local runner…" }
     );
     if (res) {
+      state.runnerSavedBaseline = {
+        harness: payload.harness || "echo",
+        allowed: [...payload.allowed],
+        model: payload.model,
+        thinking: payload.thinking,
+        name: payload.name,
+        labels: [...payload.labels],
+        exclusive: payload.exclusive,
+      };
       state.runnerFeedback = {
         kind: "ok",
-        text: `Local runner started (${harness || "default"}). Inbox & Events and Runs & Harnesses unlocked.`,
+        text: `Local runner started (${payload.harness || "default"}).`,
       };
-      setToast("success", "Local runner started. Workbench views unlocked.");
+      setToast("success", "Local runner started.");
       render();
       refreshMountedWorkbenchPanels();
       scheduleRunnerRegistrationRefresh();
     }
+  }
+
+  async function saveOrApplyRunnerProfile() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const validation = getRunnerValidationState();
+    if (validation.hasError) {
+      updateRunnerProfileDerivedUI(snap);
+      return;
+    }
+    const runner = snap?.status?.runner;
+    const isRunning = Boolean(runner?.running);
+    const workspace = getEffectiveWorkspaceName(snap) || null;
+    const payload = buildRunnerProfilePayload(snap);
+    const nextBaseline = {
+      harness: payload.harness || "echo",
+      allowed: [...payload.allowed],
+      model: payload.model,
+      thinking: payload.thinking,
+      name: payload.name,
+      labels: [...payload.labels],
+      exclusive: payload.exclusive,
+    };
+
+    const res = await runAction(
+      isRunning ? "Apply runner profile" : "Save runner profile",
+      async () => {
+        const saved = await tauriInvoke("save_runner_config_cmd", payload);
+        if (isRunning) {
+          await tauriInvoke("stop_runner_cmd", { force: false });
+          await tauriInvoke("start_runner_cmd", {
+            workspace,
+            ...payload,
+          });
+        }
+        return saved;
+      },
+      {
+        busyKey: isRunning ? "runner-apply" : "runner-save",
+        progressText: isRunning ? "Applying profile & restarting runner…" : "Saving runner profile…",
+      }
+    );
+    if (res) {
+      state.runnerSavedBaseline = nextBaseline;
+      applyRunnerProfileDraft(nextBaseline);
+      const msg = isRunning
+        ? "Runner profile applied and restarted."
+        : "Runner profile saved.";
+      state.runnerFeedback = { kind: "ok", text: msg };
+      setToast("success", msg);
+      render();
+      if (isRunning) {
+        refreshMountedWorkbenchPanels();
+        scheduleRunnerRegistrationRefresh();
+      }
+    }
+  }
+
+  function resetRunnerProfileEdits() {
+    if (!state.runnerSavedBaseline) return;
+    applyRunnerProfileDraft(state.runnerSavedBaseline);
+    state.runnerFeedback = null;
+    renderSettingsView(state.snapshot);
   }
 
   async function switchRunnerToActiveWorkspace() {
@@ -2323,10 +2611,7 @@
     syncRunnerConfigFromSnapshot(snap);
     const workspace = getEffectiveWorkspaceName(snap) || null;
     if (!workspace) return;
-    const harness = state.runnerDefaultHarness || null;
-    const allowedSet = new Set(state.runnerAllowedHarnesses);
-    if (harness) allowedSet.add(harness);
-    const allowed = Array.from(allowedSet);
+    const payload = buildRunnerProfilePayload(snap);
 
     const res = await runAction(
       "Switch local runner",
@@ -2334,8 +2619,7 @@
         await tauriInvoke("stop_runner_cmd", { force: false });
         return tauriInvoke("start_runner_cmd", {
           workspace,
-          harness,
-          allowed,
+          ...payload,
         });
       },
       { busyKey: "runner-switch", progressText: `Switching runner to ${workspace}…` }
@@ -2343,7 +2627,7 @@
     if (res) {
       state.runnerFeedback = {
         kind: "ok",
-        text: `Local runner switched to "${workspace}" (${harness || "default"}).`,
+        text: `Local runner switched to "${workspace}" (${payload.harness || "default"}).`,
       };
       setToast("success", `Local runner switched to "${workspace}".`);
       render();
@@ -3185,6 +3469,14 @@
         const daemonRunning = st?.state === "running";
         const activeWsName = getEffectiveWorkspaceName(snap);
         const onOtherWs = isRunnerAttachedToOtherWorkspace(snap);
+        const onlineRuntimes = getOnlineRuntimes();
+        const multiOnlineSummary =
+          onlineRuntimes.length > 1
+            ? `${onlineRuntimes.length} runners online · ${onlineRuntimes
+                .slice(0, 4)
+                .map(formatRuntimeDisplayName)
+                .join(", ")}${onlineRuntimes.length > 4 ? ` +${onlineRuntimes.length - 4}` : ""}`
+            : "";
         const pill = $("overview-runner-pill");
         const pillText = $("overview-runner-pill-text");
         const detail = $("overview-runner-detail");
@@ -3201,12 +3493,33 @@
           );
           toggleBtn.className = `btn btn-sm btn-primary${state.busyKey === "runner-switch" ? " is-loading" : ""}`;
           toggleBtn.disabled = state.busy || !daemonRunning;
+        } else if (multiOnlineSummary) {
+          pill.className = "pill pill-running";
+          pillText.textContent = runner?.running ? "Runner On" : "Runners Online";
+          detail.textContent = multiOnlineSummary;
+          if (runner?.running) {
+            setButtonLoading(toggleBtn, state.busyKey === "runner-stop", "Stopping…", "Stop Runner");
+            toggleBtn.className = `btn btn-sm btn-danger${state.busyKey === "runner-stop" ? " is-loading" : ""}`;
+            toggleBtn.disabled = state.busy;
+          } else {
+            toggleBtn.textContent = "Start Runner";
+            toggleBtn.className = "btn btn-sm";
+            toggleBtn.disabled = state.busy || !daemonRunning;
+          }
         } else if (runner?.running) {
           pill.className = "pill pill-running";
           pillText.textContent = "Runner On";
-          detail.textContent = runner.default_harness
-            ? `Active harness: ${runner.default_harness}`
-            : "Running locally";
+          const summaryParts = [];
+          if (runner.name) summaryParts.push(runner.name);
+          if (runner.default_harness) summaryParts.push(runner.default_harness);
+          if (runner.default_model) summaryParts.push(runner.default_model);
+          if (runner.default_thinking) summaryParts.push(runner.default_thinking);
+          detail.textContent =
+            summaryParts.length > 1
+              ? summaryParts.join(" · ")
+              : runner.default_harness
+                ? `Active harness: ${runner.default_harness}`
+                : "Running locally";
           setButtonLoading(toggleBtn, state.busyKey === "runner-stop", "Stopping…", "Stop Runner");
           toggleBtn.className = `btn btn-sm btn-danger${state.busyKey === "runner-stop" ? " is-loading" : ""}`;
           toggleBtn.disabled = state.busy;
@@ -3220,7 +3533,10 @@
         } else if (state.liveOnlineRunnerCount > 0) {
           pill.className = "pill pill-running";
           pillText.textContent = "Runner Online";
-          detail.textContent = `${state.liveOnlineRunnerCount} external runtime${state.liveOnlineRunnerCount === 1 ? "" : "s"} online`;
+          detail.textContent =
+            onlineRuntimes.length === 1
+              ? `1 runner online · ${formatRuntimeDisplayName(onlineRuntimes[0])}`
+              : `${state.liveOnlineRunnerCount} external runtime${state.liveOnlineRunnerCount === 1 ? "" : "s"} online`;
           toggleBtn.textContent = "Start Runner";
           toggleBtn.className = "btn btn-sm";
           toggleBtn.disabled = state.busy || !daemonRunning;
@@ -3883,6 +4199,63 @@
     }
   }
 
+  function updateRunnerProfileDerivedUI(snap) {
+    const validation = getRunnerValidationState();
+    const runner = snap?.status?.runner;
+    const isRunning = Boolean(runner?.running);
+
+    const summaryEl = $("runner-routing-summary");
+    if (summaryEl) {
+      const modeLabel = state.runnerExclusive ? "Exclusive" : "Auto-claim";
+      const labelText = !validation.labelsError && validation.labels.length > 0
+        ? ` · ${validation.labels.join(", ")}`
+        : "";
+      summaryEl.textContent = `Multi-runner routing · ${modeLabel}${labelText}`;
+    }
+
+    const bindFieldError = (inputId, errId, errText) => {
+      const input = $(inputId);
+      const errEl = $(errId);
+      if (input) input.classList.toggle("is-invalid", Boolean(errText));
+      if (errEl) {
+        errEl.textContent = errText || "";
+        errEl.classList.toggle("hidden", !errText);
+      }
+    };
+    bindFieldError("runner-labels-input", "runner-labels-error", validation.labelsError);
+    bindFieldError("runner-default-model", "runner-model-error", validation.modelError);
+    bindFieldError("runner-name-input", "runner-name-error", validation.nameError);
+
+    const dirty = isRunnerProfileDirty();
+    const saveBar = $("runner-profile-save-bar");
+    const dirtyText = $("runner-profile-dirty-text");
+    const applyBtn = $("runner-profile-apply-btn");
+    const resetBtn = $("runner-profile-reset-btn");
+    if (saveBar) {
+      saveBar.classList.toggle("hidden", !dirty);
+    }
+    if (dirtyText) {
+      dirtyText.textContent = validation.hasError
+        ? "Fix highlighted runner settings before saving."
+        : isRunning
+          ? "Profile updated — restart runner to apply."
+          : "Unsaved profile changes";
+    }
+    if (applyBtn) {
+      const loading = state.busyKey === "runner-apply" || state.busyKey === "runner-save";
+      setButtonLoading(
+        applyBtn,
+        loading,
+        isRunning ? "Applying…" : "Saving…",
+        isRunning ? "Apply & Restart Runner" : "Save Profile"
+      );
+      applyBtn.disabled = state.busy || validation.hasError;
+    }
+    if (resetBtn) {
+      resetBtn.disabled = state.busy;
+    }
+  }
+
   function renderSettingsView(snap) {
     const sw = $("autostart-switch");
     const enabled = Boolean(snap.autostart_enabled);
@@ -3962,8 +4335,16 @@
         runnerToggle.disabled = state.busy;
         if (runnerDesc) {
           const parts = [];
+          if (runner.name) parts.push(runner.name);
           if (runner.workspace) parts.push(`Knowledge Base: ${runner.workspace}`);
-          if (runner.default_harness) parts.push(`Default: ${runner.default_harness}`);
+          if (runner.default_harness) {
+            const extras = [runner.default_model, runner.default_thinking].filter(Boolean);
+            parts.push(
+              extras.length
+                ? `${runner.default_harness} (${extras.join(" · ")})`
+                : `Default: ${runner.default_harness}`
+            );
+          }
           if (runner.pid) parts.push(`PID ${runner.pid}`);
           if (runner.url) parts.push(runner.url);
           runnerDesc.textContent = parts.length
@@ -4033,11 +4414,11 @@
     }
 
     const harnessNames = getHarnessNames(snap, availMap);
-    $("runner-config-locked-hint")?.classList.toggle("hidden", !runner?.running);
-    const harnessGrid = $("runner-harnesses-list");
-    if (harnessGrid) {
-      const probeIssuesByName = new Map(getHarnessProbeIssues().map((i) => [i.name, i.error]));
-      harnessGrid.replaceChildren();
+    const probeIssuesByName = new Map(getHarnessProbeIssues().map((i) => [i.name, i.error]));
+    const allowedSet = new Set(state.runnerAllowedHarnesses);
+    const harnessesTbody = $("runner-harnesses-tbody");
+    if (harnessesTbody) {
+      harnessesTbody.replaceChildren();
       for (const name of harnessNames) {
         const isEcho = name === "echo";
         const path = availMap.get(name);
@@ -4045,12 +4426,18 @@
         const probeErr = probeIssuesByName.get(name.toLowerCase());
         const available = Boolean(path) || echoAvail;
         const needsLogin = Boolean(probeErr && /not logged in|\/login/i.test(probeErr));
-        const chipState = probeErr
+        const supported = DEFAULT_HARNESSES.includes(name);
+        const isDefault = state.runnerDefaultHarness === name;
+        const checked = isDefault || allowedSet.has(name);
+
+        const statusClass = probeErr
           ? "is-warn"
-          : available
-            ? "is-available"
-            : "is-missing";
-        const badgeText = probeErr
+          : isEcho && available
+            ? "is-builtin"
+            : available
+              ? "is-available"
+              : "is-missing";
+        const statusText = probeErr
           ? needsLogin
             ? "Login required"
             : "Unavailable"
@@ -4058,71 +4445,19 @@
             ? "Built-in"
             : available
               ? "Available"
-              : "Not found";
-        const titleText = probeErr
+              : "Not installed";
+        const rowTitle = probeErr
           ? probeErr
           : path
             ? path
             : echoAvail
               ? "Built-in echo harness"
-              : `${name} CLI not detected`;
-        harnessGrid.appendChild(
-          el(
-            "div",
-            {
-              class: `runner-harness-chip ${chipState}`,
-              title: titleText,
-            },
-            [
-              el("span", { class: "runner-harness-name", text: name }),
-              el("span", {
-                class: "runner-harness-state",
-                text: badgeText,
-              }),
-            ]
-          )
-        );
-      }
-    }
+              : `${name} CLI not installed`;
 
-    const defaultSelect = $("runner-default-harness");
-    if (defaultSelect) {
-      defaultSelect.replaceChildren();
-      for (const name of harnessNames) {
-        const isEcho = name === "echo";
-        const available = availMap.has(name) || (isEcho && isEchoHarnessAvailable(snap, availMap));
-        const supported = DEFAULT_HARNESSES.includes(name);
-        const label = !supported
-          ? `${name} (not supported by this runner yet)`
-          : isEcho && available
-          ? `${name} (built-in)`
-          : available
-            ? `${name} (detected)`
-            : `${name} (not detected)`;
-        defaultSelect.appendChild(
-          el("option", {
-            value: name,
-            text: label,
-            disabled: !supported,
-            selected: state.runnerDefaultHarness === name,
-          })
-        );
-      }
-      defaultSelect.disabled = state.busy || Boolean(runner?.running);
-    }
-
-    const allowList = $("runner-allowed-list");
-    if (allowList) {
-      allowList.replaceChildren();
-      const allowedSet = new Set(state.runnerAllowedHarnesses);
-      for (const name of harnessNames) {
-        const isDefault = state.runnerDefaultHarness === name;
-        const checked = isDefault || allowedSet.has(name);
-        const disabled = state.busy || Boolean(runner?.running) || isDefault;
-        const checkbox = el("input", {
+        const allowCheckbox = el("input", {
           type: "checkbox",
           checked,
-          disabled,
+          disabled: state.busy || isDefault,
           "aria-label": `Allow ${name} harness`,
           onChange: (e) => {
             const next = new Set(state.runnerAllowedHarnesses);
@@ -4133,17 +4468,123 @@
             }
             if (state.runnerDefaultHarness) next.add(state.runnerDefaultHarness);
             state.runnerAllowedHarnesses = Array.from(next);
+            updateRunnerProfileDerivedUI(state.snapshot);
           },
         });
-        allowList.appendChild(
+
+        const defaultRadio = el("input", {
+          type: "radio",
+          name: "runner-default-harness",
+          value: name,
+          checked: isDefault,
+          disabled: state.busy || !supported,
+          "aria-label": `Set ${name} as default harness`,
+          title: supported ? `Use ${name} as default harness` : "Not supported as default harness yet",
+          onChange: () => {
+            if (!supported) return;
+            state.runnerDefaultHarness = name;
+            const next = new Set(state.runnerAllowedHarnesses);
+            next.add(name);
+            state.runnerAllowedHarnesses = Array.from(next);
+            renderSettingsView(state.snapshot);
+          },
+        });
+
+        harnessesTbody.appendChild(
           el(
-            "label",
-            { class: `runner-allow-option${disabled ? " is-disabled" : ""}` },
-            [checkbox, el("span", { text: name })]
+            "tr",
+            {
+              class: `runner-harness-row${probeErr ? " is-warn" : ""}`,
+              title: rowTitle,
+            },
+            [
+              el("td", { class: "runner-col-allow" }, [allowCheckbox]),
+              el("td", {}, [el("span", { class: "runner-table-name", text: name })]),
+              el("td", {}, [
+                el("span", { class: `runner-table-status ${statusClass}` }, [
+                  el("span", { class: "runner-table-status-dot", "aria-hidden": "true" }),
+                  el("span", { text: statusText }),
+                ]),
+              ]),
+              el("td", { class: "runner-col-default" }, [defaultRadio]),
+            ]
           )
         );
       }
     }
+
+    // Defaults row: model presets + 5-segment thinking toggle
+    const modelPresetsEl = $("runner-model-presets");
+    if (modelPresetsEl) {
+      modelPresetsEl.replaceChildren();
+      const presets = RUNNER_MODEL_PRESETS[state.runnerDefaultHarness] || [];
+      for (const preset of presets) {
+        modelPresetsEl.appendChild(el("option", { value: preset }));
+      }
+    }
+    const modelInput = $("runner-default-model");
+    if (modelInput) {
+      if (document.activeElement !== modelInput && modelInput.value !== state.runnerDefaultModel) {
+        modelInput.value = state.runnerDefaultModel;
+      }
+      modelInput.disabled = state.busy;
+    }
+
+    const thinkingGroup = $("runner-default-thinking");
+    const thinkingSupported = THINKING_SUPPORTED_HARNESSES.has(state.runnerDefaultHarness);
+    if (thinkingGroup) {
+      thinkingGroup.classList.toggle("is-disabled", !thinkingSupported);
+      const effectiveThinking = thinkingSupported ? state.runnerDefaultThinking : "";
+      for (const btn of thinkingGroup.querySelectorAll(".seg-btn")) {
+        const val = btn.dataset.thinking || "";
+        const active = val === effectiveThinking;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", String(active));
+        btn.disabled = state.busy || !thinkingSupported;
+      }
+    }
+    const thinkingHint = $("runner-thinking-hint");
+    if (thinkingHint) {
+      if (thinkingSupported) {
+        thinkingHint.textContent = "";
+        thinkingHint.classList.add("hidden");
+      } else {
+        thinkingHint.textContent = `Not supported by ${state.runnerDefaultHarness || "this harness"}.`;
+        thinkingHint.classList.remove("hidden");
+      }
+    }
+
+    // Multi-runner routing disclosure inputs
+    const nameInput = $("runner-name-input");
+    if (nameInput) {
+      const hostFallback =
+        (typeof runner?.hostname === "string" && runner.hostname.trim()) ||
+        (typeof runner?.runner_id === "string" && runner.runner_id.startsWith("solo:")
+          ? runner.runner_id.slice(5)
+          : "") ||
+        "This machine";
+      nameInput.placeholder = hostFallback;
+      if (document.activeElement !== nameInput && nameInput.value !== state.runnerName) {
+        nameInput.value = state.runnerName;
+      }
+      nameInput.disabled = state.busy;
+    }
+
+    const labelsInput = $("runner-labels-input");
+    if (labelsInput) {
+      if (document.activeElement !== labelsInput && labelsInput.value !== state.runnerLabelsRaw) {
+        labelsInput.value = state.runnerLabelsRaw;
+      }
+      labelsInput.disabled = state.busy;
+    }
+
+    const exclusiveSwitch = $("runner-exclusive-switch");
+    if (exclusiveSwitch) {
+      exclusiveSwitch.setAttribute("aria-checked", String(Boolean(state.runnerExclusive)));
+      exclusiveSwitch.disabled = state.busy;
+    }
+
+    updateRunnerProfileDerivedUI(snap);
 
     const runnerFeedback = $("runner-status-feedback");
     if (runnerFeedback) {
@@ -5668,14 +6109,38 @@
     $("runner-toggle-btn")?.addEventListener("click", () => {
       void toggleLocalRunner();
     });
-    $("runner-default-harness")?.addEventListener("change", (e) => {
-      const next = String(e.target.value || "").trim().toLowerCase();
-      if (!next) return;
-      state.runnerDefaultHarness = next;
-      const allowed = new Set(state.runnerAllowedHarnesses);
-      allowed.add(next);
-      state.runnerAllowedHarnesses = Array.from(allowed);
-      renderSettingsView(state.snapshot);
+    $("runner-default-model")?.addEventListener("input", (e) => {
+      state.runnerDefaultModel = String(e.target.value || "");
+      updateRunnerProfileDerivedUI(state.snapshot);
+    });
+    for (const btn of document.querySelectorAll("#runner-default-thinking .seg-btn")) {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        const val = btn.dataset.thinking || "";
+        if (!RUNNER_THINKING_LEVELS.has(val)) return;
+        state.runnerDefaultThinking = val;
+        renderSettingsView(state.snapshot);
+      });
+    }
+    $("runner-name-input")?.addEventListener("input", (e) => {
+      state.runnerName = String(e.target.value || "");
+      updateRunnerProfileDerivedUI(state.snapshot);
+    });
+    $("runner-labels-input")?.addEventListener("input", (e) => {
+      state.runnerLabelsRaw = String(e.target.value || "");
+      updateRunnerProfileDerivedUI(state.snapshot);
+    });
+    $("runner-exclusive-switch")?.addEventListener("click", () => {
+      if (state.busy) return;
+      state.runnerExclusive = !state.runnerExclusive;
+      $("runner-exclusive-switch")?.setAttribute("aria-checked", String(state.runnerExclusive));
+      updateRunnerProfileDerivedUI(state.snapshot);
+    });
+    $("runner-profile-apply-btn")?.addEventListener("click", () => {
+      void saveOrApplyRunnerProfile();
+    });
+    $("runner-profile-reset-btn")?.addEventListener("click", () => {
+      resetRunnerProfileEdits();
     });
 
     $("overview-reveal-btn").addEventListener("click", () => {

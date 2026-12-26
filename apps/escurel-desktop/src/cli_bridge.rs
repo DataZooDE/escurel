@@ -199,9 +199,23 @@ pub struct RunnerStatus {
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default)]
     pub default_harness: Option<String>,
     #[serde(default)]
     pub allowed_harnesses: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub exclusive: bool,
     #[serde(default)]
     pub runner_id: Option<String>,
     #[serde(default)]
@@ -216,6 +230,19 @@ pub struct RunnerStatus {
     pub macos_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_warning: Option<String>,
+}
+
+/// Optional profile arguments forwarded to `escurel runner config` or `escurel runner up`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerProfileArgs {
+    pub name: Option<String>,
+    pub harness: Option<String>,
+    pub allowed: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub exclusive: Option<bool>,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 /// Parsed output of `escurel status`.
@@ -812,18 +839,23 @@ fn parse_runner_status_value(v: &Value) -> Option<RunnerStatus> {
             .map(str::to_owned)
             .filter(|s| !s.is_empty())
     };
-    let allowed_harnesses = obj
-        .get("allowed_harnesses")
-        .and_then(Value::as_array)
-        .map(|arr| {
+    let str_vec_field = |key: &str| {
+        obj.get(key).and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .collect()
+                .collect::<Vec<String>>()
         })
-        .unwrap_or_default();
+    };
+    let allowed_harnesses = str_vec_field("allowed_harnesses").unwrap_or_default();
+    let allowed_models = str_vec_field("allowed_models");
+    let labels = str_vec_field("labels").unwrap_or_default();
+    let exclusive = obj
+        .get("exclusive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let detected_harnesses = obj
         .get("detected_harnesses")
         .map(parse_detected_harnesses_value)
@@ -835,8 +867,15 @@ fn parse_runner_status_value(v: &Value) -> Option<RunnerStatus> {
         pid,
         url: str_field("url"),
         workspace: str_field("workspace"),
+        name: str_field("name"),
+        hostname: str_field("hostname"),
         default_harness: str_field("default_harness"),
         allowed_harnesses,
+        default_model: str_field("default_model"),
+        default_thinking: str_field("default_thinking"),
+        allowed_models,
+        labels,
+        exclusive,
         runner_id: str_field("runner_id"),
         started_at: str_field("started_at"),
         log_file: str_field("log_file"),
@@ -860,6 +899,121 @@ pub fn parse_runner_detect_json(raw: &str) -> Result<Vec<DetectedHarness>, CliEr
     Err(CliError::new(
         "expected JSON array from `escurel runner detect --json`",
     ))
+}
+
+/// Build CLI arguments for `escurel runner config --json ...`.
+#[must_use]
+pub fn build_runner_config_args(profile: &RunnerProfileArgs) -> Vec<String> {
+    let mut args = vec![
+        "runner".to_owned(),
+        "config".to_owned(),
+        "--json".to_owned(),
+    ];
+    if let Some(name) = profile.name.as_deref() {
+        args.push("--name".to_owned());
+        args.push(name.trim().to_owned());
+    }
+    if let Some(h) = profile
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--harness".to_owned());
+        args.push(h.to_ascii_lowercase());
+    }
+    if let Some(list) = profile.allowed.as_deref() {
+        let cleaned: Vec<String> = list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            args.push("--allow-harness".to_owned());
+            args.push(cleaned.join(","));
+        }
+    }
+    if let Some(model) = profile.model.as_deref() {
+        args.push("--model".to_owned());
+        args.push(model.trim().to_owned());
+    }
+    if let Some(thinking) = profile.thinking.as_deref() {
+        args.push("--thinking".to_owned());
+        args.push(thinking.trim().to_ascii_lowercase());
+    }
+    if let Some(labels) = profile.labels.as_deref() {
+        let cleaned: Vec<String> = labels
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        args.push("--labels".to_owned());
+        args.push(cleaned.join(","));
+    }
+    match profile.exclusive {
+        Some(true) => args.push("--exclusive".to_owned()),
+        Some(false) => args.push("--no-exclusive".to_owned()),
+        None => {}
+    }
+    if let Some(models) = profile.allowed_models.as_deref() {
+        let cleaned: Vec<String> = models
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        args.push("--allow-model".to_owned());
+        args.push(cleaned.join(","));
+    }
+    args
+}
+
+/// Build CLI arguments for `escurel [--workspace <ws>] runner up --json` with full profile options.
+#[must_use]
+pub fn build_runner_start_args_with_profile(
+    workspace: Option<&str>,
+    profile: &RunnerProfileArgs,
+) -> Vec<String> {
+    let mut args = build_runner_start_args(
+        workspace,
+        profile.harness.as_deref(),
+        profile.allowed.as_deref(),
+    );
+    if let Some(name) = profile.name.as_deref() {
+        args.push("--name".to_owned());
+        args.push(name.trim().to_owned());
+    }
+    if let Some(model) = profile.model.as_deref() {
+        args.push("--model".to_owned());
+        args.push(model.trim().to_owned());
+    }
+    if let Some(thinking) = profile.thinking.as_deref() {
+        args.push("--thinking".to_owned());
+        args.push(thinking.trim().to_ascii_lowercase());
+    }
+    if let Some(labels) = profile.labels.as_deref() {
+        let cleaned: Vec<String> = labels
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        args.push("--labels".to_owned());
+        args.push(cleaned.join(","));
+    }
+    match profile.exclusive {
+        Some(true) => args.push("--exclusive".to_owned()),
+        Some(false) => args.push("--no-exclusive".to_owned()),
+        None => {}
+    }
+    if let Some(models) = profile.allowed_models.as_deref() {
+        let cleaned: Vec<String> = models
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        args.push("--allow-model".to_owned());
+        args.push(cleaned.join(","));
+    }
+    args
 }
 
 /// Build CLI arguments for `escurel [--workspace <ws>] runner up --json [--harness <h>] [--allow-harness <csv>]`.
@@ -2207,13 +2361,34 @@ pub fn run_runner_start(
     harness: Option<&str>,
     allowed: Option<&[String]>,
 ) -> Result<Value, CliError> {
-    let args = build_runner_start_args(workspace, harness, allowed);
+    let profile = RunnerProfileArgs {
+        harness: harness.map(str::to_owned),
+        allowed: allowed.map(<[String]>::to_vec),
+        ..Default::default()
+    };
+    run_runner_start_with_profile(bin, runner_bin, workspace, &profile)
+}
+
+/// Invoke `escurel [--workspace <ws>] runner up --json` with full runner profile flags.
+pub fn run_runner_start_with_profile(
+    bin: &Path,
+    runner_bin: Option<&Path>,
+    workspace: Option<&str>,
+    profile: &RunnerProfileArgs,
+) -> Result<Value, CliError> {
+    let args = build_runner_start_args_with_profile(workspace, profile);
     let runner_bin_str = runner_bin.map(|p| p.to_string_lossy().into_owned());
     let extra_env: Vec<(&str, &str)> = match runner_bin_str.as_deref() {
         Some(path) => vec![("ESCUREL_RUNNER_BIN", path)],
         None => Vec::new(),
     };
     run_cli_json_value_with_env(bin, &args, &extra_env)
+}
+
+/// Invoke `escurel runner config --json ...` to atomically update `[runner]` in `config.toml`.
+pub fn run_runner_config(bin: &Path, profile: &RunnerProfileArgs) -> Result<Value, CliError> {
+    let args = build_runner_config_args(profile);
+    run_cli_json_value(bin, &args)
 }
 
 /// Invoke `escurel runner down --json [--force]`.
@@ -6877,6 +7052,131 @@ echo "{\"args\":\"$*\"}"
     }
 
     #[test]
+    fn parse_status_json_and_builders_support_runner_profile_and_config_cmd() {
+        let raw = r#"{
+            "running": true,
+            "stale_lock": false,
+            "default_workspace": "personal",
+            "workspaces": [{"name": "personal", "default": true}],
+            "runner": {
+                "running": true,
+                "stale_lock": false,
+                "pid": 4302,
+                "url": "http://127.0.0.1:18520",
+                "workspace": "personal",
+                "name": "MacBook Air",
+                "hostname": "air.local",
+                "default_harness": "claude",
+                "allowed_harnesses": ["claude", "codex"],
+                "default_model": "opus",
+                "default_thinking": "high",
+                "allowed_models": ["opus", "sonnet"],
+                "labels": ["host:mac", "tier:deep"],
+                "exclusive": true,
+                "runner_id": "solo:air"
+            }
+        }"#;
+        let parsed = parse_status_json(raw).unwrap();
+        let runner = parsed.runner.expect("runner");
+        assert_eq!(runner.name.as_deref(), Some("MacBook Air"));
+        assert_eq!(runner.hostname.as_deref(), Some("air.local"));
+        assert_eq!(runner.default_model.as_deref(), Some("opus"));
+        assert_eq!(runner.default_thinking.as_deref(), Some("high"));
+        assert_eq!(
+            runner.allowed_models,
+            Some(vec!["opus".to_owned(), "sonnet".to_owned()])
+        );
+        assert_eq!(runner.labels, vec!["host:mac", "tier:deep"]);
+        assert!(runner.exclusive);
+
+        let profile = RunnerProfileArgs {
+            name: Some("MacBook Air".to_owned()),
+            harness: Some("claude".to_owned()),
+            allowed: Some(vec!["claude".to_owned(), "codex".to_owned()]),
+            model: Some("opus".to_owned()),
+            thinking: Some("high".to_owned()),
+            labels: Some(vec!["host:mac".to_owned(), "tier:deep".to_owned()]),
+            exclusive: Some(true),
+            allowed_models: Some(vec!["*".to_owned()]),
+        };
+        assert_eq!(
+            build_runner_config_args(&profile),
+            vec![
+                "runner",
+                "config",
+                "--json",
+                "--name",
+                "MacBook Air",
+                "--harness",
+                "claude",
+                "--allow-harness",
+                "claude,codex",
+                "--model",
+                "opus",
+                "--thinking",
+                "high",
+                "--labels",
+                "host:mac,tier:deep",
+                "--exclusive",
+                "--allow-model",
+                "*",
+            ]
+        );
+
+        let clearing = RunnerProfileArgs {
+            name: Some(String::new()),
+            model: Some(String::new()),
+            thinking: Some(String::new()),
+            labels: Some(Vec::new()),
+            exclusive: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_runner_config_args(&clearing),
+            vec![
+                "runner",
+                "config",
+                "--json",
+                "--name",
+                "",
+                "--model",
+                "",
+                "--thinking",
+                "",
+                "--labels",
+                "",
+                "--no-exclusive",
+            ]
+        );
+
+        assert_eq!(
+            build_runner_start_args_with_profile(Some("personal"), &profile),
+            vec![
+                "--workspace",
+                "personal",
+                "runner",
+                "up",
+                "--json",
+                "--harness",
+                "claude",
+                "--allow-harness",
+                "claude,codex",
+                "--name",
+                "MacBook Air",
+                "--model",
+                "opus",
+                "--thinking",
+                "high",
+                "--labels",
+                "host:mac,tier:deep",
+                "--exclusive",
+                "--allow-model",
+                "*",
+            ]
+        );
+    }
+
+    #[test]
     fn poll_live_digest_includes_list_inbox_and_changes_on_new_inbox_item() {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("app-data");
@@ -7023,6 +7323,7 @@ echo "{\"args\":\"$*\"}"
                 detected_harnesses: Vec::new(),
                 macos_session: None,
                 session_warning: None,
+                ..Default::default()
             }),
         };
 

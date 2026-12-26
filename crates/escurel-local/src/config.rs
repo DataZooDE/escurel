@@ -151,9 +151,21 @@ pub struct RunnerSection {
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub default_harness: Option<String>,
     #[serde(default)]
     pub allowed_harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_thinking: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclusive: Option<bool>,
     #[serde(default)]
     pub listen_http: Option<String>,
     #[serde(default)]
@@ -162,6 +174,171 @@ pub struct RunnerSection {
     pub workspace: Option<String>,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// Canonical thinking/reasoning levels accepted for `[runner].default_thinking`
+/// and `--thinking`.
+pub const RUNNER_THINKING_LEVELS: &[&str] = &["low", "medium", "high", "max"];
+
+/// Maximum byte length of a single runner routing label.
+pub const MAX_RUNNER_LABEL_LEN: usize = 64;
+
+/// Maximum character length of a runner model identifier or display name.
+pub const MAX_RUNNER_MODEL_LEN: usize = 128;
+
+/// Reserved label prefixes managed automatically by the runner.
+pub const RESERVED_RUNNER_LABEL_PREFIXES: &[&str] = &["runner:", "ledger:"];
+
+/// Validate and normalize a runner thinking/reasoning level (`low | medium | high | max`).
+pub fn validate_runner_thinking(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if RUNNER_THINKING_LEVELS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "invalid thinking level `{}`: expected one of {}",
+            raw.trim(),
+            RUNNER_THINKING_LEVELS.join(", ")
+        ))
+    }
+}
+
+/// Validate a single operator-supplied runner routing label.
+///
+/// Rejects empty values, whitespace, commas, quotes, control characters,
+/// labels longer than [`MAX_RUNNER_LABEL_LEN`], and reserved prefixes
+/// (`runner:`, `ledger:`).
+pub fn validate_runner_label(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("runner label must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_RUNNER_LABEL_LEN {
+        return Err(format!(
+            "runner label `{trimmed}` exceeds {MAX_RUNNER_LABEL_LEN} characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| !c.is_whitespace() && !c.is_control() && c != ',' && c != '"')
+    {
+        return Err(format!(
+            "invalid runner label `{trimmed}`: labels must not contain spaces, commas, quotes, or control characters"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in RESERVED_RUNNER_LABEL_PREFIXES {
+        if lower.starts_with(prefix) {
+            return Err(format!(
+                "runner label `{trimmed}` uses reserved prefix `{prefix}`"
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parse and validate a comma-separated runner label list, deduplicating while
+/// preserving order.
+pub fn parse_runner_labels_csv(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let valid = validate_runner_label(part)?;
+        if !out.iter().any(|existing| existing == &valid) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a slice of runner routing labels, deduplicating while preserving order.
+pub fn validate_runner_labels(labels: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in labels {
+        let valid = validate_runner_label(item)?;
+        if !out.iter().any(|existing| existing == &valid) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a runner model override identifier (`1..=128` chars of `[A-Za-z0-9._:/@-]`).
+pub fn validate_runner_model(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RUNNER_MODEL_LEN {
+        return Err(format!(
+            "invalid runner model `{trimmed}`: expected 1..={MAX_RUNNER_MODEL_LEN} characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'))
+    {
+        return Err(format!(
+            "invalid runner model `{trimmed}`: allowed characters are A-Z, a-z, 0-9, ., _, :, /, @, -"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a single allowed-model pattern (`*` or a valid model identifier).
+pub fn validate_allowed_model_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return Ok("*".to_owned());
+    }
+    validate_runner_model(trimmed)
+}
+
+/// Parse and validate a comma-separated allowed-models list (`*` or model ids).
+pub fn parse_allowed_models_csv(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let valid = validate_allowed_model_entry(part)?;
+        if !out.iter().any(|existing| existing == &valid) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a human-readable runner display name (spaces allowed, no control chars).
+pub fn validate_runner_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("runner name must not be empty".to_owned());
+    }
+    if trimmed.chars().count() > MAX_RUNNER_MODEL_LEN {
+        return Err(format!(
+            "runner name exceeds {MAX_RUNNER_MODEL_LEN} characters"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("runner name must not contain control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate all profile fields declared in `[runner]`.
+pub fn validate_runner_section(runner: &RunnerSection) -> Result<(), String> {
+    if let Some(name) = runner.name.as_deref() {
+        validate_runner_name(name)?;
+    }
+    if let Some(model) = runner.default_model.as_deref() {
+        validate_runner_model(model)?;
+    }
+    if let Some(thinking) = runner.default_thinking.as_deref() {
+        validate_runner_thinking(thinking)?;
+    }
+    if let Some(allowed) = runner.allowed_models.as_ref() {
+        for item in allowed {
+            validate_allowed_model_entry(item)?;
+        }
+    }
+    if let Some(labels) = runner.labels.as_ref() {
+        validate_runner_labels(labels)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq)]
@@ -476,8 +653,14 @@ impl AuthSection {
 impl RunnerSection {
     fn is_empty(&self) -> bool {
         self.enabled.is_none()
+            && self.name.is_none()
             && self.default_harness.is_none()
             && self.allowed_harnesses.is_none()
+            && self.default_model.is_none()
+            && self.default_thinking.is_none()
+            && self.allowed_models.is_none()
+            && self.labels.is_none()
+            && self.exclusive.is_none()
             && self.listen_http.is_none()
             && self.poll_interval_secs.is_none()
             && self.workspace.is_none()
@@ -533,8 +716,14 @@ impl Serialize for RunnerSection {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         emit_opt(&mut map, "enabled", &self.enabled)?;
+        emit_opt(&mut map, "name", &self.name)?;
         emit_opt(&mut map, "default_harness", &self.default_harness)?;
         emit_opt(&mut map, "allowed_harnesses", &self.allowed_harnesses)?;
+        emit_opt(&mut map, "default_model", &self.default_model)?;
+        emit_opt(&mut map, "default_thinking", &self.default_thinking)?;
+        emit_opt(&mut map, "allowed_models", &self.allowed_models)?;
+        emit_opt(&mut map, "labels", &self.labels)?;
+        emit_opt(&mut map, "exclusive", &self.exclusive)?;
         emit_opt(&mut map, "listen_http", &self.listen_http)?;
         emit_opt(&mut map, "poll_interval_secs", &self.poll_interval_secs)?;
         emit_opt(&mut map, "workspace", &self.workspace)?;
@@ -904,5 +1093,139 @@ pack = "personal-kb"
             !empty_toml.contains("[runner]"),
             "empty RunnerSection must be omitted:\n{empty_toml}"
         );
+    }
+
+    #[test]
+    fn runner_section_profile_fields_roundtrip_flat_and_lossless() {
+        let raw = r#"
+[server]
+mode = "local"
+data_dir = "/tmp/escurel-data"
+default_workspace = "personal"
+
+[runner]
+name = "MacBook Air"
+default_harness = "claude"
+allowed_harnesses = ["claude", "codex"]
+default_model = "opus"
+default_thinking = "high"
+allowed_models = ["opus", "sonnet"]
+labels = ["host:mac", "tier:deep"]
+exclusive = true
+custom_flag = "keep"
+
+[workspaces.personal]
+pack = "personal-kb"
+"#;
+
+        let cfg = LocalConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.runner.name.as_deref(), Some("MacBook Air"));
+        assert_eq!(cfg.runner.default_model.as_deref(), Some("opus"));
+        assert_eq!(cfg.runner.default_thinking.as_deref(), Some("high"));
+        assert_eq!(
+            cfg.runner.allowed_models,
+            Some(vec!["opus".to_owned(), "sonnet".to_owned()])
+        );
+        assert_eq!(
+            cfg.runner.labels,
+            Some(vec!["host:mac".to_owned(), "tier:deep".to_owned()])
+        );
+        assert_eq!(cfg.runner.exclusive, Some(true));
+
+        let serialized = cfg.to_toml_pretty().unwrap();
+        assert!(
+            !serialized.contains("[runner.models]"),
+            "runner section must stay flat:\n{serialized}"
+        );
+        let reparsed = LocalConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.runner, cfg.runner);
+
+        // Setting any single new field causes `[runner]` to be serialized.
+        let name_only = LocalConfig {
+            runner: RunnerSection {
+                name: Some("Linux BigFox".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(name_only.to_toml_pretty().unwrap().contains("[runner]"));
+    }
+
+    #[test]
+    fn runner_validation_accepts_valid_values_and_rejects_invalid_or_reserved() {
+        for (raw, expected) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("max", "max"),
+            (" HIGH ", "high"),
+        ] {
+            assert_eq!(validate_runner_thinking(raw).unwrap(), expected);
+        }
+        for bad in ["", "  ", "off", "none", "xhigh", "ultra"] {
+            assert!(
+                validate_runner_thinking(bad).is_err(),
+                "expected thinking `{bad}` to be rejected"
+            );
+        }
+
+        assert_eq!(
+            parse_runner_labels_csv(" host:mac, tier:deep ,, host:mac ").unwrap(),
+            vec!["host:mac".to_owned(), "tier:deep".to_owned()]
+        );
+        assert_eq!(
+            parse_runner_labels_csv(" , ").unwrap(),
+            Vec::<String>::new()
+        );
+        let max_len = "a".repeat(MAX_RUNNER_LABEL_LEN);
+        assert_eq!(validate_runner_label(&max_len).unwrap(), max_len);
+        let too_long = "a".repeat(MAX_RUNNER_LABEL_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "host mac",
+            "a,b",
+            "a\"b",
+            "a\nb",
+            too_long.as_str(),
+            "runner:mac",
+            "RUNNER:mac",
+            "ledger:abc",
+            "Ledger:abc",
+        ] {
+            assert!(
+                validate_runner_label(bad).is_err(),
+                "expected label `{bad}` to be rejected"
+            );
+        }
+
+        assert_eq!(
+            parse_allowed_models_csv("*, opus, claude-sonnet-4-6, opus").unwrap(),
+            vec![
+                "*".to_owned(),
+                "opus".to_owned(),
+                "claude-sonnet-4-6".to_owned()
+            ]
+        );
+        assert!(validate_runner_model("openai/gpt-5.4:latest").is_ok());
+        assert!(validate_runner_model("bad model").is_err());
+        assert!(validate_runner_model("").is_err());
+
+        assert_eq!(
+            validate_runner_name(" MacBook Air ").unwrap(),
+            "MacBook Air"
+        );
+        assert!(validate_runner_name("bad\nname").is_err());
+
+        let mut bad_section = RunnerSection {
+            default_thinking: Some("off".to_owned()),
+            ..Default::default()
+        };
+        assert!(validate_runner_section(&bad_section).is_err());
+        bad_section.default_thinking = Some("high".to_owned());
+        bad_section.labels = Some(vec!["runner:spoof".to_owned()]);
+        assert!(validate_runner_section(&bad_section).is_err());
+        bad_section.labels = Some(vec!["host:mac".to_owned()]);
+        assert!(validate_runner_section(&bad_section).is_ok());
     }
 }
