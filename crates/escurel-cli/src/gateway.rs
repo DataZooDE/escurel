@@ -332,7 +332,11 @@ fn resolve_workspaces(
             }
             out.insert(ws.to_owned());
         } else if let Some(c) = cfg {
-            if c.workspaces.contains_key("personal") {
+            if let Some(ref def) = c.server.default_workspace
+                && is_valid_workspace_id(def)
+            {
+                out.insert(def.clone());
+            } else if c.workspaces.contains_key("personal") {
                 out.insert("personal".to_owned());
             } else if let Some(first) = c.workspaces.keys().next()
                 && is_valid_workspace_id(first)
@@ -685,11 +689,12 @@ impl LinkInstanceGuard {
         let lock_file = opts
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let _ = lock_file.as_raw_fd();
-        }
+        lock_file.try_lock().map_err(|_| {
+            anyhow::anyhow!(
+                "another `escurel gateway link` or drain process holds {}",
+                lock_path.display()
+            )
+        })?;
         if let Ok(existing) = std::fs::read_to_string(&pid_path)
             && let Ok(pid) = existing.trim().parse::<u32>()
             && pid != std::process::id()
@@ -729,8 +734,11 @@ impl WorkspaceAclChecker for LocalAclChecker {
 
 struct LocalMcpBackend {
     client: reqwest::Client,
-    local_server_url: String,
-    local_token: Option<String>,
+    cli_server: Option<String>,
+    cli_workspace: Option<String>,
+    cli_config: Option<PathBuf>,
+    fallback_url: String,
+    fallback_token: Option<String>,
     tenant_id: String,
 }
 
@@ -741,14 +749,20 @@ impl McpBackend for LocalMcpBackend {
         req: McpForwardRequest,
         authz: &TrustDecision,
     ) -> std::result::Result<McpForwardResponse, (u16, String)> {
-        let url = format!("{}/w/{}/mcp", self.local_server_url, req.workspace);
-        let headers = build_local_mcp_headers(
-            self.local_token.as_deref(),
-            authz,
-            &self.tenant_id,
-            &req.headers,
-        )
-        .map_err(|e| (500, e.to_string()))?;
+        // Re-resolve live `server.lock` dynamically so daemon restarts on fallback ports work seamlessly!
+        let (local_url, local_token) = match local::resolve_local_info(
+            self.cli_server.as_deref(),
+            None,
+            self.cli_workspace.as_deref(),
+            self.cli_config.as_deref(),
+        ) {
+            Ok(info) => (info.base_url.trim_end_matches('/').to_owned(), info.token),
+            Err(_) => (self.fallback_url.clone(), self.fallback_token.clone()),
+        };
+        let url = format!("{local_url}/w/{}/mcp", req.workspace);
+        let headers =
+            build_local_mcp_headers(local_token.as_deref(), authz, &self.tenant_id, &req.headers)
+                .map_err(|e| (500, e.to_string()))?;
 
         let builder = match req.method.as_str() {
             "POST" => self.client.post(&url).headers(headers).body(req.body),
@@ -1445,10 +1459,29 @@ impl DropGatewayClient for GatewayDropClient {
     }
 }
 
-/// Fail loudly on corrupt/unreadable `sender_devices.json` instead of silently dropping senders!
-fn load_sender_keys(paths: &GatewayPaths) -> Result<ConfiguredSenderDirectory> {
-    let dir_path = paths.sender_devices();
-    let entries = read_json_opt::<Vec<SenderDeviceEntry>>(&dir_path)?.unwrap_or_default();
+/// Reloads `sender_devices.json` dynamically on every lookup so `escurel gateway add-sender`
+/// takes effect without restarting `escurel gateway link`.
+struct ReloadingSenderDirectory {
+    path: PathBuf,
+}
+
+impl SenderKeyDirectory for ReloadingSenderDirectory {
+    fn lookup_device(&self, _tenant: &str, device_id: &str) -> Option<SenderDeviceRecord> {
+        let dir = load_sender_keys_from_path(&self.path).ok()?;
+        dir.devices.get(device_id).cloned()
+    }
+}
+
+fn sender_devices_ready(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let dir = load_sender_keys_from_path(path)?;
+    Ok(!dir.devices.is_empty())
+}
+
+fn load_sender_keys_from_path(dir_path: &Path) -> Result<ConfiguredSenderDirectory> {
+    let entries = read_json_opt::<Vec<SenderDeviceEntry>>(dir_path)?.unwrap_or_default();
     let mut devices = BTreeMap::new();
     for entry in entries {
         if entry.device_id.trim().is_empty() || entry.owner_sub.trim().is_empty() {
@@ -1473,14 +1506,33 @@ fn load_sender_keys(paths: &GatewayPaths) -> Result<ConfiguredSenderDirectory> {
     Ok(ConfiguredSenderDirectory { devices })
 }
 
+/// Fail loudly on corrupt/unreadable `sender_devices.json` instead of silently dropping senders!
+fn load_sender_keys(paths: &GatewayPaths) -> Result<ConfiguredSenderDirectory> {
+    load_sender_keys_from_path(&paths.sender_devices())
+}
+
 /// Serialized, paginated offline-drop drain loop so concurrent Ready/Wake triggers never race
 /// and mailboxes with >50 queued drops finish draining cleanly.
+/// Refuses to drain (never sends terminal `KeyMismatch` NACKs!) when `sender_devices.json` is
+/// missing or empty.
 async fn run_drain_serialized(
     drain_lock: &tokio::sync::Mutex<()>,
     drainer: &OfflineDropDrainer,
     cfg_path: &Path,
+    sender_devices_path: &Path,
 ) -> Result<(u64, usize, usize, usize)> {
     let _guard = drain_lock.lock().await;
+    if !sender_devices_ready(sender_devices_path)? {
+        let _ = writeln!(
+            io::stderr(),
+            "{}",
+            serde_json::json!({
+                "event": "offline_drop_drain_skipped",
+                "reason": "no authorized sender devices registered; run `escurel gateway add-sender` to enable draining without NACKing valid drops",
+            })
+        );
+        return Ok((0, 0, 0, 0));
+    }
     let mut last_seq = 0u64;
     let mut total = 0usize;
     let mut acked = 0usize;
@@ -1641,6 +1693,15 @@ async fn cmd_pair(
         .map_err(|e| anyhow::anyhow!("invalid pairing URI: {e}"))?;
     let workspaces = resolve_workspaces(&args.allow_workspaces, cli_workspace, cfg)?;
     create_dir_0700(&paths.root)?;
+    // Fail closed if a stale/corrupt HPKE key already exists BEFORE consuming a one-time pairing token.
+    if paths.hpke_key().exists() {
+        HpkeKeypair::load_0600(&paths.hpke_key()).map_err(|e| {
+            anyhow::anyhow!(
+                "refusing to consume pairing token with corrupt existing HPKE key {}: {e} (run `escurel gateway unpair` first)",
+                paths.hpke_key().display()
+            )
+        })?;
+    }
 
     let proxy = parse_proxy(args.proxy.as_deref())?;
     let http = Arc::new(HyperlessHttpClient::new(
@@ -1872,7 +1933,10 @@ async fn cmd_link(
         &enrollment.outpost_id,
         enrollment.enrollment_gen,
     )?);
-    let sender_keys = Arc::new(load_sender_keys(paths)?);
+    let _sender_check = load_sender_keys(paths)?;
+    let sender_keys = Arc::new(ReloadingSenderDirectory {
+        path: paths.sender_devices(),
+    });
 
     let gw_reqwest =
         build_gateway_reqwest_client(ca_bundle.as_deref(), proxy_raw, Duration::from_secs(60))?;
@@ -1911,8 +1975,14 @@ async fn cmd_link(
     let drain_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     if args.drain_only {
-        let (seq, total, acked, nacked) =
-            run_drain_serialized(&drain_lock, &drainer, &paths.config()).await?;
+        let _drain_guard = LinkInstanceGuard::acquire(paths.link_pid(), paths.link_lock())?;
+        let (seq, total, acked, nacked) = run_drain_serialized(
+            &drain_lock,
+            &drainer,
+            &paths.config(),
+            &paths.sender_devices(),
+        )
+        .await?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -1948,8 +2018,11 @@ async fn cmd_link(
     let dispatcher = Arc::new(EscurelLinkDispatcher::new(
         Arc::new(LocalMcpBackend {
             client: local_client,
-            local_server_url,
-            local_token,
+            cli_server: cli_server.map(str::to_owned),
+            cli_workspace: cli_workspace.map(str::to_owned),
+            cli_config: cli_config.map(Path::to_path_buf),
+            fallback_url: local_server_url,
+            fallback_token: local_token,
             tenant_id: enrollment.tenant_id.clone(),
         }),
         Arc::new(OpenEventHintSource {
@@ -1971,6 +2044,7 @@ async fn cmd_link(
     );
 
     let cfg_path_for_ev = paths.config();
+    let sender_path_ev = paths.sender_devices();
     let drainer_for_ev = drainer.clone();
     let drain_lock_ev = drain_lock.clone();
     let rt_handle = tokio::runtime::Handle::current();
@@ -2005,8 +2079,9 @@ async fn cmd_link(
                 let d = drainer_for_ev.clone();
                 let dl = drain_lock_ev.clone();
                 let cp = cfg_path_for_ev.clone();
+                let sp = sender_path_ev.clone();
                 rt_handle.spawn(async move {
-                    if let Err(e) = run_drain_serialized(&dl, &d, &cp).await {
+                    if let Err(e) = run_drain_serialized(&dl, &d, &cp, &sp).await {
                         let _ = writeln!(
                             io::stderr(),
                             "{}",
@@ -2019,8 +2094,9 @@ async fn cmd_link(
                 let d = drainer_for_ev.clone();
                 let dl = drain_lock_ev.clone();
                 let cp = cfg_path_for_ev.clone();
+                let sp = sender_path_ev.clone();
                 rt_handle.spawn(async move {
-                    if let Err(e) = run_drain_serialized(&dl, &d, &cp).await {
+                    if let Err(e) = run_drain_serialized(&dl, &d, &cp, &sp).await {
                         let _ = writeln!(
                             io::stderr(),
                             "{}",
@@ -2067,12 +2143,15 @@ async fn cmd_link(
     let retry_drainer = drainer.clone();
     let retry_lock = drain_lock.clone();
     let retry_cfg = paths.config();
+    let retry_sender = paths.sender_devices();
     let retry_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(DRAIN_RETRY_INTERVAL_SECS));
         tick.tick().await;
         loop {
             tick.tick().await;
-            if let Err(e) = run_drain_serialized(&retry_lock, &retry_drainer, &retry_cfg).await {
+            if let Err(e) =
+                run_drain_serialized(&retry_lock, &retry_drainer, &retry_cfg, &retry_sender).await
+            {
                 let _ = writeln!(
                     io::stderr(),
                     "{}",
@@ -2374,19 +2453,20 @@ mod tests {
     }
 
     #[test]
-    fn default_workspace_is_single_not_all() {
+    fn default_workspace_honors_config_default_and_is_single() {
         let mut cfg = local::LocalConfig::default();
         cfg.workspaces
-            .insert("personal".to_owned(), Default::default());
+            .insert("alpha".to_owned(), Default::default());
         cfg.workspaces
             .insert("team-ops".to_owned(), Default::default());
+        cfg.server.default_workspace = Some("team-ops".to_owned());
         assert_eq!(
             resolve_workspaces(&[], None, Some(&cfg)).unwrap(),
-            vec!["personal".to_owned()]
+            vec!["team-ops".to_owned()]
         );
         assert_eq!(
-            resolve_workspaces(&["team-ops".to_owned()], None, Some(&cfg)).unwrap(),
-            vec!["team-ops".to_owned()]
+            resolve_workspaces(&["alpha".to_owned()], None, Some(&cfg)).unwrap(),
+            vec!["alpha".to_owned()]
         );
     }
 

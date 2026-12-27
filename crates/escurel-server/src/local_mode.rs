@@ -1393,10 +1393,10 @@ pub(crate) async fn serve_local(
         .layer(axum::middleware::from_fn(
             |req: axum::extract::Request, next: axum::middleware::Next| async move {
                 if crate::auth_gate::has_any_gateway_header(req.headers())
-                    && req
+                    && !req
                         .extensions()
                         .get::<ConnectInfo<SocketAddr>>()
-                        .is_some_and(|ci| !ci.0.ip().is_loopback())
+                        .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback())
                 {
                     return (
                         StatusCode::FORBIDDEN,

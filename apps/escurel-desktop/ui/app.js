@@ -9607,13 +9607,16 @@
     list.replaceChildren();
     if (!state.mobileSkills.length) {
       const empty = el("div", { class: "explore-empty-card" }, [
-        el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Connect to a gateway" }),
+        el("div", { class: "explore-empty-title", text: isTargetReachable(snap) ? "No skills yet" : "Not connected yet" }),
         el("p", {
           class: "explore-empty-desc",
           text: isTargetReachable(snap)
             ? "Skills defined in your knowledge base appear here for quick capture."
-            : "Pair with your desktop or start the local daemon to browse skills.",
+            : "Pair with your desktop or sign in to a Cloud Gateway to browse skills.",
         }),
+        ...(!isTargetReachable(snap)
+          ? [el("button", { type: "button", class: "btn btn-primary mobile-touch-btn", text: "Pair & Settings", onClick: () => openMobilePairSheet() })]
+          : []),
       ]);
       list.appendChild(empty);
       return;

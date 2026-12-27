@@ -57,6 +57,27 @@ pub fn gateway_profile_name(gateway_url: &str, workspace: &str) -> String {
     format!("gw-{}-{workspace}", &hash[..8])
 }
 
+/// Account-scoped profile name avoiding collisions across different users on the same gateway.
+#[must_use]
+pub fn gateway_profile_name_for_account(
+    gateway_url: &str,
+    account_sub: &str,
+    workspace: &str,
+) -> String {
+    let norm = format!(
+        "{}|{}",
+        gateway_url
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase(),
+        account_sub.trim().to_ascii_lowercase()
+    );
+    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    format!("gw-{}-{workspace}", &hash[..10])
+}
+
+static OAUTH_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Generated RFC 7636 PKCE (`S256`) challenge + CSRF state.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkceSession {
@@ -275,7 +296,9 @@ pub async fn await_loopback_oauth_callback(
         }
         let req_text = String::from_utf8_lossy(&buf);
         let request_line = req_text.lines().next().unwrap_or("");
-        let target = request_line.split_whitespace().nth(1).unwrap_or("");
+        let mut rl_parts = request_line.split_whitespace();
+        let method = rl_parts.next().unwrap_or("");
+        let target = rl_parts.next().unwrap_or("");
         let path = target.split('?').next().unwrap_or("");
         if path == "/favicon.ico" {
             let _ = stream
@@ -283,7 +306,7 @@ pub async fn await_loopback_oauth_callback(
                 .await;
             continue;
         }
-        if path != "/callback" {
+        if method != "GET" || path != "/callback" {
             let _ = stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
                 .await;
@@ -292,6 +315,14 @@ pub async fn await_loopback_oauth_callback(
 
         let fake_uri = format!("http://127.0.0.1{target}");
         let code_res = parse_oauth_callback(&fake_uri, expected_state);
+        if let Err(ref e) = code_res
+            && e.contains("state mismatch")
+        {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid state")
+                .await;
+            continue;
+        }
         let (status, html) = match &code_res {
             Ok(_) => (
                 "200 OK",
@@ -637,11 +668,21 @@ pub async fn refresh_oauth_token(
     serde_json::from_value(val).map_err(|e| format!("malformed OAuth refresh JSON: {e}"))
 }
 
-/// Ensure a persisted OAuth session has a fresh access token, refreshing & saving atomically if needed.
+/// Ensure a persisted OAuth session has a fresh access token, serialized across concurrent callers,
+/// atomically updating both `oauth-*.json` and (if provided) `token-*.txt`.
 pub async fn ensure_fresh_access_token(
     client: &reqwest::Client,
     session_path: &Path,
 ) -> Result<String, String> {
+    ensure_fresh_access_token_with_mirror(client, session_path, None).await
+}
+
+pub async fn ensure_fresh_access_token_with_mirror(
+    client: &reqwest::Client,
+    session_path: &Path,
+    token_file_mirror: Option<&Path>,
+) -> Result<String, String> {
+    let _guard = OAUTH_REFRESH_LOCK.lock().await;
     let mut stored = StoredOAuthSession::load(session_path)?;
     let now_s = now_unix_s();
     if stored.needs_refresh(now_s) {
@@ -658,12 +699,30 @@ pub async fn ensure_fresh_access_token(
             .expires_in
             .map(|secs| now_s.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)));
         stored.save_0600(session_path)?;
+        if let Some(mirror) = token_file_mirror {
+            write_atomic_0600(mirror, stored.access_token.as_bytes())?;
+        }
     }
     Ok(stored.access_token)
 }
 
-fn cache_stem(event_id: &str) -> String {
-    hex::encode(Sha256::digest(event_id.as_bytes()))
+fn cache_stem(event_id: &str, enc_kid: &str, enrollment_gen: u64) -> String {
+    let key = format!("{event_id}|{enc_kid}|{enrollment_gen}");
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+fn has_cached_offline_drop(
+    cache_dir: Option<&Path>,
+    target: &OfflineDropTarget,
+    event_id: &str,
+) -> bool {
+    cache_dir.is_some_and(|dir| {
+        dir.join(format!(
+            "{}.envelope.json",
+            cache_stem(event_id, &target.enc_kid, target.enrollment_gen)
+        ))
+        .exists()
+    })
 }
 
 fn load_or_seal_drop(
@@ -672,7 +731,7 @@ fn load_or_seal_drop(
     sender_signing_key: &SigningKey,
     req: &OfflineDropRequest,
 ) -> Result<(DropEnvelope, Vec<DropPart>, i64), String> {
-    let stem = cache_stem(&req.event_id);
+    let stem = cache_stem(&req.event_id, &target.enc_kid, target.enrollment_gen);
     if let Some(dir) = cache_dir {
         let env_path = dir.join(format!("{stem}.envelope.json"));
         if env_path.exists() {
@@ -681,29 +740,26 @@ fn load_or_seal_drop(
             let env: DropEnvelope = serde_json::from_str(&raw)
                 .map_err(|e| format!("parse cached offline-drop envelope: {e}"))?;
             let mut parts = Vec::with_capacity(env.parts.len());
-            let mut all_present = true;
             for meta in &env.parts {
                 let p_path = dir.join(format!("{stem}.part.{}.bin", meta.index));
-                match std::fs::read(&p_path) {
-                    Ok(bytes) => parts.push(DropPart {
-                        index: meta.index,
-                        sha256: meta.sha256.clone(),
-                        bytes,
-                    }),
-                    Err(_) => {
-                        all_present = false;
-                        break;
-                    }
-                }
+                let bytes = std::fs::read(&p_path).map_err(|e| {
+                    format!(
+                        "corrupt offline-drop cache: missing part {} ({e}); refusing to re-seal",
+                        meta.index
+                    )
+                })?;
+                parts.push(DropPart {
+                    index: meta.index,
+                    sha256: meta.sha256.clone(),
+                    bytes,
+                });
             }
-            if all_present {
-                let ttl_s = if req.ttl_sec > 0 {
-                    req.ttl_sec
-                } else {
-                    DEFAULT_DROP_TTL_SEC
-                };
-                return Ok((env, parts, ttl_s));
-            }
+            let ttl_s = if req.ttl_sec > 0 {
+                req.ttl_sec
+            } else {
+                DEFAULT_DROP_TTL_SEC
+            };
+            return Ok((env, parts, ttl_s));
         }
     }
 
@@ -924,8 +980,13 @@ pub async fn seal_and_upload_offline_drop_cached(
     })
 }
 
-/// Attempt online capture via `POST /w/{ws}/ingest/begin` (or MCP endpoint); when the gateway
-/// returns `503 NODE_OFFLINE`, automatically seal with RFC 9180 HPKE and upload to the mailbox!
+/// Attempt online capture targeting the explicit node (`/n/{node}/w/{ws}/...`);
+/// - If a cached offline envelope already exists for `(event_id, enc_kid, enrollment_gen)`,
+///   resumes it immediately before trying online again.
+/// - Sends UTF-8 text via `/n/{node}/w/{ws}/mcp` (omitting `label_skill` when `None`) and
+///   binary payloads via chunked `/n/{node}/w/{ws}/ingest/{begin,part,commit}`.
+/// - On `503 NODE_OFFLINE`, automatically seals with RFC 9180 HPKE and uploads to the mailbox!
+/// - Never treats JSON-RPC `error` or `result.isError == true` as `Online` success.
 pub async fn send_capture_with_offline_fallback(
     client: &reqwest::Client,
     access_token: &str,
@@ -934,22 +995,175 @@ pub async fn send_capture_with_offline_fallback(
     req: &OfflineDropRequest,
     cache_dir: Option<&Path>,
 ) -> Result<GatewayCaptureOutcome, String> {
+    if has_cached_offline_drop(cache_dir, target, &req.event_id) {
+        let drop_res = seal_and_upload_offline_drop_cached(
+            client,
+            access_token,
+            target,
+            sender_signing_key,
+            req,
+            cache_dir,
+        )
+        .await?;
+        return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+    }
+
     let clean_gw = validate_gateway_url(&target.gateway_url)?;
     validate_workspace_segment(&target.workspace)?;
-    let url = format!("{clean_gw}/w/{}/mcp", pct_encode(&target.workspace));
     let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
         .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
+
+    let is_text = req.mime.starts_with("text/") && std::str::from_utf8(&req.bytes).is_ok();
+    if !is_text {
+        let begin_url = format!(
+            "{clean_gw}/n/{}/w/{}/ingest/begin",
+            pct_encode(&target.node_id),
+            pct_encode(&target.workspace),
+        );
+        let sha_hex = hex::encode(Sha256::digest(&req.bytes));
+        let mut begin_body = json!({
+            "event_id": req.event_id,
+            "filename": req.filename,
+            "mime": req.mime,
+            "total_bytes": req.bytes.len(),
+            "total_parts": 1,
+            "content_sha256": sha_hex,
+        });
+        if let Some(ref sk) = req.label_skill {
+            begin_body["label_skill"] = Value::String(sk.clone());
+        }
+        let resp = client
+            .post(&begin_url)
+            .header(AUTHORIZATION, bearer.clone())
+            .json(&begin_body)
+            .send()
+            .await
+            .map_err(|e| format!("gateway ingest begin failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        if is_node_offline_error(
+            Some(status),
+            parsed.get("error").and_then(Value::as_str),
+            &text,
+        ) {
+            let drop_res = seal_and_upload_offline_drop_cached(
+                client,
+                access_token,
+                target,
+                sender_signing_key,
+                req,
+                cache_dir,
+            )
+            .await?;
+            return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "gateway ingest begin rejected (HTTP {status}): {text}"
+            ));
+        }
+        let upload_id = parsed
+            .get("upload_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "gateway ingest begin missing upload_id".to_owned())?;
+        let part_url = format!(
+            "{clean_gw}/n/{}/w/{}/ingest/{}/part/0",
+            pct_encode(&target.node_id),
+            pct_encode(&target.workspace),
+            pct_encode(upload_id),
+        );
+        let p_resp = client
+            .put(&part_url)
+            .header(AUTHORIZATION, bearer.clone())
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .header("x-content-sha256", &sha_hex)
+            .body(req.bytes.clone())
+            .send()
+            .await
+            .map_err(|e| format!("gateway ingest part failed: {e}"))?;
+        if !p_resp.status().is_success() {
+            let st = p_resp.status().as_u16();
+            let pt = p_resp.text().await.unwrap_or_default();
+            if is_node_offline_error(Some(st), None, &pt) {
+                let drop_res = seal_and_upload_offline_drop_cached(
+                    client,
+                    access_token,
+                    target,
+                    sender_signing_key,
+                    req,
+                    cache_dir,
+                )
+                .await?;
+                return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+            }
+            return Err(format!("gateway ingest part rejected (HTTP {st}): {pt}"));
+        }
+        let commit_url = format!(
+            "{clean_gw}/n/{}/w/{}/ingest/{}/commit",
+            pct_encode(&target.node_id),
+            pct_encode(&target.workspace),
+            pct_encode(upload_id),
+        );
+        let c_resp = client
+            .post(&commit_url)
+            .header(AUTHORIZATION, bearer)
+            .json(&json!({
+                "workspace": target.workspace,
+                "event_id": req.event_id,
+                "upload_id": upload_id,
+                "total_parts": 1,
+                "content_sha256": sha_hex,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("gateway ingest commit failed: {e}"))?;
+        let cs = c_resp.status().as_u16();
+        let ct = c_resp.text().await.unwrap_or_default();
+        if is_node_offline_error(Some(cs), None, &ct) {
+            let drop_res = seal_and_upload_offline_drop_cached(
+                client,
+                access_token,
+                target,
+                sender_signing_key,
+                req,
+                cache_dir,
+            )
+            .await?;
+            return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+        }
+        if !(200..300).contains(&cs) {
+            return Err(format!("gateway ingest commit rejected (HTTP {cs}): {ct}"));
+        }
+        let c_val: Value = serde_json::from_str(&ct).unwrap_or_else(|_| json!({ "raw": ct }));
+        return Ok(GatewayCaptureOutcome::Online {
+            status: cs,
+            body: c_val,
+        });
+    }
+
+    let url = format!(
+        "{clean_gw}/n/{}/w/{}/mcp",
+        pct_encode(&target.node_id),
+        pct_encode(&target.workspace),
+    );
+    let mut args = json!({
+        "event_id": req.event_id,
+        "body": String::from_utf8_lossy(&req.bytes),
+    });
+    if let Some(ref sk) = req.label_skill {
+        args["label_skill"] = Value::String(sk.clone());
+    }
     let rpc = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
             "name": "capture_event",
-            "arguments": {
-                "event_id": req.event_id,
-                "body": String::from_utf8_lossy(&req.bytes),
-                "label_skill": req.label_skill,
-            }
+            "arguments": args,
         }
     });
     let resp = client
@@ -978,6 +1192,12 @@ pub async fn send_capture_with_offline_fallback(
     }
     if !(200..300).contains(&status) {
         return Err(format!("gateway capture rejected (HTTP {status}): {text}"));
+    }
+    if let Some(err_obj) = parsed.get("error").filter(|v| v.is_object()) {
+        return Err(format!("gateway MCP error: {err_obj}"));
+    }
+    if parsed.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+        return Err(format!("gateway MCP tool failed: {}", parsed["result"]));
     }
     Ok(GatewayCaptureOutcome::Online {
         status,

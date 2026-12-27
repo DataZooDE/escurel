@@ -72,13 +72,19 @@ struct PendingPair {
 #[derive(Default)]
 struct PendingPairState(std::sync::Mutex<Option<PendingPair>>);
 
+#[cfg(not(mobile))]
 struct PendingGatewaySas {
     pairing_id: String,
     confirm_flag: PathBuf,
 }
 
+#[cfg(not(mobile))]
 #[derive(Default)]
 struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
+
+#[cfg(not(mobile))]
+#[derive(Default)]
+struct GatewayLinkChildState(std::sync::Mutex<Option<std::process::Child>>);
 
 #[cfg(not(mobile))]
 fn gateway_cli_bin() -> Result<PathBuf, String> {
@@ -231,7 +237,10 @@ async fn gateway_pair_confirm_cmd(app: AppHandle) -> Result<Value, String> {
 
 #[cfg(not(mobile))]
 #[tauri::command]
-async fn gateway_link_start_cmd(ca_bundle: Option<String>) -> Result<Value, String> {
+async fn gateway_link_start_cmd(
+    app: AppHandle,
+    ca_bundle: Option<String>,
+) -> Result<Value, String> {
     let bin = gateway_cli_bin()?;
     let mut args = vec!["gateway".to_owned(), "link".to_owned()];
     if let Some(ca) = ca_bundle
@@ -241,19 +250,33 @@ async fn gateway_link_start_cmd(ca_bundle: Option<String>) -> Result<Value, Stri
         args.push("--ca-bundle".to_owned());
         args.push(ca);
     }
-    std::process::Command::new(&bin)
+    let child = std::process::Command::new(&bin)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to start escurel gateway link: {e}"))?;
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock() {
+        if let Some(mut prev) = guard.take() {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
+        *guard = Some(child);
+    }
     Ok(serde_json::json!({ "started": true }))
 }
 
 #[cfg(not(mobile))]
 #[tauri::command]
 async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
+    if let Ok(mut guard) = app.state::<GatewayLinkChildState>().0.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(serde_json::json!({ "stopped": true }));
+    }
     let cached_dir = app
         .state::<LocalDataDirCache>()
         .0
@@ -304,8 +327,14 @@ async fn gateway_offline_drop_send_cmd(
     let data_dir = resolve_data_dir_from_cache(cached_dir)?;
     let client = gateway_client::build_gateway_http_client(Some(&data_dir), None)?;
     let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
-    let access_token = gateway_client::ensure_fresh_access_token(&client, &oauth_path).await?;
-    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device_key.b64"));
+    let tok_path = data_dir.join(format!("token-{profile_name}.txt"));
+    let access_token = gateway_client::ensure_fresh_access_token_with_mirror(
+        &client,
+        &oauth_path,
+        Some(&tok_path),
+    )
+    .await?;
+    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device.key"));
     let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
     let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
         .ok_or_else(|| "device signing key missing after load_or_create".to_owned())?;
@@ -4020,13 +4049,14 @@ pub fn run() {
         .manage(LocalDataDirCache::default())
         .manage(ActiveTargetState::default())
         .manage(PendingPairState::default())
-        .manage(PendingGatewaySasState::default())
         .manage(LivePollState::default())
         .manage(WsPushManager::default())
         .plugin(tauri_plugin_opener::init());
 
     #[cfg(not(mobile))]
     let builder = builder
+        .manage(PendingGatewaySasState::default())
+        .manage(GatewayLinkChildState::default())
         .manage(UserPickedPaths::default())
         .manage(PendingSendToPaths::default())
         .manage(SyncLoginManager::default())

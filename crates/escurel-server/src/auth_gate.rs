@@ -108,6 +108,9 @@ pub(crate) enum Principal {
     },
     /// Caller authenticated via OIDC / local JWT verifier.
     GatewayUser(Box<AuthContext>),
+    /// Caller authenticated via the local loopback token + verified gateway relay assertion headers.
+    /// Always non-admin, subject to SoD, and forced to `EventAclMode::Enforce`.
+    GatewayRelayUser(Box<AuthContext>),
     /// Explicitly unauthenticated caller (never admin, never operator).
     #[allow(dead_code)]
     Anonymous,
@@ -120,7 +123,7 @@ impl Principal {
         match self {
             Self::LocalOwner { .. } => true,
             Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Admin),
-            Self::CompanionDevice { .. } | Self::Anonymous => false,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => false,
         }
     }
 
@@ -130,7 +133,7 @@ impl Principal {
         match self {
             Self::LocalOwner { .. } => true,
             Self::GatewayUser(ctx) => ctx.operator,
-            Self::CompanionDevice { .. } | Self::Anonymous => false,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => false,
         }
     }
 
@@ -139,7 +142,7 @@ impl Principal {
     pub(crate) fn is_suspended_blocked(&self) -> bool {
         match self {
             Self::GatewayUser(ctx) => matches!(ctx.role, escurel_auth::Role::Agent),
-            Self::CompanionDevice { .. } | Self::Anonymous => true,
+            Self::GatewayRelayUser(_) | Self::CompanionDevice { .. } | Self::Anonymous => true,
             Self::LocalOwner { .. } => false,
         }
     }
@@ -148,7 +151,7 @@ impl Principal {
     #[must_use]
     pub(crate) fn auth_context(&self) -> Option<&AuthContext> {
         match self {
-            Self::GatewayUser(ctx) => Some(ctx),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => Some(ctx),
             Self::LocalOwner { .. } | Self::CompanionDevice { .. } | Self::Anonymous => None,
         }
     }
@@ -159,7 +162,7 @@ impl Principal {
     pub(crate) fn role(&self) -> Option<escurel_auth::Role> {
         match self {
             Self::LocalOwner { .. } => Some(escurel_auth::Role::Admin),
-            Self::GatewayUser(ctx) => Some(ctx.role),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => Some(ctx.role),
             Self::CompanionDevice { .. } | Self::Anonymous => Some(escurel_auth::Role::Agent),
         }
     }
@@ -177,7 +180,7 @@ impl Principal {
             }
             | Self::Anonymous => "anonymous".to_owned(),
             Self::CompanionDevice { device_id, .. } => format!("companion:{device_id}"),
-            Self::GatewayUser(ctx) => ctx.subject.clone(),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => ctx.subject.clone(),
         }
     }
 
@@ -186,7 +189,7 @@ impl Principal {
     pub(crate) fn tenant_id(&self) -> &str {
         match self {
             Self::CompanionDevice { workspace, .. } => workspace.as_str(),
-            Self::GatewayUser(ctx) => ctx.tenant_id.as_str(),
+            Self::GatewayUser(ctx) | Self::GatewayRelayUser(ctx) => ctx.tenant_id.as_str(),
             Self::LocalOwner { .. } | Self::Anonymous => "default",
         }
     }
@@ -230,13 +233,14 @@ impl Principal {
     }
 
     /// Effective event ACL mode for this principal: always `Enforce` for
-    /// companion devices and remote gateway users regardless of the global rollout setting.
+    /// companion devices and relayed gateway users regardless of the global rollout setting.
+    /// Hosted OIDC `GatewayUser` keeps the configured `ESCUREL_EVENT_ACL` mode.
     #[must_use]
     pub(crate) fn effective_event_acl(
         &self,
         configured: crate::server::EventAclMode,
     ) -> crate::server::EventAclMode {
-        if self.is_companion() || matches!(self, Self::GatewayUser(_)) {
+        if self.is_companion() || matches!(self, Self::GatewayRelayUser(_)) {
             crate::server::EventAclMode::Enforce
         } else {
             configured
@@ -357,7 +361,7 @@ fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::respo
         }
     }
 
-    Ok(Principal::GatewayUser(Box::new(AuthContext {
+    Ok(Principal::GatewayRelayUser(Box::new(AuthContext {
         subject: subject.to_owned(),
         tenant_id: tenant_id.to_owned(),
         role: escurel_auth::Role::Agent,
@@ -384,7 +388,8 @@ pub(crate) async fn authenticate_with_peer(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
 ) -> Result<Principal, axum::response::Response> {
-    if has_any_gateway_header(headers) && peer_ip.is_some_and(|ip| !ip.is_loopback()) {
+    if has_any_gateway_header(headers) && peer_ip.is_some_and(|ip| !ip.to_canonical().is_loopback())
+    {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -916,10 +921,20 @@ mod tests {
             );
         }
 
-        // GatewayUser ALWAYS enforces event ACLs even when configured mode is Off.
+        // GatewayRelayUser ALWAYS enforces event ACLs even when configured mode is Off.
         assert_eq!(
             p.effective_event_acl(crate::server::EventAclMode::Off),
             crate::server::EventAclMode::Enforce
+        );
+        // Hosted OIDC GatewayUser preserves configured Off/Log mode!
+        let hosted = super::Principal::GatewayUser(Box::new(ctx.clone()));
+        assert_eq!(
+            hosted.effective_event_acl(crate::server::EventAclMode::Off),
+            crate::server::EventAclMode::Off
+        );
+        assert_eq!(
+            hosted.effective_event_acl(crate::server::EventAclMode::Log),
+            crate::server::EventAclMode::Log
         );
 
         // Reject non-loopback peer IP carrying gateway assertion headers.

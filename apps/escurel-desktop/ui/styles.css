@@ -3001,9 +3001,16 @@ code {
   color: var(--ink);
 }
 
+.modal-sheet {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+}
+
 .modal-body {
   padding: 16px 18px;
-  max-height: 75vh;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
