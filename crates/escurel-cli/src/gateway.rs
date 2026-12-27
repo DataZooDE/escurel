@@ -2174,6 +2174,7 @@ async fn cmd_link(
         link_url: enrollment.link_url.clone(),
         allow_insecure_transport: effective_insecure,
         outpost_version: env!("CARGO_PKG_VERSION").to_owned(),
+        allowed_res: workspaces.clone(),
         allowed_channels: ALLOWED_LINK_CHANNELS
             .iter()
             .map(|s| (*s).to_owned())

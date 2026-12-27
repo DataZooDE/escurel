@@ -142,6 +142,10 @@ pub struct RelayLinkConfig {
     pub max_active_streams: usize,
     pub max_total_buffered_bytes: usize,
     pub expected_res: String,
+    /// Optional explicit allowlist of workspace/resource IDs for multi-workspace nodes.
+    /// When non-empty, each incoming assertion's `res` claim MUST match one entry here and is
+    /// then cryptographically verified via `AssertionVerifyContext::expected_res`.
+    pub allowed_res: Vec<String>,
     /// Optional allowed assertion channels; empty defaults to `["mcp", "quack"]`.
     pub allowed_channels: Vec<String>,
     pub approval_context_provider: Option<ApprovalContextProvider>,
@@ -191,6 +195,7 @@ impl Default for RelayLinkConfig {
             max_active_streams: DEFAULT_MAX_ACTIVE_STREAMS,
             max_total_buffered_bytes: DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
             expected_res: String::new(),
+            allowed_res: Vec::new(),
             allowed_channels: Vec::new(),
             approval_context_provider: None,
             confirm_context_provider: None,
@@ -1520,6 +1525,7 @@ impl RelayLinkClient {
         let policy = self.trust_policy.clone();
         let dispatcher = self.dispatcher.clone();
         let expected_res = self.cfg.expected_res.clone();
+        let allowed_res = self.cfg.allowed_res.clone();
         let on_event = self.cfg.on_event.clone();
 
         tokio::spawn(async move {
@@ -1567,6 +1573,20 @@ impl RelayLinkClient {
                 }
             };
 
+            let resolved_res = if !allowed_res.is_empty() {
+                match extract_assertion_res_hint(&req_frame.assertion)
+                    .filter(|cand| allowed_res.iter().any(|a| ct_equals_str(a, cand)))
+                {
+                    Some(matched) => matched,
+                    None => {
+                        let _ = sender.send_error(sid, 403, "EPL-AUTH-WRONG-AUDIENCE").await;
+                        return;
+                    }
+                }
+            } else {
+                expected_res
+            };
+
             // Layer 2 Invariant #1: Cryptographic assertion verification
             let vctx = AssertionVerifyContext {
                 expected_outpost_id: enrollment.outpost_id.clone(),
@@ -1574,7 +1594,7 @@ impl RelayLinkClient {
                 expected_request_id: req_frame.id.clone(),
                 expected_channel: req_frame.channel.clone(),
                 expected_args_sha256: args_sha,
-                expected_res,
+                expected_res: resolved_res,
             };
             let claims = match verifier.verify(&req_frame.assertion, &vctx) {
                 Ok(c) => c,
@@ -1794,6 +1814,22 @@ async fn handle_confirm_task(
 }
 
 /// Strict MCP metadata parser matching C++ `parse_strict_mcp_meta()` (`relay_link_client.cpp:82-135`).
+fn extract_assertion_res_hint(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _hdr = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let raw = datazoo_link_core::b64url_decode(payload_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    val.get("res")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_strict_mcp_meta(req_frame: &Frame, body: &[u8]) -> std::result::Result<McpCallMeta, ()> {
     if body.is_empty() {
         if req_frame.method == "GET" {
