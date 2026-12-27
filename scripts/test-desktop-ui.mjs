@@ -1223,10 +1223,12 @@ async function runTests() {
     for (const v of viewSpecs) {
       await mById.get(`nav-${v.id}`).click();
       await flushMicrotasks();
-      assert.doesNotMatch(
+      assert.equal(
         mById.get(v.titleId).textContent,
-        /daemon|start escurel/i,
-        `mobile ${v.id} title must not leak desktop daemon wording`
+        v.id === "explore"
+          ? "Connect to browse your knowledge base"
+          : "Connect to get started",
+        `mobile ${v.id} title must match exact pairing heading`
       );
       assert.doesNotMatch(
         mById.get(v.descId).textContent,
@@ -1243,8 +1245,9 @@ async function runTests() {
         "Pair & Settings",
         `mobile ${v.id} button must read 'Pair & Settings'`
       );
-      // Close modal if already open, then verify clicking the CTA opens modal-mobile-pair without run_up_cmd.
-      mById.get("modal-mobile-pair").classList.add("hidden");
+      // Close modal via actual close button so state.mobilePairSheetOpen resets cleanly.
+      await mById.get("mobile-pair-sheet-close-btn").click();
+      await flushMicrotasks();
       await mById.get(v.btnId).click();
       await flushMicrotasks();
       assert.equal(
@@ -1267,6 +1270,13 @@ async function runTests() {
     for (const v of viewSpecs) {
       await dById.get(`nav-${v.id}`).click();
       await flushMicrotasks();
+      assert.equal(
+        dById.get(v.titleId).textContent,
+        v.id === "explore"
+          ? "Start Escurel to browse your knowledge base"
+          : "Start Escurel or connect a gateway",
+        `desktop ${v.id} title must preserve exact daemon heading`
+      );
       assert.match(
         dById.get(v.descId).textContent,
         /daemon/i,
@@ -1278,10 +1288,6 @@ async function runTests() {
         `desktop ${v.id} button must read 'Start Daemon'`
       );
     }
-    assert.match(
-      dById.get("explore-stopped-title").textContent,
-      /Start Escurel to browse your knowledge base/
-    );
     assert.match(
       dById.get("explore-stopped-desc").textContent,
       /The local background daemon is stopped\. Start it to browse skills, pages, links, and pending drafts for/
