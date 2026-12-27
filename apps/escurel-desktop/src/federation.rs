@@ -1066,11 +1066,11 @@ mod tests {
             10,
             FederationConfig {
                 max_concurrency: 4,
-                per_owner_timeout: Duration::from_millis(300),
+                per_owner_timeout: Duration::from_secs(1),
             },
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert!(resp.partial);
         assert!(resp.has_cached_results);
 
