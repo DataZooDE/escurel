@@ -7935,11 +7935,21 @@
     });
     tauriListen?.("escurel://gateway-oauth-done", (event) => {
       if (event?.payload?.ok) {
+        const profile = event.payload.profile;
         const statusEl = $("gw-status-text");
-        if (statusEl) statusEl.textContent = `Signed in (${event.payload.profile})`;
+        if (statusEl) statusEl.textContent = `Signed in (${profile})`;
+        if (state.platformMobile) {
+          closeMobilePairSheet();
+        }
         void refresh();
       } else {
-        setGwError(event?.payload?.error || "OAuth sign-in failed");
+        const msg = String(event?.payload?.error || "OAuth sign-in failed");
+        if (state.platformMobile && state.mobilePairSheetOpen) {
+          state.mobilePairSheetError = msg;
+          renderMobilePairSheet(state.snapshot);
+        } else {
+          setGwError(msg);
+        }
       }
     });
     void refreshCloudGatewayStatus();
@@ -8291,6 +8301,10 @@
     });
 
     $("explore-start-daemon-btn").addEventListener("click", async () => {
+      if (state.platformMobile) {
+        openMobilePairSheet();
+        return;
+      }
       const res = await runAction("Start daemon", () => tauriInvoke("run_up_cmd"));
       if (res) setToast("success", "Daemon started.");
     });

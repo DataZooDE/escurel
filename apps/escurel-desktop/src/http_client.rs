@@ -482,10 +482,28 @@ impl EscurelHttpClient {
     }
 
     pub fn with_config(config: EscurelHttpClientConfig) -> Result<Self, HttpMcpError> {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(Policy::none())
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
+            .timeout(config.request_timeout);
+        if let Some(ca_path) = crate::gateway_client::resolve_debug_ca_bundle_path(None) {
+            let pem = std::fs::read(&ca_path).map_err(|e| {
+                HttpMcpError::msg(
+                    format!("failed to read CA bundle {}: {e}", ca_path.display()),
+                    None,
+                )
+            })?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+                HttpMcpError::msg(
+                    format!("failed to parse CA bundle {}: {e}", ca_path.display()),
+                    None,
+                )
+            })?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
             .build()
             .map_err(|e| HttpMcpError::msg(format!("failed to build HTTP client: {e}"), None))?;
         Ok(Self { client, config })

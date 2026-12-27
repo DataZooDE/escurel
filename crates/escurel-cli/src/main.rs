@@ -516,4 +516,10 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn clap_command_tree_has_no_conflicts() {
+        use clap::CommandFactory as _;
+        super::Cli::command().debug_assert();
+    }
 }

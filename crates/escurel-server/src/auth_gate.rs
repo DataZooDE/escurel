@@ -230,13 +230,13 @@ impl Principal {
     }
 
     /// Effective event ACL mode for this principal: always `Enforce` for
-    /// companion devices regardless of the global rollout setting.
+    /// companion devices and remote gateway users regardless of the global rollout setting.
     #[must_use]
     pub(crate) fn effective_event_acl(
         &self,
         configured: crate::server::EventAclMode,
     ) -> crate::server::EventAclMode {
-        if self.is_companion() {
+        if self.is_companion() || matches!(self, Self::GatewayUser(_)) {
             crate::server::EventAclMode::Enforce
         } else {
             configured
@@ -274,7 +274,16 @@ const MAX_GATEWAY_TENANT_BYTES: usize = 128;
 const MAX_GATEWAY_GROUPS_BYTES: usize = 1024;
 const MAX_GATEWAY_JTI_BYTES: usize = 128;
 
-fn has_any_gateway_header(headers: &HeaderMap) -> bool {
+fn is_reserved_identity(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    matches!(lower.as_str(), "owner" | "anonymous" | "admin" | "public")
+        || lower.starts_with("escurel:")
+        || lower.starts_with("companion:")
+        || lower.starts_with("agent:")
+        || lower.starts_with("group:")
+}
+
+pub(crate) fn has_any_gateway_header(headers: &HeaderMap) -> bool {
     headers
         .keys()
         .any(|k| k.as_str().starts_with("x-escurel-gateway-"))
@@ -302,7 +311,7 @@ fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::respo
     if subject.is_empty()
         || subject.len() > MAX_GATEWAY_SUBJECT_BYTES
         || subject.chars().any(|c| c.is_whitespace() || c.is_control())
-        || matches!(subject, "owner" | "anonymous" | "admin" | "public")
+        || is_reserved_identity(subject)
     {
         return Err(auth_failure("invalid x-escurel-gateway-subject header"));
     }
@@ -340,11 +349,8 @@ fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::respo
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            // Never permit privilege markers or reserved names via gateway assertion headers.
-            if g.starts_with("escurel:")
-                || matches!(g, "admin" | "owner" | "public" | "anonymous")
-                || g.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
+            // Never permit privilege markers or reserved names (case-insensitive).
+            if is_reserved_identity(g) || g.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 continue;
             }
             groups.push(g.to_owned());
@@ -368,6 +374,27 @@ fn parse_gateway_assertion(headers: &HeaderMap) -> Result<Principal, axum::respo
         same_person: None,
         verified_identities: None,
     })))
+}
+
+/// Peer-aware variant of [`authenticate`]: rejects any `x-escurel-gateway-*`
+/// assertion header arriving from a non-loopback socket peer (`403 Forbidden`).
+#[cfg(test)]
+pub(crate) async fn authenticate_with_peer(
+    state: &crate::server::AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Result<Principal, axum::response::Response> {
+    if has_any_gateway_header(headers) && peer_ip.is_some_and(|ip| !ip.is_loopback()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "gateway assertion headers are only accepted from loopback peers",
+            })),
+        )
+            .into_response());
+    }
+    authenticate(state, headers).await
 }
 
 /// Run the auth gate and return an explicit non-optional [`Principal`].
@@ -414,6 +441,16 @@ pub(crate) async fn authenticate(
             if let Some(companion_tokens) = state.companion_tokens.as_ref() {
                 match companion_tokens.verify_status(&token) {
                     escurel_local::TokenCheck::Valid(record) => {
+                        if has_any_gateway_header(headers) {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "forbidden",
+                                    "message": "companion tokens may not send gateway assertion headers",
+                                })),
+                            )
+                                .into_response());
+                        }
                         let Some(served) = state.served_tenant.as_deref() else {
                             return Err((
                                 StatusCode::FORBIDDEN,
@@ -832,8 +869,8 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Companion token CANNOT spoof gateway subject headers.
-        let (crec, cplain) = cstore.issue("phone", "team-ops").unwrap();
+        // Companion token CANNOT spoof gateway subject headers (rejected with 403).
+        let (_crec, cplain) = cstore.issue("phone", "team-ops").unwrap();
         let mut ch = HeaderMap::new();
         ch.insert(
             "authorization",
@@ -847,7 +884,58 @@ mod tests {
             super::GATEWAY_TENANT_HEADER,
             HeaderValue::from_static("t_acme"),
         );
-        let cp = super::authenticate(&state, &ch).await.unwrap();
-        assert_eq!(cp.subject(), format!("companion:{}", crec.id));
+        let err = super::authenticate(&state, &ch).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Case-insensitive reserved identities and prefixes fail closed (401).
+        for bad_sub in [
+            "OWNER",
+            "Admin",
+            "companion:dev1",
+            "agent:bot",
+            "group:ops",
+            "escurel:runner",
+        ] {
+            let mut bh = HeaderMap::new();
+            bh.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {local_plain}")).unwrap(),
+            );
+            bh.insert(
+                super::GATEWAY_SUBJECT_HEADER,
+                HeaderValue::from_str(bad_sub).unwrap(),
+            );
+            bh.insert(
+                super::GATEWAY_TENANT_HEADER,
+                HeaderValue::from_static("t_acme"),
+            );
+            assert_eq!(
+                super::authenticate(&state, &bh).await.unwrap_err().status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for reserved subject {bad_sub}"
+            );
+        }
+
+        // GatewayUser ALWAYS enforces event ACLs even when configured mode is Off.
+        assert_eq!(
+            p.effective_event_acl(crate::server::EventAclMode::Off),
+            crate::server::EventAclMode::Enforce
+        );
+
+        // Reject non-loopback peer IP carrying gateway assertion headers.
+        let remote_ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        assert_eq!(
+            super::authenticate_with_peer(&state, &h, Some(remote_ip))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let loop_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(
+            super::authenticate_with_peer(&state, &h, Some(loop_ip))
+                .await
+                .is_ok()
+        );
     }
 }

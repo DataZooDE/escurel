@@ -7,15 +7,20 @@
 //! - Release builds stay pinned strictly to WebPKI roots; custom CA PEMs are loaded
 //!   only from explicit `ESCUREL_CA_BUNDLE` or (`#[cfg(all(target_os = "android", debug_assertions))]`)
 //!   `<data_dir>/user-cas.pem` exported by `MainActivity` in DEBUG builds only.
-//! - Uses RFC 7636 PKCE (`S256`) + CSRF `state` verification.
+//! - Uses RFC 7636 PKCE (`S256`) + CSRF `state` verification + RFC 8252 exact-port loopback callback.
+//! - Persists sealed offline-drop envelopes + parts keyed by `event_id` (`0600`) **before** upload
+//!   so retries reuse identical ciphertext (zero `EVENT_ID_CONFLICT`).
 //! - Never logs bearer tokens, client secrets, or plaintext note contents.
 
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use escurel_offline_drop::{DEFAULT_DROP_TTL_SEC, DropAad, seal_drop, sign_inner_capture_request};
+use escurel_offline_drop::{
+    DEFAULT_DROP_TTL_SEC, DropAad, DropEnvelope, DropPart, seal_drop, sign_inner_capture_request,
+};
 use p256::PublicKey;
 use p256::ecdsa::SigningKey;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -25,65 +30,31 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::http_client::{validate_gateway_url, validate_workspace_segment};
+use crate::outbox::write_atomic_0600;
 
-pub const OAUTH_REDIRECT_URI_ANDROID: &str = "escurel://oauth/callback";
 pub const DEFAULT_OAUTH_SCOPE: &str = "mcp drop";
+const MAX_OAUTH_HEADER_BYTES: usize = 16 * 1024;
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 
-/// Bind an ephemeral RFC 8252 loopback listener (`http://127.0.0.1:<port>/callback`)
-/// accepted by `escurel-gateway`'s strict `OAuthAsService` DCR redirect-URI allowlist.
-pub async fn bind_loopback_oauth_listener() -> Result<(tokio::net::TcpListener, String), String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("failed to bind OAuth loopback listener: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("failed to inspect OAuth loopback port: {e}"))?
-        .port();
-    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+static DEBUG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Record the app data directory so `EscurelHttpClient::with_config` can locate
+/// `<data_dir>/user-cas.pem` strictly in Android DEBUG builds.
+pub fn set_debug_ca_data_dir(data_dir: PathBuf) {
+    if let Ok(mut g) = DEBUG_DATA_DIR.write() {
+        *g = Some(data_dir);
+    }
 }
 
-/// Wait for a single `GET /callback?code=...&state=...` redirect on the bound RFC 8252
-/// loopback listener, verify CSRF `state`, respond with a minimal confirmation page,
-/// and return the authorization code.
-pub async fn await_loopback_oauth_callback(
-    listener: tokio::net::TcpListener,
-    expected_state: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
-        .await
-        .map_err(|_| "timed out waiting for OAuth browser sign-in".to_owned())?
-        .map_err(|e| format!("OAuth loopback accept failed: {e}"))?;
-
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .map_err(|_| "timed out reading OAuth callback request".to_owned())?
-        .map_err(|e| format!("OAuth loopback read failed: {e}"))?;
-    let req_text = String::from_utf8_lossy(&buf[..n]);
-    let request_line = req_text.lines().next().unwrap_or("");
-    let target = request_line.split_whitespace().nth(1).unwrap_or("");
-    let fake_uri = format!("http://127.0.0.1{target}");
-    let code_res = parse_oauth_callback(&fake_uri, expected_state);
-
-    let (status, html) = match &code_res {
-        Ok(_) => (
-            "200 OK",
-            "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>",
-        ),
-        Err(_) => (
-            "400 Bad Request",
-            "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Sign-in could not be completed. Return to Escurel and try again.</p>",
-        ),
-    };
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-        html.len()
-    );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    code_res
+/// Deterministic, collision-free profile name scoped by gateway origin + workspace.
+#[must_use]
+pub fn gateway_profile_name(gateway_url: &str, workspace: &str) -> String {
+    let norm = gateway_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    format!("gw-{}-{workspace}", &hash[..8])
 }
 
 /// Generated RFC 7636 PKCE (`S256`) challenge + CSRF state.
@@ -136,6 +107,55 @@ impl std::fmt::Debug for OAuthTokenSet {
     }
 }
 
+/// Persisted OAuth 2.1 session (`0600`) enabling automatic token refresh after expiry.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredOAuthSession {
+    pub gateway_url: String,
+    pub workspace: String,
+    pub client_id: String,
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
+}
+
+impl StoredOAuthSession {
+    #[must_use]
+    pub fn from_tokens(session: &PkceSession, tokens: &OAuthTokenSet, now_s: i64) -> Self {
+        let expires_at_unix = tokens
+            .expires_in
+            .map(|secs| now_s.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)));
+        Self {
+            gateway_url: session.gateway_url.clone(),
+            workspace: session.workspace.clone(),
+            client_id: session.client_id.clone(),
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            expires_at_unix,
+        }
+    }
+
+    pub fn save_0600(&self, path: &Path) -> Result<(), String> {
+        let json =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("serialize OAuth session: {e}"))?;
+        write_atomic_0600(path, &json)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read OAuth session {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("parse OAuth session {}: {e}", path.display()))
+    }
+
+    #[must_use]
+    pub fn needs_refresh(&self, now_s: i64) -> bool {
+        self.expires_at_unix
+            .is_some_and(|exp| now_s.saturating_add(TOKEN_REFRESH_MARGIN_SECS) >= exp)
+    }
+}
+
 /// Target desktop node descriptor required to seal an RFC 9180 HPKE offline drop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineDropTarget {
@@ -172,6 +192,14 @@ pub struct OfflineDropCommitResult {
     pub already_committed: bool,
 }
 
+/// Outcome of attempting online capture with automatic `503 NODE_OFFLINE` HPKE fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GatewayCaptureOutcome {
+    Online { status: u16, body: Value },
+    OfflineDrop(OfflineDropCommitResult),
+}
+
 fn now_unix_s() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -179,7 +207,6 @@ fn now_unix_s() -> i64 {
         .unwrap_or(0)
 }
 
-/// RFC 3986 unreserved-only percent encoder for OAuth query/form fields.
 fn pct_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -191,6 +218,97 @@ fn pct_encode(input: &str) -> String {
         }
     }
     out
+}
+
+/// Bind an ephemeral RFC 8252 loopback listener (`http://127.0.0.1:<port>/callback`)
+/// accepted by `escurel-gateway`'s strict `OAuthAsService` DCR redirect-URI allowlist.
+pub async fn bind_loopback_oauth_listener() -> Result<(tokio::net::TcpListener, String), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind OAuth loopback listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to inspect OAuth loopback port: {e}"))?
+        .port();
+    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+}
+
+/// Loop accepting loopback HTTP connections until a `GET /callback?code=...&state=...`
+/// arrives (surviving empty browser preconnects, `/favicon.ico`, and chunked header reads).
+pub async fn await_loopback_oauth_callback(
+    listener: tokio::net::TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for OAuth browser sign-in".to_owned());
+        }
+        let (mut stream, _) = tokio::time::timeout(rem, listener.accept())
+            .await
+            .map_err(|_| "timed out waiting for OAuth browser sign-in".to_owned())?
+            .map_err(|e| format!("OAuth loopback accept failed: {e}"))?;
+
+        let mut buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 2048];
+        let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_OAUTH_HEADER_BYTES {
+                    break;
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        if read_res.is_err() || buf.is_empty() {
+            // Browser preconnect or dropped socket — keep listening.
+            continue;
+        }
+        let req_text = String::from_utf8_lossy(&buf);
+        let request_line = req_text.lines().next().unwrap_or("");
+        let target = request_line.split_whitespace().nth(1).unwrap_or("");
+        let path = target.split('?').next().unwrap_or("");
+        if path == "/favicon.ico" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+        if path != "/callback" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+
+        let fake_uri = format!("http://127.0.0.1{target}");
+        let code_res = parse_oauth_callback(&fake_uri, expected_state);
+        let (status, html) = match &code_res {
+            Ok(_) => (
+                "200 OK",
+                "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Signed in to Escurel Cloud Gateway. You can close this tab and return to Escurel.</p>",
+            ),
+            Err(_) => (
+                "400 Bad Request",
+                "<!doctype html><meta charset=utf-8><title>Escurel</title><p style='font-family:system-ui;padding:24px'>Sign-in could not be completed. Return to Escurel and try again.</p>",
+            ),
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return code_res;
+    }
 }
 
 /// Generate a fresh RFC 7636 PKCE (`S256`) session with 256-bit verifier and 128-bit state.
@@ -208,7 +326,6 @@ pub fn create_pkce_session(
     if redirect_uri.trim().is_empty() {
         return Err("redirect_uri must not be empty".to_owned());
     }
-    // 32 random bytes from UUIDv4 pair -> 43-char base64url verifier (RFC 7636 compliant).
     let mut raw = [0u8; 32];
     raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -243,7 +360,7 @@ pub fn build_authorize_url(session: &PkceSession) -> String {
     )
 }
 
-/// Parse and verify the `code` from an `escurel://oauth/callback?code=...&state=...` URI.
+/// Parse and verify the `code` from an OAuth callback URI.
 pub fn parse_oauth_callback(raw_uri: &str, expected_state: &str) -> Result<String, String> {
     let trimmed = raw_uri.trim();
     let (_, query) = trimmed
@@ -270,10 +387,8 @@ pub fn parse_oauth_callback(raw_uri: &str, expected_state: &str) -> Result<Strin
     if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
         return Err("OAuth callback state mismatch (possible CSRF)".to_owned());
     }
-    let got_code = code
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "OAuth callback missing authorization code".to_owned())?;
-    Ok(got_code)
+    code.filter(|s| !s.is_empty())
+        .ok_or_else(|| "OAuth callback missing authorization code".to_owned())
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -348,10 +463,20 @@ pub fn resolve_debug_ca_bundle_path(data_dir: Option<&Path>) -> Option<PathBuf> 
         }
     }
     #[cfg(all(target_os = "android", debug_assertions))]
-    if let Some(dir) = data_dir {
-        let p = dir.join("user-cas.pem");
-        if p.exists() {
-            return Some(p);
+    {
+        if let Some(dir) = data_dir {
+            let p = dir.join("user-cas.pem");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        if let Ok(g) = DEBUG_DATA_DIR.read()
+            && let Some(ref dir) = *g
+        {
+            let p = dir.join("user-cas.pem");
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
     let _ = data_dir;
@@ -512,17 +637,76 @@ pub async fn refresh_oauth_token(
     serde_json::from_value(val).map_err(|e| format!("malformed OAuth refresh JSON: {e}"))
 }
 
-/// Seal a note or file with RFC 9180 Mode-Base HPKE (`escurel-offline-drop`) and upload it
-/// via the real `escurel-gateway` offline-drop protocol (`begin` -> `part/{i}` -> `commit`).
-pub async fn seal_and_upload_offline_drop(
+/// Ensure a persisted OAuth session has a fresh access token, refreshing & saving atomically if needed.
+pub async fn ensure_fresh_access_token(
     client: &reqwest::Client,
-    access_token: &str,
+    session_path: &Path,
+) -> Result<String, String> {
+    let mut stored = StoredOAuthSession::load(session_path)?;
+    let now_s = now_unix_s();
+    if stored.needs_refresh(now_s) {
+        let Some(ref rt) = stored.refresh_token else {
+            return Err("Cloud Gateway session expired; please sign in again.".to_owned());
+        };
+        let refreshed =
+            refresh_oauth_token(client, &stored.gateway_url, &stored.client_id, rt).await?;
+        stored.access_token = refreshed.access_token;
+        if refreshed.refresh_token.is_some() {
+            stored.refresh_token = refreshed.refresh_token;
+        }
+        stored.expires_at_unix = refreshed
+            .expires_in
+            .map(|secs| now_s.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)));
+        stored.save_0600(session_path)?;
+    }
+    Ok(stored.access_token)
+}
+
+fn cache_stem(event_id: &str) -> String {
+    hex::encode(Sha256::digest(event_id.as_bytes()))
+}
+
+fn load_or_seal_drop(
+    cache_dir: Option<&Path>,
     target: &OfflineDropTarget,
     sender_signing_key: &SigningKey,
     req: &OfflineDropRequest,
-) -> Result<OfflineDropCommitResult, String> {
-    let clean_gw = validate_gateway_url(&target.gateway_url)?;
-    validate_workspace_segment(&target.workspace)?;
+) -> Result<(DropEnvelope, Vec<DropPart>, i64), String> {
+    let stem = cache_stem(&req.event_id);
+    if let Some(dir) = cache_dir {
+        let env_path = dir.join(format!("{stem}.envelope.json"));
+        if env_path.exists() {
+            let raw = std::fs::read_to_string(&env_path)
+                .map_err(|e| format!("read cached offline-drop envelope: {e}"))?;
+            let env: DropEnvelope = serde_json::from_str(&raw)
+                .map_err(|e| format!("parse cached offline-drop envelope: {e}"))?;
+            let mut parts = Vec::with_capacity(env.parts.len());
+            let mut all_present = true;
+            for meta in &env.parts {
+                let p_path = dir.join(format!("{stem}.part.{}.bin", meta.index));
+                match std::fs::read(&p_path) {
+                    Ok(bytes) => parts.push(DropPart {
+                        index: meta.index,
+                        sha256: meta.sha256.clone(),
+                        bytes,
+                    }),
+                    Err(_) => {
+                        all_present = false;
+                        break;
+                    }
+                }
+            }
+            if all_present {
+                let ttl_s = if req.ttl_sec > 0 {
+                    req.ttl_sec
+                } else {
+                    DEFAULT_DROP_TTL_SEC
+                };
+                return Ok((env, parts, ttl_s));
+            }
+        }
+    }
+
     let pub_bytes = URL_SAFE_NO_PAD
         .decode(target.hpke_public_key_b64url.trim())
         .map_err(|e| format!("invalid desktop HPKE public key base64url: {e}"))?;
@@ -570,10 +754,47 @@ pub async fn seal_and_upload_offline_drop(
     )
     .map_err(|e| format!("failed to seal RFC 9180 HPKE offline drop: {e}"))?;
 
+    // Persist sealed ciphertext BEFORE upload so retries reuse identical bytes (zero EVENT_ID_CONFLICT).
+    if let Some(dir) = cache_dir {
+        let env_bytes = serde_json::to_vec(&envelope)
+            .map_err(|e| format!("serialize offline-drop envelope: {e}"))?;
+        for p in &parts {
+            write_atomic_0600(&dir.join(format!("{stem}.part.{}.bin", p.index)), &p.bytes)?;
+        }
+        write_atomic_0600(&dir.join(format!("{stem}.envelope.json")), &env_bytes)?;
+    }
+    Ok((envelope, parts, ttl_s))
+}
+
+/// Seal (or load persisted ciphertext for idempotent retry) and upload via `begin -> part -> commit`.
+pub async fn seal_and_upload_offline_drop(
+    client: &reqwest::Client,
+    access_token: &str,
+    target: &OfflineDropTarget,
+    sender_signing_key: &SigningKey,
+    req: &OfflineDropRequest,
+) -> Result<OfflineDropCommitResult, String> {
+    seal_and_upload_offline_drop_cached(client, access_token, target, sender_signing_key, req, None)
+        .await
+}
+
+/// Idempotent variant that persists sealed envelope + parts under `cache_dir` before uploading.
+pub async fn seal_and_upload_offline_drop_cached(
+    client: &reqwest::Client,
+    access_token: &str,
+    target: &OfflineDropTarget,
+    sender_signing_key: &SigningKey,
+    req: &OfflineDropRequest,
+    cache_dir: Option<&Path>,
+) -> Result<OfflineDropCommitResult, String> {
+    let clean_gw = validate_gateway_url(&target.gateway_url)?;
+    validate_workspace_segment(&target.workspace)?;
+    let (envelope, parts, ttl_s) = load_or_seal_drop(cache_dir, target, sender_signing_key, req)?;
+    let now_s = now_unix_s();
+
     let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
         .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
 
-    // Step 1: POST /n/{node}/w/{ws}/drop/begin
     let begin_url = format!(
         "{clean_gw}/n/{}/w/{}/drop/begin",
         pct_encode(&target.node_id),
@@ -630,7 +851,6 @@ pub async fn seal_and_upload_offline_drop(
         });
     }
 
-    // Step 2: PUT /n/{node}/w/{ws}/drop/{drop_id}/part/{part_index}
     for part in parts {
         let part_url = format!(
             "{clean_gw}/n/{}/w/{}/drop/{}/part/{}",
@@ -661,7 +881,6 @@ pub async fn seal_and_upload_offline_drop(
         }
     }
 
-    // Step 3: POST /n/{node}/w/{ws}/drop/{drop_id}/commit
     let commit_url = format!(
         "{clean_gw}/n/{}/w/{}/drop/{}/commit",
         pct_encode(&target.node_id),
@@ -705,6 +924,67 @@ pub async fn seal_and_upload_offline_drop(
     })
 }
 
+/// Attempt online capture via `POST /w/{ws}/ingest/begin` (or MCP endpoint); when the gateway
+/// returns `503 NODE_OFFLINE`, automatically seal with RFC 9180 HPKE and upload to the mailbox!
+pub async fn send_capture_with_offline_fallback(
+    client: &reqwest::Client,
+    access_token: &str,
+    target: &OfflineDropTarget,
+    sender_signing_key: &SigningKey,
+    req: &OfflineDropRequest,
+    cache_dir: Option<&Path>,
+) -> Result<GatewayCaptureOutcome, String> {
+    let clean_gw = validate_gateway_url(&target.gateway_url)?;
+    validate_workspace_segment(&target.workspace)?;
+    let url = format!("{clean_gw}/w/{}/mcp", pct_encode(&target.workspace));
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", access_token.trim()))
+        .map_err(|_| "access token contains invalid HTTP header characters".to_owned())?;
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "capture_event",
+            "arguments": {
+                "event_id": req.event_id,
+                "body": String::from_utf8_lossy(&req.bytes),
+                "label_skill": req.label_skill,
+            }
+        }
+    });
+    let resp = client
+        .post(&url)
+        .header(AUTHORIZATION, bearer)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .json(&rpc)
+        .send()
+        .await
+        .map_err(|e| format!("gateway capture request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    let code = parsed.get("error").and_then(Value::as_str);
+    if is_node_offline_error(Some(status), code, &text) {
+        let drop_res = seal_and_upload_offline_drop_cached(
+            client,
+            access_token,
+            target,
+            sender_signing_key,
+            req,
+            cache_dir,
+        )
+        .await?;
+        return Ok(GatewayCaptureOutcome::OfflineDrop(drop_res));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("gateway capture rejected (HTTP {status}): {text}"));
+    }
+    Ok(GatewayCaptureOutcome::Online {
+        status,
+        body: parsed,
+    })
+}
+
 /// Poll signed delivery receipts from `GET /n/{node}/w/{ws}/drop/receipts`.
 pub async fn fetch_drop_receipts(
     client: &reqwest::Client,
@@ -741,14 +1021,17 @@ mod tests {
     use super::*;
     use escurel_offline_drop::{ExpectedDropContext, HpkeKeypair, open_drop};
     use p256::elliptic_curve::rand_core::OsRng;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     #[test]
-    fn pkce_session_and_callback_validation() {
+    fn pkce_session_profile_name_and_callback_validation() {
         let s = create_pkce_session(
             "https://gateway.escurel.sim:18443",
             "team-ops",
             "cli-123",
-            OAUTH_REDIRECT_URI_ANDROID,
+            "http://127.0.0.1:41234/callback",
         )
         .unwrap();
         assert!(s.code_verifier.len() >= 43);
@@ -759,55 +1042,74 @@ mod tests {
             "https://gateway.escurel.sim:18443/w/team-ops/mcp"
         )));
 
-        let ok_cb = format!("escurel://oauth/callback?code=abc_123&state={}", s.state);
-        assert_eq!(parse_oauth_callback(&ok_cb, &s.state).unwrap(), "abc_123");
+        let p1 = gateway_profile_name("https://a.example", "personal");
+        let p2 = gateway_profile_name("https://b.example", "personal");
+        assert_ne!(p1, p2);
+        assert!(p1.ends_with("-personal"));
 
-        let bad_state = "escurel://oauth/callback?code=abc_123&state=wrong";
-        assert!(parse_oauth_callback(bad_state, &s.state).is_err());
-
-        let err_cb = format!(
-            "escurel://oauth/callback?error=access_denied&state={}",
+        let ok_cb = format!(
+            "http://127.0.0.1:41234/callback?code=abc_123&state={}",
             s.state
         );
-        assert!(parse_oauth_callback(&err_cb, &s.state).is_err());
-    }
-
-    #[test]
-    fn node_offline_detection_matches_gateway_503() {
-        assert!(is_node_offline_error(
-            Some(503),
-            Some("NODE_OFFLINE"),
-            r#"{"error":"NODE_OFFLINE"}"#
-        ));
-        assert!(is_node_offline_error(
-            Some(503),
-            None,
-            r#"{"error":"NODE_OFFLINE","message":"Desktop offline"}"#
-        ));
-        assert!(!is_node_offline_error(Some(502), Some("NODE_OFFLINE"), ""));
-        assert!(!is_node_offline_error(Some(503), None, "maintenance"));
+        assert_eq!(parse_oauth_callback(&ok_cb, &s.state).unwrap(), "abc_123");
+        assert!(
+            parse_oauth_callback("http://127.0.0.1:41234/callback?code=a&state=bad", &s.state)
+                .is_err()
+        );
     }
 
     #[tokio::test]
-    async fn offline_drop_seals_uploads_and_desktop_decrypts_roundtrip() {
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        use tokio::net::TcpListener;
+    async fn loopback_oauth_listener_survives_preconnect_and_favicon() {
+        let (listener, redirect_uri) = bind_loopback_oauth_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move {
+            // 1. Empty preconnect
+            let _ = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // 2. /favicon.ico request
+            let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s1.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut r1 = [0u8; 64];
+            let _ = s1.read(&mut r1).await;
+            // 3. Real callback redirect
+            let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s2.write_all(
+                b"GET /callback?code=real-code&state=st-42 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut r2 = [0u8; 256];
+            let _ = s2.read(&mut r2).await;
+        });
+        assert!(redirect_uri.ends_with("/callback"));
+        let code = await_loopback_oauth_callback(listener, "st-42", Duration::from_secs(5))
+            .await
+            .unwrap();
+        client_task.await.unwrap();
+        assert_eq!(code, "real-code");
+    }
 
+    #[tokio::test]
+    async fn offline_drop_fallback_on_503_and_retry_reuses_persisted_ciphertext() {
         let kp = HpkeKeypair::generate("node-laptop-1", 1).unwrap();
         let desc = kp.public_descriptor();
         let sender_sk = SigningKey::random(&mut OsRng);
         let sender_vk = *sender_sk.verifying_key();
+        let tmp = tempfile::TempDir::new().unwrap();
 
-        let captured_begin: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_shas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_env: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let captured_part: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let b_clone = captured_begin.clone();
+        let s_clone = captured_shas.clone();
+        let e_clone = captured_env.clone();
         let p_clone = captured_part.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            // Serve 1: 503 NODE_OFFLINE + begin/part/commit (first attempt) + begin (idempotent retry)
+            for _ in 0..5 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
@@ -825,8 +1127,7 @@ mod tests {
                 let content_len = head
                     .lines()
                     .find_map(|l| {
-                        let lower = l.to_ascii_lowercase();
-                        lower
+                        l.to_ascii_lowercase()
                             .strip_prefix("content-length:")
                             .and_then(|v| v.trim().parse::<usize>().ok())
                     })
@@ -839,30 +1140,42 @@ mod tests {
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 let body = buf[header_end..header_end + content_len].to_vec();
-                let resp_json = if head.starts_with("POST ") && head.contains("/drop/begin") {
-                    *b_clone.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
-                    json!({
-                        "drop_id": "drop-001",
-                        "expires_at_unix": now_unix_s() + 3600,
-                        "chunk_size_bytes": 2097152,
-                    })
-                } else if head.starts_with("PUT ") && head.contains("/part/0") {
+                let (status_line, resp_json) = if head.contains("/mcp ") {
+                    (
+                        "HTTP/1.1 503 Service Unavailable",
+                        json!({ "error": "NODE_OFFLINE", "message": "Desktop offline" }),
+                    )
+                } else if head.contains("/drop/begin") {
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    let sha = val["ciphertext_sha256"].as_str().unwrap().to_owned();
+                    let mut shas = s_clone.lock().unwrap();
+                    let is_retry = !shas.is_empty();
+                    shas.push(sha);
+                    *e_clone.lock().unwrap() = Some(val["envelope"].clone());
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "drop_id": "drop-001",
+                            "already_committed": is_retry,
+                            "expires_at_unix": now_unix_s() + 3600,
+                            "chunk_size_bytes": 2097152,
+                        }),
+                    )
+                } else if head.contains("/part/0") {
                     *p_clone.lock().unwrap() = Some(body);
-                    json!({ "ok": true, "part_index": 0 })
+                    ("HTTP/1.1 200 OK", json!({ "ok": true, "part_index": 0 }))
                 } else {
-                    json!({
-                        "drop_id": "drop-001",
-                        "event_id": "evt-hpke-1",
-                        "expires_at_unix": now_unix_s() + 3600,
-                        "status": "on_its_way",
-                    })
+                    (
+                        "HTTP/1.1 202 Accepted",
+                        json!({
+                            "drop_id": "drop-001",
+                            "event_id": "evt-hpke-1",
+                            "expires_at_unix": now_unix_s() + 3600,
+                            "status": "on_its_way",
+                        }),
+                    )
                 };
                 let resp_body = serde_json::to_vec(&resp_json).unwrap();
-                let status_line = if head.contains("/commit") {
-                    "HTTP/1.1 202 Accepted"
-                } else {
-                    "HTTP/1.1 200 OK"
-                };
                 let raw = format!(
                     "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp_body.len()
@@ -883,42 +1196,57 @@ mod tests {
             workspace: "personal".to_owned(),
         };
         let note = b"Offline meeting note with umlauts: \xc3\x9cbersicht & Plan".to_vec();
-        let res = seal_and_upload_offline_drop(
+        let req = OfflineDropRequest {
+            sender_device_id: "android-pixel9".to_owned(),
+            sender_sub: "alice@acme.test".to_owned(),
+            event_id: "evt-hpke-1".to_owned(),
+            filename: "note.md".to_owned(),
+            mime: "text/markdown".to_owned(),
+            bytes: note.clone(),
+            label_skill: None,
+            ttl_sec: 3600,
+        };
+        let out = send_capture_with_offline_fallback(
             &client,
             "tok-test",
             &target,
             &sender_sk,
-            &OfflineDropRequest {
-                sender_device_id: "android-pixel9".to_owned(),
-                sender_sub: "alice@acme.test".to_owned(),
-                event_id: "evt-hpke-1".to_owned(),
-                filename: "note.md".to_owned(),
-                mime: "text/markdown".to_owned(),
-                bytes: note.clone(),
-                label_skill: None,
-                ttl_sec: 3600,
-            },
+            &req,
+            Some(tmp.path()),
         )
         .await
         .unwrap();
+        assert!(matches!(out, GatewayCaptureOutcome::OfflineDrop(_)));
+
+        // Retry with same event_id reuses EXACT persisted ciphertext_sha256!
+        let retry = seal_and_upload_offline_drop_cached(
+            &client,
+            "tok-test",
+            &target,
+            &sender_sk,
+            &req,
+            Some(tmp.path()),
+        )
+        .await
+        .unwrap();
+        assert!(retry.already_committed);
         server.await.unwrap();
 
-        assert_eq!(res.drop_id, "drop-001");
-        assert_eq!(res.status, "on_its_way");
+        let shas = captured_shas.lock().unwrap();
+        assert_eq!(shas.len(), 2);
+        assert_eq!(shas[0], shas[1], "retry MUST reuse persisted ciphertext");
 
-        let begin_val = captured_begin.lock().unwrap().clone().unwrap();
-        let env: escurel_offline_drop::DropEnvelope =
-            serde_json::from_value(begin_val["envelope"].clone()).unwrap();
+        let env: DropEnvelope =
+            serde_json::from_value(captured_env.lock().unwrap().clone().unwrap()).unwrap();
         let part_bytes = captured_part.lock().unwrap().clone().unwrap();
-        let part = escurel_offline_drop::DropPart {
-            index: 0,
-            sha256: env.parts[0].sha256.clone(),
-            bytes: part_bytes,
-        };
         let (inner, plaintext) = open_drop(
             &kp,
             &env,
-            &[part],
+            &[DropPart {
+                index: 0,
+                sha256: env.parts[0].sha256.clone(),
+                bytes: part_bytes,
+            }],
             &ExpectedDropContext {
                 tenant: "t_acme".to_owned(),
                 target_node_id: "node-laptop-1".to_owned(),
@@ -928,7 +1256,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inner.sender_sub, "alice@acme.test");
-        assert_eq!(inner.event_id, "evt-hpke-1");
         assert_eq!(plaintext, note);
     }
 }

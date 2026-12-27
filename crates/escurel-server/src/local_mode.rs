@@ -1390,6 +1390,26 @@ pub(crate) async fn serve_local(
         )
         .route("/w/{workspace}/blob/{*page_id}", get(workspace_blob_get))
         .route("/w/{workspace}/ws", get(workspace_ws_upgrade))
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if crate::auth_gate::has_any_gateway_header(req.headers())
+                    && req
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .is_some_and(|ci| !ci.0.ip().is_loopback())
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "forbidden",
+                            "message": "gateway assertion headers are only accepted from loopback peers",
+                        })),
+                    )
+                        .into_response();
+                }
+                next.run(req).await
+            },
+        ))
         .with_state(local_state.clone());
 
     if let Some(dir) = config.demo_dir.as_ref() {

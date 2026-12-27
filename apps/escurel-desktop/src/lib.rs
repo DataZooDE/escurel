@@ -80,9 +80,6 @@ struct PendingGatewaySas {
 #[derive(Default)]
 struct PendingGatewaySasState(std::sync::Mutex<Option<PendingGatewaySas>>);
 
-#[derive(Default)]
-struct PendingGatewayOAuthState(std::sync::Mutex<Option<gateway_client::PkceSession>>);
-
 #[cfg(not(mobile))]
 fn gateway_cli_bin() -> Result<PathBuf, String> {
     cli_bridge::find_escurel_binary(&ProcessEnv, current_exe_dir().as_deref()).ok_or_else(|| {
@@ -256,6 +253,114 @@ async fn gateway_link_start_cmd(ca_bundle: Option<String>) -> Result<Value, Stri
 
 #[cfg(not(mobile))]
 #[tauri::command]
+async fn gateway_link_stop_cmd(app: AppHandle) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let pid_path = data_dir.join("gateway").join("link.pid");
+    let stopped = if let Ok(raw) = std::fs::read_to_string(&pid_path)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_file(&pid_path);
+        true
+    } else {
+        false
+    };
+    Ok(serde_json::json!({ "stopped": stopped }))
+}
+
+/// Send a capture through the configured Cloud Gateway with automatic RFC 9180 HPKE
+/// offline-drop fallback on `503 NODE_OFFLINE`, persisting sealed ciphertext keyed by
+/// `event_id` before upload so retries are strictly idempotent.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn gateway_offline_drop_send_cmd(
+    app: AppHandle,
+    profile_name: String,
+    target: gateway_client::OfflineDropTarget,
+    event_id: String,
+    filename: String,
+    mime: String,
+    bytes: Vec<u8>,
+    label_skill: Option<String>,
+    sender_sub: String,
+) -> Result<gateway_client::GatewayCaptureOutcome, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), None)?;
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let access_token = gateway_client::ensure_fresh_access_token(&client, &oauth_path).await?;
+    let key_store = device_keys::FileDeviceKeyStore::new(data_dir.join("device_key.b64"));
+    let kp = device_keys::DeviceSigningKeypair::load_or_create(&key_store)?;
+    let sk_bytes = device_keys::DeviceKeyStore::load(&key_store)?
+        .ok_or_else(|| "device signing key missing after load_or_create".to_owned())?;
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&sk_bytes)
+        .map_err(|e| format!("invalid device signing key: {e}"))?;
+    let pk_b64 = kp.public_key_b64();
+    let sender_device_id = format!(
+        "device-{}",
+        &device_keys::sha256_hex(pk_b64.as_bytes())[..16]
+    );
+    let cache_dir = data_dir.join("offline_drops");
+    let req = gateway_client::OfflineDropRequest {
+        sender_device_id,
+        sender_sub,
+        event_id,
+        filename,
+        mime,
+        bytes,
+        label_skill,
+        ttl_sec: 0,
+    };
+    gateway_client::send_capture_with_offline_fallback(
+        &client,
+        &access_token,
+        &target,
+        &signing_key,
+        &req,
+        Some(&cache_dir),
+    )
+    .await
+}
+
+/// Poll owner-signed delivery receipts for offline drops queued on a gateway mailbox.
+#[tauri::command]
+async fn gateway_drop_receipts_cmd(
+    app: AppHandle,
+    profile_name: String,
+    target: gateway_client::OfflineDropTarget,
+    since_seq: u64,
+) -> Result<Value, String> {
+    let cached_dir = app
+        .state::<LocalDataDirCache>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let data_dir = resolve_data_dir_from_cache(cached_dir)?;
+    let client = gateway_client::build_gateway_http_client(Some(&data_dir), None)?;
+    let oauth_path = data_dir.join(format!("oauth-{profile_name}.json"));
+    let access_token = gateway_client::ensure_fresh_access_token(&client, &oauth_path).await?;
+    gateway_client::fetch_drop_receipts(&client, &access_token, &target, since_seq).await
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
 async fn gateway_unpair_cmd() -> Result<Value, String> {
     let bin = gateway_cli_bin()?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -307,9 +412,6 @@ async fn gateway_oauth_start_cmd(
         gateway_client::create_pkce_session(&gateway_url, &workspace, &client_id, &redirect_uri)?;
     let authorize_url = gateway_client::build_authorize_url(&session);
     let state_val = session.state.clone();
-    if let Ok(mut guard) = app.state::<PendingGatewayOAuthState>().0.lock() {
-        *guard = Some(session.clone());
-    }
 
     let app_for_task = app.clone();
     let ca_for_task = ca_override.clone();
@@ -329,8 +431,16 @@ async fn gateway_oauth_start_cmd(
             let tokens = gateway_client::exchange_auth_code(&c, &session, &code).await?;
             let dd = dd_for_task
                 .ok_or_else(|| "missing app data directory for OAuth token storage".to_owned())?;
-            let profile_name = format!("gw-{}", session.workspace);
+            let profile_name =
+                gateway_client::gateway_profile_name(&session.gateway_url, &session.workspace);
             let tok_path = dd.join(format!("token-{profile_name}.txt"));
+            let oauth_path = dd.join(format!("oauth-{profile_name}.json"));
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            let stored = gateway_client::StoredOAuthSession::from_tokens(&session, &tokens, now_s);
+            stored.save_0600(&oauth_path)?;
             outbox::write_atomic_0600(&tok_path, tokens.access_token.as_bytes())?;
             let store = profiles::ProfileStore::new(dd);
             let rec = profiles::ProfileRecord {
@@ -344,10 +454,13 @@ async fn gateway_oauth_start_cmd(
                 owner_signing_pubkey_b64: None,
                 hpke_public_key_b64: None,
                 hpke_thumbprint: None,
-                expires_at_unix: None,
-                refresh_supported: tokens.refresh_token.is_some(),
+                expires_at_unix: stored.expires_at_unix.and_then(|v| u64::try_from(v).ok()),
+                refresh_supported: false,
             };
             store.upsert(rec)?;
+            if let Ok(mut target_guard) = app_for_task.state::<ActiveTargetState>().0.lock() {
+                *target_guard = format!("remote:{profile_name}");
+            }
             Ok::<String, String>(profile_name)
         }
         .await;
@@ -3908,7 +4021,6 @@ pub fn run() {
         .manage(ActiveTargetState::default())
         .manage(PendingPairState::default())
         .manage(PendingGatewaySasState::default())
-        .manage(PendingGatewayOAuthState::default())
         .manage(LivePollState::default())
         .manage(WsPushManager::default())
         .plugin(tauri_plugin_opener::init());
@@ -4074,8 +4186,11 @@ pub fn run() {
             gateway_pair_start_cmd,
             gateway_pair_confirm_cmd,
             gateway_link_start_cmd,
+            gateway_link_stop_cmd,
             gateway_unpair_cmd,
             gateway_oauth_start_cmd,
+            gateway_offline_drop_send_cmd,
+            gateway_drop_receipts_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,
@@ -4100,6 +4215,7 @@ pub fn run() {
                     base_dir
                 };
                 let _ = std::fs::create_dir_all(&data_dir);
+                gateway_client::set_debug_ca_data_dir(data_dir.clone());
                 if let Ok(mut guard) = app.state::<LocalDataDirCache>().0.lock() {
                     *guard = Some(data_dir.clone());
                 }
@@ -4136,6 +4252,8 @@ pub fn run() {
             cancel_pending_pair_cmd,
             poll_pair_status_cmd,
             gateway_oauth_start_cmd,
+            gateway_offline_drop_send_cmd,
+            gateway_drop_receipts_cmd,
             sync_delta_cached_cmd,
             federate_search_cmd,
             federate_inbox_cmd,

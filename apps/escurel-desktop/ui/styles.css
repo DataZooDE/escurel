@@ -3003,6 +3003,9 @@ code {
 
 .modal-body {
   padding: 16px 18px;
+  max-height: 75vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .modal-footer {
